@@ -186,6 +186,7 @@ pub(crate) async fn management(
         .as_str();
     let action = match route {
         "/rest/v1/hello" | "/rest/v1/server-info" => ServerInfo,
+        "/rest/v1/moq-endpoint" => MoqEndpoint,
         "/rest/v1/overview" => Overview,
         "/rest/v1/system/cpu" => SystemCpu,
         "/debug/pprof/profile" => CpuProfile,

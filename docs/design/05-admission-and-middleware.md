@@ -1,6 +1,6 @@
 # Topic 05 · 鉴权、准入与 Tower 的架构定位
 
-**状态**　在工作分支实现，待评审。[AdmissionService](../../servers/utils/src/auth/admission.rs) 分离身份验证和策略判定。HTTP 使用 Axum 提取器和 Tower 层管理准入与容量，长连接保留各自的状态机。`local-development` 限回环监听，`public-playback` 仅允许名单内的播放和描述。探测 ICE、重启 ICE 和管理操作分别授权。管理策略可将列表、详情和事件限定到单个注册实例，受限授权不能读取全局汇总。独立 TURN 服务要求显式配置凭据。
+**状态**　在工作分支实现，待评审。[AdmissionService](../../servers/utils/src/auth/admission.rs) 分离身份验证和策略判定。HTTP 使用 Axum 提取器和 Tower 层管理准入与容量，长连接保留各自的状态机。`local-development` 限回环监听，`public-playback` 按名单允许播放和描述，并单独开放 MoQ 播放端点发现。探测 ICE、重启 ICE 和管理操作分别授权。管理策略可将列表、详情和事件限定到单个注册实例，受限授权不能读取全局汇总。独立 TURN 服务要求显式配置凭据。
 
 第 1 节保留重构前基线 `f6c3332` 的问题与复现条件。后文的接口草图和验收计划用于对照实现。延续 [Topic 01 的资源所有权](01-stream-ownership.md)、[Topic 02 的请求边界](02-request-context.md)、[Topic 03 的受检构造](03-construction-and-validation.md) 和 [Topic 04 的取消语义](04-media-delivery.md)。
 
@@ -153,12 +153,16 @@ WHIP 的依据见 [RFC 9725 §4.6](https://www.rfc-editor.org/rfc/rfc9725.html#s
 
 ### 4.2 WebRTC 资源授权
 
+在 `public-playback` 模式下，匿名 WHEP 建会成功时，201 响应通过 `WHEP-Resource-Token` 返回每个资源独立的随机凭证，并禁止缓存。客户端对已验证的同源资源地址和选层地址使用 `Authorization: Bearer <token>`。服务端只在资源所有者中保存凭证摘要。凭证随会话失效，可用于提交 Answer、补充 ICE 候选、选层、恢复自动选层或删除该会话，不能用于重启 ICE、推流或访问管理接口。
+
 1. 建会成功时，资源所有者登记不可混用的资源实例、稳定主体、发布或播放方向、目标、实际 `PublicationKey`、控制范围和截止时间。资源 ID 只负责定位，ETag 只负责版本控制。确需匿名控制时签发资源专属证明，仅凭 Anonymous 无权重用其他访问者的会话。
 2. PATCH、DELETE、指定层和恢复自动选层分别验证当前请求。凭据校验与策略判断使用可信资源描述，外部调用不能指定所有者。跨任务传递类型化授权命令。期间发生替换、删除、范围收窄或过期时，执行者拒绝过时结果。
 3. [信令引擎](../../servers/webrtc/src/engine/signaling.rs) 根据解析结果和当前会话区分补充候选、提交 Answer 与重启 ICE。分离生成计划和提交。涉及重启时需要 RestartIce 权限。策略等待期间原状态保持不变，提交前重新核对版本。
 4. [选层](../../servers/webrtc/src/session/selection.rs) 等已发送操作可能晚到。只接受当前资源和当前操作对应的结果。调用侧超时后由所有者完成对账，禁止直接重放。外部 DELETE 必须授权。服务端清理、停服和过期回收不经过可能被拒绝的业务策略。
 
 ### 4.3 RTMP、RTSP、MoQ
+
+Studio 通过 `GET /rest/v1/moq-endpoint` 获取启用状态、端口、WebTransport 路径和当前证书指纹。公开播放允许匿名读取这一组字段。使用自定义策略时需单独允许 `ManagementAction::MoqEndpoint`。完整的 `/rest/v1/server-info` 仍需独立授权。
 
 | 协议 | 授权与状态机的分工 |
 | --- | --- |

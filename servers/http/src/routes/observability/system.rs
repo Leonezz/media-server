@@ -36,14 +36,29 @@ struct ServerInfoResponse {
     capabilities: ObservabilityCapabilities,
 }
 
-/// `GET /rest/v1/server-info`
+fn refresh_moq_pins(ctx: &HttpServerContext, endpoint: &mut crate::config::MoqEndpointInfo) {
+    if !endpoint.enabled {
+        *endpoint = Default::default();
+    } else if let Some(getter) = &ctx.moq_cert_hashes_getter {
+        endpoint.cert_sha256_hashes = getter();
+    }
+}
+
+/// Playback clients need just this transport endpoint, never monitoring URLs.
+pub(crate) async fn serve_moq_endpoint(State(ctx): State<HttpServerContext>) -> Response {
+    let mut endpoint = ctx.protocols_info.borrow().moq.clone();
+    refresh_moq_pins(&ctx, &mut endpoint);
+    let mut response = json_response(StatusCode::OK, endpoint);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// GET /rest/v1/server-info
 pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> Response {
     let mut protocols = ctx.protocols_info.borrow().clone();
-    if !protocols.moq.enabled {
-        protocols.moq.cert_sha256_hashes.clear();
-    } else if let Some(getter) = &ctx.moq_cert_hashes_getter {
-        protocols.moq.cert_sha256_hashes = getter();
-    }
+    refresh_moq_pins(&ctx, &mut protocols.moq);
     json_response(
         StatusCode::OK,
         ServerInfoResponse {

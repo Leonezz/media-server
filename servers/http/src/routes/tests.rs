@@ -453,3 +453,54 @@ async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_
         );
     }
 }
+
+#[tokio::test]
+async fn public_discovery_exposes_only_the_active_moq_endpoint() {
+    let auth = AdmissionService::public_playback(vec![PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "x".into()).unwrap(),
+        options: Default::default(),
+    }])
+    .unwrap();
+    let mut info = ServerProtocolsInfo::from_http_port(8080);
+    info.moq = crate::config::MoqEndpointInfo {
+        enabled: true,
+        port: 4443,
+        webtransport_path: "/moq".into(),
+        cert_sha256_hashes: vec!["old".into()],
+    };
+    let (tx, protocols_info) = watch::channel(info);
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info,
+        moq_cert_hashes_getter: Some(Arc::new(|| vec!["ab".repeat(32)])),
+        stream_center: StreamCenter::new().handle(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth,
+        client_ice_servers: Vec::new(),
+    });
+    let fetch = |path| {
+        app.clone()
+            .oneshot(request(Method::GET, path, Body::empty()))
+    };
+    for path in [
+        "/rest/v1/server-info",
+        "/rest/v1/overview",
+        "/rest/v1/streams",
+    ] {
+        assert_eq!(fetch(path).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    for enabled in [true, false] {
+        tx.send_modify(|info| info.moq.enabled = enabled);
+        let res = fetch("/rest/v1/moq-endpoint").await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
+        let expected = if enabled {
+            serde_json::json!({"enabled": true, "port": 4443, "webtransport_path": "/moq", "cert_sha256_hashes": ["ab".repeat(32)]})
+        } else {
+            serde_json::json!({"enabled": false, "port": 0, "webtransport_path": "", "cert_sha256_hashes": []})
+        };
+        assert_eq!(json, expected);
+    }
+}

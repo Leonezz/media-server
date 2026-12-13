@@ -191,16 +191,24 @@ async fn instance_policy_partitions_cursors_and_blocks_global_aggregates() {
         let scope = request.grant().access_scope();
         assert_eq!(scope.instance_id.as_deref(), Some(id));
         partitions.push(scope.partition);
-        assert!(matches!(
-            authorize(
-                &service,
-                meta.clone(),
-                ManagementAction::Overview,
-                &credential
-            )
-            .await,
-            Err(AuthError::Forbidden { .. })
-        ));
+        let discovery = authorize(
+            &service,
+            meta.clone(),
+            ManagementAction::MoqEndpoint,
+            &credential,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            discovery.grant().access_scope().instance_id.as_deref(),
+            Some(id)
+        );
+        for action in [ManagementAction::Overview, ManagementAction::ServerInfo] {
+            assert!(matches!(
+                authorize(&service, meta.clone(), action, &credential).await,
+                Err(AuthError::Forbidden { .. })
+            ));
+        }
     }
     assert_ne!(partitions[0], partitions[1]);
     let rules = Rules::all_of(vec![
@@ -298,5 +306,68 @@ async fn public_playback_allows_only_track_subsets_of_the_approved_stream() {
         authorize(&narrow, meta, play, &AuthCredential::None)
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn public_whep_proof_never_grants_publish_management_or_restart() {
+    let play = PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "one".into()).unwrap(),
+        options: Default::default(),
+    };
+    let auth = AdmissionService::public_playback(vec![play.clone()]).unwrap();
+    let mut request = authorize(
+        &auth,
+        RequestMeta::new(AuthProtocol::Whep, None, None),
+        play.clone(),
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let proof = auth.bind_whep_resource(&mut request).unwrap();
+    assert!(auth.bind_whep_resource(&mut request).is_none());
+    assert!(!format!("{request:?}").contains(&proof));
+    let bearer = AuthCredential::Bearer(proof);
+    for action in [
+        ResourceAction::Patch,
+        ResourceAction::Delete,
+        ResourceAction::SelectLayer,
+        ResourceAction::ResetLayer,
+    ] {
+        let allowed = authorize(
+            &auth,
+            RequestMeta::new(AuthProtocol::WebRtcResource, None, None),
+            ResourceIntent {
+                session_id: "one".into(),
+                action,
+            },
+            &bearer,
+        )
+        .await
+        .unwrap();
+        assert!(request.grant().subject.same_owner(&allowed.grant().subject));
+        assert!(allowed.authorize_restart().is_err());
+    }
+    assert!(
+        authorize(
+            &auth,
+            RequestMeta::new(AuthProtocol::Management, None, None),
+            ManagementAction::ServerInfo,
+            &bearer
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        authorize(
+            &auth,
+            RequestMeta::new(AuthProtocol::Whip, None, None),
+            PublishIntent {
+                stream: play.stream
+            },
+            &bearer
+        )
+        .await
+        .is_err()
     );
 }

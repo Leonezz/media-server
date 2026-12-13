@@ -58,7 +58,7 @@ function signal(t, headers, setRemoteDescription = async () => {}) {
   });
   return {
     requests,
-    open: () => openWebRtcResource(pc, endpoint, async () => 'offer'),
+    open: () => openWebRtcResource(pc, endpoint, async () => 'offer', 'whep'),
   };
 }
 
@@ -132,11 +132,11 @@ test('scoped overview is optional and MoQ credentials stay on the active discove
   assert.equal(discovery.host, 'edge.example');
   assert.throws(() => moqDiscovery('https://different.example', server, 'private'));
   t.mock.method(globalThis, 'fetch', async (url, init) => {
-    assert.ok(url.startsWith(target.httpBaseUrl + 'rest/v1/'));
+    assert.ok([target.httpBaseUrl + 'rest/v1/moq-endpoint', target.httpBaseUrl + 'rest/v1/overview'].includes(url));
     assert.equal(init.headers.Authorization, 'Bearer scoped');
     return new Response('{}', { status: url.endsWith('overview') ? 403 : 200 });
   });
-  await discovery.api.fetchServerInfo();
+  await discovery.api.fetchMoqEndpoint();
   assert.equal(await new YamsApiClient(target.httpBaseUrl, 'scoped').fetchOverview(), null);
 });
 
@@ -154,4 +154,27 @@ test('discovery and snapshot errors have independent lifetimes', () => {
   state().ingestSnapshotBatch({ overview: null, streams: [], sessions: [] });
   assert.equal(state().lastError, null);
   assert.equal(state().serverReachable, true);
+});
+
+test('anonymous WHEP binds the proof to the validated layer and cleanup requests', async (t) => {
+  const proof = 'A'.repeat(43);
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url.origin, new URL(endpoint).origin);
+    seen.push([url.pathname, init.method, new Headers(init.headers).get('Authorization')]);
+    return new Response('answer', { status: 201, headers: {
+      Location: '/resource/one', Link: layerLink('/resource/one/layer'), 'WHEP-Resource-Token': proof,
+    } });
+  });
+  const pc = { close() {}, async setRemoteDescription() {} };
+  const resource = await openWebRtcResource(pc, endpoint, async () => 'offer', 'whep');
+  resource.layerUrl.host = 'other.example';
+  await resource.requestLayer({ method: 'PATCH' });
+  await resource.close();
+  await assert.rejects(resource.requestLayer({ method: 'DELETE' }));
+  assert.deepEqual(seen, [
+    [new URL(endpoint).pathname, 'POST', null],
+    ['/resource/one/layer', 'PATCH', 'Bearer ' + proof],
+    ['/resource/one', 'DELETE', 'Bearer ' + proof],
+  ]);
 });

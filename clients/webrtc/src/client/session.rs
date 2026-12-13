@@ -20,7 +20,7 @@ use webrtc_proto::{
     cert::WebRtcCertificate,
     ice::{IceAgent, IceRole},
     negotiate::{
-        ClientNegotiatedSession, WhepClientAnswerParams, WhepClientOfferParams,
+        ClientNegotiatedSession, SessionRole, WhepClientAnswerParams, WhepClientOfferParams,
         WhipClientOfferParams, apply_client_offer_answer, build_whep_client_offer,
         build_whip_client_offer, negotiate_whep_server_offer_as_client,
     },
@@ -158,7 +158,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             .until_cancelled(controls.during_setup(self.post_sdp_offer(
                 http,
                 &target,
-                offer.as_ref().map(|s| s.local_sdp.as_str()),
+                offer.as_ref().map(|s| (s.role, s.local_sdp.as_str())),
             )))
             .await?
         else {
@@ -167,13 +167,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 
         // All fallible work after POST shares one teardown path, including
         // response decoding, server-offer PATCH, transport setup and media I/O.
-        let publishing = media.spec().is_some();
         let negotiation = async {
             let body = response.collect_body(MAX_SIGNALING_BODY_BYTES).await?;
             drop(response);
             let remote_sdp = String::from_utf8_lossy(&body);
             let negotiated = if let Some(mut offer) = offer {
-                let kind = if publishing {
+                let kind = if offer.role == SessionRole::WhipPublish {
                     "whip-answer"
                 } else {
                     "whep-answer"

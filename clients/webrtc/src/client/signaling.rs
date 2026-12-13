@@ -5,6 +5,7 @@ use std::{
 };
 
 use client_utils::{
+    auth::ClientAuth,
     http::{HttpClient, HttpClientBackend, HttpClientConnection, HttpMethod, HttpResponseHead},
     tap::{TapDir, TapEvent, TapSignalingEvent, WireTap},
 };
@@ -14,7 +15,10 @@ use tokio::{runtime::Handle, task::JoinHandle, time};
 use tokio_util::bytes::Bytes;
 use url::Url;
 use webrtc_formats::sdp_extension::{rfc8445::Candidate, rfc8840::TrickleIceSdpFrag};
-use webrtc_proto::types::{IceServerConfig, find_link_uri_by_rel};
+use webrtc_proto::{
+    negotiate::SessionRole,
+    types::{IceServerConfig, find_link_uri_by_rel},
+};
 
 use super::{IceTransportPolicy, WebRtcClient};
 use crate::{
@@ -130,11 +134,11 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         &self,
         http: Arc<HttpClient<B>>,
         url: &Url,
-        offer_sdp: Option<&str>,
+        offer: Option<(SessionRole, &str)>,
     ) -> WebRtcClientResult<Created<B, T>> {
         let mut headers = vec![("Accept".to_owned(), MIME_APPLICATION_SDP.to_owned())];
-        let body = match offer_sdp {
-            Some(sdp) => {
+        let body = match offer {
+            Some((_, sdp)) => {
                 headers.push(("Content-Type".to_owned(), MIME_APPLICATION_SDP.to_owned()));
                 Bytes::copy_from_slice(sdp.as_bytes())
             }
@@ -163,6 +167,30 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             layer_url: None,
             cleanup: Some(Handle::current()),
         };
+        // A resource proof belongs only to this WHEP resource. Keep the
+        // caller's HTTP policy intact for subsequent offers or discovery.
+        let mut proofs = head.header_values("WHEP-Resource-Token");
+        if !matches!(offer, Some((SessionRole::WhipPublish, _)))
+            && let Some(token) = proofs.next()
+        {
+            if proofs.next().is_some()
+                || resource.http.config().auth.is_some()
+                || token.len() != 43
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            {
+                return Err(WebRtcClientError::Protocol(
+                    "invalid WHEP resource proof".into(),
+                ));
+            }
+            let mut config = resource.http.config().clone();
+            config.auth = Some(ClientAuth::Bearer {
+                token: token.to_owned(),
+            });
+            config.max_redirects = 0;
+            resource.http = Arc::new(HttpClient::new(config, &resource.resource_url)?);
+        }
         if let Some(link) = find_link_uri_by_rel(head.header_values("Link"), WHEP_EXT_LAYER_REL) {
             resource.layer_url = Some(resource.http.scope().resolve(&effective_url, &link)?);
         }

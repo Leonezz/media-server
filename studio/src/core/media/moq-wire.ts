@@ -529,8 +529,7 @@ export async function connectMoqSession(
   const target = targets.find((entry) => entry.id === activeTargetId) ?? targets[0];
   const { api, host } = moqDiscovery(httpBaseUrl, target, managementToken);
   for (let attempt = 0; ; attempt++) {
-    const info = await api.fetchServerInfo(signal);
-    const endpoint = resolveMoqEndpoint(host, info.moq);
+    const endpoint = resolveMoqEndpoint(host, await api.fetchMoqEndpoint(signal));
     if (!endpoint) throw new Error('MoQ 服务不可用或端点配置无效');
     const hashes = endpoint.hashes.map((hash) => ({
       algorithm: 'sha-256' as const,

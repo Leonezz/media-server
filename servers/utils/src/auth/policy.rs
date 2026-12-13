@@ -1,5 +1,8 @@
 //! Rules evaluate an exact, borrowed action and never receive credentials.
-use super::{Action, AuthError, MoqOperation, PlayIntent, RequestMeta, Subject};
+use super::{
+    Action, AuthError, ManagementAction, MoqOperation, PlayIntent, RequestMeta, ResourceAction,
+    Subject,
+};
 use std::{fmt, sync::Arc};
 use stream_types::PublicAttributes;
 use tokio::time::Instant;
@@ -58,6 +61,21 @@ impl PublicPlayback {
 impl AccessPolicy for PublicPlayback {
     fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
         Ok(match input.action {
+            Action::Management(ManagementAction::MoqEndpoint) => {
+                Decision::Allow(Approval::default())
+            }
+            Action::Resource(intent)
+                if matches!(input.subject, Subject::WhepResource(_))
+                    && matches!(
+                        intent.action,
+                        ResourceAction::Patch
+                            | ResourceAction::Delete
+                            | ResourceAction::SelectLayer
+                            | ResourceAction::ResetLayer
+                    ) =>
+            {
+                Decision::Allow(Approval::default())
+            }
             Action::Play(_)
                 if matches!(
                     input.meta.moq.as_ref().map(|m| &m.operation),

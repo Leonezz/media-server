@@ -15,6 +15,7 @@ use tokio::{
 use url::Url;
 use webrtc_proto::{
     ice::{IceAgent, IceAgentConfig},
+    negotiate::SessionRole,
     types::IceMode,
 };
 
@@ -280,7 +281,7 @@ async fn redirected_resources<B: HttpClientBackend>(explicit_link: bool) {
     let send = async {
         client.discover_ice_servers(&scoped, &target).await.unwrap();
         let created = client
-            .post_sdp_offer(scoped, &target, Some("offer"))
+            .post_sdp_offer(scoped, &target, Some((SessionRole::WhepPlay, "offer")))
             .await
             .unwrap();
         let resource = created.resource;
@@ -640,4 +641,78 @@ async fn stop_cancels_a_stalled_restart_patch_and_deletes_once() {
         client.shared_tap().lock().unwrap().methods,
         ["POST", "PATCH", "PATCH", "DELETE"]
     );
+}
+
+#[tokio::test]
+async fn whep_uses_the_resource_proof_for_controls_and_cleanup_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Url::parse(&format!("http://{}/whep", listener.local_addr().unwrap())).unwrap();
+    let token = "A".repeat(43);
+    let send = async {
+        let client = WebRtcClient::default();
+        let http = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+        for offer in [
+            None,
+            Some((SessionRole::WhepPlay, "offer")),
+            Some((SessionRole::WhipPublish, "offer")),
+        ] {
+            let resource = client
+                .post_sdp_offer(http.clone(), &target, offer)
+                .await
+                .unwrap()
+                .resource;
+            assert!(http.config().auth.is_none());
+            if offer.is_none() {
+                client.patch_sdp_answer(&resource, "answer").await.unwrap();
+            }
+            if !matches!(offer, Some((SessionRole::WhipPublish, _))) {
+                client
+                    .select_whep_layer(&resource, Some("l"))
+                    .await
+                    .unwrap();
+                client.select_whep_layer(&resource, None).await.unwrap();
+            }
+            resource.close().await;
+        }
+    };
+    let receive = async {
+        let reply = format!(
+            "HTTP/1.1 201 Created\r\nLocation: /owned\r\nWHEP-Resource-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        // Both WHEP offer modes use the proof. A WHIP response cannot install one.
+        for (expected, authorized) in [
+            ("POST /whep ", false),
+            ("PATCH /owned ", true),
+            ("PATCH /owned/layer ", true),
+            ("DELETE /owned/layer ", true),
+            ("DELETE /owned ", true),
+            ("POST /whep ", false),
+            ("PATCH /owned/layer ", true),
+            ("DELETE /owned/layer ", true),
+            ("DELETE /owned ", true),
+            ("POST /whep ", false),
+            ("DELETE /owned ", false),
+        ] {
+            let (mut conn, req) = read_request(&listener).await;
+            assert!(req.starts_with(expected));
+            if authorized {
+                assert!(req.lines().any(|line| {
+                    line.eq_ignore_ascii_case(&format!("Authorization: Bearer {token}"))
+                }));
+            } else {
+                assert!(!req.to_lowercase().contains("authorization:"));
+            }
+            let response = if expected.starts_with("POST") {
+                reply.as_str()
+            } else {
+                NO_CONTENT
+            };
+            conn.write_all(response.as_bytes()).await.unwrap();
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(send, receive);
+    })
+    .await
+    .unwrap();
 }

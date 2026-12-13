@@ -24,6 +24,7 @@ pub(super) fn config() -> WebRtcServerConfig {
 
 pub(super) struct Services {
     pub port: u16,
+    pub center: stream_center::stream_center::StreamCenterHandle,
     pub tasks: ServiceTasks,
 }
 
@@ -65,10 +66,14 @@ pub(super) async fn start_authorized(
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let http = HttpServer::try_new(listener, sc_tx, Some(bus), auth)
+    let http = HttpServer::try_new(listener, sc_tx.clone(), Some(bus), auth)
         .unwrap()
         .with_observability(hub);
     let http = configure_http(http);
     tasks.start(|stop| http.run_until(stop));
-    Services { port, tasks }
+    Services {
+        port,
+        center: sc_tx,
+        tasks,
+    }
 }

@@ -127,6 +127,7 @@ pub struct ResourceIntent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManagementAction {
     ServerInfo,
+    MoqEndpoint,
     Overview,
     SystemCpu,
     ListStreams,
@@ -178,13 +179,20 @@ intent!(ManagementAction, Management);
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Subject {
     Anonymous,
-    Authenticated { issuer: Arc<str>, id: Arc<str> },
+    /// Digest of a random per-session proof. Only a matching live WHEP
+    /// resource can recognize this subject as its owner.
+    WhepResource([u8; 32]),
+    Authenticated {
+        issuer: Arc<str>,
+        id: Arc<str>,
+    },
     Internal(Arc<str>),
 }
 impl fmt::Debug for Subject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Anonymous => "Anonymous",
+            Self::WhepResource(_) => "WhepResource(..)",
             Self::Authenticated { .. } => "Authenticated(..)",
             Self::Internal(_) => "Internal(..)",
         })

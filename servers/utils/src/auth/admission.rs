@@ -5,20 +5,34 @@ use super::{
     ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
     RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine, Subject, policy::earliest,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
 #[derive(Debug)]
-struct Anonymous;
-impl Authenticator for Anonymous {
+struct PublicViewer;
+impl Authenticator for PublicViewer {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
-            if request.credential != &AuthCredential::None {
-                return Err(AuthError::unauthorized("unexpected credential"));
-            }
+            let subject = match (request.meta.protocol, request.credential) {
+                (_, AuthCredential::None) => Subject::Anonymous,
+                (AuthProtocol::WebRtcResource, AuthCredential::Bearer(token)) => {
+                    let mut secret = [0u8; 32];
+                    if token.len() != 43
+                        || URL_SAFE_NO_PAD.decode_slice(token, &mut secret) != Ok(secret.len())
+                    {
+                        return Err(AuthError::unauthorized("invalid resource proof"));
+                    }
+                    // SessionRoutes checks this digest against the owner of the
+                    // addressed session, including during concurrent DELETEs.
+                    Subject::WhepResource(Sha256::digest(secret).into())
+                }
+                _ => return Err(AuthError::unauthorized("unexpected credential")),
+            };
             Ok(Identity {
-                subject: Subject::Anonymous,
+                subject,
                 expires_at: None,
             })
         })
@@ -55,11 +69,18 @@ impl AccessPolicy for LocalDevelopment {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Custom,
+    LocalDevelopment,
+    PublicPlayback,
+}
+
 #[derive(Debug, Clone)]
 pub struct AdmissionService {
     authenticator: Arc<dyn Authenticator>,
     policy: Arc<dyn AccessPolicy>,
-    local_only: bool,
+    mode: Mode,
     requests: Arc<Semaphore>,
     close: Arc<Semaphore>,
 }
@@ -68,19 +89,19 @@ impl AdmissionService {
         Self {
             authenticator,
             policy,
-            local_only: false,
+            mode: Mode::Custom,
             requests: Arc::new(Semaphore::new(128)),
             close: Arc::new(Semaphore::new(16)),
         }
     }
     pub fn local_development() -> Self {
         Self {
-            local_only: true,
+            mode: Mode::LocalDevelopment,
             ..Self::new(Arc::new(LocalDevelopment), Arc::new(LocalDevelopment))
         }
     }
     pub fn check_listener(&self, ip: std::net::IpAddr) -> std::io::Result<()> {
-        if self.local_only && !ip.to_canonical().is_loopback() {
+        if self.mode == Mode::LocalDevelopment && !ip.to_canonical().is_loopback() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "local development requires a loopback listener",
@@ -92,10 +113,30 @@ impl AdmissionService {
         if streams.is_empty() {
             return Err(AuthError::forbidden("empty allowlist"));
         }
-        Ok(Self::new(
-            Arc::new(Anonymous),
-            Arc::new(PublicPlayback(streams)),
-        ))
+        Ok(Self {
+            mode: Mode::PublicPlayback,
+            ..Self::new(Arc::new(PublicViewer), Arc::new(PublicPlayback(streams)))
+        })
+    }
+
+    /// Bind a fresh owner after the anonymous play decision. The raw proof
+    /// travels only in the private creation response. The stored digest has
+    /// the lifetime of this session and inherits the original grant deadline.
+    pub fn bind_whep_resource(
+        &self,
+        request: &mut AuthorizedRequest<PlayIntent>,
+    ) -> Option<String> {
+        if self.mode != Mode::PublicPlayback
+            || request.meta.protocol != AuthProtocol::Whep
+            || !Arc::ptr_eq(&self.policy, &request.policy)
+            || request.grant.subject != Subject::Anonymous
+            || request.grant.is_expired()
+        {
+            return None;
+        }
+        let secret = rand::random::<[u8; 32]>();
+        request.grant.subject = Subject::WhepResource(Sha256::digest(secret).into());
+        Some(URL_SAFE_NO_PAD.encode(secret))
     }
     fn evaluate(
         policy: &dyn AccessPolicy,
@@ -124,7 +165,8 @@ impl AdmissionService {
                 || !matches!(
                     action,
                     Action::Management(
-                        ListStreams
+                        MoqEndpoint
+                            | ListStreams
                             | ListSessions
                             | ReadStream(_)
                             | ReadSession(_)

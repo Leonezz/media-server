@@ -23,7 +23,7 @@ use super::{
 #[tracing::instrument(target = "yams.span", name = "whep.offer", skip_all)]
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
-    Whep(authorization): Whep,
+    Whep(mut authorization): Whep,
     req: Request,
 ) -> HttpServerResult<Response> {
     let offer_sdp = read_offer(req).await?;
@@ -33,6 +33,7 @@ pub(crate) async fn serve(
     } else {
         ctx.auth.ice_disclosure(&authorization).ok()
     };
+    let proof = ctx.auth.bind_whep_resource(&mut authorization);
     let req = WhepPlayRequest {
         authorization,
         offer_sdp,
@@ -62,6 +63,12 @@ pub(crate) async fn serve(
             &[]
         },
     )?;
+    if let Some(proof) = proof {
+        let mut value =
+            HeaderValue::from_str(&proof).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        value.set_sensitive(true);
+        http.headers_mut().insert("whep-resource-token", value);
+    }
     if response.has_simulcast
         && let Ok(val) = HeaderValue::from_str(&format!(
             "</webrtc/v1/resource/{}/layer>; rel=\"urn:ietf:params:whep:ext:core:layer\"",

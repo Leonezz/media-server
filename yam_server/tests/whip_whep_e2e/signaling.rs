@@ -444,3 +444,164 @@ a=msid:- mic-solo\r\n";
     assert!(fallback_offer.contains("a=msid:live-plain_cam audio-1\r\n"));
     services.tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn public_whep_control_is_bound_to_the_issued_resource_and_ends_with_it() {
+    use server_utils::auth::{AdmissionService, PlayIntent};
+    use stream_center::{events::PublishRequest, stream_source::PublishProtocol};
+    let stream = stream_types::StreamIdentifier::new("live".into(), "public".into()).unwrap();
+    let auth = AdmissionService::public_playback(vec![PlayIntent {
+        stream: stream.clone(),
+        options: Default::default(),
+    }])
+    .unwrap();
+    let services = services::start_authorized(
+        observability::ObservabilityHub::noop(),
+        services::config(),
+        auth,
+        |http| http,
+    )
+    .await;
+    let mut source = PublishRequest::new(PublishProtocol::WebRTC, stream);
+    source.track_ids.announced_audio_codec = Some(codec_common::audio::AudioCodecCommon::OPUS);
+    source.track_ids.announced_video_codec = Some(codec_common::video::VideoCodecCommon::AVC);
+    source.track_ids.complete = true;
+    let publication = services.center.publish(source).await.unwrap();
+    let port = services.port;
+    let open = |offer: &'static str| async move {
+        let (status, head, sdp) = send_http_request(
+            port,
+            "POST",
+            "/webrtc/v1/whep/live/public",
+            Some("application/sdp"),
+            offer,
+        )
+        .await;
+        assert_eq!(status, 201);
+        let location = extract_header(&head, "location").unwrap();
+        let token = extract_header(&head, "whep-resource-token").unwrap();
+        assert!(
+            extract_header(&head, "access-control-expose-headers")
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("whep-resource-token")
+        );
+        assert!(!location.contains(&token));
+        assert!(
+            extract_header(&head, "cache-control")
+                .unwrap()
+                .contains("no-store")
+        );
+        (
+            location,
+            format!("Bearer {token}"),
+            extract_header(&head, "etag").unwrap(),
+            sdp,
+        )
+    };
+    let (first, proof, etag, _) = open(SAMPLE_OFFER).await;
+    let (second, other, version, offer) = open("").await;
+    assert_ne!(first, second);
+    assert!(proof != other);
+    answer_public_whep(port, &second, &other, &version, &offer).await;
+    let mime = Some("application/trickle-ice-sdpfrag");
+    let fragment = "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\na=candidate:1 1 udp 2130706431 127.0.0.1 54321 typ host\r\n";
+    let headers = [("Authorization", proof.as_str())];
+    for (token, expected) in [
+        (other.as_str(), 403),
+        ("Bearer bad", 401),
+        (proof.as_str(), 204),
+    ] {
+        assert_eq!(
+            send_http_request_with_headers(
+                port,
+                "PATCH",
+                &first,
+                mime,
+                &[("Authorization", token)],
+                fragment
+            )
+            .await
+            .0,
+            expected
+        );
+    }
+    let restart = "a=ice-ufrag:newRemUfrag\r\na=ice-pwd:newRemPassword123456789012\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\r\n";
+    assert_eq!(
+        send_http_request_with_headers(
+            port,
+            "PATCH",
+            &first,
+            mime,
+            &[headers[0], ("If-Match", &etag)],
+            restart
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        send_http_request(port, "DELETE", &first, None, "").await.0,
+        403
+    );
+    assert_eq!(
+        send_http_request_with_headers(port, "DELETE", &second, None, &headers, "")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        send_http_request_with_headers(port, "DELETE", &first, None, &headers, "")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send_http_request_with_headers(port, "DELETE", &first, None, &headers, "")
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        send_http_request_with_headers(
+            port,
+            "DELETE",
+            &second,
+            None,
+            &[("Authorization", &other)],
+            ""
+        )
+        .await
+        .0,
+        200
+    );
+    publication.close().await.unwrap();
+    services.tasks.shutdown().await;
+}
+
+async fn answer_public_whep(port: u16, path: &str, proof: &str, etag: &str, offer: &str) {
+    use webrtc_server::{
+        cert::WebRtcCertificate,
+        negotiate::{WhepClientAnswerParams, negotiate_whep_server_offer_as_client},
+    };
+    let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+        server_offer_sdp: offer,
+        local_ufrag: "playerUfrag",
+        local_pwd: "playerPassword123456789012",
+        cert_fingerprint: &WebRtcCertificate::generate().unwrap().sha256_fingerprint,
+        local_candidates: &[],
+        want_audio: true,
+        want_video: true,
+    })
+    .unwrap();
+    let (status, _, _) = send_http_request_with_headers(
+        port,
+        "PATCH",
+        path,
+        Some("application/sdp"),
+        &[("Authorization", proof), ("If-Match", etag)],
+        &answer.local_sdp,
+    )
+    .await;
+    assert_eq!(status, 204);
+}

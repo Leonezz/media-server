@@ -199,6 +199,11 @@ impl HttpServer {
                     .options(routes::observability::cors_preflight),
             )
             .route(
+                "/rest/v1/moq-endpoint",
+                get(routes::observability::serve_moq_endpoint)
+                    .options(routes::observability::cors_preflight),
+            )
+            .route(
                 "/rest/v1/overview",
                 get(routes::observability::serve_overview)
                     .options(routes::observability::cors_preflight),
@@ -393,7 +398,7 @@ async fn media_response(
         );
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static("Location, ETag, Link, WWW-Authenticate"),
+            HeaderValue::from_static("Location, ETag, Link, WWW-Authenticate, WHEP-Resource-Token"),
         );
     } else {
         routes::observability::apply_obs_cors(resp.headers_mut());

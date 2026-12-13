@@ -1,3 +1,4 @@
+import type { MoqEndpointInfo } from '@/types/common';
 import { readEventPages } from './event-feed.ts';
 import type {
   CpuProfileReport,
@@ -103,6 +104,10 @@ export class YamsApiClient {
 
   private async getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
     return (await this.request(url, signal)).json() as Promise<T>;
+  }
+
+  fetchMoqEndpoint(signal?: AbortSignal): Promise<MoqEndpointInfo> {
+    return this.getJson<MoqEndpointInfo>(this.baseUrl + '/rest/v1/moq-endpoint', signal);
   }
 
   fetchServerInfo(signal?: AbortSignal): Promise<ServerProtocolsInfo> {
