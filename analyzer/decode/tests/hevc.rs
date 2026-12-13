@@ -1,3 +1,4 @@
+use analyzer_core::prediction::{CandidateOrigin, Decision, TemporalScale, Weight, Weighting};
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat};
 use analyzer_decode::{
     BlockRect, DecodeState, HevcDeblock, HevcFilters, HevcSao, HybridVideoDecoder, MotionVector,
@@ -18,6 +19,15 @@ const POCS: [u8; 10] = [0, 4, 2, 1, 3, 8, 6, 5, 7, 9];
 // U=V=128. Y=64 except in [8,56)² where Y=20+((x/8)*21+(y/8)*39)%190
 // with integer division. Only the middle frame shifts right by 4 and down by 2.
 const TRANSLATION: &[u8] = include_bytes!("translation.h265");
+
+// Same base pattern, three pictures, QP 24, pools=none:frame-threads=1:
+// info=0:keyint=16:scenecut=0:bframes=0:ctu=32:ref=2:no-sao=1:no-deblock=1.
+// i adds 20*i to luma with weightp=1. SPLIT moves down 2*i while alternating
+// right/left by 4*i in 4-row bands, weightp=0:rect=1:amp=1:rd=5:early-skip=0.
+const WEIGHTED: &[u8] = include_bytes!("weighted.h265");
+const SPLIT: &[u8] = include_bytes!("split.h265");
+// Translation (4*i, 2*i) with bframes=1:b-adapt=0:b-pyramid=0:weightb=1:weightp=0.
+const TEMPORAL: &[u8] = include_bytes!("tmvp.h265");
 
 fn stream(bytes: &'static [u8]) -> (AnalysisSession, Vec<FrameId>) {
     let source = ByteSource::from_bytes("sample.h265", Bytes::from_static(bytes));
@@ -247,6 +257,12 @@ fn enhanced_flv_seeks_use_the_active_config_and_normalize_high_depth_planes() {
         assert_eq!(frame.v_plane, vec![v; width as usize * 16]);
         let sample = frame.probe_pixel(width - 1, 63).unwrap();
         assert_eq!((sample.luma_y, sample.chroma_u, sample.chroma_v), (y, u, v));
+        let trace = HybridVideoDecoder::new()
+            .trace_prediction(&session, FrameId(index), &frame, (width - 1, 63), || false)
+            .unwrap();
+        assert!(matches!(trace.unit.decision, Decision::Intra { .. }));
+        let area = trace.visible_partition();
+        assert_eq!((area.x + area.width, area.y + area.height), (width, 64));
     }
 }
 
@@ -270,10 +286,16 @@ fn absent_references_and_truncated_slices_never_reuse_an_earlier_picture() {
                 .is_some_and(|p| p.missing_slot_count() > 0)
         })
         .unwrap();
-    assert!(matches!(
-        decoder.decode_frame(&incomplete, b.id),
-        DecodeState::Undecodable { .. }
-    ));
+    let DecodeState::Undecodable { missing_prereq, .. } = decoder.decode_frame(&incomplete, b.id)
+    else {
+        panic!("a missing prediction reference must prevent decoding");
+    };
+    // A previously decoded picture cannot supply a missing slot on replay.
+    let good = decoder.decode_frame(&session, ids[2]);
+    let error = decoder
+        .trace_prediction(&incomplete, b.id, good.frame().unwrap(), (1, 2), || false)
+        .unwrap_err();
+    assert_eq!(error, missing_prereq);
 
     let first_slice = session.picture_references(ids[1]).unwrap().slices[0].sub_unit_id;
     let end = session.sub_unit(first_slice).unwrap().byte_range.start + 3;
@@ -303,6 +325,232 @@ fn complete_first_slice_is_not_a_complete_picture() {
         missing_prereq.contains("Missing CTU at raster address 3"),
         "{missing_prereq}"
     );
+}
+
+#[test]
+fn trace_asymmetric_prediction_distinguishes_the_two_units_in_one_cu() {
+    let (session, ids) = stream(SPLIT);
+    let state = HybridVideoDecoder::new().decode_frame(&session, ids[1]);
+    let frame = state.frame().unwrap();
+    let mut replay = HybridVideoDecoder::new();
+    let first = replay
+        .trace_prediction(&session, ids[1], frame, (10, 11), || false)
+        .unwrap();
+    let second = replay
+        .trace_prediction(&session, ids[1], frame, (10, 12), || false)
+        .unwrap();
+    assert_eq!(first.block.unit, second.block.unit);
+    assert_eq!(first.unit.partition, "2N×nD");
+    assert_eq!((first.unit.index, second.unit.index), (0, 1));
+    assert_eq!((first.unit.rect.height, second.unit.rect.height), (12, 4));
+    assert_eq!(second.unit.rect.y, 12);
+    let Decision::Amvp([Some(p), None]) = second.unit.decision else {
+        panic!("AMVP")
+    };
+    assert_eq!(
+        p.candidates,
+        [
+            (CandidateOrigin::Spatial("B1"), [-16, -8]),
+            (CandidateOrigin::Zero, [0, 0])
+        ]
+    );
+    assert_eq!(p.selected, 1);
+    assert_eq!(p.difference, [16, 0]);
+}
+
+#[test]
+fn trace_temporal_merge_records_selected_and_unused_scaled_candidates() {
+    let (session, ids) = stream(TEMPORAL);
+    let state = HybridVideoDecoder::new().decode_frame(&session, ids[2]);
+    let frame = state.frame().unwrap();
+    let mut replay = HybridVideoDecoder::new();
+    for point in [(0, 0), (32, 32)] {
+        let unit = replay
+            .trace_prediction(&session, ids[2], frame, point, || false)
+            .unwrap()
+            .unit;
+        let Decision::Merge {
+            candidates,
+            selected,
+            ..
+        } = unit.decision
+        else {
+            panic!("merge")
+        };
+        let temporal = candidates
+            .iter()
+            .position(|c| c.origin == CandidateOrigin::Temporal)
+            .unwrap();
+        assert_eq!(temporal == selected, point == (0, 0));
+        assert_eq!(unit.collocated.len(), 2);
+        for (list, sign) in [(0, 1), (1, -1)] {
+            let c = unit.collocated[list];
+            assert_eq!((c.list, c.index), (1, 0));
+            assert_eq!(
+                c.motion,
+                Some((
+                    0,
+                    MotionVector {
+                        dx: -32,
+                        dy: -16,
+                        ref_idx: 0
+                    }
+                ))
+            );
+            assert_eq!(
+                c.scaling,
+                Some(TemporalScale {
+                    td: 2,
+                    tb: sign,
+                    factor: 128 * sign
+                })
+            );
+            let mv = candidates[temporal].motion[list].unwrap();
+            assert_eq!(c.predictor, Some((list, [mv.dx, mv.dy])));
+        }
+        assert_eq!(unit.motion[1].is_some(), point == (0, 0));
+    }
+}
+
+#[test]
+fn trace_explicit_weight_matches_the_luma_change_in_a_skipped_unit() {
+    let (session, ids) = stream(WEIGHTED);
+    let mut primary = HybridVideoDecoder::new();
+    let reference = primary.decode_frame(&session, ids[0]);
+    let state = primary.decode_frame(&session, ids[1]);
+    let frame = state.frame().unwrap();
+    let trace = HybridVideoDecoder::new()
+        .trace_prediction(&session, ids[1], frame, (32, 32), || false)
+        .unwrap();
+    assert_eq!(trace.block.mode, Prediction::Skip);
+    let Weighting::Explicit([Some([y, cb, cr]), None]) = trace.unit.weighting else {
+        panic!("explicit L0")
+    };
+    assert_eq!(
+        y,
+        Weight {
+            weight: 1,
+            offset: 20,
+            log2_denom: 0
+        }
+    );
+    assert_eq!((cb.offset, cr.offset), (0, 0));
+    let index = 32 * 64 + 32;
+    assert_eq!(
+        frame.y_plane[index],
+        reference.frame().unwrap().y_plane[index] + 20
+    );
+}
+
+#[test]
+fn trace_translation_preserves_amvp_merge_slots_and_intra_mode_after_seeks() {
+    let (session, ids) = stream(TRANSLATION);
+    let mut primary = HybridVideoDecoder::new();
+    let mut replay = HybridVideoDecoder::new();
+    for (i, point) in [
+        (0, (0, 0)),
+        (1, (0, 0)),
+        (1, (32, 32)),
+        (2, (32, 32)),
+        (0, (23, 19)),
+    ] {
+        let state = primary.decode_frame(&session, ids[i]);
+        let frame = state.frame().unwrap();
+        let trace = replay
+            .trace_prediction(&session, ids[i], frame, point, || false)
+            .unwrap();
+        assert_eq!(trace.visible, point);
+        assert_eq!(trace.unit.motion, trace.block.motion);
+        match (i, point, trace.unit.decision) {
+            (
+                0,
+                _,
+                Decision::Intra {
+                    mode,
+                    most_probable,
+                    ..
+                },
+            ) => {
+                assert_eq!(most_probable.len(), 3);
+                assert_eq!(
+                    Some(mode),
+                    frame
+                        .hevc_blocks()
+                        .unwrap()
+                        .at(point.0, point.1)
+                        .unwrap()
+                        .intra_mode
+                );
+            }
+            (1, (0, 0), Decision::Amvp([Some(mvp), None])) => {
+                assert_eq!(mvp.candidates[mvp.selected].1, [0, 0]);
+                assert_eq!(mvp.difference, [-16, -8]);
+            }
+            (
+                1 | 2,
+                (32, 32),
+                Decision::Merge {
+                    selected,
+                    candidates,
+                    ..
+                },
+            ) => {
+                assert_eq!(trace.block.mode, Prediction::Skip);
+                assert_eq!(candidates[selected].motion, trace.unit.motion);
+                assert_eq!(trace.unit.motion[0].unwrap().ref_idx as usize, i - 1);
+                assert!((1..=5).contains(&candidates.len()));
+            }
+            other => panic!("unexpected prediction {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn trace_open_gop_follows_the_selected_segment_and_rejects_inconsistent_replay() {
+    let (session, ids) = stream(OPEN_GOP);
+    let mut primary = HybridVideoDecoder::new();
+    let mut replay = HybridVideoDecoder::new();
+    for &id in &ids {
+        let state = primary.decode_frame(&session, id);
+        let frame = state.frame().unwrap();
+        for (index, point) in [(0, (1, 2)), (1, (93, 61))] {
+            let trace = replay
+                .trace_prediction(&session, id, frame, point, || false)
+                .unwrap();
+            assert_eq!(
+                trace.slice,
+                session.picture_references(id).unwrap().slices[index].sub_unit_id
+            );
+            assert_eq!(trace.unit.motion, trace.block.motion);
+        }
+    }
+    let mut image = primary
+        .decode_frame(&session, ids[6])
+        .frame()
+        .unwrap()
+        .clone();
+    assert!(
+        replay
+            .trace_prediction(&session, ids[6], &image, (0, 0), || true)
+            .is_err()
+    );
+    assert!(
+        replay
+            .trace_prediction(&session, ids[6], &image, (94, 61), || false)
+            .is_err()
+    );
+    image.y_plane[0] ^= 1;
+    assert!(
+        replay
+            .trace_prediction(&session, ids[6], &image, (0, 0), || false)
+            .unwrap_err()
+            .contains("disagrees")
+    );
+    image.y_plane[0] ^= 1;
+    let recovered = replay
+        .trace_prediction(&session, ids[6], &image, (0, 0), || false)
+        .unwrap();
+    assert!(recovered.unit.motion.iter().all(Option::is_some));
 }
 
 #[test]

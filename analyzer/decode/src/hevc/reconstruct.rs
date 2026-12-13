@@ -68,6 +68,7 @@ impl Reconstructor {
         &mut self,
         unit: AccessUnit<'_>,
         output: Output,
+        mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
     ) -> rusty_h265::Result<Option<Preview>> {
         let mut cur = begin_picture(&unit)?;
@@ -81,7 +82,10 @@ impl Reconstructor {
                 l0: self.resolve(l0, &unit.rps, &cur)?,
                 l1: self.resolve(l1, &unit.rps, &cur)?,
             };
-            decode_segment(&mut cur, segment, refs, &mut next_ts)?;
+            let selected = capture
+                .as_deref_mut()
+                .filter(|p| p.slice == cur.headers.len());
+            decode_segment(&mut cur, segment, refs, &mut next_ts, selected)?;
         }
         if next_ts != cur.tiles.ts_to_rs.len() {
             return Err(Error::invalid(format!(
@@ -266,6 +270,7 @@ fn decode_segment(
     segment: &CodedSegment,
     refs: RefLists,
     next_ts: &mut usize,
+    capture: Option<&mut crate::prediction::Capture>,
 ) -> rusty_h265::Result<()> {
     let nal = header(segment)?;
     let rbsp = unescape(&segment.nal[2..]);
@@ -314,7 +319,10 @@ fn decode_segment(
         slice_addr_rs: cur.slice_addr_rs,
         slice_idx: cur.headers.len() as u16,
     };
-    if cur.sps.range_extension || cur.pps.range_extension {
+    let range = cur.sps.range_extension || cur.pps.range_extension;
+    if let Some(capture) = capture {
+        super::trace::decode(inputs, range, capture)?;
+    } else if range {
         SliceDecoder::<true>::new(inputs)?.decode()?;
     } else {
         SliceDecoder::<false>::new(inputs)?.decode()?;

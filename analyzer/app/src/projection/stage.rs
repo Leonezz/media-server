@@ -651,7 +651,7 @@ pub fn project_video_block(
     })
 }
 
-fn avc_direction(mode: u8) -> Option<&'static str> {
+pub(super) fn avc_direction(mode: u8) -> Option<&'static str> {
     [
         "Vertical",
         "Horizontal",
@@ -1311,6 +1311,7 @@ mod block_tests {
         };
         block.motion = [Some(mv), Some(mv)];
         let picture = PictureReferences {
+            dpb: Default::default(),
             poc: 2,
             details: PictureDetails::Avc {
                 frame_num: 3,

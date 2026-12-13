@@ -191,6 +191,18 @@ mod tests {
                 }
             );
             map.assert_prediction_grid(width, height);
+            // A trace takes visible coordinates, but the coding decisions
+            // and the prediction partition are in the uncropped picture.
+            for (u, v) in [(0, 0), (width - 1, height - 1)] {
+                let trace = HybridVideoDecoder::new()
+                    .trace_prediction(&session, id, frame, (u, v), || false)
+                    .unwrap();
+                assert_eq!(trace.coded, (x + u, y + v));
+                let part = trace.visible_partition();
+                assert!((part.x..part.x + part.width).contains(&u));
+                assert!((part.y..part.y + part.height).contains(&v));
+                assert!(part.x + part.width <= width && part.y + part.height <= height);
+            }
         }
     }
 }

@@ -6,7 +6,7 @@ mod reverse;
 use analyzer_app::{
     AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceSlot, ReferenceUsage, SessionState,
 };
-use analyzer_core::{EntityAnchor, FrameId};
+use analyzer_core::{DpbAction, EntityAnchor, FrameId};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, PathBuilder,
     StatefulInteractiveElement as _, Styled, assets::IconName, canvas, div, point,
@@ -467,6 +467,47 @@ fn lane(nodes: Vec<AnyElement>, empty: &'static str) -> impl IntoElement {
         .children(nodes)
 }
 
+fn reference_buffer(
+    services: &AppServices,
+    tab: &SessionState,
+    graph: &ReferenceGraph<'_>,
+) -> impl IntoElement {
+    let dpb = &graph.picture.dpb;
+    let heading = format!(
+        "Reference DPB  {} → {}  ·  {}",
+        dpb.before.len(),
+        dpb.after.len(),
+        dpb.marking
+    );
+    let chips = dpb.changes().map(|change| {
+        let id = change.entry.frame;
+        let (action, color) = match change.kind {
+            DpbAction::Added => ("Added", colors::audio_emerald()),
+            DpbAction::Released => ("Released", colors::warn_amber()),
+            DpbAction::Retained => ("Retained", colors::text_secondary()),
+            DpbAction::Remarked(_) => ("Changed marking", colors::config_cyan()),
+        };
+        let button = Button::new(("dpb-frame", id.0 as usize))
+            .xsmall()
+            .outline()
+            .label(change.to_string())
+            .text_color(color)
+            .tooltip(format!("{action} · {}", location(tab, id)));
+        jump(services, button, EntityAnchor::Frame(id))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(colors::border())
+        .child(div().id("reference-dpb").child(heading).tooltip(|w, cx| {
+            Tooltip::new("Decoded picture buffer before and after reference marking. + added, − released, ST short term, LT long term. AVC shows FrameNum or LongTermFrameIdx. Retention alone does not establish use.").build(w, cx)
+        }))
+        .child(div().flex().flex_wrap().gap_1().children(chips))
+}
+
 pub(super) fn render_graph(
     services: &AppServices,
     tab: &SessionState,
@@ -648,7 +689,8 @@ pub(super) fn render_graph(
                     "Left percentages cover the selected slice. Right percentages cover each later picture. A sample can use both lists."
                 } else {
                     "Scan GOPs to measure direct users. Lock a pixel in Picture first to estimate overlap with its cell."
-                })),
+                }))
+                .child(reference_buffer(services, tab, graph)),
         );
     let engine = services.engine.clone();
     let mut shell = StageShell::new(body)

@@ -1,4 +1,7 @@
+mod prediction;
 mod scan;
+
+pub(crate) use prediction::PredictionView;
 
 use std::{
     cell::OnceCell,
@@ -114,6 +117,7 @@ pub struct EngineStore {
     reference_decode: DecodeQueue,
     reference: Option<ReferencePair>,
     scan: scan::ScanState,
+    prediction: Option<PredictionView>,
     caches: HashMap<SessionId, SessionCache>,
     thumbnail_job: Option<(SessionId, Arc<AtomicBool>)>,
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
@@ -131,6 +135,7 @@ impl EngineStore {
             reference_decode: DecodeQueue::default(),
             reference: None,
             scan: Default::default(),
+            prediction: None,
             caches: HashMap::new(),
             thumbnail_job: None,
             live_handles: HashMap::new(),
@@ -475,6 +480,7 @@ impl EngineStore {
             self.engine.active_tab(),
             self.engine.secondary_tab().is_some(),
         );
+        self.reconcile_prediction();
         if let Some(pair) = &self.reference
             && !pair.current(self.active_tab(), self.active_channel_view())
         {

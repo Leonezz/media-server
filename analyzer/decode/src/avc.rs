@@ -2,6 +2,7 @@
 
 mod blocks;
 mod reconstruct;
+mod trace;
 
 use analyzer_core::{
     AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame,
@@ -39,6 +40,7 @@ impl AvcDecoder {
         session: &AnalysisSession,
         target: &MediaFrame,
         inspect_blocks: bool,
+        mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<DecodedVideoFrame, String> {
         let key = session
@@ -108,7 +110,14 @@ impl AvcDecoder {
                 }
                 let blocks = replay.inspection.as_mut().map(|state| {
                     let inspector = state.as_mut().map_err(|err| err.clone())?;
-                    let result = inspect_picture(inspector, session, id, image, selected);
+                    let result = inspect_picture(
+                        inspector,
+                        session,
+                        id,
+                        image,
+                        selected,
+                        capture.as_deref_mut().filter(|_| selected),
+                    );
                     if let Err(reason) = &result
                         && session
                             .picture_references(id)
@@ -187,6 +196,7 @@ fn inspect_picture(
     id: FrameId,
     decoded: Option<&impl YUVSource>,
     selected: bool,
+    capture: Option<&mut crate::prediction::Capture>,
 ) -> Result<Option<AvcBlockMap>, String> {
     let picture = session.picture_references(id).ok_or_else(|| {
         session
@@ -236,6 +246,7 @@ fn inspect_picture(
             },
             preview,
             selected,
+            capture,
         )
         .map_err(|error| format!("AVC frame #{} · {error}", id.0))
 }

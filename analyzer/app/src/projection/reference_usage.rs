@@ -308,6 +308,7 @@ mod tests {
 
     fn picture() -> PictureReferences {
         PictureReferences {
+            dpb: Default::default(),
             poc: 2,
             details: PictureDetails::Avc {
                 frame_num: 1,

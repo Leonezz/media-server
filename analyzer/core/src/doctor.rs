@@ -506,6 +506,7 @@ mod tests {
             .find(|f| f.kind == FrameKind::VideoDelta)
             .unwrap();
         let picture = PictureReferences {
+            dpb: Default::default(),
             poc: 4,
             details: PictureDetails::Avc {
                 frame_num: 2,

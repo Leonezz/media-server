@@ -2,7 +2,8 @@ pub mod builder;
 mod index;
 pub use builder::{SessionBuilder, SessionOrigin, SourceId};
 pub use index::references::{
-    HevcReference, PictureDetails, PictureReferences, SliceKind, SliceReferences,
+    DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition, HevcReference,
+    PictureDetails, PictureReferences, SliceKind, SliceReferences,
 };
 pub use index::{FrameTime, SourceSpan};
 pub mod demo;
@@ -15,6 +16,7 @@ pub mod ingest;
 pub mod inspect;
 pub mod lineage;
 pub mod model;
+pub mod prediction;
 pub mod schema;
 mod snapshot;
 pub mod source;

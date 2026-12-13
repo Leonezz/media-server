@@ -1,0 +1,292 @@
+//! A trace owns one decision. Intermediate replay pictures, thumbnails and
+//! normal seeks never enter the instrumented entropy readers.
+
+use analyzer_core::{
+    AnalysisSession, FrameId,
+    model::{BlockDetails, BlockRect, MotionVector, Prediction, VideoBlock},
+    prediction::{AvcMethod, Decision, PredictionTrace, PredictionUnit},
+};
+
+use crate::{DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap};
+
+pub(crate) struct Capture {
+    pub point: (u32, u32),
+    pub slice: usize,
+    pub unit: Option<PredictionUnit>,
+    duplicate: bool,
+}
+
+pub(crate) fn rect(x: usize, y: usize, width: usize, height: usize) -> BlockRect {
+    BlockRect {
+        x: x as u32,
+        y: y as u32,
+        width: width as u32,
+        height: height as u32,
+    }
+}
+
+impl Capture {
+    pub fn contains(&self, area: BlockRect) -> bool {
+        self.point.0.wrapping_sub(area.x) < area.width
+            && self.point.1.wrapping_sub(area.y) < area.height
+    }
+
+    pub fn record(&mut self, unit: PredictionUnit) {
+        if self.contains(unit.rect) && self.unit.replace(unit).is_some() {
+            self.duplicate = true;
+        }
+    }
+
+    pub fn intra(
+        &mut self,
+        area: BlockRect,
+        index: usize,
+        partition: &'static str,
+        decision: Decision,
+    ) {
+        self.record(PredictionUnit {
+            rect: area,
+            partition,
+            index,
+            sub_index: None,
+            decision,
+            motion: [None; 2],
+            weighting: Default::default(),
+            collocated: Vec::new(),
+        });
+    }
+}
+
+fn matches_cell(unit: &PredictionUnit, block: VideoBlock) -> bool {
+    if block.motion != unit.motion {
+        return false;
+    }
+    // Some backend maps omit intra direction or cannot distinguish PCM
+    // from intra. Check only values retained by the ordinary decode.
+    match &unit.decision {
+        Decision::Intra { mode, .. } => {
+            let indexed = match block.details {
+                BlockDetails::Avc { sample, .. } => sample.and_then(|s| s.intra_mode),
+                BlockDetails::Hevc { intra_mode, .. } => intra_mode,
+            };
+            block.mode == Prediction::Intra && indexed.is_none_or(|m| m == *mode)
+        }
+        Decision::Pcm => matches!(block.mode, Prediction::Pcm | Prediction::Intra),
+        Decision::Avc {
+            kind: AvcMethod::Inter,
+            ..
+        }
+        | Decision::Amvp(_) => block.mode == Prediction::Inter,
+        Decision::Avc {
+            kind: AvcMethod::Skip { .. },
+            ..
+        } => block.mode == Prediction::Skip,
+        Decision::Avc { .. } => matches!(block.mode, Prediction::Direct | Prediction::Skip),
+        Decision::Merge { .. } => matches!(block.mode, Prediction::Inter | Prediction::Skip),
+    }
+}
+
+// Verify the whole outlined partition, including the partial cells at a
+// conformance window. A wrong split can still match the one clicked vector.
+fn matches_partition(map: &VideoBlockMap, unit: &PredictionUnit, block: VideoBlock) -> bool {
+    let area = unit.rect;
+    let valid = |start: u32, length: u32| {
+        start.is_multiple_of(4)
+            && length.is_multiple_of(4)
+            && length > 0
+            && start % block.unit_size + length <= block.unit_size
+    };
+    if !valid(area.x, area.width) || !valid(area.y, area.height) {
+        return false;
+    }
+    let crop = map.picture_geometry().crop;
+    let cells = |start: u32, length: u32, offset: u32, extent: u32| {
+        (start.max(offset) / 4..(start + length).min(offset + extent).div_ceil(4))
+            .map(move |i| (4 * i).saturating_sub(offset))
+    };
+    cells(area.y, area.height, crop.y, crop.height).all(|y| {
+        cells(area.x, area.width, crop.x, crop.width).all(|x| {
+            map.at(x, y).is_some_and(|other| {
+                other.slice_index == block.slice_index
+                    && other.unit == block.unit
+                    && matches_cell(unit, other)
+            })
+        })
+    })
+}
+
+// Check candidate selection and signed quarter-sample arithmetic independently
+// of the final motion field written by the reconstruction backend.
+fn consistent(unit: &PredictionUnit) -> bool {
+    fn add(v: [i16; 2], d: [i32; 2]) -> [i16; 2] {
+        std::array::from_fn(|i| v[i].wrapping_add(d[i] as i16))
+    }
+    let vectors = unit
+        .motion
+        .map(|m| m.map(|MotionVector { dx, dy, .. }| [dx, dy]));
+    match &unit.decision {
+        Decision::Intra {
+            selected,
+            mode,
+            most_probable,
+        } => vectors == [None; 2] && selected.is_none_or(|i| most_probable.get(i) == Some(mode)),
+        Decision::Pcm => vectors == [None; 2],
+        Decision::Merge {
+            candidates,
+            selected,
+            suppressed_l1,
+        } => {
+            let Some(chosen) = candidates.get(*selected) else {
+                return false;
+            };
+            let mut mv = chosen.motion;
+            if *suppressed_l1 {
+                if unit.rect.width + unit.rect.height != 12 || mv.contains(&None) {
+                    return false;
+                }
+                mv[1] = None;
+            }
+            mv == unit.motion
+        }
+        Decision::Amvp(lists) => (0..2).all(|i| match (lists[i], vectors[i]) {
+            (None, None) => true,
+            (Some(p), Some(mv)) => p.candidates.get(p.selected).is_some_and(|&(_, v)| {
+                add(v, p.difference) == mv && (!p.inferred_zero || p.difference == [0, 0])
+            }),
+            _ => false,
+        }),
+        Decision::Avc { kind, lists } => (0..2).all(|i| {
+            let Some(mv) = vectors[i] else {
+                return lists[i].is_none();
+            };
+            match kind {
+                AvcMethod::TemporalDirect => lists[i].is_none(),
+                AvcMethod::SpatialDirect {
+                    zero_fallback: true,
+                    ..
+                }
+                | AvcMethod::Skip { forced_zero: true } => mv == [0; 2],
+                AvcMethod::SpatialDirect { col_zero: true, .. }
+                    if unit.motion[i].is_some_and(|m| m.ref_idx == 0) =>
+                {
+                    mv == [0; 2]
+                }
+                _ => lists[i].as_ref().is_some_and(|p| {
+                    p.difference.is_some() == (*kind == AvcMethod::Inter)
+                        && add(p.predictor, p.difference.unwrap_or_default().map(i32::from)) == mv
+                }),
+            }
+        }),
+    }
+}
+
+impl HybridVideoDecoder {
+    /// Replay a locked visible luma sample on an auxiliary cursor. Never
+    /// publish partial decisions, even if a late failure leaves pixels intact.
+    pub fn trace_prediction(
+        &mut self,
+        session: &AnalysisSession,
+        frame: FrameId,
+        expected: &DecodedVideoFrame,
+        visible: (u32, u32),
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<PredictionTrace, String> {
+        let indexed = session.frame(frame).ok_or("Missing selected picture")?;
+        if indexed.is_corrupted || indexed.is_error_propagated {
+            return Err("Prediction trace unavailable for damaged pictures".into());
+        }
+        let map = expected.blocks.as_ref().ok_or("No verified block map")?;
+        let block = map
+            .at(visible.0, visible.1)
+            .ok_or("Sample outside the visible picture")?;
+        let picture = session
+            .picture_references(frame)
+            .ok_or("Missing reference index")?;
+        let slice = picture
+            .slices
+            .get(block.slice_index)
+            .ok_or("Missing prediction slice")?;
+        let crop = map.picture_geometry().crop;
+        let coded = (visible.0 + crop.x, visible.1 + crop.y);
+        let mut capture = Capture {
+            point: coded,
+            slice: block.slice_index,
+            unit: None,
+            duplicate: false,
+        };
+        let replay = self.decode(session, frame, true, Some(&mut capture), &mut cancelled);
+        if cancelled() {
+            return Err("Prediction replay cancelled".into());
+        }
+        let replay = match replay {
+            DecodeState::Ready(f) => f,
+            DecodeState::CorruptedBestEffort { reason, .. } => return Err(reason),
+            DecodeState::Undecodable { missing_prereq, .. } => return Err(missing_prereq),
+        };
+        if let Some(error) = replay.block_error {
+            return Err(error);
+        }
+        if replay != *expected {
+            return Err(
+                "Prediction replay disagrees with the displayed picture or block map".into(),
+            );
+        }
+        let unit = capture
+            .unit
+            .ok_or("Decoder did not expose this prediction unit")?;
+        if capture.duplicate || !consistent(&unit) || !matches_partition(map, &unit, block) {
+            return Err("Prediction decisions disagree with the decoded motion field".into());
+        }
+        for input in &unit.collocated {
+            if slice
+                .lists
+                .get(input.list)
+                .and_then(|slots| slots.get(input.index))
+                .is_none_or(Option::is_none)
+            {
+                return Err("Missing collocated reference slot".into());
+            }
+        }
+        for (list, mv) in unit.motion.iter().enumerate() {
+            if let Some(mv) = mv
+                && !matches!(slice.lists[list].get(mv.ref_idx as usize), Some(Some(_)))
+            {
+                return Err("Missing selected reference slot".into());
+            }
+        }
+        Ok(PredictionTrace {
+            frame,
+            slice: slice.sub_unit_id,
+            visible,
+            coded,
+            block,
+            unit,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use analyzer_core::{ByteSource, InputFormat};
+
+    use super::*;
+    use crate::VideoDecoder;
+
+    #[test]
+    fn a_correct_vector_at_the_probe_cannot_validate_an_oversized_partition() {
+        let bytes = include_bytes!("../tests/split.h265");
+        let source = ByteSource::from_bytes("split.h265", bytes.as_slice().into());
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let id = FrameId(4);
+        let state = HybridVideoDecoder::new().decode_frame(&session, id);
+        let frame = state.frame().unwrap();
+        let mut trace = HybridVideoDecoder::new()
+            .trace_prediction(&session, id, frame, (10, 12), || false)
+            .unwrap();
+        let map = frame.blocks.as_ref().unwrap();
+        // The lower 16×4 uses a different vector from the upper 16×12.
+        trace.unit.rect = trace.block.unit;
+        assert!(matches_cell(&trace.unit, trace.block));
+        assert!(!matches_partition(map, &trace.unit, trace.block));
+    }
+}

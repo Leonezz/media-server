@@ -1,0 +1,180 @@
+//! Selected-slice observer over the pinned rusty_h265 traversal. All storage
+//! belongs to this call. Only the requested PU emits candidates and weights.
+
+use analyzer_core::{
+    model::{BlockRect, MotionVector},
+    prediction::{
+        Amvp, CandidateOrigin, Collocated, Decision, MergeCandidate, PredictionUnit, Weight,
+        Weighting,
+    },
+};
+use rusty_h265::{
+    ctu::{PartMode, SliceInputs},
+    slice::SliceHeader,
+};
+
+use crate::prediction::Capture;
+
+// Keep imported decoder code close to its upstream formatting for updates.
+#[allow(clippy::collapsible_if, clippy::needless_range_loop, clippy::too_many_arguments)]
+#[rustfmt::skip]
+#[path = "../../vendor/rusty_h265/ctu.rs"]
+mod ctu;
+#[rustfmt::skip]
+#[path = "../../vendor/rusty_h265/filters.rs"]
+mod filters;
+#[rustfmt::skip]
+#[path = "../../vendor/rusty_h265/mcscratch.rs"]
+mod mcscratch;
+
+pub(super) fn decode(
+    inputs: SliceInputs<'_>,
+    range: bool,
+    capture: &mut Capture,
+) -> rusty_h265::Result<()> {
+    let probe = Probe {
+        capture,
+        active: false,
+        merge: None,
+        amvp: [None; 2],
+        temporal: Vec::new(),
+    };
+    if range {
+        ctu::SliceDecoder::<true>::new(inputs, probe)?.decode()
+    } else {
+        ctu::SliceDecoder::<false>::new(inputs, probe)?.decode()
+    }
+}
+
+struct Probe<'a> {
+    capture: &'a mut Capture,
+    active: bool,
+    merge: Option<Decision>,
+    amvp: [Option<Amvp>; 2],
+    temporal: Vec<Collocated>,
+}
+
+fn partition(mode: PartMode) -> &'static str {
+    use PartMode::*;
+    match mode {
+        Part2Nx2N => "2N×2N",
+        Part2NxN => "2N×N",
+        PartNx2N => "N×2N",
+        PartNxN => "N×N",
+        Part2NxnU => "2N×nU",
+        Part2NxnD => "2N×nD",
+        PartnLx2N => "nL×2N",
+        PartnRx2N => "nR×2N",
+    }
+}
+
+fn weights(sh: &SliceHeader, motion: [Option<MotionVector>; 2]) -> Weighting {
+    let Some(table) = &sh.pred_weight else {
+        return Weighting::Default;
+    };
+    Weighting::Explicit(std::array::from_fn(|list| {
+        let index = motion[list]?.ref_idx as usize;
+        let entry = [&table.l0, &table.l1][list].get(index)?;
+        let chroma = |i: usize| Weight {
+            weight: entry.chroma_weight[i],
+            offset: entry.chroma_offset[i],
+            log2_denom: table.chroma_log2_weight_denom as u8,
+        };
+        Some([
+            Weight {
+                weight: entry.luma_weight,
+                offset: entry.luma_offset,
+                log2_denom: table.luma_log2_weight_denom as u8,
+            },
+            chroma(0),
+            chroma(1),
+        ])
+    }))
+}
+
+impl Probe<'_> {
+    fn intra(
+        &mut self,
+        area: BlockRect,
+        part: usize,
+        shape: PartMode,
+        mode: u8,
+        candidates: [u8; 3],
+        selected: Option<usize>,
+    ) {
+        if self.capture.contains(area) {
+            self.capture.intra(
+                area,
+                part,
+                partition(shape),
+                Decision::Intra {
+                    mode,
+                    most_probable: candidates.to_vec(),
+                    selected,
+                },
+            );
+        }
+    }
+
+    fn begin(&mut self, area: BlockRect) {
+        self.active = self.capture.contains(area);
+    }
+
+    fn finish(
+        &mut self,
+        area: BlockRect,
+        part: usize,
+        shape: PartMode,
+        pu: ctu::PuMv,
+        sh: &SliceHeader,
+    ) {
+        if !self.active {
+            return;
+        }
+        let motion = vectors(pu);
+        let decision = self.merge.take().unwrap_or(Decision::Amvp(self.amvp));
+        self.capture.record(PredictionUnit {
+            rect: area,
+            partition: partition(shape),
+            index: part,
+            sub_index: None,
+            decision,
+            motion,
+            weighting: weights(sh, motion),
+            collocated: std::mem::take(&mut self.temporal),
+        });
+    }
+
+    fn merge(
+        &mut self,
+        selected: usize,
+        candidates: &[ctu::PuMv],
+        origins: &[CandidateOrigin],
+        suppressed_l1: bool,
+    ) {
+        if self.active {
+            self.merge = Some(Decision::Merge {
+                selected,
+                candidates: candidates
+                    .iter()
+                    .zip(origins)
+                    .map(|(&c, &origin)| MergeCandidate {
+                        origin,
+                        motion: vectors(c),
+                    })
+                    .collect(),
+                suppressed_l1,
+            });
+        }
+    }
+}
+
+fn vectors(pu: ctu::PuMv) -> [Option<MotionVector>; 2] {
+    std::array::from_fn(|list| {
+        (pu.flags & (1 << list) != 0).then(|| MotionVector {
+            dx: pu.mv[list][0] as i16,
+            dy: pu.mv[list][1] as i16,
+            ref_idx: pu.ref_idx[list] as u8,
+        })
+    })
+}

@@ -3,6 +3,7 @@
 
 mod blocks;
 mod reconstruct;
+mod trace;
 
 use analyzer_core::{
     AnalysisSession, CodecKind, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
@@ -41,6 +42,7 @@ impl HevcDecoder {
         session: &AnalysisSession,
         target: &MediaFrame,
         inspect_blocks: bool,
+        mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<DecodedVideoFrame, String> {
         let picture = session.picture_references(target.id).ok_or_else(|| {
@@ -135,7 +137,12 @@ impl HevcDecoder {
             };
             let decoded = replay
                 .decoder
-                .decode(unit, output, &mut cancelled)
+                .decode(
+                    unit,
+                    output,
+                    capture.as_deref_mut().filter(|_| id == target.id),
+                    &mut cancelled,
+                )
                 .map_err(|e| format!("HEVC frame #{}: {e}", id.0))?;
             if let Some(preview) = decoded {
                 replay.last = Some(id);

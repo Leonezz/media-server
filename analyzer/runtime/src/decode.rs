@@ -7,7 +7,7 @@ use std::{
 };
 
 use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
-use analyzer_core::{AnalysisSession, FrameId, SourceId};
+use analyzer_core::{AnalysisSession, FrameId, SourceId, prediction::PredictionTrace};
 use analyzer_decode::{
     AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder, SessionAudioDecoder,
     YuvHistogram,
@@ -41,6 +41,29 @@ pub struct DecodedPicture {
     pub histogram: Option<Arc<YuvHistogram>>,
     /// Shared with the decoded planes across channel changes and verified appends.
     pub reference_usage: Option<Arc<ReferenceUsage>>,
+}
+
+impl DecodedPicture {
+    /// Run on a background executor. A single-location replay shares the
+    /// displayed planes for verification, never the foreground decoder cursor.
+    pub fn trace_prediction(
+        &self,
+        session: &AnalysisSession,
+        point: (u32, u32),
+        cancelled: impl Fn() -> bool,
+    ) -> Result<PredictionTrace, String> {
+        if self.source != session.source_id
+            || (session.revision != self.revision && !session.extends_revision(self.revision))
+        {
+            return Err("The source changed after this picture was decoded".into());
+        }
+        let id = self.decoded_for.frame_id;
+        let DecodeState::Ready(frame) = &*self.state else {
+            return Err("Prediction requires an undamaged picture".into());
+        };
+        crate::reference_scan::replay_picture(session, id).map_err(|s| s.label().to_string())?;
+        HybridVideoDecoder::new().trace_prediction(session, id, frame, point, cancelled)
+    }
 }
 
 pub struct RenderedPicture {
@@ -473,6 +496,94 @@ mod tests {
         queue.enqueue(key, Arc::new(session), None);
         let done = queue.next_job(key.session_id).unwrap().run();
         finish_video(&mut queue, done).picture
+    }
+
+    #[test]
+    fn prediction_replay_checks_source_and_cancellation_and_keeps_the_primary_cursor() {
+        let bytes = include_bytes!("../../decode/tests/translation.h265");
+        let session = || {
+            let source = ByteSource::from_bytes("test.h265", bytes.as_slice().into());
+            AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap()
+        };
+        let input = Arc::new(session());
+        let mut primary = DecodeQueue::default();
+        let key = DecodeKey {
+            session_id: SessionId(1),
+            frame_id: FrameId(4),
+            decode_gen: DecodeGen(1),
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        primary.enqueue(key, input.clone(), None);
+        let done = primary.next_job(key.session_id).unwrap().run();
+        let picture = finish_video(&mut primary, done).picture;
+        let point = (32, 32);
+        assert!(
+            picture
+                .trace_prediction(&session(), point, || false)
+                .is_err()
+        );
+        assert!(picture.trace_prediction(&input, point, || true).is_err());
+        let trace = picture.trace_prediction(&input, point, || false).unwrap();
+        assert_eq!(trace.frame, key.frame_id);
+        assert_eq!(trace.unit.motion[0].unwrap().dx, -16);
+        let report = analyzer_app::project_prediction(&input, &trace).unwrap();
+        assert_eq!(report.title, "HEVC · Skip · Merge");
+        let Some(analyzer_app::DecisionLink::Pair(slot, target)) =
+            report.motion.unwrap().rows[0].link
+        else {
+            panic!("the selected vector should open a pair")
+        };
+        assert_eq!(
+            slot,
+            ReferenceSlot {
+                slice: 0,
+                list: 0,
+                index: 0
+            }
+        );
+        assert_eq!(target, FrameId(3));
+        let merge = &report.groups[0].rows;
+        assert_eq!(merge.iter().filter(|row| row.selected).count(), 1);
+        assert!(merge.iter().all(|row| row.link.is_none()));
+        assert!(!merge.iter().any(|row| row.label == "MVD"));
+        let mut wrong_owner = trace;
+        wrong_owner.block.slice_index += 1;
+        assert!(analyzer_app::project_prediction(&input, &wrong_owner).is_none());
+        assert!(primary.idle.contains_key(&key.session_id));
+    }
+
+    #[test]
+    fn unused_temporal_inputs_can_open_their_owner_but_cannot_be_paired() {
+        use analyzer_app::{DecisionLink, project_prediction};
+        use analyzer_decode::VideoDecoder;
+
+        let bytes = include_bytes!("../../decode/tests/tmvp.h265");
+        let source = ByteSource::from_bytes("tmvp.h265", bytes.as_slice().into());
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let current = FrameId(5);
+        let state = HybridVideoDecoder::new().decode_frame(&session, current);
+        let frame = state.frame().unwrap();
+        let trace = HybridVideoDecoder::new()
+            .trace_prediction(&session, current, frame, (32, 32), || false)
+            .unwrap();
+        let report = project_prediction(&session, &trace).unwrap();
+        let motion = report.motion.unwrap();
+        assert_eq!(motion.rows.len(), 1);
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 0,
+        };
+        assert_eq!(
+            motion.rows[0].link,
+            Some(DecisionLink::Pair(slot, FrameId(3)))
+        );
+        let sources: Vec<_> = report
+            .groups
+            .iter()
+            .flat_map(|group| group.rows.iter().filter_map(|r| r.link))
+            .collect();
+        assert_eq!(sources, [DecisionLink::Collocated(FrameId(4)); 2]);
     }
 
     #[test]

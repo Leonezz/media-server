@@ -154,6 +154,7 @@ impl Reconstructor {
         unit: AccessUnit<'_>,
         preview: Preview<'_>,
         capture_map: bool,
+        capture: Option<&mut crate::prediction::Capture>,
     ) -> ReconstructionResult<Option<AvcBlockMap>> {
         let nal = NalUnit::parse(unit.nal)?;
         let ParsedSlice {
@@ -183,6 +184,7 @@ impl Reconstructor {
             u8::MAX,
         );
         state.cur_poc = poc;
+        let mut probe = capture.map(super::trace::Probe::new);
         if pps.entropy_coding_mode_flag {
             while !reader.is_byte_aligned() {
                 if !reader.read_bit("cabac_alignment_one_bit")? {
@@ -195,29 +197,63 @@ impl Reconstructor {
                 sh.cabac_init_idc,
                 sh.slice_qp_y,
             )?;
-            decode_cabac_slice(
-                &mut decoder,
-                &sps,
-                &pps,
-                &sh,
-                &self.dpb,
-                &l0,
-                &l1,
-                &mut frame,
-                &mut state,
-            )?;
+            if let Some(probe) = probe.as_mut() {
+                super::trace::cabac_mb::decode_cabac_slice(
+                    &mut decoder,
+                    &sps,
+                    &pps,
+                    &sh,
+                    &self.dpb,
+                    &l0,
+                    &l1,
+                    &mut frame,
+                    &mut super::trace::mb::PictureState {
+                        inner: &mut state,
+                        probe,
+                    },
+                )?;
+            } else {
+                decode_cabac_slice(
+                    &mut decoder,
+                    &sps,
+                    &pps,
+                    &sh,
+                    &self.dpb,
+                    &l0,
+                    &l1,
+                    &mut frame,
+                    &mut state,
+                )?;
+            }
         } else {
-            decode_cavlc_slice(
-                &mut reader,
-                &sps,
-                &pps,
-                &sh,
-                &self.dpb,
-                &l0,
-                &l1,
-                &mut frame,
-                &mut state,
-            )?;
+            if let Some(probe) = probe.as_mut() {
+                super::trace::mb::decode_cavlc_slice(
+                    &mut reader,
+                    &sps,
+                    &pps,
+                    &sh,
+                    &self.dpb,
+                    &l0,
+                    &l1,
+                    &mut frame,
+                    &mut super::trace::mb::PictureState {
+                        inner: &mut state,
+                        probe,
+                    },
+                )?;
+            } else {
+                decode_cavlc_slice(
+                    &mut reader,
+                    &sps,
+                    &pps,
+                    &sh,
+                    &self.dpb,
+                    &l0,
+                    &l1,
+                    &mut frame,
+                    &mut state,
+                )?;
+            }
             if reader.more_rbsp_data() || !reader.read_bit("rbsp_stop_one_bit")? {
                 return Err(Invalid("invalid CAVLC slice ending"));
             }
@@ -246,6 +282,9 @@ impl Reconstructor {
                 slots,
                 &unit.lists[0],
             )?;
+        }
+        if let Some(probe) = probe {
+            probe.finish(&sh, &pps, &state, &self.dpb, [&l0, &l1]);
         }
         deblock_picture(&mut frame, &state, &pps, &sh);
         let crop = BlockRect {
@@ -474,7 +513,7 @@ mod tests {
             strides: [64, 32, 32],
         };
         let error = Reconstructor::default()
-            .decode(partial, preview, false)
+            .decode(partial, preview, false, None)
             .unwrap_err();
         assert!(
             error
@@ -514,7 +553,7 @@ mod tests {
                 strides: [64, 32, 32],
                 planes: [&[16; 64 * 46], &[128; 32 * 23], &chroma],
             };
-            let result = decoder.decode(input(), preview, false);
+            let result = decoder.decode(input(), preview, false, None);
             if mismatch {
                 assert!(
                     result

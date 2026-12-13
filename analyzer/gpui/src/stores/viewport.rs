@@ -451,6 +451,24 @@ pub(crate) struct VideoGeometry {
 }
 
 impl VideoGeometry {
+    /// Center the visible coding unit in the prediction detail without
+    /// moving the primary picture or changing its zoom.
+    pub(crate) fn fit_block(viewport: Bounds<Pixels>, dims: (u32, u32), block: BlockRect) -> Self {
+        let scale = (f32::from(viewport.size.width) / block.width as f32)
+            .min(f32::from(viewport.size.height) / block.height as f32)
+            * 0.8;
+        let edge = |n| px(n as f32 * scale);
+        let offset = point(
+            edge(block.x) + edge(block.width) / 2.,
+            edge(block.y) + edge(block.height) / 2.,
+        );
+        Self {
+            bounds: Bounds::new(viewport.center() - offset, size(edge(dims.0), edge(dims.1))),
+            scale,
+            dims,
+        }
+    }
+
     /// Block edges and pixel centers share the same snapped image origin.
     pub fn block_bounds(&self, rect: BlockRect) -> Bounds<Pixels> {
         let edge = |n| px(n as f32 * self.scale);
@@ -507,6 +525,31 @@ mod tests {
             dpr,
         );
         view
+    }
+
+    #[test]
+    fn prediction_detail_centers_the_visible_unit_and_keeps_an_edge_sample_in_view() {
+        let viewport = Bounds::new(point(px(20.), px(80.)), size(px(144.), px(100.)));
+        let parent = BlockRect {
+            x: 48,
+            y: 32,
+            width: 14,
+            height: 14,
+        };
+        let geometry = VideoGeometry::fit_block(viewport, (62, 46), parent);
+        let coding = geometry.block_bounds(parent);
+        assert!((f32::from(coding.center().x - viewport.center().x)).abs() < 0.001);
+        assert!((f32::from(coding.center().y - viewport.center().y)).abs() < 0.001);
+        let sample = geometry.pixel_center((61, 45)).unwrap();
+        assert!(viewport.contains(&sample));
+        let partition = geometry.block_bounds(BlockRect {
+            x: 56,
+            y: 40,
+            width: 6,
+            height: 6,
+        });
+        assert!(partition.contains(&sample));
+        assert!(!partition.contains(&geometry.pixel_center((55, 40)).unwrap()));
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod errors;
 pub mod frame;
 mod hevc;
 mod opus;
+mod prediction;
 mod spectrum;
 pub mod traits;
 mod video;

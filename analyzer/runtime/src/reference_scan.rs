@@ -248,7 +248,7 @@ fn candidates(session: &AnalysisSession, id: FrameId) -> ScanFrame {
 
 /// Validate the worst-case cold seek even when the preceding request is
 /// expected to leave a reusable decoder cursor.
-fn replay_picture(
+pub(crate) fn replay_picture(
     session: &AnalysisSession,
     id: FrameId,
 ) -> Result<&PictureReferences, ScanStatus> {

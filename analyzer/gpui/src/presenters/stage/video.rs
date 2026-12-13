@@ -1,5 +1,6 @@
 mod blocks;
 mod paired;
+mod prediction;
 mod references;
 
 use analyzer_app::AppCommand;
@@ -133,6 +134,9 @@ fn render_video_stage(
     let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return div().into_any_element();
     };
+    if let Some(view) = store.active_prediction() {
+        return prediction::render(services, view, contributions, cx);
+    }
     let graph = project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack);
     let usage = store.active_reference_usage();
     if let Some(graph) = &graph
@@ -620,6 +624,11 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
         None
     };
     let locked = vp.video.locked.is_some();
+    let trace_point = vp.video.locked.filter(|_| {
+        store.engine.secondary_tab().is_none()
+            && matches!(store.active_decode_state(), Some(DecodeState::Ready(frame)) if frame.blocks.is_some())
+    });
+    let engine = services.engine.clone();
     let vp_unlock = services.viewport.clone();
     let vp_center = services.viewport.clone();
 
@@ -689,6 +698,21 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                             .child(
                                 "Hover to sample · Click to lock · Scroll to zoom · Drag to pan",
                             ),
+                    )
+                })
+                .when_some(trace_point, |el, point| {
+                    el.child(
+                        Button::new("trace-prediction")
+                            .label("Trace prediction")
+                            .tooltip(
+                                "Replay the locked partition and inspect the decoder's choices",
+                            )
+                            .xsmall()
+                            .outline()
+                            .disabled(store.prediction_busy())
+                            .on_click(move |_, _, cx| {
+                                engine.update(cx, |store, cx| store.start_prediction(point, cx));
+                            }),
                     )
                 })
                 .when(locked && vp.video.can_pan(), |el| {

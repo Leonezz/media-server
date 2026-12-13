@@ -22,7 +22,7 @@ impl HybridVideoDecoder {
         frame_id: FrameId,
         cancelled: impl FnMut() -> bool,
     ) -> DecodeState {
-        self.decode(session, frame_id, true, cancelled)
+        self.decode(session, frame_id, true, None, cancelled)
     }
 
     /// Thumbnails share the reconstruction path but never need a block map.
@@ -32,14 +32,15 @@ impl HybridVideoDecoder {
         frame_id: FrameId,
         cancelled: impl FnMut() -> bool,
     ) -> DecodeState {
-        self.decode(session, frame_id, false, cancelled)
+        self.decode(session, frame_id, false, None, cancelled)
     }
 
-    fn decode(
+    pub(crate) fn decode(
         &mut self,
         session: &AnalysisSession,
         frame_id: FrameId,
         inspect_blocks: bool,
+        capture: Option<&mut crate::prediction::Capture>,
         cancelled: impl FnMut() -> bool,
     ) -> DecodeState {
         let Some(frame) = session.frame(frame_id) else {
@@ -76,9 +77,11 @@ impl HybridVideoDecoder {
         }
 
         let decoded = if frame.codec == CodecKind::Hevc {
-            self.hevc.decode(session, frame, inspect_blocks, cancelled)
+            self.hevc
+                .decode(session, frame, inspect_blocks, capture, cancelled)
         } else {
-            self.avc.decode(session, frame, inspect_blocks, cancelled)
+            self.avc
+                .decode(session, frame, inspect_blocks, capture, cancelled)
         };
         match decoded {
             Ok(pixels) if frame.is_corrupted || frame.is_error_propagated => {

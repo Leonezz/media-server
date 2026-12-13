@@ -1,3 +1,4 @@
+use analyzer_core::prediction::{AvcMethod, AvcRule, Decision, TemporalScale, Weight, Weighting};
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat, SliceKind};
 use analyzer_decode::{
     AvcLuma, BlockDetails, BlockRect, DecodeState, DecodedVideoFrame, HybridVideoDecoder,
@@ -16,6 +17,15 @@ const CABAC: &[u8] = include_bytes!("avc_cabac.h264");
 // The P picture shifts right by 4 and down by 2. Append an independent IDR
 // with slices=2 and Y=80 on the first 32 rows, Y=160 on the remaining rows.
 const CAVLC: &[u8] = include_bytes!("avc_cavlc.h264");
+
+// Three 64×64 pictures with the same IDR pattern as CAVLC. Use the x264
+// settings above with cabac=1:bframes=0:weightp=1:partitions=all.
+// Frame i adds 20*i to Y, or translates down by 2*i and alternates
+// right/left by 4*i in 8-row bands (pattern evaluated at the source point).
+const WEIGHTED: &[u8] = include_bytes!("weighted.h264");
+const SPLIT: &[u8] = include_bytes!("split.h264");
+// Translation (4*i, 2*i) with the CABAC settings, direct=temporal:weightb=1.
+const TEMPORAL: &[u8] = include_bytes!("tmvp.h264");
 
 fn stream(bytes: &'static [u8]) -> (AnalysisSession, [FrameId; 3]) {
     let source = ByteSource::from_bytes("sample.h264", Bytes::from_static(bytes));
@@ -36,6 +46,231 @@ fn ready(state: DecodeState) -> DecodedVideoFrame {
         DecodeState::Ready(frame) => frame,
         DecodeState::CorruptedBestEffort { reason, .. } => panic!("{reason}"),
         DecodeState::Undecodable { missing_prereq, .. } => panic!("{missing_prereq}"),
+    }
+}
+
+#[test]
+fn trace_cabac_records_the_selected_sub_partition_and_predictor_rule() {
+    let (session, [_, first, second]) = stream(SPLIT);
+    let mut primary = HybridVideoDecoder::new();
+    let mut replay = HybridVideoDecoder::new();
+    for (id, dims, sub, rule, difference) in [
+        (first, (16, 8), None, AvcRule::Directional(1), [-32, 0]),
+        (second, (8, 4), Some(0), AvcRule::Median, [-64, -8]),
+    ] {
+        let image = ready(primary.decode_frame(&session, id));
+        let trace = replay
+            .trace_prediction(&session, id, &image, (32, 32), || false)
+            .unwrap();
+        let unit = trace.unit;
+        assert_eq!((unit.rect.width, unit.rect.height), dims);
+        assert_eq!((unit.index, unit.sub_index), (0, sub));
+        let Decision::Avc {
+            kind: AvcMethod::Inter,
+            lists: [Some(p), None],
+        } = unit.decision
+        else {
+            panic!("expected an explicit partition")
+        };
+        // The two paths arrive at the same predictor by different rules.
+        assert_eq!(p.rule, rule);
+        assert_eq!(p.predictor, [16, -8]);
+        assert_eq!(p.difference, Some(difference));
+    }
+}
+
+#[test]
+fn trace_temporal_direct_uses_collocated_motion_and_implicit_bi_weights() {
+    let (session, [_, _, id]) = stream(TEMPORAL);
+    let image = ready(HybridVideoDecoder::new().decode_frame(&session, id));
+    let mut replay = HybridVideoDecoder::new();
+    let unit = replay
+        .trace_prediction(&session, id, &image, (32, 32), || false)
+        .unwrap()
+        .unit;
+    assert!(matches!(
+        unit.decision,
+        Decision::Avc {
+            kind: AvcMethod::TemporalDirect,
+            lists: [None, None]
+        }
+    ));
+    let [col] = unit.collocated.as_slice() else {
+        panic!("one collocated block")
+    };
+    assert_eq!(
+        col.motion,
+        Some((
+            0,
+            MotionVector {
+                dx: -32,
+                dy: -16,
+                ref_idx: 0
+            }
+        ))
+    );
+    assert_eq!(
+        col.scaling,
+        Some(TemporalScale {
+            td: 4,
+            tb: 2,
+            factor: 128
+        })
+    );
+    assert_eq!(
+        unit.motion.map(|m| m.map(|m| [m.dx, m.dy])),
+        [Some([-16, -8]), Some([16, 8])]
+    );
+    assert_eq!(unit.weighting, Weighting::Implicit([32, 32]));
+    let explicit = replay
+        .trace_prediction(&session, id, &image, (0, 0), || false)
+        .unwrap()
+        .unit;
+    assert!(matches!(
+        explicit.decision,
+        Decision::Avc {
+            kind: AvcMethod::Inter,
+            lists: [None, Some(_)]
+        }
+    ));
+    assert!(explicit.collocated.is_empty());
+    assert_eq!(explicit.weighting, Weighting::Default);
+}
+
+#[test]
+fn trace_explicit_weight_survives_zero_displacement_skip() {
+    let (session, [idr, p, _]) = stream(WEIGHTED);
+    let mut primary = HybridVideoDecoder::new();
+    let reference = ready(primary.decode_frame(&session, idr));
+    let image = ready(primary.decode_frame(&session, p));
+    let unit = HybridVideoDecoder::new()
+        .trace_prediction(&session, p, &image, (32, 32), || false)
+        .unwrap()
+        .unit;
+    assert!(matches!(
+        unit.decision,
+        Decision::Avc {
+            kind: AvcMethod::Skip { forced_zero: true },
+            ..
+        }
+    ));
+    let Weighting::Explicit([Some([y, cb, cr]), None]) = unit.weighting else {
+        panic!("explicit L0")
+    };
+    assert_eq!(
+        y,
+        Weight {
+            weight: 1,
+            offset: 20,
+            log2_denom: 0
+        }
+    );
+    assert_eq!((cb.offset, cr.offset), (0, 0));
+    let index = 32 * 64 + 32;
+    assert_eq!(image.y_plane[index], reference.y_plane[index] + 20);
+}
+
+#[test]
+fn trace_keeps_coded_differences_distinct_from_skip_with_identical_motion() {
+    let (session, [idr, p, multi]) = stream(CAVLC);
+    let mut primary = HybridVideoDecoder::new();
+    let mut replay = HybridVideoDecoder::new();
+    let image = ready(primary.decode_frame(&session, idr));
+    let intra = replay
+        .trace_prediction(&session, idr, &image, (31, 30), || false)
+        .unwrap();
+    assert!(matches!(intra.unit.decision, Decision::Intra { .. }));
+    let image = ready(primary.decode_frame(&session, p));
+    let first = replay
+        .trace_prediction(&session, p, &image, (0, 0), || false)
+        .unwrap();
+    let skip = replay
+        .trace_prediction(&session, p, &image, (32, 32), || false)
+        .unwrap();
+    assert_eq!(first.unit.motion, skip.unit.motion);
+    let Decision::Avc {
+        kind: AvcMethod::Inter,
+        lists: [Some(a), None],
+    } = first.unit.decision
+    else {
+        panic!("expected a coded partition")
+    };
+    assert_eq!(a.difference, Some([-16, -8]));
+    assert_eq!(a.predictor, [0, 0]);
+    assert_eq!(a.rule, AvcRule::NoNeighbors);
+    assert_eq!(a.neighbors, [None; 3]);
+    let Decision::Avc {
+        kind: AvcMethod::Skip { forced_zero: false },
+        lists: [Some(b), None],
+    } = skip.unit.decision
+    else {
+        panic!("expected a skipped partition")
+    };
+    assert_eq!(b.difference, None);
+    assert_eq!(b.predictor, [-16, -8]);
+    assert_eq!(b.neighbors[0].unwrap().position, (28, 32));
+    let image = ready(primary.decode_frame(&session, multi));
+    assert!(
+        replay
+            .trace_prediction(&session, multi, &image, (32, 32), || false)
+            .is_err()
+    );
+}
+
+#[test]
+fn trace_cabac_b_skip_records_spatial_direct_and_only_observed_collocated_inputs() {
+    let (session, [idr, p, b]) = stream(CABAC);
+    let mut primary = HybridVideoDecoder::new();
+    let mut replay = HybridVideoDecoder::new();
+    for frame in [idr, p, b] {
+        let image = ready(primary.decode_frame(&session, frame));
+        let trace = replay
+            .trace_prediction(&session, frame, &image, (61, 45), || false)
+            .unwrap();
+        assert_eq!(trace.unit.rect.width, if frame == b { 8 } else { 16 });
+        if frame == b {
+            assert_eq!(
+                trace.visible_partition(),
+                BlockRect {
+                    x: 56,
+                    y: 40,
+                    width: 6,
+                    height: 6
+                }
+            );
+            assert_eq!(trace.block.mode, Prediction::Skip);
+            assert!(trace.unit.motion.iter().all(Option::is_some));
+            assert!(matches!(
+                trace.unit.decision,
+                Decision::Avc {
+                    kind: AvcMethod::SpatialDirect {
+                        zero_fallback: false,
+                        ..
+                    },
+                    ..
+                }
+            ));
+            assert_eq!(trace.unit.collocated.len(), 1);
+            let col = trace.unit.collocated[0];
+            assert_eq!((col.list, col.index), (1, 0));
+            assert_eq!(col.motion, None);
+            let top = replay
+                .trace_prediction(&session, frame, &image, (0, 0), || false)
+                .unwrap();
+            assert!(top.unit.collocated.is_empty());
+            assert!(matches!(
+                top.unit.decision,
+                Decision::Avc {
+                    kind: AvcMethod::SpatialDirect {
+                        zero_fallback: true,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(trace.unit.decision, Decision::Intra { .. }));
+        }
     }
 }
 
@@ -392,8 +627,15 @@ fn seek_and_step_replay_multiple_initial_and_mid_gop_parameter_sets() {
 #[test]
 fn damaged_target_never_advances_the_prediction_cursor() {
     let (mut session, [_, p, b]) = stream(CABAC);
+    let good = ready(HybridVideoDecoder::new().decode_frame(&session, p));
     session.frames[p.0 as usize].is_corrupted = true;
     let mut decoder = HybridVideoDecoder::new();
+    assert!(
+        decoder
+            .trace_prediction(&session, p, &good, (0, 0), || false)
+            .unwrap_err()
+            .contains("damaged")
+    );
     assert!(matches!(
         decoder.decode_frame(&session, p),
         DecodeState::CorruptedBestEffort { .. }
