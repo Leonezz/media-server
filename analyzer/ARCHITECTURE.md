@@ -280,17 +280,24 @@ keeps one target preview and skips histogram and coverage scans. Switching
 slots for the same target reuses that preview. A channel switch re-renders both
 panes. Fit uses each pane's bounds. Explicit zoom uses the same device scale
 on both sides and follows the projected point. Changing the main frame or tab,
-closing the pair or invalidating the source revision cancels auxiliary work.
+entering two-tab comparison, closing the pair or invalidating the source
+revision cancels auxiliary work and releases the paired preview.
 Late results must still match the main request, source history, target and channel.
 They never complete a pending main-frame decode.
 
 ### GOP scans and reverse queries
 
-Choose **Scan GOPs** in the reference graph to measure the current and next GOP
-on the selected track. The [runtime scan](runtime/src/reference_scan.rs) visits
+Choose **Scan GOPs** to measure the current GOP on the selected track. The
+scan can include the next GOP when references can cross its boundary.
+An independent DPB reset ends the window. The [runtime scan](runtime/src/reference_scan.rs) visits
 up to 128 pictures in decode order, prioritizing the anchor and later pictures.
 It bounds track searches and cold replay to 512 records. An independent decoder
 reuses its cursor and releases each preview and block map after aggregation.
+If a cold seek confirms a failed prerequisite, subsequent seeks from the
+same start skip that failure for the rest of this scan. A new random access
+point remains eligible. A failed target preview alone does not block later
+pictures. A ready picture with a complete, empty reference list needs no
+block map to establish that it has no references.
 Only per-picture status, sparse candidate edges, counts and direct users survive.
 
 The [reverse links](gpui/src/presenters/stage/video/references/reverse.rs) show
@@ -309,6 +316,8 @@ the current selection.
 The [timeline](gpui/src/panels/timeline_panel/reference_lane.rs) lets either
 row select a picture. [Display order](app/src/projection/stage.rs) uses a
 common media or RTP clock, or an explicitly marked POC estimate for raw video.
+The input must be in strictly increasing decode order. POC epochs follow
+codec resets, so a non-resetting CRA shares its epoch with leading pictures.
 Ambiguous ordering leaves only the decode row. In
 [open_gop.h265](decode/tests/open_gop.h265), six pictures list #4. Only #5,
 #7, #12 and #13 use it, with the last two across the GOP boundary.
@@ -347,8 +356,13 @@ An unselected candidate can still have a collocated input.
 The [projection](app/src/projection/prediction.rs) preserves candidate order,
 duplicate values and the actual selected index.
 
-The [runtime](runtime/src/decode.rs) starts an independent replay from the
-indexed random access point, bounded to 512 track records. The
+The [runtime](runtime/src/decode.rs) starts a cold replay from the
+indexed random access point, bounded to 512 track records. A successful
+probe retains the state just before the selected picture. Another lock on
+that picture replays only the target and verifies it again. AVC keeps the
+inspection decoder's reference state and compares against the displayed
+OpenH264 planes. HEVC records whether the cursor is before or after a picture
+so a later seek still decodes every required reference. The
 [store](gpui/src/stores/engine_store/prediction.rs) accepts one request at a
 time and discards results after a seek, tab change, close or source repair.
 Only the selected slice or segment takes the instrumented path. The
@@ -491,7 +505,10 @@ budget. It keeps the lock and the verified chain to that row. Continue up
 to three hops or choose a different branch from an earlier sample.
 **Back to results** restores the original graph and selection immediately.
 Only one previous result is retained. The JSON for a single path marks
-`focused` as true and labels unselected branches `deferred`.
+`focused` as true and labels unselected branches `deferred`. A focused path
+reserves one additional probe beyond the retained nodes. A read that cannot
+fit in the export stays at `byte_limit`, or `deferred` if even that label
+would exceed the byte budget.
 
 The [capture](decode/src/dependencies.rs) records logical inputs at native
 precision. The [graph](core/src/dependencies.rs) distinguishes four boundaries.
@@ -515,9 +532,12 @@ sample before and after an operation.
 
 The [runtime](runtime/src/dependencies.rs) starts with the lock and visits
 the rest of the region in raster order before expanding inputs breadth first.
+Each depth groups reads by target frame in first-use order. One verified
+preview and one replay cursor serve all samples in that group.
 Within a component it shares probes by frame, coded position and boundary,
 including the deblocking edge order. An upstream value must agree with the
-observed input before the graph links it. The workbench allows 24 probes
+observed input before the graph links it. A mismatched value or crop affects
+only the requesting edge. The workbench allows 24 probes
 including the lock, 128 KiB of compact JSON and 512 track records per cold
 seek. Depth, probe and byte limits leave explicit stops. Missing references,
 damaged pictures, unavailable decode stages and mismatched values have
