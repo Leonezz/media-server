@@ -83,6 +83,11 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline(always)]
+    fn u16_be_indexed(&mut self, _field: FieldSpec, _index: u32) -> WireCodecResult<u16> {
+        self.read_u16_be()
+    }
+
+    #[inline(always)]
     fn u16_le(&mut self, _field: FieldSpec) -> WireCodecResult<u16> {
         self.read_u16_le()
     }
@@ -133,6 +138,16 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline(always)]
+    fn i32_be(&mut self, _field: FieldSpec) -> WireCodecResult<i32> {
+        self.read_i32_be()
+    }
+
+    #[inline(always)]
+    fn i32_be_indexed(&mut self, _field: FieldSpec, _index: u32) -> WireCodecResult<i32> {
+        self.read_i32_be()
+    }
+
+    #[inline(always)]
     fn u32_le(&mut self, _field: FieldSpec) -> WireCodecResult<u32> {
         self.read_u32_le()
     }
@@ -148,8 +163,23 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline(always)]
+    fn u64_be_indexed(&mut self, _field: FieldSpec, _index: u32) -> WireCodecResult<u64> {
+        self.read_u64_be()
+    }
+
+    #[inline(always)]
+    fn i64_be(&mut self, _field: FieldSpec) -> WireCodecResult<i64> {
+        self.read_i64_be()
+    }
+
+    #[inline(always)]
     fn u64_le(&mut self, _field: FieldSpec) -> WireCodecResult<u64> {
         self.read_u64_le()
+    }
+
+    #[inline(always)]
+    fn f64_be(&mut self, _field: FieldSpec) -> WireCodecResult<f64> {
+        self.read_f64_be()
     }
 
     #[inline(always)]

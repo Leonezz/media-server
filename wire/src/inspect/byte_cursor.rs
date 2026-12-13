@@ -44,6 +44,7 @@ pub trait ByteCursor {
     fn u8_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u8>;
     fn i8(&mut self, field: FieldSpec) -> WireCodecResult<i8>;
     fn u16_be(&mut self, field: FieldSpec) -> WireCodecResult<u16>;
+    fn u16_be_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u16>;
     fn u16_le(&mut self, field: FieldSpec) -> WireCodecResult<u16>;
     fn u16_le_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u16>;
     fn i16_be(&mut self, field: FieldSpec) -> WireCodecResult<i16>;
@@ -54,10 +55,15 @@ pub trait ByteCursor {
     fn i24_be(&mut self, field: FieldSpec) -> WireCodecResult<i32>;
     fn u32_be(&mut self, field: FieldSpec) -> WireCodecResult<u32>;
     fn u32_be_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u32>;
+    fn i32_be(&mut self, field: FieldSpec) -> WireCodecResult<i32>;
+    fn i32_be_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<i32>;
     fn u32_le(&mut self, field: FieldSpec) -> WireCodecResult<u32>;
     fn u32_le_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u32>;
     fn u64_be(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
+    fn u64_be_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u64>;
+    fn i64_be(&mut self, field: FieldSpec) -> WireCodecResult<i64>;
     fn u64_le(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
+    fn f64_be(&mut self, field: FieldSpec) -> WireCodecResult<f64>;
     fn uleb128(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
         self.uleb128_bounded(field, 10)
     }
@@ -232,5 +238,64 @@ mod tests {
         assert_eq!(report.tree.nodes[1].value, SyntaxValue::UInt(1));
         assert_eq!(report.tree.nodes[2].meaning.as_deref(), Some("empty"));
         assert_eq!(report.tree.nodes[3].value, SyntaxValue::Incomplete);
+    }
+
+    #[derive(crate::WireSchema)]
+    #[wire_transient(u16_idx)]
+    #[wire_transient(i32_val)]
+    #[wire_transient(i32_idx)]
+    #[wire_transient(u64_idx)]
+    #[wire_transient(i64_val)]
+    #[wire_transient(f64_val)]
+    struct BigEndianPrimitives;
+
+    #[test]
+    fn new_be_primitives_match_plain_and_traced() {
+        let f = BigEndianPrimitives::F;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x1234u16.to_be_bytes());
+        raw.extend_from_slice(&(-42i32).to_be_bytes());
+        raw.extend_from_slice(&(-999i32).to_be_bytes());
+        raw.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+        raw.extend_from_slice(&(-123_456_789_012i64).to_be_bytes());
+        raw.extend_from_slice(&48_000.5f64.to_be_bytes());
+
+        let mut plain = ByteReader::from_slice(&raw);
+        assert_eq!(plain.u16_be_indexed(f.u16_idx, 2).unwrap(), 0x1234);
+        assert_eq!(plain.i32_be(f.i32_val).unwrap(), -42);
+        assert_eq!(plain.i32_be_indexed(f.i32_idx, 5).unwrap(), -999);
+        assert_eq!(
+            plain.u64_be_indexed(f.u64_idx, 3).unwrap(),
+            0x0102_0304_0506_0708
+        );
+        assert_eq!(plain.i64_be(f.i64_val).unwrap(), -123_456_789_012);
+        assert_eq!(plain.f64_be(f.f64_val).unwrap(), 48_000.5);
+
+        let mut traced = InspectByteReader::new_root(
+            BigEndianPrimitives::SCHEMA.root,
+            Bytes::copy_from_slice(&raw),
+        );
+        assert_eq!(traced.u16_be_indexed(f.u16_idx, 2).unwrap(), 0x1234);
+        assert_eq!(traced.i32_be(f.i32_val).unwrap(), -42);
+        assert_eq!(traced.i32_be_indexed(f.i32_idx, 5).unwrap(), -999);
+        assert_eq!(
+            traced.u64_be_indexed(f.u64_idx, 3).unwrap(),
+            0x0102_0304_0506_0708
+        );
+        assert_eq!(traced.i64_be(f.i64_val).unwrap(), -123_456_789_012);
+        assert_eq!(traced.f64_be(f.f64_val).unwrap(), 48_000.5);
+
+        let report = traced.finish_exact(Ok::<_, WireCodecError>(()));
+        assert!(report.is_ok());
+        let nodes = &report.tree.nodes;
+        assert_eq!(nodes[1].index, Some(2));
+        assert_eq!(nodes[1].value, SyntaxValue::UInt(0x1234));
+        assert_eq!(nodes[2].value, SyntaxValue::Int(-42));
+        assert_eq!(nodes[3].index, Some(5));
+        assert_eq!(nodes[3].value, SyntaxValue::Int(-999));
+        assert_eq!(nodes[4].index, Some(3));
+        assert_eq!(nodes[4].value, SyntaxValue::UInt(0x0102_0304_0506_0708));
+        assert_eq!(nodes[5].value, SyntaxValue::Int(-123_456_789_012));
+        assert_eq!(nodes[6].value, SyntaxValue::Float(48_000.5));
     }
 }

@@ -88,6 +88,17 @@ impl ByteCursor for InspectByteReader {
         )
     }
 
+    fn u16_be_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u16> {
+        self.read_fixed(
+            field,
+            Some(index),
+            2,
+            BitCoding::BytesBe(2),
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| u16::from_be_bytes([s[0], s[1]]),
+        )
+    }
+
     fn u16_le(&mut self, field: FieldSpec) -> WireCodecResult<u16> {
         self.read_fixed(
             field,
@@ -201,6 +212,28 @@ impl ByteCursor for InspectByteReader {
         )
     }
 
+    fn i32_be(&mut self, field: FieldSpec) -> WireCodecResult<i32> {
+        self.read_fixed(
+            field,
+            None,
+            4,
+            BitCoding::SignedBits(32),
+            |v| SyntaxValue::Int(i64::from(v)),
+            |s| i32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+        )
+    }
+
+    fn i32_be_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<i32> {
+        self.read_fixed(
+            field,
+            Some(index),
+            4,
+            BitCoding::SignedBits(32),
+            |v| SyntaxValue::Int(i64::from(v)),
+            |s| i32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+        )
+    }
+
     fn u32_le(&mut self, field: FieldSpec) -> WireCodecResult<u32> {
         self.read_fixed(
             field,
@@ -234,6 +267,28 @@ impl ByteCursor for InspectByteReader {
         )
     }
 
+    fn u64_be_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u64> {
+        self.read_fixed(
+            field,
+            Some(index),
+            8,
+            BitCoding::BytesBe(8),
+            SyntaxValue::UInt,
+            |s| u64::from_be_bytes(s.try_into().unwrap()),
+        )
+    }
+
+    fn i64_be(&mut self, field: FieldSpec) -> WireCodecResult<i64> {
+        self.read_fixed(
+            field,
+            None,
+            8,
+            BitCoding::SignedBits(64),
+            SyntaxValue::Int,
+            |s| i64::from_be_bytes(s.try_into().unwrap()),
+        )
+    }
+
     fn u64_le(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
         self.read_fixed(
             field,
@@ -242,6 +297,17 @@ impl ByteCursor for InspectByteReader {
             BitCoding::BytesLe(8),
             SyntaxValue::UInt,
             |s| u64::from_le_bytes(s.try_into().unwrap()),
+        )
+    }
+
+    fn f64_be(&mut self, field: FieldSpec) -> WireCodecResult<f64> {
+        self.read_fixed(
+            field,
+            None,
+            8,
+            BitCoding::BytesBe(8),
+            SyntaxValue::Float,
+            |s| f64::from_be_bytes(s.try_into().unwrap()),
         )
     }
 
