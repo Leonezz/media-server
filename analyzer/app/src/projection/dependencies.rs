@@ -200,13 +200,14 @@ fn group(graph: &DependencyGraph, node: usize, operation: usize) -> DependencyGr
                 Link::DepthLimit if graph.limits.depth == 0 => ("Direct only".to_owned(), None),
                 other => (stop(other).to_owned(), None),
             };
+            let can_follow = current.issue.is_none() && edge.link.can_follow(current.depth);
             DependencyRow {
                 position,
                 value: read.value,
                 role: role(read.role),
                 status,
                 target,
-                follow: edge.link.can_follow(current.depth).then_some(InputIndex {
+                follow: can_follow.then_some(InputIndex {
                     node,
                     operation,
                     edge: i,
@@ -283,22 +284,24 @@ pub fn project_dependencies(graph: &DependencyGraph, selected: usize) -> Option<
     // Depth is the user's requested boundary. Report unexpected stops and
     // budget limits separately, without hiding a later verification failure.
     let mut limit = None;
-    let mut failure = None;
-    for n in &graph.nodes {
-        if let Some(issue) = n.issue {
-            failure.get_or_insert(issue);
-        }
-        for edge in n.operations.iter().flat_map(|op| &op.edges) {
-            match edge.link {
-                Link::ProbeLimit | Link::ByteLimit => {
-                    limit.get_or_insert(stop(edge.link));
-                }
-                Link::DepthLimit | Link::OutsideCrop => {}
-                link if link.incomplete() => {
-                    failure.get_or_insert(stop(link));
-                }
-                _ => {}
+    let mut failure = graph.nodes.iter().find_map(|n| n.issue);
+    for link in graph.roots.iter().map(|r| r.link).chain(
+        graph
+            .nodes
+            .iter()
+            .flat_map(|n| &n.operations)
+            .flat_map(|op| &op.edges)
+            .map(|e| e.link),
+    ) {
+        match link {
+            Link::ProbeLimit | Link::ByteLimit => {
+                limit.get_or_insert(stop(link));
             }
+            Link::DepthLimit | Link::OutsideCrop => {}
+            link if link.incomplete() => {
+                failure.get_or_insert(stop(link));
+            }
+            _ => {}
         }
     }
     for reason in [failure, limit].into_iter().flatten() {

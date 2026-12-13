@@ -19,7 +19,7 @@ use analyzer_app::{
     ScrollRequest, SessionId, SessionState, StageDataKind, TaskId, WorkspaceEngine,
 };
 use analyzer_core::{AnalysisSession, FrameId, InputFormat, SourceId};
-use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, YuvHistogram};
+use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, HybridVideoDecoder, YuvHistogram};
 use analyzer_live::{LiveCaptureHandle, LiveProtocol, LiveStatus};
 use analyzer_runtime::{
     Export, OpenedSession,
@@ -118,6 +118,8 @@ pub struct EngineStore {
     reference: Option<ReferencePair>,
     scan: scan::ScanState,
     prediction: Option<PredictionView>,
+    // One parked pre-picture DPB for this workbench, never one per tab.
+    prediction_replay: Option<(DecodeKey, HybridVideoDecoder)>,
     caches: HashMap<SessionId, SessionCache>,
     thumbnail_job: Option<(SessionId, Arc<AtomicBool>)>,
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
@@ -136,6 +138,7 @@ impl EngineStore {
             reference: None,
             scan: Default::default(),
             prediction: None,
+            prediction_replay: None,
             caches: HashMap::new(),
             thumbnail_job: None,
             live_handles: HashMap::new(),

@@ -187,6 +187,11 @@ impl EngineStore {
     }
 
     pub(super) fn reconcile_prediction(&mut self) {
+        if self.prediction_replay.as_ref().is_some_and(|(key, _)| {
+            self.engine.secondary_tab().is_some() || !matches_target(self.active_tab(), *key)
+        }) {
+            self.prediction_replay = None;
+        }
         if self.engine.secondary_tab().is_some() || self.active_prediction().is_none() {
             self.cancel_prediction();
         }
@@ -384,16 +389,30 @@ impl EngineStore {
         let stop = view.stop.clone();
         let picture = frame.picture.clone();
         let session = tab.session.clone();
+        let mut decoder = self
+            .prediction_replay
+            .take()
+            .map(|(_, decoder)| decoder)
+            .unwrap_or_default();
         self.prediction = Some(view);
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, decoder) = cx
                 .background_executor()
                 .spawn(async move {
-                    picture.trace_prediction(&session, point, || stop.load(Ordering::Relaxed))
+                    let result =
+                        picture.trace_prediction_with(&mut decoder, &session, point, || {
+                            stop.load(Ordering::Relaxed)
+                        });
+                    (result, decoder)
                 })
                 .await;
             let _ = this.update(cx, |store, cx| {
                 store.finish_prediction(result);
+                if let Some(view) = store.active_prediction()
+                    && matches!(view.result, Some(Ok(_)))
+                {
+                    store.prediction_replay = Some((view.key, decoder));
+                }
                 cx.notify();
             });
         })

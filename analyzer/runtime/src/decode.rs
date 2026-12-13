@@ -52,6 +52,18 @@ impl DecodedPicture {
         point: (u32, u32),
         cancelled: impl Fn() -> bool,
     ) -> Result<PredictionTrace, String> {
+        self.trace_prediction_with(&mut HybridVideoDecoder::new(), session, point, cancelled)
+    }
+
+    /// A workbench may keep one auxiliary cursor while the same picture
+    /// remains selected. It never borrows the primary playback decoder.
+    pub fn trace_prediction_with(
+        &self,
+        decoder: &mut HybridVideoDecoder,
+        session: &AnalysisSession,
+        point: (u32, u32),
+        cancelled: impl Fn() -> bool,
+    ) -> Result<PredictionTrace, String> {
         if self.source != session.source_id
             || (session.revision != self.revision && !session.extends_revision(self.revision))
         {
@@ -62,7 +74,7 @@ impl DecodedPicture {
             return Err("Prediction requires an undamaged picture".into());
         };
         crate::reference_scan::replay_picture(session, id).map_err(|s| s.label().to_string())?;
-        HybridVideoDecoder::new().trace_prediction(session, id, frame, point, cancelled)
+        decoder.trace_prediction(session, id, frame, point, cancelled)
     }
 }
 

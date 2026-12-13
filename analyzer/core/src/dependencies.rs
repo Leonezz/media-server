@@ -557,6 +557,9 @@ impl DependencyGraph {
             .enumerate()
             .filter_map(|(i, node)| chain.contains(&i).then_some(node))
             .collect();
+        // A focused replay includes the original lock and sometimes a
+        // second region root. Reserve a probe for the requested edge too.
+        graph.limits.probes = graph.limits.probes.max(graph.nodes.len() + 1);
         let remap = |link: Link| match link {
             Link::Node(i) => chain
                 .iter()

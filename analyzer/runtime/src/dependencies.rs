@@ -22,7 +22,7 @@ struct Traversal<'a, F> {
     cancelled: F,
     // One ordinary frame supplies independent verification for all probes
     // in this picture. No picture buffers are retained by the graph.
-    verified: Option<(FrameId, DecodedVideoFrame)>,
+    verified: Option<(FrameId, Result<DecodedVideoFrame, Link>)>,
     decoder: HybridVideoDecoder,
     visited: HashMap<Address, Link>,
     remaining: usize,
@@ -49,24 +49,20 @@ pub fn trace_dependencies(
         };
         job.graph.roots[i].link = job.resolve(address, geometry, 0, None)?;
     }
-    let mut i = 0;
-    while i < job.graph.nodes.len() {
-        job.check_cancelled()?;
-        let depth = job.graph.nodes[i].depth;
-        if depth < limits.depth && job.graph.nodes[i].issue.is_none() {
-            for j in 0..job.graph.nodes[i].operations.len() {
-                for k in 0..job.graph.nodes[i].operations[j].edges.len() {
-                    let node = &job.graph.nodes[i];
-                    let op = &node.operations[j];
-                    let edge = &op.edges[k];
-                    if edge.link != Link::DepthLimit {
-                        continue;
-                    }
-                    job.follow(i, j, k)?;
-                }
+    let mut first = 0;
+    for _ in 0..limits.depth {
+        let end = job.graph.nodes.len();
+        if first == end {
+            break;
+        }
+        // Keep breadth-first depths and deterministic first-use order. All
+        // reads of one frame share a verified picture and pre-picture DPB.
+        for batch in job.batches(first..end)? {
+            for input in batch {
+                job.follow(input)?;
             }
         }
-        i += 1;
+        first = end;
     }
     job.check_cancelled()?;
     Ok(job.graph)
@@ -84,11 +80,22 @@ pub fn trace_input(
         return Err("Dependency graph belongs to a different source revision".into());
     }
     let graph = base.branch(input)?;
-    let i = graph.nodes.len() - 1;
+    let input = InputIndex {
+        node: graph.nodes.len() - 1,
+        ..input
+    };
     let mut job = Traversal::new(session, graph, cancelled);
-    job.follow(i, input.operation, input.edge)?;
+    job.follow(input)?;
     job.check_cancelled()?;
-    job.graph.json().map_err(|e| e.to_string())?;
+    // Unlike a full traversal's frontier, "deferred" may be shorter than
+    // the final stop reason. Even "byte_limit" costs two more bytes.
+    if job.graph.json().is_err() {
+        job.set_link(input, Link::ByteLimit);
+        if job.graph.json().is_err() {
+            job.set_link(input, Link::Deferred);
+            job.graph.json().map_err(|e| e.to_string())?;
+        }
+    }
     Ok(job.graph)
 }
 
@@ -111,16 +118,53 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
         }
     }
 
-    fn follow(&mut self, i: usize, j: usize, k: usize) -> Result<(), String> {
-        let node = &mut self.graph.nodes[i];
+    fn batches(&self, nodes: std::ops::Range<usize>) -> Result<Vec<Vec<InputIndex>>, String> {
+        let mut slots = HashMap::new();
+        let mut batches = Vec::new();
+        for i in nodes {
+            self.check_cancelled()?;
+            let node = &self.graph.nodes[i];
+            if node.issue.is_some() {
+                continue;
+            }
+            for (operation, op) in node.operations.iter().enumerate() {
+                for (edge, e) in op.edges.iter().enumerate() {
+                    if e.link != Link::DepthLimit {
+                        continue;
+                    }
+                    let frame = node.source(op, e.read).0.frame;
+                    let index = *slots.entry(frame).or_insert_with(|| {
+                        batches.push(Vec::new());
+                        batches.len() - 1
+                    });
+                    batches[index].push(InputIndex {
+                        node: i,
+                        operation,
+                        edge,
+                    });
+                }
+            }
+        }
+        Ok(batches)
+    }
+
+    fn set_link(&mut self, input: InputIndex, link: Link) {
+        self.graph.nodes[input.node].operations[input.operation].edges[input.edge].link = link;
+    }
+
+    fn follow(&mut self, input: InputIndex) -> Result<(), String> {
+        let node = &self.graph.nodes[input.node];
         let depth = node.depth + 1;
-        let op = &node.operations[j];
-        let read = op.edges[k].read;
+        let op = &node.operations[input.operation];
+        let read = op.edges[input.edge].read;
         let (target, geometry) = node.source(op, read);
-        // Reserve space for the final link during the byte budget check.
-        node.operations[j].edges[k].link = Link::DepthLimit;
+        // Reserve the exact candidate node index when following a deferred
+        // read. A full scan already reserved space for every terminal link.
+        if self.graph.focused {
+            self.set_link(input, Link::Node(self.graph.nodes.len()));
+        }
         let link = self.resolve(target, geometry, depth, Some(read.value))?;
-        self.graph.nodes[i].operations[j].edges[k].link = link;
+        self.set_link(input, link);
         Ok(())
     }
 
@@ -165,7 +209,11 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
                 }
                 Err(reason) => reason,
             };
-            self.visited.insert(address, link);
+            // A different edge to the same address can supply a valid
+            // expected value and crop. Do not poison it with this edge.
+            if !matches!(link, Link::InputMismatch | Link::OutsideCrop) {
+                self.visited.insert(address, link);
+            }
             link
         };
         if let Link::Node(id) = link {
@@ -203,13 +251,21 @@ impl<'a, F: Fn() -> bool> Traversal<'a, F> {
             let state =
                 HybridVideoDecoder::new().decode_cancellable(self.session, id, &self.cancelled);
             let image = match state {
-                DecodeState::Ready(image) => image,
-                DecodeState::CorruptedBestEffort { .. } => return Err(Link::Damaged),
-                DecodeState::Undecodable { .. } => return Err(Link::DecodeFailed),
+                DecodeState::Ready(image) => Ok(image),
+                DecodeState::CorruptedBestEffort { .. } => Err(Link::Damaged),
+                DecodeState::Undecodable { .. } => Err(Link::DecodeFailed),
             };
             self.verified = Some((id, image));
         }
         let (_, preview) = self.verified.as_ref().ok_or(Link::DecodeFailed)?;
+        let preview = preview.as_ref().map_err(|&reason| reason)?;
+        if preview
+            .blocks
+            .as_ref()
+            .is_some_and(|m| m.picture_geometry() != geometry)
+        {
+            return Err(Link::InputMismatch);
+        }
         let trace = self
             .decoder
             .trace_prediction(self.session, id, preview, point, &self.cancelled)
@@ -443,6 +499,122 @@ mod tests {
     }
 
     #[test]
+    fn batch_bi_prediction_by_first_frame_use_without_losing_edges() {
+        let bytes = include_bytes!("../../decode/tests/tmvp.h264");
+        let source = ByteSource::from_bytes("tmvp.h264", bytes.as_slice().into());
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
+        let id = session.frames.last().unwrap().id;
+        let state = HybridVideoDecoder::new().decode_frame(&session, id);
+        let trace = HybridVideoDecoder::new()
+            .trace_prediction(&session, id, state.frame().unwrap(), (32, 32), || false)
+            .unwrap();
+        let limits = Limits {
+            side: 2,
+            depth: 1,
+            ..Limits::default()
+        };
+        let graph = trace_dependencies(&session, &trace, Component::Cb, limits, || false).unwrap();
+        let groups: Vec<_> = graph.nodes[4..]
+            .chunk_by(|a, b| a.address.frame == b.address.frame)
+            .map(|group| (group[0].address.frame, group.len()))
+            .collect();
+        let lists = &session.picture_references(id).unwrap().slices[0].lists;
+        assert_eq!(
+            groups,
+            [(lists[0][0].unwrap(), 4), (lists[1][0].unwrap(), 4)]
+        );
+        for root in &graph.nodes[..4] {
+            for op in &root.operations {
+                for edge in &op.edges {
+                    if let Link::Node(i) = edge.link {
+                        assert_eq!(graph.nodes[i].address, root.source(op, edge.read).0);
+                        assert_eq!(graph.nodes[i].value, edge.read.value);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bad_edges_cannot_poison_a_later_read_of_the_same_address() {
+        let (session, trace) = fixture(5, (32, 32));
+        let graph =
+            DependencyGraph::start(&session, &trace, Component::Y, Limits::default()).unwrap();
+        let root = &graph.nodes[0];
+        let op = &root.operations[0];
+        let read = op.edges[0].read;
+        let (target, geometry) = root.source(op, read);
+        let mut job = Traversal::new(&session, graph, || false);
+        let mut bad = geometry;
+        bad.crop.width = 0;
+        assert_eq!(
+            job.resolve(target, bad, 1, Some(read.value)).unwrap(),
+            Link::OutsideCrop
+        );
+        bad.crop.width = geometry.crop.width - 1;
+        assert_eq!(
+            job.resolve(target, bad, 1, Some(read.value)).unwrap(),
+            Link::InputMismatch
+        );
+        assert_eq!(
+            job.resolve(target, geometry, 1, Some(read.value ^ 1))
+                .unwrap(),
+            Link::InputMismatch
+        );
+        assert!(!job.visited.contains_key(&target));
+        assert_eq!(
+            job.resolve(target, geometry, 1, Some(read.value)).unwrap(),
+            Link::Node(1)
+        );
+        assert_eq!(
+            job.resolve(target, geometry, 1, Some(read.value ^ 1))
+                .unwrap(),
+            Link::InputMismatch
+        );
+        assert_eq!(job.visited[&target], Link::Node(1));
+    }
+
+    #[test]
+    fn focused_reads_reserve_a_probe_and_only_publish_exportable_links() {
+        let (session, trace) = fixture(5, (32, 32));
+        let input = InputIndex {
+            node: 0,
+            operation: 0,
+            edge: 0,
+        };
+        let limits = Limits {
+            probes: 1,
+            ..Limits::default()
+        };
+        let graph = trace_dependencies(&session, &trace, Component::Y, limits, || false).unwrap();
+        let focused = trace_input(&session, &graph, input, || false).unwrap();
+        assert_eq!(focused.nodes.len(), 2);
+        assert_eq!(focused.limits.probes, 2);
+        assert_eq!(graph.limits.probes, 1);
+        let second = InputIndex { node: 1, ..input };
+        let deeper = trace_input(&session, &focused, second, || false).unwrap();
+        assert_eq!(deeper.nodes.len(), 3);
+        assert_eq!(deeper.limits.probes, 3);
+        let mut branch = graph.branch(input).unwrap();
+        branch.source_name.push_str("-tight-budget");
+        branch.limits.bytes = 9999;
+        let size = branch.json().unwrap().len();
+        assert!((1024..9900).contains(&size));
+        for (extra, expected) in [
+            (0, Link::Deferred),
+            (1, Link::Deferred),
+            (2, Link::ByteLimit),
+            (10, Link::ByteLimit),
+        ] {
+            branch.limits.bytes = size + extra;
+            let result = trace_input(&session, &branch, input, || false).unwrap();
+            assert_eq!(result.nodes.len(), 1);
+            assert_eq!(result.nodes[0].operations[0].edges[0].link, expected);
+            assert!(result.json().unwrap().len() <= size + extra);
+        }
+    }
+
+    #[test]
     fn padding_mismatches_and_unverified_reads_do_not_create_false_links() {
         let (session, mut trace) = fixture(4, (32, 32));
         let limits = Limits {
@@ -549,6 +721,32 @@ mod tests {
         let other = fixture(4, (32, 32)).0;
         assert!(export.write(&other, &path, &[]).is_err());
         assert!(trace_dependencies(&other, &trace, Component::Y, limits, || false).is_err());
+    }
+
+    #[test]
+    fn partial_region_reports_both_limits_and_failures_without_offering_unverified_reads() {
+        let (session, trace) = fixture(5, (32, 32));
+        let limits = Limits {
+            side: 2,
+            ..Limits::default()
+        };
+        let mut graph = DependencyGraph::start(&session, &trace, Component::Y, limits).unwrap();
+        graph.roots[1].link = Link::DecodeFailed;
+        let report = project_dependencies(&graph, 0).unwrap();
+        assert!(
+            report
+                .notices
+                .iter()
+                .any(|s| s.starts_with("Decode failed"))
+        );
+        assert!(report.notices.iter().any(|s| s == "Probe limit"));
+        graph.nodes[0].issue = Some("Unverified");
+        assert!(
+            project_dependencies(&graph, 0).unwrap().groups[0]
+                .rows
+                .iter()
+                .all(|row| row.follow.is_none())
+        );
     }
 
     #[test]

@@ -99,9 +99,11 @@ impl Reconstructor {
 
         if let Some(capture) = capture {
             super::trace::filter_picture(&mut cur, &mut self.scratch, capture, &mut cancelled)?;
-        } else {
-            apply_in_loop_filters(&mut cur, &mut self.scratch);
+            // Keep the pre-picture DPB intact. The caller parks the cursor
+            // before this AU, never after an uncommitted reference picture.
+            return preview(&cur, output).map(Some);
         }
+        apply_in_loop_filters(&mut cur, &mut self.scratch);
         let preview = if output == Output::ReferenceOnly {
             None
         } else {

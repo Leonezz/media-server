@@ -162,6 +162,7 @@ impl Reconstructor {
         capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
     ) -> ReconstructionResult<Option<AvcBlockMap>> {
+        let tracing = capture.is_some();
         let nal = NalUnit::parse(unit.nal)?;
         let ParsedSlice {
             sps,
@@ -323,7 +324,9 @@ impl Reconstructor {
         } else {
             None
         };
-        if sh.nal_ref_idc != 0 {
+        // A probe reads the pre-picture DPB. Keeping it unchanged lets the
+        // next probe of this same picture rerun just its selected slice.
+        if !tracing && sh.nal_ref_idc != 0 {
             let reference = DpbPicture {
                 frame,
                 poc,

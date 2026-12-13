@@ -23,6 +23,18 @@ use reconstruct::{AccessUnit, Preview, Reconstructor};
 #[derive(Default)]
 pub(crate) struct AvcDecoder {
     replay: Option<Box<Replay>>,
+    probe: Option<Box<Probe>>,
+}
+
+/// OpenH264 cannot rewind. A successful trace releases it and retains only
+/// the verified native references immediately before the selected picture.
+struct Probe {
+    source: SourceId,
+    revision: u64,
+    track: TrackId,
+    key: FrameId,
+    frame: FrameId,
+    inspector: Reconstructor,
 }
 
 struct Replay {
@@ -37,6 +49,63 @@ struct Replay {
 }
 
 impl AvcDecoder {
+    pub(crate) fn repeat_probe(
+        &mut self,
+        session: &AnalysisSession,
+        target: &MediaFrame,
+        expected: &DecodedVideoFrame,
+        capture: &mut crate::prediction::Capture,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, String> {
+        let Some(probe) = self.probe.as_mut().filter(|p| {
+            p.source == session.source_id
+                && p.track == target.track_id
+                && p.frame == target.id
+                && (p.revision == session.revision || session.extends_revision(p.revision))
+                && session.nearest_keyframe_before(target.id) == Some(p.key)
+        }) else {
+            return Ok(false);
+        };
+        if cancelled() {
+            return Err("AVC seek cancelled".into());
+        }
+        let w = expected.width as usize;
+        let h = expected.height as usize;
+        let chroma = w.div_ceil(2) * h.div_ceil(2);
+        if expected.source_bit_depth != 8
+            || expected.pts_ms != target.pts_ms
+            || expected.label != format!("{} (OpenH264)", target.summary)
+            || expected.block_error.is_some()
+            || expected.y_plane.len() != w * h
+            || expected.u_plane.len() != chroma
+            || expected.v_plane.len() != chroma
+        {
+            return Err("AVC probe disagrees with the displayed picture".into());
+        }
+        // The inspector compares every reconstructed sample with the displayed
+        // OpenH264 image. Neither the preview nor the DPB is copied here.
+        let preview = Preview {
+            width: expected.width,
+            height: expected.height,
+            planes: [&expected.y_plane, &expected.u_plane, &expected.v_plane],
+            strides: [w, w.div_ceil(2), w.div_ceil(2)],
+        };
+        let map = inspect_picture(
+            &mut probe.inspector,
+            session,
+            target.id,
+            Some(preview),
+            true,
+            Some(capture),
+            &mut cancelled,
+        )?;
+        if map.is_none() || map.as_ref() != expected.avc_blocks() {
+            return Err("AVC probe disagrees with the displayed block map".into());
+        }
+        probe.revision = session.revision;
+        Ok(true)
+    }
+
     pub(crate) fn decode(
         &mut self,
         session: &AnalysisSession,
@@ -46,6 +115,7 @@ impl AvcDecoder {
         mut cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, String> {
+        self.probe = None;
         let key = session
             .nearest_keyframe_before(target.id)
             .ok_or("Missing preceding AVC keyframe (IDR)")?;
@@ -139,7 +209,15 @@ impl AvcDecoder {
                         inspector,
                         session,
                         id,
-                        image,
+                        image.map(|decoded| {
+                            let (width, height) = decoded.dimensions();
+                            Preview {
+                                width: width as u32,
+                                height: height as u32,
+                                planes: [decoded.y(), decoded.u(), decoded.v()],
+                                strides: decoded.strides().into(),
+                            }
+                        }),
                         selected,
                         capture.as_deref_mut().filter(|_| selected),
                         &mut stop,
@@ -176,7 +254,18 @@ impl AvcDecoder {
             if let Some(preview) = result {
                 // Direct seeks skip damaged pictures. Stepping from a
                 // best-effort preview must produce the same subsequent pixels.
-                if !frame.is_corrupted {
+                if capture.is_some() {
+                    if let Some(Ok(inspector)) = replay.inspection.take() {
+                        self.probe = Some(Box::new(Probe {
+                            source: session.source_id,
+                            revision: session.revision,
+                            track: target.track_id,
+                            key,
+                            frame: id,
+                            inspector,
+                        }));
+                    }
+                } else if !frame.is_corrupted {
                     replay.last = Some(id);
                     replay.revision = session.revision;
                     self.replay = Some(replay);
@@ -239,7 +328,7 @@ fn inspect_picture(
     decoder: &mut Reconstructor,
     session: &AnalysisSession,
     id: FrameId,
-    decoded: Option<&impl YUVSource>,
+    preview: Option<Preview<'_>>,
     selected: bool,
     capture: Option<&mut crate::prediction::Capture>,
     cancelled: impl FnMut() -> bool,
@@ -273,14 +362,7 @@ fn inspect_picture(
         .lists
         .each_ref()
         .map(|list| list.iter().map(|slot| slot.map(|id| id.0)).collect());
-    let decoded = decoded.ok_or("No AVC preview for reference verification")?;
-    let (width, height) = decoded.dimensions();
-    let preview = Preview {
-        width: width as u32,
-        height: height as u32,
-        planes: [decoded.y(), decoded.u(), decoded.v()],
-        strides: decoded.strides().into(),
-    };
+    let preview = preview.ok_or("No AVC preview for reference verification")?;
     decoder
         .decode(
             AccessUnit {

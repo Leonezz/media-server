@@ -27,7 +27,14 @@ struct Replay {
     revision: u64,
     track: TrackId,
     start: FrameId,
-    last: Option<FrameId>,
+    position: Position,
+}
+
+#[derive(Clone, Copy)]
+enum Position {
+    Start,
+    Before(FrameId),
+    After(FrameId),
 }
 
 fn decode_start(picture: &PictureReferences) -> Option<FrameId> {
@@ -83,9 +90,13 @@ impl HevcDecoder {
                 r.source == session.source_id
                     && r.track == target.track_id
                     && (r.revision == session.revision || session.extends_revision(r.revision))
-                    && r.start <= start
-                    && r.last
-                        .is_some_and(|last| last < target.id && continuous(last))
+                    && match r.position {
+                        Position::Before(id) => r.start == start && id <= target.id,
+                        Position::After(last) => {
+                            r.start <= start && last < target.id && continuous(last)
+                        }
+                        Position::Start => false,
+                    }
             })
             .unwrap_or_else(|| {
                 Box::new(Replay {
@@ -94,14 +105,15 @@ impl HevcDecoder {
                     revision: session.revision,
                     track: target.track_id,
                     start,
-                    last: None,
+                    position: Position::Start,
                 })
             });
-        let cold = replay.last.is_none();
-        let begin = replay
-            .last
-            .filter(|&last| last >= start)
-            .map_or(anchor, |last| ids.partition_point(|&id| id <= last));
+        let cold = matches!(replay.position, Position::Start);
+        let begin = match replay.position {
+            Position::Before(next) => ids.partition_point(|&id| id < next),
+            Position::After(last) if last >= start => ids.partition_point(|&id| id <= last),
+            _ => anchor,
+        };
         for &id in ids.range(begin..).take_while(|&&id| id <= target.id) {
             if cancelled() {
                 return Err("HEVC seek cancelled".into());
@@ -162,7 +174,12 @@ impl HevcDecoder {
                     }
                 })?;
             if let Some(preview) = decoded {
-                replay.last = Some(id);
+                replay.position = if capture.is_some() {
+                    replay.start = start;
+                    Position::Before(id)
+                } else {
+                    Position::After(id)
+                };
                 replay.revision = session.revision;
                 self.replay = Some(replay);
                 let [y_plane, u_plane, v_plane] = preview.planes;

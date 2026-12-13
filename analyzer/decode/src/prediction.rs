@@ -3,7 +3,7 @@
 //! instrumented entropy readers.
 
 use analyzer_core::{
-    AnalysisSession, FrameId,
+    AnalysisSession, CodecKind, FrameId,
     model::{BlockDetails, BlockRect, MotionVector, Prediction, VideoBlock},
     prediction::{AvcMethod, Decision, PredictionTrace, PredictionUnit},
 };
@@ -201,6 +201,22 @@ impl HybridVideoDecoder {
         frame: FrameId,
         expected: &DecodedVideoFrame,
         visible: (u32, u32),
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<PredictionTrace, String> {
+        let result = self.trace_sample(session, frame, expected, visible, cancelled);
+        if result.is_err() {
+            // No partially verified or cancelled cursor may serve the next probe.
+            *self = Self::new();
+        }
+        result
+    }
+
+    fn trace_sample(
+        &mut self,
+        session: &AnalysisSession,
+        frame: FrameId,
+        expected: &DecodedVideoFrame,
+        visible: (u32, u32),
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<PredictionTrace, String> {
         let indexed = session.frame(frame).ok_or("Missing selected picture")?;
@@ -234,29 +250,35 @@ impl HybridVideoDecoder {
             ),
             duplicate: false,
         };
-        let replay = self.decode(
-            session,
-            frame,
-            true,
-            Some(&mut capture),
-            &mut cancelled,
-            &mut None,
-        );
+        let repeated = indexed.codec == CodecKind::H264
+            && self
+                .avc
+                .repeat_probe(session, indexed, expected, &mut capture, &mut cancelled)?;
+        if !repeated {
+            let replay = self.decode(
+                session,
+                frame,
+                true,
+                Some(&mut capture),
+                &mut cancelled,
+                &mut None,
+            );
+            let replay = match replay {
+                DecodeState::Ready(f) => f,
+                DecodeState::CorruptedBestEffort { reason, .. } => return Err(reason),
+                DecodeState::Undecodable { missing_prereq, .. } => return Err(missing_prereq),
+            };
+            if let Some(error) = replay.block_error {
+                return Err(error);
+            }
+            if replay != *expected {
+                return Err(
+                    "Prediction replay disagrees with the displayed picture or block map".into(),
+                );
+            }
+        }
         if cancelled() {
             return Err("Prediction replay cancelled".into());
-        }
-        let replay = match replay {
-            DecodeState::Ready(f) => f,
-            DecodeState::CorruptedBestEffort { reason, .. } => return Err(reason),
-            DecodeState::Undecodable { missing_prereq, .. } => return Err(missing_prereq),
-        };
-        if let Some(error) = replay.block_error {
-            return Err(error);
-        }
-        if replay != *expected {
-            return Err(
-                "Prediction replay disagrees with the displayed picture or block map".into(),
-            );
         }
         let unit = capture
             .unit
@@ -308,6 +330,91 @@ mod tests {
 
     use super::*;
     use crate::VideoDecoder;
+
+    #[test]
+    fn repeated_probes_replay_one_picture_and_recheck_the_preview() {
+        for (bytes, format, id) in [
+            (
+                include_bytes!("../tests/avc_cabac.h264").as_slice(),
+                InputFormat::AnnexBH264,
+                FrameId(4),
+            ),
+            (
+                include_bytes!("../tests/translation.h265").as_slice(),
+                InputFormat::AnnexBHevc,
+                FrameId(5),
+            ),
+        ] {
+            let session =
+                AnalysisSession::from_source(ByteSource::from_bytes("trace", bytes.into()), format)
+                    .unwrap();
+            let state = HybridVideoDecoder::new().decode_frame(&session, id);
+            let picture = state.frame().unwrap();
+            let mut cursor = HybridVideoDecoder::new();
+            cursor
+                .trace_prediction(&session, id, picture, (0, 0), || false)
+                .unwrap();
+            let probe = |decoder: &mut HybridVideoDecoder| {
+                let mut polls = 0;
+                let result = decoder
+                    .trace_prediction(&session, id, picture, (32, 32), || {
+                        polls += 1;
+                        false
+                    })
+                    .unwrap();
+                (result, polls)
+            };
+            let (warm, visits) = probe(&mut cursor);
+            let (cold, full) = probe(&mut HybridVideoDecoder::new());
+            assert_eq!(warm, cold);
+            assert!(visits < full, "{visits} vs {full}");
+            let mut wrong = picture.clone();
+            wrong.y_plane[0] ^= 1;
+            assert!(
+                cursor
+                    .trace_prediction(&session, id, &wrong, (32, 32), || false)
+                    .is_err()
+            );
+            assert_eq!(probe(&mut cursor), (cold.clone(), full));
+            assert!(
+                cursor
+                    .trace_prediction(&session, id, picture, (0, 0), || true)
+                    .is_err()
+            );
+            assert_eq!(probe(&mut cursor), (cold, full));
+        }
+    }
+
+    #[test]
+    fn tracing_a_reference_never_skips_its_commit_during_a_later_seek() {
+        for (bytes, format, id) in [
+            (
+                include_bytes!("../tests/avc_cabac.h264").as_slice(),
+                InputFormat::AnnexBH264,
+                FrameId(3),
+            ),
+            (
+                include_bytes!("../tests/translation.h265").as_slice(),
+                InputFormat::AnnexBHevc,
+                FrameId(4),
+            ),
+        ] {
+            let session =
+                AnalysisSession::from_source(ByteSource::from_bytes("trace", bytes.into()), format)
+                    .unwrap();
+            let state = HybridVideoDecoder::new().decode_frame(&session, id);
+            let mut cursor = HybridVideoDecoder::new();
+            cursor
+                .trace_prediction(&session, id, state.frame().unwrap(), (32, 32), || false)
+                .unwrap();
+            let next = FrameId(id.0 + 1);
+            let cold = HybridVideoDecoder::new().decode_frame(&session, next);
+            assert_eq!(
+                cursor.decode_frame(&session, next).frame().unwrap(),
+                cold.frame().unwrap()
+            );
+        }
+    }
 
     #[test]
     fn a_correct_vector_at_the_probe_cannot_validate_an_oversized_partition() {
