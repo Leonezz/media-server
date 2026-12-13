@@ -376,12 +376,17 @@ async fn authorize_request<T: Intent>(
     let allowed = match action {
         Action::Publish(_) => matches!(
             meta.protocol,
-            AuthProtocol::Whip | AuthProtocol::Rtsp | AuthProtocol::Rtmp | AuthProtocol::Moq
+            AuthProtocol::Whip
+                | AuthProtocol::Rtsp
+                | AuthProtocol::Rtmp
+                | AuthProtocol::Moq
+                | AuthProtocol::CmafIngest
         ),
         Action::Play(_) => matches!(
             meta.protocol,
             AuthProtocol::Whep
                 | AuthProtocol::HttpFlv
+                | AuthProtocol::HttpFmp4
                 | AuthProtocol::Rtsp
                 | AuthProtocol::Rtmp
                 | AuthProtocol::Moq

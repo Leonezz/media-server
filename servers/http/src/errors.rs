@@ -7,7 +7,9 @@ use stream_center::errors::StreamCenterError;
 use thiserror::Error;
 use webrtc_signaling::WebRtcSignalingError;
 
-use crate::sessions::httpflv::errors::HttpFlvSessionError;
+use crate::sessions::{
+    httpflv::errors::HttpFlvSessionError, httpfmp4::errors::HttpFmp4SessionError,
+};
 
 #[derive(Error, Debug)]
 pub enum HttpServerError {
@@ -64,6 +66,33 @@ impl From<HttpFlvSessionError> for HttpServerError {
                 StatusCode::NOT_ACCEPTABLE
             }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+        .into()
+    }
+}
+
+impl From<HttpFmp4SessionError> for HttpServerError {
+    fn from(value: HttpFmp4SessionError) -> Self {
+        use HttpFmp4SessionError as E;
+        match value {
+            E::Forbidden => StatusCode::FORBIDDEN,
+            E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
+            E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => StatusCode::CONFLICT,
+            E::StreamCenterError(StreamCenterError::Busy | StreamCenterError::Closed) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            E::StreamCenterError(StreamCenterError::InvalidLayer(_))
+            | E::InvalidStream(_)
+            | E::Mp4AdapterError(_)
+            | E::BodyRead(_) => StatusCode::BAD_REQUEST,
+            E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            E::NoCompatibleTracks | E::StreamCenterError(StreamCenterError::TrackUnavailable) => {
+                StatusCode::NOT_ACCEPTABLE
+            }
+            E::InitTimeout | E::ReadIdleTimeout => StatusCode::REQUEST_TIMEOUT,
+            E::Io(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
         .into()
     }

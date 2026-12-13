@@ -16,7 +16,10 @@ use crate::{
     config::{DynamicCertHashesGetter, ServerProtocolsInfo},
     errors::{HttpServerError, HttpServerResult},
     routes,
-    sessions::httpflv::obs::HttpFlvSessionObs,
+    sessions::{
+        httpflv::obs::HttpFlvSessionObs,
+        httpfmp4::obs::{CmafIngestSessionObs, HttpFmp4SessionObs},
+    },
 };
 
 #[derive(Clone)]
@@ -38,6 +41,7 @@ struct Capacity {
     control: Arc<Semaphore>,
     delete: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    ingest: Arc<Semaphore>,
     queries: Arc<Semaphore>,
     profile: Arc<Semaphore>,
 }
@@ -46,6 +50,7 @@ impl Capacity {
         Self {
             opens: Arc::new(Semaphore::new(opens)),
             streams: Arc::new(Semaphore::new(streams)),
+            ingest: Arc::new(Semaphore::new(64)),
             control: Arc::new(Semaphore::new(32)),
             delete: Arc::new(Semaphore::new(16)),
             queries: Arc::new(Semaphore::new(64)),
@@ -68,10 +73,11 @@ async fn limit_request(
         .map_or("", |p| p.as_str());
     let streaming = matches!(
         route,
-        "/live_stream/v1/{app}/{stream}" | "/rest/v1/events/stream"
+        "/live_stream/v1/{app}/{stream}" | "/fmp4/v1/{app}/{stream}" | "/rest/v1/events/stream"
     );
+    let ingest = route == "/cmaf/v1/{app}/{stream}";
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
-    if req.method() == Method::HEAD && (streaming || route == "/debug/pprof/profile") {
+    if req.method() == Method::HEAD && (streaming || ingest || route == "/debug/pprof/profile") {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
     let lane = match (req.method(), route) {
@@ -81,10 +87,12 @@ async fn limit_request(
         (&Method::POST, "/webrtc/v1/whep/{app}/{stream}" | "/webrtc/v1/whip/{app}/{stream}") => {
             capacity.opens
         }
+        (&Method::POST | &Method::PUT, "/cmaf/v1/{app}/{stream}") => capacity.ingest,
         (&Method::PATCH, _) => capacity.control,
-        (&Method::GET, "/live_stream/v1/{app}/{stream}" | "/rest/v1/events/stream") => {
-            capacity.streams
-        }
+        (
+            &Method::GET,
+            "/live_stream/v1/{app}/{stream}" | "/fmp4/v1/{app}/{stream}" | "/rest/v1/events/stream",
+        ) => capacity.streams,
         _ => capacity.queries,
     };
     let lease = lane
@@ -255,6 +263,16 @@ impl HttpServer {
             .route(
                 "/live_stream/v1/{app}/{stream}",
                 get(routes::httpflv::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/fmp4/v1/{app}/{stream}",
+                get(routes::httpfmp4::serve_pull).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/cmaf/v1/{app}/{stream}",
+                post(routes::httpfmp4::serve_ingest)
+                    .put(routes::httpfmp4::serve_ingest)
+                    .options(|| async { StatusCode::NO_CONTENT }),
             );
         let router = if context.signaling.is_some() {
             router
@@ -357,7 +375,9 @@ async fn media_response(
     };
     let route = route.as_str();
     let flv = route.starts_with("/live_stream/");
-    let media = flv || route.starts_with("/webrtc/");
+    let fmp4 = route.starts_with("/fmp4/");
+    let cmaf = route.starts_with("/cmaf/");
+    let media = flv || fmp4 || cmaf || route.starts_with("/webrtc/");
     if !media && !route.starts_with("/debug/") {
         let mut response = next.run(req).await;
         routes::observability::apply_obs_cors(response.headers_mut());
@@ -375,8 +395,14 @@ async fn media_response(
     );
     let mut resp = next.run(req).instrument(span.clone()).await;
     span.record("http.status_code", resp.status().as_u16() as i64);
-    if flv && !preflight {
-        HttpFlvSessionObs::on_request_status(resp.status());
+    if !preflight {
+        if flv {
+            HttpFlvSessionObs::on_request_status(resp.status());
+        } else if fmp4 {
+            HttpFmp4SessionObs::on_request_status(resp.status());
+        } else if cmaf {
+            CmafIngestSessionObs::on_request_status(resp.status());
+        }
     }
     if media {
         let headers = resp.headers_mut();
@@ -386,8 +412,10 @@ async fn media_response(
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static(if flv {
+            HeaderValue::from_static(if flv || fmp4 {
                 "GET, OPTIONS"
+            } else if cmaf {
+                "POST, PUT, OPTIONS"
             } else {
                 "POST, DELETE, PATCH, OPTIONS"
             }),

@@ -504,3 +504,297 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         assert_eq!(json, expected);
     }
 }
+
+fn build_cmaf_vp8_aac_wire() -> Vec<u8> {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    };
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+    use stream_center::gop::MediaFrame;
+
+    let vcfg = VideoConfig::from(Vp8VideoConfig {
+        width: Some(320),
+        height: Some(180),
+        ..Vp8VideoConfig::default()
+    });
+    let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+    let afmt = acfg.audio_format().unwrap();
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig::default()).unwrap();
+    let mut out = Vec::new();
+    let frames = [
+        MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        },
+        MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(acfg),
+        },
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[
+                    0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                ]),
+            },
+        },
+        MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+        },
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::with_timestamp_nano(33_333_333),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[0x31, 0x02, 0x00, 0x01, 0x02]),
+            },
+        },
+    ];
+    for frame in &frames {
+        if let Some(chunk) = mux.push_frame(frame).unwrap() {
+            out.extend_from_slice(&chunk);
+        }
+    }
+    if let Some(tail) = mux.flush().unwrap() {
+        out.extend_from_slice(&tail);
+    }
+    let mut check_demux = mp4_adapter::live::Fmp4StreamDemuxEngine::new(
+        mp4_adapter::live::Fmp4StreamDemuxConfig::default(),
+    );
+    let mut check_frames = Vec::new();
+    check_demux.push_bytes(&out, &mut check_frames).unwrap();
+    check_demux.finish_eof().unwrap();
+    out
+}
+
+#[tokio::test]
+async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+
+    // 1. Public playback allows /fmp4/v1/... and denies /cmaf/v1/... before body read.
+    let public_auth = AdmissionService::public_playback(vec![PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "pubok".into()).unwrap(),
+        options: Default::default(),
+    }])
+    .unwrap();
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: public_auth,
+        client_ice_servers: Vec::new(),
+    });
+    let denied_push = app
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/cmaf/v1/live/pubok",
+            Body::from("not-even-read"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied_push.status(), StatusCode::FORBIDDEN);
+
+    let missing_pull = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/fmp4/v1/live/pubok.mp4",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_pull.status(), StatusCode::NOT_FOUND);
+
+    // 2. Local development auth checks HEAD rejection (405), malformed init (400), and DuplicateStream (409).
+    let dev_app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+    });
+    assert_eq!(
+        dev_app
+            .clone()
+            .oneshot(request(
+                Method::HEAD,
+                "/fmp4/v1/live/test.mp4",
+                Body::empty()
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        dev_app
+            .clone()
+            .oneshot(request(Method::HEAD, "/cmaf/v1/live/test", Body::empty()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        dev_app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/cmaf/v1/live/bad",
+                Body::from(&b"\x00\x00\x00\x08moof"[..]),
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let id = StreamIdentifier::new("live".into(), "busy".into()).unwrap();
+    let _active_pub = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id))
+        .await
+        .unwrap();
+    let wire = build_cmaf_vp8_aac_wire();
+    let conflict = dev_app
+        .oneshot(request(
+            Method::POST,
+            "/cmaf/v1/live/busy",
+            Body::from(wire),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let hub = ObservabilityHub::with_defaults();
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: hub.clone(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+    });
+
+    let wire = build_cmaf_vp8_aac_wire();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let body = Body::from_stream(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let ingest_task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(request(Method::POST, "/cmaf/v1/live/cmaf_rt", body))
+                .await
+        }
+    });
+
+    // Send fMP4 stream in chunks so publish commits while stream remains active.
+    tx.send(Ok(Bytes::copy_from_slice(&wire))).await.unwrap();
+
+    // Wait for stream registration in StreamCenter.
+    let stream_id = StreamIdentifier::new("live".into(), "cmaf_rt".into()).unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if handle.describe(&stream_id).await.is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for CMAF stream"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let pull_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/fmp4/v1/live/cmaf_rt.mp4",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pull_resp.status(), StatusCode::OK);
+    assert_eq!(pull_resp.headers()[header::CONTENT_TYPE], "video/mp4");
+
+    // Close CMAF ingest cleanly so pull stream also reaches EOF cleanly.
+    drop(tx);
+    let ingest_res = ingest_task.await.unwrap().unwrap();
+    assert_eq!(ingest_res.status(), StatusCode::OK);
+
+    let pulled_bytes = to_bytes(pull_resp.into_body(), 1024 * 1024).await.unwrap();
+    let mut demux = mp4_adapter::live::Fmp4StreamDemuxEngine::new(
+        mp4_adapter::live::Fmp4StreamDemuxConfig::default(),
+    );
+    let mut frames = Vec::new();
+    demux.push_bytes(&pulled_bytes, &mut frames).unwrap();
+    demux.finish_eof().unwrap();
+    assert!(
+        frames
+            .iter()
+            .any(|f| matches!(f, stream_center::gop::MediaFrame::Video { .. }))
+    );
+    assert!(
+        frames
+            .iter()
+            .any(|f| matches!(f, stream_center::gop::MediaFrame::Audio { .. }))
+    );
+
+    let active_sessions = hub.list_nodes(None, false);
+    assert!(
+        !active_sessions
+            .iter()
+            .any(|s| s.meta.kind == "cmaf_ingest_session" || s.meta.kind == "httpfmp4_session"),
+        "expected closed sessions only after roundtrip completion"
+    );
+    let all_sessions = hub.list_nodes(None, true);
+    assert!(
+        all_sessions
+            .iter()
+            .any(|s| s.meta.kind == "cmaf_ingest_session"),
+        "expected cmaf_ingest_session archive"
+    );
+    assert!(
+        all_sessions
+            .iter()
+            .any(|s| s.meta.kind == "httpfmp4_session"),
+        "expected httpfmp4_session archive"
+    );
+    center_task.abort();
+}

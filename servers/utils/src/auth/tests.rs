@@ -363,11 +363,42 @@ async fn public_whep_proof_never_grants_publish_management_or_restart() {
             &auth,
             RequestMeta::new(AuthProtocol::Whip, None, None),
             PublishIntent {
-                stream: play.stream
+                stream: play.stream.clone()
             },
             &bearer
         )
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn public_playback_allows_http_fmp4_play_and_denies_cmaf_ingest_publish() {
+    let stream = StreamIdentifier::new("live".into(), "fmp4".into()).unwrap();
+    let allow_public = AdmissionService::public_playback(vec![PlayIntent {
+        stream: stream.clone(),
+        options: Default::default(),
+    }])
+    .unwrap();
+
+    let play_ok = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::HttpFmp4, None, None),
+        PlayIntent {
+            stream: stream.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await;
+    assert!(play_ok.is_ok());
+
+    let publish_denied = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::CmafIngest, None, None),
+        PublishIntent { stream },
+        &AuthCredential::None,
+    )
+    .await;
+    assert!(matches!(publish_denied, Err(AuthError::Forbidden { .. })));
 }

@@ -21,6 +21,8 @@ use crate::{
 };
 
 pub(crate) struct Flv(pub AuthorizedRequest<PlayIntent>, pub FlvMode);
+pub(crate) struct Fmp4(pub AuthorizedRequest<PlayIntent>);
+pub(crate) struct CmafIngest(pub AuthorizedRequest<PublishIntent>);
 pub(crate) struct Whip(pub AuthorizedRequest<PublishIntent>);
 pub(crate) struct Whep(pub AuthorizedRequest<PlayIntent>);
 pub(crate) struct Resource(pub AuthorizedRequest<ResourceIntent>);
@@ -85,6 +87,47 @@ impl FromRequestParts<HttpServerContext> for Flv {
         )
         .await?;
         Ok(Self(request, mode))
+    }
+}
+
+impl FromRequestParts<HttpServerContext> for Fmp4 {
+    type Rejection = HttpServerError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        ctx: &HttpServerContext,
+    ) -> HttpServerResult<Self> {
+        let stream = stream_target(parts, ".mp4")?;
+        let options = parse_playback(parts.uri.query())?;
+        let request = admit(
+            parts,
+            ctx,
+            AuthProtocol::HttpFmp4,
+            PlayIntent { stream, options },
+        )
+        .await?;
+        Ok(Self(request))
+    }
+}
+
+impl FromRequestParts<HttpServerContext> for CmafIngest {
+    type Rejection = HttpServerError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        ctx: &HttpServerContext,
+    ) -> HttpServerResult<Self> {
+        if parts.uri.query().is_some() {
+            return Err(ParamError::Unexpected.into());
+        }
+        let stream = stream_target(parts, "")?;
+        Ok(Self(
+            admit(
+                parts,
+                ctx,
+                AuthProtocol::CmafIngest,
+                PublishIntent { stream },
+            )
+            .await?,
+        ))
     }
 }
 
