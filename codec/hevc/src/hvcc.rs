@@ -374,7 +374,7 @@ impl HevcDecoderConfigurationRecord {
             .iter()
             .filter(|a| a.nal_unit_type == target)
             .flat_map(|a| a.nalus.iter())
-            .find_map(|raw| HevcNalUnit::decode_from_bytes(raw.clone()).ok())
+            .find_map(|raw| HevcNalUnit::decode_exact(raw.clone()).ok())
     }
 
     pub fn first_raw_of_type(&self, target: HevcNaluType) -> Option<&Bytes> {

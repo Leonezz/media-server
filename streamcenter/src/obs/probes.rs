@@ -30,6 +30,7 @@ const OBS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 pub struct StreamCenterObs {
     stream_key: String,
     publish_protocol: PublishProtocol,
+    session_id: Option<String>,
     guard: Option<NodeGuard<StreamNode>>,
 }
 
@@ -59,26 +60,43 @@ impl StreamCenterObs {
         );
         let node = guard.arc();
 
-        observability::gauge!("yams.streams.active", "protocol" => proto_label.clone())
-            .increment(1.0);
-        observability::obs_event!(
-            info,
-            node = %stream_key,
-            stream = %stream_key,
-            domain = "streamcenter",
-            kind = "stream.published",
-            protocol = %proto_label,
-            session_id = ?endpoint.session_id,
-        );
-
-        let source_obs =
+        let mut source_obs =
             StreamSourceObs::new(node, stream_key.clone(), protocol.clone(), endpoint.clone());
+        source_obs.events = guard.events();
         let center_obs = Self {
             stream_key,
             publish_protocol: protocol.clone(),
+            session_id: endpoint.session_id.clone(),
             guard: Some(guard),
         };
         (center_obs, source_obs)
+    }
+
+    pub(crate) fn on_published(&self, id: crate::events::PublicationId) {
+        let Some(guard) = self.guard.as_ref().filter(|g| g.events().enabled()) else {
+            return;
+        };
+        guard.publication_id.set(id.to_string());
+        let protocol = publish_protocol_label(&self.publish_protocol).to_owned();
+        observability::obs_on_close!(
+            guard,
+            "streamcenter",
+            "stream.unpublished",
+            publication_id = id.to_string(),
+            stream = self.stream_key,
+            protocol = protocol
+        );
+        observability::gauge!("yams_streams_active","protocol"=>protocol.clone()).increment(1.0);
+        observability::obs_event!(
+            guard.events(),
+            Info,
+            "streamcenter",
+            "stream.published",
+            stream = self.stream_key,
+            protocol = protocol,
+            publication_id = id.to_string(),
+            session_id = self.session_id
+        );
     }
 
     pub fn close(mut self, reason: &str) {
@@ -89,18 +107,15 @@ impl StreamCenterObs {
         let Some(guard) = self.guard.take() else {
             return;
         };
+        if guard.publication_id.get_cloned().is_none() {
+            return;
+        };
         let proto_label = publish_protocol_label(&self.publish_protocol).to_owned();
-        observability::gauge!("yams.streams.active", "protocol" => proto_label.clone())
+        observability::gauge!("yams_streams_active", "protocol" => proto_label.clone())
             .decrement(1.0);
-        observability::obs_event!(
-            info,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.unpublished",
-            protocol = %proto_label,
-        );
-        guard.close_with(reason);
+        if reason != "center_dropped" {
+            guard.close_with(reason);
+        }
     }
 }
 
@@ -114,6 +129,8 @@ impl Drop for StreamCenterObs {
 /// GOP/A-V sync sampling, and fan-out telemetry.
 #[derive(Debug)]
 pub struct StreamSourceObs {
+    pub(crate) publication_trace: observability::PublicationTrace,
+    pub(crate) events: observability::EventSink,
     node: Arc<StreamNode>,
     stream_key: String,
     publish_protocol: PublishProtocol,
@@ -146,14 +163,15 @@ impl StreamSourceObs {
         self.refresh_topology(subs);
         let sub_proto_label = play_protocol_label(protocol);
         observability::obs_event!(
-            info,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.subscriber_joined",
-            subscribe_id = %uuid,
-            protocol = %sub_proto_label,
-            session_id = ?endpoint.session_id,
+            self.events,
+            Info,
+            "streamcenter",
+            "stream.subscriber_joined",
+            node = (self.stream_key).to_string(),
+            stream = (self.stream_key).to_string(),
+            subscribe_id = (uuid).to_string(),
+            protocol = (sub_proto_label).to_string(),
+            session_id = endpoint.session_id,
         );
     }
 
@@ -164,12 +182,13 @@ impl StreamSourceObs {
     ) {
         self.refresh_topology(subs);
         observability::obs_event!(
-            info,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.subscriber_left",
-            subscribe_id = %uuid,
+            self.events,
+            Info,
+            "streamcenter",
+            "stream.subscriber_left",
+            node = (self.stream_key).to_string(),
+            stream = (self.stream_key).to_string(),
+            subscribe_id = (uuid).to_string(),
         );
     }
 
@@ -181,6 +200,8 @@ impl StreamSourceObs {
     ) -> Self {
         let now = Instant::now();
         Self {
+            publication_trace: Default::default(),
+            events: Default::default(),
             node,
             stream_key,
             publish_protocol,
@@ -211,11 +232,12 @@ impl StreamSourceObs {
             self.prev_sync_adj_total = total;
             observability::counter!("yams.streamcenter.av_sync_releases_total").increment(delta);
             observability::obs_event!(
-                warn,
-                node = %self.stream_key,
-                stream = %self.stream_key,
-                domain = "streamcenter",
-                kind = "stream.av_sync_adjusted",
+                self.events,
+                Warn,
+                "streamcenter",
+                "stream.av_sync_adjusted",
+                node = (self.stream_key).to_string(),
+                stream = (self.stream_key).to_string(),
                 video_adjustments = adj_v,
                 audio_adjustments = adj_a,
             );
@@ -229,11 +251,12 @@ impl StreamSourceObs {
             self.kf_requests_forwarded += 1;
         }
         observability::obs_event!(
-            info,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.keyframe_requested",
+            self.events,
+            Info,
+            "streamcenter",
+            "stream.keyframe_requested",
+            node = (self.stream_key).to_string(),
+            stream = (self.stream_key).to_string(),
             throttled = throttled,
         );
     }
@@ -245,12 +268,13 @@ impl StreamSourceObs {
                 let snap =
                     AudioConfigSnapshot::from_audio_config(config, self.audio_config_updates);
                 observability::obs_event!(
-                    info,
-                    node = %self.stream_key,
-                    stream = %self.stream_key,
-                    domain = "streamcenter",
-                    kind = "stream.audio_config_updated",
-                    codec = %snap.codec,
+                    self.events,
+                    Info,
+                    "streamcenter",
+                    "stream.audio_config_updated",
+                    node = (self.stream_key).to_string(),
+                    stream = (self.stream_key).to_string(),
+                    codec = (snap.codec).to_string(),
                     sample_rate = snap.sample_rate as u64,
                     channels = snap.channels as u64,
                     updates = self.audio_config_updates,
@@ -267,13 +291,14 @@ impl StreamSourceObs {
                     self.stall_threshold_ms = ((3000.0 / fps).round() as u64).clamp(150, 1000);
                 }
                 observability::obs_event!(
-                    info,
-                    node = %self.stream_key,
-                    stream = %self.stream_key,
-                    domain = "streamcenter",
-                    kind = "stream.video_config_updated",
-                    codec = %snap.codec,
-                    profile = %snap.profile_name,
+                    self.events,
+                    Info,
+                    "streamcenter",
+                    "stream.video_config_updated",
+                    node = (self.stream_key).to_string(),
+                    stream = (self.stream_key).to_string(),
+                    codec = (snap.codec).to_string(),
+                    profile = (snap.profile_name).to_string(),
                     width = snap.width,
                     height = snap.height,
                     updates = self.video_config_updates,
@@ -300,21 +325,23 @@ impl StreamSourceObs {
                     self.first_video_seen = true;
                     self.node.first_video_frame_ms.set(elapsed_ms);
                     observability::obs_event!(
-                        info,
-                        node = %self.stream_key,
-                        stream = %self.stream_key,
-                        domain = "streamcenter",
-                        kind = "stream.first_video_frame",
+                        self.events,
+                        Info,
+                        "streamcenter",
+                        "stream.first_video_frame",
+                        node = (self.stream_key).to_string(),
+                        stream = (self.stream_key).to_string(),
                         elapsed_ms = elapsed_ms,
                         keyframe = is_kf,
                     );
                     if let Some(ref sid) = self.publisher_endpoint.session_id {
                         observability::obs_event!(
-                            info,
-                            node = %sid,
-                            stream = %self.stream_key,
-                            domain = "media",
-                            kind = "session.first_video_frame",
+                            self.events,
+                            Info,
+                            "media",
+                            "session.first_video_frame",
+                            session_id = (sid).to_string(),
+                            stream = (self.stream_key).to_string(),
                             role = "publish",
                             elapsed_ms = elapsed_ms,
                             keyframe = is_kf,
@@ -343,20 +370,22 @@ impl StreamSourceObs {
                         / 10.0;
                     self.node.first_audio_frame_ms.set(elapsed_ms);
                     observability::obs_event!(
-                        info,
-                        node = %self.stream_key,
-                        stream = %self.stream_key,
-                        domain = "streamcenter",
-                        kind = "stream.first_audio_frame",
+                        self.events,
+                        Info,
+                        "streamcenter",
+                        "stream.first_audio_frame",
+                        node = (self.stream_key).to_string(),
+                        stream = (self.stream_key).to_string(),
                         elapsed_ms = elapsed_ms,
                     );
                     if let Some(ref sid) = self.publisher_endpoint.session_id {
                         observability::obs_event!(
-                            info,
-                            node = %sid,
-                            stream = %self.stream_key,
-                            domain = "media",
-                            kind = "session.first_audio_frame",
+                            self.events,
+                            Info,
+                            "media",
+                            "session.first_audio_frame",
+                            session_id = (sid).to_string(),
+                            stream = (self.stream_key).to_string(),
                             role = "publish",
                             elapsed_ms = elapsed_ms,
                         );
@@ -376,11 +405,12 @@ impl StreamSourceObs {
         )
         .increment(1);
         observability::obs_event!(
-            warn,
-            node = %self.stream_key,
-            stream = %self.stream_key,
-            domain = "streamcenter",
-            kind = "stream.non_keyframe_dropped",
+            self.events,
+            Warn,
+            "streamcenter",
+            "stream.non_keyframe_dropped",
+            node = (self.stream_key).to_string(),
+            stream = (self.stream_key).to_string(),
             dropped_total = self.non_keyframe_drops,
         );
     }
@@ -391,9 +421,12 @@ impl StreamSourceObs {
         mix_queue: &MixQueue,
         ingest_queue_len: usize,
         ingest_queue_capacity: usize,
-        sub_max_backlog: usize,
+        sub_max_backlog: impl FnOnce() -> usize,
         now: Instant,
     ) {
+        if !self.events.enabled() {
+            return;
+        }
         if ingest_queue_len > self.ingest_queue_peak {
             self.ingest_queue_peak = ingest_queue_len;
         }
@@ -423,7 +456,7 @@ impl StreamSourceObs {
                     ingest_queue_len,
                     ingest_queue_capacity,
                     ingest_queue_peak: in_peak,
-                    subscriber_queue_max_backlog: sub_max_backlog,
+                    subscriber_queue_max_backlog: sub_max_backlog(),
                     av_sync_adjustments_video: adj_v,
                     av_sync_adjustments_audio: adj_a,
                     non_keyframe_drops: self.non_keyframe_drops,
@@ -448,6 +481,9 @@ impl StreamSourceObs {
 
     #[inline]
     pub fn should_refresh_topology(&mut self, now: Instant, force: bool) -> bool {
+        if !self.events.enabled() {
+            return false;
+        }
         if force || now.duration_since(self.last_topology_sample) >= OBS_SAMPLE_INTERVAL {
             self.last_topology_sample = now;
             true

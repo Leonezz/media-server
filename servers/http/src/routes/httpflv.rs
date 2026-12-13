@@ -20,6 +20,8 @@ pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     Flv(request, mode): Flv,
 ) -> HttpServerResult<Response> {
+    use futures::StreamExt;
+    let grant = request.grant().clone();
     let chunk_size = 4_096;
     let obs = HttpFlvSessionObs::register(
         &ctx.observability,
@@ -36,7 +38,7 @@ pub(crate) async fn serve(
     .await?;
     Ok((
         [(header::CONTENT_TYPE, "video/x-flv")],
-        Body::from_stream(body),
+        Body::from_stream(body.take_until(async move { grant.expired().await })),
     )
         .into_response())
 }

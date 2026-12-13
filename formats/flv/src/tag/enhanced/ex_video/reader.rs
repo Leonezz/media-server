@@ -99,7 +99,7 @@ impl WireInspectWith<u8> for ExVideoTagHeader {
                     if video_packet_type == VideoPacketType::CodedFrames
                         && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
                     {
-                        composition_time = Some(cursor.u24_be(f.composition_time)?);
+                        composition_time = Some(cursor.i24_be(f.composition_time)?);
                     }
                     tracks.insert(
                         0,
@@ -117,7 +117,7 @@ impl WireInspectWith<u8> for ExVideoTagHeader {
                     if video_packet_type == VideoPacketType::CodedFrames
                         && (video_four_cc == VideoFourCC::AVC || video_four_cc == VideoFourCC::HEVC)
                     {
-                        composition_time = Some(cursor.u24_be(f.composition_time)?);
+                        composition_time = Some(cursor.i24_be(f.composition_time)?);
                     }
                     tracks.insert(
                         id,
@@ -142,7 +142,7 @@ impl WireInspectWith<u8> for ExVideoTagHeader {
                                 && (video_four_cc == VideoFourCC::AVC
                                     || video_four_cc == VideoFourCC::HEVC)
                             {
-                                composition_time = Some(sub.u24_be(f.composition_time)?);
+                                composition_time = Some(sub.i24_be(f.composition_time)?);
                             }
                             let payload = Some(sub.remaining_bytes(f.track_payload));
                             Ok::<_, FLVError>((composition_time, payload))

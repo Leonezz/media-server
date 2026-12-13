@@ -3,6 +3,7 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicUsize, Ordering},
     task::Poll,
 };
 
@@ -10,7 +11,7 @@ use tokio::{io::ReadBuf, net::UdpSocket};
 use utils::random::random_u16;
 
 use crate::{
-    engine::RtspServerEngine,
+    engine::RtspUdpDatagram,
     errors::{RtspServerError, RtspServerResult},
 };
 
@@ -66,39 +67,61 @@ impl UdpPair {
 }
 
 #[derive(Default)]
-pub(super) struct UdpTracks(Vec<(usize, UdpPair)>);
+pub(super) struct UdpTracks {
+    pairs: Vec<(usize, UdpPair)>,
+    next: AtomicUsize,
+}
 
 impl UdpTracks {
     pub(super) fn add(&mut self, index: usize, pair: UdpPair) {
-        self.0.push((index, pair));
+        self.pairs.push((index, pair));
     }
 
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.pairs.clear();
     }
 
-    pub(super) async fn flush(&self, engine: &mut RtspServerEngine) {
-        while let Some(dgram) = engine.pop_outbound_udp() {
-            if let Some((_, pair)) = self.0.iter().find(|(index, _)| *index == dgram.track_index) {
-                let socket = if dgram.is_rtcp {
-                    &pair.rtcp_sock
-                } else {
-                    &pair.rtp_sock
-                };
-                let _ = socket.send(&dgram.payload).await;
-            }
+    pub(super) async fn send(&self, packet: Option<&RtspUdpDatagram>) -> io::Result<usize> {
+        let Some(packet) = packet else {
+            return std::future::pending().await;
+        };
+        let (_, pair) = self
+            .pairs
+            .iter()
+            .find(|(i, _)| *i == packet.track_index)
+            .ok_or_else(|| io::Error::other("UDP track released"))?;
+        let socket = if packet.is_rtcp {
+            &pair.rtcp_sock
+        } else {
+            &pair.rtp_sock
+        };
+        let deadline = tokio::time::Instant::from_std(packet.deadline);
+        if deadline <= tokio::time::Instant::now() {
+            return Err(io::ErrorKind::TimedOut.into());
         }
+        tokio::time::timeout_at(deadline, socket.send(&packet.payload))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
     pub(super) async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, bool, usize)> {
         std::future::poll_fn(|cx| {
-            for (index, pair) in &self.0 {
-                for (is_rtcp, socket) in [(false, &pair.rtp_sock), (true, &pair.rtcp_sock)] {
-                    let mut rb = ReadBuf::new(buf);
-                    if let Poll::Ready(res) = socket.poll_recv(cx, &mut rb) {
-                        res?;
-                        return Poll::Ready(Ok((*index, is_rtcp, rb.filled().len())));
-                    }
+            let count = 2 * self.pairs.len();
+            let first = self.next.load(Ordering::Relaxed);
+            for offset in 0..count {
+                let slot = (first + offset) % count;
+                let (index, pair) = &self.pairs[slot / 2];
+                let rtcp = slot % 2 == 1;
+                let socket = if rtcp {
+                    &pair.rtcp_sock
+                } else {
+                    &pair.rtp_sock
+                };
+                let mut rb = ReadBuf::new(buf);
+                if let Poll::Ready(result) = socket.poll_recv(cx, &mut rb) {
+                    result?;
+                    self.next.store(slot + 1, Ordering::Relaxed);
+                    return Poll::Ready(Ok((*index, rtcp, rb.filled().len())));
                 }
             }
             Poll::Pending

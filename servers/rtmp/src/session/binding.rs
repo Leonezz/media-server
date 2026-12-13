@@ -6,7 +6,7 @@ use server_utils::auth::{
 };
 use stream_center::{
     errors::{StreamCenterError, StreamCenterResult},
-    events::{Publication, PublishRequest, SubscribeRequest, Subscription},
+    events::{Publication, PublishError, PublishRequest, SubscribeRequest, Subscription},
     gop::MediaFrame,
     stream_source::{PlayProtocol, PublishProtocol},
 };
@@ -65,7 +65,21 @@ impl RtmpSession {
                 tracing::debug!("rtmp handshake completed ({:?})", mode);
                 self.obs.on_handshake_done();
             }
-            RtmpEngineEvent::Connected(info) => {
+            RtmpEngineEvent::Connected(info, credential) => {
+                if credential != AuthCredential::None {
+                    match self
+                        .auth
+                        .rtmp_connection(self.request_meta(), &credential)
+                        .await
+                    {
+                        Ok(connection) => self.connection = Some(connection),
+                        Err(error) => {
+                            // The engine staged Connect.Success before emitting Connected.
+                            self.engine.discard_outbound();
+                            return Err(error.into());
+                        }
+                    }
+                }
                 self.obs.on_connected(&info);
             }
             RtmpEngineEvent::PublishRequested {
@@ -94,7 +108,21 @@ impl RtmpSession {
                 };
                 for frame in frames {
                     self.obs.on_ingress_frame(&frame);
-                    publication.send(frame).await?;
+                    match publication.try_send(frame) {
+                        Ok(()) => {}
+                        Err(PublishError::Full(frame)) => {
+                            // Keep the same send future and its frame through I/O wakeups.
+                            Self::drive_external(
+                                &mut self.io,
+                                &mut self.engine,
+                                &mut self.obs,
+                                self.grant.as_ref().and_then(|grant| grant.expires_at),
+                                publication.send(*frame),
+                            )
+                            .await??;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
         }
@@ -109,14 +137,31 @@ impl RtmpSession {
         )
     }
 
+    async fn admit<T: server_utils::auth::Intent + Send>(
+        &mut self,
+        intent: T,
+        credential: AuthCredential,
+    ) -> RtmpServerResult<
+        Result<server_utils::auth::AuthorizedRequest<T>, server_utils::auth::AuthError>,
+    > {
+        if credential == AuthCredential::None
+            && let Some(connection) = &self.connection
+        {
+            return Ok(connection.authorize(intent));
+        }
+        let auth = self.auth.clone();
+        let meta = self.request_meta();
+        self.external(authorize(&auth, meta, intent, &credential))
+            .await
+    }
+
     async fn handle_publish_requested(
         &mut self,
         intent: PublishIntent,
         credential: AuthCredential,
         reply: RtmpPublishReply,
     ) -> RtmpServerResult<()> {
-        let authorized = match authorize(&self.auth, self.request_meta(), intent, &credential).await
-        {
+        let authorized = match self.admit(intent, credential).await? {
             Ok(request) => request,
             Err(error) => {
                 self.engine
@@ -125,12 +170,27 @@ impl RtmpSession {
             }
         };
         let (meta, intent, grant) = authorized.into_parts();
+        if let ActiveStreamRole::Publishing(publication) = &self.role
+            && publication.key().stream_id == intent.stream
+            && publication.lifetime().is_active()
+            && self
+                .grant
+                .as_ref()
+                .is_some_and(|active| !active.is_expired() && active == &grant)
+        {
+            return self.engine.confirm_publish(Instant::now(), &reply);
+        }
         self.teardown_active_role().await?;
         let mut request = PublishRequest::new(PublishProtocol::RTMP, intent.stream);
         request.endpoint = EndpointInfo::new(meta.session_id, meta.peer_addr);
-        request.attributes = grant.attributes;
-        match self.center.publish(request).await {
+        request.attributes = grant.attributes.clone();
+        let center = self.center.clone();
+        match self.external(center.publish(request)).await? {
             Ok(mut publication) => {
+                if grant.is_expired() {
+                    return Err(server_utils::auth::AuthError::forbidden("expired grant").into());
+                }
+                self.grant = Some(grant);
                 publication.ignore_control();
                 self.obs
                     .on_publish_started(&publication.key().stream_id.to_string());
@@ -160,8 +220,7 @@ impl RtmpSession {
         intent: PlayIntent,
         credential: AuthCredential,
     ) -> RtmpServerResult<()> {
-        let authorized = match authorize(&self.auth, self.request_meta(), intent, &credential).await
-        {
+        let authorized = match self.admit(intent, credential).await? {
             Ok(request) => request,
             Err(error) => {
                 self.engine
@@ -174,9 +233,14 @@ impl RtmpSession {
         let mut request =
             SubscribeRequest::current(PlayProtocol::RTMP, intent.stream, intent.options);
         request.endpoint = EndpointInfo::new(meta.session_id, meta.peer_addr);
-        request.attributes = grant.attributes;
-        match self.center.subscribe(request).await {
+        request.attributes = grant.attributes.clone();
+        let center = self.center.clone();
+        match self.external(center.subscribe(request)).await? {
             Ok(subscription) => {
+                if grant.is_expired() {
+                    return Err(server_utils::auth::AuthError::forbidden("expired grant").into());
+                }
+                self.grant = Some(grant);
                 self.obs.on_play_started(
                     &subscription.publication().stream_id.to_string(),
                     subscription.id(),
@@ -189,6 +253,7 @@ impl RtmpSession {
     }
 
     pub(super) async fn teardown_active_role(&mut self) -> RtmpServerResult<()> {
+        self.grant = None;
         let role = std::mem::replace(&mut self.role, ActiveStreamRole::Idle);
         match role {
             ActiveStreamRole::Publishing(publication) => publication.close().await?,

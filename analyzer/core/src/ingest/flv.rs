@@ -64,7 +64,7 @@ impl FlvTagIndexer {
         offset: usize,
     ) -> AnalyzerResult<()> {
         let tag =
-            FLVTag::decode_from_bytes(bytes.clone()).map_err(|err| AnalyzerError::ParseFailed {
+            FLVTag::decode_exact(bytes.clone()).map_err(|err| AnalyzerError::ParseFailed {
                 context: "FLV tag".to_owned(),
                 detail: err.to_string(),
             })?;
@@ -91,7 +91,7 @@ pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     }
 
     let header =
-        FLVHeader::decode_from_bytes(source.slice_bytes(0..FLVHeader::LEN)?).map_err(|err| {
+        FLVHeader::decode_exact(source.slice_bytes(0..FLVHeader::LEN)?).map_err(|err| {
             AnalyzerError::ParseFailed {
                 context: "FLV header".to_owned(),
                 detail: err.to_string(),
@@ -118,7 +118,7 @@ pub fn ingest_flv(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     while offset + FLVTagHeader::LEN <= bytes.len() {
         let tag_start = offset;
         let header_slice = source.slice_bytes(tag_start..tag_start + FLVTagHeader::LEN)?;
-        let tag_hdr = match FLVTagHeader::decode_from_bytes(header_slice) {
+        let tag_hdr = match FLVTagHeader::decode_exact(header_slice) {
             Ok(h) => h,
             Err(err) => {
                 // Record a trailing corrupted frame/tag entry if the remaining bytes fail header decode.
@@ -356,7 +356,7 @@ fn process_decoded_flv_tag(
                 if is_seq_hdr {
                     match codec {
                         CodecKind::H264 => {
-                            if let Ok(avcc) = codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::decode_from_bytes(body.clone()) {
+                            if let Ok(avcc) = codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::decode_exact(body.clone()) {
                                 *avcc_len_size = avcc.length_size_minus_one.saturating_add(1).clamp(1, 4);
                                 if let Some(sps) = avcc.sequence_parameter_sets.first() {
                                     let track = &mut draft.tracks[track_id.0 as usize];
@@ -388,7 +388,7 @@ fn process_decoded_flv_tag(
                         }
                         CodecKind::Hevc => {
                             if let Ok(hvcc) =
-                                codec_hevc::hvcc::HevcDecoderConfigurationRecord::decode_from_bytes(
+                                codec_hevc::hvcc::HevcDecoderConfigurationRecord::decode_exact(
                                     body.clone(),
                                 )
                             {
@@ -574,7 +574,7 @@ fn process_decoded_flv_tag(
                 // OpusHead.input_sample_rate describes the original input, not the PCM clock.
                 track.sample_rate = Some(48_000);
                 if is_seq_hdr {
-                    match OpusHead::decode_from_bytes(body.clone()) {
+                    match OpusHead::decode_exact(body.clone()) {
                         Ok(head) => {
                             track.channels = Some(u16::from(head.output_channel_count.get()));
                             track.decoder_config = Some(body.clone());

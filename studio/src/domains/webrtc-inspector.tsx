@@ -81,7 +81,7 @@ export function WebRtcSessionInspector({
             </div>
           </div>
           <div className="text-zinc-200">
-            ETag: "{s.signaling.etag}"
+            DTLS
             {s.signaling.dtls_setup ? ` · setup:${s.signaling.dtls_setup}` : ''}
           </div>
           <div className="text-[11px] text-zinc-400">

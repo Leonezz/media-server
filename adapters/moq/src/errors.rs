@@ -30,6 +30,16 @@ pub enum MoqAdapterError {
     UnsupportedCodec(String),
     #[error("unknown ingest track '{0}' (not declared in MSF catalog)")]
     UnknownTrack(String),
+    #[error("missing or unrepresentable timestamp on track {track} at {group}/{object}")]
+    Timestamp {
+        track: String,
+        group: u64,
+        object: u64,
+    },
+    #[error("pre-catalog queue exceeded its object or byte budget")]
+    PreCatalogLimit,
+    #[error("invalid catalog: {0}")]
+    Catalog(String),
 }
 
 pub type MoqAdapterResult<T> = Result<T, MoqAdapterError>;

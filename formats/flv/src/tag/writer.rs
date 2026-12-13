@@ -8,12 +8,14 @@ impl WireEncode for FLVTag {
     type Error = FLVError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let data_size_slot = self.tag_header.encode_with_data_size_slot(writer)?;
-        let body_start = writer.len();
-        self.body_with_filter.encode(writer)?;
-        let actual_data_size = (writer.len() - body_start) as u32;
-        writer.patch_u24_be(data_size_slot, actual_data_size)?;
-        Ok(())
+        writer.transaction(|writer| {
+            self.tag_header.encode_flags(writer);
+            writer.try_with_u24_be_len_excluding(7, |writer| {
+                self.tag_header.encode_suffix(writer)?;
+                self.body_with_filter.encode(writer)
+            })?;
+            Ok(())
+        })
     }
 
     fn encoded_size_hint(&self) -> usize {

@@ -151,7 +151,7 @@ pub struct RtmpClientEngine {
     pending_txs: HashMap<u64, RtmpS2CCommandsType>,
 
     flv_demux_state: FlvDemuxState,
-    publish_nalu_length_size: Option<u8>,
+    flv_mux: flv_adapter::FlvMuxState,
 
     sequencer: TapSequencer,
     inbound_csid_units: HashMap<u32, ChunkUnits>,
@@ -187,7 +187,7 @@ impl RtmpClientEngine {
             next_tx_id: 2,
             pending_txs: HashMap::new(),
             flv_demux_state: FlvDemuxState::default(),
-            publish_nalu_length_size: None,
+            flv_mux: flv_adapter::FlvMuxState::default(),
             sequencer: TapSequencer::new(),
             inbound_csid_units: HashMap::new(),
             frames_received: 0,

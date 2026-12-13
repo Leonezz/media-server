@@ -1,6 +1,6 @@
 use super::*;
 use clap::Parser;
-use server_utils::contracts::webrtc::IceServerConfig;
+use ice_formats::IceServerConfig;
 
 #[test]
 fn explicit_arguments_override_defaults() {
@@ -99,8 +99,8 @@ fn explicit_zero_and_false_win_over_environment_and_file() {
             "0",
             "--moq-enable",
             "false",
-            "--webrtc-enable-tcp",
-            "false",
+            "--webrtc-ice-tcp",
+            "disabled",
             "--otlp-base-endpoint",
             "http://cli:4318",
         ],
@@ -108,7 +108,7 @@ fn explicit_zero_and_false_win_over_environment_and_file() {
             ("YAM_CONFIG", "missing.ini"),
             ("YAM_HTTP_PORT", "invalid"),
             ("YAM_MOQ_ENABLE", "true"),
-            ("YAM_WEBRTC_ENABLE_TCP", "true"),
+            ("YAM_WEBRTC_ICE_TCP", "required"),
             ("YAM_RTMP_PORT", "21935"),
             ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://env/traces"),
         ],
@@ -117,7 +117,10 @@ fn explicit_zero_and_false_win_over_environment_and_file() {
     assert_eq!(cfg.http_server.config.port(), 0);
     assert_eq!(cfg.rtmp_server.config.port(), 21935);
     assert_eq!(cfg.webrtc().unwrap().port, 8080);
-    assert!(!cfg.webrtc().unwrap().enable_tcp);
+    assert_eq!(
+        cfg.webrtc().unwrap().ice_tcp,
+        webrtc_server::config::IceTcp::Disabled
+    );
     assert!(cfg.moq().is_none());
     assert_eq!(
         cfg.otlp().endpoint.public_url(),
@@ -260,10 +263,15 @@ fn toml_syntax_unknown_fields_and_overridden_values() {
 
 #[test]
 fn collector_urls_validate_transport_and_hide_export_query() {
+    let https = load(&["--otlp-endpoint", "https://collector/traces"], &[]).unwrap();
+    assert_eq!(
+        https.otlp().endpoint.public_url(),
+        "https://collector/traces"
+    );
     for url in [
         "ftp://secret",
         "not-a-url-secret",
-        "https://secret",
+        "https://host/#secret",
         "http://u:secret@host",
     ] {
         let err = rejected(load(&["--otlp-endpoint", url], &[]));

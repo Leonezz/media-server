@@ -18,6 +18,7 @@ pub trait Introspectable: Send + Sync + 'static {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct NodeMeta {
     pub id: u64,
+    pub instance_id: String,
     pub kind: String,
     pub key: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -39,6 +40,8 @@ pub struct NodeReport {
     pub meta: NodeMeta,
     pub uptime_ms: u64,
     pub lifecycle: NodeLifecycle,
+    pub sampled_at_unix_ms: Option<u64>,
+    pub version: u64,
     pub snapshot: serde_json::Value,
     pub recent_events: Vec<EventRecord>,
 }
@@ -73,17 +76,59 @@ mod imp {
         }
     }
 
+    use crate::event_layer::EventSink;
+    use std::collections::BTreeSet;
+    use std::sync::OnceLock;
+
     struct ActiveEntry {
         meta: NodeMeta,
         created_at: Instant,
         node: Arc<dyn DynIntrospectable>,
+        sampled: Mutex<Option<Arc<NodeReport>>>,
+        version: AtomicU64,
+    }
+
+    impl ActiveEntry {
+        fn report(&self) -> Arc<NodeReport> {
+            let now = Instant::now();
+            let version = self.version.fetch_add(1, Ordering::Relaxed) + 1;
+            let snapshot = self.node.inspect_json(now);
+            let report = Arc::new(NodeReport {
+                meta: self.meta.clone(),
+                uptime_ms: now.saturating_duration_since(self.created_at).as_millis() as u64,
+                lifecycle: NodeLifecycle::Active,
+                sampled_at_unix_ms: Some(unix_now_ms()),
+                version,
+                snapshot,
+                recent_events: Vec::new(),
+            });
+            if !report.snapshot.is_null()
+                && let Ok(mut cache) = self.sampled.lock()
+                && cache.as_ref().is_none_or(|old| old.version < version)
+            {
+                *cache = Some(report.clone());
+            }
+            report
+        }
+    }
+
+    #[derive(Default)]
+    struct Registry {
+        active: BTreeMap<u64, Arc<ActiveEntry>>,
+        by_key: BTreeMap<(String, String), BTreeSet<u64>>,
+        closed: VecDeque<(Arc<NodeReport>, usize)>,
+        closed_bytes: usize,
+    }
+
+    enum Selection {
+        Active(Arc<ActiveEntry>),
+        Closed(Arc<NodeReport>),
     }
 
     pub struct IntrospectRegistry {
         closed_capacity: usize,
         next_id: AtomicU64,
-        active: RwLock<BTreeMap<(String, String), ActiveEntry>>,
-        closed_ring: Mutex<VecDeque<NodeReport>>,
+        entries: RwLock<Registry>,
         event_store: Arc<EventStore>,
     }
 
@@ -91,21 +136,18 @@ mod imp {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("IntrospectRegistry")
                 .field("closed_capacity", &self.closed_capacity)
-                .finish()
+                .finish_non_exhaustive()
         }
     }
-
     impl IntrospectRegistry {
         pub(crate) fn new(closed_capacity: usize, event_store: Arc<EventStore>) -> Self {
             Self {
-                closed_capacity: closed_capacity.max(1),
+                closed_capacity,
                 next_id: AtomicU64::new(1),
-                active: RwLock::new(BTreeMap::new()),
-                closed_ring: Mutex::new(VecDeque::with_capacity(closed_capacity.min(256))),
+                entries: RwLock::default(),
                 event_store,
             }
         }
-
         pub(crate) fn register<N: Introspectable>(
             self: &Arc<Self>,
             key: String,
@@ -113,194 +155,214 @@ mod imp {
             node: N,
         ) -> NodeGuard<N> {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let created_at = Instant::now();
-            let created_unix_ms = unix_now_ms();
+            let instance_id = format!("{}.{}", self.event_store.runtime_id, id);
+            let sink = self
+                .event_store
+                .sink(Some((instance_id.clone(), key.clone())));
             let meta = NodeMeta {
                 id,
+                instance_id,
                 kind: N::KIND.to_owned(),
                 key: key.clone(),
                 labels,
-                created_unix_ms,
+                created_unix_ms: unix_now_ms(),
             };
-            let node_arc = Arc::new(node);
-            let dyn_arc: Arc<dyn DynIntrospectable> = node_arc.clone();
-
-            if let Ok(mut active) = self.active.write() {
-                active.insert(
-                    (N::KIND.to_owned(), key.clone()),
-                    ActiveEntry {
-                        meta: meta.clone(),
-                        created_at,
-                        node: dyn_arc,
-                    },
-                );
-            }
-
+            let node = Arc::new(node);
+            let entry = Arc::new(ActiveEntry {
+                meta,
+                created_at: Instant::now(),
+                node: node.clone(),
+                sampled: Mutex::default(),
+                version: AtomicU64::default(),
+            });
+            let mut state = self.entries.write().expect("introspection registry");
+            state.active.insert(id, entry.clone());
+            state
+                .by_key
+                .entry((N::KIND.to_owned(), key.clone()))
+                .or_default()
+                .insert(id);
             NodeGuard {
-                node: node_arc,
+                node,
                 key,
                 registration: Some(GuardRegistration {
-                    meta,
-                    created_at,
+                    entry,
+                    sink,
                     registry: Arc::downgrade(self),
-                    close_reason: None,
+                    session: OnceLock::new(),
+                    terminal: OnceLock::new(),
                 }),
             }
         }
-
         pub(crate) fn active_counts_by_kind(&self) -> BTreeMap<String, usize> {
-            let Ok(active) = self.active.read() else {
-                return BTreeMap::new();
-            };
             let mut counts = BTreeMap::new();
-            for (kind, _) in active.keys() {
-                *counts.entry(kind.clone()).or_insert(0) += 1;
+            if let Ok(state) = self.entries.read() {
+                for ((kind, _), ids) in &state.by_key {
+                    *counts.entry(kind.clone()).or_insert(0) += ids.len();
+                }
             }
             counts
         }
-
         pub(crate) fn closed_count(&self) -> usize {
-            self.closed_ring.lock().map_or(0, |r| r.len())
+            self.entries.read().map_or(0, |state| state.closed.len())
         }
-
-        pub(crate) fn list_nodes(
+        fn inspect(&self, selection: Selection, with_events: bool) -> NodeReport {
+            let mut report = Arc::unwrap_or_clone(match selection {
+                Selection::Active(entry) => entry.report(),
+                Selection::Closed(report) => report,
+            });
+            if with_events {
+                report.recent_events = self.event_store.node_events(&report.meta.instance_id);
+            }
+            report
+        }
+        pub(crate) fn list_page(
             &self,
-            kind_filter: Option<&str>,
+            kind: Option<&str>,
             include_closed: bool,
+            offset: usize,
+            limit: usize,
+            exclude: Option<&str>,
         ) -> Vec<NodeReport> {
-            let now = Instant::now();
-            let mut out = Vec::new();
-
-            if let Ok(active) = self.active.read() {
-                for ((kind, _), entry) in active.iter() {
-                    if let Some(filter) = kind_filter
-                        && kind != filter
-                    {
-                        continue;
-                    }
-                    out.push(NodeReport {
-                        meta: entry.meta.clone(),
-                        uptime_ms: now.saturating_duration_since(entry.created_at).as_millis()
-                            as u64,
-                        lifecycle: NodeLifecycle::Active,
-                        snapshot: entry.node.inspect_json(now),
-                        recent_events: self.event_store.node_events(&entry.meta.key),
-                    });
-                }
-            }
-
-            if include_closed && let Ok(closed) = self.closed_ring.lock() {
-                for rep in closed.iter().rev() {
-                    if let Some(filter) = kind_filter
-                        && rep.meta.kind != filter
-                    {
-                        continue;
-                    }
-                    out.push(rep.clone());
-                }
-            }
-
-            out
+            let accept = |meta: &NodeMeta| {
+                kind.is_none_or(|k| k == meta.kind) && exclude != Some(meta.kind.as_str())
+            };
+            let selected = {
+                let Ok(state) = self.entries.read() else {
+                    return Vec::new();
+                };
+                let active = state
+                    .active
+                    .values()
+                    .filter(|e| accept(&e.meta))
+                    .cloned()
+                    .map(Selection::Active);
+                let closed = state
+                    .closed
+                    .iter()
+                    .rev()
+                    .filter(|(e, _)| include_closed && accept(&e.meta))
+                    .map(|(e, _)| Selection::Closed(e.clone()));
+                active
+                    .chain(closed)
+                    .skip(offset)
+                    .take(limit.min(200))
+                    .collect::<Vec<_>>()
+            };
+            selected
+                .into_iter()
+                .map(|e| self.inspect(e, false))
+                .collect()
         }
-
         pub(crate) fn get_node(
             &self,
-            kind_filter: Option<&str>,
+            kind: Option<&str>,
             key: &str,
             include_closed: bool,
         ) -> Option<NodeReport> {
-            let now = Instant::now();
-            if let Ok(active) = self.active.read() {
-                if let Some(kind) = kind_filter {
-                    if let Some(entry) = active.get(&(kind.to_owned(), key.to_owned())) {
-                        return Some(NodeReport {
-                            meta: entry.meta.clone(),
-                            uptime_ms: now.saturating_duration_since(entry.created_at).as_millis()
-                                as u64,
-                            lifecycle: NodeLifecycle::Active,
-                            snapshot: entry.node.inspect_json(now),
-                            recent_events: self.event_store.node_events(&entry.meta.key),
-                        });
-                    }
-                } else {
-                    for ((_, entry_key), entry) in active.iter() {
-                        if entry_key == key {
-                            return Some(NodeReport {
-                                meta: entry.meta.clone(),
-                                uptime_ms: now
-                                    .saturating_duration_since(entry.created_at)
-                                    .as_millis() as u64,
-                                lifecycle: NodeLifecycle::Active,
-                                snapshot: entry.node.inspect_json(now),
-                                recent_events: self.event_store.node_events(&entry.meta.key),
-                            });
-                        }
-                    }
-                }
-            }
-
-            if include_closed && let Ok(closed) = self.closed_ring.lock() {
-                for rep in closed.iter().rev() {
-                    if rep.meta.key == key
-                        && kind_filter.is_none_or(|filter| rep.meta.kind == filter)
-                    {
-                        return Some(rep.clone());
-                    }
-                }
-            }
-
-            None
-        }
-
-        fn unregister_and_archive(
-            &self,
-            meta: NodeMeta,
-            created_at: Instant,
-            final_snapshot: serde_json::Value,
-            reason: String,
-        ) {
-            let now = Instant::now();
-            let closed_unix_ms = unix_now_ms();
-            let map_key = (meta.kind.clone(), meta.key.clone());
-
-            if let Ok(mut active) = self.active.write()
-                && active.get(&map_key).is_some_and(|e| e.meta.id == meta.id)
-            {
-                active.remove(&map_key);
-            }
-
-            let recent_events = self.event_store.take_node_events(&meta.key);
-            let report = NodeReport {
-                meta,
-                uptime_ms: now.saturating_duration_since(created_at).as_millis() as u64,
-                lifecycle: NodeLifecycle::Closed {
-                    closed_unix_ms,
-                    reason,
-                },
-                snapshot: final_snapshot,
-                recent_events,
+            let selected = {
+                let state = self.entries.read().ok()?;
+                let active = match kind {
+                    Some(k) => state
+                        .by_key
+                        .get(&(k.to_owned(), key.to_owned()))
+                        .and_then(|ids| ids.last())
+                        .and_then(|id| state.active.get(id)),
+                    None => state.active.values().rev().find(|e| e.meta.key == key),
+                };
+                active.cloned().map(Selection::Active).or_else(|| {
+                    state
+                        .closed
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| {
+                            include_closed
+                                && r.meta.key == key
+                                && kind.is_none_or(|k| k == r.meta.kind)
+                        })
+                        .map(|(r, _)| Selection::Closed(r.clone()))
+                })?
             };
-
-            if let Ok(mut closed) = self.closed_ring.lock() {
-                if closed.len() >= self.closed_capacity {
-                    closed.pop_front();
+            Some(self.inspect(selected, true))
+        }
+        pub(crate) fn get_instance(&self, instance: &str) -> Option<NodeReport> {
+            let (runtime, id) = instance.rsplit_once('.')?;
+            if runtime != self.event_store.runtime_id {
+                return None;
+            }
+            let id = id.parse::<u64>().ok()?;
+            let selected = {
+                let state = self.entries.read().ok()?;
+                state
+                    .active
+                    .get(&id)
+                    .cloned()
+                    .map(Selection::Active)
+                    .or_else(|| {
+                        state
+                            .closed
+                            .iter()
+                            .find(|(r, _)| r.meta.id == id)
+                            .map(|(r, _)| Selection::Closed(r.clone()))
+                    })?
+            };
+            Some(self.inspect(selected, true))
+        }
+        fn archive(&self, entry: &ActiveEntry, reason: String, report: Option<Arc<NodeReport>>) {
+            let mut report = report
+                .map(Arc::unwrap_or_clone)
+                .unwrap_or_else(|| NodeReport {
+                    meta: entry.meta.clone(),
+                    uptime_ms: 0,
+                    lifecycle: NodeLifecycle::Active,
+                    version: 0,
+                    sampled_at_unix_ms: None,
+                    snapshot: serde_json::Value::Null,
+                    recent_events: Vec::new(),
+                });
+            report.lifecycle = NodeLifecycle::Closed {
+                closed_unix_ms: unix_now_ms(),
+                reason,
+            };
+            report.uptime_ms = entry.created_at.elapsed().as_millis() as u64;
+            let size = serde_json::to_vec(&report).map_or(0, |v| v.len());
+            let key = (entry.meta.kind.clone(), entry.meta.key.clone());
+            let Ok(mut state) = self.entries.write() else {
+                return;
+            };
+            if state.active.remove(&entry.meta.id).is_none() {
+                return;
+            }
+            if let Some(ids) = state.by_key.get_mut(&key) {
+                ids.remove(&entry.meta.id);
+                if ids.is_empty() {
+                    state.by_key.remove(&key);
                 }
-                closed.push_back(report);
+            }
+            state.closed.push_back((Arc::new(report), size));
+            state.closed_bytes += size;
+            while state.closed.len() > self.closed_capacity || state.closed_bytes > 8 * 1024 * 1024
+            {
+                if let Some((_, bytes)) = state.closed.pop_front() {
+                    state.closed_bytes -= bytes;
+                }
             }
         }
     }
-
-    struct GuardRegistration {
-        meta: NodeMeta,
-        created_at: Instant,
-        registry: Weak<IntrospectRegistry>,
-        close_reason: Option<String>,
+    struct Session {
+        protocol: &'static str,
+        role: &'static str,
+        terminal_kind: &'static str,
+        stream: Option<String>,
+        started: Instant,
     }
-
-    /// RAII lifecycle handle (`!Clone`) for a registered [`Introspectable`] node.
-    ///
-    /// Dropping `NodeGuard<N>` automatically captures a final post-mortem snapshot and
-    /// moves the node from the active table into `RecentClosedRing`.
+    struct GuardRegistration {
+        entry: Arc<ActiveEntry>,
+        sink: EventSink,
+        registry: Weak<IntrospectRegistry>,
+        session: OnceLock<Session>,
+        terminal: OnceLock<(&'static str, &'static str, serde_json::Value)>,
+    }
     #[must_use = "dropping NodeGuard immediately unregisters and archives the node"]
     pub struct NodeGuard<N: Introspectable> {
         node: Arc<N>,
@@ -336,10 +398,86 @@ mod imp {
             Arc::clone(&self.node)
         }
 
-        /// Explicitly close the node with a semantic reason (e.g. `"client_delete"`, `"idle_timeout"`).
+        pub fn events(&self) -> EventSink {
+            self.registration
+                .as_ref()
+                .map(|r| r.sink.clone())
+                .unwrap_or_default()
+        }
+
+        /// Arm one resource-specific terminal event for explicit close or Drop.
+        pub fn on_close(
+            &self,
+            domain: &'static str,
+            kind: &'static str,
+            fields: serde_json::Value,
+        ) {
+            if let Some(reg) = &self.registration {
+                let _ = reg.terminal.set((domain, kind, fields));
+            }
+        }
+        /// Record successful activation exactly once, after the protocol commits.
+        pub fn activate(
+            &self,
+            protocol: &'static str,
+            role: &'static str,
+            terminal_kind: &'static str,
+            stream: Option<&str>,
+        ) {
+            if let Some(reg) = &self.registration {
+                reg.session.get_or_init(|| {
+                    crate::gauge!("yams_sessions_active","protocol"=>protocol,"role"=>role)
+                        .increment(1.0);
+                    crate::counter!("yams_sessions_opened_total","protocol"=>protocol,"role"=>role)
+                        .increment(1);
+                    Session {
+                        protocol,
+                        role,
+                        terminal_kind,
+                        stream: stream.map(str::to_owned),
+                        started: Instant::now(),
+                    }
+                });
+            }
+        }
         pub fn close_with(mut self, reason: impl Into<String>) {
-            if let Some(ref mut reg) = self.registration {
-                reg.close_reason = Some(reason.into());
+            if self.registration.is_some() {
+                self.finish(Some(reason.into()));
+            }
+        }
+        fn finish(&mut self, reason: Option<String>) {
+            let Some(reg) = self.registration.take() else {
+                return;
+            };
+            let sample = if reason.is_some() {
+                Some(reg.entry.report())
+            } else {
+                reg.entry.sampled.lock().ok().and_then(|mut v| v.take())
+            };
+            let reason = reason.unwrap_or_else(|| "dropped".into());
+            let terminal = if let Some(session) = reg.session.get() {
+                let Session { protocol, role, .. } = *session;
+                crate::gauge!("yams_sessions_active","protocol"=>protocol,"role"=>role)
+                    .decrement(1.0);
+                crate::counter!("yams_sessions_closed_total","protocol"=>protocol,"role"=>role)
+                    .increment(1);
+                crate::histogram!("yams_session_duration_seconds","protocol"=>protocol,"role"=>role).record(session.started.elapsed().as_secs_f64());
+                Some((
+                    protocol,
+                    session.terminal_kind,
+                    serde_json::json!({"reason":reason,"stream":session.stream,"role":role}),
+                ))
+            } else {
+                reg.terminal.into_inner().map(|(domain, kind, mut fields)| {
+                    if let Some(obj) = fields.as_object_mut() {
+                        obj.insert("reason".into(), serde_json::Value::String(reason.clone()));
+                    }
+                    (domain, kind, fields)
+                })
+            };
+            reg.sink.seal(terminal);
+            if let Some(registry) = reg.registry.upgrade() {
+                registry.archive(&reg.entry, reason, sample);
             }
         }
     }
@@ -355,14 +493,7 @@ mod imp {
 
     impl<N: Introspectable> Drop for NodeGuard<N> {
         fn drop(&mut self) {
-            if let Some(reg) = self.registration.take()
-                && let Some(registry) = reg.registry.upgrade()
-            {
-                let final_snapshot =
-                    serde_json::to_value(self.node.inspect(Instant::now())).unwrap_or_default();
-                let reason = reg.close_reason.unwrap_or_else(|| "dropped".to_owned());
-                registry.unregister_and_archive(reg.meta, reg.created_at, final_snapshot, reason);
-            }
+            self.finish(None);
         }
     }
 }
@@ -408,6 +539,12 @@ mod imp {
 
         #[inline(always)]
         pub fn close_with(self, _reason: impl Into<String>) {}
+        pub fn events(&self) -> crate::EventSink {
+            crate::EventSink::default()
+        }
+        pub fn on_close(&self, _: &'static str, _: &'static str, _: serde_json::Value) {}
+        pub fn activate(&self, _: &'static str, _: &'static str, _: &'static str, _: Option<&str>) {
+        }
     }
 
     impl<N: Introspectable> Deref for NodeGuard<N> {

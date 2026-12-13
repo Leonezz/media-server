@@ -34,7 +34,7 @@ mod dialog;
 mod tracks;
 mod transaction;
 
-use tracks::ClientTrackState;
+use tracks::{ClientTrackState, PendingSample};
 use transaction::Transactions;
 
 pub const DEFAULT_RTSP_CLIENT_USER_AGENT: &str = "yams-rtsp-client/0.1";
@@ -156,7 +156,7 @@ pub enum RtspClientEvent {
         session_id: Option<String>,
         tracks_count: usize,
     },
-    /// Assembled inbound [`SequencedMediaFrame`] ready for the consumer [`client_utils::sink::MediaSink`].
+    /// Assembled inbound [`SequencedMediaFrame`] ready for the consumer [`client_utils::sink::FrameSink`].
     MediaFrame(SequencedMediaFrame),
     /// Downstream RTSP server sent an RTCP `PLI` or `FIR` requesting an immediate video keyframe.
     KeyFrameRequested,
@@ -191,6 +191,7 @@ pub struct RtspClientEngine {
     session_timeout: Duration,
     keepalive_deadline: Option<Instant>,
     tracks: Vec<ClientTrackState>,
+    pending_sample: Option<PendingSample>,
     interleaved_channels: HashMap<u8, (usize, bool)>,
     tap_seq: TapSequencer,
     last_rx_at: Instant,
@@ -287,6 +288,7 @@ impl RtspClientEngine {
             session_timeout: Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS),
             keepalive_deadline: None,
             tracks: Vec::new(),
+            pending_sample: None,
             interleaved_channels: HashMap::new(),
             tap_seq: TapSequencer::new(),
             last_rx_at: now,
@@ -353,6 +355,10 @@ impl RtspClientEngine {
     }
 
     #[inline]
+    pub fn pending_udp(&self) -> Option<&RtspUdpOutbound> {
+        self.udp_out.front()
+    }
+
     pub fn pop_outbound_udp(&mut self) -> Option<RtspUdpOutbound> {
         let pkt = self.udp_out.pop_front()?;
         self.total_tx_bytes = self.total_tx_bytes.saturating_add(pkt.payload.len() as u64);
@@ -499,6 +505,7 @@ impl RtspClientEngine {
             return Ok(());
         }
 
+        self.cancel_pending_sample();
         self.send_bye(now, tap);
         self.transactions.cancel();
         self.keepalive_deadline = None;

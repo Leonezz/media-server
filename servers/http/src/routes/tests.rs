@@ -2,6 +2,10 @@ use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
+use webrtc_signaling::{
+    WebRtcSignaling, WebRtcSignalingError, WhepPlayResponse,
+    server::{Command, channel},
+};
 
 use axum::{
     Router,
@@ -11,15 +15,10 @@ use axum::{
 };
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::ObservabilityHub;
-use server_utils::{
-    auth::{
-        Action, AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthProtocol, AuthRequest,
-        Grant, PlayIntent, ResourceAction, SharedAuthMiddleware, noop_auth_middleware,
-    },
-    contracts::webrtc::{
-        WebRtcSelectLayerRequest, WebRtcSignalingError, WhepPlayRequest, WhepPlayResponse,
-    },
-    service_bus::ServiceBus,
+use server_utils::auth::{
+    AccessPolicy, Action, AdmissionService, Approval, AuthCredential, AuthError, AuthFuture,
+    AuthProtocol, AuthRequest, Authenticator, Decision, Identity, PlayIntent, PolicyInput,
+    ResourceAction,
 };
 use stream_center::{
     events::PublishRequest, stream_center::StreamCenter, stream_source::PublishProtocol,
@@ -35,15 +34,15 @@ use crate::{
     server::{HttpServer, HttpServerContext},
 };
 
-fn router(auth: SharedAuthMiddleware, bus: ServiceBus, center: &StreamCenter) -> Router {
+fn router(auth: AdmissionService, bus: WebRtcSignaling, center: &StreamCenter) -> Router {
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         stream_center: center.handle(),
-        service_bus: bus,
+        signaling: Some(bus),
         observability: ObservabilityHub::noop(),
         auth,
-        ice_servers: Vec::new(),
+        client_ice_servers: Vec::new(),
     })
 }
 
@@ -61,25 +60,14 @@ struct Policy {
     controls: Mutex<Vec<ResourceAction>>,
 }
 
-impl AuthMiddleware for Policy {
+impl Authenticator for Policy {
     fn authenticate<'a>(&'a self, req: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
-            match req.action {
-                Action::Play(play) => self
-                    .plays
-                    .lock()
-                    .unwrap()
-                    .push((req.meta.protocol, play.clone())),
-                Action::Resource(resource) => self.controls.lock().unwrap().push(resource.action),
-                _ => {}
-            }
             match req.credential {
                 AuthCredential::None => Err(AuthError::unauthorized("private-policy-reason")),
-                AuthCredential::Bearer(v) if v == "approved" => Ok(Grant {
-                    subject: Some("viewer".into()),
-                    attributes: PublicAttributes::new("retained".into()).unwrap(),
-                    ..Grant::default()
-                }),
+                AuthCredential::Bearer(v) if v == "approved" => {
+                    Ok(Identity::authenticated("test", "viewer"))
+                }
                 _ => Err(AuthError::forbidden("private-policy-reason")),
             }
         })
@@ -89,8 +77,8 @@ impl AuthMiddleware for Policy {
 #[tokio::test]
 async fn paths_and_parameters_have_one_unambiguous_representation() {
     let app = router(
-        noop_auth_middleware(),
-        ServiceBus::new(),
+        server_utils::auth::AdmissionService::local_development(),
+        channel().0,
         &StreamCenter::new(),
     );
     for (method, path, status) in [
@@ -151,7 +139,11 @@ async fn paths_and_parameters_have_one_unambiguous_representation() {
 #[tokio::test]
 async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization() {
     let policy = Arc::new(Policy::default());
-    let app = router(policy.clone(), ServiceBus::new(), &StreamCenter::new());
+    let app = router(
+        AdmissionService::new(policy.clone(), policy.clone()),
+        channel().0,
+        &StreamCenter::new(),
+    );
     for (method, uri) in [
         (Method::POST, "/webrtc/v1/whip/a/b"),
         (Method::POST, "/webrtc/v1/whep/a/b"),
@@ -173,14 +165,9 @@ async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization()
         assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         assert!(to_bytes(resp.into_body(), 1024).await.unwrap().is_empty());
     }
-    assert_eq!(
-        *policy.controls.lock().unwrap(),
-        [
-            ResourceAction::Patch,
-            ResourceAction::Delete,
-            ResourceAction::SelectLayer,
-            ResourceAction::ResetLayer
-        ]
+    assert!(
+        policy.controls.lock().unwrap().is_empty(),
+        "denied identities must never reach policy"
     );
     let mut req = request(Method::GET, "/live_stream/v1/live/x.flv", Body::empty());
     req.headers_mut()
@@ -193,10 +180,13 @@ async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization()
 #[tokio::test]
 async fn flv_and_whep_share_the_authorized_target_options_and_trusted_peer() {
     let policy = Arc::new(Policy::default());
-    let bus = ServiceBus::new();
-    let mut whep = bus.register::<WhepPlayRequest>().await.unwrap();
+    let (bus, mut whep) = channel();
     let mut center = StreamCenter::new();
-    let app = router(policy.clone(), bus, &center);
+    let app = router(
+        AdmissionService::new(policy.clone(), policy.clone()),
+        bus,
+        &center,
+    );
     let handle = center.handle();
     let task = tokio::spawn(async move { center.run().await.unwrap() });
     let peer: SocketAddr = "127.0.0.1:4567".parse().unwrap();
@@ -234,20 +224,29 @@ async fn flv_and_whep_share_the_authorized_target_options_and_trusted_peer() {
         "/webrtc/v1/whep/app/cam%252F.flv?tracks=video&replayGops=0",
     );
     let handler = async {
-        let call = whep.recv().await.unwrap();
+        let Command::Play(call) = whep.recv().await.unwrap() else {
+            panic!()
+        };
         let auth = &call.request.authorization;
         assert_eq!(auth.meta().peer_addr, Some(peer));
         assert_eq!(auth.payload().stream, stream);
         assert_eq!(auth.payload().options, sub.options);
         assert_eq!(auth.grant().attributes, sub.attributes);
         assert!(call.request.offer_sdp.is_none());
-        call.respond(Ok(WhepPlayResponse {
-            session_id: "session".into(),
-            sdp: "sdp".into(),
-            etag: "etag".into(),
-            has_simulcast: true,
-        }))
-        .unwrap();
+        assert!(
+            call.responder
+                .offer(
+                    WhepPlayResponse {
+                        session_id: "session".into(),
+                        sdp: "sdp".into(),
+                        etag: "etag".into(),
+                        has_simulcast: true,
+                    },
+                    3,
+                    || true
+                )
+                .await
+        );
     };
     let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         tokio::join!(app.oneshot(req), handler)
@@ -270,9 +269,12 @@ async fn flv_and_whep_share_the_authorized_target_options_and_trusted_peer() {
 
 #[tokio::test]
 async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
-    let bus = ServiceBus::new();
-    let mut layers = bus.register::<WebRtcSelectLayerRequest>().await.unwrap();
-    let app = router(noop_auth_middleware(), bus, &StreamCenter::new());
+    let (bus, mut layers) = channel();
+    let app = router(
+        server_utils::auth::AdmissionService::local_development(),
+        bus,
+        &StreamCenter::new(),
+    );
     let layer = "/webrtc/v1/resource/session/layer";
     let json = |body| {
         Request::builder()
@@ -308,13 +310,16 @@ async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
         ),
     ] {
         let handler = async {
-            let call = layers.recv().await.unwrap();
+            let Command::SelectLayer(call) = layers.recv().await.unwrap() else {
+                panic!()
+            };
             assert_eq!(call.request.layer, expected);
             assert_eq!(call.request.authorization.payload().action, action);
-            call.respond(Err(WebRtcSignalingError::BadRequest(
-                "private-service-diagnostic".into(),
-            )))
-            .unwrap();
+            call.responder
+                .send(Err(WebRtcSignalingError::BadRequest(
+                    "private-service-diagnostic".into(),
+                )))
+                .unwrap();
         };
         let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             tokio::join!(app.clone().oneshot(req), handler)
@@ -347,7 +352,11 @@ async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
 #[tokio::test]
 async fn flv_rejects_incompatible_output_before_response_headers() {
     let mut center = StreamCenter::new();
-    let app = router(noop_auth_middleware(), ServiceBus::new(), &center);
+    let app = router(
+        server_utils::auth::AdmissionService::local_development(),
+        channel().0,
+        &center,
+    );
     let handle = center.handle();
     let task = tokio::spawn(async move { center.run().await.unwrap() });
     let id = StreamIdentifier::new("live".into(), "quiet".into()).unwrap();
@@ -372,4 +381,22 @@ async fn flv_rejects_incompatible_output_before_response_headers() {
         assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
     }
     task.abort();
+}
+
+impl AccessPolicy for Policy {
+    fn evaluate(&self, req: PolicyInput<'_>) -> Result<Decision, AuthError> {
+        match req.action {
+            Action::Play(play) => self
+                .plays
+                .lock()
+                .unwrap()
+                .push((req.meta.protocol, play.clone())),
+            Action::Resource(resource) => self.controls.lock().unwrap().push(resource.action),
+            _ => {}
+        }
+        Ok(Decision::Allow(Approval {
+            attributes: PublicAttributes::new("retained".into()).unwrap(),
+            ..Default::default()
+        }))
+    }
 }

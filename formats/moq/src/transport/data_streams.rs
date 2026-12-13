@@ -380,7 +380,7 @@ impl SubgroupObjectRecord {
             return Ok(None);
         }
         let raw = buf.split_to(frame_len).freeze();
-        Self::decode_with_from_bytes(raw, has_properties).map(Some)
+        Self::decode_with_exact(raw, has_properties).map(Some)
     }
 }
 

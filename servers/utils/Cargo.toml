@@ -20,12 +20,11 @@ url = { workspace = true }
 percent-encoding = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync","time"] }
 tokio-util = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
-ice-formats = { workspace = true }
 utils = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

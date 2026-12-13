@@ -1,12 +1,13 @@
+import { readEventPages } from './event-feed';
 import type {
   CpuProfileReport,
-  EventRecord,
+  EventPage,
   NodeReport,
   OverviewReport,
   ServerProtocolsInfo,
   StreamSnapshot,
 } from '@/types/observability';
-import { moqTransportUrl, streamPath } from './media/media-request';
+import { resolveMoqEndpoint, streamPath } from './media/media-request';
 
 export interface ServerTarget {
   id: string;
@@ -48,8 +49,7 @@ export function resolveEndpoints(
   }
 
   const host = target.hostOverride?.trim() || parsedHost;
-  const moqPort = info?.moq?.port || 4443;
-  const moqPath = info?.moq?.webtransport_path || '/moq';
+  const moq = resolveMoqEndpoint(parsedHost, info?.moq);
 
   return {
     host,
@@ -58,42 +58,56 @@ export function resolveEndpoints(
     rtmpPort: target.rtmpPortOverride || info?.rtmp.port || 1935,
     rtspPort: target.rtspPortOverride || info?.rtsp.port || 8554,
     webrtcUdpPort: info?.webrtc_udp.port || 8000,
-    moqPort,
-    moqWebTransportUrl: moqTransportUrl(parsedHost, moqPort, moqPath)?.href ?? '服务端 MoQ 地址无效',
-    moqCertHashes: info?.moq?.cert_sha256_hashes ?? [],
+    moqPort: moq?.port ?? 0,
+    moqWebTransportUrl: moq?.url.href ?? 'MoQ 服务不可用',
+    moqCertHashes: moq?.hashes ?? [],
     rtmpEnabled: info ? info.rtmp.enabled : true,
     rtspEnabled: info ? info.rtsp.enabled : true,
     webrtcEnabled: info ? info.webrtc_udp.enabled : true,
-    moqEnabled: info?.moq ? info.moq.enabled : true,
+    moqEnabled: moq !== null,
   };
 }
 
-async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(url, { signal, redirect: 'error', referrerPolicy: 'no-referrer' });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+export class AccessError extends Error {
+  readonly status: 401 | 403;
+  constructor(status: 401 | 403) {
+    super('HTTP ' + status);
+    this.status = status;
   }
-  return (await res.json()) as T;
 }
 
 export class YamsApiClient {
   readonly baseUrl: string;
+  private readonly token: string;
 
-  constructor(baseUrl: string) {
+  constructor(baseUrl: string, token = '') {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
+    this.token = token;
+  }
+
+  private async request(url: string, signal?: AbortSignal): Promise<Response> {
+    const headers = this.token ? { Authorization: 'Bearer ' + this.token } : undefined;
+    const res = await fetch(url, { signal, headers, cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
+    if (res.status === 401 || res.status === 403) throw new AccessError(res.status);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res;
+  }
+
+  private async getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+    return (await this.request(url, signal)).json() as Promise<T>;
   }
 
   fetchServerInfo(signal?: AbortSignal): Promise<ServerProtocolsInfo> {
-    return getJson<ServerProtocolsInfo>(`${this.baseUrl}/rest/v1/server-info`, signal);
+    return this.getJson<ServerProtocolsInfo>(`${this.baseUrl}/rest/v1/server-info`, signal);
   }
 
   fetchOverview(signal?: AbortSignal): Promise<OverviewReport> {
-    return getJson<OverviewReport>(`${this.baseUrl}/rest/v1/overview`, signal);
+    return this.getJson<OverviewReport>(`${this.baseUrl}/rest/v1/overview`, signal);
   }
 
   fetchStreams(includeClosed = false, signal?: AbortSignal): Promise<NodeReport<StreamSnapshot>[]> {
     const q = includeClosed ? '?include_closed=true' : '';
-    return getJson<NodeReport<StreamSnapshot>[]>(`${this.baseUrl}/rest/v1/streams${q}`, signal);
+    return this.getJson<NodeReport<StreamSnapshot>[]>(`${this.baseUrl}/rest/v1/streams${q}`, signal);
   }
 
   fetchStream(
@@ -103,7 +117,7 @@ export class YamsApiClient {
     signal?: AbortSignal,
   ): Promise<NodeReport<StreamSnapshot>> {
     const q = includeClosed ? '?include_closed=true' : '';
-    return getJson<NodeReport<StreamSnapshot>>(
+    return this.getJson<NodeReport<StreamSnapshot>>(
       `${this.baseUrl}/rest/v1/streams/${streamPath(app, stream)}${q}`,
       signal,
     );
@@ -113,22 +127,26 @@ export class YamsApiClient {
     const params = new URLSearchParams();
     params.set('include_closed', String(includeClosed));
     if (kind) params.set('kind', kind);
-    return getJson<NodeReport[]>(`${this.baseUrl}/rest/v1/sessions?${params.toString()}`, signal);
+    return this.getJson<NodeReport[]>(`${this.baseUrl}/rest/v1/sessions?${params.toString()}`, signal);
   }
 
   fetchSession(sessionId: string, signal?: AbortSignal): Promise<NodeReport> {
-    return getJson<NodeReport>(
+    return this.getJson<NodeReport>(
       `${this.baseUrl}/rest/v1/sessions/${encodeURIComponent(sessionId)}?include_closed=true`,
       signal,
     );
   }
 
-  fetchEvents(limit = 200, signal?: AbortSignal): Promise<EventRecord[]> {
-    return getJson<EventRecord[]>(`${this.baseUrl}/rest/v1/events?limit=${limit}`, signal);
+  async subscribeEvents(cursor: string | null, signal: AbortSignal, apply: (page: EventPage) => void) {
+    const params = new URLSearchParams();
+    if (cursor) params.set('cursor', cursor);
+    const res = await this.request(this.baseUrl + '/rest/v1/events/stream?' + params, signal);
+    if (!res.body) throw new Error('No event stream');
+    await readEventPages(res.body, apply);
   }
 
   async fetchPrometheusText(signal?: AbortSignal): Promise<string> {
-    const res = await fetch(`${this.baseUrl}/metrics`, { signal });
+    const res = await this.request(this.baseUrl + "/metrics", signal);
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${await res.text()}`);
     }
@@ -140,7 +158,7 @@ export class YamsApiClient {
     hz = 99,
     signal?: AbortSignal,
   ): Promise<CpuProfileReport> {
-    return getJson<CpuProfileReport>(
+    return this.getJson<CpuProfileReport>(
       `${this.baseUrl}/debug/pprof/profile?seconds=${seconds}&hz=${hz}&format=json`,
       signal,
     );
@@ -150,12 +168,4 @@ export class YamsApiClient {
     return `${this.baseUrl}/debug/pprof/profile?seconds=${seconds}&hz=${hz}&format=${format}`;
   }
 
-  eventsSseUrl(sinceSeq?: number): string {
-    const params = new URLSearchParams();
-    if (sinceSeq !== undefined && sinceSeq > 0) {
-      params.set('since_seq', String(sinceSeq));
-    }
-    const qs = params.toString();
-    return `${this.baseUrl}/rest/v1/events/stream${qs ? `?${qs}` : ''}`;
-  }
 }

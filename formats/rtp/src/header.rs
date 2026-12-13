@@ -699,7 +699,7 @@ mod tests {
         assert_eq!(buf.len(), header.encoded_len());
         assert_eq!(RtpHeader::peek_header_len(&buf), Some(buf.len()));
 
-        let parsed = RtpHeader::decode_from_bytes(buf).unwrap();
+        let parsed = RtpHeader::decode_exact(buf).unwrap();
         assert_eq!(parsed.payload_type(), 96);
         assert!(parsed.marker);
         assert!(parsed.extension().is_some());
@@ -747,7 +747,7 @@ mod tests {
         header.set_extension(ext);
 
         let wire = header.encode_to_bytes().unwrap();
-        let decoded = RtpHeader::decode_from_bytes(wire).unwrap();
+        let decoded = RtpHeader::decode_exact(wire).unwrap();
         assert_eq!(
             decoded.get_extension_payload(1).as_deref(),
             Some(b"video".as_slice())

@@ -25,7 +25,6 @@ use tokio_util::{bytes::Bytes, codec::Framed};
 use wire_codec::{WireDecode, WireEncode};
 
 use super::*;
-use crate::middleware::response_header_appender::ResponseHeaderAppender;
 
 mod preferences;
 
@@ -61,8 +60,8 @@ fn spawn_rtsp_session(
         stream_center_tx,
         server_io,
         "127.0.0.1:50000".parse().unwrap(),
-    )
-    .with_middleware(Box::new(ResponseHeaderAppender));
+        server_utils::auth::AdmissionService::local_development(),
+    );
 
     tokio::spawn(async move {
         let _ = session.run().await;
@@ -299,7 +298,7 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
         }
     };
 
-    let rtp_pkt = RtpTrivialPacket::decode_from_bytes(interleaved.into_payload())
+    let rtp_pkt = RtpTrivialPacket::decode_exact(interleaved.into_payload())
         .expect("interleaved payload should be a valid RTP packet");
     assert_eq!(rtp_pkt.header.payload_type(), 96);
 
@@ -322,11 +321,25 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
 
 #[tokio::test]
 async fn rtsp_observability_introspection_and_topology() {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    // The tracing dispatcher and the session tasks share the current thread.
-    let (obs_hub, layer) = observability::ObservabilityHub::with_defaults();
-    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    use server_utils::auth::{
+        AuthCredential, AuthError, AuthFuture, AuthRequest, Authenticator, Identity,
+    };
+    #[derive(Debug)]
+    struct TestIdentity;
+    impl Authenticator for TestIdentity {
+        fn authenticate<'a>(&'a self, r: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(async move {
+                match r.credential {
+                    AuthCredential::None => Ok(Identity::authenticated("fixture", "viewer")),
+                    AuthCredential::Bearer(t) if t == "PRIVATE_AUTH_MARKER" => {
+                        Ok(Identity::authenticated("fixture", "publisher"))
+                    }
+                    _ => Err(AuthError::unauthorized("unknown credential")),
+                }
+            })
+        }
+    }
+    let obs_hub = observability::ObservabilityHub::with_defaults();
     let mut center = StreamCenter::with_observability(obs_hub.clone());
     let stream_center_tx = center.handle();
     tokio::spawn(async move {
@@ -344,9 +357,9 @@ async fn rtsp_observability_introspection_and_topology() {
             stream_center_tx.clone(),
             server_io,
             "127.0.0.1:50001".parse().unwrap(),
+            server_utils::auth::AdmissionService::authenticated(std::sync::Arc::new(TestIdentity)),
         )
-        .with_observability(session_obs)
-        .with_middleware(Box::new(ResponseHeaderAppender));
+        .with_observability(session_obs);
 
         tokio::spawn(async move {
             let _ = session.run().await;
@@ -427,10 +440,12 @@ async fn rtsp_observability_introspection_and_topology() {
     let pub_report = obs_hub
         .get_node(Some("rtsp_session"), "rtsp-pub-1", false)
         .expect("publisher rtsp_session node registered");
-    let events = obs_hub.query_events(&observability::EventQuery {
-        domain: Some("rtsp".to_owned()),
-        ..Default::default()
-    });
+    let events = obs_hub
+        .read_events(&observability::EventQuery {
+            domain: Some("rtsp".to_owned()),
+            ..Default::default()
+        })
+        .events;
     assert!(events.iter().any(|ev| ev.kind == "rtsp.method"));
     let diagnostics = format!("{:?} {events:?}", pub_report.snapshot);
     assert!(!diagnostics.contains("PRIVATE_AUTH_MARKER"));

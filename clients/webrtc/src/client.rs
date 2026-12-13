@@ -19,7 +19,7 @@ use std::{
 
 use client_utils::{
     http::{DefaultHttpBackend, HttpClientBackend, HttpClientConfig},
-    sink::{ClientControl, MediaSink, TokioMpscMediaSink},
+    sink::{ClientControl, FrameSink, TokioMpscMediaSink},
     tap::{NoopTap, WireTap},
 };
 use media_core::MediaFrame;
@@ -101,6 +101,7 @@ pub struct WhipPublishSpec {
 
 #[derive(Clone)]
 pub struct WebRtcClientConfig {
+    pub session: client_utils::sink::SessionOptions,
     pub http: HttpClientConfig,
     pub bind_address: IpAddr,
     pub candidate_ips: Vec<IpAddr>,
@@ -132,6 +133,7 @@ impl fmt::Debug for WebRtcClientConfig {
 impl Default for WebRtcClientConfig {
     fn default() -> Self {
         Self {
+            session: Default::default(),
             http: HttpClientConfig::default(),
             bind_address: IpAddr::from([127, 0, 0, 1]),
             candidate_ips: vec![IpAddr::from([127, 0, 0, 1])],
@@ -216,24 +218,34 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         self.pull_into_sink(url, &mut sink, control_rx).await
     }
 
-    /// Pull media from a WHEP endpoint into any runtime-isolated [`MediaSink`].
-    pub async fn pull_into_sink<S: MediaSink>(
+    /// Pull media from a WHEP endpoint into any runtime-isolated [`FrameSink`].
+    pub async fn pull_into_sink<S: FrameSink>(
         &self,
         url: &str,
         sink: &mut S,
         control_rx: Option<mpsc::Receiver<ClientControl>>,
     ) -> WebRtcClientResult<()> {
-        self.run_session(url, playback::new(sink), control_rx).await
+        self.run_session(
+            url,
+            playback::new(sink, &self.config.session, self.config.want_video)?,
+            control_rx,
+        )
+        .await
     }
 
     /// Pull media from a WHEP endpoint with full [`WebRtcControl`] support (including live ICE Restart).
-    pub async fn pull_with_webrtc_control<S: MediaSink>(
+    pub async fn pull_with_webrtc_control<S: FrameSink>(
         &self,
         url: &str,
         sink: &mut S,
         control_rx: Option<mpsc::Receiver<WebRtcControl>>,
     ) -> WebRtcClientResult<()> {
-        self.run_session(url, playback::new(sink), control_rx).await
+        self.run_session(
+            url,
+            playback::new(sink, &self.config.session, self.config.want_video)?,
+            control_rx,
+        )
+        .await
     }
 
     /// Push live `MediaFrame`s to a WHIP endpoint, automatically probing initial frames to discover
@@ -244,7 +256,11 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         mut frame_rx: mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<mpsc::Receiver<ClientControl>>,
     ) -> WebRtcClientResult<()> {
-        let Some((spec, buffered)) = publication::probe(&mut frame_rx, &mut control_rx).await?
+        let Some((spec, buffered)) = self
+            .config
+            .session
+            .until_cancelled(publication::probe(&mut frame_rx, &mut control_rx))
+            .await?
         else {
             return Ok(());
         };

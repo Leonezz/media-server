@@ -45,11 +45,11 @@ pub struct AppCli {
     #[arg(long, value_name = "MODE")]
     pub webrtc_ice_mode: Option<String>,
 
-    /// Enable or disable WebRTC RFC 6544 / RFC 4571 ICE-TCP listener (`true` / `false`)
-    #[arg(long, value_name = "BOOL")]
-    pub webrtc_enable_tcp: Option<bool>,
+    /// ICE-TCP listener policy (disabled, best-effort, required)
+    #[arg(long, value_name = "POLICY")]
+    pub webrtc_ice_tcp: Option<String>,
 
-    /// Override WebRTC advertised STUN/TURN ICE server URLs (comma-separated)
+    /// Override server-side WebRTC STUN/TURN ICE server URLs (comma-separated)
     #[arg(long, value_name = "URLS")]
     pub webrtc_ice_servers: Option<String>,
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -73,6 +73,46 @@ pub struct DriverPoll {
     pub close_reason: Option<String>,
 }
 
+// Keep readable streams queued across turns. Quinn only guarantees an edge
+// when new data arrives, so a budget cut must schedule its own continuation.
+const STREAMS_PER_DIRECTION: usize = 16;
+const STREAM_READ_BYTES: usize = 64 * 1024;
+const STREAM_READ_CHUNKS: usize = 32;
+const EVENTS_PER_TURN: usize = 128;
+
+#[derive(Default)]
+struct ReadQueue {
+    ids: HashSet<StreamId>,
+    bi: VecDeque<StreamId>,
+    uni: VecDeque<StreamId>,
+    accept_bi: bool,
+    accept_uni: bool,
+    datagrams: bool,
+    resume_at: Option<Instant>,
+}
+
+impl ReadQueue {
+    fn insert(&mut self, id: StreamId) {
+        if self.ids.insert(id) {
+            match id.dir() {
+                Dir::Bi => self.bi.push_back(id),
+                Dir::Uni => self.uni.push_back(id),
+            }
+        }
+    }
+
+    fn batch(&mut self) -> Vec<StreamId> {
+        let control = self.bi.drain(..self.bi.len().min(STREAMS_PER_DIRECTION));
+        let data = self.uni.drain(..self.uni.len().min(STREAMS_PER_DIRECTION));
+        control
+            .chain(data)
+            .inspect(|id| {
+                self.ids.remove(id);
+            })
+            .collect()
+    }
+}
+
 /// Unified Sans-I/O driver coupling `quinn_proto::Connection` + [`UnderlayFramingEngine`] + [`MoqtSessionEngine`]
 /// symmetrically for both server and client endpoints, with full QUIC flow-control backpressure buffering
 /// (`Blocked` -> `Writable`) and stream-limit queuing.
@@ -89,7 +129,7 @@ pub struct QuicMoqConnectionDriver {
     moqt: Option<MoqtSessionEngine>,
     alpn_string: String,
 
-    readable_streams: BTreeSet<StreamId>,
+    reads: ReadQueue,
     send_buffers: HashMap<StreamId, OutboundStreamBuffer>,
     in_flight_fin_streams: HashSet<StreamId>,
     pending_h3_ctrl_uni: Option<Bytes>,
@@ -120,7 +160,7 @@ impl QuicMoqConnectionDriver {
             underlay: None,
             moqt: None,
             alpn_string: String::new(),
-            readable_streams: BTreeSet::new(),
+            reads: ReadQueue::default(),
             send_buffers: HashMap::new(),
             in_flight_fin_streams: HashSet::new(),
             pending_h3_ctrl_uni: None,
@@ -153,7 +193,7 @@ impl QuicMoqConnectionDriver {
             underlay: None,
             moqt: None,
             alpn_string: String::new(),
-            readable_streams: BTreeSet::new(),
+            reads: ReadQueue::default(),
             send_buffers: HashMap::new(),
             in_flight_fin_streams: HashSet::new(),
             pending_h3_ctrl_uni: None,
@@ -258,7 +298,12 @@ impl QuicMoqConnectionDriver {
         let mut out = DriverPoll::default();
 
         // 1. Drain `quinn_proto::Connection` events
-        while let Some(ev) = self.conn.poll() {
+        self.reads.resume_at = None;
+        for i in 0..EVENTS_PER_TURN {
+            let Some(ev) = self.conn.poll() else { break };
+            if i + 1 == EVENTS_PER_TURN {
+                self.reads.resume_at = Some(now);
+            }
             match ev {
                 Event::HandshakeDataReady => {}
                 Event::Connected => {
@@ -269,14 +314,11 @@ impl QuicMoqConnectionDriver {
                     self.close_reason = Some(connection_error_label(&reason));
                 }
                 Event::Stream(sev) => match sev {
-                    StreamEvent::Opened { dir } => {
-                        while let Some(sid) = self.conn.streams().accept(dir) {
-                            self.readable_streams.insert(sid);
-                        }
-                    }
-                    StreamEvent::Readable { id } => {
-                        self.readable_streams.insert(id);
-                    }
+                    StreamEvent::Opened { dir } => match dir {
+                        Dir::Bi => self.reads.accept_bi = true,
+                        Dir::Uni => self.reads.accept_uni = true,
+                    },
+                    StreamEvent::Readable { id } => self.reads.insert(id),
                     StreamEvent::Writable { id } => {
                         self.flush_stream(id);
                     }
@@ -288,26 +330,50 @@ impl QuicMoqConnectionDriver {
                         self.in_flight_fin_streams.remove(&id);
                     }
                 },
-                Event::DatagramReceived => {
-                    while let Some(dgram) = self.conn.datagrams().recv() {
-                        self.on_raw_datagram(now, dgram);
-                    }
-                }
+                Event::DatagramReceived => self.reads.datagrams = true,
                 Event::DatagramsUnblocked => {}
             }
         }
 
-        // 2. Drain all readable QUIC streams into UnderlayFramingEngine, prioritizing
-        // Bidirectional control/request streams ahead of Unidirectional data streams.
-        let mut ready_ids: Vec<StreamId> = std::mem::take(&mut self.readable_streams)
-            .into_iter()
-            .collect();
-        ready_ids.sort_by_key(|sid| match sid.dir() {
-            Dir::Bi => (0u8, u64::from(*sid)),
-            Dir::Uni => (1u8, u64::from(*sid)),
-        });
-        for sid in ready_ids {
+        for (dir, mut more) in [
+            (Dir::Bi, self.reads.accept_bi),
+            (Dir::Uni, self.reads.accept_uni),
+        ] {
+            if !more {
+                continue;
+            }
+            for _ in 0..STREAMS_PER_DIRECTION {
+                let Some(id) = self.conn.streams().accept(dir) else {
+                    more = false;
+                    break;
+                };
+                self.reads.insert(id);
+            }
+            match dir {
+                Dir::Bi => self.reads.accept_bi = more,
+                Dir::Uni => self.reads.accept_uni = more,
+            }
+        }
+
+        // 2. Prioritize control, reserving a separate share for media.
+        for sid in self.reads.batch() {
             self.drain_readable_stream(now, sid);
+        }
+        if self.reads.datagrams {
+            for _ in 0..EVENTS_PER_TURN {
+                let Some(dgram) = self.conn.datagrams().recv() else {
+                    self.reads.datagrams = false;
+                    break;
+                };
+                self.on_raw_datagram(now, dgram);
+            }
+        }
+        if self.reads.datagrams
+            || self.reads.accept_bi
+            || self.reads.accept_uni
+            || !self.reads.ids.is_empty()
+        {
+            self.reads.resume_at = Some(now);
         }
 
         // 3. A later read in this drive may cancel an earlier request. Deliver
@@ -326,17 +392,21 @@ impl QuicMoqConnectionDriver {
         }
 
         // 5. Compute earliest next timeout across QUIC and MOQT engines
-        let quic_to = self.conn.poll_timeout();
-        let moqt_to = self.moqt.as_ref().and_then(MoqtSessionEngine::next_timeout);
-        out.next_timeout = match (quic_to, moqt_to) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        out.next_timeout = self.next_timeout();
         out.is_closed = self.closed;
         out.close_reason = self.close_reason.clone();
         out
+    }
+
+    /// Query only after the caller has polled all transmits for this turn.
+    /// Sending a packet can arm a new loss recovery or pacing deadline.
+    pub fn next_timeout(&mut self) -> Option<Instant> {
+        let quic = self.conn.poll_timeout();
+        let moqt = self.moqt.as_ref().and_then(MoqtSessionEngine::next_timeout);
+        quic.into_iter()
+            .chain(moqt)
+            .chain(self.reads.resume_at)
+            .min()
     }
 
     fn init_underlay_after_handshake(&mut self, now: Instant) {
@@ -390,10 +460,16 @@ impl QuicMoqConnectionDriver {
         {
             let mut recv = self.conn.recv_stream(sid);
             if let Ok(mut chunks) = recv.read(true) {
-                loop {
-                    match chunks.next(65536) {
+                let mut remaining = STREAM_READ_BYTES;
+                for index in 0..STREAM_READ_CHUNKS {
+                    match chunks.next(remaining) {
                         Ok(Some(chunk)) => {
+                            remaining -= chunk.bytes.len();
                             chunks_collected.push((chunk.bytes, false));
+                            if remaining == 0 || index + 1 == STREAM_READ_CHUNKS {
+                                self.reads.insert(sid);
+                                break;
+                            }
                         }
                         Ok(None) => {
                             chunks_collected.push((Bytes::new(), true));
@@ -785,5 +861,40 @@ fn connection_error_label(err: &ConnectionError) -> String {
             )
         }
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use quinn_proto::Side;
+
+    #[test]
+    fn a_busy_stream_rotates_and_control_cannot_starve_media() {
+        let mut queue = ReadQueue::default();
+        let id = |dir, index| StreamId::new(Side::Client, dir, index);
+        for index in 0..=STREAMS_PER_DIRECTION as u64 {
+            for dir in [Dir::Bi, Dir::Uni] {
+                queue.insert(id(dir, index));
+                queue.insert(id(dir, index));
+            }
+        }
+        let first = queue.batch();
+        assert_eq!(first.len(), STREAMS_PER_DIRECTION * 2);
+        assert_eq!(first[0], id(Dir::Bi, 0));
+        assert_eq!(first[STREAMS_PER_DIRECTION], id(Dir::Uni, 0));
+        queue.insert(first[0]);
+        queue.insert(first[STREAMS_PER_DIRECTION]);
+        let second = queue.batch();
+        assert_eq!(
+            second,
+            [
+                id(Dir::Bi, STREAMS_PER_DIRECTION as u64),
+                first[0],
+                id(Dir::Uni, STREAMS_PER_DIRECTION as u64),
+                first[STREAMS_PER_DIRECTION]
+            ]
+        );
+        assert!(queue.ids.is_empty());
     }
 }

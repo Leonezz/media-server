@@ -1,5 +1,5 @@
 //! RBSP bit source and translation between logical bits and escaped wire bytes.
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use crate::{
     bit_reader::BitRead,

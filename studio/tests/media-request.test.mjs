@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mediaUrl, moqNamespace, moqTransportUrl, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
+import { mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 
 const target = { httpBaseUrl: 'https://media.example/prefix/', app: '中文 +', stream: '%2F.flv' };
@@ -93,3 +93,18 @@ for (const badLink of [true, false]) {
     assert.deepEqual(requests, [['POST', endpoint], ['DELETE', 'https://media.example/resource/owned']]);
   });
 }
+
+test('MoQ discovery rejects missing endpoints and malformed pins, and preserves the complete rotation set', () => {
+  const host = 'media.example';
+  const pins = ['ab'.repeat(32), '3c'.repeat(32)];
+  const info = { enabled: true, port: 9043, webtransport_path: '/stream', cert_sha256_hashes: pins };
+  assert.equal(resolveMoqEndpoint(host), null);
+  assert.equal(resolveMoqEndpoint(host, { ...info, enabled: false }), null);
+  assert.equal(resolveMoqEndpoint(host, { ...info, port: 0 }), null);
+  assert.equal(resolveMoqEndpoint(host, { ...info, cert_sha256_hashes: ['abc'] }), null);
+  assert.equal(resolveMoqEndpoint(host, { ...info, cert_sha256_hashes: undefined }), null);
+  const active = resolveMoqEndpoint(host, info);
+  assert.equal(active.url.href, 'https://media.example:9043/stream');
+  assert.deepEqual(active.hashes, pins);
+  assert.deepEqual(resolveMoqEndpoint(host, { ...info, cert_sha256_hashes: [] }).hashes, []);
+});

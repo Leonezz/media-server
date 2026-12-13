@@ -25,11 +25,21 @@ impl WireEncode for AvcDecoderConfigurationRecord {
     type Error = H264CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.configuration_version != 1 {
+            return Err(H264CodecError::UnknownAvcDecoderConfigurationVersion(
+                self.configuration_version,
+            ));
+        }
+        if !matches!(self.length_size_minus_one, 0 | 1 | 3) {
+            return Err(H264CodecError::InvalidLengthSizeMinusOne(
+                self.length_size_minus_one,
+            ));
+        }
         writer.write_u8(self.configuration_version);
         writer.write_u8(self.avc_profile_indication);
         writer.write_u8(self.profile_compatibility);
         writer.write_u8(self.avc_level_indication);
-        writer.write_u8((self.length_size_minus_one & 0b11) | (0b111_111 << 2));
+        writer.write_u8(self.length_size_minus_one | (0b111_111 << 2));
         let sps_cnt = u8::try_from(self.sequence_parameter_sets.len())
             .ok()
             .filter(|&c| c <= 31)

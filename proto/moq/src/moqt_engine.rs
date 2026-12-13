@@ -553,6 +553,10 @@ impl MoqtSessionEngine {
         std::mem::take(&mut self.pending_actions)
     }
 
+    pub fn peer_request_active(&self, id: RequestId) -> bool {
+        !self.closed && self.peer_req_id_to_stream.contains_key(&id)
+    }
+
     pub(crate) fn drain_events(&mut self) -> Vec<MoqtSessionEvent> {
         // A peer can send an entire request and its FIN before the application
         // sees either. Keep the cancellation, but never start work for a retired

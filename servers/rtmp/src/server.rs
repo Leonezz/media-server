@@ -1,8 +1,5 @@
 use observability::ObservabilityHub;
-use server_utils::{
-    auth::{SharedAuthMiddleware, noop_auth_middleware},
-    tcp::serve_tcp,
-};
+use server_utils::{auth::AdmissionService, tcp::serve_tcp};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -16,7 +13,7 @@ pub struct RtmpServer {
     config: RtmpSessionConfig,
     center: StreamCenterHandle,
     obs_hub: ObservabilityHub,
-    auth: SharedAuthMiddleware,
+    auth: AdmissionService,
 }
 
 impl RtmpServer {
@@ -24,13 +21,14 @@ impl RtmpServer {
         listener: tokio::net::TcpListener,
         config: RtmpSessionConfig,
         center: StreamCenterHandle,
+        auth: AdmissionService,
     ) -> Self {
         Self {
             listener,
             config,
             center,
             obs_hub: ObservabilityHub::noop(),
-            auth: noop_auth_middleware(),
+            auth,
         }
     }
 
@@ -39,13 +37,9 @@ impl RtmpServer {
         self
     }
 
-    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
-        self.auth = auth;
-        self
-    }
-
     pub async fn run_until(self, shutdown: CancellationToken) -> RtmpServerResult<()> {
         let listener = self.listener;
+        self.auth.check_listener(listener.local_addr()?.ip())?;
         serve_tcp(listener, shutdown, |tcp_stream, addr, shutdown| {
             let peer_addr = tcp_stream.peer_addr().ok().or(Some(addr));
             tracing::info!(
@@ -56,10 +50,13 @@ impl RtmpServer {
             let session_obs =
                 RtmpSessionObs::register(&self.obs_hub, peer_addr, self.config.chunk_size);
 
-            let mut session =
-                RtmpSession::new(tcp_stream, self.center.clone(), self.config.clone())
-                    .with_observability(peer_addr, session_obs)
-                    .with_auth(self.auth.clone());
+            let mut session = RtmpSession::new(
+                tcp_stream,
+                self.center.clone(),
+                self.config.clone(),
+                self.auth.clone(),
+            )
+            .with_observability(peer_addr, session_obs);
             async move {
                 let close_reason = tokio::select! {
                     _ = shutdown.cancelled() => "server_shutdown",

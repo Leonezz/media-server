@@ -19,7 +19,7 @@ export function TurnAllocationInspector({
       <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-sans font-semibold text-zinc-200">
-            五元组映射 (用户: {s.username || '-'})
+            五元组映射
           </span>
           <span
             className={s.lifetime_remaining_s < 60 ? 'text-amber-300' : 'text-emerald-400'}
@@ -120,7 +120,7 @@ export function TurnClientInspector({
       <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-sans font-semibold text-zinc-200">
-            TURN 客户端中继会话 (用户: {s.username || '-'} · 状态:{' '}
+            TURN 客户端中继会话 (状态{' '}
             <span
               className={cn(
                 s.state === 'active' || s.state === 'refreshing'

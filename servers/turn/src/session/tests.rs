@@ -22,6 +22,19 @@ use turn_formats::{
 
 use super::*;
 
+use server_utils::auth::{StunAuthFuture, StunAuthRequest, StunCredentialProvider, StunSecret};
+#[derive(Debug)]
+struct RequireIntegrity;
+impl StunCredentialProvider for RequireIntegrity {
+    fn lookup<'a>(&'a self, _: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+        Box::pin(async {
+            Ok(server_utils::auth::StunDecision::Verify(
+                StunSecret::short_term(b"test-key"),
+            ))
+        })
+    }
+}
+
 fn session(port: u16, pool: &Reservations) -> Session {
     let tuple = FiveTuple::new_tcp(
         "127.0.0.1:3478".parse().unwrap(),
@@ -33,12 +46,13 @@ fn session(port: u16, pool: &Reservations) -> Session {
     };
     Session::new(
         tuple,
+        std::sync::Arc::new(RequireIntegrity),
         addresses,
         pool.clone(),
         mpsc::channel(1).0,
         mpsc::channel(1).1,
     )
-    .with_observability(ObservabilityHub::with_defaults().0)
+    .with_observability(ObservabilityHub::with_defaults())
 }
 
 fn allocate() -> MessageBuilder {
@@ -85,7 +99,9 @@ async fn dual_stack_signs_and_installs_only_the_relays_that_bound() {
             .unwrap()
             .attr(&Lifetime::new(1200))
             .unwrap()
-            .finish(Signing::default())
+            .attr(&stun_formats::attributes::rfc8489::Username("alice".into()))
+            .unwrap()
+            .finish(Signing::fingerprint().with_integrity_key(b"test-key"))
             .unwrap();
 
         let AllocateDecision::Prepare(plan) = s.engine.prepare_allocate(&message).unwrap() else {
@@ -163,7 +179,9 @@ async fn reserve(pool: &Reservations) -> (Session, ReservationToken, SocketAddr)
     let request = allocate()
         .attr(&EvenPort::new(true))
         .unwrap()
-        .finish(Signing::default())
+        .attr(&stun_formats::attributes::rfc8489::Username("alice".into()))
+        .unwrap()
+        .finish(Signing::fingerprint().with_integrity_key(b"test-key"))
         .unwrap();
     let reply = owner.process_message(&request).await.unwrap().unwrap();
     let token = reply.get_attr::<ReservationToken>().unwrap().unwrap();
@@ -179,7 +197,9 @@ fn redeem(token: ReservationToken) -> StunMessage {
     allocate()
         .attr(&token)
         .unwrap()
-        .finish(Signing::default())
+        .attr(&stun_formats::attributes::rfc8489::Username("alice".into()))
+        .unwrap()
+        .finish(Signing::fingerprint().with_integrity_key(b"test-key"))
         .unwrap()
 }
 
@@ -275,7 +295,11 @@ async fn rejected_attribute_combinations_never_consume_the_token() {
             .attr(&AdditionalAddressFamily::new(IPv4::ADDRESS_FAMILY))
             .unwrap(),
     ] {
-        let request = request.finish(Signing::default()).unwrap();
+        let request = request
+            .attr(&stun_formats::attributes::rfc8489::Username("alice".into()))
+            .unwrap()
+            .finish(Signing::fingerprint().with_integrity_key(b"test-key"))
+            .unwrap();
         let err = s.process_message(&request).await.unwrap().unwrap();
         assert_eq!(err.get_attr::<ErrorCode>().unwrap().unwrap().code, 400);
         assert_installed(&s, &[]);
@@ -285,19 +309,10 @@ async fn rejected_attribute_combinations_never_consume_the_token() {
 
 #[tokio::test]
 async fn authenticated_retransmit_reuses_one_signed_reply_and_one_reservation() {
-    use server_utils::auth::{AuthMiddleware, StunAuthFuture, StunAuthRequest, StunSecret};
-    use std::sync::Arc;
     use stun_formats::attributes::rfc8489::Username;
 
-    #[derive(Debug)]
-    struct RequireIntegrity;
-    impl AuthMiddleware for RequireIntegrity {
-        fn authenticate_stun<'a>(&'a self, _: &'a StunAuthRequest) -> StunAuthFuture<'a> {
-            Box::pin(async { Ok(Some(StunSecret::short_term(b"test-key"))) })
-        }
-    }
     let pool = Reservations::default();
-    let mut s = session(5004, &pool).with_auth(Arc::new(RequireIntegrity));
+    let mut s = session(5004, &pool);
     let sign = || Signing::fingerprint().with_integrity_key(b"test-key");
     let request = || {
         allocate()
@@ -354,7 +369,7 @@ async fn authenticated_retransmit_reuses_one_signed_reply_and_one_reservation() 
         s.engine.prepare_allocate(&original),
         Err(TurnSessionError::AllocationMismatch { .. })
     ));
-    let family = s.alloc_exit_rx.recv().await.unwrap();
+    let family = s.workers.join_next().await.unwrap().unwrap();
     s.allocations.remove(&family);
     assert!(s.engine.on_allocation_exited(family));
     assert!(matches!(

@@ -58,7 +58,7 @@ fn test_varint_boundaries_and_overflow() {
         let mut partial = ByteReader::from_slice(&buf[..expected_len - 1]);
         assert!(QuicVarInt::try_read(&mut partial).is_none());
 
-        assert_eq!(QuicVarInt::decode_from_bytes(buf).unwrap(), vi);
+        assert_eq!(QuicVarInt::decode_exact(buf).unwrap(), vi);
     }
 
     assert!(matches!(
@@ -324,7 +324,7 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
         payload: Bytes::from_static(b"dgram-audio"),
     };
     let dbuf = dgram.encode_to_bytes().unwrap();
-    assert_eq!(ObjectDatagram::decode_from_bytes(dbuf).unwrap(), dgram);
+    assert_eq!(ObjectDatagram::decode_exact(dbuf).unwrap(), dgram);
 }
 
 #[test]

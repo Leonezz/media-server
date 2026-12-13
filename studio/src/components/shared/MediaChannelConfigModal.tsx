@@ -248,7 +248,7 @@ export function MediaChannelConfigModal({
       channelItems.push(
         {
           label: 'WebRTC 角色 / 归属流',
-          value: `${w.role} · ${w.stream_id} · ETag="${w.signaling.etag}"`,
+          value: `${w.role} · ${w.stream_id}`,
         },
         {
           label: `ICE 状态 (${w.ice.mode === 'full' ? 'Full ICE' : 'ICE-Lite'})`,
@@ -279,14 +279,6 @@ export function MediaChannelConfigModal({
             w.dtls.stage === 'connected'
               ? `setup:${w.signaling.dtls_setup ?? '-'} · ${w.dtls.profile} · 耗时 ${w.dtls.handshake_ms.toFixed(1)}ms · 指纹校验 ${w.dtls.fingerprint_verified ? '✓' : '✗'}`
               : `setup:${w.signaling.dtls_setup ?? '-'} · stage=${w.dtls.stage}`,
-        },
-        {
-          label: '对端 DTLS 证书指纹 (Peer Fingerprint)',
-          value:
-            w.dtls.stage === 'connected'
-              ? (w.dtls.peer_fingerprint ?? '未上报')
-              : '握手完成后可见',
-          fullWidth: true,
         },
       );
       if (w.media.mode === 'whep_play') {
@@ -370,7 +362,7 @@ export function MediaChannelConfigModal({
       const t = report.snapshot as TurnAllocationSnapshot;
       channelItems.push(
         { label: '五元组 → Relay 地址', value: `${t.five_tuple} → ${t.relayed_addr}`, fullWidth: true },
-        { label: '认证用户名 / 剩余租期', value: `${t.username || '-'} · 剩余 ${Math.round(t.lifetime_remaining_s)} s` },
+        { label: '剩余租期', value: `剩余 ${Math.round(t.lifetime_remaining_s)} s` },
       );
       break;
     }
@@ -384,7 +376,7 @@ export function MediaChannelConfigModal({
         },
         {
           label: '状态 / 用户 / 剩余租期',
-          value: `state=${tc.state} · user=${tc.username || '-'} · TTL=${Math.round(tc.lifetime_remaining_s)}s · 已绑定通道=${tc.bound_channels.length}`,
+          value: `state=${tc.state} · TTL=${Math.round(tc.lifetime_remaining_s)}s · 已绑定通道=${tc.bound_channels.length}`,
         },
       );
       break;

@@ -1,10 +1,11 @@
 //! Media round trips, wire tap assertions and WHEP server-offer authorization.
+use ice_formats::IceMode;
 use std::{sync::Arc, time::Duration};
 
 use client_utils::{
     auth::ClientAuth,
     http::{HttpClientBackend, HttpClientConfig},
-    sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
+    sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
         MemoryTap, NoopTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
         TapTransportKind,
@@ -13,10 +14,7 @@ use client_utils::{
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use futures::StreamExt;
 use media_core::MediaFrame;
-use server_utils::{
-    auth::{AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthRequest},
-    contracts::webrtc::IceMode,
-};
+use server_utils::auth::{AuthCredential, AuthError, AuthFuture, AuthRequest, Authenticator};
 use tokio::{sync::mpsc, time::timeout};
 use webrtc_client::{
     client::{WebRtcClient, WebRtcClientConfig, WhepSignalingMode},
@@ -52,7 +50,7 @@ pub(super) async fn run_multicodec_suite_on_backend<B: HttpClientBackend>(tag: &
 
         let publisher = Publisher::start(pub_client, whip_url, codec, 64).await;
 
-        let (play_sink, mut play_rx) = FuturesMpscMediaSink::channel(64);
+        let (play_sink, mut play_rx) = frame_channel(64);
         let player = Player::start(
             play_client,
             whep_url,
@@ -161,24 +159,36 @@ pub(super) async fn run_multicodec_suite_on_backend<B: HttpClientBackend>(tag: &
                     _ => None,
                 })
                 .expect("FrameLineage for fragmented H.264 IDR");
+            assert!(rx_units > 32, "WHEP lost a batch of the 48 KiB IDR");
             assert!(
-                rx_units >= 5,
-                "6.5KB H.264 IDR must correlate >= 5 RTP fragments in FrameLineage, got {rx_units}"
+                pub_events.iter().any(|(_, event)| matches!(
+                    event, TapEvent::Qos(TapQosEvent::FrameLineage {
+                        units, is_keyframe: true, missing_fragments: 0, ..
+                    }) if units.len() > 32
+                )),
+                "WHIP emitted incomplete lineage for a multi-batch frame"
             );
+            assert!(matches!(
+                vf.frame,
+                MediaFrame::Video {
+                    payload: codec_common::video::VideoFrameUnit::H264 { nal_units }, ..
+                } if nal_units.iter().any(|nal| nal.encoded_len() == 48 * 1024)
+            ));
         }
     }
+    env.tasks.shutdown().await;
 }
 
 pub(super) async fn server_offer_and_bearer_auth() {
     #[derive(Debug)]
     struct BearerTokenAuth;
 
-    impl AuthMiddleware for BearerTokenAuth {
+    impl Authenticator for BearerTokenAuth {
         fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
             Box::pin(async move {
                 match request.credential {
                     AuthCredential::Bearer(token) if token == "webrtc-secret-2026" => {
-                        Ok(server_utils::auth::Grant::default())
+                        Ok(server_utils::auth::Identity::authenticated("test", "owner"))
                     }
                     _ => Err(AuthError::unauthorized("Bearer token required")),
                 }
@@ -190,7 +200,9 @@ pub(super) async fn server_offer_and_bearer_auth() {
         IceMode::Full,
         true,
         Vec::new(),
-        Some(Arc::new(BearerTokenAuth)),
+        Some(server_utils::auth::AdmissionService::authenticated(
+            Arc::new(BearerTokenAuth),
+        )),
     )
     .await;
     let whip_url = env.whip_url("live", "srv_offer_auth");
@@ -284,4 +296,5 @@ pub(super) async fn server_offer_and_bearer_auth() {
             ..
         })
     )));
+    env.tasks.shutdown().await;
 }

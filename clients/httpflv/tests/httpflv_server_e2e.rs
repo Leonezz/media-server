@@ -10,7 +10,7 @@ use std::{net::SocketAddr, num::NonZeroU32, time::Duration};
 
 use client_utils::{
     http::{HttpClientBackend, native::NativeHttp1Backend},
-    sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
+    sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
         MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
         TapTransportKind,
@@ -54,7 +54,6 @@ use httpflv_client::{
     client::{HttpFlvClient, HttpFlvClientConfig},
     errors::HttpFlvClientError,
 };
-use server_utils::service_bus::ServiceBus;
 use stream_center::{
     control::StreamControl,
     events::{Publication, PublishRequest},
@@ -84,7 +83,13 @@ impl TestHttpFlvEnv {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let srv = HttpServer::try_new(listener, center.clone(), ServiceBus::default()).unwrap();
+        let srv = HttpServer::try_new(
+            listener,
+            center.clone(),
+            None,
+            server_utils::auth::AdmissionService::local_development(),
+        )
+        .unwrap();
         tokio::spawn(async move {
             let _ = srv.run_until(Default::default()).await;
         });
@@ -120,20 +125,19 @@ async fn send_live_tail(publication: &mut Publication, live: Vec<MediaFrame>) {
 }
 
 fn build_h264_aac_live_sequence() -> Vec<MediaFrame> {
-    let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(&[
+    let sps_nalu = NalUnit::decode_exact(Bytes::from_static(&[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
         0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
     ]))
     .unwrap();
     let pps_nalu =
-        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+        NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
     let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
     let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
-    let idr =
-        NalUnit::decode_from_bytes(Bytes::from_static(&[0x65, 0x88, 0x84, 0x00, 0x33])).unwrap();
-    let pframe = NalUnit::decode_from_bytes(Bytes::from_static(&[0x41, 0x9A, 0x24, 0x6C])).unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(&[0x65, 0x88, 0x84, 0x00, 0x33])).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(&[0x41, 0x9A, 0x24, 0x6C])).unwrap();
 
     vec![
         MediaFrame::Metadata {
@@ -392,7 +396,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
         ))
         .unwrap();
         let tap = MemoryTap::new();
-        let (mut sink, mut rx) = FuturesMpscMediaSink::channel(32);
+        let (mut sink, mut rx) = frame_channel(32);
 
         let publisher = tokio::spawn(async move {
             send_live_tail(&mut publication, trailing_live).await;
@@ -497,7 +501,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             env.addr
         ))
         .unwrap();
-        let (mut sink, mut rx) = FuturesMpscMediaSink::channel(16);
+        let (mut sink, mut rx) = frame_channel(16);
 
         let publisher = tokio::spawn(async move {
             send_live_tail(&mut publication, trailing_live).await;
@@ -565,7 +569,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             env.addr
         ))
         .unwrap();
-        let (mut sink, mut rx) = FuturesMpscMediaSink::channel(16);
+        let (mut sink, mut rx) = frame_channel(16);
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
 
         let pull_task = tokio::spawn(async move {
@@ -605,7 +609,7 @@ async fn assert_multicodec_pull_suite<B: HttpClientBackend>() {
             env.addr
         ))
         .unwrap();
-        let (mut sink404, _rx404) = FuturesMpscMediaSink::channel(4);
+        let (mut sink404, _rx404) = frame_channel(4);
         let err = HttpFlvClient::<B>::default()
             .pull_into_sink(&missing_url, &mut sink404)
             .await
@@ -626,4 +630,37 @@ async fn test_httpflv_e2e_native_http1_backend() {
 #[tokio::test]
 async fn test_httpflv_e2e_hyper_http_backend() {
     assert_multicodec_pull_suite::<client_utils::http::hyper_backend::HyperHttpBackend>().await;
+}
+
+#[path = "../../utils/tests/support/blocked.rs"]
+mod blocked;
+
+#[tokio::test]
+async fn stop_interrupts_a_blocked_http_flv_sink() {
+    let env = TestHttpFlvEnv::start().await;
+    let mut publication = env.open_publisher("live", "blocked").await;
+    let url = Url::parse(&format!(
+        "http://{}/live_stream/v1/live/blocked.flv",
+        env.addr
+    ))
+    .unwrap();
+    let (mut sink, started) = blocked::blocked_sink();
+    let (tx, mut commands) = mpsc::channel(1);
+    let client = tokio::spawn(async move {
+        HttpFlvClient::<NativeHttp1Backend>::default()
+            .pull(&url, &mut sink, Some(&mut commands))
+            .await
+    });
+    send_live_tail(&mut publication, build_h264_aac_live_sequence()).await;
+    tokio::time::timeout(Duration::from_secs(3), started)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.send(ClientControl::Stop).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), client)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    publication.close().await.unwrap();
 }

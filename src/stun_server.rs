@@ -6,7 +6,7 @@ use tracing_subscriber::{
 };
 mod signal;
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = clap::builder::Command::new("stun server")
         .version("0.1.0")
         .author("zhuwenq <zhuwenqa@outlook.com>")
@@ -54,20 +54,12 @@ async fn main() {
         );
 
     let matches = app.get_matches();
-    let protocol = matches.get_one::<String>("protocol").unwrap().parse();
-    if let Err(err) = protocol {
-        tracing::error!("{}", err);
-        return;
-    }
     let config = AppConfig {
-        protocol: protocol.unwrap(),
+        protocol: matches.get_one::<String>("protocol").unwrap().parse()?,
         local_addr: matches.get_one::<IpAddr>("localaddr").unwrap().to_owned(),
         local_port: matches.get_one::<u16>("localport").unwrap().to_owned(),
     };
-    if let Err(err) = config.validate() {
-        tracing::error!("{}", err);
-        return;
-    }
+    config.validate()?;
 
     let loglevel = if let Some(level) = matches.get_one::<String>("loglevel") {
         if level.eq("none") {
@@ -96,5 +88,6 @@ async fn main() {
         registry.init();
         tracing::debug!("running with {:?}", config);
     }
-    stun_server::app_run(config, signal::stop()).await;
+    stun_server::app_run(config, signal::stop()).await?;
+    Ok(())
 }

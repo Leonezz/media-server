@@ -5,6 +5,8 @@ use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum RtspMessageError {
+    #[error("RTSP {0} exceeds the configured framing limit")]
+    LimitExceeded(&'static str),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("wire error: {0}")]

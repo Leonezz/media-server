@@ -28,17 +28,12 @@ impl WireInspectWith<(&AuHeader, u32, &RtpMpeg4Fmtp)> for AccessUnit {
         }
 
         let body = cursor.bytes(Self::F.body, bytes_cnt)?;
-        let delta = au_header
-            .au_index_delta
-            .unwrap_or(0)
-            .checked_mul(param.constant_duration.unwrap_or(0))
-            .and_then(|index| index.checked_add(au_header.cts_delta.unwrap_or(0)))
-            .and_then(|ticks| u32::try_from(ticks).ok())
-            .ok_or_else(|| RtpMpeg4Error::SyntaxError("AU timestamp delta overflow".into()))?;
+        let delta = u32::try_from(au_header.cts_delta.unwrap_or(0))
+            .map_err(|_| RtpMpeg4Error::SyntaxError("AU timestamp delta overflow".into()))?;
         Ok(Self {
             header: au_header.clone(),
             body,
-            presentation_timestamp_ms: timestamp.wrapping_add(delta),
+            rtp_timestamp: timestamp.wrapping_add(delta),
         })
     }
 }
@@ -94,7 +89,7 @@ impl WireInspectWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSect
 
     fn decode_wire_with<C: ByteCursor>(
         cursor: &mut C,
-        (au_headers, mut timestamp, is_fragment, params): (&[AuHeader], u32, bool, &RtpMpeg4Fmtp),
+        (au_headers, timestamp, is_fragment, params): (&[AuHeader], u32, bool, &RtpMpeg4Fmtp),
     ) -> Result<Self, Self::Error> {
         if au_headers.is_empty() {
             return Err(RtpMpeg4Error::AccessUnitEmpty);
@@ -113,11 +108,30 @@ impl WireInspectWith<(&[AuHeader], u32, bool, &RtpMpeg4Fmtp)> for AccessUnitSect
         }
 
         let mut aus = Vec::with_capacity(au_headers.len());
+        let mut previous = timestamp;
         for (idx, au_header) in au_headers.iter().enumerate() {
+            // RFC 3640 §3.2.3.2. An explicit CTS delta is relative to the
+            // packet. Otherwise zero index delta means the next AU, not the
+            // same presentation time. Keep the clock in wrapping RTP ticks.
+            let base = if idx == 0 || au_header.cts_delta.is_some() {
+                timestamp
+            } else {
+                let step = au_header
+                    .au_index_delta
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(params.au_duration()?))
+                    .and_then(|ticks| u32::try_from(ticks).ok())
+                    .filter(|&ticks| ticks != 0)
+                    .ok_or_else(|| {
+                        RtpMpeg4Error::SyntaxError("missing or invalid AU duration".into())
+                    })?;
+                previous.wrapping_add(step)
+            };
             let au = cursor.scope_indexed(f.access_unit, idx as u32, |c| {
-                AccessUnit::decode_wire_with(c, (au_header, timestamp, params))
+                AccessUnit::decode_wire_with(c, (au_header, base, params))
             })?;
-            timestamp = au.presentation_timestamp_ms;
+            previous = au.rtp_timestamp;
             aus.push(au);
         }
         Ok(Self {
@@ -142,6 +156,48 @@ mod tests {
     use super::*;
     use crate::codec::mpeg4_generic::au_header::{AuHeaderLayout, AuPosition};
     use wire_codec::WireDecodeWith;
+
+    #[test]
+    fn aggregated_aac_advances_by_duration_and_honors_packet_relative_cts() {
+        for duration in [None, Some(960)] {
+            let params = RtpMpeg4Fmtp {
+                constant_duration: duration,
+                size_length: Some(13),
+                index_length: Some(3),
+                index_delta_length: Some(3),
+                cts_delta_length: Some(12),
+                ..Default::default()
+            };
+            let layout = AuHeaderLayout::try_from(&params).unwrap();
+            let headers = [
+                layout.builder(AuPosition::First, 1, 5).unwrap().build(),
+                layout.builder(AuPosition::Following, 1, 0).unwrap().build(),
+                layout.builder(AuPosition::Following, 1, 1).unwrap().build(),
+                layout
+                    .builder(AuPosition::Following, 1, 0)
+                    .unwrap()
+                    .cts_delta(4000)
+                    .unwrap()
+                    .build(),
+            ];
+            let start = u32::MAX - 500;
+            let mut input = ByteReader::from_slice(&[1, 2, 3, 4]);
+            let section =
+                AccessUnitSection::decode_with(&mut input, (&headers, start, false, &params))
+                    .unwrap();
+            let Either::Left(units) = section.access_units_or_fragment else {
+                panic!("expected whole AUs")
+            };
+            let step = duration.unwrap_or(1024) as u32;
+            assert_eq!(
+                units
+                    .iter()
+                    .map(|u| u.rtp_timestamp.wrapping_sub(start))
+                    .collect::<Vec<_>>(),
+                [0, step, 3 * step, 4000]
+            );
+        }
+    }
 
     #[test]
     fn huge_au_size_on_small_buffer_does_not_oom() {

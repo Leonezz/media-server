@@ -120,12 +120,12 @@ mod tests {
         assert_eq!(summary0.frame_count.get(), 1);
         assert_eq!(summary0.total_samples_48k(), 960);
 
-        let d0 = OpusPacket::decode_from_bytes(b0.clone()).unwrap();
+        let d0 = OpusPacket::decode_exact(b0.clone()).unwrap();
         assert_eq!(d0, p0);
         assert_eq!(d0.frames[0].as_ptr(), unsafe { b0.as_ptr().add(1) });
 
         // Code 0 DTX (1-byte TOC-only packet)
-        let dtx = OpusPacket::decode_from_slice(&[0xFC]).unwrap();
+        let dtx = OpusPacket::decode_exact(&[0xFC][..]).unwrap();
         assert!(dtx.is_dtx());
         assert_eq!(dtx.total_samples_48k(), 960);
 
@@ -138,11 +138,11 @@ mod tests {
         .unwrap();
         assert_eq!(p1.packing, OpusFramePacking::TwoEqualFrames);
         let b1 = p1.encode_to_bytes().unwrap();
-        assert_eq!(OpusPacket::decode_from_bytes(b1).unwrap(), p1);
+        assert_eq!(OpusPacket::decode_exact(b1).unwrap(), p1);
 
         // Code 1 [R1] violation: odd remaining bytes must fail
         assert!(matches!(
-            OpusPacket::decode_from_slice(&[0xFD, 1, 2, 3]),
+            OpusPacket::decode_exact(&[0xFD, 1, 2, 3][..]),
             Err(OpusCodecError::OddCode1PayloadLength(3))
         ));
 
@@ -157,7 +157,7 @@ mod tests {
         .unwrap();
         assert_eq!(p2.packing, OpusFramePacking::TwoVariableFrames);
         let b2 = p2.encode_to_bytes().unwrap();
-        assert_eq!(OpusPacket::decode_from_bytes(b2).unwrap(), p2);
+        assert_eq!(OpusPacket::decode_exact(b2).unwrap(), p2);
 
         // Code 3 CBR with multi-byte padding (3 frames of 12 bytes + 300 bytes padding data)
         let p3_cbr = OpusPacket::from_frames(
@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(s3_cbr.frame_count.get(), 3);
         assert!(!s3_cbr.is_vbr());
         assert!(s3_cbr.has_padding());
-        assert_eq!(OpusPacket::decode_from_bytes(b3_cbr).unwrap(), p3_cbr);
+        assert_eq!(OpusPacket::decode_exact(b3_cbr).unwrap(), p3_cbr);
 
         // Code 3 VBR preserves `vbr = true` even when all frames happen to have identical size!
         let p3_vbr_equal = OpusPacket::with_packing(
@@ -190,10 +190,7 @@ mod tests {
         )
         .unwrap();
         let b3_vbr_eq = p3_vbr_equal.encode_to_bytes().unwrap();
-        assert_eq!(
-            OpusPacket::decode_from_bytes(b3_vbr_eq).unwrap(),
-            p3_vbr_equal
-        );
+        assert_eq!(OpusPacket::decode_exact(b3_vbr_eq).unwrap(), p3_vbr_equal);
 
         // RFC 6716 [R5]: > 120ms (3 * 60ms = 180ms = 8640 samples) must be rejected!
         assert!(matches!(
@@ -247,12 +244,12 @@ mod tests {
         assert_eq!(head.output_gain.raw(), -256);
         let encoded = head.encode_to_bytes().unwrap();
         assert_eq!(encoded.len(), 19);
-        assert_eq!(OpusHead::decode_from_bytes(encoded).unwrap(), head);
+        assert_eq!(OpusHead::decode_exact(encoded).unwrap(), head);
 
         let dops = OpusSpecificBox::from(&head);
         let dops_bytes = dops.encode_to_bytes().unwrap();
         assert_eq!(dops_bytes.len(), 11);
-        let decoded_dops = OpusSpecificBox::decode_from_bytes(dops_bytes).unwrap();
+        let decoded_dops = OpusSpecificBox::decode_exact(dops_bytes).unwrap();
         assert_eq!(decoded_dops, dops);
         assert_eq!(OpusHead::from(&decoded_dops), head);
 
@@ -270,7 +267,7 @@ mod tests {
             Some(&VorbisSpeaker::Lfe)
         );
         let sur_bytes = surround.encode_to_bytes().unwrap();
-        assert_eq!(OpusHead::decode_from_bytes(sur_bytes).unwrap(), surround);
+        assert_eq!(OpusHead::decode_exact(sur_bytes).unwrap(), surround);
 
         // 3. RFC 8486 First-Order Ambisonics (FOA, order=1 -> 4 ACN channels) Family 2 & Family 3
         let foa_layout = AmbisonicsLayout {
@@ -315,7 +312,7 @@ mod tests {
                 .as_deref(),
             Some("0.00 dB")
         );
-        assert_eq!(OpusHead::decode_from_bytes(f2_bytes).unwrap(), foa_head_f2);
+        assert_eq!(OpusHead::decode_exact(f2_bytes).unwrap(), foa_head_f2);
 
         // Family 3 Projection Ambisonics: C=4, N=2, M=2 => N+M=4 => 4*4 = 16 S16LE Q15 matrix entries
         let foa_head_f3 = OpusHead {
@@ -333,7 +330,7 @@ mod tests {
         };
         let f3_bytes = foa_head_f3.encode_to_bytes().unwrap();
         assert_eq!(f3_bytes.len(), 19 + 2 + 16 * 2);
-        assert_eq!(OpusHead::decode_from_bytes(f3_bytes).unwrap(), foa_head_f3);
+        assert_eq!(OpusHead::decode_exact(f3_bytes).unwrap(), foa_head_f3);
 
         // 4. Reject invalid OpusHead & dOps versions
         assert!(matches!(
@@ -353,7 +350,7 @@ mod tests {
             .with_r128_album_gain(Q7_8Db::from_raw(128));
         let tags_bytes = tags.encode_to_bytes().unwrap();
         assert_eq!(tags_bytes.len(), tags.encoded_len());
-        let decoded_tags = OpusTags::decode_from_bytes(tags_bytes).unwrap();
+        let decoded_tags = OpusTags::decode_exact(tags_bytes).unwrap();
         assert_eq!(decoded_tags, tags);
         assert_eq!(decoded_tags.get("title"), Some("Live Opus Stream"));
         assert_eq!(

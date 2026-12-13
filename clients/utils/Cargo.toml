@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [features]
+test-support = []
 default = ["hyper-client", "media-sink"]
 media-sink = ["dep:media-core"]
 hyper-client = [

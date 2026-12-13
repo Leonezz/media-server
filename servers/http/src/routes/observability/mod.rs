@@ -26,6 +26,21 @@ pub(crate) use system::{
     serve_cpu_profile, serve_overview, serve_prometheus, serve_server_info, serve_system_cpu,
 };
 
+// Resolve authorization and query filters before any lookup or pagination.
+// A caller-supplied ID cannot replace the registration selected by policy.
+fn narrow_instance(
+    requested: &mut Option<String>,
+    scope: &server_utils::auth::AccessScope,
+) -> bool {
+    if let Some(allowed) = &scope.instance_id {
+        if requested.as_ref().is_some_and(|id| id != allowed) {
+            return false;
+        }
+        *requested = Some(allowed.clone());
+    }
+    true
+}
+
 fn apply_obs_cors(headers: &mut HeaderMap) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -57,12 +72,10 @@ pub(crate) async fn cors_preflight() -> Response {
 mod tests {
 
     use observability::ObservabilityHub;
-    use server_utils::service_bus::ServiceBus;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpStream,
     };
-    use tracing_subscriber::layer::SubscriberExt;
 
     use crate::{
         config::{ProtocolEndpointInfo, ServerProtocolsInfo},
@@ -71,9 +84,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_info_and_sse_event_stream_work() {
-        let (hub, layer) = ObservabilityHub::with_defaults();
-        let subscriber = tracing_subscriber::registry().with(layer);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let hub = ObservabilityHub::with_defaults();
 
         let center = stream_center::stream_center::StreamCenter::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -99,10 +110,15 @@ mod tests {
             moq: Default::default(),
             monitoring: None,
         };
-        let server = HttpServer::try_new(listener, center.handle(), ServiceBus::new())
-            .unwrap()
-            .with_protocols_info(info)
-            .with_observability(hub);
+        let server = HttpServer::try_new(
+            listener,
+            center.handle(),
+            None,
+            server_utils::auth::AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_protocols_info(info)
+        .with_observability(hub.clone());
 
         tokio::spawn(async move {
             let _ = server.run_until(Default::default()).await;
@@ -144,16 +160,18 @@ mod tests {
         }
 
         observability::obs_event!(
-            info,
+            hub.events(),
+            Info,
+            "rtmp",
+            "rtmp.publish_started",
             stream = "live/other",
-            domain = "rtmp",
-            kind = "rtmp.publish_started",
         );
         observability::obs_event!(
-            info,
+            hub.events(),
+            Info,
+            "rtmp",
+            "rtmp.publish_started",
             stream = "live/cam1",
-            domain = "rtmp",
-            kind = "rtmp.publish_started",
         );
 
         let mut sse_chunk = String::new();
@@ -177,4 +195,18 @@ mod tests {
         assert!(sse_chunk.contains("\"stream\":\"live/cam1\""));
         assert!(!sse_chunk.contains("live/other"));
     }
+}
+
+#[test]
+fn management_filters_only_narrow_the_authorized_instance() {
+    let scope = server_utils::auth::AccessScope {
+        partition: 4,
+        instance_id: Some("one".into()),
+    };
+    let mut requested = None;
+    assert!(narrow_instance(&mut requested, &scope));
+    assert_eq!(requested.as_deref(), Some("one"));
+    assert!(narrow_instance(&mut requested, &scope));
+    requested = Some("two".into());
+    assert!(!narrow_instance(&mut requested, &scope));
 }

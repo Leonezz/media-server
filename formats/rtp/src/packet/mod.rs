@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(wire[1], 127);
         assert_eq!(&wire[74..76], &[0, 2]);
         assert_eq!(wire.last(), Some(&1));
-        let mut parsed = RtpTrivialPacket::decode_from_bytes(wire.clone()).unwrap();
+        let mut parsed = RtpTrivialPacket::decode_exact(wire.clone()).unwrap();
         assert_eq!(parsed.header.csrcs(), packet.header.csrcs());
         assert_eq!(parsed.payload, packet.payload);
         assert_eq!(parsed.encode_to_bytes().unwrap(), wire);
@@ -168,20 +168,20 @@ mod tests {
         assert!(packet.encode(&mut ByteWriter::new(&mut output)).is_err());
         assert_eq!(&output[..], b"prefix");
         let mut wire = packet.with_padding(16).encode_to_vec().unwrap();
-        let probe = RtpTrivialPacket::decode_from_slice(&wire).unwrap();
+        let probe = RtpTrivialPacket::decode_exact(&wire[..]).unwrap();
         assert_eq!(probe.padding_len(), 16);
         assert!(probe.payload.is_empty());
         assert_eq!(probe.encode_to_vec().unwrap(), wire);
         for n in [0, 17] {
             *wire.last_mut().unwrap() = n;
             assert!(matches!(
-                RtpTrivialPacket::decode_from_slice(&wire),
+                RtpTrivialPacket::decode_exact(&wire[..]),
                 Err(RtpError::BadPaddingSize(_))
             ));
         }
         wire[0] = 0x40;
         assert!(matches!(
-            RtpTrivialPacket::decode_from_slice(&wire),
+            RtpTrivialPacket::decode_exact(&wire[..]),
             Err(RtpError::InvalidVersion(1))
         ));
         let report = RtpTrivialPacket::inspect_slice(&wire);

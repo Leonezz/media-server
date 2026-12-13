@@ -1,9 +1,9 @@
+use ice_formats::{IceMode, IceServerConfig};
 use std::{
     net::{IpAddr, Ipv4Addr},
     str::FromStr,
 };
 
-use server_utils::contracts::webrtc::{IceMode, IceServerConfig};
 use webrtc_proto::transport::detect_default_candidate_ips;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,6 +91,25 @@ impl FromStr for IceServers {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IceTcp {
+    Disabled,
+    #[default]
+    BestEffort,
+    Required,
+}
+impl FromStr for IceTcp {
+    type Err = &'static str;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "disabled" => Ok(Self::Disabled),
+            "best-effort" => Ok(Self::BestEffort),
+            "required" => Ok(Self::Required),
+            _ => Err("expected disabled, best-effort or required"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WebRtcServerConfig {
     pub address: IpAddr,
@@ -99,7 +118,9 @@ pub struct WebRtcServerConfig {
     /// NAT 1:1 addresses advertised instead of local interfaces.
     pub announced_ips: Option<ExplicitIps>,
     pub ice_mode: IceMode,
-    pub enable_tcp: bool,
+    pub ice_tcp: IceTcp,
+    pub allow_tcp_fallback: bool,
+    pub require_dual_stack: bool,
     pub ice_servers: IceServers,
     pub ice_timeout_ms: u64,
 }
@@ -108,6 +129,7 @@ impl WebRtcServerConfig {
     pub(crate) fn resolve_candidate_ips(&self) -> Vec<IpAddr> {
         match (&self.announced_ips, &self.candidate_ips) {
             (Some(ips), _) | (None, CandidateIps::Explicit(ips)) => ips.0.clone(),
+            (None, CandidateIps::Auto) if !self.address.is_unspecified() => vec![self.address],
             (None, CandidateIps::Auto) => detect_default_candidate_ips(),
         }
     }
@@ -121,7 +143,9 @@ impl Default for WebRtcServerConfig {
             candidate_ips: CandidateIps::Auto,
             announced_ips: None,
             ice_mode: IceMode::Lite,
-            enable_tcp: true,
+            ice_tcp: IceTcp::BestEffort,
+            allow_tcp_fallback: true,
+            require_dual_stack: false,
             ice_servers: IceServers::default(),
             ice_timeout_ms: 30_000,
         }

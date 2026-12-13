@@ -30,11 +30,14 @@ export function AppShell() {
   const navigate = useNavigate();
 
   const targets = useStudioStore((s) => s.targets);
+  const setManagementToken = useStudioStore((s) => s.setManagementToken);
   const activeTargetId = useStudioStore((s) => s.activeTargetId);
   const setActiveTarget = useStudioStore((s) => s.setActiveTarget);
   const upsertTarget = useStudioStore((s) => s.upsertTarget);
   const serverInfo = useStudioStore((s) => s.serverInfo);
   const serverReachable = useStudioStore((s) => s.serverReachable);
+  const eventGap = useStudioStore((s) => s.eventGap);
+  const lastError = useStudioStore((s) => s.lastError);
   const sseStatus = useStudioStore((s) => s.sseStatus);
   const streams = useStudioStore((s) => s.streams);
   const setCommandOpen = useStudioStore((s) => s.setCommandOpen);
@@ -195,6 +198,19 @@ export function AppShell() {
                   ))}
                 </div>
 
+                {lastError && <p role="alert" className="text-rose-400">{lastError}</p>}
+                {eventGap && <p role="status" className="text-amber-400">较早的事件已过期，当前显示可恢复的最新记录。</p>}
+                <form key={activeTargetId} className="flex gap-1.5" onSubmit={(event) => {
+                  event.preventDefault();
+                  const form = event.currentTarget;
+                  setManagementToken(String(new FormData(form).get('managementToken') ?? ''));
+                  form.reset();
+                }}>
+                  <input type="password" name="managementToken" autoComplete="off"
+                    placeholder="当前实例令牌（仅内存）"
+                    className="flex-1 h-7 px-2 rounded bg-zinc-950 border border-zinc-800 text-xs text-zinc-200" />
+                  <Button type="submit" size="xs">应用</Button>
+                </form>
                 {/* Add New Instance */}
                 <div className="pt-2 border-t border-zinc-800 space-y-2">
                   <input

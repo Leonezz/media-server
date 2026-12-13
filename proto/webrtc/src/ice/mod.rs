@@ -299,7 +299,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        server.add_local_host_candidates(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], 8000, Some(8000));
+        server.add_local_host_candidates(
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            8000,
+            Some(crate::transport::TcpPorts {
+                v4: Some(8000),
+                v6: Some(8000),
+            }),
+        );
 
         let mut client = IceAgent::new(
             t0,

@@ -8,17 +8,14 @@ use std::{
 
 use observability::ObservabilityHub;
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, EndpointConfig, ServerConfig};
-use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
+use server_utils::auth::AdmissionService;
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet, time};
 use tokio_util::{bytes::BytesMut, sync::CancellationToken};
 
 use crate::{
-    cert::{
-        DynamicMoqCertResolver, EPHEMERAL_CERT_ROTATION_INTERVAL, MoqCertHashesHandle,
-        build_quic_server_config,
-    },
+    cert::{DynamicMoqCertResolver, MoqCertHashesHandle, Rotation, build_quic_server_config},
     config::MoqServerConfig,
     engine::moqt_engine::MoqtEngineConfig,
     errors::{MoqServerError, MoqServerResult},
@@ -27,6 +24,54 @@ use crate::{
 
 const SESSION_CHANNEL_CAPACITY: usize = 1024;
 const UDP_SOCKET_BUF_SIZE: usize = 4 * 1024 * 1024;
+
+struct SessionRoute {
+    task: tokio::task::AbortHandle,
+    datagrams: mpsc::Sender<SessionInput>,
+    control: mpsc::Sender<quinn_proto::ConnectionEvent>,
+    dropped: u64,
+}
+
+impl SessionRoute {
+    fn forward(&mut self, input: SessionInput) {
+        match self.datagrams.try_send(input) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped = self.dropped.saturating_add(1);
+                if self.dropped.is_power_of_two() {
+                    tracing::warn!(dropped = self.dropped, "MoQ session datagram queue full");
+                }
+            }
+            // The task's join owns teardown, even when its receiver has closed.
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
+
+type SessionRoutes = HashMap<ConnectionHandle, SessionRoute>;
+
+fn reap_session(
+    endpoint: &mut Endpoint,
+    sessions: &mut SessionRoutes,
+    result: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+) {
+    let generation = match result {
+        Ok((id, ())) => id,
+        Err(error) => {
+            tracing::warn!(%error, "MoQ session task failed");
+            error.id()
+        }
+    };
+    if let Some(handle) = sessions
+        .iter()
+        .find_map(|(handle, route)| (route.task.id() == generation).then_some(*handle))
+    {
+        sessions.remove(&handle);
+        // Join confirms that the old Connection was destroyed. A queued Drained
+        // carrying the same task id is henceforth stale, even after handle reuse.
+        endpoint.handle_event(handle, quinn_proto::EndpointEvent::drained());
+    }
+}
 
 struct BoundMoqSockets {
     v4: Option<Arc<UdpSocket>>,
@@ -38,7 +83,7 @@ pub struct MoqServer {
     config: MoqServerConfig,
     center: StreamCenterHandle,
     obs_hub: ObservabilityHub,
-    auth: SharedAuthMiddleware,
+    auth: AdmissionService,
 }
 
 pub struct PreparedMoqServer {
@@ -49,22 +94,21 @@ pub struct PreparedMoqServer {
 }
 
 impl MoqServer {
-    pub fn new(config: MoqServerConfig, center: StreamCenterHandle) -> Self {
+    pub fn new(
+        config: MoqServerConfig,
+        center: StreamCenterHandle,
+        auth: AdmissionService,
+    ) -> Self {
         Self {
             config,
             center,
             obs_hub: ObservabilityHub::noop(),
-            auth: noop_auth_middleware(),
+            auth,
         }
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
         self.obs_hub = obs_hub;
-        self
-    }
-
-    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
-        self.auth = auth;
         self
     }
 
@@ -116,9 +160,9 @@ impl PreparedMoqServer {
             None,
         );
 
-        let (ep_tx, mut ep_rx) = mpsc::unbounded_channel::<EndpointFeedback>();
+        let (ep_tx, mut ep_rx) = mpsc::channel::<EndpointFeedback>(SESSION_CHANNEL_CAPACITY);
         let mut tasks = JoinSet::new();
-        let mut sessions: HashMap<ConnectionHandle, mpsc::Sender<SessionInput>> = HashMap::new();
+        let mut sessions: SessionRoutes = HashMap::new();
 
         let mut recv_buf_v4 = vec![0u8; 65536];
         let mut recv_buf_v6 = if sockets.v6.is_some() {
@@ -128,18 +172,14 @@ impl PreparedMoqServer {
         };
         let mut resp_buf = Vec::with_capacity(4096);
 
-        let mut rotate_tick = time::interval(EPHEMERAL_CERT_ROTATION_INTERVAL);
-        rotate_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        rotate_tick.tick().await; // consume initial immediate tick
-
+        let mut rotation = Rotation::default();
+        let mut maintain_at = time::Instant::now()
+            + rotation.maintain(&self.cert_resolver, std::time::SystemTime::now())?;
+        let mut shutdown_result = Ok(());
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                Some(result) = tasks.join_next() => {
-                    if let Err(err) = result {
-                        tracing::warn!(%err, "MoQ session task failed");
-                    }
-                }
+                Some(result) = tasks.join_next_with_id() => reap_session(&mut endpoint,&mut sessions,result),
                 res4 = recv_udp_opt(sockets.v4.as_deref(), &mut recv_buf_v4) => {
                     if let Ok((n, src_addr)) = res4 {
                         self.handle_incoming_datagram(
@@ -169,42 +209,46 @@ impl PreparedMoqServer {
                     }
                 }
                 Some(fb) = ep_rx.recv() => {
-                    let is_drained = fb.event.is_drained();
-                    if let Some(resp_ev) = endpoint.handle_event(fb.handle, fb.event)
-                        && let Some(tx) = sessions.get(&fb.handle)
+                    let Some(route) = sessions.get(&fb.handle).filter(|r|r.task.id()==fb.generation) else {
+                        continue;
+                    };
+                    let drained = fb.event.is_drained();
+                    if let Some(event) = endpoint.handle_event(fb.handle, fb.event)
+                        && route.control.try_send(event).is_err()
                     {
-                        let _ = tx.try_send(SessionInput::ConnectionEvent(Box::new(resp_ev)));
+                        tracing::warn!("terminating congested MoQ control path");
+                        route.task.abort();
                     }
-                    if is_drained {
+                    if drained {
                         sessions.remove(&fb.handle);
                     }
                 }
-                _ = rotate_tick.tick() => {
-                    if let Ok(new_hash) = self.cert_resolver.rotate_ephemeral()
-                        && self.cert_resolver.is_ephemeral()
-                    {
-                        tracing::info!("MoqServer rotated ephemeral ECDSA P-256 certificate, new sha256={}", new_hash);
+                _ = time::sleep_until(maintain_at) => {
+                    match rotation.maintain(&self.cert_resolver,std::time::SystemTime::now()) {
+                        Ok(delay) => maintain_at = time::Instant::now()+delay,
+                        Err(error) => {shutdown_result=Err(error);break;}
                     }
                 }
             }
         }
         // Closing each session input lets its own task release stream subscriptions.
         drop(sessions);
+        drop(ep_rx);
         while let Some(result) = tasks.join_next().await {
             if let Err(err) = result {
                 tracing::warn!(%err, "MoQ session shutdown failed");
             }
         }
-        Ok(())
+        shutdown_result
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn handle_incoming_datagram(
         &self,
         endpoint: &mut Endpoint,
-        sessions: &mut HashMap<ConnectionHandle, mpsc::Sender<SessionInput>>,
+        sessions: &mut SessionRoutes,
         tasks: &mut JoinSet<()>,
-        ep_tx: &mpsc::UnboundedSender<EndpointFeedback>,
+        ep_tx: &mpsc::Sender<EndpointFeedback>,
         src_addr: SocketAddr,
         local_ip: Option<IpAddr>,
         packet: &[u8],
@@ -224,16 +268,12 @@ impl PreparedMoqServer {
                 send_raw_transmit(sockets, &transmit, resp_buf).await;
             }
             DatagramEvent::ConnectionEvent(ch, conn_ev) => {
-                if let Some(tx) = sessions.get(&ch)
-                    && tx
-                        .try_send(SessionInput::ConnectionEvent(Box::new(conn_ev)))
-                        .is_err()
-                {
-                    sessions.remove(&ch);
+                if let Some(route) = sessions.get_mut(&ch) {
+                    route.forward(SessionInput::ConnectionEvent(Box::new(conn_ev)));
                 }
             }
             DatagramEvent::NewConnection(incoming) => {
-                if sessions.len() >= self.server.config.max_concurrent_sessions.get() {
+                if tasks.len() >= self.server.config.max_concurrent_sessions.get() {
                     resp_buf.clear();
                     let transmit = endpoint.refuse(incoming, resp_buf);
                     send_raw_transmit(sockets, &transmit, resp_buf).await;
@@ -244,7 +284,7 @@ impl PreparedMoqServer {
                 match endpoint.accept(incoming, now, resp_buf, None) {
                     Ok((ch, conn)) => {
                         let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
-                        sessions.insert(ch, tx);
+                        let (control, control_rx) = mpsc::channel(32);
 
                         let moqt_cfg = MoqtEngineConfig {
                             setup_timeout: self.server.config.setup_timeout,
@@ -262,12 +302,22 @@ impl PreparedMoqServer {
                             sockets.v4.clone(),
                             sockets.v6.clone(),
                             rx,
+                            control_rx,
                             ep_tx.clone(),
                             self.server.center.clone(),
                             self.server.auth.clone(),
                             self.server.obs_hub.clone(),
                         );
-                        tasks.spawn(task.run());
+                        let task = tasks.spawn(task.run());
+                        sessions.insert(
+                            ch,
+                            SessionRoute {
+                                task,
+                                datagrams: tx,
+                                control,
+                                dropped: 0,
+                            },
+                        );
                     }
                     Err(err) => {
                         if let Some(transmit) = err.response {

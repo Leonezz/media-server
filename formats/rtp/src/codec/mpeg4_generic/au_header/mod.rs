@@ -146,7 +146,7 @@ mod tests {
         let section = AuHeaderSection::try_new(vec![first, next]).unwrap();
         let bytes = section.encode_with_to_bytes(&params).unwrap();
         assert_eq!(bytes.len(), section.encoded_len());
-        let decoded = AuHeaderSection::decode_with_from_bytes(bytes, &params).unwrap();
+        let decoded = AuHeaderSection::decode_with_exact(bytes, &params).unwrap();
         assert_eq!(decoded.headers(), section.headers());
         assert!(layout.builder(AuPosition::First, 1, 8).is_err());
         assert!(layout.builder(AuPosition::Following, 1, 4).is_err());
@@ -181,13 +181,13 @@ mod tests {
                 .is_err()
         );
         assert!(output.is_empty());
-        assert!(AuHeaderSection::decode_with_from_slice(&[0, 15, 0, 0], &params).is_err());
+        assert!(AuHeaderSection::decode_with_exact(&[0, 15, 0, 0][..], &params).is_err());
         let empty = RtpMpeg4Fmtp {
             size_length: None,
             index_length: None,
             index_delta_length: None,
             ..params
         };
-        assert!(AuHeaderSection::decode_with_from_slice(&[0, 1, 0], &empty).is_err());
+        assert!(AuHeaderSection::decode_with_exact(&[0, 1, 0][..], &empty).is_err());
     }
 }

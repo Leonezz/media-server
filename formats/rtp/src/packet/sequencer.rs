@@ -3,7 +3,106 @@ use crate::errors::RtpError;
 use std::{
     cmp,
     collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
 };
+
+/// Thin wall-clock watchdog that observes [`RtpTrivialSequencer::pending_gap`] and skips any
+/// head-of-line gap remaining unrecovered past `max_wait`, keeping [`RtpTrivialSequencer`]
+/// itself pure RFC 3550 sequence-space logic without wall-clock dependencies.
+#[derive(Debug, Clone, Copy)]
+pub struct SequencerGapWatchdog {
+    max_wait: Duration,
+    watching: Option<(u16, Instant)>,
+}
+
+impl SequencerGapWatchdog {
+    pub fn new(max_wait: Duration) -> Self {
+        Self {
+            max_wait,
+            watching: None,
+        }
+    }
+
+    #[inline]
+    pub fn next_timeout(&self) -> Option<Instant> {
+        self.watching
+            .and_then(|(_, since)| since.checked_add(self.max_wait))
+    }
+
+    pub fn observe_and_poll(
+        &mut self,
+        now: Instant,
+        sequencer: &mut RtpTrivialSequencer,
+    ) -> Vec<RtpTrivialPacket> {
+        let mut out = Vec::new();
+        for _ in 0..32 {
+            match sequencer.pending_gap() {
+                None => {
+                    self.watching = None;
+                    break;
+                }
+                Some(gap_seq) => match self.watching {
+                    Some((watched_seq, since)) if watched_seq == gap_seq => {
+                        if now.saturating_duration_since(since) >= self.max_wait {
+                            out.extend(sequencer.skip_next_gap());
+                            self.watching = sequencer.pending_gap().map(|next| (next, now));
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => {
+                        self.watching = Some((gap_seq, now));
+                        break;
+                    }
+                },
+            }
+        }
+        out
+    }
+}
+
+/// Track one access unit in wire order. Count the original payload bytes before
+/// any descriptor parsing or fragment expansion. A failed unit stays rejected
+/// until a new timestamp or a marker, so a suffix cannot be emitted as a frame.
+#[cfg(feature = "codecs")]
+#[derive(Debug, Default)]
+pub(crate) struct ReassemblyBudget {
+    sample: Option<(u32, u32)>,
+    next_sequence: u16,
+    bytes: usize,
+    packets: usize,
+    invalid: bool,
+}
+
+#[cfg(feature = "codecs")]
+impl ReassemblyBudget {
+    pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_PACKETS: usize = 8192;
+
+    pub(crate) fn admit(&mut self, pkt: &RtpTrivialPacket) -> Result<(), RtpError> {
+        let key = (pkt.header.ssrc, pkt.header.timestamp);
+        if self.sample != Some(key) {
+            *self = Self {
+                sample: Some(key),
+                ..Self::default()
+            };
+        } else if self.next_sequence != pkt.header.sequence_number {
+            self.invalid = true;
+        }
+        self.next_sequence = pkt.header.sequence_number.wrapping_add(1);
+        self.bytes = self.bytes.saturating_add(pkt.payload.len());
+        self.packets = self.packets.saturating_add(1);
+        self.invalid |= self.bytes > Self::MAX_BYTES || self.packets > Self::MAX_PACKETS;
+        if pkt.header.marker {
+            self.sample = None;
+        }
+        if self.invalid {
+            Err(RtpError::IncompleteAccessUnit)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[cfg(feature = "codecs")]
 pub use media::*;
@@ -40,10 +139,10 @@ mod media {
     }
 
     impl RtpBufferItem {
-        pub fn get_presentation_timestamp_ms(&self) -> u32 {
+        pub fn rtp_timestamp(&self) -> u32 {
             match self {
                 Self::Audio(audio) => match audio {
-                    RtpBufferAudioItem::AAC(aac) => aac.access_unit.presentation_timestamp_ms,
+                    RtpBufferAudioItem::AAC(aac) => aac.access_unit.rtp_timestamp,
                     RtpBufferAudioItem::Opus(opus) => opus.rtp_header.timestamp,
                 },
                 Self::Video(video) => match video {
@@ -102,7 +201,7 @@ mod media {
             .build();
         let frame = RtpH264BufferItem::new(Vec::new(), header, None, Some(3), None, None);
         let item = RtpBufferItem::Video(RtpBufferVideoItem::H264(frame));
-        assert_eq!(item.get_presentation_timestamp_ms(), 1);
+        assert_eq!(item.rtp_timestamp(), 1);
     }
 }
 
@@ -130,6 +229,7 @@ pub struct RtpTrivialSequencer {
     /// Keyed by modular offset `seq.wrapping_sub(expected_seq)` in `0..32768`.
     pending: BTreeMap<u16, SequencerSlot>,
     overflow_ready: VecDeque<RtpTrivialPacket>,
+    retained_bytes: usize,
 }
 
 impl RtpTrivialSequencer {
@@ -144,6 +244,7 @@ impl RtpTrivialSequencer {
             expected_seq: 0,
             pending: BTreeMap::new(),
             overflow_ready: VecDeque::new(),
+            retained_bytes: 0,
         }
     }
 
@@ -160,6 +261,7 @@ impl RtpTrivialSequencer {
             expected_seq: 0,
             pending: BTreeMap::new(),
             overflow_ready: VecDeque::new(),
+            retained_bytes: 0,
         }
     }
 
@@ -175,8 +277,11 @@ impl RtpTrivialSequencer {
             expected_seq: 0,
             pending: BTreeMap::new(),
             overflow_ready: VecDeque::new(),
+            retained_bytes: 0,
         }
     }
+
+    const MAX_REORDER_BYTES: usize = 8 * 1024 * 1024;
 
     pub fn timestamp_minmax(&self) -> Option<(u32, u32)> {
         let mut iter = self.pending.values().filter_map(|slot| match slot {
@@ -247,6 +352,7 @@ impl RtpTrivialSequencer {
         let mut step = 0u16;
         while let Some(slot) = self.pending.remove(&step) {
             if let SequencerSlot::Packet(pkt) = slot {
+                self.retained_bytes -= pkt.encoded_len();
                 out.push(pkt);
             }
             step = step.saturating_add(1);
@@ -307,9 +413,19 @@ impl utils::traits::buffer::GenericSequencer for RtpTrivialSequencer {
 impl RtpTrivialSequencer {
     pub fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         let seq = packet.header.sequence_number;
+        let size = packet.encoded_len();
+        if self.retained_bytes.saturating_add(size) > Self::MAX_REORDER_BYTES {
+            // Keep the existing queue drainable even when the first buffering
+            // threshold cannot be reached within the byte limit.
+            if self.initialized {
+                self.initial_buffering = false;
+            }
+            return Err(RtpError::ReorderCapacity);
+        }
         if !self.initialized {
             self.initialized = true;
             self.expected_seq = seq;
+            self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
             return Ok(());
         }
@@ -324,6 +440,7 @@ impl RtpTrivialSequencer {
             for (k, v) in old {
                 self.pending.insert(k.saturating_add(shift), v);
             }
+            self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
             return Ok(());
         }
@@ -332,6 +449,7 @@ impl RtpTrivialSequencer {
             // Stream reset / sequence discontinuity: flush buffered packets and resynchronize.
             self.flush_all_on_reset();
             self.expected_seq = seq;
+            self.retained_bytes += size;
             self.pending.insert(0, SequencerSlot::Packet(packet));
             return Ok(());
         }
@@ -343,6 +461,7 @@ impl RtpTrivialSequencer {
 
         let offset = delta as u16;
         if !matches!(self.pending.get(&offset), Some(SequencerSlot::Packet(_))) {
+            self.retained_bytes += size;
             self.pending.insert(offset, SequencerSlot::Packet(packet));
         }
         Ok(())
@@ -350,6 +469,9 @@ impl RtpTrivialSequencer {
 
     pub fn try_dump(&mut self) -> Vec<RtpTrivialPacket> {
         let mut result: Vec<RtpTrivialPacket> = self.overflow_ready.drain(..).collect();
+        for pkt in &result {
+            self.retained_bytes -= pkt.encoded_len();
+        }
         if self.pending.is_empty() {
             return result;
         }
@@ -380,6 +502,48 @@ mod tests {
             .timestamp(seq as u32 * 3000)
             .build();
         RtpTrivialPacket::new(hdr, Bytes::from_static(&[0xAA]))
+    }
+
+    #[test]
+    fn retained_bytes_cover_reset_and_gap_queues() {
+        let mut seq = RtpTrivialSequencer::new_realtime(8);
+        let mut large = pkt(1);
+        large.payload = Bytes::from(vec![0x55; RtpTrivialSequencer::MAX_REORDER_BYTES - 12]);
+        seq.enqueue(large).unwrap();
+        assert!(matches!(
+            seq.enqueue(pkt(2)),
+            Err(RtpError::ReorderCapacity)
+        ));
+        assert_eq!(seq.try_dump().len(), 1);
+        seq.enqueue(pkt(3)).unwrap();
+        seq.enqueue(pkt(3)).unwrap();
+        seq.enqueue(pkt(500)).unwrap();
+        assert_eq!(seq.try_dump().len(), 2);
+        assert_eq!(seq.retained_bytes, 0);
+    }
+
+    #[cfg(feature = "codecs")]
+    #[test]
+    fn reassembly_rejects_an_oversize_final_packet_and_resets_at_a_boundary() {
+        let mut budget = ReassemblyBudget::default();
+        let mut packet = pkt(1);
+        packet.payload = Bytes::from(vec![0; ReassemblyBudget::MAX_BYTES]);
+        budget.admit(&packet).unwrap();
+        packet.payload = Bytes::from_static(&[1]);
+        packet.header.sequence_number = 2;
+        packet.header.marker = true;
+        assert!(matches!(
+            budget.admit(&packet),
+            Err(RtpError::IncompleteAccessUnit)
+        ));
+        budget.admit(&pkt(3)).unwrap();
+        let mut suffix = pkt(3);
+        suffix.header.sequence_number = 5;
+        assert!(budget.admit(&suffix).is_err());
+        suffix.header.sequence_number = 6;
+        assert!(budget.admit(&suffix).is_err());
+        suffix.header.timestamp += 1;
+        budget.admit(&suffix).unwrap();
     }
 
     #[test]

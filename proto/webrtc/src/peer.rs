@@ -4,11 +4,18 @@
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
+use crate::negotiate::NegotiatedExtMap;
 use dimpl::SrtpProfile;
 use iana_formats::rtp_parameters::is_rfc5761_rtcp_packet_type;
+use rtp_formats::{
+    errors::{RtpError, RtpResult},
+    header::{
+        RtpHeaderExtension, RtpHeaderExtensionEntry, encode_abs_send_time, encode_transport_wide_cc,
+    },
+};
 use tokio_util::bytes::Bytes;
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
 
@@ -23,6 +30,81 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+
+impl NegotiatedExtMap {
+    /// Reserve the larger of the media and RTX layouts, including RFC 4588 OSN.
+    /// Until DTLS selects a profile the maximum supported authentication tag is required.
+    pub fn packetizer_mtu(
+        &self,
+        mtu: usize,
+        mid: &str,
+        rid: Option<&str>,
+        rtx: bool,
+    ) -> RtpResult<usize> {
+        let extension_size = |repair| -> RtpResult<usize> {
+            Ok(self
+                .outbound_extension(Some(mid), rid, repair, SystemTime::UNIX_EPOCH, 0)?
+                .map_or(0, |ext| ext.encoded_len()))
+        };
+        let media = extension_size(false)?;
+        let extra = if rtx {
+            media.max(extension_size(true)? + 2usize.next_multiple_of(4))
+        } else {
+            media
+        };
+        let available = mtu
+            .checked_sub(extra + crate::srtp::MAX_RTP_TAG_LEN)
+            .ok_or(RtpError::MTUTooSmall(mtu))?;
+        // Generated packets include up to three padding bytes, with a word-aligned header.
+        let aligned = available & !3;
+        if aligned < 16 {
+            return Err(RtpError::MTUTooSmall(mtu));
+        }
+        Ok(aligned)
+    }
+
+    pub fn outbound_extension(
+        &self,
+        mid: Option<&str>,
+        rid: Option<&str>,
+        repair: bool,
+        wall: SystemTime,
+        seq: u16,
+    ) -> RtpResult<Option<RtpHeaderExtension>> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(4);
+        let mut add = |id: u8, payload: &[u8]| {
+            entries.push(RtpHeaderExtensionEntry {
+                id,
+                payload: Bytes::copy_from_slice(payload),
+            });
+        };
+        if let (Some(id), Some(value)) = (self.mid, mid.filter(|v| !v.is_empty())) {
+            add(id, value.as_bytes());
+        }
+        if let Some(id) = self.abs_send_time {
+            add(id, &encode_abs_send_time(wall));
+        }
+        if let Some(id) = self.transport_wide_cc {
+            add(id, &encode_transport_wide_cc(seq));
+        }
+        let rid_id = if repair {
+            self.repaired_rtp_stream_id
+        } else {
+            self.rtp_stream_id
+        };
+        if let (Some(id), Some(value)) = (rid_id, rid.filter(|v| !v.is_empty())) {
+            add(id, value.as_bytes());
+        }
+        if entries.is_empty() {
+            Ok(None)
+        } else {
+            RtpHeaderExtension::from_entries(&entries).map(Some)
+        }
+    }
+}
 
 /// A physical socket write. TURN encapsulation has already been applied.
 #[derive(Debug, Clone)]
@@ -463,15 +545,26 @@ impl TransportEngine {
         }
     }
 
-    pub fn send_rtp(&mut self, now: Instant, raw: &[u8]) -> WebRtcProtoResult<Option<usize>> {
+    pub fn send_rtp(
+        &mut self,
+        now: Instant,
+        raw: &[u8],
+        mtu: usize,
+    ) -> WebRtcProtoResult<Option<usize>> {
         let Some(srtp) = &mut self.srtp else {
             return Ok(None);
         };
         if self.ice.selected_pair().is_none() {
             return Ok(None);
         }
+        if raw.len().saturating_add(srtp.outbound.rtp_tag_len()) > mtu {
+            return Err(RtpError::MTUTooSmall(mtu).into());
+        }
         let protected = srtp.outbound.protect_rtp(raw)?;
         let size = protected.len();
+        if size > mtu {
+            return Err(RtpError::MTUTooSmall(mtu).into());
+        }
         self.queue(now, Bytes::from(protected), true, None);
         Ok(Some(size))
     }

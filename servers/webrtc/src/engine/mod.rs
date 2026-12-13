@@ -62,14 +62,6 @@ pub enum WebRtcPeerEvent {
     Closed(&'static str),
 }
 
-/// Final routing metadata returned when [`WebRtcPeerEngine::finish`] tears down the peer.
-#[derive(Debug)]
-pub struct WebRtcCloseSummary {
-    pub session_tag: u32,
-    pub ufrags: Vec<String>,
-    pub bound_udp_peer: Option<SocketAddr>,
-}
-
 /// Pure Sans-I/O WebRTC WHIP / WHEP peer engine.
 pub struct WebRtcPeerEngine {
     session_id: String,
@@ -267,12 +259,8 @@ impl WebRtcPeerEngine {
         Ok(())
     }
 
-    /// Finalize observability metrics and extract routing keys to clean up on session exit.
-    pub fn finish(
-        &mut self,
-        now: Instant,
-        reason_override: Option<&'static str>,
-    ) -> WebRtcCloseSummary {
+    /// Finalize the peer and its observability metrics.
+    pub fn finish(&mut self, now: Instant, reason_override: Option<&'static str>) {
         if let Some(reason) = reason_override {
             self.obs.close_reason = reason;
         }
@@ -286,11 +274,6 @@ impl WebRtcPeerEngine {
             self.ingress.remote_audio_ssrc,
             &samples,
         );
-        WebRtcCloseSummary {
-            session_tag: self.transport.ice().session_tag(),
-            ufrags: self.transport.ice().active_local_ufrags(),
-            bound_udp_peer: self.bound_udp_peer,
-        }
     }
 
     fn drive_transport(
@@ -408,11 +391,11 @@ impl WebRtcPeerEngine {
         if !self.transport.can_send_media() {
             return Ok(());
         }
-        if record_history {
-            self.mux_engine.on_outgoing_rtp(pkt, now);
-        }
         let raw = pkt.encode_to_bytes()?;
-        if let Some(len) = self.transport.send_rtp(now, &raw)? {
+        if let Some(len) = self.transport.send_rtp(now, &raw, egress::WEBRTC_MTU)? {
+            if record_history {
+                self.mux_engine.on_outgoing_rtp(pkt, now);
+            }
             self.obs.on_srtp_protect_rtp(len);
         }
         Ok(())
@@ -432,14 +415,13 @@ impl WebRtcPeerEngine {
     }
 
     fn refresh_obs_tracks(&self, now: Instant) {
-        let samples = self.ingress.simulcast_samples();
         self.obs.sample_tracks(
             now,
             &self.mux_engine,
             &self.negotiated,
             self.ingress.remote_video_ssrc,
             self.ingress.remote_audio_ssrc,
-            &samples,
+            || self.ingress.simulcast_samples(),
         );
     }
 }

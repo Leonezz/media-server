@@ -3,13 +3,13 @@
 
 use std::time::{Duration, Instant};
 
-use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestTrackEngine};
+use rtp_adapter::{
+    engine::{RtpEgressTrackEngine, RtpIngestTrackEngine},
+    sdp::RtpTrackSpec,
+};
 use rtp_formats::payload_types::RtpCodec;
 use rtp_session::{mux::RtpMuxedEngine, twcc::TwccReceiver};
-use sdp_formats::{
-    attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
-    session::SDPMediaType,
-};
+use sdp_formats::{attributes::rtpmap::RtpMap, session::SDPMediaType};
 use webrtc_proto::negotiate::{ClientNegotiatedSession, NegotiatedTrack, SessionRole};
 
 use super::lineage::TrackLineageRing;
@@ -17,7 +17,7 @@ use crate::errors::WebRtcClientResult;
 
 pub(super) enum ClientMedia {
     Play(Box<Receiver>),
-    Publish(Publisher),
+    Publish(Box<Publisher>),
 }
 
 pub(super) struct Receiver {
@@ -34,6 +34,7 @@ pub(super) struct RecvTrack {
 }
 
 pub(super) struct Publisher {
+    pub(super) pending: Option<super::whip::PendingFrame>,
     pub(super) layers: Vec<VideoLayer>,
     pub(super) audio: Option<RtpEgressTrackEngine>,
     pub(super) twcc_seq: u16,
@@ -43,7 +44,6 @@ pub(super) struct VideoLayer {
     pub(super) rid: Option<String>,
     pub(super) rtx_ssrc: Option<u32>,
     pub(super) egress: RtpEgressTrackEngine,
-    pub(super) last_ts_ms: Option<u64>,
 }
 
 impl ClientMedia {
@@ -79,43 +79,10 @@ impl ClientMedia {
                 twcc: TwccReceiver::with_epoch(now),
                 initial_pli_sent: false,
             }))),
-            SessionRole::WhipPublish => Ok(Self::Publish(setup.publisher(negotiated, mtu)?)),
+            SessionRole::WhipPublish => {
+                Ok(Self::Publish(Box::new(setup.publisher(negotiated, mtu)?)))
+            }
         }
-    }
-}
-
-struct RtpParameters {
-    map: RtpMap,
-    fmtp: Option<FormatParameters>,
-}
-
-impl RtpParameters {
-    fn new<C: Copy + Into<RtpCodec>>(track: &NegotiatedTrack<C>) -> Self {
-        let codec = track.codec.into();
-        Self {
-            map: RtpMap {
-                payload_type: track.payload_type,
-                encoding_name: codec.as_sdp_name().to_owned(),
-                clock_rate: u64::from(track.clock_rate),
-                encoding_params: match codec {
-                    RtpCodec::Audio(a) => a.rtp_channels().map(u64::from),
-                    RtpCodec::Video(_) => None,
-                },
-            },
-            fmtp: track.fmtp.as_ref().map(|params| FormatParameters {
-                fmt: track.payload_type,
-                params: params.clone(),
-            }),
-        }
-    }
-
-    fn packetizer(&self, ssrc: u32, mtu: usize) -> WebRtcClientResult<RtpEgressTrackEngine> {
-        Ok(RtpEgressTrackEngine::from_sdp(
-            ssrc,
-            &self.map,
-            self.fmtp.as_ref(),
-            mtu,
-        )?)
     }
 }
 
@@ -141,7 +108,12 @@ impl TrackSetup<'_> {
         &mut self,
         track: &NegotiatedTrack<C>,
     ) -> WebRtcClientResult<RecvTrack> {
-        let params = RtpParameters::new(track);
+        let params = RtpTrackSpec::negotiated(
+            track.codec,
+            track.payload_type,
+            track.clock_rate,
+            track.fmtp.as_deref(),
+        )?;
         let (kind, bandwidth, capacity, wait_ms) = match track.codec.into() {
             RtpCodec::Video(_) => (SDPMediaType::Video, 2_000_000, 256, 200),
             RtpCodec::Audio(_) => (SDPMediaType::Audio, 128_000, 64, 120),
@@ -177,7 +149,8 @@ impl TrackSetup<'_> {
     ) -> WebRtcClientResult<Publisher> {
         let mut layers = Vec::new();
         if let Some(v) = &negotiated.video {
-            let params = RtpParameters::new(v);
+            let params =
+                RtpTrackSpec::negotiated(v.codec, v.payload_type, v.clock_rate, v.fmtp.as_deref())?;
             let mut add_layer =
                 |rid: Option<String>, ssrc: u32, rtx_ssrc: Option<u32>| -> WebRtcClientResult<()> {
                     self.register(ssrc, &params.map, 2_500_000, 512);
@@ -193,11 +166,16 @@ impl TrackSetup<'_> {
                     } else {
                         None
                     };
+                    let mtu = negotiated.extmap.packetizer_mtu(
+                        mtu,
+                        &v.mid,
+                        rid.as_deref(),
+                        rtx_ssrc.is_some(),
+                    )?;
                     layers.push(VideoLayer {
                         rid,
                         rtx_ssrc,
                         egress: params.packetizer(ssrc, mtu)?,
-                        last_ts_ms: None,
                     });
                     Ok(())
                 };
@@ -212,13 +190,26 @@ impl TrackSetup<'_> {
             }
         }
         let audio = if let Some(track) = &negotiated.audio {
-            let params = RtpParameters::new(track);
+            let params = RtpTrackSpec::negotiated(
+                track.codec,
+                track.payload_type,
+                track.clock_rate,
+                track.fmtp.as_deref(),
+            )?;
             self.register(track.ssrc, &params.map, 128_000, 128);
-            Some(params.packetizer(track.ssrc, mtu)?)
+            Some(
+                params.packetizer(
+                    track.ssrc,
+                    negotiated
+                        .extmap
+                        .packetizer_mtu(mtu, &track.mid, None, false)?,
+                )?,
+            )
         } else {
             None
         };
         Ok(Publisher {
+            pending: None,
             layers,
             audio,
             twcc_seq: 1,

@@ -343,9 +343,13 @@ impl RtspHeaders {
                 RtspHeader::ContentLength,
             ));
         }
-        value
-            .parse()
-            .map_err(|_| RtspMessageError::InvalidHeaderValue(RtspHeader::ContentLength))
+        let length = value
+            .parse::<usize>()
+            .map_err(|_| RtspMessageError::InvalidHeaderValue(RtspHeader::ContentLength))?;
+        if length > crate::util::MAX_BODY_BYTES {
+            return Err(RtspMessageError::LimitExceeded("body"));
+        }
+        Ok(length)
     }
 
     pub fn get(&self, key: RtspHeader) -> Vec<&String> {
@@ -402,6 +406,11 @@ impl RtspHeaders {
                 return Ok(None);
             };
 
+            if reader.remaining() - forked.remaining() > crate::util::MAX_HEADER_BYTES
+                || headers.len() > 128
+            {
+                return Err(RtspMessageError::LimitExceeded("headers"));
+            }
             let trimmed_line = line.trim();
             if trimmed_line.is_empty() {
                 break;

@@ -64,24 +64,25 @@ impl HttpFlvSessionObs {
                 .set((subscribe_id.to_string(), has_video, has_audio));
             obs.mod_ex_enabled.store(mod_ex_enabled, Ordering::Relaxed);
         }
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "httpflv",
-            "role" => "play"
-        )
-        .increment(1.0);
+        if let Some(guard) = &self.guard {
+            guard.activate("httpflv", "play", "httpflv.disconnected", Some(stream_key));
+        }
         let stream_ref = if self.stream_key.is_empty() {
             stream_key
         } else {
             &self.stream_key
         };
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %stream_ref,
-            domain = "httpflv",
-            kind = "httpflv.connected",
-            subscribe_id = %subscribe_id,
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "httpflv",
+            "httpflv.connected",
+            node = (self.session_id).to_string(),
+            stream = (stream_ref).to_string(),
+            subscribe_id = (subscribe_id).to_string(),
         );
     }
 
@@ -220,26 +221,7 @@ impl HttpFlvSessionObs {
         }
     }
 
-    pub fn close(&mut self, stream_key: &str, reason: &str) {
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "httpflv",
-            "role" => "play"
-        )
-        .decrement(1.0);
-        let stream_ref = if self.stream_key.is_empty() {
-            stream_key
-        } else {
-            &self.stream_key
-        };
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %stream_ref,
-            domain = "httpflv",
-            kind = "httpflv.disconnected",
-            reason = reason,
-        );
+    pub fn close(&mut self, _stream_key: &str, reason: &str) {
         if let Some(guard) = self.guard.take() {
             guard.close_with(reason);
         }

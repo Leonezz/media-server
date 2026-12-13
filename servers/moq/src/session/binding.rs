@@ -3,34 +3,27 @@
 
 use std::{net::SocketAddr, time::Instant};
 
-use moq_adapter::egress::MoqStandardTrackKind;
 use moq_formats::{
-    primitives::{FullTrackName, TrackNamespace},
-    transport::{
-        error_codes::RequestErrorCode,
-        messages::{FetchMode, FetchRequest},
-        params::MessageParameter,
-    },
+    primitives::TrackNamespace,
+    transport::{error_codes::RequestErrorCode, params::MessageParameter},
 };
-use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent, TokenScope};
-use server_utils::auth::{
-    Action, AuthCredential, AuthProtocol, AuthorizedRequest, Grant, Intent, PlayIntent,
-    PublishIntent, RequestMeta, SharedAuthMiddleware, authorize,
-};
+use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent};
+use server_utils::auth::{AdmissionService, Grant};
 use stream_center::{
-    errors::{StreamCenterError, StreamCenterResult},
-    events::{PublicationKey, PublishRequest, SubscribeRequest},
-    gop::MediaFrame,
+    errors::StreamCenterResult, events::PublicationKey, gop::MediaFrame,
     stream_center::StreamCenterHandle,
-    stream_source::{PlayProtocol, PublishProtocol},
 };
-use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier};
+use stream_types::StreamIdentifier;
 use uuid::Uuid;
 
 use super::{egress::Egress, ingest::Ingest};
 use crate::obs::{MoqSessionObs, MoqSessionRole};
 
 type RequestResult<T> = Result<T, (RequestErrorCode, String)>;
+
+mod admission;
+pub(super) use admission::Admissions;
+use admission::{Admission, Prepared, request, standard_track};
 
 struct BoundStream {
     publication: PublicationKey,
@@ -53,7 +46,7 @@ pub(super) struct SessionBindings {
     pub(super) peer_addr: SocketAddr,
     pub(super) obs: Option<MoqSessionObs>,
     center: StreamCenterHandle,
-    auth: SharedAuthMiddleware,
+    auth: AdmissionService,
     bound: Option<BoundStream>,
 }
 
@@ -61,7 +54,7 @@ impl SessionBindings {
     pub(super) fn new(
         peer_addr: SocketAddr,
         center: StreamCenterHandle,
-        auth: SharedAuthMiddleware,
+        auth: AdmissionService,
     ) -> Self {
         Self {
             session_id: format!("moq-{}", Uuid::new_v4()),
@@ -99,7 +92,22 @@ impl SessionBindings {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn handle_event(
+        &mut self,
+        moqt: &mut MoqtSessionEngine,
+        now: Instant,
+        event: MoqtSessionEvent,
+    ) {
+        let mut queue = Admissions::default();
+        queue.dispatch(self, moqt, now, event);
+        while !queue.tasks.is_empty() || !queue.waiting.is_empty() {
+            let result = queue.next().await;
+            queue.complete(self, moqt, result);
+        }
+    }
+
+    fn notification(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         now: Instant,
@@ -109,50 +117,6 @@ impl SessionBindings {
             MoqtSessionEvent::SetupCompleted { version } => {
                 if let Some(obs) = &mut self.obs {
                     obs.on_setup_completed(now, version.to_string());
-                }
-            }
-            MoqtSessionEvent::PublishNamespaceRequested { request, .. } => {
-                match self
-                    .publisher(moqt, &request.namespace, &request.parameters)
-                    .await
-                {
-                    Ok(ingest) => {
-                        moqt.accept_publish_namespace(request.request_id);
-                        ingest.subscribe_catalog(moqt);
-                    }
-                    Err((code, reason)) => moqt.reject_request(request.request_id, code, reason),
-                }
-            }
-            MoqtSessionEvent::PublishRequested { request, .. } => {
-                match self
-                    .publisher(moqt, &request.track.namespace, &request.parameters)
-                    .await
-                {
-                    Ok(ingest) => ingest.accept_track(moqt, request),
-                    Err((code, reason)) => moqt.reject_request(request.request_id, code, reason),
-                }
-            }
-            MoqtSessionEvent::SubscribeRequested { request, .. } => {
-                match self
-                    .subscriber(moqt, &request.track, &request.parameters)
-                    .await
-                {
-                    Ok((egress, kind)) => {
-                        let wants_keyframe = request
-                            .parameters
-                            .iter()
-                            .any(|p| matches!(p, MessageParameter::NewGroupRequest(_)));
-                        egress.subscribe(moqt, request, kind);
-                        if wants_keyframe {
-                            egress.request_keyframe();
-                        }
-                    }
-                    Err((code, reason)) => moqt.reject_request(request.request_id, code, reason),
-                }
-            }
-            MoqtSessionEvent::FetchRequested { request, .. } => {
-                if let Err((code, reason)) = self.fetch(moqt, &request).await {
-                    moqt.reject_request(request.request_id, code, reason);
                 }
             }
             MoqtSessionEvent::ServerSubscribeAccepted { .. } => {
@@ -169,19 +133,17 @@ impl SessionBindings {
             } => {
                 if let Some(ingest) = self.bound.as_mut().and_then(|b| b.ingest.as_mut()) {
                     if let Some(obs) = &self.obs {
-                        obs.on_media_bytes(now, payload.len(), None);
+                        obs.on_media_received(now, payload.len());
                     }
-                    ingest
-                        .push_object(
-                            moqt,
-                            track,
-                            track_alias,
-                            group_id,
-                            object_id,
-                            &properties,
-                            payload,
-                        )
-                        .await;
+                    ingest.push_object(
+                        moqt,
+                        track,
+                        track_alias,
+                        group_id,
+                        object_id,
+                        &properties,
+                        payload,
+                    );
                 }
             }
             MoqtSessionEvent::SubscriberRequestedNewGroup { request_id } => {
@@ -198,7 +160,11 @@ impl SessionBindings {
                     egress.cancel(request_id);
                 }
             }
-            MoqtSessionEvent::FetchAccepted { .. }
+            MoqtSessionEvent::PublishRequested { .. }
+            | MoqtSessionEvent::PublishNamespaceRequested { .. }
+            | MoqtSessionEvent::SubscribeRequested { .. }
+            | MoqtSessionEvent::FetchRequested { .. }
+            | MoqtSessionEvent::FetchAccepted { .. }
             | MoqtSessionEvent::PublishNamespaceAccepted { .. }
             | MoqtSessionEvent::PublishAccepted { .. }
             | MoqtSessionEvent::RequestRejected { .. }
@@ -208,63 +174,71 @@ impl SessionBindings {
         }
     }
 
-    async fn fetch(
+    /// Resolve an immutable native target before handing any work to a task.
+    pub(super) fn expires_at(&self) -> Option<tokio::time::Instant> {
+        self.ingest()
+            .and_then(|i| i.grant.expires_at)
+            .into_iter()
+            .chain(self.egress().and_then(|e| e.grant.expires_at))
+            .min()
+    }
+
+    fn commit(
         &mut self,
         moqt: &mut MoqtSessionEngine,
-        request: &FetchRequest,
+        work: Admission,
+        grant: Grant,
+        resource: Prepared,
     ) -> RequestResult<()> {
-        let (egress, kind, start, end) = match &request.mode {
-            FetchMode::Standalone { track, start, end } => {
-                let (egress, kind) = self.subscriber(moqt, track, &request.parameters).await?;
-                (&*egress, kind, *start, *end)
+        let Admission { event, fetch, .. } = work;
+        let (id, _) = request(&event).unwrap();
+        match event {
+            MoqtSessionEvent::PublishNamespaceRequested { request, .. } => {
+                let ingest = self.publisher(&request.namespace, grant, resource)?;
+                moqt.accept_publish_namespace(id);
+                ingest.subscribe_catalog(moqt);
             }
-            mode => {
-                let invalid_join = || {
-                    (
-                        RequestErrorCode::InvalidJoiningRequestId,
-                        "unknown joining_request_id".to_owned(),
-                    )
-                };
-                let egress = self.egress().ok_or_else(invalid_join)?;
-                let (kind, start, end) = egress.joining_range(mode).ok_or_else(invalid_join)?;
-                // The joining request has no track of its own. Resolve the live
-                // parent first, then re-authorize its exact playback target.
-                self.authorize(
-                    moqt,
-                    play_intent(egress.subscription.publication().stream_id.clone()),
-                    &request.parameters,
-                    Some(&egress.grant),
-                )
-                .await?;
-                (egress, kind, start, end)
+            MoqtSessionEvent::PublishRequested { request, .. } => {
+                self.publisher(&request.track.namespace, grant, resource)?
+                    .accept_track(moqt, request);
             }
-        };
-        egress.fetch(moqt, request, kind, start, end);
+            MoqtSessionEvent::SubscribeRequested { request, .. } => {
+                let kind = standard_track(&request.track.name)?;
+                let wants_keyframe = request
+                    .parameters
+                    .iter()
+                    .any(|p| matches!(p, MessageParameter::NewGroupRequest(_)));
+                let egress = self.subscriber(moqt, grant, resource)?;
+                egress.subscribe(moqt, request, kind);
+                if wants_keyframe {
+                    egress.request_keyframe();
+                }
+            }
+            MoqtSessionEvent::FetchRequested { request, .. } => {
+                let (kind, start, end) = fetch.unwrap();
+                self.subscriber(moqt, grant, resource)?
+                    .fetch(moqt, &request, kind, start, end);
+            }
+            _ => unreachable!(),
+        }
         Ok(())
     }
 
-    async fn publisher(
+    fn publisher(
         &mut self,
-        moqt: &mut MoqtSessionEngine,
         namespace: &TrackNamespace,
-        params: &[MessageParameter],
+        grant: Grant,
+        resource: Prepared,
     ) -> RequestResult<&mut Ingest> {
-        let stream = self.resolve_stream(namespace, RequestErrorCode::NotSupported)?;
-        let (meta, intent, grant) = self
-            .authorize(
-                moqt,
-                PublishIntent { stream },
-                params,
-                self.ingest().map(|i| &i.grant),
-            )
-            .await?
-            .into_parts();
         let slot = match &mut self.bound {
             // A subscriber can keep draining a retired generation. A fresh publication
             // would give its old aliases and cache a second, unrelated owner.
             Some(bound) => {
                 return match &mut bound.ingest {
-                    Some(ingest) if !ingest.publication.is_closed() => Ok(ingest),
+                    Some(ingest) if !ingest.publication.is_closed() => {
+                        restrict_expiry(&mut ingest.grant, &grant);
+                        Ok(ingest)
+                    }
                     _ => Err((
                         RequestErrorCode::NotSupported,
                         "session already bound to another publication".to_owned(),
@@ -273,15 +247,12 @@ impl SessionBindings {
             }
             slot => slot,
         };
-        let publication = self
-            .center
-            .publish(PublishRequest {
-                endpoint: EndpointInfo::new(meta.session_id, meta.peer_addr),
-                attributes: grant.attributes.clone(),
-                ..PublishRequest::new(PublishProtocol::MoQ, intent.stream)
-            })
-            .await
-            .map_err(|e| (RequestErrorCode::InternalError, e.to_string()))?;
+        let Prepared::Published(publication) = resource else {
+            return Err((
+                RequestErrorCode::InternalError,
+                "missing publication".into(),
+            ));
+        };
         if let Some(obs) = &mut self.obs {
             obs.on_stream_bound(
                 MoqSessionRole::Publish,
@@ -291,65 +262,35 @@ impl SessionBindings {
         let stream = slot.insert(BoundStream::new(publication.key().clone()));
         Ok(stream
             .ingest
-            .insert(Ingest::new(namespace.clone(), publication, grant)))
+            .insert(Ingest::new(namespace.clone(), *publication, grant)))
     }
 
-    async fn subscriber(
+    fn subscriber(
         &mut self,
         moqt: &mut MoqtSessionEngine,
-        track: &FullTrackName,
-        params: &[MessageParameter],
-    ) -> RequestResult<(&mut Egress, MoqStandardTrackKind)> {
-        let kind = MoqStandardTrackKind::from_track_name(&track.name).ok_or_else(|| {
-            (
-                RequestErrorCode::TrackDoesNotExist,
-                "unknown track".to_owned(),
-            )
-        })?;
-        let stream = self.resolve_stream(&track.namespace, RequestErrorCode::TrackDoesNotExist)?;
-        let (meta, intent, grant) = self
-            .authorize(
-                moqt,
-                play_intent(stream),
-                params,
-                self.egress().map(|e| &e.grant),
-            )
-            .await?
-            .into_parts();
+        grant: Grant,
+        resource: Prepared,
+    ) -> RequestResult<&mut Egress> {
         let slot = match &mut self.bound {
             Some(BoundStream {
                 egress: Some(egress),
                 ..
             }) => {
+                restrict_expiry(&mut egress.grant, &grant);
                 egress
                     .dispatch_pending(moqt, self.obs.as_ref())
                     .map_err(|err| (RequestErrorCode::InternalError, err.to_string()))?;
-                return Ok((egress, kind));
+                return Ok(egress);
             }
             slot => slot,
         };
-        let mut request = match slot.as_ref() {
-            Some(stream) => SubscribeRequest::same_publication(
-                PlayProtocol::MoQ,
-                stream.publication.clone(),
-                intent.options,
-            ),
-            None => SubscribeRequest::current(PlayProtocol::MoQ, intent.stream, intent.options),
+        let Prepared::Subscribed(subscription) = resource else {
+            return Err((
+                RequestErrorCode::InternalError,
+                "missing subscription".into(),
+            ));
         };
-        request.endpoint = EndpointInfo::new(meta.session_id, meta.peer_addr);
-        request.attributes = grant.attributes.clone();
-        let subscription = self.center.subscribe(request).await.map_err(|error| {
-            let code = match error {
-                StreamCenterError::StreamNotFound(_)
-                | StreamCenterError::PublicationChanged
-                | StreamCenterError::TrackUnavailable => RequestErrorCode::TrackDoesNotExist,
-                StreamCenterError::Closed => RequestErrorCode::GoingAway,
-                _ => RequestErrorCode::InternalError,
-            };
-            (code, error.to_string())
-        })?;
-        let egress = Egress::new(subscription, moqt, grant)
-            .await
+        let egress = Egress::new(*subscription, moqt, grant)
             .map_err(|err| (RequestErrorCode::InternalError, err.to_string()))?;
         let stream =
             slot.get_or_insert_with(|| BoundStream::new(egress.subscription.publication().clone()));
@@ -359,7 +300,7 @@ impl SessionBindings {
                 &stream.publication.stream_id.to_string(),
             );
         }
-        Ok((stream.egress.insert(egress), kind))
+        Ok(stream.egress.insert(egress))
     }
 
     fn resolve_stream(
@@ -402,56 +343,9 @@ impl SessionBindings {
             }
         }
     }
-
-    async fn authorize<T: Intent>(
-        &self,
-        moqt: &mut MoqtSessionEngine,
-        intent: T,
-        params: &[MessageParameter],
-        existing: Option<&Grant>,
-    ) -> RequestResult<AuthorizedRequest<T>> {
-        let denied = || (RequestErrorCode::Unauthorized, "unauthorized".to_owned());
-        let namespace =
-            |id: &StreamIdentifier| TrackNamespace::from_yams_stream(&id.app, &id.stream_name);
-        let scope = match intent.action() {
-            Action::Play(play) => TokenScope::Play(namespace(&play.stream)),
-            Action::Publish(publish) => TokenScope::Publish(namespace(&publish.stream)),
-            _ => return Err(denied()),
-        };
-        let credential = match moqt
-            .resolve_authorization(scope, params)
-            .map_err(|code| (code, "invalid authorization token".to_owned()))?
-        {
-            Some((token_type, value)) => AuthCredential::Moq {
-                token_type,
-                value: value.to_vec(),
-            },
-            None => AuthCredential::None,
-        };
-        let meta = RequestMeta::new(
-            AuthProtocol::Moq,
-            Some(self.peer_addr),
-            Some(self.session_id.clone()),
-        );
-        let request = authorize(&self.auth, meta, intent, &credential)
-            .await
-            .map_err(|_| denied())?;
-        // Reusing a publication or its shared cache cannot switch the principal
-        // or the approved attributes exposed by the center.
-        if existing.is_some_and(|old| {
-            old.subject != request.grant().subject || old.attributes != request.grant().attributes
-        }) {
-            return Err(denied());
-        }
-        Ok(request)
-    }
 }
 
-fn play_intent(stream: StreamIdentifier) -> PlayIntent {
-    // All tracks share a subscription seeded with the latest GOP. Per-track
-    // filters and FETCH ranges are applied to the session's object cache.
-    PlayIntent {
-        stream,
-        options: PlaybackOptions::default(),
-    }
+// A shared stream can never outlive the shortest grant that contributes to it.
+fn restrict_expiry(current: &mut Grant, fresh: &Grant) {
+    current.expires_at = current.expires_at.into_iter().chain(fresh.expires_at).min();
 }

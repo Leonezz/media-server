@@ -1,7 +1,7 @@
 //! Bind each byte cursor operation to its wire encoding and trace value.
 use std::{borrow::Cow, fmt};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use crate::{
     errors::{WireCodecError, WireCodecResult},
@@ -245,8 +245,8 @@ impl ByteCursor for InspectByteReader {
         )
     }
 
-    fn uleb128(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
-        self.read_uleb128(field)
+    fn uleb128_bounded(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64> {
+        self.read_uleb128(field, max_bytes)
     }
 
     fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64> {

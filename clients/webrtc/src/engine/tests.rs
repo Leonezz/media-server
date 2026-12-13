@@ -116,7 +116,6 @@ fn connect_whep<T: WireTap>(mtu: usize, enable_trickle: bool, tap: T) -> WhepPai
         "live/vp8".into(),
         IceMode::Lite,
         IceRole::Controlled,
-        srv_ice.local_ufrag().to_owned(),
         &srv_neg,
         &ips,
         srv_addr.port(),

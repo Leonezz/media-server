@@ -223,7 +223,7 @@ async fn play_can_narrow_a_two_track_setup() {
             if let RtspMessage::Interleaved(packet) = client.next().await.unwrap().unwrap()
                 && packet.channel_id == 2
             {
-                break RtpTrivialPacket::decode_from_bytes(packet.into_payload()).unwrap();
+                break RtpTrivialPacket::decode_exact(packet.into_payload()).unwrap();
             }
         }
     })

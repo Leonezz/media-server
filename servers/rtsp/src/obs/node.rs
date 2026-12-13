@@ -13,7 +13,7 @@ use super::models::{
 };
 
 pub struct RtspTrackObs {
-    pub node_key: StateCell<String>,
+    pub events: StateCell<observability::EventSink>,
     pub media_type: String,
     pub codec: String,
     pub payload_type: u8,
@@ -44,7 +44,7 @@ impl RtspTrackObs {
         transport: &TransportHeader,
     ) -> Self {
         Self {
-            node_key: StateCell::new(),
+            events: StateCell::new(),
             media_type,
             codec,
             payload_type,
@@ -93,20 +93,13 @@ impl RtspTrackObs {
 
     pub fn on_inband_config_updated(&self) {
         self.inband_config_updates.inc();
-        if let Some(node_key) = self.node_key.get_cloned() {
+        if let Some(events) = self.events.get_cloned() {
             observability::obs_event!(
-                info,
-                node = %node_key,
-                domain = "rtsp",
-                kind = "rtsp.inband_config_updated",
-                media_type = %self.media_type,
-            );
-        } else {
-            observability::obs_event!(
-                info,
-                domain = "rtsp",
-                kind = "rtsp.inband_config_updated",
-                media_type = %self.media_type,
+                events,
+                Info,
+                "rtsp",
+                "rtsp.inband_config_updated",
+                media_type = self.media_type.to_string()
             );
         }
     }

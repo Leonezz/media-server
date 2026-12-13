@@ -16,7 +16,8 @@ pub struct MoqSessionNode {
     pub stream_id: StateCell<String>,
     pub transport: StateCell<MoqTransportSnapshot>,
     pub control: StateCell<MoqControlSnapshot>,
-    pub bytes_rate: RateWindow,
+    pub tx_rate: RateWindow,
+    pub rx_rate: RateWindow,
     pub pipeline_latency: LatencyWindow,
     pub delivery_stall: StallTracker,
     pub tracks: ThrottledCell<Vec<MoqTrackSnapshot>>,
@@ -46,7 +47,8 @@ impl MoqSessionNode {
                 udp_tx_bytes: 0,
             }),
             control: StateCell::with_initial(MoqControlSnapshot::default()),
-            bytes_rate: RateWindow::new(),
+            tx_rate: RateWindow::new(),
+            rx_rate: RateWindow::new(),
             pipeline_latency: LatencyWindow::new(),
             delivery_stall: StallTracker::new(),
             tracks: ThrottledCell::new(),
@@ -75,14 +77,17 @@ impl Introspectable for MoqSessionNode {
             udp_tx_bytes: 0,
         });
         let control = self.control.get_cloned().unwrap_or_default();
-        let bitrate_kbps = (self.bytes_rate.snapshot(now).kbps() * 10.0).round() / 10.0;
+        let rx_bitrate_kbps = self.rx_rate.snapshot(now).kbps();
+        let tx_bitrate_kbps = self.tx_rate.snapshot(now).kbps();
 
         MoqSessionSnapshot {
             role,
             stream_id,
             transport,
             control,
-            bitrate_kbps,
+            bitrate_kbps: rx_bitrate_kbps + tx_bitrate_kbps,
+            rx_bitrate_kbps,
+            tx_bitrate_kbps,
             pipeline_latency: self.pipeline_latency.snapshot(),
             delivery_stall: self.delivery_stall.snapshot(now),
             tracks: self.tracks.get_cloned().unwrap_or_default(),

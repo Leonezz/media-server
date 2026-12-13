@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use tokio_util::bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 /// Check whether a raw RBSP byte slice requires ITU-T H.264 / H.265 `0x00 0x00 0x03`
 /// emulation-prevention escaping (`00 00 00`, `00 00 01`, `00 00 02`, or `00 00 03`).

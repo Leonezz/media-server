@@ -15,21 +15,11 @@ pub struct StunServerObs {
 
 #[derive(Debug)]
 pub struct StunServerGuard {
-    obs_id: String,
-    listen_addr: SocketAddr,
     guard: NodeGuard<StunServerNode>,
 }
 
 impl StunServerGuard {
     pub fn close(self, reason: &str) {
-        observability::obs_event!(
-            info,
-            node = %self.obs_id,
-            domain = "stun",
-            kind = "stun.server_stopped",
-            listen = %self.listen_addr,
-            reason = %reason,
-        );
         self.guard.close_with(reason);
     }
 }
@@ -58,14 +48,22 @@ impl StunServerObs {
             StunServerNode::new(listen_addr.to_string(), transport_label.to_owned()),
         );
         let node = guard.arc();
+        observability::obs_on_close!(
+            guard,
+            "stun",
+            "stun.server_stopped",
+            listen = listen_addr,
+            transport = transport_label
+        );
 
         observability::obs_event!(
-            info,
-            node = %obs_id,
-            domain = "stun",
-            kind = "stun.server_started",
-            listen = %listen_addr,
-            transport = %transport_label,
+            guard.events(),
+            Info,
+            "stun",
+            "stun.server_started",
+            node = (obs_id).to_string(),
+            listen = (listen_addr).to_string(),
+            transport = (transport_label).to_string(),
         );
 
         (
@@ -73,11 +71,7 @@ impl StunServerObs {
                 transport_label,
                 node: Some(node),
             },
-            StunServerGuard {
-                obs_id,
-                listen_addr,
-                guard,
-            },
+            StunServerGuard { guard },
         )
     }
 

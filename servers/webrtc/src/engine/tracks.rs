@@ -14,11 +14,11 @@ use rtp_formats::{
     },
     packet::{
         RtpTrivialPacket,
-        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog},
     },
     payload_types::RtpVideoCodec,
 };
-use rtp_session::{loss_detector::SequencerGapWatchdog, mux::RtpMuxedEngine};
+use rtp_session::mux::RtpMuxedEngine;
 
 use crate::negotiate::{NegotiatedSession, NegotiatedTrack, SessionRole};
 
@@ -99,7 +99,7 @@ pub(super) struct InboundVideoLayer {
     pkt_sequencer: RtpTrivialSequencer,
     gap_watchdog: SequencerGapWatchdog,
     pub(super) video_sequencer: Box<dyn RtpBufferedSequencer + Send + Sync>,
-    pub(super) ts_anchor: Option<(u32, u64)>,
+    pub(super) ts_anchor: Option<rtp_adapter::RtpMediaClock>,
     pub(super) last_config_sig: Option<Vec<u8>>,
     pub(super) width: Option<u32>,
     pub(super) height: Option<u32>,

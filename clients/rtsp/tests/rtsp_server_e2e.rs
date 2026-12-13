@@ -14,7 +14,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use client_utils::{
-    sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
+    sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::WireTap,
 };
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
@@ -24,7 +24,7 @@ use rtsp_client::{
     errors::RtspClientResult,
 };
 use rtsp_server::server::RtspServer;
-use server_utils::auth::SharedAuthMiddleware;
+use server_utils::auth::AdmissionService;
 use stream_center::{
     errors::StreamCenterError,
     events::StreamDescription,
@@ -53,7 +53,7 @@ struct TestRtspEnv {
 }
 
 impl TestRtspEnv {
-    async fn start_with_auth(auth: Option<SharedAuthMiddleware>) -> Self {
+    async fn start_with_auth(auth: Option<AdmissionService>) -> Self {
         let mut stream_center = StreamCenter::new();
         let sc_tx = stream_center.handle();
         tokio::spawn(async move {
@@ -62,10 +62,12 @@ impl TestRtspEnv {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut srv = RtspServer::new(listener, sc_tx.clone());
-        if let Some(auth_mw) = auth {
-            srv = srv.with_auth(auth_mw);
-        }
+        let srv = RtspServer::new(
+            listener,
+            sc_tx.clone(),
+            auth.unwrap_or_else(AdmissionService::local_development),
+        );
+
         tokio::spawn(async move {
             let _ = srv.run_until(Default::default()).await;
         });
@@ -146,7 +148,7 @@ fn start_player(
     client: RtspClient<impl WireTap>,
     mut controls: Option<mpsc::Receiver<ClientControl>>,
 ) -> (Receiver<SequencedMediaFrame>, SessionTask) {
-    let (mut sink, rx) = FuturesMpscMediaSink::channel(64);
+    let (mut sink, rx) = frame_channel(64);
     let url = url.to_owned();
     let task = tokio::spawn(async move {
         match controls.as_mut() {
@@ -195,4 +197,35 @@ async fn wait_for_video_and_opus(rx: &mut Receiver<SequencedMediaFrame>, codec: 
     })
     .await
     .expect("timed out waiting for RTSP playback");
+}
+
+#[path = "../../utils/tests/support/blocked.rs"]
+mod blocked;
+
+#[tokio::test]
+async fn stop_interrupts_a_blocked_rtsp_sink() {
+    let env = TestRtspEnv::start().await;
+    let url = format!("rtsp://{}/live/blocked", env.addr);
+    let (frames, publisher) = start_publisher(&url, RtspClient::default(), None);
+    let mut seq = fixtures::build_codec_opus_sequence(VideoCodecCommon::VP8);
+    let tail = seq.split_off(4);
+    send_frames(&frames, seq).await;
+    env.wait_for("blocked", both_tracks).await;
+    let (mut sink, started) = blocked::blocked_sink();
+    let (stop, mut commands) = mpsc::channel(1);
+    let player = tokio::spawn(async move {
+        RtspClient::default()
+            .pull(&url, &mut sink, Some(&mut commands))
+            .await
+    });
+    env.wait_for("blocked", subscribed).await;
+    send_frames(&frames, tail).await;
+    tokio::time::timeout(Duration::from_secs(4), started)
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(ClientControl::Stop).await.unwrap();
+    finish(player).await;
+    drop(frames);
+    finish(publisher).await;
 }

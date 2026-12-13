@@ -266,7 +266,9 @@ a=control:control=video\r\n";
             frame: Bytes::from(raw_vp8.clone()),
         },
     };
-    let pkts = server_egress.packetize_frame(kf).unwrap();
+    server_egress.begin_frame(kf).unwrap();
+    let pkts = server_egress.take_transport_batch().unwrap();
+    assert!(!server_egress.has_pending());
     assert_eq!(pkts.len(), 3);
 
     for idx in [0usize, 2, 1] {
@@ -498,4 +500,167 @@ fn sans_io_udp_with_tcp_fallback_and_publish_pli_feedback() {
     engine.feed_inbound(t0, &encode_server_msg(pli_msg));
     let ev = engine.step(t0, &mut tap).unwrap();
     assert!(matches!(ev, Some(RtspClientEvent::KeyFrameRequested)));
+}
+
+#[test]
+fn publish_batches_wait_for_writes_and_keep_one_lineage_and_clock_per_frame() {
+    use rtp_formats::packet::RtpTrivialPacket;
+    use wire_codec::WireDecode;
+
+    let now = Instant::now();
+    for udp in [false, true] {
+        let tracks =
+            RtspPublishTracks::new(Some(VideoConfig::Vp8(Vp8VideoConfig::default())), None);
+        let mut engine = RtspClientEngine::new_publish(
+            RtspTargetUrl::parse("rtsp://127.0.0.1/live/batches").unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &tracks,
+            RtspClientEngineConfig {
+                rtp_mtu: 300,
+                ..Default::default()
+            },
+            ClockAnchor::new(now, UNIX_EPOCH),
+            now,
+        )
+        .unwrap();
+        let transport = if udp {
+            "RTP/AVP;unicast;server_port=51000-51001;mode=RECORD"
+        } else {
+            "RTP/AVP/TCP;unicast;interleaved=0-1;mode=RECORD"
+        };
+        let setup = RtspResponse::builder(RtspStatus::OK)
+            .header(RtspHeader::Transport, transport)
+            .unwrap()
+            .build()
+            .unwrap();
+        engine.commit_track_setup(now, 0, &setup).unwrap();
+        engine.phase = RtspClientPhase::Recording;
+        let mut tap = MemoryTap::new();
+        assert!(matches!(
+            engine.step(now, &mut tap).unwrap(),
+            Some(RtspClientEvent::TrackSetupCompleted { .. })
+        ));
+        let frame = |ms, size| {
+            let mut raw = vec![0x10, 0, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xf0, 0];
+            raw.resize(size, 0x77);
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(ms),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: Bytes::from(raw),
+                },
+            }
+        };
+        engine
+            .push_media_frame(now, frame(40, 20_000), &mut tap)
+            .unwrap();
+        assert!(engine.has_pending_sample());
+        assert!(matches!(
+            engine.push_media_frame(now, frame(80, 30), &mut tap),
+            Err(RtspClientError::RtpAdapter(
+                rtp_adapter::errors::RtpAdapterError::PendingSample
+            ))
+        ));
+        let mut packets = Vec::new();
+        let mut batches = 0;
+        loop {
+            let before = packets.len();
+            let sent = engine.rtp_packets_sent();
+            assert!(!engine.can_resume_egress());
+            if udp {
+                let first = engine.pop_outbound_udp().unwrap();
+                packets.push(RtpTrivialPacket::decode_exact(first.payload).unwrap());
+                engine.resume_egress(now, &mut tap).unwrap();
+                assert_eq!(engine.rtp_packets_sent(), sent);
+                while let Some(datagram) = engine.pop_outbound_udp() {
+                    packets.push(RtpTrivialPacket::decode_exact(datagram.payload).unwrap());
+                }
+            } else {
+                let mut raw = BytesMut::from(engine.out_buf());
+                engine.on_outbound_written(now, 2);
+                engine.resume_egress(now, &mut tap).unwrap();
+                assert_eq!(engine.rtp_packets_sent(), sent);
+                assert_eq!(engine.out_buf(), &raw[2..]);
+                engine.on_outbound_written(now, raw.len() - 2);
+                while let Some(RtspMessage::Interleaved(data)) =
+                    RtspMessageFramed.decode(&mut raw).unwrap()
+                {
+                    packets.push(RtpTrivialPacket::decode_exact(data.into_payload()).unwrap());
+                }
+                assert!(raw.is_empty());
+            }
+            batches += 1;
+            assert!((1..=32).contains(&(packets.len() - before)));
+            if !engine.has_pending_sample() {
+                break;
+            }
+            assert_eq!(engine.frames_published(), 0);
+            assert!(engine.can_resume_egress());
+            if batches == 1 {
+                let pli = RtcpCompoundPacket::builder()
+                    .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(
+                        RtcpPliPacket::new(0x12345678, engine.config.base_local_ssrc),
+                    )))
+                    .build_reduced()
+                    .unwrap();
+                engine
+                    .process_inbound_track_packet(
+                        now,
+                        0,
+                        true,
+                        pli.encode_to_bytes().unwrap(),
+                        &mut tap,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    engine.step(now, &mut tap).unwrap(),
+                    Some(RtspClientEvent::KeyFrameRequested)
+                ));
+            }
+            engine.resume_egress(now, &mut tap).unwrap();
+        }
+        assert!(batches >= 3);
+        assert_eq!(engine.frames_published(), 1);
+        assert_eq!(engine.rtp_packets_sent(), packets.len() as u64);
+        let first = &packets[0].header;
+        for (i, p) in packets.iter().enumerate() {
+            assert_eq!(p.header.timestamp, first.timestamp);
+            assert_eq!(
+                p.header.sequence_number,
+                first.sequence_number.wrapping_add(i as u16)
+            );
+            assert_eq!(p.header.marker, i + 1 == packets.len());
+        }
+        let lineage: Vec<_> = tap
+            .snapshot()
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                TapEvent::Qos(TapQosEvent::FrameLineage { units, .. }) => Some(units.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lineage, [packets.len()]);
+        engine
+            .push_media_frame(now, frame(80, 30), &mut tap)
+            .unwrap();
+        let next = if udp {
+            engine.pop_outbound_udp().unwrap().payload
+        } else {
+            let RtspMessage::Interleaved(packet) =
+                drain_client_messages(&mut engine, now).remove(0)
+            else {
+                panic!()
+            };
+            packet.into_payload()
+        };
+        let next = RtpTrivialPacket::decode_exact(next).unwrap();
+        assert_eq!(next.header.timestamp.wrapping_sub(first.timestamp), 3600);
+        assert_eq!(
+            next.header.sequence_number,
+            first.sequence_number.wrapping_add(packets.len() as u16)
+        );
+    }
 }

@@ -1,7 +1,7 @@
 //! Build one syntax tree while tracking the currently open scopes.
 use std::{borrow::Cow, fmt};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use super::{
     BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, FieldSpec, InspectLabel, InspectReport,

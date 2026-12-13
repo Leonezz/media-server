@@ -1,6 +1,7 @@
 //! Borrow a single source generation for headers, replay and the subscription reply.
-use std::time::Instant;
-use stream_types::{ReplayPolicy, StreamIdentifier};
+use crate::delivery::ReplayCursor;
+use std::{sync::Arc, time::Instant};
+use stream_types::{PlaybackOptions, ReplayPolicy};
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
@@ -8,7 +9,7 @@ use crate::{
     gop::{GopQueue, MediaFrame},
 };
 
-use super::{SubscribeHandler, timeline::Timeline};
+use super::timeline::Timeline;
 
 pub(super) struct View<'a> {
     pub(super) rid: Option<&'a str>,
@@ -69,37 +70,28 @@ impl View<'_> {
 
     pub(super) fn replay(
         &self,
-        stream: &StreamIdentifier,
-        handler: &mut SubscribeHandler,
-        now: Instant,
+        options: &PlaybackOptions,
+        cursor: &mut ReplayCursor,
     ) -> StreamCenterResult<()> {
-        let policy = handler.options.replay();
-        let audio_only = !handler.options.tracks().video();
-        let video_only = !handler.options.tracks().audio();
-        let mut send = |mut frame: MediaFrame| {
-            frame.set_ingested_at(now);
-            if handler.deliver(stream, &frame, now) {
-                Ok(())
-            } else {
-                Err(StreamCenterError::SubscriberNotFound(handler.id))
-            }
-        };
+        let policy = options.replay();
+        let audio_only = !options.tracks().video();
+        let video_only = !options.tracks().audio();
         if let Some(metadata) = self.metadata() {
-            send(metadata)?;
+            cursor.push(Arc::new(metadata))?;
         }
         if !audio_only && let Some(config) = &self.video.video_config {
-            send(MediaFrame::VideoConfig {
+            cursor.push(Arc::new(MediaFrame::VideoConfig {
                 timestamp_nano: 0,
                 config: Box::new(config.clone()),
                 layer_id: self.rid.map(str::to_owned),
-            })?;
+            }))?;
         }
         if !video_only && let Some((config, audio_format)) = &self.shared.audio_config {
-            send(MediaFrame::AudioConfig {
+            cursor.push(Arc::new(MediaFrame::AudioConfig {
                 timestamp_nano: 0,
                 audio_format: *audio_format,
                 config: Box::new(config.clone()),
-            })?;
+            }))?;
         }
         let ReplayPolicy::LatestGops(count) = policy else {
             return Ok(());
@@ -107,11 +99,11 @@ impl View<'_> {
         if self.rid.is_none() {
             for frame in self.shared.replay(count.get()) {
                 if (frame.is_video() && !audio_only) || (frame.is_audio() && !video_only) {
-                    send(frame.clone())?;
+                    cursor.push(frame.clone())?;
                 }
             }
         } else {
-            self.replay_layer(count.get(), video_only, send)?;
+            self.replay_layer(count.get(), video_only, cursor)?;
         }
         Ok(())
     }
@@ -120,7 +112,7 @@ impl View<'_> {
         &self,
         count: usize,
         video_only: bool,
-        mut send: impl FnMut(MediaFrame) -> StreamCenterResult<()>,
+        cursor: &mut ReplayCursor,
     ) -> StreamCenterResult<()> {
         // Different RIDs need not start their GOPs at the same DTS. Use the selected
         // layer's first keyframe as the lower bound for the shared audio track.
@@ -140,12 +132,12 @@ impl View<'_> {
             while let Some(frame) =
                 audio.next_if(|f| f.get_decode_timestamp_ns() < video.get_decode_timestamp_ns())
             {
-                send(frame.clone())?;
+                cursor.push(frame.clone())?;
             }
-            send(video.clone())?;
+            cursor.push(video.clone())?;
         }
         for frame in audio {
-            send(frame.clone())?;
+            cursor.push(frame.clone())?;
         }
         Ok(())
     }

@@ -10,4 +10,5 @@ pub use models::{
     RtspTrackSnapshot, RtspTrackTransportSnapshot,
 };
 pub use node::{RtspSessionNode, RtspTrackObs};
-pub use probes::{RtspObservabilityMiddleware, RtspSessionObs};
+pub(crate) use probes::RtspResponseObserver;
+pub use probes::RtspSessionObs;

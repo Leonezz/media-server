@@ -10,8 +10,10 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+server-utils = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["full", "tracing"] }
 tracing = { workspace = true }
 
 turn_server_core = { package = "turn-server", path = "../servers/turn" }
-iana-formats = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }

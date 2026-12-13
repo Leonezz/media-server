@@ -2,12 +2,26 @@
 
 use std::time::Instant;
 
-use futures::{SinkExt, channel::mpsc as futures_mpsc};
+use futures::{Sink, channel::mpsc as futures_mpsc};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
 use tokio::sync::mpsc as tokio_mpsc;
+use tokio_util::sync::PollSender;
 
 use media_core::MediaFrame;
 
-use crate::errors::{ClientUtilsError, ClientUtilsResult};
+use crate::errors::ClientUtilsError;
+mod driver;
+pub use driver::{DeliveryDriver, DeliveryProgress, SessionOptions};
+/// Bound shared by the five protocol drivers. Acceptance and flush semantics
+/// come exclusively from futures::Sink.
+pub trait FrameSink:
+    Sink<SequencedMediaFrame, Error: Into<ClientUtilsError>> + Send + Unpin
+{
+}
+impl<S: Sink<SequencedMediaFrame, Error: Into<ClientUtilsError>> + Send + Unpin> FrameSink for S {}
 
 /// Assembled [`MediaFrame`] tagged with its session-monotonic `frame_seq` (correlating 1:1 with
 /// [`crate::tap::TapQosEvent::FrameLineage::frame_seq`]) and monotonic receipt timestamp.
@@ -29,55 +43,52 @@ pub enum ClientControl {
     SelectLayer(String),
 }
 
-/// Async media consumer abstraction allowing `clients/*` to push frames into either `yam_server`'s
-/// Tokio `StreamCenter` or external/desktop runtimes (`analyzer-gpui`) without coupling to one channel type.
-pub trait MediaSink: Send + 'static {
-    fn send_frame(
-        &mut self,
-        item: SequencedMediaFrame,
-    ) -> impl Future<Output = ClientUtilsResult<()>> + Send;
+impl AsRef<MediaFrame> for SequencedMediaFrame {
+    fn as_ref(&self) -> &MediaFrame {
+        &self.frame
+    }
 }
 
-/// Direct bridge into `yam_server`'s `tokio::sync::mpsc::Sender<MediaFrame>` (`StreamCenter` ingress).
+impl From<futures_mpsc::SendError> for ClientUtilsError {
+    fn from(_: futures_mpsc::SendError) -> Self {
+        Self::SinkClosed
+    }
+}
+
+/// Explicitly discard the lineage envelope for a Tokio media channel.
 #[derive(Debug, Clone)]
-pub struct TokioMpscMediaSink {
-    tx: tokio_mpsc::Sender<MediaFrame>,
-}
-
+pub struct TokioMpscMediaSink(PollSender<MediaFrame>);
 impl TokioMpscMediaSink {
     pub fn new(tx: tokio_mpsc::Sender<MediaFrame>) -> Self {
-        Self { tx }
+        Self(PollSender::new(tx))
     }
 }
-
-impl MediaSink for TokioMpscMediaSink {
-    async fn send_frame(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
-        self.tx
-            .send(item.frame)
-            .await
+impl Sink<SequencedMediaFrame> for TokioMpscMediaSink {
+    type Error = ClientUtilsError;
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0
+            .poll_reserve(cx)
             .map_err(|_| ClientUtilsError::SinkClosed)
     }
-}
-
-/// Runtime-agnostic sink backed by `futures::channel::mpsc::Sender<SequencedMediaFrame>`,
-/// suitable for waking non-Tokio executors such as GPUI desktop loops.
-#[derive(Debug, Clone)]
-pub struct FuturesMpscMediaSink {
-    tx: futures_mpsc::Sender<SequencedMediaFrame>,
-}
-
-impl FuturesMpscMediaSink {
-    pub fn channel(buffer: usize) -> (Self, futures_mpsc::Receiver<SequencedMediaFrame>) {
-        let (tx, rx) = futures_mpsc::channel(buffer);
-        (Self { tx }, rx)
-    }
-}
-
-impl MediaSink for FuturesMpscMediaSink {
-    async fn send_frame(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
-        self.tx
-            .send(item)
-            .await
+    fn start_send(mut self: Pin<&mut Self>, item: SequencedMediaFrame) -> Result<(), Self::Error> {
+        self.0
+            .send_item(item.frame)
             .map_err(|_| ClientUtilsError::SinkClosed)
     }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.close();
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub fn frame_channel(
+    buffer: usize,
+) -> (
+    futures_mpsc::Sender<SequencedMediaFrame>,
+    futures_mpsc::Receiver<SequencedMediaFrame>,
+) {
+    futures_mpsc::channel(buffer)
 }

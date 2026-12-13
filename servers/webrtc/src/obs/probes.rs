@@ -1,3 +1,4 @@
+use ice_formats::IceMode;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -7,7 +8,6 @@ use std::{
 
 use observability::{NodeGuard, ObservabilityHub};
 use rtp_session::mux::RtpMuxedEngine;
-use server_utils::contracts::webrtc::IceMode;
 
 use crate::{
     demux::DemuxKind,
@@ -37,31 +37,38 @@ const TRACK_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 pub struct WebRtcServerObs;
 
 impl WebRtcServerObs {
-    pub fn on_unknown_ufrag(src_addr: SocketAddr) {
+    pub fn on_unknown_ufrag(events: &observability::EventSink, src_addr: SocketAddr) {
         observability::obs_event!(
-            warn,
-            domain = "webrtc",
-            kind = "ice.unknown_ufrag",
-            src = %src_addr,
+            events,
+            Warn,
+            "webrtc",
+            "ice.unknown_ufrag",
+            src = (src_addr).to_string(),
         );
     }
 
-    pub fn on_missing_ufrag(src_addr: SocketAddr) {
+    pub fn on_missing_ufrag(events: &observability::EventSink, src_addr: SocketAddr) {
         observability::obs_event!(
-            warn,
-            domain = "webrtc",
-            kind = "ice.missing_ufrag",
-            src = %src_addr,
+            events,
+            Warn,
+            "webrtc",
+            "ice.missing_ufrag",
+            src = (src_addr).to_string(),
         );
     }
 
-    pub fn on_unbound_non_stun(src_addr: SocketAddr, packet_kind: DemuxKind) {
+    pub fn on_unbound_non_stun(
+        events: &observability::EventSink,
+        src_addr: SocketAddr,
+        packet_kind: DemuxKind,
+    ) {
         observability::obs_event!(
-            warn,
-            domain = "webrtc",
-            kind = "udp.unbound_non_stun",
-            src = %src_addr,
-            packet_kind = ?packet_kind,
+            events,
+            Warn,
+            "webrtc",
+            "udp.unbound_non_stun",
+            src = (src_addr).to_string(),
+            packet_kind = format!("{packet_kind:?}"),
         );
     }
 }
@@ -88,7 +95,6 @@ impl WebRtcSessionObs {
         stream_key: String,
         ice_mode: IceMode,
         initial_ice_role: IceRole,
-        local_ufrag: String,
         negotiated: &NegotiatedSession,
         candidate_ips: &[IpAddr],
         udp_port: u16,
@@ -111,7 +117,6 @@ impl WebRtcSessionObs {
                 stream_key.clone(),
                 ice_mode,
                 initial_ice_role,
-                local_ufrag,
                 negotiated,
                 formatted_candidates.clone(),
             ),
@@ -136,20 +141,22 @@ impl WebRtcSessionObs {
     }
 
     pub fn on_session_start(&self) {
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "webrtc",
-            "role" => WebRtcSessionNode::role_label(self.role)
-        )
-        .increment(1.0);
+        if let Some(guard) = &self.guard {
+            guard.activate(
+                "webrtc",
+                WebRtcSessionNode::role_label(self.role),
+                "session.closed",
+                Some(&self.stream_key),
+            );
+        }
     }
 
     #[inline]
     pub fn on_stun_rx(&self, now: Instant, ice: &IceAgent) {
         if let Some(n) = self.node() {
             n.stun_rx.inc();
-            if ice.consent_age(now).is_some() {
-                n.last_consent_at.set(now);
+            if let Some(confirmed) = ice.consent_age(now).and_then(|age| now.checked_sub(age)) {
+                n.last_consent_at.set(confirmed);
             }
         }
     }
@@ -173,29 +180,30 @@ impl WebRtcSessionObs {
         observability::counter!("yams.webrtc.tcp_tx_dropped_total").increment(1);
     }
 
-    pub fn on_signaling_updated(&self, etag: &str, negotiated: &NegotiatedSession) {
+    pub fn on_signaling_updated(&self, negotiated: &NegotiatedSession) {
         if let Some(n) = self.node() {
-            n.local_ufrag.set(etag.to_owned());
             n.signaling.set(WebRtcSessionNode::build_signaling_snapshot(
-                etag.to_owned(),
                 negotiated,
                 self.candidate_ips.clone(),
             ));
         }
     }
 
-    pub fn on_ice_restarted(&self, new_ufrag: &str) {
+    pub fn on_ice_restarted(&self) {
         if let Some(n) = self.node() {
             n.ice_restarts.inc();
-            n.local_ufrag.set(new_ufrag.to_owned());
         }
         observability::counter!("yams.ice.restarts_total").increment(1);
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %self.stream_key,
-            domain = "webrtc",
-            kind = "ice.restarted",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "webrtc",
+            "ice.restarted",
+            node = (self.session_id).to_string(),
+            stream = (self.stream_key).to_string(),
         );
     }
 
@@ -204,13 +212,17 @@ impl WebRtcSessionObs {
             match ev {
                 IceEvent::LocalCandidateGathered(cand) => {
                     observability::obs_event!(
-                        info,
-                        node = %self.session_id,
-                        stream = %self.stream_key,
-                        domain = "webrtc",
-                        kind = "ice.candidate_gathered",
-                        cand_type = %cand.candidate_type,
-                        addr = %cand.connection_address,
+                        self.guard
+                            .as_ref()
+                            .map(NodeGuard::events)
+                            .unwrap_or_default(),
+                        Info,
+                        "webrtc",
+                        "ice.candidate_gathered",
+                        node = (self.session_id).to_string(),
+                        stream = (self.stream_key).to_string(),
+                        cand_type = (cand.candidate_type).to_string(),
+                        addr = (cand.connection_address).to_string(),
                         port = cand.port as u64,
                     );
                 }
@@ -236,25 +248,33 @@ impl WebRtcSessionObs {
                     .record(bind_ms);
                     if let Some(old) = prev {
                         observability::obs_event!(
-                            info,
-                            node = %self.session_id,
-                            stream = %self.stream_key,
-                            domain = "webrtc",
-                            kind = "ice.peer_migrated",
-                            old_peer = %old.peer_addr,
-                            new_peer = %current.peer_addr,
+                            self.guard
+                                .as_ref()
+                                .map(NodeGuard::events)
+                                .unwrap_or_default(),
+                            Info,
+                            "webrtc",
+                            "ice.peer_migrated",
+                            node = (self.session_id).to_string(),
+                            stream = (self.stream_key).to_string(),
+                            old_peer = (old.peer_addr).to_string(),
+                            new_peer = (current.peer_addr).to_string(),
                             nominated = current.nominated,
-                            pair_types = %pair_types,
+                            pair_types = (pair_types).to_string(),
                         );
                     } else {
                         observability::obs_event!(
-                            info,
-                            node = %self.session_id,
-                            stream = %self.stream_key,
-                            domain = "webrtc",
-                            kind = "ice.peer_bound",
-                            peer = %current.peer_addr,
-                            transport = %transport_label,
+                            self.guard
+                                .as_ref()
+                                .map(NodeGuard::events)
+                                .unwrap_or_default(),
+                            Info,
+                            "webrtc",
+                            "ice.peer_bound",
+                            node = (self.session_id).to_string(),
+                            stream = (self.stream_key).to_string(),
+                            peer = (current.peer_addr).to_string(),
+                            transport = (transport_label).to_string(),
                             nominated = current.nominated,
                             bind_ms = bind_ms,
                         );
@@ -271,12 +291,16 @@ impl WebRtcSessionObs {
                     }
                     observability::counter!("yams.ice.role_conflicts_total").increment(1);
                     observability::obs_event!(
-                        info,
-                        node = %self.session_id,
-                        stream = %self.stream_key,
-                        domain = "webrtc",
-                        kind = "ice.role_conflict_flipped",
-                        new_role = %new_role.as_str(),
+                        self.guard
+                            .as_ref()
+                            .map(NodeGuard::events)
+                            .unwrap_or_default(),
+                        Info,
+                        "webrtc",
+                        "ice.role_conflict_flipped",
+                        node = (self.session_id).to_string(),
+                        stream = (self.stream_key).to_string(),
+                        new_role = (new_role.as_str()).to_string(),
                     );
                 }
                 IceEvent::StunRttSample(rtt) => {
@@ -292,31 +316,43 @@ impl WebRtcSessionObs {
                     }
                     observability::counter!("yams.webrtc.ice_auth_failures_total").increment(1);
                     observability::obs_event!(
-                        warn,
-                        node = %self.session_id,
-                        stream = %self.stream_key,
-                        domain = "webrtc",
-                        kind = "ice.auth_failed",
-                        src = %src_addr,
+                        self.guard
+                            .as_ref()
+                            .map(NodeGuard::events)
+                            .unwrap_or_default(),
+                        Warn,
+                        "webrtc",
+                        "ice.auth_failed",
+                        node = (self.session_id).to_string(),
+                        stream = (self.stream_key).to_string(),
+                        src = (src_addr).to_string(),
                     );
                 }
                 IceEvent::ConsentExpired => {
                     observability::counter!("yams.ice.consent_expirations_total").increment(1);
                     observability::obs_event!(
-                        warn,
-                        node = %self.session_id,
-                        stream = %self.stream_key,
-                        domain = "webrtc",
-                        kind = "ice.consent_expired",
+                        self.guard
+                            .as_ref()
+                            .map(NodeGuard::events)
+                            .unwrap_or_default(),
+                        Warn,
+                        "webrtc",
+                        "ice.consent_expired",
+                        node = (self.session_id).to_string(),
+                        stream = (self.stream_key).to_string(),
                     );
                 }
                 IceEvent::EstablishTimedOut => {
                     observability::obs_event!(
-                        warn,
-                        node = %self.session_id,
-                        stream = %self.stream_key,
-                        domain = "webrtc",
-                        kind = "ice.establish_timeout",
+                        self.guard
+                            .as_ref()
+                            .map(NodeGuard::events)
+                            .unwrap_or_default(),
+                        Warn,
+                        "webrtc",
+                        "ice.establish_timeout",
+                        node = (self.session_id).to_string(),
+                        stream = (self.stream_key).to_string(),
                     );
                 }
                 IceEvent::PreviousUfragRetired(_) => {}
@@ -359,13 +395,15 @@ impl WebRtcSessionObs {
         };
         if !fp_verified && expected_fp.is_some() {
             observability::obs_event!(
-                warn,
-                node = %self.session_id,
-                stream = %self.stream_key,
-                domain = "webrtc",
-                kind = "dtls.fingerprint_mismatch",
-                expected = ?expected_fp,
-                actual = ?peer_fp,
+                self.guard
+                    .as_ref()
+                    .map(NodeGuard::events)
+                    .unwrap_or_default(),
+                Warn,
+                "webrtc",
+                "dtls.fingerprint_mismatch",
+                node = (self.session_id).to_string(),
+                stream = (self.stream_key).to_string(),
             );
         }
 
@@ -373,19 +411,22 @@ impl WebRtcSessionObs {
         if let Some(n) = self.node() {
             n.dtls.set(DtlsStageSnapshot::Connected {
                 profile: profile_str.clone(),
-                peer_fingerprint: peer_fp.map(ToOwned::to_owned),
                 fingerprint_verified: fp_verified,
                 handshake_ms,
             });
             n.srtp_profile.set(profile_str.clone());
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %self.stream_key,
-            domain = "webrtc",
-            kind = "dtls.connected",
-            profile = %profile_str,
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "webrtc",
+            "dtls.connected",
+            node = (self.session_id).to_string(),
+            stream = (self.stream_key).to_string(),
+            profile = (profile_str).to_string(),
             handshake_ms = handshake_ms,
             fingerprint_verified = fp_verified,
         );
@@ -396,11 +437,15 @@ impl WebRtcSessionObs {
             n.dtls.set(DtlsStageSnapshot::Closed);
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %self.stream_key,
-            domain = "webrtc",
-            kind = "dtls.closed",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "webrtc",
+            "dtls.closed",
+            node = (self.session_id).to_string(),
+            stream = (self.stream_key).to_string(),
         );
     }
 
@@ -430,11 +475,15 @@ impl WebRtcSessionObs {
         observability::counter!("yams.webrtc.srtp_auth_failures_total", "kind" => kind_label)
             .increment(1);
         observability::obs_event!(
-            warn,
-            node = %self.session_id,
-            stream = %self.stream_key,
-            domain = "webrtc",
-            kind = "srtp.auth_failed",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Warn,
+            "webrtc",
+            "srtp.auth_failed",
+            node = (self.session_id).to_string(),
+            stream = (self.stream_key).to_string(),
             packet_kind = kind_label,
         );
     }
@@ -527,11 +576,15 @@ impl WebRtcSessionObs {
             self.pending_pli_at = Some(now);
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %self.stream_key,
-            domain = "webrtc",
-            kind = "rtcp.pli_received",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "webrtc",
+            "rtcp.pli_received",
+            node = (self.session_id).to_string(),
+            stream = (self.stream_key).to_string(),
             media_ssrc = media_ssrc as u64,
         );
     }
@@ -547,11 +600,15 @@ impl WebRtcSessionObs {
             self.pending_pli_at = Some(now);
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %self.stream_key,
-            domain = "webrtc",
-            kind = "rtcp.fir_received",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "webrtc",
+            "rtcp.fir_received",
+            node = (self.session_id).to_string(),
+            stream = (self.stream_key).to_string(),
             media_ssrc = media_ssrc as u64,
         );
     }
@@ -564,11 +621,15 @@ impl WebRtcSessionObs {
         )
         .increment(1);
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %self.stream_key,
-            domain = "webrtc",
-            kind = "rtcp.pli_sent",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "webrtc",
+            "rtcp.pli_sent",
+            node = (self.session_id).to_string(),
+            stream = (self.stream_key).to_string(),
             media_ssrc = media_ssrc as u64,
         );
     }
@@ -599,7 +660,7 @@ impl WebRtcSessionObs {
                     .record(now.saturating_duration_since(pli_start));
             }
         }
-        self.sample_tracks(now, mux, neg, None, None, &[]);
+        self.sample_tracks(now, mux, neg, None, None, Vec::new);
     }
 
     pub fn on_whep_layer_state(
@@ -630,52 +691,41 @@ impl WebRtcSessionObs {
         neg: &NegotiatedSession,
         rem_v: Option<u32>,
         rem_a: Option<u32>,
-        sim_layers: &[SimulcastLayerSample],
+        layers: impl FnOnce() -> Vec<SimulcastLayerSample>,
     ) {
-        let Some(n) = self.node() else {
+        let Some(n) = self.guard.as_ref().filter(|g| g.events().enabled()) else {
             return;
         };
         match self.role {
             SessionRole::WhipPublish => {
-                if !sim_layers.is_empty() {
-                    n.simulcast_layers
-                        .sample_at(now, TRACK_SAMPLE_INTERVAL, || {
-                            sim_layers
-                                .iter()
-                                .map(|layer| {
-                                    let snap = mux.inspect_inbound_track(
-                                        layer.local_rx_ssrc,
-                                        layer.remote_ssrc,
-                                        now,
-                                    );
-                                    SimulcastLayerSnapshot {
-                                        rid: layer.rid.clone(),
-                                        paused: layer.paused && layer.remote_ssrc.is_none(),
-                                        ssrc: layer.remote_ssrc,
-                                        rtx_ssrc: layer.remote_rtx_ssrc,
-                                        width: layer.width,
-                                        height: layer.height,
-                                        bitrate_kbps: snap.as_ref().map_or(0.0, |s| s.bitrate_kbps),
-                                        packets_rx: snap.as_ref().map_or(0, |s| s.packets_rx),
-                                    }
-                                })
-                                .collect()
-                        });
-                }
                 n.inbound_tracks.sample_at(now, TRACK_SAMPLE_INTERVAL, || {
+                    let layers = layers();
                     let mut tracks = Vec::new();
-                    if !sim_layers.is_empty() {
-                        for layer in sim_layers {
+                    if !layers.is_empty() {
+                        let mut summary = Vec::with_capacity(layers.len());
+                        for layer in layers {
+                            let snap = mux.inspect_inbound_track(
+                                layer.local_rx_ssrc,
+                                layer.remote_ssrc,
+                                now,
+                            );
+                            summary.push(SimulcastLayerSnapshot {
+                                rid: layer.rid,
+                                paused: layer.paused && layer.remote_ssrc.is_none(),
+                                ssrc: layer.remote_ssrc,
+                                rtx_ssrc: layer.remote_rtx_ssrc,
+                                width: layer.width,
+                                height: layer.height,
+                                bitrate_kbps: snap.as_ref().map_or(0.0, |s| s.bitrate_kbps),
+                                packets_rx: snap.as_ref().map_or(0, |s| s.packets_rx),
+                            });
                             if layer.remote_ssrc.is_some()
-                                && let Some(snap) = mux.inspect_inbound_track(
-                                    layer.local_rx_ssrc,
-                                    layer.remote_ssrc,
-                                    now,
-                                )
+                                && let Some(snap) = snap
                             {
                                 tracks.push(snap);
                             }
                         }
+                        n.simulcast_layers.set(summary);
                     } else if let Some(ref v) = neg.video
                         && let Some(snap) = mux.inspect_inbound_track(v.ssrc, rem_v, now)
                     {
@@ -717,23 +767,8 @@ impl WebRtcSessionObs {
         rem_a: Option<u32>,
         sim_layers: &[SimulcastLayerSample],
     ) {
-        let role_label = WebRtcSessionNode::role_label(self.role);
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "webrtc",
-            "role" => role_label
-        )
-        .decrement(1.0);
-        self.sample_tracks(now, mux, neg, rem_v, rem_a, sim_layers);
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %self.stream_key,
-            domain = "webrtc",
-            kind = "session.closed",
-            role = role_label,
-            reason = self.close_reason,
-        );
+        self.sample_tracks(now, mux, neg, rem_v, rem_a, || sim_layers.to_vec());
+
         if let Some(guard) = self.guard.take() {
             guard.close_with(self.close_reason);
         }

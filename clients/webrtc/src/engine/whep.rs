@@ -24,13 +24,13 @@ impl RecvTrack {
         tap_seq: &mut TapSequencer,
         events: &mut VecDeque<WebRtcClientEvent>,
     ) {
-        let mut timestamps = out.frame_rtp_timestamps.into_iter();
-        for frame in out.frames {
+        for item in out.frames {
+            let frame = item.frame;
             let frame_seq = tap_seq.next_frame_seq();
             if T::ENABLED {
                 let (units, missing_fragments) = self
                     .lineage
-                    .for_frame(timestamps.next().flatten(), frame.is_sequence_header());
+                    .for_frame(item.rtp_timestamp, frame.is_sequence_header());
                 tap.on_event(
                     now,
                     TapEvent::Qos(TapQosEvent::FrameLineage {

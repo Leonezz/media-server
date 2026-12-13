@@ -127,6 +127,8 @@ impl RawAppConfig {
                 .into_string()
                 .map_err(|_| invalid("path", "CLI", "expected a UTF-8 path"))
         };
+        field("access.mode", None)?;
+        field("access.streams", None)?;
         field("logger.level", cli.log_level)?;
         field("logger.dir", cli.log_dir.map(path).transpose()?)?;
         field("rtmp_server.enable", None)?;
@@ -147,10 +149,9 @@ impl RawAppConfig {
         field("webrtc_server.candidate_ips", cli.webrtc_candidate_ips)?;
         field("webrtc_server.announced_ips", cli.webrtc_announced_ips)?;
         field("webrtc_server.ice_mode", cli.webrtc_ice_mode)?;
-        field(
-            "webrtc_server.enable_tcp",
-            cli.webrtc_enable_tcp.map(|v| v.to_string()),
-        )?;
+        field("webrtc_server.ice_tcp", cli.webrtc_ice_tcp)?;
+        field("webrtc_server.allow_tcp_fallback", None)?;
+        field("webrtc_server.require_dual_stack", None)?;
         field("webrtc_server.ice_servers", cli.webrtc_ice_servers)?;
         field("webrtc_server.ice_timeout_ms", None)?;
         field("moq_server.enable", cli.moq_enable.map(|v| v.to_string()))?;

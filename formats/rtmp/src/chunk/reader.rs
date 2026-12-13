@@ -89,6 +89,7 @@ struct StagedHeaderState {
 #[derive(Debug)]
 pub struct Reader {
     context: ChunkStreamReadContext,
+    reserved: usize,
     chunk_size: usize,
     bytes_received: u32,
     total_bytes_read: u64,
@@ -104,6 +105,7 @@ impl Reader {
     pub fn new() -> Self {
         Self {
             context: HashMap::new(),
+            reserved: 0,
             chunk_size: 128,
             bytes_received: 0,
             total_bytes_read: 0,
@@ -122,13 +124,15 @@ impl Reader {
 
     pub fn set_chunk_size(&mut self, size: usize) -> usize {
         let old_size = self.chunk_size;
-        self.chunk_size = size;
+        self.chunk_size = size.max(1);
         old_size
     }
 
     pub fn abort_chunk_message(&mut self, csid: u32) {
-        if let Some(ctx) = self.context.get_mut(&csid) {
-            ctx.incomplete_chunk = None;
+        if let Some(ctx) = self.context.get_mut(&csid)
+            && let Some(chunk) = ctx.incomplete_chunk.take()
+        {
+            self.reserved -= chunk.total_length;
         }
     }
 
@@ -145,23 +149,26 @@ impl Reader {
         self.read_step(src, Direction::ServerReply(pending_txs), capture_raw)
     }
 
-    pub fn read(
+    /// None means more bytes are required. A step without a completed message
+    /// consumed exactly one fragment and is normal progress.
+    pub fn read_chunk(
         &mut self,
         src: &mut BytesMut,
         c2s: bool,
-    ) -> ChunkMessageResult<Option<ChunkMessage>> {
-        let direction = if c2s {
-            Direction::ClientRequest
-        } else {
-            Direction::ServerMessage
-        };
-        let Some(step) = self.read_step(src, direction, false)? else {
-            return Ok(None);
-        };
-        // The original API reports a consumed fragment as IncompleteChunk.
-        step.completed
-            .map(|(message, _)| Some(message))
-            .ok_or(ChunkMessageError::IncompleteChunk)
+    ) -> ChunkMessageResult<Option<InboundChunkStep>> {
+        self.read_step(
+            src,
+            if c2s {
+                Direction::ClientRequest
+            } else {
+                Direction::ServerMessage
+            },
+            false,
+        )
+    }
+
+    pub fn incomplete_bytes(&self) -> usize {
+        self.reserved
     }
 
     fn read_step(
@@ -196,6 +203,27 @@ impl Reader {
             return Ok(None);
         }
 
+        // Charge the full declared size before allocating. A replacement
+        // header removes the previous reservation for that CSID atomically.
+        const MAX_INCOMPLETE_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_CHANNELS: usize = 1024;
+        let previous = self.context.get(&csid);
+        if previous.is_none() && self.context.len() >= MAX_CHANNELS {
+            return Err(ChunkMessageError::ReassemblyLimit);
+        }
+        let old = previous
+            .and_then(|c| c.incomplete_chunk.as_ref())
+            .map_or(0, |p| p.total_length);
+        let new = if rem_before > bytes_need {
+            staged.message_length as usize
+        } else {
+            0
+        };
+        let next = self.reserved - old + new;
+        if next > MAX_INCOMPLETE_BYTES {
+            return Err(ChunkMessageError::ReassemblyLimit);
+        }
+        self.reserved = next;
         let raw_chunk = if capture_raw {
             Some(RawInboundChunk {
                 csid,
@@ -273,14 +301,14 @@ impl Reader {
         let message_body = match common_header.message_type_id.try_into()? {
             ChunkMessageType::ProtocolControl(message_type) => {
                 RtmpChunkMessageBody::ProtocolControl(
-                    protocol_control::ProtocolControlMessage::decode_with_from_bytes(
+                    protocol_control::ProtocolControlMessage::decode_with_exact(
                         bytes,
                         message_type,
                     )?,
                 )
             }
             ChunkMessageType::UserControl => RtmpChunkMessageBody::UserControl(
-                user_control::UserControlEvent::decode_from_bytes(bytes)?,
+                user_control::UserControlEvent::decode_exact(bytes)?,
             ),
             ChunkMessageType::RtmpUserMessage(message_type) => {
                 let amf_version = match message_type {
@@ -308,7 +336,7 @@ impl Reader {
                             pending_txs,
                         )?)
                     }
-                    (_, direction) => RtmpUserMessageBody::decode_with_from_bytes(
+                    (_, direction) => RtmpUserMessageBody::decode_with_exact(
                         bytes,
                         (
                             amf_version,
@@ -620,9 +648,12 @@ mod tests {
         writer.write_call_response(false, 7.0, None, None).unwrap();
         let wire = writer.take_bytes();
         let ordinary = Reader::new()
-            .read(&mut wire.clone(), false)
+            .read_chunk(&mut wire.clone(), false)
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .completed
+            .unwrap()
+            .0;
         assert!(matches!(
             ordinary.chunk_message_body,
             RtmpChunkMessageBody::RtmpUserMessage(body)
@@ -665,7 +696,13 @@ mod tests {
             w.write_u32_le(1);
             w.write_slice(&[0x17; 100]);
         }
-        let msg0 = reader.read(&mut wire, true).unwrap().unwrap();
+        let msg0 = reader
+            .read_chunk(&mut wire, true)
+            .unwrap()
+            .unwrap()
+            .completed
+            .unwrap()
+            .0;
         assert_eq!(msg0.header.timestamp, 0);
         assert!(wire.is_empty());
 
@@ -689,12 +726,17 @@ mod tests {
         for seg in full_frame1.chunks(500) {
             wire.extend_from_slice(seg);
             loop {
-                match reader.read(&mut wire, true) {
-                    Ok(Some(m)) => {
+                match reader.read_chunk(&mut wire, true) {
+                    Ok(Some(InboundChunkStep {
+                        completed: Some((m, _)),
+                        ..
+                    })) => {
                         got_msg1 = Some(m);
                     }
                     Ok(None) => break,
-                    Err(ChunkMessageError::IncompleteChunk) => {}
+                    Ok(Some(InboundChunkStep {
+                        completed: None, ..
+                    })) => {}
                     Err(e) => panic!("unexpected err: {e:?}"),
                 }
             }
@@ -704,5 +746,30 @@ mod tests {
             msg1.header.timestamp, 33,
             "timestamp must advance once (+33ms), not per TCP segment or Type 3 continuation!"
         );
+    }
+
+    #[test]
+    fn reassembly_is_bounded_across_csids_and_abort_returns_credit() {
+        let mut reader = Reader::new();
+        let fragment = |id: u8| {
+            let mut bytes = BytesMut::from(&[id, 0, 0, 0, 0xff, 0xff, 0xff, 9, 1, 0, 0, 0][..]);
+            bytes.resize(140, 0);
+            bytes
+        };
+        for id in [3, 4] {
+            let step = reader.read_chunk(&mut fragment(id), true).unwrap().unwrap();
+            assert!(step.completed.is_none());
+        }
+        let mut third = fragment(5);
+        assert!(matches!(
+            reader.read_chunk(&mut third, true),
+            Err(ChunkMessageError::ReassemblyLimit)
+        ));
+        assert_eq!(third.len(), 140);
+        reader.abort_chunk_message(3);
+        reader.read_chunk(&mut third, true).unwrap().unwrap();
+        reader.abort_chunk_message(4);
+        reader.abort_chunk_message(5);
+        assert_eq!(reader.incomplete_bytes(), 0);
     }
 }

@@ -97,7 +97,7 @@ impl RtspResponse {
     }
 
     pub fn parse(s: &str) -> Result<Self, RtspMessageError> {
-        Self::decode_from_slice(s.as_bytes())
+        Self::decode_exact(s.as_bytes())
     }
 }
 
@@ -246,7 +246,7 @@ impl WireEncode for RtspResponse {
     type Error = RtspMessageError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        self.write_head(writer.inner_mut())?;
+        self.write_head(writer)?;
         if let Some(body) = self.body() {
             writer.write_slice(body);
         }

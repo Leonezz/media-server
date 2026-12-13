@@ -17,7 +17,7 @@ pub mod traits;
 pub use bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
 pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};
 pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len};
-pub use byte_writer::{ByteWriter, U8Slot, U16BeSlot, U24BeSlot, U32BeSlot};
+pub use byte_writer::ByteWriter;
 pub use errors::{WireCodecError, WireCodecResult};
 pub use inspect::{
     BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos, BitReadCursor,
@@ -36,10 +36,9 @@ pub use wire_macros::{InspectLabel, WireSchema};
 
 #[cfg(test)]
 mod tests {
-    use tokio_util::{
-        bytes::{Buf, Bytes, BytesMut},
-        codec::{Decoder, Encoder},
-    };
+    use bytes::{Buf, Bytes, BytesMut};
+    #[cfg(feature = "framed")]
+    use tokio_util::codec::{Decoder, Encoder};
 
     use super::*;
     use crate::nalu::{split_annexb_nalus, split_length_prefixed_nalus};
@@ -98,6 +97,87 @@ mod tests {
         assert_eq!(&r.read_remaining_bytes()[..], b"PAYLOAD");
     }
 
+    fn split_buffer(input: &[u8], split: usize) -> std::collections::VecDeque<u8> {
+        let mut buf = std::collections::VecDeque::with_capacity(input.len());
+        buf.resize(input.len() - split, 0);
+        buf.extend(&input[..split]);
+        buf.drain(..input.len() - split);
+        buf.extend(&input[split..]);
+        buf
+    }
+
+    #[test]
+    fn bounded_reads_keep_suffixes_only_at_explicit_prefix_boundaries() {
+        let input = &b"\0\x01\0\x01xy"[..];
+        assert!(matches!(
+            DemoTlvPacket::decode_exact(input),
+            Err(WireCodecError::TrailingBytes(1))
+        ));
+        let (packet, suffix) = DemoTlvPacket::decode_prefix(input).unwrap();
+        assert_eq!(packet.body, b"x"[..]);
+        assert_eq!(suffix, b"y");
+        for split in 0..=input.len() {
+            let bytes = split_buffer(input, split);
+            assert!(matches!(
+                DemoTlvPacket::decode_exact(bytes),
+                Err(WireCodecError::TrailingBytes(1))
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_nested_lengths_do_not_publish_prefixes() {
+        let mut buf = BytesMut::from(&b"prefix"[..]);
+        let mut w = ByteWriter::new(&mut buf);
+        let failure = w.try_with_u16_be_len::<WireCodecError>(|outer| {
+            outer.write_u8(5);
+            outer.try_with_u24_be_len::<WireCodecError>(|inner| {
+                inner.write_u16_be(3);
+                Err(WireCodecError::InvalidData("abort"))
+            })?;
+            Ok(())
+        });
+        assert!(failure.is_err());
+        assert!(
+            w.with_u16_be_len(|inner| inner.write_slice(&vec![1; 65536]))
+                .is_err()
+        );
+        assert_eq!(w.with_u16_be_len(|inner| inner.write_u8(7)).unwrap(), 1);
+        assert_eq!(&buf[..], b"prefix\0\x01\x07");
+    }
+
+    #[test]
+    fn variable_integers_obey_wire_width_and_codec_limit() {
+        for len in 8..=10 {
+            let mut input = vec![0xff; len];
+            input[len - 1] = 1;
+            for split in 0..=len {
+                let mut r = ByteReader::new(split_buffer(&input, split));
+                assert_eq!(
+                    r.read_uleb128().unwrap(),
+                    if len == 10 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (7 * (len - 1) + 1)) - 1
+                    }
+                );
+            }
+            assert_eq!(
+                ByteReader::from_slice(&input)
+                    .read_uleb128_bounded(8)
+                    .is_ok(),
+                len == 8
+            );
+        }
+        let mut overflow = [0xff; 10];
+        overflow[9] = 2;
+        assert!(ByteReader::from_slice(&overflow).read_uleb128().is_err());
+        let mut r = ByteReader::from_slice(&[0x40, 1, 9]);
+        assert_eq!(r.peek_quic_varint().unwrap(), (1, 2));
+        assert_eq!(r.try_read_quic_varint(), Some(1));
+        assert_eq!(r.read_u8().unwrap(), 9);
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct DemoTlvPacket {
         kind: u16,
@@ -139,6 +219,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "framed")]
     #[test]
     fn test_single_impl_serves_both_udp_datagram_and_tcp_partial_stream() {
         let p1 = DemoTlvPacket {
@@ -152,7 +233,7 @@ mod tests {
 
         // 1. UDP datagram roundtrip
         let datagram = p1.encode_to_bytes().unwrap();
-        assert_eq!(DemoTlvPacket::decode_from_bytes(datagram).unwrap(), p1);
+        assert_eq!(DemoTlvPacket::decode_exact(datagram).unwrap(), p1);
 
         // 2. TCP byte-by-byte fragmented stream roundtrip using the EXACT SAME `WireDecode`
         let mut codec = FramedWireCodec::<DemoTlvPacket>::new();

@@ -304,6 +304,14 @@ impl<T: WireTap> MoqClientEngine<T> {
         Some((destination, size))
     }
 
+    pub fn next_timeout(&mut self) -> Option<Instant> {
+        if self.pending_events.is_empty() {
+            self.driver.next_timeout()
+        } else {
+            Some(Instant::now())
+        }
+    }
+
     /// Drain all queued high-level client events.
     pub fn poll_events(&mut self) -> Vec<MoqClientEngineEvent> {
         std::mem::take(&mut self.pending_events)
@@ -577,21 +585,29 @@ impl<T: WireTap> MoqClientEngine<T> {
                 if is_catalog {
                     self.catalog_updated(now, unit_id);
                 }
-                for frame in frames {
-                    // The adapter returns configs for every rendition. The catalog
-                    // selection already emitted just the subscribed ones above.
-                    if !is_catalog
-                        || matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. })
+                for item in frames {
+                    if is_catalog
+                        && !matches!(
+                            item.frame,
+                            MediaFrame::Video { .. } | MediaFrame::Audio { .. }
+                        )
                     {
-                        self.emit_pull_frame(now, frame, unit_id);
+                        continue;
                     }
+                    if let Some(name) = item.track_name.as_deref()
+                        && self.ingest.catalog().is_some()
+                        && !self.catalog.selected(&self.mode, name)
+                    {
+                        continue;
+                    }
+                    self.emit_pull_frame(now, item.frame, unit_id);
                 }
                 if is_catalog {
                     self.advance_fetch(now);
                 }
             }
-            Err(_) => {
-                tracing::warn!("failed to depackage inbound MoQ object");
+            Err(error) => {
+                tracing::warn!(%error, "failed to depackage inbound MoQ object");
             }
         }
     }

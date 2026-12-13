@@ -3,7 +3,7 @@
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use rtp_adapter::sdp::RtpMediaParameters;
-use rtp_formats::payload_types::RtpCodec;
+use rtp_adapter::sdp::RtpTrackSpec;
 use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
     attributes::{SDPAttribute, fmtp::FormatParameters, rtpmap::RtpMap},
@@ -77,17 +77,11 @@ pub fn parse_describe_presentation(
         ) {
             continue;
         }
-        let Some(rtpmap) = media.get_rtp_map() else {
+        let Some(RtpTrackSpec { map: rtpmap, fmtp }) =
+            RtpTrackSpec::select(media).map_err(|_| RtspClientError::InvalidSdp)?
+        else {
             continue;
         };
-        if rtpmap.encoding_name.parse::<RtpCodec>().is_err() {
-            tracing::debug!(
-                "skipping unsupported RTSP SDP track (pt={})",
-                rtpmap.payload_type
-            );
-            continue;
-        }
-        let fmtp = media.get_fmtp();
         let media_control = extract_media_control(media);
         let control_raw = media_control.as_ref().map(|c| c.url_to_str().to_owned());
         let setup_url = resolve_rtsp_control_url(&aggregate_url, media_control.as_ref())?;
@@ -269,6 +263,7 @@ mod tests {
             audio_config: Some(config),
             has_audio: true,
             publish_start_time: SystemTime::now(),
+            subscriber_count: 0,
             subscribers: Default::default(),
         }
     }
@@ -342,7 +337,7 @@ mod tests {
                     .push_egress_frame(now + Duration::from_millis(ms), frame)
                     .unwrap();
                 let packet =
-                    RtpTrivialPacket::decode_from_bytes(server.pop_outbound_udp().unwrap().payload)
+                    RtpTrivialPacket::decode_exact(server.pop_outbound_udp().unwrap().payload)
                         .unwrap();
                 let ts = packet.header.timestamp;
                 assert_eq!(packet.header.payload_type(), a.rtpmap.payload_type);
@@ -350,7 +345,7 @@ mod tests {
                 let Some(MediaFrame::Audio {
                     frame_info,
                     payload,
-                }) = output.frames.last()
+                }) = output.frames.last().map(|item| &item.frame)
                 else {
                     panic!("expected AAC frame, got {:?}", output.frames);
                 };
@@ -382,7 +377,10 @@ mod tests {
         let described = build_describe_sdp(&audio_source(mono.clone())).unwrap();
         let announced =
             build_announce_presentation(&url, &RtspPublishTracks::new(None, Some(mono))).unwrap();
-        let mapping = described.media_description[0].get_rtp_map().unwrap();
+        let mapping = RtpTrackSpec::select(&described.media_description[0])
+            .unwrap()
+            .unwrap()
+            .map;
         assert_eq!(mapping.clock_rate, 48_000);
         assert_eq!(mapping.encoding_params, Some(2));
         assert_eq!(mapping.to_string(), announced.tracks[0].rtpmap.to_string());

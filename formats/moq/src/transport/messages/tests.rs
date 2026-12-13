@@ -40,23 +40,23 @@ fn raw_extraction_and_frame_decoder_agree_on_partial_headers_and_payloads() {
 #[test]
 fn malformed_bounded_payloads_keep_stream_and_field_context() {
     assert!(matches!(
-        ControlStreamMessage::decode_from_bytes(Bytes::from_static(&[0x15, 0, 2, 5])),
+        ControlStreamMessage::decode_exact(Bytes::from_static(&[0x15, 0, 2, 5])),
         Err(MoqFormatError::UnexpectedEof("control.message_payload"))
     ));
     assert!(matches!(
-        RequestStreamMessage::decode_from_bytes(Bytes::from_static(&[0x16, 0, 0])),
+        RequestStreamMessage::decode_exact(Bytes::from_static(&[0x16, 0, 0])),
         Err(MoqFormatError::UnexpectedEof("fetch.request_id"))
     ));
     assert!(matches!(
-        RequestStreamMessage::decode_from_bytes(Bytes::from_static(&[0x1e,0,2,0,2])),
+        RequestStreamMessage::decode_exact(Bytes::from_static(&[0x1e,0,2,0,2])),
         Err(MoqFormatError::ProtocolViolation(reason)) if reason.contains("publish_ok.forward")
     ));
     assert!(matches!(
-        ControlStreamMessage::decode_from_bytes(Bytes::from_static(&[0x15,0,2,5,6])),
+        ControlStreamMessage::decode_exact(Bytes::from_static(&[0x15,0,2,5,6])),
         Err(MoqFormatError::ProtocolViolation(reason)) if reason.contains("trailing bytes in control")
     ));
     assert!(matches!(
-        RequestStreamMessage::decode_from_bytes(Bytes::from_static(&[0x0b,0,5,1,0,0,0,1])),
+        RequestStreamMessage::decode_exact(Bytes::from_static(&[0x0b,0,5,1,0,0,0,1])),
         Err(MoqFormatError::ProtocolViolation(reason)) if reason.contains("trailing bytes in request")
     ));
 }
@@ -126,7 +126,7 @@ fn joining_fetch_and_publish_responses_keep_wire_types_and_request_ids() {
         let wire = message.encode_to_bytes().unwrap();
         assert_eq!(u64::from(wire[0]), kind);
         assert_eq!(&wire[3..5], &[0x40, 80]);
-        let decoded = RequestStreamMessage::decode_from_bytes(wire).unwrap();
+        let decoded = RequestStreamMessage::decode_exact(wire).unwrap();
         assert_eq!(decoded.request_id(), request_id);
         assert_eq!(decoded, message);
     }

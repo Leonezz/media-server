@@ -202,7 +202,7 @@ impl MoqtSessionEngine {
         if self.closed || !self.setup_completed {
             return;
         }
-        match ObjectDatagram::decode_from_bytes(data) {
+        match ObjectDatagram::decode_exact(data) {
             Ok(dgram) => {
                 if let Some(track) = self.inbound_alias_to_track.get(&dgram.track_alias).cloned() {
                     self.pending_events.push(MoqtSessionEvent::InboundObject {

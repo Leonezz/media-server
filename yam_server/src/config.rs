@@ -13,6 +13,7 @@ use crate::{
     cli::AppCli,
     errors::{AppError, AppResult},
 };
+use server_utils::auth::{AdmissionService, PlayIntent};
 
 mod input;
 #[cfg(test)]
@@ -37,7 +38,21 @@ pub(crate) struct Service<T> {
     pub config: T,
 }
 
+enum Access {
+    LocalDevelopment,
+    Service(AdmissionService),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TcpEndpoint {
+    Http,
+    Rtmp,
+    Rtsp,
+}
+
 pub struct AppConfig {
+    pub(crate) listeners: std::collections::BTreeMap<TcpEndpoint, tokio::net::TcpListener>,
+    access: Option<Access>,
     logger: LoggerSection,
     pub(crate) rtmp_server: Service<SocketAddr>,
     pub(crate) rtmp_session: RtmpSessionConfig,
@@ -49,6 +64,93 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    /// Transfer a bound socket to this application. Port zero accepts the actual
+    /// port, while the configured address and family must match exactly.
+    pub fn with_tcp_listener(
+        mut self,
+        endpoint: TcpEndpoint,
+        listener: tokio::net::TcpListener,
+    ) -> AppResult<Self> {
+        let expected = match endpoint {
+            TcpEndpoint::Http => &self.http_server,
+            TcpEndpoint::Rtmp => &self.rtmp_server,
+            TcpEndpoint::Rtsp => &self.rtsp_server,
+        };
+        let actual = listener
+            .local_addr()
+            .map_err(AppError::service("TCP listener"))?;
+        if self.listeners.contains_key(&endpoint)
+            || !expected.enable
+            || actual.ip() != expected.config.ip()
+            || (expected.config.port() != 0 && actual.port() != expected.config.port())
+        {
+            return Err(AppError::InvalidConfig {
+                field: format!("{endpoint:?}"),
+                origin: "adopted TCP listener",
+                reason: "listener is disabled, duplicate, or incompatible with the selected address",
+            });
+        }
+        self.listeners.insert(endpoint, listener);
+        Ok(self)
+    }
+
+    /// Embedded deployments supply their own credential verifier and policy.
+    pub fn with_admission(mut self, service: AdmissionService) -> Self {
+        self.access = Some(Access::Service(service));
+        self
+    }
+
+    pub(crate) fn admission(&self) -> AppResult<AdmissionService> {
+        let invalid = |field: &str, reason| AppError::InvalidConfig {
+            field: field.into(),
+            origin: "service composition",
+            reason,
+        };
+        if ![
+            self.http_server.enable,
+            self.rtmp_server.enable,
+            self.rtsp_server.enable,
+            self.webrtc_server.enable,
+            self.moq_server.enable,
+        ]
+        .into_iter()
+        .any(|e| e)
+        {
+            return Err(invalid("services", "at least one service is required"));
+        }
+        if self.webrtc_server.enable && !self.http_server.enable {
+            return Err(invalid(
+                "webrtc_server.enable",
+                "WebRTC requires the HTTP signaling endpoint",
+            ));
+        }
+        let Some(access) = &self.access else {
+            return Err(invalid(
+                "access.mode",
+                "configure admission before starting services",
+            ));
+        };
+        let service = match access {
+            Access::Service(service) => service.clone(),
+            Access::LocalDevelopment => AdmissionService::local_development(),
+        };
+        for ip in [&self.rtmp_server, &self.rtsp_server, &self.http_server]
+            .into_iter()
+            .filter(|s| s.enable)
+            .map(|s| s.config.ip())
+            .chain(self.webrtc().map(|s| s.address))
+            .chain(self.moq().map(|s| s.address))
+        {
+            service.check_listener(ip).map_err(|_| {
+                invalid(
+                    "access.mode",
+                    "local development requires loopback listeners",
+                )
+            })?;
+        }
+        Ok(service)
+    }
+
     pub fn load(cli: AppCli) -> AppResult<Self> {
         Self::load_with_env(cli, |key| std::env::var(key).ok())
     }
@@ -83,7 +185,48 @@ impl TryFrom<RawAppConfig> for AppConfig {
     type Error = AppError;
 
     fn try_from(raw: RawAppConfig) -> AppResult<Self> {
-        let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let access = match raw.value("access.mode") {
+            None => None,
+            Some("local-development") => Some(Access::LocalDevelopment),
+            Some("public-playback") => {
+                let invalid = || {
+                    raw.error(
+                        "access.streams",
+                        "expected comma-separated app/stream pairs",
+                    )
+                };
+                let streams = raw
+                    .value("access.streams")
+                    .ok_or_else(invalid)?
+                    .split(',')
+                    .map(|pair| {
+                        let (app, stream) = pair.trim().split_once('/').ok_or_else(invalid)?;
+                        Ok(PlayIntent {
+                            stream: stream_types::StreamIdentifier::new(
+                                app.to_owned(),
+                                stream.to_owned(),
+                            )
+                            .map_err(|_| invalid())?,
+                            options: Default::default(),
+                        })
+                    })
+                    .collect::<AppResult<Vec<_>>>()?;
+                Some(Access::Service(
+                    AdmissionService::public_playback(streams).map_err(|_| invalid())?,
+                ))
+            }
+            Some(_) => {
+                return Err(raw.error(
+                    "access.mode",
+                    "expected local-development or public-playback",
+                ));
+            }
+        };
+        let any = IpAddr::V4(if matches!(access, Some(Access::LocalDevelopment)) {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        });
         let chunk_size = raw.get("rtmp_server.chunk_size", 60_000)?;
         if !(1..=0x7fff_ffff).contains(&chunk_size) {
             return Err(raw.error(
@@ -96,6 +239,8 @@ impl TryFrom<RawAppConfig> for AppConfig {
             return Err(raw.error("logger.dir", "empty log directory"));
         }
         Ok(Self {
+            access,
+            listeners: Default::default(),
             logger: LoggerSection {
                 level: raw.get("logger.level", tracing::Level::INFO)?,
                 dir,
@@ -154,7 +299,15 @@ impl RawAppConfig {
             candidate_ips: self.get("webrtc_server.candidate_ips", defaults.candidate_ips)?,
             announced_ips,
             ice_mode: self.get("webrtc_server.ice_mode", defaults.ice_mode)?,
-            enable_tcp: self.get("webrtc_server.enable_tcp", defaults.enable_tcp)?,
+            ice_tcp: self.get("webrtc_server.ice_tcp", defaults.ice_tcp)?,
+            allow_tcp_fallback: self.get(
+                "webrtc_server.allow_tcp_fallback",
+                defaults.allow_tcp_fallback,
+            )?,
+            require_dual_stack: self.get(
+                "webrtc_server.require_dual_stack",
+                defaults.require_dual_stack,
+            )?,
             ice_timeout_ms: self.get("webrtc_server.ice_timeout_ms", defaults.ice_timeout_ms)?,
             ice_servers: self.get("webrtc_server.ice_servers", defaults.ice_servers)?,
         })

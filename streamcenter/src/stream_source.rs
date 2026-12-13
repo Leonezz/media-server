@@ -1,22 +1,28 @@
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 use stream_types::StreamIdentifier;
 
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     control::StreamControl,
+    delivery::{Account, MediaBudget},
     errors::{StreamCenterError, StreamCenterResult},
-    events::{LayerSelectionResult, SubscriptionId, TrackSnapshot},
+    events::{
+        IngressFrame, LayerSelectionResult, PublicationKey, PublishRequest, SubscriptionId,
+        TrackSnapshot,
+    },
     gop::MediaFrame,
     mix_queue::MixQueue,
     obs::StreamSourceObs,
-    signal::StreamSignal,
-    stream_center::StreamSourceDynamicInfo,
+    stream_center::SourceCommand,
 };
 
+mod feedback;
+mod registration;
 mod replay;
 mod simulcast;
 mod subscriber;
@@ -52,39 +58,57 @@ pub(crate) struct StreamSource {
     pub(crate) identifier: StreamIdentifier,
     pub(crate) publish_start_time: SystemTime,
 
-    data_receiver: mpsc::Receiver<MediaFrame>,
+    request: PublishRequest,
+    data_receiver: mpsc::Receiver<IngressFrame>,
+    sequence: u64,
+    clean_exit: bool,
+    media: MediaBudget,
+    reply_bytes: Arc<Semaphore>,
+    cache: Account,
     subscribers: HashMap<SubscriptionId, SubscribeHandler>,
     timeline: Timeline,
-    signal_receiver: mpsc::Receiver<StreamSignal>,
+    signal_receiver: mpsc::Receiver<SourceCommand>,
+    subscriber_control_sender: mpsc::Sender<StreamControl>,
     subscriber_control_receiver: mpsc::Receiver<StreamControl>,
     publisher_control_sender: mpsc::Sender<StreamControl>,
-    last_keyframe_request: Option<Instant>,
-    last_layer_keyframe_request: HashMap<String, Instant>,
+    feedback: feedback::Feedback,
     mix_queue: MixQueue,
     obs: StreamSourceObs,
 }
 
 impl StreamSource {
     pub fn new(
-        identifier: StreamIdentifier,
-        data_receiver: mpsc::Receiver<MediaFrame>,
-        signal_receiver: mpsc::Receiver<StreamSignal>,
-        subscriber_control_receiver: mpsc::Receiver<StreamControl>,
+        request: PublishRequest,
+        data_receiver: mpsc::Receiver<IngressFrame>,
+        signal_receiver: mpsc::Receiver<SourceCommand>,
         publisher_control_sender: mpsc::Sender<StreamControl>,
-        snapshot: TrackSnapshot,
         obs: StreamSourceObs,
+        global: Arc<Semaphore>,
+        reply_bytes: Arc<Semaphore>,
     ) -> Self {
+        let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
+        let mut timeline = Timeline::new(TrackSnapshot::published(&request.track_ids));
+        timeline
+            .layers
+            .declare(request.track_ids.simulcast_rids.clone());
+        let media = MediaBudget::new(global);
         Self {
-            identifier,
+            identifier: request.stream_id.clone(),
+            request,
+            sequence: 0,
+            clean_exit: false,
+            cache: media.account(),
+            reply_bytes,
+            media,
             publish_start_time: SystemTime::now(),
             data_receiver,
             subscribers: HashMap::new(),
-            timeline: Timeline::new(snapshot),
+            timeline,
             signal_receiver,
+            subscriber_control_sender,
             subscriber_control_receiver,
             publisher_control_sender,
-            last_keyframe_request: None,
-            last_layer_keyframe_request: HashMap::new(),
+            feedback: Default::default(),
             mix_queue: MixQueue::new(600, 50)
                 .with_drain_timeout(Duration::from_millis(500))
                 .with_av_sync_tolerance(Duration::from_millis(80)),
@@ -92,28 +116,11 @@ impl StreamSource {
         }
     }
 
-    pub fn with_simulcast_rids(mut self, rids: Vec<String>) -> Self {
-        self.timeline.layers.declare(rids);
-        self
-    }
-
-    fn send_layer_keyframe_request(&mut self, layer_id: &str, force: bool) {
-        let now = Instant::now();
-        if !force
-            && let Some(&last) = self.last_layer_keyframe_request.get(layer_id)
-            && now.duration_since(last) < KEYFRAME_REQUEST_COOLDOWN
-        {
-            self.obs.on_keyframe_request(true);
-            return;
+    pub fn key(&self) -> PublicationKey {
+        PublicationKey {
+            stream_id: self.identifier.clone(),
+            id: self.timeline.snapshot.publication_id,
         }
-        self.last_layer_keyframe_request
-            .insert(layer_id.to_owned(), now);
-        self.obs.on_keyframe_request(false);
-        let _ = self
-            .publisher_control_sender
-            .try_send(StreamControl::RequestLayerKeyFrame {
-                layer_id: layer_id.to_owned(),
-            });
     }
 
     fn handle_select_layer(
@@ -132,7 +139,7 @@ impl StreamSource {
             .layer_state
             .select(&self.timeline, target_layer, Instant::now())?;
         if let Some(pending) = handler.layer_state.pending_layer.clone() {
-            self.send_layer_keyframe_request(&pending, true);
+            self.request_keyframe(Some(pending));
         }
         Ok(result)
     }
@@ -140,34 +147,41 @@ impl StreamSource {
     pub async fn run(&mut self) -> StreamCenterResult<()> {
         tracing::info!("stream is running, stream id: {:?}", self.identifier);
         loop {
-            let deadline = self.mix_queue.poll_timeout();
+            let deadline = self
+                .mix_queue
+                .poll_timeout()
+                .into_iter()
+                .chain(self.feedback.deadline())
+                .chain(
+                    self.subscribers
+                        .values()
+                        .filter_map(|handler| handler.data_sender.deadline()),
+                )
+                .min();
             tokio::select! {
-                signal = self.signal_receiver.recv() => match signal {
-                    Some(StreamSignal::Stop) | None => {
-                        // Server shutdown can race ingress. Drain all accepted frames
-                        // even if Stop won the select.
+                signal=self.signal_receiver.recv()=>match signal {
+                    Some(SourceCommand::Stop{writer,..})=>{
                         self.data_receiver.close();
-                        while let Some(frame) = self.data_receiver.recv().await {
-                            self.ingest(frame)?;
-                        }
+                        drop(writer);
+                        while let Some(frame)=self.data_receiver.recv().await{self.ingest(frame.frame)?;}
                         break;
                     }
-                    Some(StreamSignal::Describe { preferred_layer, responder }) => {
-                        if !responder.is_closed() {
-                            let _ = responder.send(self.describe(preferred_layer.as_deref()));
+                    None=>return Err(StreamCenterError::Closed),
+                    Some(SourceCommand::Describe{preferred_layer,responder,_permit})=>{
+                        if !responder.is_closed(){
+                            let _=responder.send(self.describe(preferred_layer.as_deref()));
                         }
                     }
-                    Some(StreamSignal::Unsubscribe(id)) => {
-                        if self.subscribers.remove(&id).is_some() {
-                            self.obs.on_subscriber_left(id, &self.subscribers);
-                        }
+                    Some(SourceCommand::Unsubscribe{id,_ticket})=>{
+                        if self.subscribers.remove(&id).is_some(){self.obs.on_subscriber_left(id,&self.subscribers);}
                     }
-                    Some(StreamSignal::Subscribe { handler, responder }) => {
-                        if responder.is_closed() { continue; }
-                        let result = self.subscribe(*handler);
-                        let _ = responder.send(result);
+                    Some(SourceCommand::Subscribe{pending,_permit})=>{
+                        if pending.responder.is_closed(){continue}
+                        let crate::stream_center::NewSubscription{request,center,ticket,responder}=*pending;
+                        let result=self.subscribe(request,center,ticket);
+                        let _=responder.send(result);
                     }
-                    Some(StreamSignal::Validate { subscribe_id, audio, video, responder }) => {
+                    Some(SourceCommand::Validate { subscribe_id, audio, video, responder, _permit }) => {
                         let result = self.subscribers.get(&subscribe_id)
                             .ok_or(StreamCenterError::SubscriberNotFound(subscribe_id))
                             .and_then(|handler| {
@@ -181,32 +195,36 @@ impl StreamSource {
                             });
                         let _ = responder.send(result);
                     }
-                    Some(StreamSignal::SelectLayer { subscribe_id, target_layer, responder }) => {
+                    Some(SourceCommand::SelectLayer { subscribe_id, target_layer, responder, _permit }) => {
                         let res = self.handle_select_layer(subscribe_id, target_layer);
                         let _ = responder.send(res);
                     }
                 },
                 Some(control) = self.subscriber_control_receiver.recv() => self.on_subscriber_control(control),
                 frame = self.data_receiver.recv() => match frame {
-                    Some(frame) => self.ingest(frame)?,
+                    Some(frame) => self.ingest(frame.frame)?,
                     None => break,
                 },
                 _ = async { tokio::time::sleep_until(deadline.unwrap().into()).await }, if deadline.is_some() => {
-                    let ready = self.mix_queue.drain_ready(tokio::time::Instant::now().into_std());
-                    self.dispatch(ready);
+                    let now=tokio::time::Instant::now().into_std();
+                    self.on_timer(now);
+                    let ready = self.mix_queue.drain_ready(now);
+                    self.dispatch(ready)?;
                 }
             }
         }
         let pending = self.mix_queue.flush();
-        self.dispatch(pending);
+        self.dispatch(pending)?;
+        self.clean_exit = true;
         Ok(())
     }
 
-    fn dispatch(&mut self, frames: Vec<MediaFrame>) {
+    fn dispatch(&mut self, frames: Vec<MediaFrame>) -> StreamCenterResult<()> {
         self.obs.on_mix_queue_dump(&self.mix_queue);
         for frame in frames {
-            self.on_media_frame(frame);
+            self.on_media_frame(frame)?;
         }
+        Ok(())
     }
 
     fn ingest(&mut self, frame: MediaFrame) -> StreamCenterResult<()> {
@@ -216,61 +234,42 @@ impl StreamSource {
             // changing decoder state, without discarding another track's buffered data.
             if changes {
                 let pending = self.mix_queue.flush_before_config(&frame);
-                self.dispatch(pending);
+                self.dispatch(pending)?;
             }
         } else if frame.is_audio() || frame.is_video() {
             let now = tokio::time::Instant::now().into_std();
             self.mix_queue.push(frame, now)?;
             let ready = self.mix_queue.drain_ready(now);
-            self.dispatch(ready);
+            self.dispatch(ready)?;
             return Ok(());
         }
-        self.on_media_frame(frame);
-        Ok(())
+        self.on_media_frame(frame)
     }
 
-    fn on_subscriber_control(&mut self, control: StreamControl) {
-        match &control {
-            StreamControl::RequestKeyFrame => {
-                let now = Instant::now();
-                if let Some(last) = self.last_keyframe_request
-                    && now.duration_since(last) < KEYFRAME_REQUEST_COOLDOWN
-                {
-                    self.obs.on_keyframe_request(true);
-                    tracing::trace!(
-                        "throttled duplicate keyframe request for stream {:?}",
-                        self.identifier
-                    );
-                    return;
-                }
-                self.last_keyframe_request = Some(now);
-                self.obs.on_keyframe_request(false);
-            }
-            StreamControl::RequestLayerKeyFrame { layer_id } => {
-                let lid = layer_id.clone();
-                self.send_layer_keyframe_request(&lid, false);
-                return;
-            }
-            StreamControl::Opaque(opaque) => {
-                tracing::trace!(
-                    "forwarding opaque control (domain={}) to publisher of {:?}",
-                    opaque.domain,
-                    self.identifier
-                );
-            }
+    fn on_timer(&mut self, now: Instant) {
+        let prior = self.subscribers.len();
+        self.subscribers
+            .retain(|_, handler| handler.data_sender.expire(now));
+        if self.subscribers.len() != prior {
+            self.obs.refresh_topology(&self.subscribers);
         }
-
-        // Ignore Closed/Full errors gracefully: publishers that don't support reverse
-        // control (e.g., RTMP) may drop their control_receiver.
-        let _ = self.publisher_control_sender.try_send(control);
+        self.request_recovery();
+        self.retry_feedback(now);
     }
 
-    fn on_media_frame(&mut self, frame: MediaFrame) {
-        let now = Instant::now();
-        let Some(update) = self.timeline.record(&frame, now) else {
+    fn on_media_frame(&mut self, frame: MediaFrame) -> StreamCenterResult<()> {
+        let now = tokio::time::Instant::now().into_std();
+        self.sequence += 1;
+        let update = self.timeline.record(&frame, now);
+        self.cache
+            .set(self.timeline.shared.retained_bytes() + self.timeline.layers.retained_bytes())?;
+        let Some(update) = update else {
             self.obs.on_non_keyframe_dropped();
-            return;
+            return Ok(());
         };
+        if frame.is_video_key_frame() {
+            self.feedback.received(frame.video_layer());
+        }
         if update.primary {
             self.obs.on_frame_arrived(&frame, now);
         }
@@ -279,7 +278,7 @@ impl StreamSource {
         }
         let ingest_q_len = self.data_receiver.len();
         let ingest_q_cap = self.data_receiver.max_capacity();
-        let sub_max_backlog = {
+        let sub_max_backlog = || {
             self.subscribers
                 .values()
                 .map(|h| {
@@ -300,11 +299,12 @@ impl StreamSource {
         );
 
         if self.subscribers.is_empty() {
-            return;
+            return Ok(());
         }
         let mut pending_pli_layers = Vec::new();
         let prior = self.subscribers.len();
         self.subscribers.retain(|_, handler| {
+            handler.sequence = self.sequence;
             handler.forward(
                 &self.identifier,
                 &frame,
@@ -315,7 +315,7 @@ impl StreamSource {
             )
         });
         for rid in pending_pli_layers {
-            self.send_layer_keyframe_request(&rid, false);
+            self.request_keyframe(Some(rid));
         }
         if self
             .obs
@@ -323,77 +323,17 @@ impl StreamSource {
         {
             self.obs.refresh_topology(&self.subscribers);
         }
+        self.request_recovery();
+        Ok(())
     }
-
-    fn describe(
-        &self,
-        preferred_layer: Option<&str>,
-    ) -> StreamCenterResult<StreamSourceDynamicInfo> {
-        let view = self.timeline.select(preferred_layer, Instant::now())?;
-        Ok(StreamSourceDynamicInfo {
-            snapshot: view.snapshot(),
-            selected_layer: view.rid.map(str::to_owned),
-            subscribers: self
-                .subscribers
-                .iter()
-                .map(|(id, handler)| (*id, handler.into()))
-                .collect(),
-            video_config: view.video.video_config.clone(),
-            audio_config: view
-                .shared
-                .audio_config
-                .as_ref()
-                .map(|(cfg, _)| cfg.clone()),
-        })
-    }
-
-    /// The source serializes registration with ingest. Replay precedes all later live
-    /// frames, including when the publisher is quiet. No shared lock is needed.
-    fn subscribe(
-        &mut self,
-        mut handler: SubscribeHandler,
-    ) -> StreamCenterResult<(TrackSnapshot, Option<String>)> {
-        let now = Instant::now();
-        let view = if !handler.options.tracks().video() {
-            self.timeline.view(None)
-        } else {
-            match self
-                .timeline
-                .select(handler.layer_state.preferred_layer.as_deref(), now)
-            {
-                Err(StreamCenterError::InvalidLayer(_)) if handler.negotiation.is_some() => {
-                    return Err(StreamCenterError::NegotiationStale);
-                }
-                result => result?,
+}
+impl Drop for StreamSource {
+    fn drop(&mut self) {
+        if !self.clean_exit {
+            for handler in self.subscribers.values() {
+                handler.data_sender.failed();
+                handler.owner.lifetime.finish(false);
             }
-        };
-        let snapshot = view.snapshot();
-        let rid = view.rid.map(str::to_owned);
-        if let Some(plan) = &handler.negotiation {
-            plan.validate(&snapshot, view.rid)?;
         }
-        view.replay(&self.identifier, &mut handler, now)?;
-        if handler.data_sender.is_closed() {
-            return Err(StreamCenterError::Closed);
-        }
-        handler.layer_state.codec = rid.as_ref().and_then(|_| snapshot.video.codec());
-        if handler.stat.first_key_frame_sent {
-            handler.layer_state.active_layer = rid.clone();
-        } else {
-            handler.layer_state.pending_layer = rid.clone();
-        }
-        if let Some(pending) = &handler.layer_state.pending_layer {
-            self.send_layer_keyframe_request(pending, false);
-        }
-        let id = handler.id;
-        self.subscribers.insert(id, handler);
-        let joined = &self.subscribers[&id];
-        self.obs.on_subscriber_joined(
-            id,
-            &joined.play_protocol,
-            &joined.endpoint,
-            &self.subscribers,
-        );
-        Ok((snapshot, rid))
     }
 }

@@ -178,10 +178,14 @@ async fn preparation_owns_the_actual_port_and_releases_it_on_drop_or_cancellatio
         ..Default::default()
     };
     let stop = CancellationToken::new();
-    let prepared = MoqServer::new(config.clone(), center.handle())
-        .prepare(&stop)
-        .await
-        .unwrap();
+    let prepared = MoqServer::new(
+        config.clone(),
+        center.handle(),
+        server_utils::auth::AdmissionService::local_development(),
+    )
+    .prepare(&stop)
+    .await
+    .unwrap();
     let address = (config.address, prepared.bound_port());
     assert_ne!(address.1, 0);
     assert!(tokio::net::UdpSocket::bind(address).await.is_err());
@@ -195,16 +199,24 @@ async fn preparation_owns_the_actual_port_and_releases_it_on_drop_or_cancellatio
         .unwrap(),
         ..config
     };
-    let result = MoqServer::new(missing.clone(), center.handle())
-        .prepare(&stop)
-        .await;
+    let result = MoqServer::new(
+        missing.clone(),
+        center.handle(),
+        server_utils::auth::AdmissionService::local_development(),
+    )
+    .prepare(&stop)
+    .await;
     assert!(matches!(&result, Err(MoqServerError::Tls(_))));
     assert!(!format!("{:?}", result.err()).contains("SECRET"));
     stop.cancel();
     assert!(matches!(
-        MoqServer::new(missing, center.handle())
-            .prepare(&stop)
-            .await,
+        MoqServer::new(
+            missing,
+            center.handle(),
+            server_utils::auth::AdmissionService::local_development()
+        )
+        .prepare(&stop)
+        .await,
         Err(MoqServerError::Cancelled)
     ));
     tokio::net::UdpSocket::bind(address).await.unwrap();

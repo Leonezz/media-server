@@ -306,7 +306,7 @@ impl TextInspect for RtpH264Fmtp {
                                 tracing::debug!("sprop-parameter-sets bytes: {:x?}", &bytes);
 
                                 let nalu =
-                                    NalUnit::decode_from_slice(&bytes).map_err(|err| {
+                                    NalUnit::decode_exact(&bytes[..]).map_err(|err| {
                                         H264SDPError::InvalidSpropLevelParameterSets(format!(
                                             "sprop-parameter-sets value parse as nalu failed: {}, err={}",
                                             item, err

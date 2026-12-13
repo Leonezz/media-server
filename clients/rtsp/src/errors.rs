@@ -60,9 +60,6 @@ pub enum RtspClientError {
     #[error("unexpected EOF during {0}")]
     UnexpectedEof(&'static str),
 
-    #[error("rtsp connect timeout after {0:?}")]
-    ConnectTimeout(Duration),
-
     #[error("rtsp read idle timeout after {0:?}")]
     ReadIdleTimeout(Duration),
 

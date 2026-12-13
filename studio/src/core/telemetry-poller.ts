@@ -1,6 +1,5 @@
 import { useEffect, useMemo } from 'react';
 import type {
-  EventRecord,
   HttpFlvSessionSnapshot,
   NodeReport,
   RtmpSessionSnapshot,
@@ -11,14 +10,15 @@ import type {
   TurnClientSnapshot,
   WebRtcSessionSnapshot,
 } from '@/types/observability';
-import { YamsApiClient } from './api-client';
+import { AccessError, YamsApiClient } from './api-client';
 import { ringSeriesStore } from './ring-series';
 import { useStudioStore } from './store';
 
 function recordNodeMetricsToRing(tsSec: number, node: NodeReport) {
-  if (node.lifecycle.state !== 'active') return;
+  if (node.lifecycle.state !== 'active' || !node.snapshot) return;
   const entityKey = `${node.meta.kind}:${node.meta.key}`;
 
+  ringSeriesStore.bindInstance(entityKey, node.meta.instance_id);
   switch (node.meta.kind) {
     case 'stream': {
       const s = node.snapshot as StreamSnapshot;
@@ -155,7 +155,8 @@ export function useActiveApiClient(): YamsApiClient {
     () => targets.find((t) => t.id === activeTargetId) ?? targets[0],
     [targets, activeTargetId],
   );
-  return useMemo(() => new YamsApiClient(activeTarget.httpBaseUrl), [activeTarget.httpBaseUrl]);
+  const token = useStudioStore((s) => s.managementToken);
+  return useMemo(() => new YamsApiClient(activeTarget.httpBaseUrl, token), [activeTarget.httpBaseUrl, token]);
 }
 
 export function useTelemetryCoordinator(): void {
@@ -164,40 +165,32 @@ export function useTelemetryCoordinator(): void {
   const setServerInfo = useStudioStore((s) => s.setServerInfo);
   const setSseStatus = useStudioStore((s) => s.setSseStatus);
   const ingestSnapshotBatch = useStudioStore((s) => s.ingestSnapshotBatch);
-  const setInitialEvents = useStudioStore((s) => s.setInitialEvents);
-  const pushLiveEvent = useStudioStore((s) => s.pushLiveEvent);
+  const accessDenied = useStudioStore((s) => s.accessDenied);
+  const generation = useStudioStore((s) => s.generation);
+  const applyEventPage = useStudioStore((s) => s.applyEventPage);
 
   // 1. Initial discovery + adaptive snapshot polling (600ms when focused on a stream, 1000ms otherwise)
   useEffect(() => {
-    let cancelled = false;
-
-    const bootstrap = async () => {
-      try {
-        const [info, initEvents] = await Promise.all([
-          client.fetchServerInfo().catch(() => null),
-          client.fetchEvents(200).catch(() => [] as EventRecord[]),
-        ]);
-        if (cancelled) return;
-        if (info) setServerInfo(info, true, null);
-        setInitialEvents(initEvents);
-      } catch (err) {
-        if (!cancelled) {
-          setServerInfo(null, false, err instanceof Error ? err.message : String(err));
-        }
-      }
-    };
-
-    void bootstrap();
+    if (accessDenied) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const current = () => !signal.aborted && generation === useStudioStore.getState().generation;
+    void client.fetchServerInfo(signal).then((info) => {
+      if (current()) setServerInfo(info, true, null);
+    }).catch(() => { /* discovery can be unavailable while polling still works */ });
 
     const intervalMs = focusedStreamKey ? 600 : 1000;
+    let polling = false;
     const pollOnce = async () => {
+      if (polling || !current()) return;
+      polling = true;
       try {
         const [overview, streams, sessions] = await Promise.all([
-          client.fetchOverview(),
-          client.fetchStreams(true),
-          client.fetchSessions(true),
+          client.fetchOverview(signal),
+          client.fetchStreams(true, signal),
+          client.fetchSessions(true, undefined, signal),
         ]);
-        if (cancelled) return;
+        if (!current()) return;
         const tsSec = Date.now() / 1000;
         let totalInKbps = 0;
         let activeStreamsCount = 0;
@@ -245,70 +238,58 @@ export function useTelemetryCoordinator(): void {
           rss_mb: overview.cpu ? overview.cpu.rss_bytes / (1024 * 1024) : null,
         });
         ringSeriesStore.notifyTick();
-        ingestSnapshotBatch({ overview, streams, sessions });
+        ingestSnapshotBatch({ overview, streams: streams.filter((s) => s.snapshot), sessions: sessions.filter((s) => s.snapshot) });
       } catch (err) {
-        if (!cancelled) {
-          setServerInfo(
-            useStudioStore.getState().serverInfo,
-            false,
-            err instanceof Error ? err.message : String(err),
-          );
+        if (!current()) return;
+        if (err instanceof AccessError) {
+          useStudioStore.getState().revokeAccess(generation, err.status);
+          controller.abort();
+        } else {
+          setServerInfo(useStudioStore.getState().serverInfo, false, String(err));
         }
+      } finally {
+        polling = false;
       }
     };
 
     void pollOnce();
     const timer = window.setInterval(() => void pollOnce(), intervalMs);
+    return () => { controller.abort(); window.clearInterval(timer); };
+  }, [client, generation, accessDenied, focusedStreamKey, ingestSnapshotBatch, setServerInfo]);
 
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [client, focusedStreamKey, ingestSnapshotBatch, setInitialEvents, setServerInfo]);
-
-  // 2. Real-time SSE event subscription (`/rest/v1/events/stream`)
+  // One stream owns bootstrap and resume. Commit the cursor only with a complete batch.
   useEffect(() => {
-    let es: EventSource | null = null;
-    let reconnectTimer: number | undefined;
-    let disposed = false;
+    if (accessDenied) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const current = () => !signal.aborted && generation === useStudioStore.getState().generation;
+    let retry: number | undefined;
 
-    const connect = () => {
-      if (disposed) return;
+    const connect = async () => {
+      if (!current()) return;
       setSseStatus('connecting');
-      const sinceSeq = useStudioStore.getState().lastEventSeq;
-      es = new EventSource(client.eventsSseUrl(sinceSeq));
-
-      es.onopen = () => {
-        if (!disposed) setSseStatus('connected');
-      };
-
-      const onEvent = (msg: MessageEvent) => {
-        try {
-          const parsed = JSON.parse(msg.data) as EventRecord;
-          pushLiveEvent(parsed);
-        } catch {
-          // ignore malformed frames
+      let cursor = useStudioStore.getState().eventCursor;
+      try {
+        await client.subscribeEvents(cursor, signal, (page) => {
+          if (!current()) return;
+          if (page.status === 'reset') ringSeriesStore.clear();
+          applyEventPage(generation, cursor, page);
+          cursor = page.cursor;
+          setSseStatus('connected');
+        });
+      } catch (err) {
+        if (!current()) return;
+        if (err instanceof AccessError) {
+          useStudioStore.getState().revokeAccess(generation, err.status);
+          return;
         }
-      };
-
-      es.addEventListener('yams_event', onEvent);
-      es.onmessage = onEvent;
-
-      es.onerror = () => {
-        if (disposed) return;
-        setSseStatus('disconnected');
-        es?.close();
-        es = null;
-        reconnectTimer = window.setTimeout(connect, 2000);
-      };
+      }
+      if (!current()) return;
+      setSseStatus('disconnected');
+      retry = window.setTimeout(connect, 2000);
     };
 
-    connect();
-
-    return () => {
-      disposed = true;
-      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
-      es?.close();
-    };
-  }, [client, pushLiveEvent, setSseStatus]);
+    void connect();
+    return () => { controller.abort(); if (retry !== undefined) window.clearTimeout(retry); };
+  }, [client, generation, accessDenied, applyEventPage, setSseStatus]);
 }

@@ -1,4 +1,5 @@
 //! TURN allocation, relay-only ICE restart and direct ICE-TCP media paths.
+use ice_formats::{IceMode, IceServerConfig};
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
@@ -6,7 +7,7 @@ use std::{
 };
 
 use client_utils::{
-    sink::{ClientControl, FuturesMpscMediaSink},
+    sink::{ClientControl, frame_channel},
     tap::{
         MemoryTap, RtpWireTransport, TapDir, TapEvent, TapQosEvent, TapSignalingEvent,
         TapTransportKind,
@@ -14,13 +15,10 @@ use client_utils::{
 };
 use codec_common::video::VideoCodecCommon;
 use futures::StreamExt;
-use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
 use media_core::MediaFrame;
-use server_utils::{
-    auth::{
-        AuthMiddleware, StunAuthError, StunAuthFuture, StunAuthRequest, StunCredential, StunSecret,
-    },
-    contracts::webrtc::{IceMode, IceServerConfig},
+use server_utils::auth::{
+    StunAuthError, StunAuthFuture, StunAuthRequest, StunCredential, StunCredentialProvider,
+    StunSecret,
 };
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 use turn_server::server::TurnServer;
@@ -88,18 +86,20 @@ pub(super) async fn turn_relay_and_tcp() {
     #[derive(Debug)]
     struct TurnLongTermAuth;
 
-    impl AuthMiddleware for TurnLongTermAuth {
-        fn authenticate_stun<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+    impl StunCredentialProvider for TurnLongTermAuth {
+        fn lookup<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
             Box::pin(async move {
                 match &request.credential {
                     StunCredential {
                         username: Some(u), ..
-                    } if u == "alice" => Ok(Some(StunSecret::long_term_from_password(
-                        "alice",
-                        "yams.local",
-                        "nonce-turn-e2e",
-                        "turnpass",
-                    ))),
+                    } if u == "alice" => Ok(server_utils::auth::StunDecision::Verify(
+                        StunSecret::long_term_from_password(
+                            "alice",
+                            "yams.local",
+                            "nonce-turn-e2e",
+                            "turnpass",
+                        ),
+                    )),
                     _ => Err(StunAuthError::challenge("yams.local", "nonce-turn-e2e")),
                 }
             })
@@ -110,20 +110,16 @@ pub(super) async fn turn_relay_and_tcp() {
     let turn_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let turn_addr = turn_sock.local_addr().unwrap();
     let turn_srv = TurnServer::new(
-        UDP::PROTOCOL,
-        turn_addr,
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
-    )
-    .unwrap()
-    .with_auth(Arc::new(TurnLongTermAuth));
-    tokio::spawn(async move {
-        let _ = turn_srv.serve_udp_with_socket(turn_sock).await;
-    });
+        Arc::new(TurnLongTermAuth),
+    );
 
     let turn_cfg = IceServerConfig::turn(format!("turn:{turn_addr}"), "alice", "turnpass");
-    let env = TestWebRtcEnv::start(IceMode::Full, true, vec![turn_cfg], None).await;
+    let mut env = TestWebRtcEnv::start(IceMode::Full, true, vec![turn_cfg], None).await;
 
+    env.tasks
+        .start(|stop| turn_srv.from_udp(turn_sock).serve(stop));
     // 2. RelayOnly WHIP -> WHEP where clients have ZERO preconfigured `ice_servers` and discover
     //    `turn:127.0.0.1:<port>` + credentials dynamically from RFC 9725 `OPTIONS` `Link` headers!
     {
@@ -142,7 +138,7 @@ pub(super) async fn turn_relay_and_tcp() {
 
         let publisher = Publisher::start(pub_client, whip_url, VideoCodecCommon::VP8, 64).await;
 
-        let (sink, mut play_rx) = FuturesMpscMediaSink::channel(64);
+        let (sink, mut play_rx) = frame_channel(64);
         let player = Player::start(play_client, whep_url, sink, 4, |client, url, sink, rx| {
             Box::pin(client.pull_with_webrtc_control(url, sink, Some(rx)))
         });
@@ -216,6 +212,7 @@ pub(super) async fn turn_relay_and_tcp() {
         );
     }
 
+    env.tasks.shutdown().await;
     // 3. RFC 6544 / RFC 4571 ICE-TCP (`IceTransportPolicy::TcpOnly`) active-to-passive WHIP -> WHEP!
     {
         let env_tcp = TestWebRtcEnv::start(IceMode::Lite, true, Vec::new(), None).await;
@@ -281,5 +278,6 @@ pub(super) async fn turn_relay_and_tcp() {
                 ..
             }
         )));
+        env_tcp.tasks.shutdown().await;
     }
 }

@@ -54,9 +54,6 @@ mod imp {
         time::{Duration, Instant},
     };
 
-    #[cfg(feature = "histograms")]
-    use std::sync::Mutex;
-
     use crate::clock::instant_to_ms;
 
     use super::{LatencyStats, RateStats, StallStats};
@@ -330,8 +327,6 @@ mod imp {
         min_us: AtomicU64,
         max_us: AtomicU64,
         ring: [AtomicU64; LATENCY_RING_LEN],
-        #[cfg(feature = "histograms")]
-        hist: Mutex<hdrhistogram::Histogram<u64>>,
     }
 
     impl std::fmt::Debug for LatencyWindow {
@@ -351,11 +346,6 @@ mod imp {
                 min_us: AtomicU64::new(u64::MAX),
                 max_us: AtomicU64::new(0),
                 ring: std::array::from_fn(|_| AtomicU64::new(0)),
-                #[cfg(feature = "histograms")]
-                hist: Mutex::new(
-                    hdrhistogram::Histogram::<u64>::new_with_bounds(1, 60_000_000, 2)
-                        .expect("valid histogram bounds"),
-                ),
             }
         }
     }
@@ -373,11 +363,6 @@ mod imp {
             self.min_us.fetch_min(us, Ordering::Relaxed);
             self.max_us.fetch_max(us, Ordering::Relaxed);
             self.ring[(idx as usize) % LATENCY_RING_LEN].store(us, Ordering::Relaxed);
-
-            #[cfg(feature = "histograms")]
-            if let Ok(mut h) = self.hist.try_lock() {
-                let _ = h.record(us.clamp(1, 60_000_000));
-            }
         }
 
         pub fn snapshot(&self) -> LatencyStats {
@@ -390,20 +375,6 @@ mod imp {
             let min_us = self.min_us.load(Ordering::Relaxed);
             let max_us = self.max_us.load(Ordering::Relaxed);
 
-            #[cfg(feature = "histograms")]
-            if let Ok(h) = self.hist.lock()
-                && !h.is_empty()
-            {
-                return LatencyStats {
-                    count,
-                    last_ms: (last_us as f64) / 1000.0,
-                    min_ms: (min_us as f64) / 1000.0,
-                    avg_ms: (sum_us as f64) / (count as f64) / 1000.0,
-                    p95_ms: (h.value_at_quantile(0.95) as f64) / 1000.0,
-                    max_ms: (max_us as f64) / 1000.0,
-                };
-            }
-
             let sample_len = (count as usize).min(LATENCY_RING_LEN);
             let mut samples = Vec::with_capacity(sample_len);
             for slot in self.ring.iter().take(sample_len) {
@@ -414,6 +385,17 @@ mod imp {
                 .saturating_sub(1)
                 .min(sample_len - 1);
             let p95_us = samples[p95_idx];
+            // Both backends describe the same rolling sample. Build HDR off the writer path.
+            #[cfg(feature = "histograms")]
+            let p95_us = hdrhistogram::Histogram::<u64>::new(2)
+                .ok()
+                .and_then(|mut h| {
+                    for us in samples {
+                        h.record(us).ok()?;
+                    }
+                    Some(h.value_at_quantile(0.95))
+                })
+                .unwrap_or(p95_us);
 
             LatencyStats {
                 count,

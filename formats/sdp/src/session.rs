@@ -611,24 +611,60 @@ impl SDPAttrManager for SDPMediaDescription {
     }
 }
 
+/// An advertised payload and its parameters from a single m= section.
+#[derive(Debug, Clone, Copy)]
+pub struct RtpPayload<'a> {
+    pub map: &'a RtpMap,
+    pub fmtp: Option<&'a FormatParameters>,
+}
+
 impl SDPMediaDescription {
-    pub fn get_rtp_map(&self) -> Option<RtpMap> {
-        self.attributes.iter().find_map(|attr| {
-            if let SDPAttribute::RtpMap(rtpmap) = attr {
-                Some(rtpmap.clone())
-            } else {
-                None
+    /// Associate attributes by payload type, preserving m= order. Dynamic
+    /// payloads lacking a mapping cannot be used. Equal repeats are harmless.
+    pub fn rtp_payloads(&self) -> Result<Vec<RtpPayload<'_>>, SDPError> {
+        let mut seen = [false; 128];
+        let mut out = Vec::new();
+        for pt in self
+            .media_line
+            .format
+            .iter()
+            .filter_map(|f| f.parse::<u8>().ok())
+        {
+            if pt >= 128 || std::mem::replace(&mut seen[pt as usize], true) {
+                continue;
             }
-        })
-    }
-    pub fn get_fmtp(&self) -> Option<FormatParameters> {
-        self.attributes.iter().find_map(|attr| {
-            if let SDPAttribute::Fmtp(fmtp) = attr {
-                Some(fmtp.clone())
-            } else {
-                None
+            let mut map: Option<&RtpMap> = None;
+            let mut fmtp: Option<&FormatParameters> = None;
+            for attr in &self.attributes {
+                match attr {
+                    SDPAttribute::RtpMap(m) if m.payload_type == pt => {
+                        if map.is_some_and(|prev| {
+                            prev.clock_rate != m.clock_rate
+                                || prev.encoding_params != m.encoding_params
+                                || !prev.encoding_name.eq_ignore_ascii_case(&m.encoding_name)
+                        }) {
+                            return Err(SDPError::InvalidAttributeLine(format!(
+                                "conflicting rtpmap for PT {pt}"
+                            )));
+                        }
+                        map = Some(m);
+                    }
+                    SDPAttribute::Fmtp(f) if f.fmt == pt => {
+                        if fmtp.is_some_and(|prev| prev.params != f.params) {
+                            return Err(SDPError::InvalidAttributeLine(format!(
+                                "conflicting fmtp for PT {pt}"
+                            )));
+                        }
+                        fmtp = Some(f);
+                    }
+                    _ => {}
+                }
             }
-        })
+            if let Some(map) = map {
+                out.push(RtpPayload { map, fmtp });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -731,7 +767,7 @@ impl WireEncode for Sdp {
     type Error = SDPError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        write!(writer.inner_mut(), "{self}")?;
+        write!(writer, "{self}")?;
         Ok(())
     }
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use client_utils::{
     auth::ClientAuth,
-    sink::{ClientControl, FuturesMpscMediaSink},
+    sink::{ClientControl, frame_channel},
     tap::{MemoryTap, TapDir, TapEvent, TapQosEvent, TapSignalingEvent},
 };
 use codec_common::video::VideoCodecCommon;
@@ -12,21 +12,21 @@ use rtsp_client::{
     errors::RtspClientError,
 };
 use server_utils::auth::{
-    AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
+    AdmissionService, AuthCredential, AuthError, AuthFuture, AuthRequest, Authenticator,
 };
 
 use super::TestRtspEnv;
 
 #[derive(Debug)]
-struct DigestChallengeAuthMiddleware;
+struct DigestChallengeAuthenticator;
 
-impl AuthMiddleware for DigestChallengeAuthMiddleware {
+impl Authenticator for DigestChallengeAuthenticator {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
-            let challenge = Some(
-                r#"Digest realm="yams-rtsp", nonce="nonce-e2e-74", algorithm=SHA-256, qop="auth""#
-                    .to_owned(),
-            );
+            let challenge = server_utils::auth::Challenge::DigestSha256 {
+                realm: "yams-rtsp".into(),
+                nonce: "nonce-e2e-74".into(),
+            };
             match request.credential {
                 AuthCredential::RawAuthorization(hdr)
                     if hdr.starts_with("Digest ")
@@ -35,7 +35,7 @@ impl AuthMiddleware for DigestChallengeAuthMiddleware {
                         && hdr.contains(r#"nonce="nonce-e2e-74""#)
                         && hdr.contains("algorithm=SHA-256") =>
                 {
-                    Ok(server_utils::auth::Grant::default())
+                    Ok(server_utils::auth::Identity::authenticated("test", "owner"))
                 }
                 _ => Err(AuthError::Unauthorized {
                     reason: "digest required".to_owned(),
@@ -48,7 +48,7 @@ impl AuthMiddleware for DigestChallengeAuthMiddleware {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_rtsp_digest_auth_401_challenge_pli_and_teardown_e2e() {
-    let auth_mw: SharedAuthMiddleware = Arc::new(DigestChallengeAuthMiddleware);
+    let auth_mw = AdmissionService::authenticated(Arc::new(DigestChallengeAuthenticator));
     let env = TestRtspEnv::start_with_auth(Some(auth_mw)).await;
 
     let url = format!("rtsp://{}/live/protected", env.addr);
@@ -66,7 +66,7 @@ async fn test_rtsp_digest_auth_401_challenge_pli_and_teardown_e2e() {
             },
             ..Default::default()
         };
-        let (mut sink, _rx) = FuturesMpscMediaSink::channel(4);
+        let (mut sink, _rx) = frame_channel(4);
         let err = RtspClient::new(config)
             .pull_into_sink(&url, &mut sink)
             .await

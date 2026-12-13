@@ -302,6 +302,18 @@ fn bind_udp_v6_only(addr: SocketAddr) -> io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
+/// Bound passive ICE ports. A missing family must not appear in ICE or SDP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpPorts {
+    pub v4: Option<u16>,
+    pub v6: Option<u16>,
+}
+impl TcpPorts {
+    pub fn for_ip(self, ip: IpAddr) -> Option<u16> {
+        if ip.is_ipv4() { self.v4 } else { self.v6 }
+    }
+}
+
 /// Bind dual-stack TCP listeners (`tcp_v4` + `IPV6_V6ONLY` `tcp_v6`) for RFC 6544 ICE-TCP.
 pub fn bind_dual_stack_tcp(
     address: IpAddr,

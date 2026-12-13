@@ -16,4 +16,4 @@ tokio-util = { workspace = true, features = ["full"] }
 url = { workspace = true }
 
 sdp-formats = { workspace = true }
-wire-codec = { workspace = true }
+wire-codec = { workspace = true, features = ["framed"] }

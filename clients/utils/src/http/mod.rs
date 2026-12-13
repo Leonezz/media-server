@@ -27,7 +27,6 @@ pub mod hyper_backend;
 mod message;
 pub mod native;
 mod policy;
-mod transport;
 
 #[cfg(test)]
 mod tests;

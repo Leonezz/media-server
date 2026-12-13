@@ -1,3 +1,5 @@
+import type { MoqEndpointInfo } from '../../types/common';
+
 export type TrackSelection = 'auto' | 'audio' | 'video';
 export type FlvMode = 'enhanced' | 'standard' | 'enhanced-modex';
 export type PlayProto = 'whep' | 'moq' | 'httpflv';
@@ -44,6 +46,16 @@ export function moqNamespace({ app, stream }: StreamTarget): string[] {
   if (!validSegment(app) || !validSegment(stream)) throw new Error('应用名或流名无效');
   // MOQT tuples carry the original UTF-8 values, not URL-encoded path segments.
   return ['yams', app, stream];
+}
+
+/** Use one discovery response for the address and every pin. */
+export function resolveMoqEndpoint(host: string, endpoint?: MoqEndpointInfo) {
+  if (endpoint?.enabled !== true || typeof endpoint.webtransport_path !== 'string') return null;
+  const url = moqTransportUrl(host, endpoint.port, endpoint.webtransport_path);
+  const pins = endpoint.cert_sha256_hashes;
+  if (!url || !Array.isArray(pins) ||
+      pins.some((pin) => typeof pin !== 'string' || !/^[0-9a-f]{64}$/i.test(pin))) return null;
+  return { url, port: endpoint.port, hashes: [...pins] };
 }
 
 export function moqTransportUrl(host: string, port: number, path: string): URL | null {

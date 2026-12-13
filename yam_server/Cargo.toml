@@ -29,12 +29,13 @@ http-server = { workspace = true }
 moq-server = { workspace = true }
 rtsp-server = { workspace = true }
 webrtc-server = { workspace = true }
+ice-formats = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true }
 
-[dev-dependencies]
 stream-types = { workspace = true }
-client-utils = { workspace = true }
+[dev-dependencies]
+client-utils = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }

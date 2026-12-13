@@ -27,6 +27,8 @@ media-core = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+client-utils = { workspace = true, default-features = false, features = ["test-support"] }
+server-utils={workspace=true}
 stream-center = { workspace = true }
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }

@@ -254,15 +254,13 @@ impl Allocation {
                     };
                     self.obs.on_peer_to_client_bytes(n);
                     let data = BytesMut::from(&recv_buf[..n]);
-                    if event_tx
-                        .send(AllocationEvent::RelayedPacket {
+                    if let Err(mpsc::error::TrySendError::Closed(_))=event_tx
+                        .try_send(AllocationEvent::RelayedPacket {
                             peer_addr,
                             relay_addr: relayed_address,
                             data,
                             channel_number: chan_opt,
                         })
-                        .await
-                        .is_err()
                     {
                         break;
                     }
@@ -294,14 +292,13 @@ impl Allocation {
                             && self.engine.is_peer_permitted(Instant::now(), destination_addr.ip())
                         {
                             let _ = event_tx
-                                .send(AllocationEvent::ICMP {
+                                .try_send(AllocationEvent::ICMP {
                                     source_addr,
                                     destination_addr,
                                     icmp_type,
                                     icmp_code,
                                     mtu,
-                                })
-                                .await;
+                                });
                         }
                     }
                 }

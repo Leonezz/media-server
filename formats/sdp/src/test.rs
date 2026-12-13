@@ -14,6 +14,25 @@ mod tests {
         },
     };
 
+    #[test]
+    fn payload_selection_uses_m_line_order_and_matching_attributes() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\nm=video 5000 RTP/AVP 97 96\r\nc=IN IP4 127.0.0.1\r\na=rtpmap:96 VP8/90000\r\na=fmtp:98 packetization-mode=0\r\na=fmtp:97 packetization-mode=1\r\na=rtpmap:97 H264/90000\r\n";
+        let parsed = Sdp::parse(sdp).unwrap();
+        let selected = parsed.media_description[0].rtp_payloads().unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].map.payload_type, 97);
+        assert_eq!(selected[0].fmtp.unwrap().fmt, 97);
+        assert_eq!(selected[1].map.payload_type, 96);
+        assert!(selected[1].fmtp.is_none());
+        for conflict in [
+            "a=rtpmap:97 VP9/90000\r\n",
+            "a=fmtp:97 packetization-mode=2\r\n",
+        ] {
+            let parsed = Sdp::parse(&format!("{sdp}{conflict}")).unwrap();
+            assert!(parsed.media_description[0].rtp_payloads().is_err());
+        }
+    }
+
     const CANONICAL_MARSHAL_SDP: &str = "v=0\r\n\
   o=jdoe 2890844526 2890842807 IN IP4 10.47.16.5\r\n\
   s=SDP Seminar\r\n\

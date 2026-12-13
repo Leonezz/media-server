@@ -13,7 +13,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
-        HttpResponseHead, message::response_header_value, transport::MaybeTlsStream,
+        HttpResponseHead, message::response_header_value,
     },
     tap::{
         HttpBodyKind, MAX_HTTP_HEAD_BYTES, NoopTap, TapDir, TapEvent, TapSignalingEvent, WireTap,
@@ -492,7 +492,7 @@ fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<HttpResponseHea
 pub struct NativeHttp1Backend;
 
 pub struct NativeHttp1Connection<T: WireTap> {
-    stream: MaybeTlsStream,
+    stream: crate::dial::TransportStream,
     codec: Http1ClientCodec,
     in_buf: BytesMut,
     out_buf: BytesMut,
@@ -509,7 +509,10 @@ impl HttpClientBackend for NativeHttp1Backend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Connection<T>> {
-        let stream = MaybeTlsStream::dial(endpoint, tls_cfg, connect_timeout, &tap).await?;
+        let stream = crate::dial::Dialer::new(connect_timeout, endpoint.is_tls.then_some(tls_cfg))
+            .connect(&endpoint.host, endpoint.port, &mut tap.clone())
+            .await?
+            .stream;
         Ok(NativeHttp1Connection {
             stream,
             codec: Http1ClientCodec::new(),

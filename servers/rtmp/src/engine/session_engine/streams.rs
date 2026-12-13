@@ -25,13 +25,11 @@ impl RtmpSessionEngine {
         raw: &str,
         reply: RtmpPublishReply,
     ) -> RtmpServerResult<()> {
-        let scope = self.publish_target(raw)?;
-        if self.is_publishing() && self.publish_scope.as_ref() == Some(&scope) {
-            return self.write_publish_success(&reply);
-        }
+        use std::hash::BuildHasher;
+        let (intent, credential) = self.publish_target(raw)?;
         self.phase = RtmpEnginePhase::PendingPublish;
-        self.publish_scope = Some(scope.clone());
-        let (intent, credential) = scope;
+        // Used only to ignore a stale FCUnpublish, never as proof of identity.
+        self.publish_scope = Some((intent.clone(), self.scope_hash.hash_one(&credential)));
         self.events.push_back(RtmpEngineEvent::PublishRequested {
             intent,
             credential,
@@ -40,16 +38,23 @@ impl RtmpSessionEngine {
         Ok(())
     }
 
+    pub fn confirm_publish(
+        &mut self,
+        now: Instant,
+        reply: &RtmpPublishReply,
+    ) -> RtmpServerResult<()> {
+        self.phase = RtmpEnginePhase::Publishing;
+        self.write_publish_success(reply)?;
+        self.flush_writer_to_out_buf(now);
+        Ok(())
+    }
     pub fn accept_publish(
         &mut self,
         now: Instant,
         reply: &RtmpPublishReply,
     ) -> RtmpServerResult<()> {
         self.ingress_demux = FlvDemuxState::single_video_track();
-        self.phase = RtmpEnginePhase::Publishing;
-        self.write_publish_success(reply)?;
-        self.flush_writer_to_out_buf(now);
-        Ok(())
+        self.confirm_publish(now, reply)
     }
 
     fn write_publish_success(&mut self, reply: &RtmpPublishReply) -> RtmpServerResult<()> {
@@ -107,7 +112,7 @@ impl RtmpSessionEngine {
             _ => (u32::from(RESPONSE_STREAM_ID), false),
         };
 
-        self.egress_nalu_length = None;
+        self.flv_mux = flv_adapter::FlvMuxState::default();
         self.phase = RtmpEnginePhase::Playing(RtmpPlayState {
             message_stream_id,
             receive_audio: self.client_receive_audio,

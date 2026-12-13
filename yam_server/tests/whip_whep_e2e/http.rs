@@ -1,9 +1,9 @@
-//! Raw signaling requests and observable session state.
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::{self, Duration},
-};
+//! Signaling requests and observable session state.
+use client_utils::http::{HttpMethod, HttpRequest};
+use tokio::time::{self, Duration};
+
+#[path = "../common/http.rs"]
+mod loopback;
 
 pub(super) async fn send_http_request(
     port: u16,
@@ -23,33 +23,29 @@ pub(super) async fn send_http_request_with_headers(
     extra_headers: &[(&str, &str)],
     body: &str,
 ) -> (u16, String, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
+    let method = match method {
+        "GET" => HttpMethod::Get,
+        "POST" => HttpMethod::Post,
+        "PATCH" => HttpMethod::Patch,
+        "OPTIONS" => HttpMethod::Options,
+        "DELETE" => HttpMethod::Delete,
+        _ => panic!("unsupported test method {method}"),
+    };
+    let mut request = HttpRequest::new(method, path).with_body(body.to_owned());
     if let Some(ct) = content_type {
-        req.push_str(&format!("Content-Type: {ct}\r\n"));
+        request.set_header("Content-Type", ct);
     }
-    for (k, v) in extra_headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+    for &(name, value) in extra_headers {
+        request = request.with_header(name, value);
     }
-    req.push_str("\r\n");
-    req.push_str(body);
-
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut resp_bytes = Vec::new();
-    stream.read_to_end(&mut resp_bytes).await.unwrap();
-    let resp_str = String::from_utf8(resp_bytes).unwrap();
-    let (head, resp_body) = resp_str.split_once("\r\n\r\n").unwrap();
-    let status_line = head.lines().next().unwrap();
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    (status_code, head.to_string(), resp_body.to_string())
+    let (head, body) = loopback::exchange(port, request).await;
+    let headers = head
+        .headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    (head.status, headers, body)
 }
 
 pub(super) fn extract_header(head: &str, name: &str) -> Option<String> {

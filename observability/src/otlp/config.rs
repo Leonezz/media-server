@@ -1,11 +1,11 @@
 use url::Url;
 
-/// The exporter uses a plain HTTP connection. Keep query parameters private to it.
+/// Keep endpoint query parameters private to the exporter.
 #[derive(Clone)]
 pub struct OtlpEndpoint(pub(super) Url);
 
 #[derive(Debug, thiserror::Error)]
-#[error("expected an HTTP collector URL without userinfo or fragment")]
+#[error("expected an HTTP(S) collector URL without userinfo or fragment")]
 pub struct InvalidEndpoint;
 
 impl OtlpEndpoint {
@@ -26,7 +26,7 @@ impl OtlpEndpoint {
 
     fn parse(raw: &str) -> Result<Self, InvalidEndpoint> {
         let url = Url::parse(raw).map_err(|_| InvalidEndpoint)?;
-        if url.scheme() != "http"
+        if !matches!(url.scheme(), "http" | "https")
             || !url.has_host()
             || !url.username().is_empty()
             || url.password().is_some()

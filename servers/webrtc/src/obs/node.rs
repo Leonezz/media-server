@@ -1,10 +1,10 @@
+use ice_formats::IceMode;
 use std::time::Instant;
 
 use observability::{
     Counter, Introspectable, LatencyWindow, RateWindow, StallTracker, StateCell, ThrottledCell,
 };
 use rtp_session::snapshot::{RtpInboundTrackSnapshot, RtpOutboundTrackSnapshot};
-use server_utils::contracts::webrtc::IceMode;
 
 use crate::{
     ice::{ChecklistSnapshot, IceRole, IceState},
@@ -39,7 +39,6 @@ pub struct WebRtcSessionNode {
     pub ice_mode: IceMode,
     pub stream_id: String,
     pub signaling: StateCell<WebRtcSignalingSnapshot>,
-    pub local_ufrag: StateCell<String>,
     pub ice_role: StateCell<String>,
     pub ice_state: StateCell<String>,
 
@@ -75,7 +74,6 @@ pub struct WebRtcSessionNode {
 
 impl WebRtcSessionNode {
     pub fn build_signaling_snapshot(
-        etag: String,
         negotiated: &NegotiatedSession,
         candidate_ips: Vec<String>,
     ) -> WebRtcSignalingSnapshot {
@@ -87,7 +85,6 @@ impl WebRtcSessionNode {
         }
         .to_owned();
         WebRtcSignalingSnapshot {
-            etag,
             dtls_setup,
             transport_cc: negotiated.transport_cc,
             extmap: WebRtcExtMapSnapshot {
@@ -137,18 +134,15 @@ impl WebRtcSessionNode {
         stream_id: String,
         ice_mode: IceMode,
         initial_ice_role: IceRole,
-        local_ufrag: String,
         negotiated: &NegotiatedSession,
         candidate_ips: Vec<String>,
     ) -> Self {
-        let signaling =
-            Self::build_signaling_snapshot(local_ufrag.clone(), negotiated, candidate_ips);
+        let signaling = Self::build_signaling_snapshot(negotiated, candidate_ips);
         Self {
             role: negotiated.role,
             ice_mode,
             stream_id,
             signaling: StateCell::with_initial(signaling),
-            local_ufrag: StateCell::with_initial(local_ufrag),
             ice_role: StateCell::with_initial(initial_ice_role.as_str().to_owned()),
             ice_state: StateCell::with_initial(IceState::New.as_str().to_owned()),
             stun_rx: Counter::new(),
@@ -209,7 +203,6 @@ impl Introspectable for WebRtcSessionNode {
                 .ice_state
                 .get_cloned()
                 .unwrap_or_else(|| "new".to_owned()),
-            local_ufrag: self.local_ufrag.get_cloned().unwrap_or_default(),
             peer_addr: peer_info.as_ref().map(|p| p.peer_addr.clone()),
             selected_transport: peer_info.as_ref().map(|p| p.transport.clone()),
             selected_pair_types: peer_info.as_ref().map(|p| p.pair_types.clone()),

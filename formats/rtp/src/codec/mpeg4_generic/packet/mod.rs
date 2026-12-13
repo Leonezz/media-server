@@ -32,7 +32,7 @@ impl TryFrom<(RtpTrivialPacket, &RtpMpeg4Fmtp)> for RtpMpeg4GenericPacket {
 
     fn try_from(value: (RtpTrivialPacket, &RtpMpeg4Fmtp)) -> Result<Self, Self::Error> {
         let (rtp_trivial_packet, params) = value;
-        Self::decode_with_from_bytes(
+        Self::decode_with_exact(
             rtp_trivial_packet.payload,
             (params, &rtp_trivial_packet.header),
         )

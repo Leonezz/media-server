@@ -161,6 +161,19 @@ impl RtpTrackEngine {
         self.outbound_rtx.take().map(|state| state.rtx_ssrc)
     }
 
+    pub fn confirm_retransmission(&mut self, now: Instant, packet: &RtpTrivialPacket) {
+        self.record_retransmitted(1);
+        if self
+            .outbound_rtx
+            .as_ref()
+            .is_some_and(|rtx| rtx.rtx_ssrc == packet.header.ssrc)
+        {
+            self.record_outbound_rtx(packet.encoded_len() as u64, now);
+        } else {
+            self.record_sent_packet(packet, now);
+        }
+    }
+
     pub(crate) fn record_retransmitted(&mut self, count: u64) {
         self.retransmitted_pkts = self.retransmitted_pkts.saturating_add(count);
     }
@@ -241,6 +254,32 @@ impl RtpTrackEngine {
         self.rtcp_context.poll_timeout()
     }
 
+    pub fn prepare_report(
+        &mut self,
+        now: Instant,
+        jitter: f64,
+        extra: Vec<RtcpPacket>,
+    ) -> RtpSessionResult<crate::rtcp_context::PreparedReport> {
+        self.rtcp_context.prepare_report(now, jitter, extra)
+    }
+    pub fn finish_report(
+        &mut self,
+        report: crate::rtcp_context::PreparedReport,
+        now: Instant,
+        sent: bool,
+    ) {
+        if sent
+            && report
+                .packet
+                .packets()
+                .iter()
+                .any(|p| matches!(p, RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(_))))
+        {
+            self.record_pli();
+        }
+        self.rtcp_context.finish_report(report, now, sent);
+    }
+
     /// Poll for a due periodic RTCP compound packet (`SR` if this track has sent RTP, otherwise `RR`).
     ///
     /// Note that this fires deterministically based on [`Self::poll_timeout`] even if the remote
@@ -259,7 +298,7 @@ impl RtpTrackEngine {
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<RtpTrivialPacket> {
-        let packet = RtpTrivialPacket::decode_from_slice(data)?;
+        let packet = RtpTrivialPacket::decode_exact(data)?;
         self.on_inbound_rtp_packet(now, &packet);
         Ok(packet)
     }
@@ -275,7 +314,7 @@ impl RtpTrackEngine {
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<(RtcpCompoundPacket, Vec<RtpFeedbackEvent>)> {
-        let compound = RtcpCompoundPacket::decode_from_slice(data)?;
+        let compound = RtcpCompoundPacket::decode_exact(data)?;
         let events = self.on_inbound_rtcp_compound(now, &compound);
         Ok((compound, events))
     }
@@ -449,7 +488,7 @@ impl RtpTrackEngine {
             codec: self.codec.clone(),
             clock_rate: self.rtcp_context.clockrate(),
             packets_tx: self_p.map_or(0, |p| p.rtp_packets_sent()),
-            bytes_tx: self_p.map_or(rate.total, |p| p.rtp_bytes_sent()),
+            bytes_tx: rate.total,
             bitrate_kbps: rate.kbps(),
             history_buffered_pkts: self.history.buffered_count(),
             sr_tx_count: self.rtcp_context.sr_tx_count,

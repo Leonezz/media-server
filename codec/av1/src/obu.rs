@@ -12,7 +12,7 @@ use crate::errors::{Av1CodecError, Av1CodecResult};
 /// Read an AV1 §4.10.5 `leb128()` unsigned integer, enforcing the normative `<= u32::MAX` conformance limit.
 #[inline]
 pub fn read_av1_leb128<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Av1CodecResult<u32> {
-    let raw = reader.read_uleb128()?;
+    let raw = reader.read_uleb128_bounded(8)?;
     u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))
 }
 
@@ -457,7 +457,7 @@ impl WireInspect for Av1Obu {
         let f = &Self::F;
         let header = c.scope(f.header, Av1ObuHeader::decode_wire)?;
         let (payload_start, payload) = if header.has_size_field {
-            let raw = c.uleb128(f.obu_size)?;
+            let raw = c.uleb128_bounded(f.obu_size, 8)?;
             let size = u32::try_from(raw).map_err(|_| Av1CodecError::InvalidObuSizeOverflow(raw))?
                 as usize;
             if c.remaining() < size {

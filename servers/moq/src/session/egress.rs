@@ -1,6 +1,6 @@
 //! One StreamCenter subscription feeds the cache and every active track alias.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use moq_adapter::egress::{
     MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject,
@@ -25,6 +25,7 @@ use crate::obs::{MoqSessionObs, MoqTrackSnapshot};
 struct SubscriberTrack {
     request_id: RequestId,
     kind: MoqStandardTrackKind,
+    filter: SubscriptionFilter,
     alias: TrackAlias,
     order: GroupOrder,
     groups: u64,
@@ -33,7 +34,25 @@ struct SubscriberTrack {
 }
 
 impl SubscriberTrack {
+    fn permits(&self, first: Location, last: Location) -> bool {
+        first <= last
+            && match self.filter {
+                SubscriptionFilter::AbsoluteStart { start } => first >= start,
+                SubscriptionFilter::AbsoluteRange { start, end_group } => {
+                    first >= start && last.group <= end_group
+                }
+                SubscriptionFilter::LatestObject | SubscriptionFilter::NextGroupStart => true,
+            }
+    }
+
     fn send(&mut self, moqt: &mut MoqtSessionEngine, obj: &PackagedMoqObject) {
+        let location = Location {
+            group: obj.group_id,
+            object: obj.object_id,
+        };
+        if !self.permits(location, location) {
+            return;
+        }
         self.groups += u64::from(obj.object_id.0 == 0);
         self.objects += 1;
         self.bytes += obj.payload.len() as u64;
@@ -49,7 +68,7 @@ pub(super) struct Egress {
 }
 
 impl Egress {
-    pub(super) async fn new(
+    pub(super) fn new(
         subscription: Subscription,
         moqt: &mut MoqtSessionEngine,
         grant: Grant,
@@ -61,22 +80,8 @@ impl Egress {
             tracks: Vec::new(),
         };
         out.dispatch_pending(moqt, None)?;
-        // A new publication may have announced its tracks before sending its first frame.
-        if out
-            .packager
-            .largest_location(MoqStandardTrackKind::Video)
-            .is_none()
-            && out
-                .packager
-                .largest_location(MoqStandardTrackKind::Audio)
-                .is_none()
-            && let Ok(first) =
-                tokio::time::timeout(Duration::from_millis(60), out.subscription.recv()).await
-            && let Some(first) = first?
-        {
-            out.dispatch_frame(moqt, None, first);
-            out.dispatch_pending(moqt, None)?;
-        }
+        // An empty snapshot is valid. The session loop will receive the first
+        // frame without delaying QUIC timers or unrelated request streams.
         Ok(out)
     }
 
@@ -94,6 +99,7 @@ impl Egress {
         let mut track = SubscriberTrack {
             request_id: request.request_id,
             kind,
+            filter: request.filter(),
             alias,
             order: request.group_order(),
             groups: 0,
@@ -122,6 +128,14 @@ impl Egress {
         if let Err(error) = self.subscription.request_keyframe() {
             tracing::debug!(%error, "MoQ keyframe request was not delivered");
         }
+    }
+
+    pub(super) fn permits_join(&self, id: RequestId, first: Location, last: Location) -> bool {
+        !self.grant.is_expired()
+            && self
+                .tracks
+                .iter()
+                .any(|t| t.request_id == id && t.permits(first, last))
     }
 
     pub(super) fn joining_range(
@@ -172,7 +186,7 @@ impl Egress {
         moqt: &mut MoqtSessionEngine,
         obs: Option<&MoqSessionObs>,
     ) -> StreamCenterResult<()> {
-        for _ in 0..self.subscription.len() {
+        for _ in 0..self.subscription.len().min(64) {
             let Some(frame) = self.next_pending()? else {
                 break;
             };
@@ -187,37 +201,13 @@ impl Egress {
         obs: Option<&MoqSessionObs>,
         first: MediaFrame,
     ) -> StreamCenterResult<()> {
-        const MAX_NORMAL_BATCH: usize = 32;
-        const LAG_FAST_FORWARD_THRESHOLD: usize = 180;
-
-        let mut batch = Vec::with_capacity(MAX_NORMAL_BATCH);
-        batch.push(first);
-        let pending = self.subscription.len();
-        let drain_limit = if pending > LAG_FAST_FORWARD_THRESHOLD {
-            pending.min(2048)
-        } else {
-            pending.min(MAX_NORMAL_BATCH - 1)
-        };
-        for _ in 0..drain_limit {
+        self.dispatch_frame(moqt, obs, first);
+        // Signaling gets a turn after every bounded batch. The shared
+        // packager also feeds independent audio aliases and historical FETCH.
+        for _ in 0..self.subscription.len().min(31) {
             let Some(frame) = self.next_pending()? else {
                 break;
             };
-            batch.push(frame);
-        }
-        if pending > LAG_FAST_FORWARD_THRESHOLD {
-            if let Some(last_keyframe) = batch.iter().rposition(MediaFrame::is_video_key_frame) {
-                let mut index = 0;
-                batch.retain(|frame| {
-                    let keep =
-                        index >= last_keyframe || frame.is_sequence_header() || frame.is_metadata();
-                    index += 1;
-                    keep
-                });
-            } else if pending > LAG_FAST_FORWARD_THRESHOLD * 2 {
-                self.request_keyframe();
-            }
-        }
-        for frame in batch {
             self.dispatch_frame(moqt, obs, frame);
         }
         Ok(())
@@ -256,7 +246,7 @@ impl Egress {
                     if bytes > 0
                         && let Some(obs) = obs
                     {
-                        obs.on_media_bytes(Instant::now(), bytes, frame.ingested_at());
+                        obs.on_media_sent(Instant::now(), bytes, frame.ingested_at());
                     }
                 }
             }

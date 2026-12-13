@@ -2,23 +2,21 @@
 
 use std::{
     net::SocketAddr,
-    pin::Pin,
-    task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use client_utils::{
-    sink::{ClientControl, MediaSink},
-    tap::{NoopTap, TapEvent, TapHandshakeEvent, WireTap},
-    tls::{ClientTlsConfig, RustlsClientStream},
+    dial::{ConnectedStream, Dialer, TransportStream, write_step},
+    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink},
+    tap::{NoopTap, WireTap},
+    tls::ClientTlsConfig,
 };
 use media_core::MediaFrame;
 use rand::RngCore;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::TcpStream,
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
-    time::{sleep_until, timeout},
+    time::sleep_until,
 };
 
 use crate::{
@@ -33,6 +31,7 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct RtmpClientConfig {
+    pub session: client_utils::sink::SessionOptions,
     pub connect_timeout: Duration,
     pub play_buffer_length_ms: u32,
     pub publishing_type: String,
@@ -44,6 +43,7 @@ pub struct RtmpClientConfig {
 impl Default for RtmpClientConfig {
     fn default() -> Self {
         Self {
+            session: Default::default(),
             connect_timeout: Duration::from_secs(10),
             play_buffer_length_ms: 1_000,
             publishing_type: "live".to_owned(),
@@ -66,96 +66,6 @@ pub struct RtmpSessionReport {
     pub total_rx_bytes: u64,
     pub total_tx_bytes: u64,
     pub reconnect_tc_url: Option<crate::url::ReconnectTarget>,
-}
-
-enum RtmpTransportStream {
-    Plain(TcpStream),
-    Tls(Box<RustlsClientStream<TcpStream>>),
-}
-
-impl RtmpTransportStream {
-    async fn dial<T: WireTap>(
-        target: &RtmpTargetUrl,
-        tls_cfg: &ClientTlsConfig,
-        connect_timeout: Duration,
-        tap: &mut T,
-    ) -> RtmpClientResult<(Self, SocketAddr, SocketAddr)> {
-        let t0 = Instant::now();
-        let tcp = timeout(
-            connect_timeout,
-            TcpStream::connect((target.host.as_str(), target.port)),
-        )
-        .await
-        .map_err(|_| RtmpClientError::ReadIdleTimeout(connect_timeout))??;
-        let _ = tcp.set_nodelay(true);
-        let local_addr = tcp.local_addr()?;
-        let peer_addr = tcp.peer_addr()?;
-        let connect_dur = t0.elapsed();
-
-        if T::ENABLED {
-            tap.on_event(
-                Instant::now(),
-                TapEvent::Handshake(TapHandshakeEvent::TcpConnected {
-                    local_addr,
-                    peer_addr,
-                    duration: connect_dur,
-                }),
-            );
-        }
-
-        if target.is_tls {
-            let rustls_cfg = tls_cfg.build_rustls_config();
-            let tls = timeout(
-                connect_timeout,
-                RustlsClientStream::connect_with_tap(tcp, &target.host, rustls_cfg, tap),
-            )
-            .await
-            .map_err(|_| RtmpClientError::ReadIdleTimeout(connect_timeout))??;
-            Ok((Self::Tls(Box::new(tls)), local_addr, peer_addr))
-        } else {
-            Ok((Self::Plain(tcp), local_addr, peer_addr))
-        }
-    }
-}
-
-impl AsyncRead for RtmpTransportStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for RtmpTransportStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-        }
-    }
 }
 
 pub struct RtmpClient<T: WireTap = NoopTap> {
@@ -192,7 +102,7 @@ impl<T: WireTap> RtmpClient<T> {
     }
 
     /// Pull (`play`) a live RTMP / RTMPS stream into `sink` without a control channel.
-    pub async fn pull_into_sink<S: MediaSink>(
+    pub async fn pull_into_sink<S: FrameSink>(
         self,
         raw_url: &str,
         sink: &mut S,
@@ -201,7 +111,7 @@ impl<T: WireTap> RtmpClient<T> {
     }
 
     /// Pull (`play`) a live RTMP / RTMPS stream into `sink`.
-    pub async fn pull<S: MediaSink>(
+    pub async fn pull<S: FrameSink>(
         self,
         raw_url: &str,
         sink: &mut S,
@@ -211,19 +121,29 @@ impl<T: WireTap> RtmpClient<T> {
         self.pull_target(target, sink, control_rx).await
     }
 
-    pub async fn pull_target<S: MediaSink>(
+    pub async fn pull_target<S: FrameSink>(
         mut self,
         target: RtmpTargetUrl,
         sink: &mut S,
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtmpClientResult<RtmpSessionReport> {
-        let (mut transport, local_addr, peer_addr) = RtmpTransportStream::dial(
-            &target,
-            &self.config.tls,
-            self.config.connect_timeout,
-            &mut self.tap,
-        )
-        .await?;
+        let session = &self.config.session;
+        let ConnectedStream {
+            stream,
+            local_addr,
+            peer_addr,
+        } = session
+            .setup(
+                &mut control_rx,
+                Dialer::new(
+                    self.config.connect_timeout,
+                    target.is_tls.then_some(&self.config.tls),
+                )
+                .connect(&target.host, target.port, &mut self.tap),
+            )
+            .await?;
+        let (mut reader, mut transport) = tokio::io::split(stream);
+        let mut flush_pending = false;
 
         let (c1_entropy, c2_entropy) = generate_handshake_entropy();
         let mut engine = RtmpClientEngine::new(
@@ -239,6 +159,8 @@ impl<T: WireTap> RtmpClient<T> {
         let mut active_stream_id = None;
         let mut reconnect_tc_url = None;
         let mut rx_scratch = vec![0u8; 16 * 1024];
+        let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
+        let mut drain = true;
 
         // Kick off initial C0+C1 generation before entering the select loop.
         let _ = engine.step(
@@ -248,17 +170,34 @@ impl<T: WireTap> RtmpClient<T> {
             &c2_entropy,
             &mut self.tap,
         )?;
-        flush_outbound(&mut engine, &mut transport).await?;
 
         loop {
             let deadline = engine.poll_timeout();
             tokio::select! {
-                biased;
+                _=session.cancellation.cancelled()=> {
+                    engine.initiate_close(Instant::now(),&mut self.tap)?;
+                    let _=finish(&mut engine,&mut transport).await;
+                    drain=false;
+                    break;
+                }
                 maybe_ctrl = recv_control(&mut control_rx) => {
                     if let Some(ClientControl::Stop) = maybe_ctrl {
                         engine.initiate_close(Instant::now(), &mut self.tap)?;
-                        let _ = flush_outbound(&mut engine, &mut transport).await;
-                        let _ = transport.shutdown().await;
+                        let _=finish(&mut engine,&mut transport).await;
+                    drain=false;
+                        break;
+                    }
+                }
+                result=write_step(&mut transport,engine.out_buf()),if engine.has_pending_outbound()||flush_pending=>{
+                    let written=result?;
+                    flush_pending=written.is_some();
+                    if let Some(n)=written{engine.on_outbound_written(Instant::now(),n);}
+                }
+                result=delivery.progress()=>{
+                    if result?==DeliveryProgress::ConsumerClosed {
+                        engine.initiate_close(Instant::now(),&mut self.tap)?;
+                        let _=finish(&mut engine,&mut transport).await;
+                        drain=false;
                         break;
                     }
                 }
@@ -274,7 +213,7 @@ impl<T: WireTap> RtmpClient<T> {
                         });
                     }
                 }
-                read_res = transport.read(&mut rx_scratch) => {
+                read_res = reader.read(&mut rx_scratch) => {
                     let n = read_res?;
                     if n == 0 {
                         if !engine.is_playing() {
@@ -300,7 +239,7 @@ impl<T: WireTap> RtmpClient<T> {
                                 active_stream_id = Some(stream_id);
                             }
                             RtmpClientEvent::MediaFrame(item) => {
-                                sink.send_frame(item).await?;
+                                delivery.offer(item)?;
                             }
                             RtmpClientEvent::ReconnectRequested { tc_url } => {
                                 reconnect_tc_url = tc_url;
@@ -312,7 +251,6 @@ impl<T: WireTap> RtmpClient<T> {
                             | RtmpClientEvent::PublishStarted { .. } => {}
                         }
                     }
-                    flush_outbound(&mut engine, &mut transport).await?;
                     if stream_ended || engine.phase() == RtmpClientPhase::Closed {
                         break;
                     }
@@ -320,6 +258,17 @@ impl<T: WireTap> RtmpClient<T> {
             }
         }
 
+        if drain {
+            let finish_media = delivery.drain(false);
+            tokio::pin!(finish_media);
+            loop {
+                tokio::select! {
+                    _=session.cancellation.cancelled()=>break,
+                    ctrl=recv_control(&mut control_rx)=>if ctrl==Some(ClientControl::Stop){break},
+                    result=&mut finish_media=>{result?;break}
+                }
+            }
+        }
         Ok(RtmpSessionReport {
             is_tls: engine.target().is_tls,
             local_addr,
@@ -351,13 +300,23 @@ impl<T: WireTap> RtmpClient<T> {
         frames_rx: &mut mpsc::Receiver<MediaFrame>,
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtmpClientResult<RtmpSessionReport> {
-        let (mut transport, local_addr, peer_addr) = RtmpTransportStream::dial(
-            &target,
-            &self.config.tls,
-            self.config.connect_timeout,
-            &mut self.tap,
-        )
-        .await?;
+        let session = &self.config.session;
+        let ConnectedStream {
+            stream,
+            local_addr,
+            peer_addr,
+        } = session
+            .setup(
+                &mut control_rx,
+                Dialer::new(
+                    self.config.connect_timeout,
+                    target.is_tls.then_some(&self.config.tls),
+                )
+                .connect(&target.host, target.port, &mut self.tap),
+            )
+            .await?;
+        let (mut reader, mut transport) = tokio::io::split(stream);
+        let mut flush_pending = false;
 
         let (c1_entropy, c2_entropy) = generate_handshake_entropy();
         let mut engine = RtmpClientEngine::new(
@@ -382,20 +341,27 @@ impl<T: WireTap> RtmpClient<T> {
             &c2_entropy,
             &mut self.tap,
         )?;
-        flush_outbound(&mut engine, &mut transport).await?;
 
         loop {
             let deadline = engine.poll_timeout();
-            let can_publish_frames = engine.is_publishing();
+            let can_publish_frames = engine.is_publishing() && engine.out_buf().len() < 512 * 1024;
             tokio::select! {
-                biased;
+                _=session.cancellation.cancelled()=> {
+                    engine.initiate_close(Instant::now(),&mut self.tap)?;
+                    let _=finish(&mut engine,&mut transport).await;
+                    break;
+                }
                 maybe_ctrl = recv_control(&mut control_rx) => {
                     if let Some(ClientControl::Stop) = maybe_ctrl {
                         engine.initiate_close(Instant::now(), &mut self.tap)?;
-                        let _ = flush_outbound(&mut engine, &mut transport).await;
-                        let _ = transport.shutdown().await;
+                        let _=finish(&mut engine,&mut transport).await;
                         break;
                     }
+                }
+                result=write_step(&mut transport,engine.out_buf()),if engine.has_pending_outbound()||flush_pending=>{
+                    let written=result?;
+                    flush_pending=written.is_some();
+                    if let Some(n)=written{engine.on_outbound_written(Instant::now(),n);}
                 }
                 _ = wait_deadline(deadline) => {
                     if let Some(kind) = engine.handle_timeout(Instant::now()) {
@@ -409,7 +375,7 @@ impl<T: WireTap> RtmpClient<T> {
                         });
                     }
                 }
-                read_res = transport.read(&mut rx_scratch) => {
+                read_res = reader.read(&mut rx_scratch) => {
                     let n = read_res?;
                     if n == 0 {
                         if !engine.is_publishing() {
@@ -439,19 +405,16 @@ impl<T: WireTap> RtmpClient<T> {
                             _ => {}
                         }
                     }
-                    flush_outbound(&mut engine, &mut transport).await?;
                 }
                 maybe_frame = frames_rx.recv(), if can_publish_frames => {
                     match maybe_frame {
                         Some(frame) => {
                             engine.push_media_frame(Instant::now(), &frame, &mut self.tap)?;
-                            flush_outbound(&mut engine, &mut transport).await?;
-                        }
+                                }
                         None => {
                             // Upstream media source finished cleanly -> send FCUnpublish + deleteStream
                             engine.initiate_close(Instant::now(), &mut self.tap)?;
-                            flush_outbound(&mut engine, &mut transport).await?;
-                            transport.shutdown().await?;
+                            session.until_cancelled(finish(&mut engine,&mut transport)).await?;
                             break;
                         }
                     }
@@ -474,19 +437,25 @@ impl<T: WireTap> RtmpClient<T> {
     }
 }
 
-async fn flush_outbound(
+async fn finish(
     engine: &mut RtmpClientEngine,
-    transport: &mut RtmpTransportStream,
+    transport: &mut tokio::io::WriteHalf<TransportStream>,
 ) -> RtmpClientResult<()> {
-    while engine.has_pending_outbound() {
-        let written = transport.write(engine.out_buf()).await?;
-        if written == 0 {
-            return Err(RtmpClientError::UnexpectedEof("socket write returned 0"));
+    let limit = Duration::from_secs(2);
+    tokio::time::timeout(limit, async {
+        while engine.has_pending_outbound() {
+            let written = transport.write(engine.out_buf()).await?;
+            if written == 0 {
+                return Err(RtmpClientError::UnexpectedEof("socket write returned 0"));
+            }
+            engine.on_outbound_written(Instant::now(), written);
         }
-        engine.on_outbound_written(Instant::now(), written);
-    }
-    transport.flush().await?;
-    Ok(())
+        transport.flush().await?;
+        transport.shutdown().await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| RtmpClientError::WriteStallTimeout(limit))?
 }
 
 fn generate_handshake_entropy() -> ([u8; 1528], [u8; 1528]) {

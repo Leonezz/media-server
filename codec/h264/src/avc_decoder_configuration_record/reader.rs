@@ -1,5 +1,8 @@
 use tokio_util::bytes::Buf;
-use wire_codec::{BitCursor, ByteCursor, ByteReader, StructSchema, WireDecode, WireInspect};
+use wire_codec::{
+    BitCursor, BitRead, ByteCursor, ByteReader, RbspBitReader, StructSchema, WireDecode,
+    WireInspect,
+};
 
 use crate::{
     errors::H264CodecError,
@@ -43,7 +46,7 @@ impl WireInspect for SpsExtRelated {
             let entry = c.scope_indexed(f.sequence_parameter_set_ext, u32::from(idx), |ec| {
                 let len = ec.u16_be(f.nalu_length)?;
                 let nalu_bytes = ec.bytes(f.nalu_bytes, len as usize)?;
-                let nalu = NalUnit::decode_from_bytes(nalu_bytes)?;
+                let nalu = NalUnit::decode_exact(nalu_bytes)?;
                 SpsExt::try_from(&nalu)
             })?;
             sequence_parameter_set_ext.push(entry);
@@ -117,17 +120,22 @@ impl WireInspect for AvcDecoderConfigurationRecord {
             sequence_parameter_sets.push(entry);
         }
 
-        let chroma = sequence_parameter_sets
-            .first()
-            .and_then(|s| s.parameter_set.get_chroma_format_idc())
-            .unwrap_or(ChromaFormatIdc::Chroma420);
-
         let num_of_picture_parameter_sets = c.u8(f.num_of_picture_parameter_sets)?;
         let mut picture_parameter_sets = Vec::with_capacity(num_of_picture_parameter_sets as usize);
         for idx in 0..num_of_picture_parameter_sets {
             let entry = c.scope_indexed(f.picture_parameter_sets, u32::from(idx), |ec| {
                 let len = ec.u16_be(f.nalu_length)?;
                 let nalu = ec.sub_bytes(f.nalu_bytes, len as usize, NalUnit::decode_wire)?;
+                // PPS scaling matrices depend on the referenced SPS, which
+                // need not be the first record in avcC.
+                let mut prefix = RbspBitReader::new(&nalu.body);
+                let _pps_id = prefix.read_ue()?;
+                let sps_id = prefix.read_ue()?;
+                let chroma = sequence_parameter_sets
+                    .iter()
+                    .find(|s| u64::from(s.parameter_set.seq_parameter_set_id) == sps_id)
+                    .and_then(|s| s.parameter_set.get_chroma_format_idc())
+                    .unwrap_or(ChromaFormatIdc::Chroma420);
                 let pps = Pps::try_from((chroma, &nalu))?;
                 Ok::<_, H264CodecError>(ParameterSetInAvcDecoderConfigurationRecord {
                     sequence_parameter_set_length: len,

@@ -1,5 +1,7 @@
 use std::{collections::HashMap, fmt, time::SystemTime};
-use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
+#[cfg(any(test, feature = "test-support"))]
+use stream_types::PlaybackOptions;
+use stream_types::{EndpointInfo, PublicAttributes, StreamIdentifier};
 
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig},
@@ -8,7 +10,9 @@ use codec_common::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::stream_source::{PlayProtocol, PlayStat, PublishProtocol, SubscribeHandler};
+use crate::stream_source::PublishProtocol;
+#[cfg(any(test, feature = "test-support"))]
+use crate::stream_source::{PlayProtocol, PlayStat, SubscribeHandler};
 
 /// Optional MediaStream / Track / Simulcast identification metadata carried from an upstream
 /// publisher (such as WebRTC RFC 8830 `a=msid` and RFC 8851/8853 `a=rid` / `a=simulcast`).
@@ -41,12 +45,30 @@ pub struct LayerSelectionResult {
     pub switch_count: u64,
 }
 
+/// One consistent observation under the same lock as replay and live reads.
+#[derive(Debug, Clone, Copy)]
+pub struct DeliveryStats {
+    pub live_frames: usize,
+    pub replay_frames: usize,
+    pub retained_bytes: usize,
+    pub oldest_live_age: Option<std::time::Duration>,
+    pub recoveries: u64,
+    pub waiting_for_keyframe: bool,
+    pub last_sequence: u64,
+}
+
 mod negotiation;
 mod ownership;
 
 pub(crate) use negotiation::SubscribeCondition;
 pub use negotiation::{NegotiationSnapshot, RevisionPolicy};
 pub(crate) use ownership::Registration;
+mod ingress;
+mod lifetime;
+pub(crate) use ingress::{IngressFrame, IngressSender};
+pub use ingress::{PublicationPermit, ReserveError};
+pub use lifetime::ResourceLifetime;
+pub(crate) use lifetime::ResourceOwner;
 pub use ownership::{
     Publication, PublishError, PublishRequest, SubscribeRequest, Subscription, TryRecvError,
 };
@@ -84,6 +106,7 @@ pub struct PublicationKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrackRevision(pub u64);
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct SubscriberInfo {
     pub id: SubscriptionId,
@@ -94,6 +117,7 @@ pub struct SubscriberInfo {
     pub play_stat: PlayStat,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl From<&SubscribeHandler> for SubscriberInfo {
     fn from(value: &SubscribeHandler) -> Self {
         Self {
@@ -121,6 +145,8 @@ pub struct StreamDescription {
     pub audio_config: Option<AudioConfig>,
     pub has_audio: bool,
     pub publish_start_time: SystemTime,
+    pub subscriber_count: usize,
+    #[cfg(any(test, feature = "test-support"))]
     pub subscribers: HashMap<SubscriptionId, SubscriberInfo>,
 }
 

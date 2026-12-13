@@ -26,8 +26,8 @@ use moq_proto::moqt_engine::{
 };
 use quinn_proto::{Dir, Side, StreamId};
 use server_utils::auth::{
-    Action as AuthAction, AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthProtocol,
-    AuthRequest, Grant, SharedAuthMiddleware, noop_auth_middleware,
+    AccessPolicy, Action as AuthAction, AdmissionService, Approval, AuthCredential, AuthError,
+    AuthFuture, AuthProtocol, AuthRequest, Authenticator, Decision, Identity, PolicyInput,
 };
 use stream_center::{
     events::PublishRequest as CenterPublish,
@@ -49,10 +49,14 @@ struct Session {
 
 impl Session {
     async fn new() -> Self {
-        Self::with_auth(noop_auth_middleware(), vec![]).await
+        Self::with_auth(
+            server_utils::auth::AdmissionService::local_development(),
+            vec![],
+        )
+        .await
     }
 
-    async fn with_auth(auth: SharedAuthMiddleware, options: Vec<SetupOption>) -> Self {
+    async fn with_auth(auth: AdmissionService, options: Vec<SetupOption>) -> Self {
         let mut center = StreamCenter::new();
         let handle = center.handle();
         tokio::spawn(async move { center.run().await.unwrap() });
@@ -104,7 +108,7 @@ impl Session {
         let Action::WriteStream { bytes, fin, .. } = actions.remove(pos) else {
             unreachable!()
         };
-        let reply = Message::decode_from_bytes(bytes).unwrap();
+        let reply = Message::decode_exact(bytes).unwrap();
         assert_eq!(reply.request_id(), request_id);
         if matches!(reply, Message::RequestError(_)) {
             assert!(fin);
@@ -406,20 +410,12 @@ async fn aliases_and_fetch_share_the_original_publication_after_one_alias_is_can
 #[derive(Debug)]
 struct RequireNativeToken;
 
-impl AuthMiddleware for RequireNativeToken {
+impl Authenticator for RequireNativeToken {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
             assert_eq!(request.meta.protocol, AuthProtocol::Moq);
             assert!(request.meta.session_id.is_some());
             assert_eq!(request.meta.peer_addr.unwrap().port(), 55000);
-            match request.action {
-                AuthAction::Play(play) => {
-                    assert_eq!(play.stream.stream_name, "a");
-                    assert_eq!(play.options.replay(), stream_types::ReplayPolicy::from(1));
-                }
-                AuthAction::Publish(publish) => assert_eq!(publish.stream.stream_name, "a"),
-                _ => panic!("unexpected action"),
-            }
             let subject = match request.credential {
                 AuthCredential::Moq {
                     token_type: 7,
@@ -432,10 +428,7 @@ impl AuthMiddleware for RequireNativeToken {
                 AuthCredential::None => return Err(AuthError::unauthorized("PRIVATE")),
                 _ => panic!("unexpected credential"),
             };
-            Ok(Grant {
-                subject: Some(subject.to_owned()),
-                ..Default::default()
-            })
+            Ok(Identity::authenticated("test", subject))
         })
     }
 }
@@ -473,7 +466,7 @@ async fn rejected(session: &mut Session, message: Message, code: RequestErrorCod
 #[tokio::test]
 async fn setup_does_not_grant_media_or_supply_a_fallback_target() {
     let mut session = Session::with_auth(
-        Arc::new(RequireNativeToken),
+        AdmissionService::new(Arc::new(RequireNativeToken), Arc::new(RequireNativeToken)),
         vec![
             SetupOption::Path("/moq/live/other?token=PRIVATE".into()),
             SetupOption::AuthorizationToken(register(1)),
@@ -531,7 +524,11 @@ async fn setup_does_not_grant_media_or_supply_a_fallback_target() {
 
 #[tokio::test]
 async fn shared_playback_and_joining_fetch_reauthorize_the_active_subscription() {
-    let mut session = Session::with_auth(Arc::new(RequireNativeToken), vec![]).await;
+    let mut session = Session::with_auth(
+        AdmissionService::new(Arc::new(RequireNativeToken), Arc::new(RequireNativeToken)),
+        vec![],
+    )
+    .await;
     assert!(matches!(
         session
             .request(authenticated(announce(0, "a"), register(1)))
@@ -627,7 +624,11 @@ async fn shared_playback_and_joining_fetch_reauthorize_the_active_subscription()
 
 #[tokio::test]
 async fn rejected_target_registration_cannot_cross_streams_or_be_deleted_elsewhere() {
-    let mut session = Session::new().await;
+    let mut session = Session::with_auth(
+        AdmissionService::authenticated(Arc::new(RequireNativeToken)),
+        vec![],
+    )
+    .await;
     rejected(
         &mut session,
         authenticated(fetch(0, "missing"), register(9)),
@@ -655,4 +656,122 @@ async fn rejected_target_registration_cannot_cross_streams_or_be_deleted_elsewhe
     .await;
     let repeated = authenticated(authenticated(announce(8, "a"), register(2)), register(3));
     rejected(&mut session, repeated, RequestErrorCode::MalformedAuthToken).await;
+}
+
+impl AccessPolicy for RequireNativeToken {
+    fn evaluate(
+        &self,
+        request: PolicyInput<'_>,
+    ) -> Result<Decision, server_utils::auth::AuthError> {
+        match request.action {
+            AuthAction::Play(play) => {
+                assert_eq!(play.stream.stream_name, "a");
+                assert_eq!(play.options.replay(), stream_types::ReplayPolicy::from(1));
+            }
+            AuthAction::Publish(publish) => assert_eq!(publish.stream.stream_name, "a"),
+            _ => panic!("unexpected action"),
+        }
+        Ok(Decision::Allow(Approval {
+            attributes: Default::default(),
+            ..Default::default()
+        }))
+    }
+}
+
+#[tokio::test]
+async fn cancelled_authorization_cannot_publish_even_if_the_decision_is_ready() {
+    for finish_first in [true, false] {
+        let mut session = Session::new().await;
+        let mut pending = super::binding::Admissions::default();
+        let sid = StreamId::new(Side::Client, Dir::Bi, 1);
+        session.engine.handle_bi_stream_data(
+            sid,
+            &announce(0, "cancel").encode_to_bytes().unwrap(),
+            false,
+        );
+        for event in session.engine.poll().events {
+            pending.dispatch(
+                &mut session.bindings,
+                &mut session.engine,
+                Instant::now(),
+                event,
+            );
+        }
+        assert_eq!(pending.tasks.len(), 1);
+        let decision = if finish_first {
+            pending.tasks.join_next().await
+        } else {
+            None
+        };
+        session.engine.handle_bi_stream_data(sid, &[], true);
+        for event in session.engine.poll().events {
+            pending.dispatch(
+                &mut session.bindings,
+                &mut session.engine,
+                Instant::now(),
+                event,
+            );
+        }
+        let result = if let Some(decision) = decision {
+            decision
+        } else {
+            pending.tasks.join_next().await.unwrap()
+        };
+        pending.complete(&mut session.bindings, &mut session.engine, result);
+        assert!(!session.engine.peer_request_active(RequestId(0)));
+        assert!(session.bindings.ingest().is_none());
+        assert!(
+            session
+                .center
+                .describe(&StreamIdentifier::new("live".to_owned(), "cancel".to_owned()).unwrap())
+                .await
+                .is_err()
+        );
+        session.bindings.close().await;
+    }
+}
+
+#[tokio::test]
+async fn fin_while_center_result_is_waiting_releases_the_unclaimed_publication() {
+    let mut session = Session::new().await;
+    let mut pending = super::binding::Admissions::default();
+    let sid = StreamId::new(Side::Client, Dir::Bi, 1);
+    session.engine.handle_bi_stream_data(
+        sid,
+        &announce(0, "cancel").encode_to_bytes().unwrap(),
+        false,
+    );
+    for event in session.engine.poll().events {
+        pending.dispatch(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            event,
+        );
+    }
+    let decision = pending.next().await;
+    pending.complete(&mut session.bindings, &mut session.engine, decision);
+    assert_eq!(pending.tasks.len(), 1);
+    let ready = pending.next().await;
+    let stream = StreamIdentifier::new("live".into(), "cancel".into()).unwrap();
+    assert!(session.center.describe(&stream).await.is_ok());
+    session.engine.handle_bi_stream_data(sid, &[], true);
+    for event in session.engine.poll().events {
+        pending.dispatch(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            event,
+        );
+    }
+    pending.complete(&mut session.bindings, &mut session.engine, ready);
+    assert!(session.bindings.ingest().is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while session.center.describe(&stream).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    session.bindings.close().await;
 }

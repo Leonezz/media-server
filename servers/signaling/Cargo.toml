@@ -1,0 +1,22 @@
+[package]
+name = "webrtc-signaling"
+description = "Bounded, typed WHIP and WHEP commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+server-utils = { workspace = true }
+stream-types = { workspace = true }
+bytes = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[features]
+test-support=[]

@@ -40,7 +40,7 @@ pub type ParsedHevcObjectPayload = (Vec<HevcNalUnit>, Option<(Vec<u8>, VideoConf
 
 /// Serialize an [`AvcDecoderConfigurationRecord`] into raw bytes and compute its `avc1.PPCCLL` codec identifier.
 pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264CatalogConfig> {
-    let record = if let Some(rec) = &cfg.avc_decoder_configuration_record {
+    let mut record = if let Some(rec) = &cfg.avc_decoder_configuration_record {
         rec.clone()
     } else if let (Some(sps), Some(pps)) = (&cfg.sps, &cfg.pps) {
         AvcDecoderConfigurationRecord::try_from((sps, pps))?
@@ -50,6 +50,12 @@ pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264
         ));
     };
 
+    if !matches!(record.length_size_minus_one, 0 | 1 | 3) {
+        return Err(MoqAdapterError::UnsupportedCodec(
+            "invalid source AVC NAL width".into(),
+        ));
+    }
+    record.length_size_minus_one = MOQ_NAL_WIDTH - 1;
     let raw = record.encode_to_vec()?;
 
     let codec = WebCodecsCodec::Avc1 {
@@ -111,11 +117,12 @@ pub fn build_video_msf_track(
             Ok((track, Some(Bytes::from(raw_avcc))))
         }
         VideoConfig::Hevc(hevc) => {
-            let hvcc = hevc.to_or_get_hvcc().ok_or_else(|| {
+            let mut hvcc = hevc.to_or_get_hvcc().ok_or_else(|| {
                 MoqAdapterError::UnsupportedCodec(
                     "HevcVideoConfig lacks both HevcDecoderConfigurationRecord and SPS".to_owned(),
                 )
             })?;
+            hvcc.length_size = codec_hevc::hvcc::HevcNaluLengthSize::FourBytes;
             let raw_hvcc = hvcc.encode_to_bytes()?;
             let sps_dims = hevc
                 .sps
@@ -304,13 +311,13 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
             let Some(raw) = track.decoded_init_data()? else {
                 return Ok(None);
             };
-            let hvcc = HevcDecoderConfigurationRecord::decode_from_slice(&raw)?;
+            let hvcc = HevcDecoderConfigurationRecord::decode_exact(&raw[..])?;
             Ok(Some(VideoConfig::from(hvcc)))
         }
         Some(WebCodecsCodec::Av01(params)) => {
             let mut av1_cfg = match track.decoded_init_data()? {
                 Some(raw) => {
-                    let av1c = Av1CodecConfigurationRecord::decode_from_slice(&raw)?;
+                    let av1c = Av1CodecConfigurationRecord::decode_exact(&raw[..])?;
                     Av1VideoConfig::from_av1c(av1c)
                 }
                 None => Av1VideoConfig::from_av1c(Av1CodecConfigurationRecord::from(*params)),
@@ -360,11 +367,11 @@ pub fn decode_inline_loc_video_config(
 ) -> MoqAdapterResult<VideoConfig> {
     match codec {
         WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => {
-            let hvcc = HevcDecoderConfigurationRecord::decode_from_slice(raw)?;
+            let hvcc = HevcDecoderConfigurationRecord::decode_exact(raw)?;
             Ok(VideoConfig::from(hvcc))
         }
         WebCodecsCodec::Av01(_) => {
-            let av1c = Av1CodecConfigurationRecord::decode_from_slice(raw)?;
+            let av1c = Av1CodecConfigurationRecord::decode_exact(raw)?;
             Ok(VideoConfig::from(av1c))
         }
         WebCodecsCodec::Vp8 => {
@@ -380,7 +387,7 @@ pub fn decode_inline_loc_video_config(
 }
 
 pub fn decode_avcc_video_config(raw: &[u8]) -> MoqAdapterResult<VideoConfig> {
-    let record = AvcDecoderConfigurationRecord::decode_from_slice(raw)?;
+    let record = AvcDecoderConfigurationRecord::decode_exact(raw)?;
     Ok(VideoConfig::from(record))
 }
 
@@ -394,7 +401,7 @@ pub fn decode_audio_config_from_track(
     match codec {
         WebCodecsCodec::Opus => {
             if let Some(raw) = track.decoded_init_data()? {
-                let head = OpusHead::decode_from_slice(&raw)?;
+                let head = OpusHead::decode_exact(&raw[..])?;
                 let cfg = AudioConfig::Opus(OpusConfig::from_opus_head(&head));
                 let fmt = cfg.audio_format()?;
                 return Ok(Some((fmt, cfg)));
@@ -437,50 +444,47 @@ pub fn decode_audio_config_from_track(
     }
 }
 
-/// Inspect whether `bytes` begins with an Annex-B start code (`00 00 01` or `00 00 00 01`).
-#[inline]
-pub fn looks_like_annexb(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0, 0, 0, 1]) || bytes.starts_with(&[0, 0, 1])
-}
+pub(crate) const MOQ_NAL_WIDTH: u8 = 4;
 
-/// Parse H.264 NAL units from either AVCC 4-byte length-prefixed or Annex-B start-code framing,
-/// and extract any in-band `(sps_bytes, pps_bytes, VideoConfig)` if both SPS and PPS are present.
-pub fn parse_h264_payload_auto(
-    payload: &[u8],
-    prefer_annexb: bool,
-) -> MoqAdapterResult<ParsedH264ObjectPayload> {
-    let payload_bytes = tokio_util::bytes::Bytes::copy_from_slice(payload);
-    let split_avcc4 = || {
-        let mut reader = wire_codec::ByteReader::from_bytes(payload_bytes.clone());
-        wire_codec::nalu::split_length_prefixed_nalus(&mut reader, 4)
-    };
-    let use_annexb = if prefer_annexb {
-        looks_like_annexb(payload)
-    } else {
-        looks_like_annexb(payload) && split_avcc4().is_err()
-    };
-
-    let raw_nalus = if use_annexb {
-        wire_codec::nalu::split_annexb_nalus(payload_bytes)
-    } else {
-        match split_avcc4() {
-            Ok(v) => v,
-            Err(_) if looks_like_annexb(payload) => {
-                wire_codec::nalu::split_annexb_nalus(payload_bytes)
-            }
-            Err(e) => return Err(MoqAdapterError::Wire(e)),
+/// A decoder record declares a length field. Absent a record, WebCodecs
+/// carries Annex B. The two framings can share exactly the same prefix.
+fn split_nalus(payload: Bytes, length: Option<u8>) -> MoqAdapterResult<Vec<Bytes>> {
+    let nalus = match length {
+        Some(len @ (1 | 2 | 4)) => {
+            let mut reader = wire_codec::ByteReader::from_bytes(payload);
+            wire_codec::nalu::split_length_prefixed_nalus(&mut reader, len)?
+        }
+        Some(_) => {
+            return Err(MoqAdapterError::UnsupportedCodec(
+                "invalid NAL width".into(),
+            ));
+        }
+        None if payload.starts_with(&[0, 0, 1]) || payload.starts_with(&[0, 0, 0, 1]) => {
+            wire_codec::nalu::split_annexb_nalus(payload)
+        }
+        None => {
+            return Err(MoqAdapterError::UnsupportedCodec(
+                "expected Annex B without a decoder record".into(),
+            ));
         }
     };
+    if nalus.is_empty() || nalus.iter().any(Bytes::is_empty) {
+        return Err(MoqAdapterError::UnsupportedCodec("empty NAL unit".into()));
+    }
+    Ok(nalus)
+}
 
+pub(crate) fn parse_h264_payload(
+    payload: Bytes,
+    length: Option<u8>,
+) -> MoqAdapterResult<ParsedH264ObjectPayload> {
+    let raw_nalus = split_nalus(payload, length)?;
     let mut nal_units = Vec::with_capacity(raw_nalus.len());
     let mut found_sps: Option<(NalUnit, Vec<u8>)> = None;
     let mut found_pps: Option<(NalUnit, Vec<u8>)> = None;
 
     for raw in raw_nalus {
-        if raw.is_empty() {
-            continue;
-        }
-        let nalu = NalUnit::decode_from_bytes(raw.clone())?;
+        let nalu = NalUnit::decode_exact(raw.clone())?;
         match nalu.header.nal_unit_type {
             NALUType::SPS => found_sps = Some((nalu.clone(), raw.to_vec())),
             NALUType::PPS => found_pps = Some((nalu.clone(), raw.to_vec())),
@@ -511,45 +515,18 @@ pub fn parse_h264_payload_auto(
     Ok((nal_units, extracted_cfg))
 }
 
-/// Parse HEVC NAL units from either `hvc1` 4-byte length-prefixed or `hev1` Annex-B start-code framing,
-/// and extract any in-band `(dedup_signature, VideoConfig)` when `SPS` and `PPS` are present.
-pub fn parse_hevc_payload_auto(
-    payload: &[u8],
-    prefer_annexb: bool,
+pub(crate) fn parse_hevc_payload(
+    payload: Bytes,
+    length: Option<u8>,
 ) -> MoqAdapterResult<ParsedHevcObjectPayload> {
-    let payload_bytes = tokio_util::bytes::Bytes::copy_from_slice(payload);
-    let split_hvcc4 = || {
-        let mut reader = wire_codec::ByteReader::from_bytes(payload_bytes.clone());
-        wire_codec::nalu::split_length_prefixed_nalus(&mut reader, 4)
-    };
-    let use_annexb = if prefer_annexb {
-        looks_like_annexb(payload)
-    } else {
-        looks_like_annexb(payload) && split_hvcc4().is_err()
-    };
-
-    let raw_nalus = if use_annexb {
-        wire_codec::nalu::split_annexb_nalus(payload_bytes)
-    } else {
-        match split_hvcc4() {
-            Ok(v) => v,
-            Err(_) if looks_like_annexb(payload) => {
-                wire_codec::nalu::split_annexb_nalus(payload_bytes)
-            }
-            Err(e) => return Err(MoqAdapterError::Wire(e)),
-        }
-    };
-
+    let raw_nalus = split_nalus(payload, length)?;
     let mut nal_units = Vec::with_capacity(raw_nalus.len());
     let mut found_vps: Option<Bytes> = None;
     let mut found_sps: Option<(HevcNalUnit, Bytes)> = None;
     let mut found_pps: Option<Bytes> = None;
 
     for raw in raw_nalus {
-        if raw.is_empty() {
-            continue;
-        }
-        let nalu = HevcNalUnit::decode_from_bytes(raw.clone())?;
+        let nalu = HevcNalUnit::decode_exact(raw.clone())?;
         match nalu.header.nal_unit_type {
             HevcNaluType::VpsNut => found_vps = Some(raw),
             HevcNaluType::SpsNut => found_sps = Some((nalu.clone(), raw)),

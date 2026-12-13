@@ -1,13 +1,13 @@
 //! Exercise sink cancellation with actual WHEP frames and a controlled per-frame gate.
+use ice_formats::IceMode;
 use std::time::Duration;
 
 use client_utils::{
-    errors::ClientUtilsResult,
-    sink::{ClientControl, MediaSink, SequencedMediaFrame},
+    errors::ClientUtilsError,
+    sink::{ClientControl, FrameSink, SequencedMediaFrame},
 };
 use codec_common::video::VideoCodecCommon;
 use media_core::MediaFrame;
-use server_utils::contracts::webrtc::IceMode;
 use tokio::{
     sync::{mpsc, oneshot},
     time::{interval, timeout},
@@ -23,24 +23,24 @@ struct Delivery {
     committed: oneshot::Receiver<()>,
 }
 
-struct GatedSink(mpsc::UnboundedSender<Delivery>);
-
-impl MediaSink for GatedSink {
-    async fn send_frame(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
-        let (resume, wait) = oneshot::channel();
-        let (commit, committed) = oneshot::channel();
-        self.0
-            .send(Delivery {
+fn gated_sink(tx: mpsc::UnboundedSender<Delivery>) -> impl FrameSink {
+    Box::pin(futures::sink::unfold(
+        tx,
+        |tx, item: SequencedMediaFrame| async move {
+            let (resume, wait) = oneshot::channel();
+            let (commit, committed) = oneshot::channel();
+            tx.send(Delivery {
                 seq: item.frame_seq,
                 video: matches!(item.frame, MediaFrame::Video { .. }),
                 resume,
                 committed,
             })
             .unwrap();
-        wait.await.expect("test dropped the release handle");
-        commit.send(()).unwrap();
-        Ok(())
-    }
+            wait.await.expect("test dropped the release handle");
+            commit.send(()).unwrap();
+            Ok::<_, ClientUtilsError>(tx)
+        },
+    ))
 }
 
 pub(super) async fn stop_during_delivery() {
@@ -56,7 +56,7 @@ pub(super) async fn stop_during_delivery() {
     let player = Player::start(
         WebRtcClient::default(),
         env.whep_url("live", "blocked_sink"),
-        GatedSink(started),
+        gated_sink(started),
         1,
         |client, url, sink, rx| Box::pin(client.pull_into_sink(url, sink, Some(rx))),
     );
@@ -119,4 +119,5 @@ pub(super) async fn stop_during_delivery() {
         Err(mpsc::error::TryRecvError::Disconnected)
     ));
     publisher.stop().await;
+    env.tasks.shutdown().await;
 }

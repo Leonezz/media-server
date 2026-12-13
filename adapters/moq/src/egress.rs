@@ -327,6 +327,20 @@ impl MoqEgressEngine {
                     }
                 }
 
+                if self
+                    .video_config
+                    .as_ref()
+                    .map(codec_common::video::VideoCodecCommon::from)
+                    != Some(frame_info.codec_id)
+                {
+                    return Err(crate::errors::MoqAdapterError::UnsupportedCodec(
+                        "missing matching video configuration".into(),
+                    ));
+                }
+                // Prepare all fallible bytes before allocating a location or ending a group.
+                let avcc_bytes = payload.encode_with_to_bytes(NaluPackaging::LengthPrefixed {
+                    len_bytes: crate::codec_bridge::MOQ_NAL_WIDTH,
+                })?;
                 let is_key = frame.is_video_key_frame();
                 let group_id = match (self.video_group, is_key) {
                     (None, _) => {
@@ -341,12 +355,14 @@ impl MoqEgressEngine {
                             group_id: prev,
                         });
                         // Align audio group boundary with new video GOP
-                        if let Some(prev_a) = self.audio_group {
+                        if let Some(prev_a) = self.audio_group
+                            && self.audio_frames_in_group > 0
+                        {
                             out.push(MoqEgressEvent::GroupEnded {
                                 track: MoqStandardTrackKind::Audio,
                                 group_id: prev_a,
                             });
-                            let next_a = prev.next();
+                            let next_a = prev_a.next();
                             self.audio_group = Some(next_a);
                             self.audio_next_obj = ObjectId(0);
                             self.audio_frames_in_group = 0;
@@ -361,9 +377,6 @@ impl MoqEgressEngine {
 
                 let obj_id = self.video_next_obj;
                 self.video_next_obj = obj_id.next();
-
-                let avcc_bytes =
-                    payload.encode_with_to_bytes(NaluPackaging::LengthPrefixed { len_bytes: 4 })?;
 
                 let pts_us = frame_info.timestamp.pts() / 1_000;
                 let mut props = Vec::with_capacity(4);

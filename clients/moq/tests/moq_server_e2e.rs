@@ -21,7 +21,7 @@ use std::{
 };
 
 use client_utils::{
-    sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
+    sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
         MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
         TapTransportKind,
@@ -71,7 +71,7 @@ use moq_formats::{
 };
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use server_utils::auth::{
-    AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthRequest, SharedAuthMiddleware,
+    AdmissionService, AuthCredential, AuthError, AuthFuture, AuthRequest, Authenticator,
 };
 use stream_center::{
     events::SubscribeRequest,
@@ -87,44 +87,40 @@ use tokio::{
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 
+#[path = "../../../servers/utils/tests/support/services.rs"]
+mod services_owner;
+use services_owner::ServiceTasks;
+
 struct TestMoqEnv {
+    tasks: ServiceTasks,
     port: u16,
     cert_hashes: Vec<String>,
     center: StreamCenterHandle,
 }
 
 impl TestMoqEnv {
-    async fn start(auth: Option<SharedAuthMiddleware>) -> Self {
-        let mut stream_center = StreamCenter::new();
+    async fn start(auth: Option<AdmissionService>) -> Self {
+        let stream_center = StreamCenter::new();
         let center = stream_center.handle();
-        tokio::spawn(async move {
-            let _ = stream_center.run().await;
-        });
+        let mut tasks = ServiceTasks::new(stream_center);
 
-        let mut moq_srv = MoqServer::new(
+        let moq_srv = MoqServer::new(
             MoqServerConfig {
                 address: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: 0,
                 ..Default::default()
             },
             center.clone(),
+            auth.unwrap_or_else(AdmissionService::local_development),
         );
-        if let Some(auth_mw) = auth {
-            moq_srv = moq_srv.with_auth(auth_mw);
-        }
-        let moq_srv = moq_srv
-            .prepare(&tokio_util::sync::CancellationToken::new())
-            .await
-            .unwrap();
+
+        let moq_srv = moq_srv.prepare(tasks.cancellation()).await.unwrap();
         let port = moq_srv.bound_port();
         let cert_hashes = moq_srv.cert_hashes_handle().current_sha256_hashes();
-        tokio::spawn(async move {
-            let _ = moq_srv
-                .run_until(tokio_util::sync::CancellationToken::new())
-                .await;
-        });
+        tasks.start(|stop| moq_srv.run_until(stop));
 
         Self {
+            tasks,
             port,
             cert_hashes,
             center,
@@ -161,13 +157,12 @@ impl TestMoqEnv {
 }
 
 fn build_h264_sps_pps_320x192() -> (NalUnit, NalUnit, AvcDecoderConfigurationRecord) {
-    let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+    let sps = NalUnit::decode_exact(Bytes::from_static(&[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
         0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
     ]))
     .unwrap();
-    let pps =
-        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let parsed_sps = Sps::try_from(&sps).unwrap();
     let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
     let avcc = AvcDecoderConfigurationRecord::try_from((&parsed_sps, &parsed_pps)).unwrap();
@@ -180,7 +175,7 @@ fn build_video_generator(
     match video_codec {
         VideoCodecCommon::AVC => {
             let (sps, pps, avcc) = build_h264_sps_pps_320x192();
-            let idr = NalUnit::decode_from_bytes(Bytes::from_static(&[
+            let idr = NalUnit::decode_exact(Bytes::from_static(&[
                 0x65, 0x88, 0x84, 0x00, 0x10, 0xAA, 0xBB, 0xCC,
             ]))
             .unwrap();
@@ -447,7 +442,7 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
             MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
         )
         .with_tap(sub_tap.clone());
-        let (sink, mut sub_rx) = FuturesMpscMediaSink::channel(64);
+        let (sink, mut sub_rx) = frame_channel(64);
         let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(8);
 
         let pull_task = tokio::spawn(async move {
@@ -557,6 +552,7 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
                 if *frame_seq == first_video_seq
         )));
     }
+    env.tasks.shutdown().await;
 }
 
 #[tokio::test]
@@ -596,7 +592,7 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
         MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
     )
     .with_tap(sub_tap.clone());
-    let (sink, mut sub_rx) = FuturesMpscMediaSink::channel(64);
+    let (sink, mut sub_rx) = frame_channel(64);
     let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(8);
     let pull_task = tokio::spawn(async move {
         sub_client
@@ -686,6 +682,7 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
             ..
         })
     )));
+    env.tasks.shutdown().await;
 }
 
 #[derive(Debug)]
@@ -693,14 +690,16 @@ struct StaticMoqAuth {
     expected_token: &'static [u8],
 }
 
-impl AuthMiddleware for StaticMoqAuth {
+impl Authenticator for StaticMoqAuth {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
             match request.credential {
                 AuthCredential::Moq {
                     token_type: 37,
                     value,
-                } if value == self.expected_token => Ok(server_utils::auth::Grant::default()),
+                } if value == self.expected_token => {
+                    Ok(server_utils::auth::Identity::authenticated("test", "owner"))
+                }
                 _ => Err(AuthError::unauthorized("missing or invalid MOQT token")),
             }
         })
@@ -709,9 +708,9 @@ impl AuthMiddleware for StaticMoqAuth {
 
 #[tokio::test]
 async fn test_moq_standalone_fetch_and_binary_token_auth() {
-    let auth_mw: SharedAuthMiddleware = Arc::new(StaticMoqAuth {
+    let auth_mw = AdmissionService::authenticated(Arc::new(StaticMoqAuth {
         expected_token: b"\xffmoq-secret-2026",
-    });
+    }));
     let env = TestMoqEnv::start(Some(auth_mw)).await;
 
     let raw_url = env.raw_quic_url("live", "auth_fetch_stream");
@@ -888,4 +887,54 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
         .unwrap()
         .unwrap()
         .unwrap();
+    env.tasks.shutdown().await;
+}
+
+#[path = "../../utils/tests/support/blocked.rs"]
+mod blocked;
+
+#[tokio::test]
+async fn stop_interrupts_a_blocked_media_sink() {
+    let env = TestMoqEnv::start(None).await;
+    let push_url = env.raw_quic_url("live", "blocked");
+    let pull_url = env.webtransport_url("live", "blocked");
+    let config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    let client = MoqClient::new(config.clone());
+    let (frames, rx) = mpsc::channel(16);
+    let publisher = tokio::spawn(async move { client.push(&push_url, rx, None).await });
+    let (cfg, video) = build_video_generator(VideoCodecCommon::AVC);
+    frames
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(cfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    frames.send(video(0)).await.unwrap();
+    env.wait_stream_ready("live", "blocked").await;
+    let (sink, started) = blocked::blocked_sink();
+    let (stop, commands) = mpsc::channel(1);
+    let player = tokio::spawn(async move {
+        MoqClient::new(config)
+            .pull_into_sink(&pull_url, sink, Some(commands))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(4), started)
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(ClientControl::Stop).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), player)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(frames);
+    tokio::time::timeout(Duration::from_secs(4), publisher)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    env.tasks.shutdown().await;
 }

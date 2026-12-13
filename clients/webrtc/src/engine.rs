@@ -101,10 +101,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         mtu: usize,
         tap: T,
     ) -> WebRtcClientResult<Self> {
+        // Even on ICE-TCP, one RTP datagram must fit a 16-bit frame.
         let mtu = if mtu == 0 {
             DEFAULT_CLIENT_MTU
         } else {
-            mtu.max(256)
+            mtu.min(u16::MAX as usize)
         };
         let dtls = match negotiated.dtls_setup {
             SetupRole::Passive => DtlsSession::new_server(cert.dtls_cert.clone(), now)?,
@@ -575,10 +576,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         if !self.can_send_media() {
             return Ok(None);
         }
+        let raw = pkt.encode_to_bytes()?;
+        if self.transport.send_rtp(now, &raw, self.mtu)?.is_none() {
+            return Ok(None);
+        }
         if record_history {
             self.mux_engine.on_outgoing_rtp(pkt, now);
         }
-        let raw = pkt.encode_to_bytes()?;
         let unit_id = if T::ENABLED {
             let id = self.tap_seq.next_unit_id();
             let transport = self.active_wire_transport();
@@ -596,7 +600,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                         marker: pkt.header.marker,
                         is_rtx,
                     },
-                    payload: Bytes::copy_from_slice(&raw),
+                    payload: raw.clone(),
                 },
             );
             Some(id)
@@ -604,7 +608,6 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             None
         };
 
-        self.transport.send_rtp(now, &raw)?;
         Ok(unit_id)
     }
 

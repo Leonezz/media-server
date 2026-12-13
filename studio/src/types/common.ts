@@ -52,8 +52,17 @@ export interface OverviewReport {
 
 export type EventLevel = 'info' | 'warn' | 'error';
 
+export interface EventPage {
+  status: 'ok' | 'gap' | 'reset';
+  cursor: string;
+  has_more: boolean;
+  events: EventRecord[];
+}
+
 export interface EventRecord {
-  seq: number;
+  seq: string;
+  runtime_id: string;
+  instance_id?: string;
   timestamp_unix_ms: number;
   last_seen_unix_ms: number;
   level: EventLevel;
@@ -66,6 +75,7 @@ export interface EventRecord {
 }
 
 export interface NodeMeta {
+  instance_id: string;
   id: number;
   kind: string;
   key: string;
@@ -82,6 +92,8 @@ export interface NodeReport<TSnapshot = unknown> {
   uptime_ms: number;
   lifecycle: NodeLifecycle;
   snapshot: TSnapshot;
+  version: number;
+  sampled_at_unix_ms?: number;
   recent_events: EventRecord[];
 }
 

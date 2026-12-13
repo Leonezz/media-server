@@ -1,0 +1,336 @@
+//! One admission order for protocol adapters and established connections.
+use super::{
+    AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
+    AuthRequest, Authenticator, AuthorizedRequest, Decision, Grant, Identity, Intent,
+    ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
+    RequestMeta, RequireIdentity, ResourceAction, ResourceIntent, Subject, policy::earliest,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::Semaphore, time::Instant};
+use uuid::Uuid;
+
+#[derive(Debug)]
+struct Anonymous;
+impl Authenticator for Anonymous {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async move {
+            if request.credential != &AuthCredential::None {
+                return Err(AuthError::unauthorized("unexpected credential"));
+            }
+            Ok(Identity {
+                subject: Subject::Anonymous,
+                expires_at: None,
+            })
+        })
+    }
+}
+#[derive(Debug)]
+pub(super) struct LocalDevelopment;
+impl Authenticator for LocalDevelopment {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async move {
+            if request
+                .meta
+                .peer_addr
+                .is_some_and(|addr| !addr.ip().is_loopback())
+            {
+                return Err(AuthError::forbidden("loopback required"));
+            }
+            if request.credential != &AuthCredential::None {
+                return Err(AuthError::unauthorized("unexpected credential"));
+            }
+            Ok(Identity {
+                subject: Subject::Internal("local-development".into()),
+                expires_at: None,
+            })
+        })
+    }
+}
+impl AccessPolicy for LocalDevelopment {
+    fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+        Ok(match input.action {
+            Action::Management(ManagementAction::CpuProfile) => Decision::Deny,
+            _ => Decision::Allow(Approval::default()),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdmissionService {
+    authenticator: Arc<dyn Authenticator>,
+    policy: Arc<dyn AccessPolicy>,
+    local_only: bool,
+    requests: Arc<Semaphore>,
+    close: Arc<Semaphore>,
+}
+impl AdmissionService {
+    pub fn new(authenticator: Arc<dyn Authenticator>, policy: Arc<dyn AccessPolicy>) -> Self {
+        Self {
+            authenticator,
+            policy,
+            local_only: false,
+            requests: Arc::new(Semaphore::new(128)),
+            close: Arc::new(Semaphore::new(16)),
+        }
+    }
+    pub fn authenticated(authenticator: Arc<dyn Authenticator>) -> Self {
+        Self::new(authenticator, Arc::new(RequireIdentity))
+    }
+    pub fn local_development() -> Self {
+        Self {
+            local_only: true,
+            ..Self::new(Arc::new(LocalDevelopment), Arc::new(LocalDevelopment))
+        }
+    }
+    pub fn check_listener(&self, ip: std::net::IpAddr) -> std::io::Result<()> {
+        if self.local_only && !ip.is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "local development requires a loopback listener",
+            ));
+        }
+        Ok(())
+    }
+    pub fn public_playback(streams: Vec<PlayIntent>) -> Result<Self, AuthError> {
+        if streams.is_empty() {
+            return Err(AuthError::forbidden("empty allowlist"));
+        }
+        Ok(Self::new(
+            Arc::new(Anonymous),
+            Arc::new(PublicPlayback(streams)),
+        ))
+    }
+    fn evaluate(
+        &self,
+        meta: &RequestMeta,
+        action: Action<'_>,
+        identity: Identity,
+    ) -> Result<Grant, AuthError> {
+        let Identity {
+            subject,
+            expires_at,
+        } = identity;
+        if expires_at.is_some_and(|t| t <= Instant::now()) {
+            return Err(AuthError::unauthorized("expired identity"));
+        }
+        let Decision::Allow(approval) = self.policy.evaluate(PolicyInput {
+            meta,
+            action,
+            subject: &subject,
+        })?
+        else {
+            return Err(AuthError::forbidden("denied"));
+        };
+        if let Some(id) = &approval.instance_id {
+            use ManagementAction::*;
+            if id.is_empty()
+                || !matches!(
+                    action,
+                    Action::Management(
+                        ListStreams
+                            | ListSessions
+                            | ReadStream(_)
+                            | ReadSession(_)
+                            | EventHistory
+                            | LiveEvents
+                    )
+                )
+            {
+                return Err(AuthError::forbidden("action outside management scope"));
+            }
+        }
+        let grant = Grant {
+            instance_id: approval.instance_id,
+            subject,
+            expires_at: earliest(expires_at, approval.expires_at),
+            attributes: approval.attributes,
+        };
+        if grant.is_expired() {
+            return Err(AuthError::forbidden("expired grant"));
+        }
+        Ok(grant)
+    }
+    /// Publishing or playing alone does not authorize disclosure of relay
+    /// credentials. Reuse the verified subject and never extend its lifetime.
+    pub fn ice_disclosure<T: Intent>(
+        &self,
+        request: &AuthorizedRequest<T>,
+    ) -> Result<Grant, AuthError> {
+        let stream = match (request.meta.protocol, request.payload.action()) {
+            (AuthProtocol::Whip, Action::Publish(intent)) => &intent.stream,
+            (AuthProtocol::Whep, Action::Play(intent)) => &intent.stream,
+            _ => return Err(AuthError::forbidden("invalid ICE discovery parent")),
+        };
+        let discovery = super::DiscoverIce {
+            stream: stream.clone(),
+        };
+        self.evaluate(
+            &request.meta,
+            discovery.action(),
+            Identity {
+                subject: request.grant.subject.clone(),
+                expires_at: request.grant.expires_at,
+            },
+        )
+    }
+
+    pub fn refine_restart(
+        &self,
+        request: AuthorizedRequest<ResourceIntent>,
+    ) -> Result<AuthorizedRequest<ResourceIntent>, AuthError> {
+        let (meta, mut payload, parent) = request.into_parts();
+        if payload.action != ResourceAction::Patch {
+            return Err(AuthError::forbidden("invalid parent action"));
+        }
+        payload.action = ResourceAction::RestartIce;
+        let grant = self.evaluate(
+            &meta,
+            payload.action(),
+            Identity {
+                subject: parent.subject,
+                expires_at: parent.expires_at,
+            },
+        )?;
+        Ok(AuthorizedRequest {
+            meta,
+            payload,
+            grant,
+        })
+    }
+}
+
+/// The connection owns a verified identity, never the original credential.
+/// Every target (including a repeat) still gets a separate policy decision.
+#[derive(Clone)]
+pub struct VerifiedConnection {
+    service: AdmissionService,
+    meta: RequestMeta,
+    identity: Identity,
+}
+
+impl VerifiedConnection {
+    pub fn authorize<T: Intent>(&self, payload: T) -> Result<AuthorizedRequest<T>, AuthError> {
+        if !matches!(payload.action(), Action::Publish(_) | Action::Play(_)) {
+            return Err(AuthError::forbidden("invalid RTMP action"));
+        }
+        let mut meta = self.meta.clone();
+        meta.request_id = Uuid::now_v7();
+        meta.received_at = Instant::now();
+        let grant = self
+            .service
+            .evaluate(&meta, payload.action(), self.identity.clone())?;
+        Ok(AuthorizedRequest {
+            meta,
+            payload,
+            grant,
+        })
+    }
+}
+
+impl AdmissionService {
+    async fn identify(
+        &self,
+        meta: &RequestMeta,
+        credential: &AuthCredential,
+        close: bool,
+    ) -> Result<Identity, AuthError> {
+        let lane = if close { &self.close } else { &self.requests };
+        let _lease = lane.try_acquire().map_err(|_| AuthError::Unavailable)?;
+        let request = AuthRequest { meta, credential };
+        let identity = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.authenticator.authenticate(&request),
+        )
+        .await
+        .map_err(|_| AuthError::Unavailable)??;
+        if identity.subject == Subject::Anonymous && credential != &AuthCredential::None
+            || identity.expires_at.is_some_and(|t| t <= Instant::now())
+        {
+            return Err(AuthError::unauthorized("invalid identity"));
+        }
+        Ok(identity)
+    }
+    pub async fn rtmp_connection(
+        &self,
+        meta: RequestMeta,
+        credential: &AuthCredential,
+    ) -> Result<VerifiedConnection, AuthError> {
+        if meta.protocol != AuthProtocol::Rtmp || meta.moq.is_some() {
+            return Err(AuthError::forbidden("not an RTMP connection"));
+        }
+        let identity = self.identify(&meta, credential, false).await?;
+        Ok(VerifiedConnection {
+            service: self.clone(),
+            meta,
+            identity,
+        })
+    }
+}
+pub async fn authorize<T: Intent>(
+    auth: &AdmissionService,
+    meta: RequestMeta,
+    payload: T,
+    credential: &AuthCredential,
+) -> Result<AuthorizedRequest<T>, AuthError> {
+    let action = payload.action();
+    if meta.protocol == AuthProtocol::Moq {
+        let valid_target = match (action, meta.moq.as_ref()) {
+            (
+                Action::Publish(intent),
+                Some(MoqTarget {
+                    namespace,
+                    operation: MoqOperation::PublishNamespace | MoqOperation::Publish { .. },
+                }),
+            ) => namespace.as_slice() == ["yams", &intent.stream.app, &intent.stream.stream_name],
+            (
+                Action::Play(intent),
+                Some(MoqTarget {
+                    namespace,
+                    operation: MoqOperation::Subscribe { .. } | MoqOperation::Fetch { .. },
+                }),
+            ) => namespace.as_slice() == ["yams", &intent.stream.app, &intent.stream.stream_name],
+            _ => false,
+        };
+        if !valid_target {
+            return Err(AuthError::forbidden("missing or mismatched MoQ target"));
+        }
+    } else if meta.moq.is_some() {
+        return Err(AuthError::forbidden("MoQ target outside MoQ session"));
+    }
+    let allowed = match action {
+        Action::Publish(_) => matches!(
+            meta.protocol,
+            AuthProtocol::Whip | AuthProtocol::Rtsp | AuthProtocol::Rtmp | AuthProtocol::Moq
+        ),
+        Action::Play(_) => matches!(
+            meta.protocol,
+            AuthProtocol::Whep
+                | AuthProtocol::HttpFlv
+                | AuthProtocol::Rtsp
+                | AuthProtocol::Rtmp
+                | AuthProtocol::Moq
+        ),
+        Action::Describe(_) => meta.protocol == AuthProtocol::Rtsp,
+        Action::Management(_) => meta.protocol == AuthProtocol::Management,
+        Action::DiscoverIce(_) => matches!(meta.protocol, AuthProtocol::Whip | AuthProtocol::Whep),
+        Action::Resource(_) => meta.protocol == AuthProtocol::WebRtcResource,
+    };
+    if !allowed {
+        return Err(AuthError::forbidden("action outside protocol scope"));
+    }
+
+    let close = matches!(
+        action,
+        Action::Resource(ResourceIntent {
+            action: ResourceAction::Delete,
+            ..
+        })
+    );
+    let identity = auth.identify(&meta, credential, close).await?;
+    let grant = auth.evaluate(&meta, action, identity)?;
+    Ok(AuthorizedRequest {
+        meta,
+        payload,
+        grant,
+    })
+}

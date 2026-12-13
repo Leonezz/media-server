@@ -7,7 +7,7 @@ use tracing_subscriber::{
 mod signal;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let writer = tracing_appender::rolling::Builder::new()
         .filename_prefix("turn_server")
         .rotation(Rotation::HOURLY)
@@ -33,6 +33,6 @@ async fn main() {
         );
 
     registry.init();
-    tracing::info!("turn server running at: udp://127.0.0.1:5799");
-    turn_server::app_run(signal::stop()).await;
+    turn_server::app_run(signal::stop()).await?;
+    Ok(())
 }

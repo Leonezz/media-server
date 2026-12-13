@@ -20,6 +20,7 @@ pub struct StunAuthRequest {
 }
 #[derive(Clone, PartialEq, Eq)]
 pub enum StunAuthError {
+    Unavailable,
     Unauthorized,
     Challenge { realm: String, nonce: String },
     Forbidden,
@@ -32,7 +33,7 @@ impl StunAuthError {
         }
     }
 }
-/// RFC 8489 §10 cryptographic credential material returned by [`super::AuthMiddleware::authenticate_stun`]
+/// RFC 8489 §10 cryptographic credential material returned by [`StunCredentialProvider::lookup`]
 /// when STUN/TURN `MESSAGE-INTEGRITY` verification and response signing are required.
 #[derive(Clone, PartialEq, Eq)]
 pub enum StunSecret {
@@ -71,5 +72,36 @@ impl StunSecret {
     }
 }
 
+pub enum StunDecision {
+    OpenBinding,
+    Verify(StunSecret),
+}
+
 pub type StunAuthFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<StunSecret>, StunAuthError>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<StunDecision, StunAuthError>> + Send + 'a>>;
+
+/// Only STUN/TURN engines can interpret the returned integrity material.
+pub trait StunCredentialProvider: Send + Sync + std::fmt::Debug {
+    fn lookup<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a>;
+}
+pub type SharedStunProvider = std::sync::Arc<dyn StunCredentialProvider>;
+
+/// An explicitly public, anonymous, standalone Binding endpoint.
+#[derive(Debug)]
+pub struct OpenBinding;
+impl StunCredentialProvider for OpenBinding {
+    fn lookup<'a>(&'a self, request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
+        Box::pin(async move {
+            if request.action == StunAction::Bind
+                && request.meta.protocol == super::AuthProtocol::Stun
+                && request.credential.username.is_none()
+                && request.credential.realm.is_none()
+                && request.credential.nonce.is_none()
+            {
+                Ok(StunDecision::OpenBinding)
+            } else {
+                Err(StunAuthError::Forbidden)
+            }
+        })
+    }
+}

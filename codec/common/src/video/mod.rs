@@ -1,3 +1,4 @@
+mod parameter_sets;
 pub mod reader;
 pub mod writer;
 
@@ -377,23 +378,37 @@ impl From<H264VideoConfig> for VideoConfig {
 
 impl From<AvcDecoderConfigurationRecord> for VideoConfig {
     fn from(value: AvcDecoderConfigurationRecord) -> Self {
-        let sps = value
-            .sequence_parameter_sets
-            .first()
-            .map(|v| v.parameter_set.clone());
         let pps = value
             .picture_parameter_sets
             .first()
             .map(|v| v.parameter_set.clone());
+        // Anchor the convenience fields to one complete dependency chain.
+        // Keep every set in avcC, including the ones not selected here.
+        let sps = value
+            .sequence_parameter_sets
+            .iter()
+            .find(|entry| {
+                pps.as_ref().is_none_or(|p| {
+                    p.seq_parameter_set_id == entry.parameter_set.seq_parameter_set_id
+                })
+            })
+            .map(|v| v.parameter_set.clone());
+        let sps_ext = value
+            .sps_ext_related
+            .as_ref()
+            .and_then(|ext| {
+                ext.extensions().iter().find(|e| {
+                    sps.as_ref().is_some_and(|s| {
+                        e.seq_parameter_set_id == u64::from(s.seq_parameter_set_id)
+                    })
+                })
+            })
+            .cloned();
 
         Self::from(H264VideoConfig {
             sps,
             pps,
-            sps_ext: value
-                .sps_ext_related
-                .as_ref()
-                .and_then(|v| v.extensions().first())
-                .cloned(),
+            sps_ext,
             avc_decoder_configuration_record: Some(value),
         })
     }
@@ -407,15 +422,22 @@ impl From<HevcVideoConfig> for VideoConfig {
 
 impl From<HevcDecoderConfigurationRecord> for VideoConfig {
     fn from(value: HevcDecoderConfigurationRecord) -> Self {
-        let vps = value
-            .first_nalu_of_type(HevcNaluType::VpsNut)
-            .and_then(|n| HevcVps::try_from(n).ok());
-        let sps = value
-            .first_nalu_of_type(HevcNaluType::SpsNut)
-            .and_then(|n| HevcSps::try_from(n).ok());
-        let pps = value
-            .first_nalu_of_type(HevcNaluType::PpsNut)
-            .and_then(|n| HevcPps::try_from(n).ok());
+        use wire_codec::WireDecode;
+        let sets = |kind| {
+            value
+                .arrays
+                .iter()
+                .filter(move |a| a.nal_unit_type == kind)
+                .flat_map(|a| &a.nalus)
+                .filter_map(|raw| HevcNalUnit::decode_exact(raw.clone()).ok())
+        };
+        let pps = sets(HevcNaluType::PpsNut).find_map(|n| HevcPps::try_from(n).ok());
+        let sps = sets(HevcNaluType::SpsNut)
+            .filter_map(|n| HevcSps::try_from(n).ok())
+            .find(|s| pps.as_ref().is_none_or(|p| p.sps_id == s.sps_id));
+        let vps = sets(HevcNaluType::VpsNut)
+            .filter_map(|n| HevcVps::try_from(n).ok())
+            .find(|v| sps.as_ref().is_none_or(|s| s.vps_id == v.vps_id));
         Self::from(HevcVideoConfig {
             vps,
             sps,
@@ -535,13 +557,13 @@ mod tests {
 
     #[test]
     fn h264_decoder_equality_checks_inband_sps_and_pps_at_fixed_dimensions() {
-        let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+        let sps = NalUnit::decode_exact(Bytes::from_static(&[
             0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
             0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
         ]))
         .unwrap();
-        let pps = NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20]))
-            .unwrap();
+        let pps =
+            NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
         let config = |level, pps_id| {
             let mut sps = Sps::try_from(&sps).unwrap();
             let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();

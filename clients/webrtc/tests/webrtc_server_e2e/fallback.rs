@@ -1,14 +1,14 @@
 //! Blackhole UDP candidates in signaling to exercise active TCP fallback.
+use ice_formats::IceMode;
 use std::time::Duration;
 
 use client_utils::{
-    sink::{ClientControl, FuturesMpscMediaSink},
+    sink::{ClientControl, frame_channel},
     tap::{MemoryTap, RtpWireTransport, TapEvent, TapTransportKind},
 };
 use codec_common::video::VideoCodecCommon;
 use futures::StreamExt;
 use media_core::MediaFrame;
-use server_utils::contracts::webrtc::IceMode;
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::mpsc,
@@ -21,7 +21,7 @@ use super::environment::{Publisher, TestWebRtcEnv};
 pub(super) async fn udp_blocked() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let env = TestWebRtcEnv::start(IceMode::Lite, true, Vec::new(), None).await;
+    let mut env = TestWebRtcEnv::start(IceMode::Lite, true, Vec::new(), None).await;
     let whip_url = env.whip_url("live", "udp_blocked_tcp_fallback");
     let whep_direct_path = "/webrtc/v1/whep/live/udp_blocked_tcp_fallback".to_owned();
 
@@ -32,9 +32,14 @@ pub(super) async fn udp_blocked() {
     // Blackhole UDP sink socket (receives and ignores all UDP packets, never replying)
     let blackhole_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let blackhole_port = blackhole_udp.local_addr().unwrap().port();
-    tokio::spawn(async move {
+    env.tasks.start(|stop| async move {
         let mut sink_buf = [0u8; 2048];
-        while blackhole_udp.recv_from(&mut sink_buf).await.is_ok() {}
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return Ok::<_, std::io::Error>(()),
+                packet = blackhole_udp.recv_from(&mut sink_buf) => { packet?; }
+            }
+        }
     });
 
     // HTTP reverse proxy forwarding WHEP signaling to `env.http_port`, rewriting ONLY the
@@ -42,9 +47,18 @@ pub(super) async fn udp_blocked() {
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = proxy_listener.local_addr().unwrap().port();
     let upstream_port = env.http_port;
-    tokio::spawn(async move {
-        while let Ok((mut cli_tcp, _)) = proxy_listener.accept().await {
-            tokio::spawn(async move {
+    env.tasks.start(|stop| async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (mut cli_tcp, _) = tokio::select! {
+                () = stop.cancelled() => break,
+                client = proxy_listener.accept() => client?,
+                Some(result) = connections.join_next() => {
+                    result.unwrap();
+                    continue;
+                }
+            };
+            connections.spawn(async move {
                 let mut req_buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let head_end = loop {
@@ -137,6 +151,8 @@ pub(super) async fn udp_blocked() {
                 let _ = cli_tcp.write_all(new_body.as_bytes()).await;
             });
         }
+        connections.shutdown().await;
+        Ok::<_, std::io::Error>(())
     });
 
     // This test sends exactly one WHEP POST. Wait for WHIP admission before
@@ -153,7 +169,7 @@ pub(super) async fn udp_blocked() {
     };
     assert_eq!(cfg.transport_policy, IceTransportPolicy::UdpAndTcp);
     let sub_client = WebRtcClient::new(cfg).with_tap(tap.clone());
-    let (mut sink, mut rx) = FuturesMpscMediaSink::channel(32);
+    let (mut sink, mut rx) = frame_channel(32);
     let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(4);
     let sub_handle = tokio::spawn(async move {
         sub_client
@@ -211,4 +227,5 @@ pub(super) async fn udp_blocked() {
         )),
         "expected WireTap to confirm fallback media arrived over TCP"
     );
+    env.tasks.shutdown().await;
 }

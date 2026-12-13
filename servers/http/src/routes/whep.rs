@@ -5,11 +5,9 @@ use axum::{
     response::Response,
 };
 use iana_formats::media_types::mime_matches;
-use server_utils::{
-    auth::{AuthorizedRequest, ResourceIntent},
-    contracts::webrtc::{WebRtcSelectLayerRequest, WebRtcSelectLayerResponse, WhepPlayRequest},
-};
+use server_utils::auth::{AuthorizedRequest, ResourceIntent};
 use stream_types::{LayerId, LayerSelection};
+use webrtc_signaling::{WebRtcSelectLayerRequest, WebRtcSelectLayerResponse, WhepPlayRequest};
 
 use crate::{
     errors::{HttpServerResult, signaling_status},
@@ -22,6 +20,7 @@ use super::{
     whip::{bounded_body, build_sdp_created_response, read_offer},
 };
 
+#[tracing::instrument(target = "yams.span", name = "whep.offer", skip_all)]
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     Whep(authorization): Whep,
@@ -29,30 +28,40 @@ pub(crate) async fn serve(
 ) -> HttpServerResult<Response> {
     let offer_sdp = read_offer(req).await?;
     let stream_key = authorization.payload().stream.to_string();
+    let disclosure = if ctx.client_ice_servers.is_empty() {
+        None
+    } else {
+        ctx.auth.ice_disclosure(&authorization).ok()
+    };
     let req = WhepPlayRequest {
         authorization,
         offer_sdp,
     };
-    let response = ctx
-        .service_bus
-        .request(req)
+    let mut handoff = ctx
+        .signaling
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .play(req)
         .await
-        .map_err(|_| {
-            WebRtcSignalingObs::on_service_unavailable("whep");
-            StatusCode::SERVICE_UNAVAILABLE
-        })?
         .map_err(|err| {
+            if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
+                WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "whep");
+            }
             let status = signaling_status(err);
-            WebRtcSignalingObs::on_offer_rejected("whep", &stream_key, status);
+            WebRtcSignalingObs::on_offer_rejected(&ctx.observability, "whep", &stream_key, status);
             status
         })?;
-    WebRtcSignalingObs::on_offer_accepted("whep", &stream_key, &response.session_id);
+    let (response, lease) = handoff.take_reply().map_err(signaling_status)?;
     let mut http = build_sdp_created_response(
         &response.session_id,
         &response.etag,
-        response.sdp,
-        &ctx.ice_servers,
-    );
+        lease.body(response.sdp),
+        if disclosure.is_some_and(|grant| !grant.is_expired()) {
+            &ctx.client_ice_servers
+        } else {
+            &[]
+        },
+    )?;
     if response.has_simulcast
         && let Ok(val) = HeaderValue::from_str(&format!(
             "</webrtc/v1/resource/{}/layer>; rel=\"urn:ietf:params:whep:ext:core:layer\"",
@@ -61,6 +70,13 @@ pub(crate) async fn serve(
     {
         http.headers_mut().append(header::LINK, val);
     }
+    handoff.claim().map_err(signaling_status)?;
+    WebRtcSignalingObs::on_offer_accepted(
+        &ctx.observability,
+        "whep",
+        &stream_key,
+        &response.session_id,
+    );
     Ok(http)
 }
 
@@ -104,10 +120,11 @@ async fn dispatch_layer_selection(
         layer,
     };
     let response = ctx
-        .service_bus
-        .request(req)
+        .signaling
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .select_layer(req)
         .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(signaling_status)?;
     Ok(Json(response))
 }

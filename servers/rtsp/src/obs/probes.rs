@@ -2,41 +2,46 @@ use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use observability::{NodeGuard, ObservabilityHub};
 use rtsp_formats::{
-    consts::methods::RtspMethod,
-    header::{RtspHeader, transport::TransportHeader},
-    request::RtspRequest,
-    response::RtspResponse,
+    consts::methods::RtspMethod, header::transport::TransportHeader, request::RtspRequest,
 };
 use stream_types::StreamIdentifier;
 
 use uuid::Uuid;
 
-use crate::{errors::RtspServerResult, middleware::RtspMiddleware};
+use crate::engine::RtspEngineMode;
 
 use super::{
     models::RtspStandardState,
     node::{RtspSessionNode, RtspTrackObs},
 };
 
-/// Zero-intrusion RTSP signaling middleware updating [`RtspSessionNode`] state machine,
-/// method counters, Prometheus metrics, and `obs_event!` timeline.
-pub struct RtspObservabilityMiddleware {
-    node_key: String,
+/// Receives only the final status and committed state, without a response mutation hook.
+pub(crate) struct RtspResponseObserver {
+    events: observability::EventSink,
     obs: Arc<RtspSessionNode>,
 }
 
-impl RtspObservabilityMiddleware {
-    pub fn new(node_key: String, obs: Arc<RtspSessionNode>) -> Self {
-        Self { node_key, obs }
-    }
-}
-
-impl RtspMiddleware for RtspObservabilityMiddleware {
-    fn pre_response(
-        &mut self,
+impl RtspResponseObserver {
+    pub(crate) fn on_response(
+        &self,
         request: &RtspRequest,
-        response: RtspResponse,
-    ) -> RtspServerResult<RtspResponse> {
+        status_code: u16,
+        mode: RtspEngineMode,
+        session_id: Option<&str>,
+        has_tracks: bool,
+    ) {
+        if !self.events.enabled() {
+            return;
+        }
+        if let Some(id) = session_id {
+            self.obs.rtsp_session_id.set(id.to_owned());
+        }
+        self.obs.state.set(match mode {
+            RtspEngineMode::Recording => RtspStandardState::Recording,
+            RtspEngineMode::Playing => RtspStandardState::Playing,
+            _ if has_tracks => RtspStandardState::Ready,
+            _ => RtspStandardState::Init,
+        });
         let method = request.method();
         match method {
             RtspMethod::Options => self.obs.options_cnt.inc(),
@@ -49,7 +54,6 @@ impl RtspMiddleware for RtspObservabilityMiddleware {
             _ => {}
         }
 
-        let status_code: u16 = response.status().into();
         let method_str = method.to_string();
         observability::counter!(
             "yams.rtsp.requests_total",
@@ -61,41 +65,28 @@ impl RtspMiddleware for RtspObservabilityMiddleware {
         if status_code >= 400 {
             self.obs.error_cnt.inc();
             observability::obs_event!(
-                warn,
-                node = %self.node_key,
-                domain = "rtsp",
-                kind = "rtsp.error",
-                method = %method_str,
-                status = status_code as u64,
+                self.events,
+                Warn,
+                "rtsp",
+                "rtsp.error",
+                method = method_str,
+                status = status_code
             );
         } else {
-            if let Some(sess_hdr) = response.headers().get_unique(RtspHeader::Session) {
-                let clean_id = sess_hdr.split(';').next().unwrap_or(sess_hdr).to_owned();
-                self.obs.rtsp_session_id.set(clean_id);
-            }
-            match method {
-                RtspMethod::Setup => self.obs.state.set(RtspStandardState::Ready),
-                RtspMethod::Play => self.obs.state.set(RtspStandardState::Playing),
-                RtspMethod::Record => self.obs.state.set(RtspStandardState::Recording),
-                RtspMethod::TearDown => self.obs.state.set(RtspStandardState::Closed),
-                _ => {}
-            }
             observability::obs_event!(
-                info,
-                node = %self.node_key,
-                domain = "rtsp",
-                kind = "rtsp.method",
-                method = %method_str,
-                status = status_code as u64,
+                self.events,
+                Info,
+                "rtsp",
+                "rtsp.method",
+                method = method_str,
+                status = status_code
             );
         }
-
-        Ok(response)
     }
 }
 
 /// Per-session domain probe for RTSP sessions, encapsulating [`RtspSessionNode`],
-/// [`RtspObservabilityMiddleware`], track registration, and RAII teardown.
+/// response observation, track registration, and RAII teardown.
 #[derive(Debug)]
 pub struct RtspSessionObs {
     obs_id: String,
@@ -121,12 +112,7 @@ impl RtspSessionObs {
         labels.insert("peer".to_owned(), peer_addr.to_string());
         let guard = hub.register(&obs_id, labels, RtspSessionNode::new(peer_addr.to_string()));
         let node = guard.arc();
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "rtsp",
-            "role" => "session"
-        )
-        .increment(1.0);
+        guard.activate("rtsp", "session", "rtsp.closed", None);
         Self {
             obs_id,
             node: Some(node),
@@ -139,12 +125,14 @@ impl RtspSessionObs {
         &self.obs_id
     }
 
-    pub fn make_middleware(&self) -> Option<Box<dyn RtspMiddleware + Send>> {
-        self.node.as_ref().map(|node| {
-            Box::new(RtspObservabilityMiddleware::new(
-                self.obs_id.clone(),
-                Arc::clone(node),
-            )) as Box<dyn RtspMiddleware + Send>
+    pub(crate) fn response_observer(&self) -> Option<RtspResponseObserver> {
+        let events = self.guard.as_ref()?.events();
+        if !events.enabled() {
+            return None;
+        }
+        Some(RtspResponseObserver {
+            events,
+            obs: self.node.clone()?,
         })
     }
 
@@ -163,7 +151,9 @@ impl RtspSessionObs {
     pub fn attach_track(&self, track_obs: Arc<RtspTrackObs>, server_transport: &TransportHeader) {
         track_obs.update_transport(server_transport);
         if let Some(ref node) = self.node {
-            track_obs.node_key.set(self.obs_id.clone());
+            if let Some(guard) = &self.guard {
+                track_obs.events.set(guard.events());
+            }
             node.add_track(track_obs);
         }
     }
@@ -173,19 +163,6 @@ impl RtspSessionObs {
             if let Some(ref node) = self.node {
                 node.state.set(RtspStandardState::Closed);
             }
-            observability::gauge!(
-                "yams.sessions.active",
-                "protocol" => "rtsp",
-                "role" => "session"
-            )
-            .decrement(1.0);
-            observability::obs_event!(
-                info,
-                node = %self.obs_id,
-                domain = "rtsp",
-                kind = "rtsp.closed",
-                reason = %reason,
-            );
             guard.close_with(reason);
         }
     }

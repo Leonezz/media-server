@@ -76,6 +76,55 @@ fn receiver_track_emits_periodic_rtcp_rr_even_when_publisher_sends_zero_rtcp() {
 }
 
 #[test]
+fn receiver_report_commits_only_prepared_interval_after_successful_write() {
+    let start = Instant::now();
+    let mut track = RtpTrackEngine::new_with_jitter(
+        1,
+        90_000,
+        100_000,
+        None,
+        0,
+        ClockAnchor::new(start, SystemTime::now()),
+        1.0,
+    );
+    let feed = |track: &mut RtpTrackEngine, seq: u16| {
+        let header = RtpHeaderBuilder::new(96u8.try_into().unwrap())
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 3_000)
+            .ssrc(2)
+            .build();
+        track.on_inbound_rtp_packet(
+            start + Duration::from_millis(u64::from(seq)),
+            &RtpTrivialPacket::new(header, Bytes::from_static(&[1])),
+        );
+    };
+    for seq in 1..=4 {
+        feed(&mut track, seq);
+    }
+    let due = start + Duration::from_millis(5);
+    let first = track.prepare_report(due, 1.0, vec![]).unwrap();
+    feed(&mut track, 6);
+    feed(&mut track, 7);
+    let now = start + Duration::from_millis(8);
+    assert_eq!(track.inspect_inbound(None, now).rr_tx_count, 0);
+    track.finish_report(first, now, true);
+    let second = track.prepare_report(now, 1.0, vec![]).unwrap();
+    let loss = second
+        .packet
+        .packets()
+        .iter()
+        .find_map(|packet| match packet {
+            RtcpPacket::ReceiverReport(rr) => Some(rr.report_blocks()[0].fraction_lost),
+            _ => None,
+        })
+        .unwrap();
+    assert!((loss - 1.0 / 3.0).abs() < 1e-6);
+    track.finish_report(second, now, false);
+    assert_eq!(track.inspect_inbound(None, now).rr_tx_count, 1);
+    assert_eq!(track.poll_timeout(), now + Duration::from_millis(100));
+}
+
+#[test]
 fn sender_track_emits_sr_with_anchored_ntp_and_computes_rtt_from_rr() {
     let t0 = Instant::now();
     let wall0 = SystemTime::now();

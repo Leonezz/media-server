@@ -1,13 +1,13 @@
 //! Packet and signaling routing. The dispatcher is the only writer of these
 //! tables. No operation here waits for a session or the stream center.
 use std::{collections::HashMap, net::SocketAddr};
+use webrtc_signaling::WebRtcSignalingError;
 
-use server_utils::{
-    auth::{AuthProtocol, AuthorizedRequest, ResourceAction, ResourceIntent},
-    contracts::webrtc::WebRtcSignalingError,
-};
+use server_utils::auth::{AuthProtocol, AuthorizedRequest, ResourceAction, ResourceIntent};
 use stun_proto::tx_pool::extract_transaction_tag;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 use crate::{
     demux::{DemuxKind, demux_packet},
@@ -21,11 +21,11 @@ use crate::{
 // a packet burst and one final slot for DELETE during a signaling burst.
 const CONTROL_RESERVE: usize = 8;
 
-type Reply<T> = oneshot::Sender<Result<T, WebRtcSignalingError>>;
+type Reply<T> = webrtc_signaling::server::Responder<T>;
 
 #[derive(Clone)]
 struct SessionEntry {
-    subject: Option<std::sync::Arc<str>>,
+    owner: server_utils::auth::Subject,
     session_id: String,
     cmd_tx: mpsc::Sender<SessionCommand>,
 }
@@ -40,6 +40,7 @@ impl SessionEntry {
 
 #[derive(Default)]
 pub(super) struct SessionRoutes {
+    pub(super) events: observability::EventSink,
     ufrag_routes: HashMap<String, SessionEntry>,
     addr_routes: HashMap<SocketAddr, SessionEntry>,
     tag_routes: HashMap<u32, SessionEntry>,
@@ -57,11 +58,11 @@ impl SessionRoutes {
         tag: u32,
         session_id: String,
         local_ufrag: String,
-        subject: Option<String>,
+        grant: server_utils::auth::Subject,
         cmd_tx: mpsc::Sender<SessionCommand>,
     ) {
         let entry = SessionEntry {
-            subject: subject.map(Into::into),
+            owner: grant,
             session_id: session_id.clone(),
             cmd_tx,
         };
@@ -84,7 +85,7 @@ impl SessionRoutes {
             || self
                 .sessions
                 .get(&intent.session_id)
-                .is_some_and(|entry| entry.subject.as_deref() != grant.subject.as_deref())
+                .is_some_and(|entry| !entry.owner.same_owner(&grant.subject))
         {
             return Err(WebRtcSignalingError::Forbidden);
         }
@@ -110,7 +111,7 @@ impl SessionRoutes {
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     WebRtcSignalingError::NotFound("session closed".into())
                 }
-                _ => WebRtcSignalingError::Internal("session command queue busy".into()),
+                _ => WebRtcSignalingError::Unavailable,
             },
             None => WebRtcSignalingError::NotFound("session not found".into()),
         };
@@ -127,9 +128,13 @@ impl SessionRoutes {
         true
     }
 
+    pub fn ended(&mut self, id: &str) {
+        self.remove(id);
+    }
+
     fn remove(&mut self, session_id: &str) -> Option<SessionEntry> {
         let entry = self.sessions.remove(session_id)?;
-        // A late Closed notification must never remove a replacement route.
+        // A delayed task exit must never remove a replacement route.
         self.tag_routes.retain(|_, v| v.session_id != session_id);
         self.ufrag_routes.retain(|_, v| v.session_id != session_id);
         self.tcp_routes.retain(|_, v| v.session_id != session_id);
@@ -140,9 +145,12 @@ impl SessionRoutes {
     pub fn dispatch_packet(
         &mut self,
         pkt: IncomingPacket,
-        notify_rx: &mut mpsc::UnboundedReceiver<SessionNotify>,
+        notify_rx: &mut mpsc::Receiver<SessionNotify>,
     ) {
-        while let Ok(notify) = notify_rx.try_recv() {
+        for _ in 0..32 {
+            let Ok(notify) = notify_rx.try_recv() else {
+                break;
+            };
             self.handle_session_notify(notify);
         }
 
@@ -169,7 +177,7 @@ impl SessionRoutes {
                     }
                     entry.packet(pkt);
                 } else {
-                    WebRtcServerObs::on_unknown_ufrag(pkt.src_addr);
+                    WebRtcServerObs::on_unknown_ufrag(&self.events, pkt.src_addr);
                     tracing::warn!(
                         src = %pkt.src_addr,
                         "WebRtcServer STUN packet for unknown ufrag"
@@ -185,14 +193,14 @@ impl SessionRoutes {
                 return;
             }
 
-            WebRtcServerObs::on_missing_ufrag(pkt.src_addr);
+            WebRtcServerObs::on_missing_ufrag(&self.events, pkt.src_addr);
             tracing::warn!(
                 src = %pkt.src_addr,
                 len = pkt.data.len(),
                 "WebRtcServer failed to route STUN packet by ufrag or session_tag"
             );
         } else {
-            WebRtcServerObs::on_unbound_non_stun(pkt.src_addr, kind);
+            WebRtcServerObs::on_unbound_non_stun(&self.events, pkt.src_addr, kind);
             tracing::warn!(
                 src = %pkt.src_addr,
                 kind = ?kind,
@@ -233,9 +241,6 @@ impl SessionRoutes {
                     self.ufrag_routes.remove(&old_ufrag);
                 }
             }
-            SessionNotify::Closed { session_id, .. } => {
-                self.remove(&session_id);
-            }
         }
     }
 }
@@ -248,13 +253,19 @@ mod tests {
     fn packet_bursts_leave_room_for_control_and_delete() {
         let mut routes = SessionRoutes::default();
         let (tx, mut rx) = mpsc::channel(CONTROL_RESERVE + 1);
-        routes.register(42, "active".into(), "user".into(), None, tx);
+        routes.register(
+            42,
+            "active".into(),
+            "user".into(),
+            server_utils::auth::Subject::Anonymous,
+            tx,
+        );
         let peer_addr = "127.0.0.1:9000".parse().unwrap();
         routes.handle_session_notify(SessionNotify::PeerAddrBound {
             session_id: "active".into(),
             peer_addr,
         });
-        let (_, mut notifications) = mpsc::unbounded_channel();
+        let (_, mut notifications) = mpsc::channel(16);
         for _ in 0..100 {
             routes.dispatch_packet(
                 IncomingPacket {
@@ -268,7 +279,7 @@ mod tests {
         }
         assert_eq!(rx.len(), 1);
         for n in 0..CONTROL_RESERVE {
-            let (tx, mut reply) = oneshot::channel();
+            let (tx, mut reply) = webrtc_signaling::server::test_reply();
             routes.control("active", tx, |responder| SessionCommand::SelectLayer {
                 encoding_id: None,
                 responder,
@@ -276,7 +287,7 @@ mod tests {
             if n + 1 == CONTROL_RESERVE {
                 assert!(matches!(
                     reply.try_recv(),
-                    Ok(Err(WebRtcSignalingError::Internal(_)))
+                    Ok(Err(WebRtcSignalingError::Unavailable))
                 ));
             } else {
                 assert!(matches!(
@@ -310,7 +321,13 @@ mod tests {
                 // DELETE must revoke every producer even when no slot remains.
                 tx.try_send(SessionCommand::Close).unwrap();
             }
-            routes.register(7, id.into(), "reused".into(), None, tx);
+            routes.register(
+                7,
+                id.into(),
+                "reused".into(),
+                server_utils::auth::Subject::Anonymous,
+                tx,
+            );
             routes.handle_session_notify(SessionNotify::PeerAddrBound {
                 session_id: id.into(),
                 peer_addr,
@@ -322,12 +339,7 @@ mod tests {
             }
             receivers.push(rx);
         }
-        routes.handle_session_notify(SessionNotify::Closed {
-            session_id: "old".into(),
-            session_tag: 7,
-            ufrags: vec!["reused".into()],
-            peer_addr: Some(peer_addr),
-        });
+        routes.ended("old");
         assert_eq!(routes.tag_routes[&7].session_id, "new");
         assert_eq!(routes.ufrag_routes["reused"].session_id, "new");
         assert_eq!(routes.addr_routes[&peer_addr].session_id, "new");

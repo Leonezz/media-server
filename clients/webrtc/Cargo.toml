@@ -36,6 +36,7 @@ webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+client-utils = { workspace = true, default-features = false, features = ["test-support"] }
 stream-types = { workspace = true }
 stream-center = { workspace = true }
 codec-av1 = { workspace = true }
@@ -46,6 +47,7 @@ codec-vp8 = { workspace = true }
 codec-vp9 = { workspace = true }
 http-server = { workspace = true }
 observability = { workspace = true }
+ice-formats = { workspace = true }
 server-utils = { workspace = true }
 stun-formats = { workspace = true }
 turn-server = { workspace = true }

@@ -59,10 +59,11 @@ impl Default for FlvStreamMuxConfig {
 pub struct FlvStreamMuxEngine {
     config: FlvStreamMuxConfig,
     buf: BytesMut,
-    nalu_length_size: Option<u8>,
+    flv_mux: flv_adapter::FlvMuxState,
     has_video_sequence_header: bool,
     has_audio_sequence_header: bool,
     first_video_frame_flushed: bool,
+    first_audio_frame_flushed: bool,
 }
 
 impl FlvStreamMuxEngine {
@@ -84,10 +85,11 @@ impl FlvStreamMuxEngine {
         Ok(Self {
             config,
             buf,
-            nalu_length_size: None,
+            flv_mux: flv_adapter::FlvMuxState::default(),
             has_video_sequence_header: !config.has_video,
             has_audio_sequence_header: !config.has_audio,
             first_video_frame_flushed: false,
+            first_audio_frame_flushed: false,
         })
     }
 
@@ -102,7 +104,7 @@ impl FlvStreamMuxEngine {
     }
 
     /// Feed a single `MediaFrame` into the FLV muxer at `now`, returning a frozen HTTP body chunk
-    /// once either the first coded video frame is written or `chunk_size` bytes have accumulated.
+    /// once either the first coded frame of a track is written or `chunk_size` bytes have accumulated.
     pub fn push_frame(
         &mut self,
         mut frame: MediaFrame,
@@ -161,16 +163,17 @@ impl FlvStreamMuxEngine {
         let (ingested_at, is_video_seq, is_audio_seq, is_video, is_audio, is_coded_video) =
             HttpFlvSessionObs::inspect_frame_meta(&frame);
 
+        let is_coded_audio = matches!(frame, MediaFrame::Audio { .. });
         self.write_flv_tag(frame)?;
         obs.on_tag_written(is_video_seq, is_audio_seq, is_video, is_audio);
 
-        let force_initial_flush = !self.first_video_frame_flushed && is_coded_video;
+        let force_initial_flush = (!self.first_video_frame_flushed && is_coded_video)
+            || (!self.first_audio_frame_flushed && is_coded_audio);
         if !force_initial_flush && self.buf.len() < self.config.chunk_size {
             return Ok(None);
         }
-        if is_coded_video {
-            self.first_video_frame_flushed = true;
-        }
+        self.first_video_frame_flushed |= is_coded_video;
+        self.first_audio_frame_flushed |= is_coded_audio;
 
         let chunk = self.buf.split().freeze();
         self.buf.reserve(self.config.chunk_size);
@@ -189,14 +192,9 @@ impl FlvStreamMuxEngine {
     }
 
     fn write_flv_tag(&mut self, frame: MediaFrame) -> HttpFlvSessionResult<()> {
-        if let MediaFrame::VideoConfig { config, .. } = &frame {
-            self.nalu_length_size = config.nalu_length_size();
-        }
-        let tag = flv_adapter::media_frame_to_flv_tag_with_options(
-            &frame,
-            self.nalu_length_size.unwrap_or(4),
-            self.config.mode == FlvMode::EnhancedModex,
-        )?;
+        let tag = self
+            .flv_mux
+            .mux(&frame, self.config.mode == FlvMode::EnhancedModex)?;
         let mut writer = ByteWriter::new(&mut self.buf);
         let tag_start = writer.len();
         tag.encode(&mut writer)?;

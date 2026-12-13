@@ -170,7 +170,7 @@ pub struct NegotiateParams<'a> {
     pub cert_fingerprint: &'a str,
     pub candidate_ips: &'a [IpAddr],
     pub udp_port: u16,
-    pub tcp_port: Option<u16>,
+    pub tcp_port: Option<crate::transport::TcpPorts>,
     pub ice_mode: IceMode,
     pub has_video: bool,
     pub has_audio: bool,
@@ -183,7 +183,7 @@ pub struct WhepOfferParams<'a> {
     pub cert_fingerprint: &'a str,
     pub candidate_ips: &'a [IpAddr],
     pub udp_port: u16,
-    pub tcp_port: Option<u16>,
+    pub tcp_port: Option<crate::transport::TcpPorts>,
     pub ice_mode: IceMode,
     pub has_video: bool,
     pub has_audio: bool,
@@ -290,12 +290,12 @@ pub struct ClientNegotiatedSession {
 pub fn build_local_candidates(
     candidate_ips: &[IpAddr],
     udp_port: u16,
-    tcp_port: Option<u16>,
+    tcp_port: Option<crate::transport::TcpPorts>,
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
     for (idx, &ip) in candidate_ips.iter().enumerate() {
         out.push(Candidate::udp_host_indexed(idx, ip, udp_port));
-        if let Some(tp) = tcp_port {
+        if let Some(tp) = tcp_port.and_then(|ports| ports.for_ip(ip)) {
             out.push(Candidate::tcp_passive_host(idx, ip, tp));
         }
     }

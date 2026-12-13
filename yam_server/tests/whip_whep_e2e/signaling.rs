@@ -4,9 +4,11 @@ use super::{
     peer::SAMPLE_OFFER,
     services,
 };
+use ice_formats::IceServerConfig;
 
 pub(super) async fn negotiation() {
-    let http_port = services::start().await;
+    let services = services::start().await;
+    let http_port = services.port;
 
     // 1. CORS preflight
     let (status, headers, _) =
@@ -122,6 +124,7 @@ pub(super) async fn negotiation() {
 
     let (status, _, _) = send_http_request(http_port, "DELETE", &location, None, "").await;
     assert_eq!(status, 404);
+    services.tasks.shutdown().await;
 }
 
 #[derive(Debug)]
@@ -130,14 +133,14 @@ struct StaticBearerAuth {
     forbidden_token: String,
 }
 
-impl server_utils::auth::AuthMiddleware for StaticBearerAuth {
+impl server_utils::auth::Authenticator for StaticBearerAuth {
     fn authenticate<'a>(
         &'a self,
         request: &'a server_utils::auth::AuthRequest,
     ) -> server_utils::auth::AuthFuture<'a> {
         let decision = match request.credential {
             server_utils::auth::AuthCredential::Bearer(tok) if tok == &self.expected_token => {
-                Ok(server_utils::auth::Grant::default())
+                Ok(server_utils::auth::Identity::authenticated("test", "owner"))
             }
             server_utils::auth::AuthCredential::Bearer(tok) if tok == &self.forbidden_token => Err(
                 server_utils::auth::AuthError::forbidden("insufficient scope"),
@@ -151,25 +154,39 @@ impl server_utils::auth::AuthMiddleware for StaticBearerAuth {
 }
 
 pub(super) async fn authorization() {
-    use server_utils::contracts::webrtc::IceServerConfig;
     use std::sync::Arc;
 
     let auth = Arc::new(StaticBearerAuth {
         expected_token: "secret-ok".to_string(),
         forbidden_token: "secret-readonly".to_string(),
     });
-    let http_port = services::start_with(
+    let services = services::start_authorized(
         observability::ObservabilityHub::noop(),
         services::config(),
+        server_utils::auth::AdmissionService::authenticated(auth),
         |http| {
-            http.with_auth(auth)
-                .with_ice_servers(vec![IceServerConfig::stun("stun:stun.example.net:3478")])
+            http.with_client_ice_servers(vec![IceServerConfig::stun("stun:stun.example.net:3478")])
         },
     )
     .await;
+    let http_port = services.port;
 
-    // 1. OPTIONS preflight does not require auth and exposes Link + ICE server header
+    // A browser preflight cannot discover relay credentials.
     let (code, head, _) = send_http_request_with_headers(
+        http_port,
+        "OPTIONS",
+        "/webrtc/v1/whip/live/p1",
+        None,
+        &[
+            ("Origin", "https://example.org"),
+            ("Access-Control-Request-Method", "POST"),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(code, 204);
+    assert!(!head.to_ascii_lowercase().contains("link: <stun"));
+    let (code, _, _) = send_http_request_with_headers(
         http_port,
         "OPTIONS",
         "/webrtc/v1/whip/live/p1",
@@ -178,12 +195,20 @@ pub(super) async fn authorization() {
         "",
     )
     .await;
+    assert_eq!(code, 401);
+    let (code, head, _) = send_http_request_with_headers(
+        http_port,
+        "OPTIONS",
+        "/webrtc/v1/whip/live/p1",
+        None,
+        &[("Authorization", "Bearer secret-ok")],
+        "",
+    )
+    .await;
     assert_eq!(code, 204);
-    let lower_head = head.to_ascii_lowercase();
-    assert!(lower_head.contains("access-control-expose-headers: location, etag, link"));
     assert!(
-        head.contains("link: <stun:stun.example.net:3478>; rel=\"ice-server\"")
-            || head.contains("Link: <stun:stun.example.net:3478>; rel=\"ice-server\"")
+        head.to_ascii_lowercase()
+            .contains("link: <stun:stun.example.net:3478>")
     );
 
     // 2. Missing Bearer token -> 401 Unauthorized + WWW-Authenticate: Bearer
@@ -254,10 +279,12 @@ pub(super) async fn authorization() {
     .await;
     assert_eq!(code, 201);
     assert!(whep_body.contains("a=msid:"));
+    services.tasks.shutdown().await;
 }
 
 pub(super) async fn msid() {
-    let http_port = services::start().await;
+    let services = services::start().await;
+    let http_port = services.port;
 
     // 1. WHIP publish with multi-stream video `a=msid` + no-stream (`"-"`) audio `a=msid`
     let whip_msid_offer = "\
@@ -412,4 +439,5 @@ a=msid:- mic-solo\r\n";
     assert!(fallback_offer.contains("a=msid-semantic: WMS live-plain_cam\r\n"));
     assert!(fallback_offer.contains("a=msid:live-plain_cam video-0\r\n"));
     assert!(fallback_offer.contains("a=msid:live-plain_cam audio-1\r\n"));
+    services.tasks.shutdown().await;
 }

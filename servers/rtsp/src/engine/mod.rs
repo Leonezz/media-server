@@ -1,6 +1,6 @@
 //! Pure Sans-I/O RTSP 1.0/2.0 server state machine (`RtspServerEngine`).
 //!
-//! The engine owns framing, middleware, negotiated transport and RTP tracks.
+//! The engine owns framing, response construction, negotiated transport and RTP tracks.
 //! The session driver supplies socket I/O and StreamCenter operations.
 
 use std::{collections::VecDeque, time::Instant};
@@ -19,13 +19,14 @@ use rtsp_formats::{
 use sdp_formats::session::Sdp;
 use stream_center::gop::MediaFrame;
 use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
+    bytes::{Bytes, BytesMut},
     codec::{Decoder, Encoder},
 };
 use url::Url;
 
-use crate::{errors::RtspServerResult, middleware::RtspMiddleware, rtsp_server_simple_response};
+use crate::{errors::RtspServerResult, rtsp_server_simple_response};
 
+mod egress;
 mod media;
 mod setup;
 
@@ -70,8 +71,12 @@ impl Presentation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[must_use = "confirm UDP delivery through finish_udp"]
 pub struct RtspUdpDatagram {
+    pub deadline: Instant,
+    generation: u64,
+    completion: egress::Completion,
     pub track_index: usize,
     pub is_rtcp: bool,
     pub payload: Bytes,
@@ -89,13 +94,20 @@ pub enum RtspEngineEvent {
 }
 
 pub struct RtspServerEngine {
+    pub(crate) response_observer: Option<crate::obs::RtspResponseObserver>,
     anchor: ClockAnchor,
     codec: RtspMessageFramed,
     in_buf: BytesMut,
+    input_generation: u64,
+    resume_input: bool,
+    pending_samples: VecDeque<media::PendingSample>,
     out_buf: BytesMut,
     udp_out: VecDeque<RtspUdpDatagram>,
+    udp_bytes: usize,
+    generation: u64,
+    tcp_accepted: u64,
+    tcp_completions: VecDeque<(u64, usize, egress::Completion)>,
     events: VecDeque<RtspEngineEvent>,
-    middlewares: Vec<Box<dyn RtspMiddleware + Send>>,
     presentation: Option<Presentation>,
     range: Option<String>,
     session_id: Option<String>,
@@ -122,13 +134,20 @@ impl std::fmt::Debug for RtspServerEngine {
 impl RtspServerEngine {
     pub fn new(anchor: ClockAnchor) -> Self {
         Self {
+            response_observer: None,
             anchor,
             codec: RtspMessageFramed,
             in_buf: BytesMut::with_capacity(16 * 1024),
+            input_generation: 0,
+            resume_input: false,
+            pending_samples: VecDeque::new(),
             out_buf: BytesMut::with_capacity(32 * 1024),
             udp_out: VecDeque::new(),
+            udp_bytes: 0,
+            generation: 0,
+            tcp_accepted: 0,
+            tcp_completions: VecDeque::new(),
             events: VecDeque::new(),
-            middlewares: Vec::new(),
             presentation: None,
             range: None,
             session_id: None,
@@ -139,10 +158,6 @@ impl RtspServerEngine {
             tracks: Vec::new(),
             interleaved_channels: InterleavedChannels::default(),
         }
-    }
-
-    pub fn add_middleware(&mut self, middleware: Box<dyn RtspMiddleware + Send>) {
-        self.middlewares.push(middleware);
     }
 
     #[inline]
@@ -200,11 +215,15 @@ impl RtspServerEngine {
 
     /// Tear down all active RTP/RTCP tracks and reset session state.
     pub fn reset_presentation(&mut self) {
+        self.pending_samples.clear();
         self.tracks.clear();
         self.interleaved_channels = InterleavedChannels::default();
         self.session_id = None;
         self.presentation = None;
         self.udp_out.clear();
+        self.generation = self.generation.wrapping_add(1);
+        self.tcp_completions.clear();
+        self.udp_bytes = 0;
         self.events.clear();
         self.range = None;
         self.waiting_for_video_keyframe = false;
@@ -219,6 +238,10 @@ impl RtspServerEngine {
     }
 
     #[inline]
+    pub(crate) fn partial_input(&self) -> Option<u64> {
+        (!self.in_buf.is_empty()).then_some(self.input_generation)
+    }
+
     pub fn out_buf(&self) -> &[u8] {
         &self.out_buf
     }
@@ -230,17 +253,7 @@ impl RtspServerEngine {
 
     #[inline]
     pub fn pending_outbound_len(&self) -> usize {
-        self.out_buf.len()
-    }
-
-    #[inline]
-    pub fn on_outbound_written(&mut self, n: usize) {
-        self.out_buf.advance(n.min(self.out_buf.len()));
-    }
-
-    #[inline]
-    pub fn pop_outbound_udp(&mut self) -> Option<RtspUdpDatagram> {
-        self.udp_out.pop_front()
+        self.out_buf.len() + self.udp_bytes
     }
 
     #[inline]
@@ -248,9 +261,15 @@ impl RtspServerEngine {
         !self.udp_out.is_empty()
     }
 
-    /// Step the RTSP framing & protocol state machine, returning the next ready event if any.
+    pub fn needs_step(&self) -> bool {
+        self.resume_input
+    }
+
+    /// Process at most 32 messages, including ones handled entirely inside
+    /// the engine. Check needs_step before parking the transport.
     pub fn step(&mut self, now: Instant) -> RtspServerResult<Option<RtspEngineEvent>> {
-        loop {
+        self.resume_input = false;
+        for _ in 0..32 {
             if let Some(ev) = self.events.pop_front() {
                 return Ok(Some(ev));
             }
@@ -260,6 +279,7 @@ impl RtspServerEngine {
             let Some(msg) = self.codec.decode(&mut self.in_buf)? else {
                 return Ok(None);
             };
+            self.input_generation = self.input_generation.wrapping_add(1);
 
             match msg {
                 RtspMessage::Interleaved(interleaved) => {
@@ -269,7 +289,6 @@ impl RtspServerEngine {
                     tracing::debug!(status = ?response.status(), "received rtsp response from peer");
                 }
                 RtspMessage::Request(request) => {
-                    let request = self.run_pre_request(request)?;
                     if !self.validate_request_session(&request) {
                         self.encode_response_for_request(
                             &request,
@@ -336,6 +355,8 @@ impl RtspServerEngine {
                 }
             }
         }
+        self.resume_input = true;
+        Ok(None)
     }
 
     /// Encode and queue an RTSP response to an outstanding [`RtspEngineEvent::ControlRequest`].
@@ -364,36 +385,40 @@ impl RtspServerEngine {
         }
     }
 
-    fn run_pre_request(&mut self, request: RtspRequest) -> RtspServerResult<RtspRequest> {
-        self.middlewares
-            .iter_mut()
-            .try_fold(request, |req, mid| mid.pre_request(req))
-    }
-
-    fn run_pre_response(
-        &mut self,
-        request: &RtspRequest,
-        response: RtspResponse,
-    ) -> RtspServerResult<RtspResponse> {
-        self.middlewares
-            .iter_mut()
-            .try_fold(response, |res, mid| mid.pre_response(request, res))
-    }
-
     fn encode_response_for_request(
         &mut self,
         request: &RtspRequest,
         response: RtspResponse,
     ) -> RtspServerResult<()> {
-        let mut response = self.run_pre_response(request, response)?;
+        let mut response = response;
+        response.set_header(
+            RtspHeader::CSeq,
+            request.headers().cseq().unwrap_or(0).to_string(),
+        )?;
+        response.set_header(RtspHeader::Server, crate::SERVER_AGENT)?;
+        response.set_header(RtspHeader::Date, chrono::Utc::now().to_rfc2822())?;
+        response.set_version(request.version().clone())?;
         if let Some(ref session_id) = self.session_id
             && !request.headers().contains(RtspHeader::Session)
             && !response.headers().contains(RtspHeader::Session)
         {
             response.set_header(RtspHeader::Session, session_id)?;
         }
+        let status = response.status().into();
+        let mut reply = BytesMut::new();
         self.codec
-            .encode(RtspMessage::Response(response), &mut self.out_buf)?;
+            .encode(RtspMessage::Response(response), &mut reply)?;
+        self.reserve_output(reply.len(), true)?;
+        self.out_buf.extend_from_slice(&reply);
+        if let Some(obs) = &self.response_observer {
+            obs.on_response(
+                request,
+                status,
+                self.mode,
+                self.session_id.as_deref(),
+                !self.tracks.is_empty(),
+            );
+        }
         Ok(())
     }
 }

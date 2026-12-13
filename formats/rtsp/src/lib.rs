@@ -178,6 +178,20 @@ a=tool:libavformat 61.7.100\r\n\
 m=video 0 RTP/AVP 96\r\n";
 
     #[test]
+    fn rejects_oversize_before_waiting_for_body_or_line_ending() {
+        for bytes in [
+            vec![b'A'; 8193],
+            b"RTSP/1.0 200 OK\r\nContent-Length: 1048577\r\n\r\n".to_vec(),
+            b"ANNOUNCE rtsp://host/live/a RTSP/1.0\r\nContent-Length: 1048577\r\n\r\n".to_vec(),
+        ] {
+            assert!(matches!(
+                <super::RtspMessage as wire_codec::WireFrame>::peek_frame_len(&bytes),
+                Err(super::RtspMessageError::LimitExceeded(_))
+            ));
+        }
+    }
+
+    #[test]
     fn decode_announce_split_headers_and_sdp_body() {
         assert_eq!(ANNOUNCE_BODY.len(), 120);
 
@@ -415,9 +429,9 @@ Content-Length: 120\r\n\r\n";
                 .build()
                 .unwrap();
             let request =
-                RtspRequest::decode_from_slice(&request.encode_to_bytes().unwrap()).unwrap();
+                RtspRequest::decode_exact(&request.encode_to_bytes().unwrap()[..]).unwrap();
             let response =
-                RtspResponse::decode_from_slice(&response.encode_to_bytes().unwrap()).unwrap();
+                RtspResponse::decode_exact(&response.encode_to_bytes().unwrap()[..]).unwrap();
             for (headers, body) in [
                 (request.headers(), request.body()),
                 (response.headers(), response.body()),

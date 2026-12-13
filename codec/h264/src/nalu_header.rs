@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn forbidden_zero_bit_error_preserves_offending_byte() {
         assert!(matches!(
-            NaluHeader::decode_from_slice(&[0xE7]),
+            NaluHeader::decode_exact(&[0xE7][..]),
             Err(H264CodecError::ForbiddenZeroBitSet(0xE7))
         ));
     }

@@ -269,7 +269,7 @@ mod tests {
     macro_rules! decode {
         ($file:expr) => {{
             let data = include_bytes!($file);
-            Value::decode_from_slice(&data[..])
+            Value::decode_exact(&data[..])
         }};
     }
 
@@ -288,7 +288,7 @@ mod tests {
         let report = Value::inspect_slice(bytes);
         assert_eq!(
             report.parsed.unwrap(),
-            Value::decode_from_slice(bytes).unwrap()
+            Value::decode_exact(bytes.as_slice()).unwrap()
         );
         let tree = report.tree;
         assert_eq!(
@@ -318,7 +318,7 @@ mod tests {
         avmplus.extend([0x09, 0x03, 0x01].repeat(1000));
         for bytes in [objects, avmplus] {
             assert!(matches!(
-                Value::decode_from_slice(&bytes),
+                Value::decode_exact(&bytes[..]),
                 Err(AmfError::NestingTooDeep)
             ));
             assert!(matches!(

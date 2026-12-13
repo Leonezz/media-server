@@ -39,7 +39,8 @@ pub(super) fn single_header(
         .transpose()
 }
 
-async fn admit<T: Intent + Send>(
+#[tracing::instrument(target = "yams.span", name = "http.admit", skip_all)]
+pub(crate) async fn admit<T: Intent + Send>(
     parts: &Parts,
     ctx: &HttpServerContext,
     protocol: AuthProtocol,
@@ -60,7 +61,7 @@ async fn admit<T: Intent + Send>(
 
 // The router has matched exactly two trailing segments. Read those raw
 // segments to detect malformed escapes and decode each exactly once.
-fn stream_target(parts: &Parts, suffix: &str) -> Result<StreamIdentifier, ParamError> {
+pub(super) fn stream_target(parts: &Parts, suffix: &str) -> Result<StreamIdentifier, ParamError> {
     let mut segments = parts.uri.path().rsplit('/');
     let name = decode_segment(segments.next().ok_or(ParamError::Target)?)?;
     let app = decode_segment(segments.next().ok_or(ParamError::Target)?)?;
@@ -163,4 +164,66 @@ impl FromRequestParts<HttpServerContext> for Resource {
             .await?,
         ))
     }
+}
+
+/// The layer is installed on management routes only. Unclassified routes fail closed.
+pub(crate) async fn management(
+    axum::extract::State(ctx): axum::extract::State<HttpServerContext>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> HttpServerResult<axum::response::Response> {
+    use axum::{body::Body, extract::MatchedPath};
+    use futures::StreamExt;
+    use server_utils::auth::ManagementAction::*;
+    if req.method() == Method::OPTIONS {
+        return Ok(next.run(req).await);
+    }
+    let (mut parts, body) = req.into_parts();
+    let route = parts
+        .extensions
+        .get::<MatchedPath>()
+        .ok_or(StatusCode::FORBIDDEN)?
+        .as_str();
+    let action = match route {
+        "/rest/v1/hello" | "/rest/v1/server-info" => ServerInfo,
+        "/rest/v1/overview" => Overview,
+        "/rest/v1/system/cpu" => SystemCpu,
+        "/debug/pprof/profile" => CpuProfile,
+        "/metrics" => Metrics,
+        "/rest/v1/streams" => ListStreams,
+        "/rest/v1/streams/{app}/{stream}" => ReadStream(stream_target(&parts, "")?),
+        "/rest/v1/sessions" => ListSessions,
+        "/rest/v1/sessions/{session_id}" => ReadSession(decode_segment(
+            parts
+                .uri
+                .path()
+                .rsplit('/')
+                .next()
+                .ok_or(ParamError::Target)?,
+        )?),
+        "/rest/v1/events" => EventHistory,
+        "/rest/v1/events/stream" => LiveEvents,
+        _ => return Err(StatusCode::FORBIDDEN.into()),
+    };
+    let live = action == LiveEvents;
+    let authorized = admit(&parts, &ctx, AuthProtocol::Management, action).await?;
+    let grant = authorized.grant().clone();
+    parts.extensions.insert(grant.access_scope());
+    parts.headers.remove(header::AUTHORIZATION);
+    let req = axum::extract::Request::from_parts(parts, body);
+    let response = tokio::select! {
+        biased;
+        _=grant.expired()=>return Err(StatusCode::FORBIDDEN.into()),
+        r=next.run(req)=>r,
+    };
+    Ok(if live {
+        response.map(|body| {
+            Body::from_stream(
+                body.into_data_stream()
+                    .take_until(async move { grant.expired().await }),
+            )
+        })
+    } else {
+        response
+    })
 }

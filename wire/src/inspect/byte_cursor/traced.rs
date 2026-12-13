@@ -3,7 +3,7 @@ mod cursor;
 
 use std::{borrow::Cow, fmt, ops::Range};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use crate::{
     byte_reader::ByteReader,
@@ -162,12 +162,12 @@ impl InspectByteReader {
         );
     }
 
-    fn read_uleb128(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
+    fn read_uleb128(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64> {
         let desc = field.descriptor();
         let start = self.pos;
         let mut r = ByteReader::from_slice(&self.root[self.pos..self.limit]);
         let before = r.remaining();
-        match r.read_uleb128() {
+        match r.read_uleb128_bounded(max_bytes) {
             Ok(val) => {
                 let consumed = before - r.remaining();
                 self.pos += consumed;
@@ -234,10 +234,8 @@ impl InspectByteReader {
                 Ok(val)
             }
             Err(err) => {
-                let end = self.limit;
-                self.pos = end;
-                self.logical_bits += ((end - start) * 8) as u32;
-                let span = BitSpan::from_byte_range(start, end);
+                // Record the attempted range but leave the cursor uncommitted.
+                let span = BitSpan::from_byte_range(start, self.limit);
                 let id = self.builder.push_node(
                     desc,
                     None,

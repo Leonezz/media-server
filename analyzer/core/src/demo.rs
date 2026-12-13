@@ -97,8 +97,8 @@ pub fn build_demo_flv_bytes() -> Bytes {
         0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x83, 0x19, 0x60,
     ]);
     let pps_ebsp = Bytes::from_static(&[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
-    let sps_nalu = NalUnit::decode_from_bytes(sps_ebsp).expect("demo SPS");
-    let pps_nalu = NalUnit::decode_from_bytes(pps_ebsp).expect("demo PPS");
+    let sps_nalu = NalUnit::decode_exact(sps_ebsp).expect("demo SPS");
+    let pps_nalu = NalUnit::decode_exact(pps_ebsp).expect("demo PPS");
     let sps = Sps::try_from(&sps_nalu).expect("demo SPS parse");
     let chroma = sps
         .get_chroma_format_idc()
@@ -265,10 +265,10 @@ pub fn build_demo_flv_from_h264_annexb(gop1_annexb: &[Bytes], gop2_annexb: &[Byt
     let (Some(sps_ebsp), Some(pps_ebsp)) = (sps_bytes, pps_bytes) else {
         return build_demo_flv_bytes();
     };
-    let Ok(sps_nalu) = NalUnit::decode_from_bytes(sps_ebsp) else {
+    let Ok(sps_nalu) = NalUnit::decode_exact(sps_ebsp) else {
         return build_demo_flv_bytes();
     };
-    let Ok(pps_nalu) = NalUnit::decode_from_bytes(pps_ebsp) else {
+    let Ok(pps_nalu) = NalUnit::decode_exact(pps_ebsp) else {
         return build_demo_flv_bytes();
     };
     let Ok(sps) = Sps::try_from(&sps_nalu) else {
@@ -448,7 +448,7 @@ fn push_flv_tag(out: &mut BytesMut, tag: FLVTag) {
 
 fn video_tag(
     timestamp: u32,
-    cts: u32,
+    cts: i32,
     frame_type: FrameTypeFLV,
     avc_packet_type: AVCPacketType,
     body: Bytes,

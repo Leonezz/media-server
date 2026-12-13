@@ -5,7 +5,7 @@ use std::{
 };
 
 use client_utils::{
-    sink::{ClientControl, FuturesMpscMediaSink},
+    sink::{ClientControl, frame_channel},
     tap::{MemoryTap, TapEvent, TapSignalingEvent},
 };
 use codec_common::{
@@ -28,7 +28,6 @@ use moq_formats::{
 };
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use observability::ObservabilityHub;
-use server_utils::service_bus::ServiceBus;
 use stream_center::{
     events::{PublishRequest, SubscribeRequest},
     gop::MediaFrame,
@@ -37,8 +36,7 @@ use stream_center::{
 };
 use stream_types::{EndpointInfo, StreamIdentifier};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::mpsc,
     time::{interval, timeout},
 };
@@ -48,19 +46,18 @@ use tokio_util::bytes::Bytes;
 mod h264;
 use h264::make_test_video_config;
 
+#[path = "../../servers/utils/tests/support/services.rs"]
+mod services_owner;
+use services_owner::ServiceTasks;
+
+#[path = "common/http.rs"]
+mod http;
+
 async fn http_get_json(port: u16, path: &str) -> serde_json::Value {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await.unwrap();
-    let resp_str = String::from_utf8(resp).unwrap();
-    let (head, body) = resp_str.split_once("\r\n\r\n").unwrap();
-    assert!(
-        head.starts_with("HTTP/1.1 200"),
-        "unexpected HTTP head: {head}"
-    );
-    serde_json::from_str(body).unwrap()
+    use client_utils::http::{HttpMethod, HttpRequest};
+    let (head, body) = http::exchange(port, HttpRequest::new(HttpMethod::Get, path)).await;
+    assert_eq!(head.status, 200);
+    serde_json::from_str(&body).unwrap()
 }
 
 #[test]
@@ -79,12 +76,10 @@ fn test_example_config_parses_moq_section() {
 
 #[tokio::test]
 async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability() {
-    let (obs_hub, _obs_layer) = ObservabilityHub::with_defaults();
-    let mut stream_center = StreamCenter::with_observability(obs_hub.clone());
+    let obs_hub = ObservabilityHub::with_defaults();
+    let stream_center = StreamCenter::with_observability(obs_hub.clone());
     let sc_tx = stream_center.handle();
-    tokio::spawn(async move {
-        let _ = stream_center.run().await;
-    });
+    let mut tasks = ServiceTasks::new(stream_center);
 
     let moq_srv = MoqServer::new(
         MoqServerConfig {
@@ -93,47 +88,44 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
             ..Default::default()
         },
         sc_tx.clone(),
+        server_utils::auth::AdmissionService::local_development(),
     )
     .with_observability(obs_hub.clone());
-    let moq_srv = moq_srv
-        .prepare(&tokio_util::sync::CancellationToken::new())
-        .await
-        .unwrap();
+    let moq_srv = moq_srv.prepare(tasks.cancellation()).await.unwrap();
     let moq_port = moq_srv.bound_port();
     let cert_hashes_handle = moq_srv.cert_hashes_handle();
     let initial_hashes = cert_hashes_handle.current_sha256_hashes();
-    tokio::spawn(async move {
-        let _ = moq_srv
-            .run_until(tokio_util::sync::CancellationToken::new())
-            .await;
-    });
+    tasks.start(|stop| moq_srv.run_until(stop));
 
     let http_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let http_port = http_listener.local_addr().unwrap().port();
-    let http_srv = HttpServer::try_new(http_listener, sc_tx.clone(), ServiceBus::new())
-        .unwrap()
-        .with_observability(obs_hub.clone())
-        .with_protocols_info(ServerProtocolsInfo {
-            version: "0.1.0".to_owned(),
-            http: ProtocolEndpointInfo {
-                enabled: true,
-                port: http_port,
-            },
-            rtmp: Default::default(),
-            rtsp: Default::default(),
-            webrtc_udp: Default::default(),
-            moq: MoqEndpointInfo {
-                enabled: true,
-                port: moq_port,
-                webtransport_path: "/moq".to_owned(),
-                cert_sha256_hashes: initial_hashes,
-            },
-            monitoring: None,
-        })
-        .with_moq_cert_hashes_getter(Arc::new(move || cert_hashes_handle.current_sha256_hashes()));
-    tokio::spawn(async move {
-        let _ = http_srv.run_until(Default::default()).await;
-    });
+    let http_srv = HttpServer::try_new(
+        http_listener,
+        sc_tx.clone(),
+        None,
+        server_utils::auth::AdmissionService::local_development(),
+    )
+    .unwrap()
+    .with_observability(obs_hub.clone())
+    .with_protocols_info(ServerProtocolsInfo {
+        version: "0.1.0".to_owned(),
+        http: ProtocolEndpointInfo {
+            enabled: true,
+            port: http_port,
+        },
+        rtmp: Default::default(),
+        rtsp: Default::default(),
+        webrtc_udp: Default::default(),
+        moq: MoqEndpointInfo {
+            enabled: true,
+            port: moq_port,
+            webtransport_path: "/moq".to_owned(),
+            cert_sha256_hashes: initial_hashes,
+        },
+        monitoring: None,
+    })
+    .with_moq_cert_hashes_getter(Arc::new(move || cert_hashes_handle.current_sha256_hashes()));
+    tasks.start(|stop| http_srv.run_until(stop));
 
     // 1. Verify `/rest/v1/server-info` exposes dynamic self-signed ECDSA P-256 SHA-256 cert fingerprint
     let info = http_get_json(http_port, "/rest/v1/server-info").await;
@@ -214,7 +206,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                     ChannelLayout::Stereo,
                     ts_ms * 1_000_000,
                 ),
-                payload: Bytes::from_static(b"opus-frame-moq"),
+                payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
             })
             .await
             .unwrap();
@@ -255,7 +247,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
         MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash.clone()]),
     )
     .with_tap(sub_tap.clone());
-    let (sink, mut wt_rx) = FuturesMpscMediaSink::channel(64);
+    let (sink, mut wt_rx) = frame_channel(64);
     let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(8);
     let pull_url = wt_url.clone();
     let pull_task = tokio::spawn(async move {
@@ -314,7 +306,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                         ChannelLayout::Stereo,
                         ts_ms * 1_000_000,
                     ),
-                    payload: Bytes::from_static(b"opus-live-tick"),
+                    payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
                 });
                 ts_ms += 33;
 
@@ -401,7 +393,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                         ChannelLayout::Stereo,
                         ts_ms * 1_000_000,
                     ),
-                    payload: Bytes::from_static(b"opus-fetch-tick"),
+                    payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
                 })
                 .await
                 .is_err()
@@ -438,6 +430,9 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     );
 
     pump_task.abort();
+    if let Err(error) = pump_task.await {
+        assert!(error.is_cancelled());
+    }
     let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
     let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
     drop(pub_tx);
@@ -451,15 +446,14 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
         .unwrap()
         .unwrap()
         .unwrap();
+    tasks.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
-    let mut stream_center = StreamCenter::new();
+    let stream_center = StreamCenter::new();
     let sc_tx = stream_center.handle();
-    tokio::spawn(async move {
-        let _ = stream_center.run().await;
-    });
+    let mut tasks = ServiceTasks::new(stream_center);
 
     let moq_srv = MoqServer::new(
         MoqServerConfig {
@@ -468,18 +462,12 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
             ..Default::default()
         },
         sc_tx.clone(),
+        server_utils::auth::AdmissionService::local_development(),
     );
-    let moq_srv = moq_srv
-        .prepare(&tokio_util::sync::CancellationToken::new())
-        .await
-        .unwrap();
+    let moq_srv = moq_srv.prepare(tasks.cancellation()).await.unwrap();
     let moq_port = moq_srv.bound_port();
     let cert_hash = moq_srv.cert_hashes_handle().current_sha256_hashes()[0].clone();
-    tokio::spawn(async move {
-        let _ = moq_srv
-            .run_until(tokio_util::sync::CancellationToken::new())
-            .await;
-    });
+    tasks.start(|stop| moq_srv.run_until(stop));
 
     // 1. Publish into StreamCenter simulating an RTMP upstream source
     let stream_id = StreamIdentifier {
@@ -544,7 +532,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
                 ChannelLayout::Stereo,
                 20_000_000,
             ),
-            payload: Bytes::from_static(b"rtmp-bridged-audio-0"),
+            payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
         })
         .await
         .unwrap();
@@ -555,7 +543,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     let url = format!("moqt://127.0.0.1:{moq_port}/moq/live/rtmp_src");
     let sub_client =
         MoqClient::new(MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash]));
-    let (sink, mut sub_rx) = FuturesMpscMediaSink::channel(64);
+    let (sink, mut sub_rx) = frame_channel(64);
     let (sub_ctrl_tx, sub_ctrl_rx) = mpsc::channel(8);
     let pull_task = tokio::spawn(async move {
         sub_client
@@ -603,7 +591,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
                         ChannelLayout::Stereo,
                         ts_ms * 1_000_000,
                     ),
-                    payload: Bytes::from_static(b"rtmp-bridged-audio-live"),
+                    payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
                 });
                 ts_ms += 33;
             }
@@ -611,10 +599,12 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     }
 
     assert!(got_vcfg && got_acfg && got_video && got_audio);
+    pub_resp.close().await.unwrap();
     let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
     timeout(Duration::from_secs(3), pull_task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    tasks.shutdown().await;
 }

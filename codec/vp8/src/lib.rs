@@ -60,7 +60,7 @@ mod tests {
             (1280, 900)
         );
 
-        let decoded = Vp8Frame::decode_from_bytes(raw.clone()).unwrap();
+        let decoded = Vp8Frame::decode_exact(raw.clone()).unwrap();
         assert_eq!(decoded, kf);
         assert_eq!(decoded.compressed_data.as_ptr(), unsafe {
             raw.as_ptr().add(10)
@@ -85,7 +85,7 @@ mod tests {
         let inter_raw = inter.encode_to_bytes().unwrap();
         assert_eq!(inter_raw.len(), 6);
         assert!(!Vp8FrameHeader::inspect(&inter_raw).unwrap().is_keyframe());
-        assert_eq!(Vp8Frame::decode_from_bytes(inter_raw).unwrap(), inter);
+        assert_eq!(Vp8Frame::decode_exact(inter_raw).unwrap(), inter);
     }
 
     #[test]
@@ -134,7 +134,7 @@ mod tests {
         let full = full_box.encode_to_bytes().unwrap();
         assert_eq!(full.len(), 12);
         assert_eq!(&full[..4], &[1, 0, 0, 0]);
-        assert_eq!(VpcCFullBox::decode_from_slice(&full).unwrap().record, rec);
+        assert_eq!(VpcCFullBox::decode_exact(&full[..]).unwrap().record, rec);
         assert_eq!(
             VpCodecConfigurationRecord::decode_vpcc_flexible(&full).unwrap(),
             rec

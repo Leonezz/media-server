@@ -2,7 +2,6 @@ use rtsp_formats::{consts::status::RtspStatus, response::RtspResponse};
 
 pub mod engine;
 pub mod errors;
-pub mod middleware;
 pub mod obs;
 pub mod server;
 pub mod session;

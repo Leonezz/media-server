@@ -1,11 +1,12 @@
 //! HTTP PATCH preconditions, ICE trickle/restart and the server-offer WHEP answer.
+use ice_formats::IceMode;
 use std::time::Instant;
+use webrtc_signaling::{WebRtcPatchSessionResponse, WebRtcSignalingError};
 
 use crate::{
     dtls::DtlsSession,
     negotiate::{NegotiatedSession, SessionRole, apply_whep_answer},
 };
-use server_utils::contracts::webrtc::{IceMode, WebRtcPatchSessionResponse, WebRtcSignalingError};
 use webrtc_formats::sdp_extension::{rfc8122::SetupRole, rfc8840::TrickleIceSdpFrag};
 
 use super::{TransportInput, WebRtcPeerEngine, WebRtcPeerEvent, tracks};
@@ -23,6 +24,7 @@ impl WebRtcPeerEngine {
         now: Instant,
         if_match: Option<&str>,
         body: &str,
+        restart_allowed: bool,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
         let normalized_if_match = normalize_etag(if_match);
         let frag = TrickleIceSdpFrag::parse(body)
@@ -47,6 +49,9 @@ impl WebRtcPeerEngine {
         }
 
         if ufrag_changed && pwd_changed {
+            if !restart_allowed {
+                return Err(WebRtcSignalingError::Forbidden);
+            }
             match normalized_if_match {
                 None => {
                     return Err(WebRtcSignalingError::PreconditionRequired(
@@ -76,9 +81,8 @@ impl WebRtcPeerEngine {
 
             self.events
                 .push_back(WebRtcPeerEvent::UfragRotated(new_creds.ufrag.clone()));
-            self.obs.on_ice_restarted(&new_creds.ufrag);
-            self.obs
-                .on_signaling_updated(&new_creds.ufrag, &self.negotiated);
+            self.obs.on_ice_restarted();
+            self.obs.on_signaling_updated(&self.negotiated);
             self.apply_remote_ice(now)?;
 
             let mid = self
@@ -171,8 +175,7 @@ impl WebRtcPeerEngine {
         self.negotiated = accepted;
         tracks::register_local_tracks(&mut self.mux_engine, &self.negotiated, outbound_rtx);
         self.egress.retain_accepted(&self.negotiated, &self.obs);
-        self.obs
-            .on_signaling_updated(self.transport.ice().local_ufrag(), &self.negotiated);
+        self.obs.on_signaling_updated(&self.negotiated);
         self.apply_remote_ice(now)?;
         Ok(WebRtcPatchSessionResponse::NoContent)
     }

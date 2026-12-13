@@ -38,8 +38,8 @@ pub enum ChunkMessageError {
     MetaDataError(#[from] amf_formats::errors::AmfError),
     #[error("get system time failed: {0}, this is wired")]
     SystemTimeError(#[from] SystemTimeError),
-    #[error("not error, just not a full chunk message")]
-    IncompleteChunk,
+    #[error("RTMP incomplete message budget exceeded")]
+    ReassemblyLimit,
 }
 
 pub type ChunkMessageResult<T> = Result<T, ChunkMessageError>;

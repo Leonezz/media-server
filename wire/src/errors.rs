@@ -11,6 +11,9 @@ pub enum WireCodecError {
         unit: &'static str,
     },
 
+    #[error("unexpected {0} trailing bytes")]
+    TrailingBytes(usize),
+
     #[error("length overflow: {value} exceeds maximum {max}")]
     LengthOverflow { value: usize, max: usize },
 

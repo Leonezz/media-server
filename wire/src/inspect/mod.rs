@@ -15,7 +15,7 @@ pub mod tree;
 
 use std::fmt;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 pub use bit_cursor::{
     BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
@@ -136,7 +136,7 @@ pub trait TextInspectWith<Ctx>: Sized {
 mod tests {
     use std::{borrow::Cow, cell::Cell};
 
-    use tokio_util::bytes::{Buf, Bytes};
+    use bytes::{Buf, Bytes};
 
     use super::*;
     use crate::{
@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(DummyPacket::SCHEMA.name(), "dummy_packet");
         assert_eq!(DummyPacket::SCHEMA.items.len(), 4);
 
-        let pkt = DummyPacket::decode_from_slice(&raw).unwrap();
+        let pkt = DummyPacket::decode_exact(&raw[..]).unwrap();
         assert_eq!(
             pkt,
             DummyPacket {

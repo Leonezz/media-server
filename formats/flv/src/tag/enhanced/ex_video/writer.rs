@@ -63,7 +63,7 @@ impl WireEncode for ExVideoTagHeader {
                 if self.packet_type == VideoPacketType::CodedFrames
                     && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC)
                 {
-                    writer.write_u24_be(track.composition_time.unwrap_or(0))?;
+                    writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                 }
             }
             Some(AvMultiTrackType::OneTrack) => {
@@ -81,7 +81,7 @@ impl WireEncode for ExVideoTagHeader {
                 if self.packet_type == VideoPacketType::CodedFrames
                     && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC)
                 {
-                    writer.write_u24_be(track.composition_time.unwrap_or(0))?;
+                    writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                 }
             }
             Some(AvMultiTrackType::ManyTracks) => {
@@ -116,7 +116,7 @@ impl WireEncode for ExVideoTagHeader {
                     writer.write_u8(track_id);
                     writer.write_u24_be(track_size)?;
                     if has_cts {
-                        writer.write_u24_be(track.composition_time.unwrap_or(0))?;
+                        writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                     }
                     writer.write_slice(payload);
                 }
@@ -148,7 +148,7 @@ impl WireEncode for ExVideoTagHeader {
                     writer.write_u8(track_id);
                     writer.write_u24_be(track_size)?;
                     if has_cts {
-                        writer.write_u24_be(track.composition_time.unwrap_or(0))?;
+                        writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                     }
                     writer.write_slice(payload);
                 }

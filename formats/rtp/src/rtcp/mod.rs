@@ -20,7 +20,6 @@ pub mod bye;
 pub mod common_header;
 pub mod compound_packet;
 pub mod feedback;
-pub mod framed;
 pub mod payload_types;
 pub mod receiver_report;
 pub mod report_block;

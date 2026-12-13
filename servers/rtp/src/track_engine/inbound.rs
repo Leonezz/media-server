@@ -8,7 +8,7 @@ use rtp_formats::{
     packet::RtpTrivialPacket,
     rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket},
 };
-use wire_codec::{WireDecode, WireFrame};
+use wire_codec::WireDecode;
 
 use super::RtpTrackEngine;
 use crate::{
@@ -38,13 +38,7 @@ impl Tracks<'_> {
         data: &[u8],
     ) -> RtpSessionResult<MuxedPacketOutput> {
         if is_rtcp_packet(data) {
-            let Some(len) = RtcpCompoundPacket::peek_frame_len(data)? else {
-                return Ok(MuxedPacketOutput::Incomplete);
-            };
-            let Some(bytes) = data.get(..len) else {
-                return Ok(MuxedPacketOutput::Incomplete);
-            };
-            let compound = RtcpCompoundPacket::decode_from_slice(bytes)?;
+            let compound = RtcpCompoundPacket::decode_exact(data)?;
             let feedback_events = self.receive_rtcp(now, &compound);
             return Ok(MuxedPacketOutput::Rtcp {
                 compound,
@@ -54,7 +48,7 @@ impl Tracks<'_> {
         if RtpHeader::peek_header_len(data).is_none_or(|len| data.len() < len) {
             return Ok(MuxedPacketOutput::Incomplete);
         }
-        let packet = RtpTrivialPacket::decode_from_slice(data)?;
+        let packet = RtpTrivialPacket::decode_exact(data)?;
         match &mut self {
             Self::Single(track) => track.on_inbound_rtp_packet(now, &packet),
             Self::Muxed(tracks) => {
@@ -72,16 +66,13 @@ impl Tracks<'_> {
         compound: &RtcpCompoundPacket,
     ) -> Vec<RtpFeedbackEvent> {
         let mut feedback_events = Vec::new();
-        // Dedicated RTSP callers receive prepared retransmissions. WebRTC
-        // confirms each send later via record_retransmitted/on_outgoing_rtx.
-        let count_prepared = matches!(self, Self::Single(_));
         for pkt in compound.packets() {
             match pkt {
                 RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack)) => {
                     let lost_seqs = nack.lost_sequence_numbers();
                     let (retransmit_packets, is_rtx) = self
                         .sender(nack.media_ssrc)
-                        .map(|track| track.retransmit(&lost_seqs, count_prepared))
+                        .map(|track| track.retransmit(&lost_seqs))
                         .unwrap_or_default();
                     feedback_events.push(RtpFeedbackEvent::Nack {
                         sender_ssrc: nack.sender_ssrc,
@@ -133,12 +124,9 @@ impl Tracks<'_> {
 }
 
 impl RtpTrackEngine {
-    fn retransmit(&mut self, lost: &[u16], count_prepared: bool) -> (Vec<RtpTrivialPacket>, bool) {
+    fn retransmit(&mut self, lost: &[u16]) -> (Vec<RtpTrivialPacket>, bool) {
         self.nack_rx_count = self.nack_rx_count.saturating_add(1);
         let packets = self.history.get_many(lost);
-        if count_prepared {
-            self.record_retransmitted(packets.len() as u64);
-        }
         let Some(rtx) = &mut self.outbound_rtx else {
             return (packets, false);
         };
@@ -147,11 +135,7 @@ impl RtpTrackEngine {
             .map(|orig| {
                 let seq = rtx.next_seq;
                 rtx.next_seq = seq.wrapping_add(1);
-                let packet = wrap_rtx_packet(orig, rtx.rtx_payload_type, rtx.rtx_ssrc, seq);
-                if count_prepared {
-                    rtx.record(packet.encoded_len() as u64);
-                }
-                packet
+                wrap_rtx_packet(orig, rtx.rtx_payload_type, rtx.rtx_ssrc, seq)
             })
             .collect();
         (wrapped, true)

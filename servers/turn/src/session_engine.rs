@@ -181,12 +181,20 @@ impl TurnServerSessionEngine {
     }
 
     /// Build a `200 Binding Success` response carrying `XOR-MAPPED-ADDRESS`, `MAPPED-ADDRESS`, and `FINGERPRINT`.
-    pub fn build_binding_response(&self, message: &StunMessage) -> TurnSessionResult<StunMessage> {
+    pub fn build_binding_response(
+        &self,
+        message: &StunMessage,
+        key: Option<&[u8]>,
+    ) -> TurnSessionResult<StunMessage> {
         let remote_addr = self.fivetuple.remote_addr();
+        let mut signing = Signing::fingerprint();
+        if let Some(key) = key {
+            signing = signing.with_integrity_key(key);
+        }
         Ok(StunMessage::success_response(message)
             .attr(&XorMappedAddress(remote_addr))?
             .attr(&MappedAddress(remote_addr))?
-            .finish(Signing::fingerprint())?)
+            .finish(signing)?)
     }
 
     /// Extract an [`StunAuthRequest`] and candidate `USERNAME` from an incoming STUN/TURN request.
@@ -206,43 +214,50 @@ impl TurnServerSessionEngine {
     }
 
     /// Validate STUN message integrity, unknown comprehension-required attributes, and RFC 8656 §6.2
-    /// pinned-username consistency given the `AuthMiddleware::authenticate_stun` result.
+    /// pinned-username consistency given the `StunCredentialProvider::lookup` result.
     pub fn verify_authenticated_request(
         &self,
         message: &StunMessage,
         req_username: Option<String>,
-        auth_result: Result<Option<StunSecret>, StunAuthError>,
+        auth_result: Result<StunSecret, StunAuthError>,
     ) -> TurnSessionResult<TurnAuthVerdict> {
         let raw = message.encode()?;
         match auth_result {
+            Err(StunAuthError::Unavailable) => {
+                observability::counter!("yams_turn_lookup_failed_total").increment(1);
+                Ok(TurnAuthVerdict::SilentDrop)
+            }
             Err(decision) => {
                 let (_, bytes) = StunServerEngine::build_auth_rejection(message, &decision)?;
                 let err_msg = StunMessage::decode(&bytes)?;
                 Ok(TurnAuthVerdict::Reject(err_msg))
             }
             Ok(secret) => {
-                if let Some(ref alloc_user) = self.authenticated_username
-                    && (secret.is_none() || req_username.as_ref() != Some(alloc_user))
-                {
-                    let err_msg = StunMessage::error_response(message)
-                        .attr(&ErrorCode::new(
-                            turn_formats::error_codes::WRONG_CREDENTIALS,
-                        ))?
-                        .finish(Signing::fingerprint())?;
-                    return Ok(TurnAuthVerdict::Reject(err_msg));
-                }
-
-                let integrity = stun_server::engine::integrity_from_secret(req_username, secret);
+                let integrity =
+                    stun_server::engine::integrity_from_secret(req_username, Some(secret));
                 match StunServerEngine::validate_request(
                     &raw,
                     &integrity,
                     false,
                     TURN_KNOWN_REQUIRED_ATTRS,
                 ) {
-                    Ok(v) => Ok(TurnAuthVerdict::Authorized {
-                        signing_key: v.signing_key,
-                        username: v.username,
-                    }),
+                    Ok(v) => {
+                        if let Some(ref alloc_user) = self.authenticated_username
+                            && (v.username.as_ref() != Some(alloc_user))
+                        {
+                            let err_msg = StunMessage::error_response(message)
+                                .attr(&ErrorCode::new(
+                                    turn_formats::error_codes::WRONG_CREDENTIALS,
+                                ))?
+                                .finish(Signing::fingerprint())?;
+                            return Ok(TurnAuthVerdict::Reject(err_msg));
+                        }
+
+                        Ok(TurnAuthVerdict::Authorized {
+                            signing_key: v.signing_key,
+                            username: v.username,
+                        })
+                    }
                     Err(StunValidationError::ErrorResponse { response_bytes, .. }) => {
                         let err_msg = StunMessage::decode(&response_bytes)?;
                         Ok(TurnAuthVerdict::Reject(err_msg))
@@ -594,12 +609,12 @@ mod tests {
             .verify_authenticated_request(
                 &alloc_req,
                 req_user,
-                Ok(Some(StunSecret::long_term_from_password(
+                Ok(StunSecret::long_term_from_password(
                     "alice",
                     "yams.local",
                     "n1",
                     "secret123",
-                ))),
+                )),
             )
             .unwrap()
         else {
@@ -661,12 +676,12 @@ mod tests {
             .verify_authenticated_request(
                 &bob_refresh,
                 bob_user,
-                Ok(Some(StunSecret::long_term_from_password(
+                Ok(StunSecret::long_term_from_password(
                     "bob",
                     "yams.local",
                     "n1",
                     "bobsecret",
-                ))),
+                )),
             )
             .unwrap()
         {

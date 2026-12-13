@@ -1,14 +1,13 @@
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroU64,
+    sync::Arc,
 };
 
 use codec_av1::{obu::encode_av1_obus, seq::inspect_av1_sample};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
-    audio::{
-        AudioCodecCommon, AudioFormat, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
-    },
+    audio::{AudioCodecCommon, AudioFormat, AudioFrameInfo},
     video::{
         Av1VideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
         Vp8VideoConfig, Vp9VideoConfig,
@@ -19,7 +18,7 @@ use codec_vp9::config::inspect_vp9_sample;
 use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
     codec_id::WebCodecsCodec,
-    loc::{LOC_MICROSECOND_TIMESCALE, LocHeaderView, LocProperty},
+    loc::{LocHeaderView, LocProperty},
     msf::{MsfCatalog, MsfCatalogDocument, MsfTrack, MsfTrackRole},
     primitives::{FullTrackName, GroupId, ObjectId},
 };
@@ -28,12 +27,33 @@ use tokio_util::bytes::Bytes;
 use crate::{
     codec_bridge::{
         decode_audio_config_from_track, decode_inline_loc_video_config,
-        decode_video_config_from_track, parse_h264_payload_auto, parse_hevc_payload_auto,
+        decode_video_config_from_track, parse_h264_payload, parse_hevc_payload,
     },
     errors::{MoqAdapterError, MoqAdapterResult},
 };
 
 const MAX_PRE_CATALOG_OBJECTS: usize = 32;
+const MAX_PRE_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct MoqIngestItem {
+    pub track_name: Option<Arc<str>>,
+    pub frame: MediaFrame,
+    pub inferred_timestamp: bool,
+}
+
+impl MoqIngestItem {
+    /// A center publication has one shared audio timeline and independent
+    /// video layers. Keep the name on both decoder config and coded video.
+    pub fn into_stream_frame(self) -> MediaFrame {
+        if self.frame.is_video() {
+            self.frame
+                .with_video_layer(self.track_name.map(|name| name.to_string()))
+        } else {
+            self.frame
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct PendingPreCatalogObject {
@@ -49,22 +69,29 @@ struct IngestTrackBinding {
     role: MsfTrackRole,
     codec: WebCodecsCodec,
     timescale: Option<NonZeroU64>,
-    audio_format: AudioFormat,
+    audio_format: Option<AudioFormat>,
+    name: Arc<str>,
+    config: Option<Arc<MediaFrame>>,
+    progress: TrackProgress,
 }
 
-/// Pure synchronous Sans-I/O ingest depackager converting incoming MSF Catalogs and LOC Objects
-/// into `StreamCenter` [`MediaFrame`]s.
+#[derive(Debug, Default, Clone)]
+struct TrackProgress {
+    last_video_init_bytes: Option<Bytes>,
+    last_inband_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
+    last_inband_hevc_sig: Option<Vec<u8>>,
+    last_inband_vp8_dims: Option<(u32, u32)>,
+    nalu_width: Option<u8>,
+    next_timestamp: Option<(GroupId, ObjectId, u64)>,
+}
+
+/// Per-publication MSF and LOC depackager.
 #[derive(Debug, Default)]
 pub struct MoqIngestEngine {
     catalog: Option<MsfCatalog>,
     tracks: HashMap<String, IngestTrackBinding>,
     pre_catalog_queue: VecDeque<PendingPreCatalogObject>,
-    last_video_init_bytes: Option<Vec<u8>>,
-    last_audio_init_bytes: Option<Vec<u8>>,
-    last_inband_sps_pps: Option<(Vec<u8>, Vec<u8>)>,
-    last_inband_hevc_sig: Option<Vec<u8>>,
-    last_inband_vp8_dims: Option<(u32, u32)>,
-    fallback_pts_us: u64,
+    pending_bytes: usize,
 }
 
 impl MoqIngestEngine {
@@ -80,36 +107,160 @@ impl MoqIngestEngine {
         self.tracks.keys().cloned().collect()
     }
 
-    /// Parse an incoming `"catalog"` track object (either `Snapshot` or `DeltaUpdate`),
-    /// update track bindings, and emit any changed `VideoConfig` / `AudioConfig` / `Metadata` frames.
-    pub fn on_catalog_object(&mut self, payload: &[u8]) -> MoqAdapterResult<Vec<MediaFrame>> {
-        let doc = MsfCatalogDocument::from_json_slice(payload)?;
-        match doc {
-            MsfCatalogDocument::Snapshot(snap) => {
-                self.catalog = Some(snap);
-            }
+    pub fn track_config(&self, name: &str) -> Option<&Arc<MediaFrame>> {
+        self.tracks.get(name)?.config.as_ref()
+    }
+
+    /// Validate and prepare the entire snapshot before changing any live bindings.
+    pub fn on_catalog_object(&mut self, payload: &[u8]) -> MoqAdapterResult<Vec<MoqIngestItem>> {
+        let mut removed = std::collections::HashSet::new();
+        let snap = match MsfCatalogDocument::from_json_slice(payload)? {
+            MsfCatalogDocument::Snapshot(snap) => snap,
             MsfCatalogDocument::Delta(delta) => {
-                let current = self.catalog.get_or_insert_with(MsfCatalog::default);
-                current.apply_delta(&delta)?;
+                let mut next = self
+                    .catalog
+                    .clone()
+                    .ok_or_else(|| MoqAdapterError::Catalog("delta before snapshot".into()))?;
+                next.apply_delta(&delta)?;
+                removed.extend(delta.remove_tracks.into_iter().map(|r| r.name));
+                next
             }
+        };
+        let mut candidate = Self::default();
+        let mut out = Vec::new();
+        let mut meta = StreamMetadata::default();
+        for track in &snap.tracks {
+            let name = &track.name;
+            if candidate.tracks.contains_key(name) {
+                return Err(MoqAdapterError::Catalog(format!("duplicate track {name}")));
+            }
+            let role = infer_track_role(track);
+            if !matches!(role, MsfTrackRole::Video | MsfTrackRole::Audio) {
+                continue;
+            }
+            let codec = track
+                .codec
+                .clone()
+                .ok_or_else(|| MoqAdapterError::Catalog(format!("missing codec on {name}")))?;
+            let timescale = track
+                .timescale
+                .map(|rate| {
+                    NonZeroU64::new(rate).ok_or_else(|| {
+                        MoqAdapterError::Catalog(format!("zero timescale on {name}"))
+                    })
+                })
+                .transpose()?;
+            let previous = self
+                .catalog
+                .as_ref()
+                .and_then(|c| c.tracks.iter().find(|t| t.name == *name));
+            if !removed.contains(name)
+                && let Some(prev) = previous
+                && prev.namespace == track.namespace
+                && prev.codec == track.codec
+                && prev.role == track.role
+                && prev.init_data == track.init_data
+                && prev.width == track.width
+                && prev.height == track.height
+                && prev.timescale == track.timescale
+                && prev.channel_config == track.channel_config
+                && prev.samplerate == track.samplerate
+                && let Some(binding) = self.tracks.get(name)
+            {
+                candidate.tracks.insert(name.clone(), binding.clone());
+                continue;
+            }
+            let mut binding = IngestTrackBinding {
+                role: role.clone(),
+                codec,
+                name: Arc::from(name.as_str()),
+                timescale,
+                config: None,
+                audio_format: None,
+                progress: TrackProgress::default(),
+            };
+            let config = match role {
+                MsfTrackRole::Video => {
+                    if !binding.codec.is_video() {
+                        return Err(MoqAdapterError::Catalog(format!(
+                            "wrong codec on video track {name}"
+                        )));
+                    }
+                    meta.width = track.width;
+                    meta.height = track.height;
+                    meta.frame_rate = track.framerate;
+                    meta.video_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
+                    decode_video_config_from_track(track)?.map(|cfg| {
+                        meta.video_codec = Some((&cfg).into());
+                        binding.progress.nalu_width = cfg.nalu_length_size();
+                        MediaFrame::VideoConfig {
+                            timestamp_nano: 0,
+                            config: Box::new(cfg),
+                            layer_id: None,
+                        }
+                    })
+                }
+                MsfTrackRole::Audio => {
+                    let (afmt, acfg) = decode_audio_config_from_track(track)?.ok_or_else(|| {
+                        MoqAdapterError::Catalog(format!("missing audio config on {name}"))
+                    })?;
+                    meta.audio_codec = Some((&acfg).into());
+                    meta.audio_sample_rate = Some(afmt.sample_rate.as_hz());
+                    meta.audio_sample_size = Some(afmt.sample_format.bit_depth());
+                    meta.audio_channels = Some(afmt.channels.count());
+                    meta.audio_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
+                    binding.audio_format = Some(afmt);
+                    Some(MediaFrame::AudioConfig {
+                        timestamp_nano: 0,
+                        audio_format: afmt,
+                        config: Box::new(acfg),
+                    })
+                }
+                _ => unreachable!(),
+            };
+            if let Some(frame) = config {
+                if role == MsfTrackRole::Video {
+                    binding.progress.last_video_init_bytes =
+                        track.decoded_init_data()?.map(Bytes::from);
+                }
+                binding.config = Some(Arc::new(frame.clone()));
+                out.push(MoqIngestItem {
+                    track_name: Some(binding.name.clone()),
+                    frame,
+                    inferred_timestamp: false,
+                });
+            }
+            candidate.tracks.insert(name.clone(), binding);
         }
-
-        let snap = self.catalog.as_ref().unwrap().clone();
-        let mut out = self.rebuild_bindings_and_configs(&snap)?;
-
-        // Replay any early media objects that arrived over QUIC out-of-order ahead of the initial catalog stream
-        let queued: Vec<PendingPreCatalogObject> = self.pre_catalog_queue.drain(..).collect();
-        for item in queued {
-            if let Ok(frames) = self.on_media_object(
+        if !out.is_empty() {
+            out.insert(
+                0,
+                MoqIngestItem {
+                    track_name: None,
+                    frame: MediaFrame::Metadata {
+                        timestamp_nano: 0,
+                        metadata: Box::new(meta),
+                    },
+                    inferred_timestamp: false,
+                },
+            );
+        }
+        candidate.catalog = Some(snap);
+        for item in self.pre_catalog_queue.drain(..) {
+            match candidate.on_media_object(
                 &item.track_name,
                 item.group_id,
                 item.object_id,
                 &item.properties,
                 item.payload,
             ) {
-                out.extend(frames);
+                Ok(frames) => out.extend(frames),
+                Err(error) => {
+                    tracing::warn!(%error, track = %item.track_name, group = item.group_id.0, object = item.object_id.0, "dropped invalid early MoQ object")
+                }
             }
         }
+        *self = candidate;
         Ok(out)
     }
 
@@ -121,7 +272,7 @@ impl MoqIngestEngine {
         object_id: ObjectId,
         properties: &[LocProperty],
         payload: Bytes,
-    ) -> MoqAdapterResult<Vec<MediaFrame>> {
+    ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
         if track_name == FullTrackName::CATALOG_TRACK_NAME {
             return self.on_catalog_object(&payload);
         }
@@ -132,53 +283,73 @@ impl MoqIngestEngine {
         let mut out = Vec::with_capacity(2);
         let loc_view = LocHeaderView::from_properties(properties);
 
-        // Allow ad-hoc tracks if publisher didn't send catalog first or sent inline LOC CodecString
-        let binding = if let Some(b) = self.tracks.get(track_name).cloned() {
-            b
-        } else if let Some(inline_codec) = &loc_view.codec_string {
-            let role = if inline_codec.is_video() {
-                MsfTrackRole::Video
+        if !self.tracks.contains_key(track_name) && self.catalog.is_none() {
+            if let Some(codec) = &loc_view.codec_string
+                && codec.is_video()
+            {
+                self.tracks.insert(
+                    track_name.to_owned(),
+                    IngestTrackBinding {
+                        role: MsfTrackRole::Video,
+                        codec: codec.clone(),
+                        name: Arc::from(track_name),
+                        timescale: None,
+                        audio_format: None,
+                        config: None,
+                        progress: TrackProgress::default(),
+                    },
+                );
             } else {
-                MsfTrackRole::Audio
-            };
-            let b = IngestTrackBinding {
-                role,
-                codec: inline_codec.clone(),
-                timescale: NonZeroU64::new(LOC_MICROSECOND_TIMESCALE),
-                audio_format: AudioFormat {
-                    sample_rate: SampleRate::Hz48000,
-                    sample_format: SampleFormat::S16,
-                    channels: ChannelLayout::Stereo,
-                },
-            };
-            self.tracks.insert(track_name.to_owned(), b.clone());
-            b
-        } else if self.catalog.is_none() && self.pre_catalog_queue.len() < MAX_PRE_CATALOG_OBJECTS {
-            self.pre_catalog_queue.push_back(PendingPreCatalogObject {
-                track_name: track_name.to_owned(),
-                group_id,
-                object_id,
-                properties: properties.to_vec(),
-                payload,
-            });
-            return Ok(Vec::new());
+                let mut size = payload.len().saturating_add(track_name.len());
+                for prop in properties {
+                    use moq_formats::transport::kvp::RawParamValue;
+                    size = size.saturating_add(std::mem::size_of::<LocProperty>());
+                    if let RawParamValue::Bytes(bytes) = prop.to_raw()?.value {
+                        size = size.saturating_add(bytes.len());
+                    }
+                }
+                if self.pre_catalog_queue.len() >= MAX_PRE_CATALOG_OBJECTS
+                    || self.pending_bytes.saturating_add(size) > MAX_PRE_CATALOG_BYTES
+                {
+                    return Err(MoqAdapterError::PreCatalogLimit);
+                }
+                self.pending_bytes += size;
+                self.pre_catalog_queue.push_back(PendingPreCatalogObject {
+                    track_name: track_name.to_owned(),
+                    group_id,
+                    object_id,
+                    properties: properties.to_vec(),
+                    payload,
+                });
+                return Ok(Vec::new());
+            }
+        }
+        let binding = self
+            .tracks
+            .get_mut(track_name)
+            .ok_or_else(|| MoqAdapterError::UnknownTrack(track_name.to_owned()))?;
+        let mut state = binding.progress.clone();
+        let previous = state.next_timestamp.take();
+        let pts_nano = if loc_view.timestamp.is_some() {
+            loc_view.timestamp_ns(binding.timescale)
         } else {
-            return Err(MoqAdapterError::UnknownTrack(track_name.to_owned()));
-        };
-
-        let pts_nano = loc_view.timestamp_ns(binding.timescale).unwrap_or_else(|| {
-            let ts = self.fallback_pts_us * 1_000;
-            self.fallback_pts_us += 20_000;
-            ts
-        });
-
-        match binding.role {
+            previous
+                .filter(|(group, object, _)| (*group, *object) == (group_id, object_id))
+                .map(|(_, _, pts)| pts)
+        }
+        .ok_or_else(|| MoqAdapterError::Timestamp {
+            track: track_name.into(),
+            group: group_id.0,
+            object: object_id.0,
+        })?;
+        match &binding.role {
             MsfTrackRole::Video => {
                 if let Some(inline_vcfg) = &loc_view.video_config
-                    && self.last_video_init_bytes.as_deref() != Some(inline_vcfg.as_ref())
+                    && state.last_video_init_bytes.as_deref() != Some(inline_vcfg.as_ref())
                 {
                     let vcfg = decode_inline_loc_video_config(&binding.codec, inline_vcfg)?;
-                    self.last_video_init_bytes = Some(inline_vcfg.to_vec());
+                    state.last_video_init_bytes = Some(inline_vcfg.clone());
+                    state.nalu_width = vcfg.nalu_length_size();
                     out.push(MediaFrame::VideoConfig {
                         timestamp_nano: pts_nano,
                         config: Box::new(vcfg),
@@ -189,18 +360,14 @@ impl MoqIngestEngine {
                 let marked_key = loc_view.video_frame_marking.is_some_and(|m| m.independent);
 
                 if binding.codec.is_h264() {
-                    let (nal_units, inband_cfg) =
-                        parse_h264_payload_auto(&payload, binding.codec.is_avc3_inband())?;
-                    if nal_units.is_empty() {
-                        return Ok(out);
-                    }
+                    let (nal_units, inband_cfg) = parse_h264_payload(payload, state.nalu_width)?;
 
                     if let Some((sps_raw, pps_raw, vcfg)) = inband_cfg {
                         let pair = (sps_raw, pps_raw);
-                        if self.last_inband_sps_pps.as_ref() != Some(&pair)
-                            && self.last_video_init_bytes.is_none()
+                        if state.last_inband_sps_pps.as_ref() != Some(&pair)
+                            && state.last_video_init_bytes.is_none()
                         {
-                            self.last_inband_sps_pps = Some(pair);
+                            state.last_inband_sps_pps = Some(pair);
                             out.push(MediaFrame::VideoConfig {
                                 timestamp_nano: pts_nano,
                                 config: Box::new(vcfg),
@@ -210,7 +377,7 @@ impl MoqIngestEngine {
                     }
 
                     let unit = VideoFrameUnit::H264 { nal_units };
-                    let is_key = marked_key || unit.has_idr() || (object_id.0 == 0 && marked_key);
+                    let is_key = marked_key || unit.has_idr();
 
                     out.push(MediaFrame::Video {
                         frame_info: VideoFrameInfo::new(
@@ -225,16 +392,12 @@ impl MoqIngestEngine {
                         payload: unit,
                     });
                 } else if binding.codec.is_hevc() {
-                    let (nal_units, inband_cfg) =
-                        parse_hevc_payload_auto(&payload, binding.codec.is_hev1_inband())?;
-                    if nal_units.is_empty() {
-                        return Ok(out);
-                    }
+                    let (nal_units, inband_cfg) = parse_hevc_payload(payload, state.nalu_width)?;
                     if let Some((sig, vcfg)) = inband_cfg
-                        && self.last_inband_hevc_sig.as_ref() != Some(&sig)
-                        && self.last_video_init_bytes.is_none()
+                        && state.last_inband_hevc_sig.as_ref() != Some(&sig)
+                        && state.last_video_init_bytes.is_none()
                     {
-                        self.last_inband_hevc_sig = Some(sig);
+                        state.last_inband_hevc_sig = Some(sig);
                         out.push(MediaFrame::VideoConfig {
                             timestamp_nano: pts_nano,
                             config: Box::new(vcfg),
@@ -264,10 +427,10 @@ impl MoqIngestEngine {
                             .map(|o| encode_av1_obus(std::slice::from_ref(o)));
                         let av1_cfg = Av1VideoConfig::from_sequence_header(seq, raw_obus);
                         let sig = av1_cfg.av1c.config_obus.to_vec();
-                        if self.last_inband_hevc_sig.as_ref() != Some(&sig)
-                            && self.last_video_init_bytes.is_none()
+                        if state.last_inband_hevc_sig.as_ref() != Some(&sig)
+                            && state.last_video_init_bytes.is_none()
                         {
-                            self.last_inband_hevc_sig = Some(sig);
+                            state.last_inband_hevc_sig = Some(sig);
                             out.push(MediaFrame::VideoConfig {
                                 timestamp_nano: pts_nano,
                                 config: Box::new(VideoConfig::from(av1_cfg)),
@@ -292,8 +455,8 @@ impl MoqIngestEngine {
                     let vp8_hdr = Vp8FrameHeader::inspect(&payload)?;
                     if let Some(kf) = vp8_hdr.keyframe() {
                         let dims = kf.display_dimensions();
-                        if self.last_inband_vp8_dims != Some(dims) {
-                            self.last_inband_vp8_dims = Some(dims);
+                        if state.last_inband_vp8_dims != Some(dims) {
+                            state.last_inband_vp8_dims = Some(dims);
                             out.push(MediaFrame::VideoConfig {
                                 timestamp_nano: pts_nano,
                                 config: Box::new(VideoConfig::Vp8(
@@ -320,10 +483,10 @@ impl MoqIngestEngine {
                     let vp9_hdr = inspect_vp9_sample(&payload)?;
                     if let Some(info) = vp9_hdr.intra_info() {
                         let dims = (info.render_width.get(), info.render_height.get());
-                        if self.last_inband_vp8_dims != Some(dims)
-                            && self.last_video_init_bytes.is_none()
+                        if state.last_inband_vp8_dims != Some(dims)
+                            && state.last_video_init_bytes.is_none()
                         {
-                            self.last_inband_vp8_dims = Some(dims);
+                            state.last_inband_vp8_dims = Some(dims);
                             out.push(MediaFrame::VideoConfig {
                                 timestamp_nano: pts_nano,
                                 config: Box::new(VideoConfig::Vp9(
@@ -363,13 +526,25 @@ impl MoqIngestEngine {
                         )));
                     }
                 };
+                let format = binding.audio_format.ok_or_else(|| {
+                    MoqAdapterError::Catalog(format!("missing audio configuration on {track_name}"))
+                })?;
+                if codec_id == AudioCodecCommon::OPUS {
+                    let summary = codec_opus::packet::OpusPacketSummary::inspect(&payload)?;
+                    let delta = u64::from(summary.total_samples_48k()) * 1_000_000_000 / 48_000;
+                    if let Some(next) = object_id.0.checked_add(1)
+                        && let Some(pts) = pts_nano.checked_add(delta)
+                    {
+                        state.next_timestamp = Some((group_id, ObjectId(next), pts));
+                    }
+                }
                 out.push(MediaFrame::Audio {
                     frame_info: AudioFrameInfo::new(
                         codec_id,
                         FrameType::CodedFrames,
-                        binding.audio_format.sample_rate,
-                        binding.audio_format.sample_format,
-                        binding.audio_format.channels,
+                        format.sample_rate,
+                        format.sample_format,
+                        format.channels,
                         pts_nano,
                     ),
                     payload,
@@ -380,156 +555,23 @@ impl MoqIngestEngine {
             }
         }
 
-        Ok(out)
-    }
-
-    fn rebuild_bindings_and_configs(
-        &mut self,
-        snap: &MsfCatalog,
-    ) -> MoqAdapterResult<Vec<MediaFrame>> {
-        let mut frames = Vec::new();
-        let mut meta = StreamMetadata::default();
-        let mut has_meta = false;
-
-        for track in &snap.tracks {
-            let role = infer_track_role(track);
-            let codec = track
-                .codec
-                .clone()
-                .unwrap_or_else(|| WebCodecsCodec::Custom(String::new()));
-            let timescale = track
-                .timescale
-                .and_then(NonZeroU64::new)
-                .or_else(|| NonZeroU64::new(LOC_MICROSECOND_TIMESCALE));
-
-            match role {
-                MsfTrackRole::Video => {
-                    meta.video_codec = Some(match &codec {
-                        WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => VideoCodecCommon::HEVC,
-                        WebCodecsCodec::Av01(_) => VideoCodecCommon::AV1,
-                        WebCodecsCodec::Vp8 => VideoCodecCommon::VP8,
-                        WebCodecsCodec::Vp09(_) => VideoCodecCommon::VP9,
-                        _ => VideoCodecCommon::AVC,
-                    });
-                    meta.width = track.width;
-                    meta.height = track.height;
-                    meta.frame_rate = track.framerate;
-                    meta.video_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
-                    has_meta = true;
-
-                    let init_sig = match track.decoded_init_data()? {
-                        Some(raw) => Some(raw),
-                        None if matches!(
-                            codec,
-                            WebCodecsCodec::Vp8 | WebCodecsCodec::Vp09(_) | WebCodecsCodec::Av01(_)
-                        ) =>
-                        {
-                            Some(
-                                format!(
-                                    "{codec}-{}x{}",
-                                    track.width.unwrap_or(0),
-                                    track.height.unwrap_or(0)
-                                )
-                                .into_bytes(),
-                            )
-                        }
-                        None => None,
-                    };
-                    if let Some(sig) = init_sig
-                        && self.last_video_init_bytes.as_ref() != Some(&sig)
-                        && let Some(vcfg) = decode_video_config_from_track(track)?
-                    {
-                        if let VideoConfig::Vp8(ref vp8) = vcfg
-                            && let (Some(w), Some(h)) = (vp8.width, vp8.height)
-                        {
-                            self.last_inband_vp8_dims = Some((w, h));
-                        }
-                        self.last_video_init_bytes = Some(sig);
-                        frames.push(MediaFrame::VideoConfig {
-                            timestamp_nano: 0,
-                            config: Box::new(vcfg),
-                            layer_id: None,
-                        });
-                    }
-
-                    self.tracks.insert(
-                        track.name.clone(),
-                        IngestTrackBinding {
-                            role: MsfTrackRole::Video,
-                            codec,
-                            timescale,
-                            audio_format: AudioFormat {
-                                sample_rate: SampleRate::Hz48000,
-                                sample_format: SampleFormat::S16,
-                                channels: ChannelLayout::Stereo,
-                            },
-                        },
-                    );
+        binding.progress = state;
+        Ok(out
+            .into_iter()
+            .map(|frame| {
+                if matches!(
+                    frame,
+                    MediaFrame::VideoConfig { .. } | MediaFrame::AudioConfig { .. }
+                ) {
+                    binding.config = Some(Arc::new(frame.clone()));
                 }
-                MsfTrackRole::Audio => {
-                    if let Some((afmt, acfg)) = decode_audio_config_from_track(track)? {
-                        meta.audio_codec = Some((&acfg).into());
-                        meta.audio_sample_rate = Some(afmt.sample_rate.as_hz());
-                        meta.audio_sample_size = Some(afmt.sample_format.bit_depth());
-                        meta.audio_channels = Some(afmt.channels.count());
-                        meta.audio_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
-                        has_meta = true;
-
-                        let init_sig = track
-                            .init_data
-                            .as_deref()
-                            .unwrap_or("opus-default")
-                            .as_bytes()
-                            .to_vec();
-                        if self.last_audio_init_bytes.as_ref() != Some(&init_sig) {
-                            self.last_audio_init_bytes = Some(init_sig);
-                            frames.push(MediaFrame::AudioConfig {
-                                timestamp_nano: 0,
-                                audio_format: afmt,
-                                config: Box::new(acfg),
-                            });
-                        }
-
-                        self.tracks.insert(
-                            track.name.clone(),
-                            IngestTrackBinding {
-                                role: MsfTrackRole::Audio,
-                                codec,
-                                timescale,
-                                audio_format: afmt,
-                            },
-                        );
-                    }
+                MoqIngestItem {
+                    track_name: Some(binding.name.clone()),
+                    frame,
+                    inferred_timestamp: loc_view.timestamp.is_none(),
                 }
-                other => {
-                    self.tracks.insert(
-                        track.name.clone(),
-                        IngestTrackBinding {
-                            role: other,
-                            codec,
-                            timescale,
-                            audio_format: AudioFormat {
-                                sample_rate: SampleRate::Hz48000,
-                                sample_format: SampleFormat::S16,
-                                channels: ChannelLayout::Stereo,
-                            },
-                        },
-                    );
-                }
-            }
-        }
-
-        if has_meta && !frames.is_empty() {
-            frames.insert(
-                0,
-                MediaFrame::Metadata {
-                    timestamp_nano: 0,
-                    metadata: Box::new(meta),
-                },
-            );
-        }
-
-        Ok(frames)
+            })
+            .collect())
     }
 }
 

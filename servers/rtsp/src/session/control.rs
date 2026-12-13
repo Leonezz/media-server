@@ -37,7 +37,7 @@ use crate::{
 
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
     pub(super) async fn respond(&mut self, request: RtspRequest) -> RtspServerResult<()> {
-        let span = tracing::debug_span!(
+        let span = tracing::debug_span!(target:"yams.span",
             "handle_rtsp_request",
             method = %request.method(),
             session_id = %self.obs.session_id(),
@@ -51,10 +51,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             Ok(resp) => resp,
             Err(RtspServerError::Authorization(AuthError::Unauthorized { challenge, .. })) => {
                 let mut builder = RtspResponse::builder(RtspStatus::Unauthorized);
-                if let Some(challenge) = challenge {
-                    builder = builder.header(RtspHeader::WWWAuthenticate, challenge)?;
+                {
+                    builder = builder.header(RtspHeader::WWWAuthenticate, challenge.to_string())?;
                 }
                 builder.build()?
+            }
+            Err(RtspServerError::Authorization(AuthError::Unavailable)) => {
+                rtsp_server_simple_response(RtspStatus::ServiceUnavailable)
             }
             Err(RtspServerError::Authorization(AuthError::Forbidden { .. })) => {
                 rtsp_server_simple_response(RtspStatus::Forbidden)
@@ -178,11 +181,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         {
             return Ok(resp);
         }
+        self.expires_at = description.grant().expires_at;
         self.role = ActiveRtspRole::Described {
-            negotiation: NegotiationSnapshot::from_description(
+            negotiation: Box::new(NegotiationSnapshot::from_description(
                 &media_description,
                 RevisionPolicy::Exact,
-            ),
+            )),
             selected_layer: media_description.selected_layer,
             description,
         };
@@ -220,6 +224,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         {
             return Ok(resp);
         }
+        self.expires_at = publisher.grant().expires_at;
         self.role = ActiveRtspRole::Announced(publisher);
         Ok(rtsp_server_simple_response(RtspStatus::OK))
     }
@@ -253,6 +258,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             publish.endpoint =
                 EndpointInfo::new(Some(self.obs.session_id().to_owned()), Some(self.peer_addr));
             let publication = self.center.publish(publish).await?;
+            if publisher.grant().is_expired() {
+                publication.close().await?;
+                return Err(AuthError::forbidden("expired grant").into());
+            }
             self.obs.on_stream_bound(id);
             self.role = ActiveRtspRole::Publishing(publication);
         }
@@ -313,10 +322,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             )
             .await?;
         let (_, intent, grant) = play.into_parts();
+        if grant.subject != description.grant().subject {
+            return Err(AuthError::forbidden("RTSP subject changed").into());
+        }
         let video = intent.options.tracks().video();
         let mut request = SubscribeRequest::negotiated(
             PlayProtocol::RTSP,
-            negotiation.clone(),
+            negotiation.as_ref().clone(),
             intent.options,
             audio,
             video,
@@ -333,6 +345,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 return Err(err.into());
             }
         };
+        self.expires_at = grant.expires_at;
+        if self
+            .expires_at
+            .is_some_and(|d| d <= tokio::time::Instant::now())
+        {
+            subscription.close().await?;
+            return Err(AuthError::forbidden("expired grant").into());
+        }
         self.obs
             .on_stream_bound(&subscription.publication().stream_id);
         self.role = ActiveRtspRole::Playing(subscription);

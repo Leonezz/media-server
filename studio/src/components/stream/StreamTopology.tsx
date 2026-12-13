@@ -45,7 +45,7 @@ export function StreamTopology({
   const events = useStudioStore((s) => s.events);
 
   const [showClosed, setShowClosed] = useState(false);
-  const [pliFlash, setPliFlash] = useState<{ throttled: boolean; seq: number } | null>(null);
+  const [pliFlash, setPliFlash] = useState<{ throttled: boolean; seq: string } | null>(null);
   const [rfInstance, setRfInstance] = useState<ReactFlowInstance<Node<CardNodeData>, Edge> | null>(
     null,
   );

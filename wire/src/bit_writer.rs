@@ -1,4 +1,4 @@
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use crate::{
     ebsp::rbsp_vec_to_ebsp_bytes,

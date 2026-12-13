@@ -65,7 +65,7 @@ impl RtpH264AccessUnit {
     }
 
     fn push(&mut self, packet: Range<usize>, raw: Bytes) -> Option<()> {
-        let rtp = RtpTrivialPacket::decode_from_bytes(raw).ok()?;
+        let rtp = RtpTrivialPacket::decode_exact(raw).ok()?;
         let header = &rtp.header;
         let identity = (
             header.ssrc,
@@ -525,7 +525,7 @@ fn classify_media_or_rtsp_payload(
     if payload.len() >= 12
         && (payload[0] >> 6) == 2
         && let Ok(pkt_slice) = source.slice_bytes(l7_range.clone())
-        && let Ok(packet) = RtpTrivialPacket::decode_from_bytes(pkt_slice)
+        && let Ok(packet) = RtpTrivialPacket::decode_exact(pkt_slice)
     {
         let rtp_hdr = &packet.header;
         let hdr_len = rtp_hdr.encoded_len();

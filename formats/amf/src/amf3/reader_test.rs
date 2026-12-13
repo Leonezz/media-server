@@ -9,7 +9,7 @@ mod tests {
     macro_rules! decode {
         ($file:expr) => {{
             let data = include_bytes!($file);
-            Value::decode_from_slice(&data[..])
+            Value::decode_exact(&data[..])
         }};
     }
 

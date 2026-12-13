@@ -1,7 +1,8 @@
 mod audio;
 mod video;
 
-use std::collections::HashMap;
+use codec_common::video::VideoCodecCommon;
+use std::collections::{HashMap, HashSet};
 
 use codec_common::audio::{AudioCodecCommon, AudioFormat};
 use flv_formats::tag::{
@@ -26,11 +27,11 @@ enum VideoTracks {
 }
 
 impl VideoTracks {
-    fn select(&mut self, track_id: u8, multitrack: bool) -> FlvAdapterResult<Option<String>> {
+    fn select(&self, track_id: u8, multitrack: bool) -> FlvAdapterResult<Option<String>> {
         match self {
             Self::All => Ok(multitrack.then(|| track_id.to_string())),
             Self::Single(selected) => {
-                if *selected.get_or_insert(track_id) != track_id {
+                if selected.is_some_and(|id| id != track_id) {
                     return Err(FlvAdapterError::MultipleTracks("video"));
                 }
                 Ok(None)
@@ -44,7 +45,9 @@ impl VideoTracks {
 #[derive(Debug, Clone)]
 pub struct FlvDemuxState {
     pub default_nalu_size_length: u8,
-    video_nalu_lengths: HashMap<u8, u8>,
+    video_configs: HashMap<u8, (VideoCodecCommon, Option<u8>)>,
+    // A damaged sequence header cannot silently rebind the previous width.
+    awaiting_config: HashSet<u8>,
     video_tracks: VideoTracks,
     audio_track: Option<u8>,
     audio_format: Option<(AudioCodecCommon, AudioFormat)>,
@@ -61,7 +64,8 @@ impl FlvDemuxState {
         assert!(matches!(default_nalu_size_length, 1 | 2 | 4));
         Self {
             default_nalu_size_length,
-            video_nalu_lengths: HashMap::new(),
+            video_configs: HashMap::new(),
+            awaiting_config: HashSet::new(),
             video_tracks: VideoTracks::All,
             audio_track: None,
             audio_format: None,
@@ -93,7 +97,7 @@ impl FlvDemuxState {
             timestamp,
             filter_enabled: false,
         };
-        let body_with_filter = FLVTagBodyWithFilter::decode_with_from_bytes(payload, &tag_header)?;
+        let body_with_filter = FLVTagBodyWithFilter::decode_with_exact(payload, &tag_header)?;
         flv_tag_to_media_frames(
             FLVTag {
                 tag_header,
@@ -105,9 +109,9 @@ impl FlvDemuxState {
 
     #[inline]
     pub fn video_nalu_length_for(&self, track_id: u8) -> u8 {
-        self.video_nalu_lengths
+        self.video_configs
             .get(&track_id)
-            .copied()
+            .and_then(|(_, width)| *width)
             .unwrap_or(self.default_nalu_size_length)
     }
 }

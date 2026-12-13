@@ -4,7 +4,7 @@ pub mod observability;
 pub mod whep;
 pub mod whip;
 
-mod media;
+pub(crate) mod media;
 
 #[cfg(test)]
 mod tests;

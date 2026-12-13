@@ -1,0 +1,347 @@
+use super::{FrameSink, SequencedMediaFrame};
+use crate::errors::{ClientUtilsError, ClientUtilsResult};
+use media_core::delivery::{DeliveryError, DeliveryPolicy, LiveBacklog, Offer, QueueLimits};
+use std::{
+    collections::VecDeque,
+    future::poll_fn,
+    pin::Pin,
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug)]
+pub struct SessionOptions {
+    pub delivery: DeliveryPolicy,
+    /// Independent of the bounded feedback channel. A cloned client may use
+    /// child tokens so terminating one session never cancels its siblings.
+    pub cancellation: CancellationToken,
+}
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            delivery: DeliveryPolicy::Live {
+                limits: QueueLimits::new(180, 8 * 1024 * 1024, Duration::from_secs(3)).unwrap(),
+                recovery_timeout: Duration::from_secs(8),
+            },
+            cancellation: CancellationToken::new(),
+        }
+    }
+}
+impl SessionOptions {
+    pub fn ordered() -> Self {
+        Self {
+            delivery: DeliveryPolicy::Ordered {
+                limits: QueueLimits::new(512, 16 * 1024 * 1024, Duration::from_secs(5)).unwrap(),
+                stall_timeout: Duration::from_secs(5),
+            },
+            cancellation: CancellationToken::new(),
+        }
+    }
+    /// During setup these protocols have no negotiated feedback path yet.
+    /// A closed feedback channel is inert. Explicit Stop still interrupts DNS,
+    /// TLS, authentication and the initial media probe.
+    pub async fn setup<T, E: From<ClientUtilsError>>(
+        &self,
+        controls: &mut Option<&mut tokio::sync::mpsc::Receiver<super::ClientControl>>,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                _=self.cancellation.cancelled()=>return Err(ClientUtilsError::Cancelled.into()),
+                command=async{controls.as_deref_mut().unwrap().recv().await},if controls.is_some()=>match command{
+                    Some(super::ClientControl::Stop)=>return Err(ClientUtilsError::Cancelled.into()),
+                    Some(_)=>{},
+                    None=>*controls=None,
+                },
+                result=&mut operation=>return result,
+            }
+        }
+    }
+    pub async fn until_cancelled<T, E: From<ClientUtilsError>>(
+        &self,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        tokio::select! {
+            biased;
+            _=self.cancellation.cancelled()=>Err(ClientUtilsError::Cancelled.into()),
+            result=operation=>result,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryProgress {
+    Advanced,
+    RequestKeyframe,
+    ConsumerClosed,
+}
+enum Queue {
+    Ordered {
+        items: VecDeque<(Instant, SequencedMediaFrame)>,
+        bytes: usize,
+    },
+    Live(Box<LiveBacklog<SequencedMediaFrame>>),
+}
+/// Keep the sole in-flight operation in the Sink. Dropping progress() only
+/// cancels the wait. Never submit an item twice after start_send succeeds.
+pub struct DeliveryDriver<S> {
+    sink: S,
+    queue: Queue,
+    policy: DeliveryPolicy,
+    flush_due: Option<Instant>,
+    feedback: bool,
+    submitted: u64,
+}
+
+impl<S: FrameSink> DeliveryDriver<S> {
+    pub fn new(sink: S, policy: DeliveryPolicy, video: bool) -> ClientUtilsResult<Self> {
+        policy.validate()?;
+        let queue = match policy {
+            DeliveryPolicy::Ordered { .. } => Queue::Ordered {
+                items: VecDeque::new(),
+                bytes: 0,
+            },
+            DeliveryPolicy::Live {
+                limits,
+                recovery_timeout,
+            } => Queue::Live(Box::new(LiveBacklog::new(limits, recovery_timeout, video)?)),
+        };
+        Ok(Self {
+            sink,
+            queue,
+            policy,
+            flush_due: None,
+            feedback: false,
+            submitted: 0,
+        })
+    }
+    pub fn offer(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
+        let now = tokio::time::Instant::now().into_std();
+        match &mut self.queue {
+            Queue::Live(q) => {
+                // A decoder restart requests one keyframe. Deltas received
+                // while waiting must not each generate fresh RTCP feedback.
+                let waiting = q.waiting_for_keyframe();
+                q.offer(item, now)?;
+                self.feedback = q.waiting_for_keyframe() && (!waiting || self.feedback);
+            }
+            Queue::Ordered { items, bytes } => {
+                let limits = self.policy.limits();
+                let size = item.frame.retained_bytes();
+                if size > limits.max_bytes() {
+                    return Err(DeliveryError::FrameTooLarge.into());
+                }
+                if items.len() >= limits.max_frames() || *bytes + size > limits.max_bytes() {
+                    return Err(DeliveryError::Overloaded.into());
+                }
+                *bytes += size;
+                items.push_back((now, item));
+            }
+        }
+        Ok(())
+    }
+    /// A pausable transport can keep the next frame outside the driver and
+    /// continue to service cancellation while ordered delivery drains.
+    pub fn can_accept(&self, item: &SequencedMediaFrame) -> bool {
+        match &self.queue {
+            Queue::Live(_) => true,
+            Queue::Ordered { items, bytes } => {
+                let limits = self.policy.limits();
+                let size = item.frame.retained_bytes();
+                size > limits.max_bytes()
+                    || (items.len() < limits.max_frames() && *bytes + size <= limits.max_bytes())
+            }
+        }
+    }
+    pub fn submitted(&self) -> u64 {
+        self.submitted
+    }
+    pub fn is_idle(&self) -> bool {
+        self.empty() && self.flush_due.is_none()
+    }
+    fn empty(&self) -> bool {
+        match &self.queue {
+            Queue::Live(q) => q.is_empty(),
+            Queue::Ordered { items, .. } => items.is_empty(),
+        }
+    }
+    fn deadline(&self) -> Option<Instant> {
+        let queued = match &self.queue {
+            Queue::Live(q) => q.deadline(),
+            Queue::Ordered { items, .. } => items
+                .front()
+                .map(|(at, _)| *at + self.policy.limits().max_age()),
+        };
+        queued.into_iter().chain(self.flush_due).min()
+    }
+    fn poll_sink(&mut self, cx: &mut Context<'_>) -> Poll<ClientUtilsResult<DeliveryProgress>> {
+        let now = tokio::time::Instant::now().into_std();
+        if self.flush_due.is_some_and(|due| due <= now) {
+            return Poll::Ready(Err(ClientUtilsError::DeliveryTimeout));
+        }
+        if self.deadline().is_some_and(|due| due <= now) {
+            match &mut self.queue {
+                Queue::Live(q) => self.feedback |= q.expire(now)? == Offer::WaitingForKeyframe,
+                Queue::Ordered { .. } => return Poll::Ready(Err(DeliveryError::Overloaded.into())),
+            }
+        }
+        if std::mem::take(&mut self.feedback) {
+            return Poll::Ready(Ok(DeliveryProgress::RequestKeyframe));
+        }
+        if self.flush_due.is_some() {
+            std::task::ready!(Pin::new(&mut self.sink).poll_flush(cx)).map_err(Into::into)?;
+            self.flush_due = None;
+            return Poll::Ready(Ok(DeliveryProgress::Advanced));
+        }
+        if self.empty() {
+            return Poll::Pending;
+        }
+        std::task::ready!(Pin::new(&mut self.sink).poll_ready(cx)).map_err(Into::into)?;
+        let item = match &mut self.queue {
+            Queue::Live(q) => q.pop_front().unwrap(),
+            Queue::Ordered { items, bytes } => {
+                let (_, item) = items.pop_front().unwrap();
+                *bytes -= item.frame.retained_bytes();
+                item
+            }
+        };
+        Pin::new(&mut self.sink)
+            .start_send(item)
+            .map_err(Into::into)?;
+        self.submitted += 1;
+        self.flush_due = Some(
+            now + match self.policy {
+                DeliveryPolicy::Ordered { stall_timeout, .. } => stall_timeout,
+                DeliveryPolicy::Live {
+                    recovery_timeout, ..
+                } => recovery_timeout,
+            },
+        );
+        Poll::Ready(Ok(DeliveryProgress::Advanced))
+    }
+    pub async fn progress(&mut self) -> ClientUtilsResult<DeliveryProgress> {
+        loop {
+            let deadline = self.deadline();
+            tokio::select! {
+                result=poll_fn(|cx|self.poll_sink(cx))=>return match result{
+                    Err(ClientUtilsError::SinkClosed)=>Ok(DeliveryProgress::ConsumerClosed),
+                    result=>result,
+                },
+                _=async{tokio::time::sleep_until(deadline.unwrap().into()).await},if deadline.is_some()=>{}
+            }
+        }
+    }
+    pub async fn drain(&mut self, owned: bool) -> ClientUtilsResult<()> {
+        let limit = match self.policy {
+            DeliveryPolicy::Ordered { stall_timeout, .. } => stall_timeout,
+            DeliveryPolicy::Live {
+                recovery_timeout, ..
+            } => recovery_timeout,
+        };
+        tokio::time::timeout(limit, async {
+            while !self.is_idle() {
+                if self.progress().await? == DeliveryProgress::ConsumerClosed {
+                    return Ok(());
+                }
+            }
+            if owned {
+                poll_fn(|cx| Pin::new(&mut self.sink).poll_close(cx))
+                    .await
+                    .map_err(Into::into)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| ClientUtilsError::DeliveryTimeout)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{pin_mut, poll};
+    use media_core::{MediaFrame, StreamMetadata};
+    use tokio::sync::oneshot;
+    fn frame(seq: u64) -> SequencedMediaFrame {
+        SequencedMediaFrame {
+            frame_seq: seq,
+            received_at: Instant::now(),
+            frame: MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Box::new(StreamMetadata::default()),
+            },
+        }
+    }
+    #[tokio::test]
+    async fn repeated_progress_cancellation_never_resubmits_an_accepted_frame() {
+        let (start, mut started) = oneshot::channel();
+        let (finish, done) = oneshot::channel();
+        let sink = Box::pin(futures::sink::unfold(
+            (Some(start), Some(done)),
+            |(mut start, mut done), item: SequencedMediaFrame| async move {
+                start.take().unwrap().send(item.frame_seq).unwrap();
+                done.take().unwrap().await.unwrap();
+                Ok::<_, ClientUtilsError>((start, done))
+            },
+        ));
+        let mut driver =
+            DeliveryDriver::new(sink, SessionOptions::ordered().delivery, false).unwrap();
+        driver.offer(frame(42)).unwrap();
+        assert_eq!(driver.progress().await.unwrap(), DeliveryProgress::Advanced);
+        for _ in 0..10 {
+            let progress = driver.progress();
+            pin_mut!(progress);
+            assert!(poll!(progress).is_pending());
+        }
+        assert_eq!(started.try_recv().unwrap(), 42);
+        finish.send(()).unwrap();
+        driver.drain(true).await.unwrap();
+        assert_eq!(driver.submitted(), 1);
+        assert!(driver.is_idle());
+    }
+    #[tokio::test]
+    async fn sink_failure_remains_distinct_from_consumer_close() {
+        for closed in [true, false] {
+            let sink = Box::pin(futures::sink::unfold(
+                (),
+                move |(), _: SequencedMediaFrame| async move {
+                    Err::<(), _>(if closed {
+                        ClientUtilsError::SinkClosed
+                    } else {
+                        ClientUtilsError::Io(std::io::Error::other("write failed"))
+                    })
+                },
+            ));
+            let mut driver =
+                DeliveryDriver::new(sink, SessionOptions::ordered().delivery, false).unwrap();
+            driver.offer(frame(1)).unwrap();
+            driver.progress().await.unwrap();
+            let outcome = driver.progress().await;
+            if closed {
+                assert!(matches!(outcome, Ok(DeliveryProgress::ConsumerClosed)))
+            } else {
+                assert!(matches!(outcome, Err(ClientUtilsError::Io(_))))
+            }
+        }
+    }
+    #[tokio::test]
+    async fn no_next_frame_is_required_to_drive_flush_or_timeout() {
+        let sink = Box::pin(futures::sink::unfold((), |(), _: SequencedMediaFrame| {
+            std::future::pending::<Result<(), ClientUtilsError>>()
+        }));
+        let policy = DeliveryPolicy::Ordered {
+            limits: QueueLimits::new(2, 4096, Duration::from_secs(1)).unwrap(),
+            stall_timeout: Duration::from_millis(20),
+        };
+        let mut driver = DeliveryDriver::new(sink, policy, false).unwrap();
+        driver.offer(frame(1)).unwrap();
+        driver.progress().await.unwrap();
+        assert!(matches!(
+            driver.progress().await,
+            Err(ClientUtilsError::DeliveryTimeout)
+        ));
+        assert_eq!(driver.submitted(), 1);
+    }
+}

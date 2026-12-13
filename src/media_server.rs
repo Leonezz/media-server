@@ -30,18 +30,22 @@ fn main() {
 }
 
 async fn async_main(config: yam_server::config::AppConfig) {
-    let (obs_hub, event_layer) = ObservabilityHub::with_defaults();
-    if let Err(err) = obs_hub.install_prometheus_recorder() {
-        eprintln!("warning: failed to install prometheus recorder: {err}");
-    }
+    let obs_hub = ObservabilityHub::with_defaults();
 
-    let otlp_layer = observability::OtlpTraceLayer::new(config.otlp().clone());
-    if let Err(err) = setup_logger_with_observability(config.logger(), event_layer, otlp_layer) {
+    let otlp = observability::OtlpRuntime::start(config.otlp().clone())
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("telemetry initialization failed: {error}");
+            process::exit(1);
+        });
+    if let Err(err) = setup_logger_with_observability(config.logger(), &otlp) {
         eprintln!("logger initialization failed: {err}");
         process::exit(1);
     }
 
-    if let Err(err) = yam_server::app_run_with_observability(config, obs_hub).await {
+    let outcome = yam_server::app_run_with_observability(config, obs_hub).await;
+    otlp.shutdown().await;
+    if let Err(err) = outcome {
         eprintln!("media server failed: {err}");
         process::exit(1);
     }

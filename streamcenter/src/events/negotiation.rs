@@ -47,6 +47,13 @@ impl NegotiationSnapshot {
         }
     }
 
+    pub(crate) fn bounded(&self) -> bool {
+        self.described.layers.len() <= 32
+            && self.described.layers.keys().all(|s| s.len() <= 256)
+            && self.described_layer.as_ref().is_none_or(|s| s.len() <= 256)
+            && !matches!(&self.layer, Layer::Fixed(Some(rid)) if rid.len() > 256)
+    }
+
     pub fn with_preferred_layer(mut self, rid: Option<String>) -> Self {
         self.layer = match rid {
             Some(rid) => Layer::Fixed(Some(rid)),

@@ -38,6 +38,7 @@ pub struct RtspSetupPlan<'a> {
     pub(super) control_uri: String,
     pub(super) media_sdp: SDPMediaDescription,
     pub(super) rtpmap: RtpMap,
+    pub(super) fmtp: Option<sdp_formats::attributes::fmtp::FormatParameters>,
     pub(super) transport: TransportHeader,
 }
 
@@ -156,7 +157,8 @@ impl RtspServerEngine {
             None
         };
 
-        let mut matched: Option<(String, SDPMediaDescription, RtpMap)> = None;
+        let mut matched: Option<(String, SDPMediaDescription, rtp_adapter::sdp::RtpTrackSpec)> =
+            None;
         for media in &presentation.sdp.media_description {
             let Some(control) = extract_media_control(media) else {
                 continue;
@@ -167,9 +169,9 @@ impl RtspServerEngine {
             {
                 continue;
             }
-            let Some(rtpmap) = media.get_rtp_map() else {
-                continue;
-            };
+            let rtpmap = rtp_adapter::sdp::RtpTrackSpec::select(media)
+                .map_err(|_| rtsp_server_simple_response(RtspStatus::BadRequest))?
+                .ok_or_else(|| rtsp_server_simple_response(RtspStatus::UnsupportedMediaType))?;
             matched = Some((control.url_to_str().to_owned(), media.clone(), rtpmap));
             break;
         }
@@ -199,7 +201,8 @@ impl RtspServerEngine {
             requested_interleaved: transport.interleaved,
             control_uri,
             media_sdp,
-            rtpmap,
+            rtpmap: rtpmap.map,
+            fmtp: rtpmap.fmtp,
             transport,
         })
     }

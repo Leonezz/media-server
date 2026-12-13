@@ -88,7 +88,7 @@ impl TryFrom<RtpTrivialPacket> for RtpH264Packet {
     type Error = RtpH264Error;
 
     fn try_from(value: RtpTrivialPacket) -> Result<Self, Self::Error> {
-        Self::decode_with_from_bytes(value.payload, value.header)
+        Self::decode_with_exact(value.payload, value.header)
     }
 }
 
@@ -132,7 +132,7 @@ mod tests {
         let report = RtpH264Packet::inspect_bytes(bytes.clone());
         assert!(report.tree.find_by_path("payload.first_byte").is_some());
         assert!(report.tree.find_by_path("padding_bytes").is_some());
-        let decoded = RtpH264Packet::decode_from_bytes(bytes.clone()).unwrap();
+        let decoded = RtpH264Packet::decode_exact(bytes.clone()).unwrap();
         assert_eq!(decoded.payload.encoded_len(), 3);
         assert_eq!(decoded.encode_to_bytes().unwrap(), bytes);
     }

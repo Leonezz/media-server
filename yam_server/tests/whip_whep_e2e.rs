@@ -54,13 +54,12 @@ async fn test_whip_to_whep_full_media_plane_opus_loopback() {
 #[tokio::test]
 async fn test_observability_endpoints_and_topology_e2e() {
     use observability::ObservabilityHub;
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-    let (hub, event_layer) = ObservabilityHub::with_defaults();
-    let _ = hub.install_prometheus_recorder();
-    let _ = tracing_subscriber::registry().with(event_layer).try_init();
+    let hub = ObservabilityHub::with_defaults();
+    let _telemetry = observability::TelemetryRuntime::start(&hub);
 
-    let http_port = services::start_with(hub, services::config(), |http| http).await;
+    let services = services::start_with(hub, services::config(), |http| http).await;
+    let http_port = services.port;
 
     // 1. Publish WHIP + subscribe WHEP
     let (code, whip_head, _) = send_http_request(
@@ -133,7 +132,11 @@ async fn test_observability_endpoints_and_topology_e2e() {
     let (code, _, ev_body) = send_http_request(http_port, "GET", "/rest/v1/events", None, "").await;
     assert_eq!(code, 200);
     let events: serde_json::Value = serde_json::from_str(&ev_body).unwrap();
-    assert!(events.as_array().is_some_and(|arr| !arr.is_empty()));
+    assert!(
+        events["events"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+    );
 
     // 7. DELETE WHIP session and verify post-mortem RecentClosedRing lookup!
     let (code, _, _) = send_http_request(http_port, "DELETE", &whip_loc, None, "").await;
@@ -145,6 +148,7 @@ async fn test_observability_endpoints_and_topology_e2e() {
     .await;
     assert_eq!(closed_rep["lifecycle"]["state"], "closed");
     assert_eq!(closed_rep["lifecycle"]["reason"], "client_delete");
+    services.tasks.shutdown().await;
 }
 
 #[tokio::test]

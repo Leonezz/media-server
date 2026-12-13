@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use codec_common::{
     audio::{AudioConfig, AudioFormat},
@@ -17,14 +17,16 @@ pub(crate) enum CacheUpdate {
 /// Only coded frames live here. Config and metadata are stored once per cache.
 #[derive(Debug, Default)]
 struct Gop {
-    media_frames: VecDeque<MediaFrame>,
+    media_frames: VecDeque<Arc<MediaFrame>>,
+    bytes: usize,
     video_count: usize,
     first_video_dts_nano: u64,
     last_video_dts_nano: u64,
 }
 
 impl Gop {
-    fn append(&mut self, frame: MediaFrame) {
+    fn append(&mut self, frame: Arc<MediaFrame>) {
+        self.bytes += frame.retained_bytes();
         if frame.is_video() {
             if self.video_count == 0 {
                 self.first_video_dts_nano = frame.get_decode_timestamp_ns();
@@ -43,6 +45,8 @@ pub struct GopQueue {
     pub metadata_frame: Option<MediaFrame>,
     gops: VecDeque<Gop>,
     total_frame_cnt: u64,
+    bytes: usize,
+    header_bytes: [usize; 3],
     video_count: usize,
     max_duration_ms: u64,
     max_frame_cnt: u64,
@@ -62,6 +66,8 @@ impl GopQueue {
             max_duration_ms,
             max_frame_cnt,
             total_frame_cnt: 0,
+            bytes: 0,
+            header_bytes: [0; 3],
             video_count: 0,
             dropped_gops_cnt: 0,
             dropped_video_cnt: 0,
@@ -117,6 +123,17 @@ impl GopQueue {
         self.total_frame_cnt as usize - self.video_count
     }
 
+    pub(crate) fn audio_config_bytes(&self) -> usize {
+        self.header_bytes[1]
+    }
+    pub(crate) fn video_config_bytes(&self) -> usize {
+        self.header_bytes[2]
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.bytes + self.header_bytes.iter().sum::<usize>()
+    }
+
     pub(crate) fn changes_decoder(&self, frame: &MediaFrame) -> bool {
         match frame {
             MediaFrame::VideoConfig { config, .. } => self
@@ -139,6 +156,7 @@ impl GopQueue {
     /// must not evict the current video GOP, and a layer change must preserve shared audio.
     fn invalidate(&mut self, video: bool) {
         self.metadata_frame = None;
+        self.header_bytes[0] = 0;
         if video {
             self.video_count = 0;
         }
@@ -147,6 +165,7 @@ impl GopQueue {
             for frame in old.media_frames {
                 if frame.is_video() == video {
                     self.total_frame_cnt -= 1;
+                    self.bytes -= frame.retained_bytes();
                 } else {
                     gop.append(frame);
                 }
@@ -167,6 +186,7 @@ impl GopQueue {
             {
                 self.invalidate(video);
             }
+            self.header_bytes[1 + usize::from(video)] = frame.retained_bytes();
             match frame {
                 MediaFrame::VideoConfig { config, .. } => self.video_config = Some(*config),
                 MediaFrame::AudioConfig {
@@ -179,20 +199,46 @@ impl GopQueue {
             return CacheUpdate::NewConfig;
         }
         if frame.is_metadata() {
+            self.header_bytes[0] = frame.retained_bytes();
             self.metadata_frame = Some(frame);
             return CacheUpdate::Cached;
         }
-        let first = self.gops.front().map_or(0, |g| g.first_video_dts_nano);
-        let last = self.gops.back().map_or(0, |g| g.last_video_dts_nano);
-        if ((last > first && last - first >= self.max_duration_ms.saturating_mul(1_000_000))
-            || self.total_frame_cnt >= self.max_frame_cnt)
-            && let Some(gop) = self.gops.pop_front()
-        {
-            self.dropped_gops_cnt += 1;
-            self.video_count -= gop.video_count;
-            self.dropped_video_cnt += gop.video_count as u64;
-            self.dropped_audio_cnt += (gop.media_frames.len() - gop.video_count) as u64;
-            self.total_frame_cnt -= gop.media_frames.len() as u64;
+        let bytes = frame.retained_bytes();
+        let dts = frame.get_decode_timestamp_ns();
+        while let Some(first) = self.gops.front().and_then(|g| g.media_frames.front()) {
+            let expired = dts.saturating_sub(first.get_decode_timestamp_ns())
+                >= self.max_duration_ms.saturating_mul(1_000_000);
+            if !expired
+                && self.total_frame_cnt < self.max_frame_cnt
+                && self.bytes + bytes <= 32 * 1024 * 1024
+            {
+                break;
+            }
+            // Audio-only history rolls one frame at a time. A dependent video
+            // suffix may only be evicted as a complete GOP.
+            if self.gops[0].video_count == 0 {
+                let gop = self.gops.front_mut().unwrap();
+                let old = gop.media_frames.pop_front().unwrap();
+                let size = old.retained_bytes();
+                self.bytes -= size;
+                gop.bytes -= size;
+                self.total_frame_cnt -= 1;
+                self.dropped_audio_cnt += 1;
+                if gop.media_frames.is_empty() {
+                    self.gops.pop_front();
+                }
+            } else {
+                let gop = self.gops.pop_front().unwrap();
+                self.bytes -= gop.bytes;
+                self.dropped_gops_cnt += 1;
+                self.video_count -= gop.video_count;
+                self.dropped_video_cnt += gop.video_count as u64;
+                self.dropped_audio_cnt += (gop.media_frames.len() - gop.video_count) as u64;
+                self.total_frame_cnt -= gop.media_frames.len() as u64;
+            }
+        }
+        if bytes > 32 * 1024 * 1024 || self.max_frame_cnt == 0 {
+            return CacheUpdate::Uncached;
         }
         if frame.is_video() && !frame.is_video_key_frame() && self.get_video_frame_cnt() == 0 {
             self.dropped_video_cnt += 1;
@@ -206,12 +252,13 @@ impl GopQueue {
         self.gops
             .back_mut()
             .expect("GOP created above")
-            .append(frame);
+            .append(Arc::new(frame));
+        self.bytes += bytes;
         self.total_frame_cnt += 1;
         CacheUpdate::Cached
     }
 
-    pub(crate) fn replay(&self, count: usize) -> impl Iterator<Item = &MediaFrame> {
+    pub(crate) fn replay(&self, count: usize) -> impl Iterator<Item = &Arc<MediaFrame>> {
         self.gops
             .iter()
             .skip(self.gops.len().saturating_sub(count))

@@ -58,24 +58,27 @@ impl Media for Publication {
         Ok(())
     }
 
-    async fn drive_media(&mut self) -> Option<MediaFrame> {
-        if let Some(frame) = self.pending.pop() {
-            return Some(frame);
-        }
-        self.input.recv().await
+    async fn drive_media(&mut self) -> WebRtcClientResult<MediaAction> {
+        let frame = match self.pending.pop() {
+            Some(frame) => Some(frame),
+            None => self.input.recv().await,
+        };
+        Ok(frame.map_or(MediaAction::End, |frame| {
+            MediaAction::Frame(Box::new(frame))
+        }))
     }
 
-    fn on_event(&mut self, event: WebRtcClientEvent) -> MediaAction {
+    fn on_event(&mut self, event: WebRtcClientEvent) -> WebRtcClientResult<()> {
         if let WebRtcClientEvent::KeyframeRequested { rid, .. } = event
             && let Some(tx) = &self.spec.keyframe_request_tx
         {
             let _ = tx.send(rid);
         }
-        MediaAction::Continue
+        Ok(())
     }
 }
 
-/// The first frame may never arrive. Allow Stop and sender teardown to end
+/// The first frame may never arrive. Allow explicit Stop to end
 /// probing without opening a signaling resource or starting a forwarding task.
 pub(super) async fn probe(
     frames: &mut mpsc::Receiver<MediaFrame>,
@@ -89,9 +92,10 @@ pub(super) async fn probe(
         () = async {
             while let Some(command) = rx.recv().await {
                 if command == ClientControl::Stop {
-                    break;
+                    return;
                 }
             }
+            std::future::pending::<()>().await
         } => Ok(None),
         result = probe_initial_whip_frames(frames) => result.map(Some),
     }
@@ -169,17 +173,23 @@ async fn probe_initial_whip_frames(
     frame_rx: &mut mpsc::Receiver<MediaFrame>,
 ) -> WebRtcClientResult<(WhipPublishSpec, Vec<MediaFrame>)> {
     let mut buffered = Vec::new();
+    let mut bytes = 0usize;
+    let deadline = time::Instant::now() + Duration::from_secs(5);
     let mut video_codec: Option<RtpVideoCodec> = None;
     let mut audio_codec: Option<RtpAudioCodec> = None;
     let mut discovered_rids: Vec<String> = Vec::new();
 
-    while let Some(frame) = frame_rx.recv().await {
+    while let Ok(Some(frame)) = time::timeout_at(deadline, frame_rx.recv()).await {
         let is_payload = record_probed_whip_frame(
             &frame,
             &mut video_codec,
             &mut audio_codec,
             &mut discovered_rids,
         );
+        bytes = bytes.saturating_add(frame.retained_bytes());
+        if buffered.len() >= 256 || bytes > 8 * 1024 * 1024 || time::Instant::now() >= deadline {
+            return Err(WebRtcClientError::NoSupportedMediaTracks);
+        }
         buffered.push(frame);
         if is_payload || (video_codec.is_some() && audio_codec.is_some()) {
             break;
@@ -197,13 +207,17 @@ async fn probe_initial_whip_frames(
             &mut audio_codec,
             &mut discovered_rids,
         );
+        bytes = bytes.saturating_add(frame.retained_bytes());
+        if buffered.len() >= 256 || bytes > 8 * 1024 * 1024 || time::Instant::now() >= deadline {
+            return Err(WebRtcClientError::NoSupportedMediaTracks);
+        }
         buffered.push(frame);
     }
 
     // If only one media type has appeared so far (e.g. audio-only Opus stream or staggered A/V startup),
     // wait up to 40ms for a companion track before negotiating an audio-only or video-only WHIP Offer.
     if (video_codec.is_some()) ^ (audio_codec.is_some()) {
-        let deadline = time::Instant::now() + Duration::from_millis(40);
+        let deadline = deadline.min(time::Instant::now() + Duration::from_millis(40));
         while video_codec.is_none() || audio_codec.is_none() {
             match time::timeout_at(deadline, frame_rx.recv()).await {
                 Ok(Some(frame)) => {
@@ -213,6 +227,13 @@ async fn probe_initial_whip_frames(
                         &mut audio_codec,
                         &mut discovered_rids,
                     );
+                    bytes = bytes.saturating_add(frame.retained_bytes());
+                    if buffered.len() >= 256
+                        || bytes > 8 * 1024 * 1024
+                        || time::Instant::now() >= deadline
+                    {
+                        return Err(WebRtcClientError::NoSupportedMediaTracks);
+                    }
                     buffered.push(frame);
                 }
                 _ => break,
@@ -248,4 +269,28 @@ async fn probe_initial_whip_frames(
         },
         buffered,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn invalid_whip_probe_is_bounded_even_when_the_sender_is_ready() {
+        let (tx, mut rx) = mpsc::channel(300);
+        for _ in 0..300 {
+            tx.try_send(MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Default::default(),
+            })
+            .unwrap();
+        }
+        let result = time::timeout(Duration::from_secs(1), probe_initial_whip_frames(&mut rx))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(WebRtcClientError::NoSupportedMediaTracks)
+        ));
+        assert!(!rx.is_empty());
+    }
 }

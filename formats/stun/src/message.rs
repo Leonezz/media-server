@@ -122,7 +122,7 @@ impl Message {
     }
 
     pub fn decode(raw: &[u8]) -> StunMessageResult<Self> {
-        Self::decode_from_slice(raw)
+        Self::decode_exact(raw)
     }
 
     /// Verify RFC 8489 §14.7 `FINGERPRINT` on raw STUN bytes.

@@ -17,14 +17,15 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let shutdown = shutdown.child_token();
+    let _stop = shutdown.clone().drop_guard();
     let mut tasks = JoinSet::new();
     let result = loop {
         tokio::select! {
             _ = shutdown.cancelled() => break Ok(()),
             Some(result) = tasks.join_next() => observe_session_exit(result),
-            accept = listener.accept() => match accept {
+            accept = listener.accept(), if tasks.len()<1024 => match accept {
                 Ok((socket, addr)) => {
-                    tasks.spawn(session(socket, addr, shutdown.clone()));
+                    tasks.spawn(session(socket, addr, shutdown.child_token()));
                 }
                 Err(err) if matches!(err.kind(),
                     io::ErrorKind::ConnectionAborted |
@@ -39,8 +40,19 @@ where
     drop(listener);
     // Give active sessions a chance to clean up even when the listener failed.
     shutdown.cancel();
-    while let Some(result) = tasks.join_next().await {
-        observe_session_exit(result);
+    if tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(result) = tasks.join_next().await {
+            observe_session_exit(result);
+        }
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            remaining = tasks.len(),
+            "TCP sessions exceeded drain deadline"
+        );
+        tasks.shutdown().await;
     }
     result
 }

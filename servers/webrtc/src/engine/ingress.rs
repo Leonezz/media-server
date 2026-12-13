@@ -28,7 +28,7 @@ pub(super) struct WhipIngress {
     pub(super) twcc_receiver: TwccReceiver,
     audio_sequencer: Option<RtpOpusSequencer>,
     session_media_epoch: Option<Instant>,
-    audio_ts_anchor: Option<(u32, u64)>,
+    audio_ts_anchor: Option<rtp_adapter::RtpMediaClock>,
     initial_remb_sent: bool,
 }
 
@@ -170,6 +170,28 @@ impl WebRtcPeerEngine {
         None
     }
 
+    fn bind_primary(&mut self, idx: usize, ssrc: u32) -> Option<usize> {
+        let layer = &mut self.ingress.video_layers[idx];
+        if let Some(previous) = layer.primary_ssrc
+            && previous != ssrc
+        {
+            let track = self.negotiated.video.as_ref()?;
+            // A replacement source cannot complete the previous source's pending fragments.
+            self.mux_engine.remove_track(previous);
+            *layer = InboundVideoLayer::register(
+                &mut self.mux_engine,
+                track,
+                idx,
+                layer.layer_id.clone(),
+                Some(ssrc),
+                None,
+            );
+        }
+        layer.primary_ssrc = Some(ssrc);
+        layer.paused = false;
+        Some(idx)
+    }
+
     fn resolve_primary_layer_index(&mut self, ssrc: u32, rid_ext: Option<&str>) -> Option<usize> {
         if let Some(idx) = self
             .ingress
@@ -181,9 +203,7 @@ impl WebRtcPeerEngine {
         }
         if let Some(rid) = rid_ext {
             if let Some(idx) = self.ingress.video_layers.iter().position(|l| l.rid == rid) {
-                self.ingress.video_layers[idx].primary_ssrc = Some(ssrc);
-                self.ingress.video_layers[idx].paused = false;
-                return Some(idx);
+                return self.bind_primary(idx, ssrc);
             }
             if let Some(ref v) = self.negotiated.video {
                 let new_idx = self.ingress.video_layers.len();
@@ -200,8 +220,7 @@ impl WebRtcPeerEngine {
             }
         }
         if self.ingress.video_layers.len() == 1 && self.ingress.video_layers[0].layer_id.is_none() {
-            self.ingress.video_layers[0].primary_ssrc = Some(ssrc);
-            return Some(0);
+            return self.bind_primary(0, ssrc);
         }
         let unbound_active: Vec<usize> = self
             .ingress
@@ -350,27 +369,26 @@ impl WebRtcPeerEngine {
         {
             if self.ingress.remote_audio_ssrc != Some(ssrc) {
                 self.ingress.remote_audio_ssrc = Some(ssrc);
+                self.ingress.audio_ts_anchor = None;
+                self.ingress.audio_sequencer = Some(RtpOpusSequencer::new(256, 1));
             }
             self.mux_engine
                 .record_remote_rtp_for_receiver(local_a_ssrc, &pkt, now);
             let epoch = *self.ingress.session_media_epoch.get_or_insert(now);
-            let (base, anchor_offset_ns) = *self.ingress.audio_ts_anchor.get_or_insert_with(|| {
-                (ts, now.saturating_duration_since(epoch).as_nanos() as u64)
+            let clock = self.ingress.audio_ts_anchor.get_or_insert_with(|| {
+                rtp_adapter::RtpMediaClock::new(
+                    ts,
+                    now.saturating_duration_since(epoch).as_nanos() as u64,
+                )
             });
 
             if let Some(sequencer) = &mut self.ingress.audio_sequencer
                 && sequencer.enqueue(pkt).is_ok()
             {
                 for item in sequencer.try_dump() {
-                    let mut frame = rtp_adapter::rtp_buffer_item_to_media_frame(
-                        item,
-                        base,
-                        OPUS_RTP_CLOCK_RATE,
-                    );
-                    if anchor_offset_ns > 0 {
-                        let shifted = frame.get_presentation_timestamp_ns() + anchor_offset_ns;
-                        frame.set_presentation_timestamp_ns(shifted);
-                    }
+                    let Some(frame) = clock.frame(item, OPUS_RTP_CLOCK_RATE) else {
+                        continue;
+                    };
                     self.events
                         .push_back(WebRtcPeerEvent::IngressMediaFrame(frame));
                 }
@@ -383,12 +401,12 @@ impl WebRtcPeerEngine {
         now: Instant,
         layer_idx: usize,
         rtp_ts: u32,
-    ) -> (u32, u64) {
+    ) -> &mut rtp_adapter::RtpMediaClock {
         let epoch = *self.ingress.session_media_epoch.get_or_insert(now);
         let offset_ns = now.saturating_duration_since(epoch).as_nanos() as u64;
-        *self.ingress.video_layers[layer_idx]
+        self.ingress.video_layers[layer_idx]
             .ts_anchor
-            .get_or_insert((rtp_ts, offset_ns))
+            .get_or_insert_with(|| rtp_adapter::RtpMediaClock::new(rtp_ts, offset_ns))
     }
 
     fn push_layer_rtp_packet(&mut self, now: Instant, layer_idx: usize, pkt: RtpTrivialPacket) {
@@ -403,8 +421,6 @@ impl WebRtcPeerEngine {
         packets: Vec<RtpTrivialPacket>,
     ) {
         for pkt in packets {
-            let (base, anchor_offset_ns) =
-                self.ensure_layer_ts_anchor(now, layer_idx, pkt.header.timestamp);
             let layer_tag = self.ingress.video_layers[layer_idx].layer_id.clone();
             let items = {
                 let layer = &mut self.ingress.video_layers[layer_idx];
@@ -434,14 +450,11 @@ impl WebRtcPeerEngine {
                         ));
                     }
                 }
-                let mut frame = rtp_adapter::rtp_buffer_item_to_media_frame(item, base, 90_000)
-                    .with_video_layer(layer_tag.clone());
-                if anchor_offset_ns > 0 {
-                    let shifted_pts = frame.get_presentation_timestamp_ns() + anchor_offset_ns;
-                    let shifted_dts = frame.get_decode_timestamp_ns() + anchor_offset_ns;
-                    frame.set_presentation_timestamp_ns(shifted_pts);
-                    frame.set_decode_timestamp_ns(shifted_dts);
-                }
+                let clock = self.ensure_layer_ts_anchor(now, layer_idx, item.rtp_timestamp());
+                let Some(frame) = clock.frame(item, 90_000) else {
+                    continue;
+                };
+                let frame = frame.with_video_layer(layer_tag.clone());
                 self.events
                     .push_back(WebRtcPeerEvent::IngressMediaFrame(frame));
             }

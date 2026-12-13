@@ -3,10 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rtp_formats::{
-    packet::{RtpTrivialPacket, sequencer::RtpTrivialSequencer},
-    rtcp::feedback::NackEntry,
-};
+use rtp_formats::rtcp::feedback::NackEntry;
 
 const DEFAULT_MAX_NACK_RETRIES: u8 = 10;
 const DEFAULT_MAX_NACK_AGE: Duration = Duration::from_millis(200);
@@ -126,7 +123,7 @@ impl LossDetector {
     }
 
     /// Poll due RFC 4585 NACK entries together with any sequence numbers permanently abandoned
-    /// on this poll so an upstream [`RtpTrivialSequencer`] can advance past unrecoverable gaps.
+    /// on this poll so an upstream `RtpTrivialSequencer` can advance past unrecoverable gaps.
     pub fn poll_nacks_with_abandoned(
         &mut self,
         now: Instant,
@@ -189,64 +186,16 @@ impl LossDetector {
     }
 }
 
-/// Thin wall-clock watchdog that observes [`RtpTrivialSequencer::pending_gap`] and skips any
-/// head-of-line gap remaining unrecovered past `max_wait`, keeping [`RtpTrivialSequencer`]
-/// itself pure RFC 3550 sequence-space logic without wall-clock dependencies.
-#[derive(Debug, Clone, Copy)]
-pub struct SequencerGapWatchdog {
-    max_wait: Duration,
-    watching: Option<(u16, Instant)>,
-}
-
-impl SequencerGapWatchdog {
-    pub fn new(max_wait: Duration) -> Self {
-        Self {
-            max_wait,
-            watching: None,
-        }
-    }
-
-    #[inline]
-    pub fn next_timeout(&self) -> Option<Instant> {
-        self.watching.map(|(_, since)| since + self.max_wait)
-    }
-
-    pub fn observe_and_poll(
-        &mut self,
-        now: Instant,
-        sequencer: &mut RtpTrivialSequencer,
-    ) -> Vec<RtpTrivialPacket> {
-        let mut out = Vec::new();
-        loop {
-            match sequencer.pending_gap() {
-                None => {
-                    self.watching = None;
-                    break;
-                }
-                Some(gap_seq) => match self.watching {
-                    Some((watched_seq, since)) if watched_seq == gap_seq => {
-                        if now.saturating_duration_since(since) >= self.max_wait {
-                            out.extend(sequencer.skip_next_gap());
-                            self.watching = sequencer.pending_gap().map(|next| (next, now));
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => {
-                        self.watching = Some((gap_seq, now));
-                        break;
-                    }
-                },
-            }
-        }
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtp_formats::header::RtpHeaderBuilder;
+    use rtp_formats::{
+        header::RtpHeaderBuilder,
+        packet::{
+            RtpTrivialPacket,
+            sequencer::{RtpTrivialSequencer, SequencerGapWatchdog},
+        },
+    };
     use tokio_util::bytes::Bytes;
 
     fn pkt(seq: u16) -> RtpTrivialPacket {

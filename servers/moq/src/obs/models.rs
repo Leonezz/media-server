@@ -66,6 +66,8 @@ pub struct MoqTrackSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoqSessionSnapshot {
+    pub tx_bitrate_kbps: f64,
+    pub rx_bitrate_kbps: f64,
     pub role: MoqSessionRole,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<String>,

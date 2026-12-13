@@ -35,15 +35,8 @@ impl RtmpClientEngine {
             )));
         };
 
-        if let MediaFrame::VideoConfig { config, .. } = frame {
-            self.publish_nalu_length_size = config.nalu_length_size();
-        }
         let emit_mod_ex = self.config.enable_enhanced_rtmp && self.config.emit_mod_ex;
-        let tag = flv_adapter::media_frame_to_flv_tag_with_options(
-            frame,
-            self.publish_nalu_length_size.unwrap_or(4),
-            emit_mod_ex,
-        )?;
+        let tag = self.flv_mux.mux(frame, emit_mod_ex)?;
         let payload = tag.body_with_filter.encode_to_bytes()?;
         let ts = tag.tag_header.timestamp;
 

@@ -1,7 +1,8 @@
 use axum::{
+    Extension,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 
@@ -12,16 +13,67 @@ use super::json_with_cors;
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct NodeFilterParams {
     pub kind: Option<String>,
+    pub instance_id: Option<String>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
     pub include_closed: Option<bool>,
 }
 
-/// `GET /rest/v1/streams`
+impl NodeFilterParams {
+    fn page(
+        &self,
+        ctx: &HttpServerContext,
+        kind: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Vec<observability::NodeReport> {
+        let include_closed = self.include_closed.unwrap_or(false);
+        let offset = self.offset.unwrap_or(0);
+        let limit = self.limit.unwrap_or(200);
+        if let Some(id) = &self.instance_id {
+            if offset != 0 || limit == 0 {
+                return Vec::new();
+            }
+            return ctx
+                .observability
+                .get_instance(id)
+                .filter(|r| {
+                    kind.is_none_or(|k| k == r.meta.kind)
+                        && exclude != Some(r.meta.kind.as_str())
+                        && (include_closed || r.lifecycle == observability::NodeLifecycle::Active)
+                })
+                .into_iter()
+                .collect();
+        }
+        ctx.observability
+            .list_page(kind, include_closed, offset, limit, exclude)
+    }
+    fn lookup(
+        &self,
+        ctx: &HttpServerContext,
+        kind: Option<&str>,
+        key: &str,
+        include_closed: bool,
+    ) -> Option<observability::NodeReport> {
+        match &self.instance_id {
+            Some(id) => ctx.observability.get_instance(id).filter(|r| {
+                r.meta.key == key
+                    && kind.is_none_or(|k| k == r.meta.kind)
+                    && (include_closed || r.lifecycle == observability::NodeLifecycle::Active)
+            }),
+            None => ctx.observability.get_node(kind, key, include_closed),
+        }
+    }
+}
+
 pub(crate) async fn list_streams(
     State(ctx): State<HttpServerContext>,
-    Query(params): Query<NodeFilterParams>,
+    Extension(scope): Extension<server_utils::auth::AccessScope>,
+    Query(mut params): Query<NodeFilterParams>,
 ) -> Response {
-    let include_closed = params.include_closed.unwrap_or(false);
-    let streams = ctx.observability.list_nodes(Some("stream"), include_closed);
+    if !super::narrow_instance(&mut params.instance_id, &scope) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let streams = params.page(&ctx, Some("stream"), None);
     json_with_cors(StatusCode::OK, streams)
 }
 
@@ -29,14 +81,15 @@ pub(crate) async fn list_streams(
 pub(crate) async fn get_stream(
     State(ctx): State<HttpServerContext>,
     Path((app, stream)): Path<(String, String)>,
-    Query(params): Query<NodeFilterParams>,
+    Extension(scope): Extension<server_utils::auth::AccessScope>,
+    Query(mut params): Query<NodeFilterParams>,
 ) -> Response {
+    if !super::narrow_instance(&mut params.instance_id, &scope) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let include_closed = params.include_closed.unwrap_or(false);
     let key = format!("{app}/{stream}");
-    match ctx
-        .observability
-        .get_node(Some("stream"), &key, include_closed)
-    {
+    match params.lookup(&ctx, Some("stream"), &key, include_closed) {
         Some(report) => json_with_cors(StatusCode::OK, report),
         None => json_with_cors(
             StatusCode::NOT_FOUND,
@@ -48,18 +101,13 @@ pub(crate) async fn get_stream(
 /// `GET /rest/v1/sessions`
 pub(crate) async fn list_sessions(
     State(ctx): State<HttpServerContext>,
-    Query(params): Query<NodeFilterParams>,
+    Extension(scope): Extension<server_utils::auth::AccessScope>,
+    Query(mut params): Query<NodeFilterParams>,
 ) -> Response {
-    let include_closed = params.include_closed.unwrap_or(false);
-    let sessions = if let Some(ref kind) = params.kind {
-        ctx.observability.list_nodes(Some(kind), include_closed)
-    } else {
-        ctx.observability
-            .list_nodes(None, include_closed)
-            .into_iter()
-            .filter(|rep| rep.meta.kind != "stream")
-            .collect()
-    };
+    if !super::narrow_instance(&mut params.instance_id, &scope) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let sessions = params.page(&ctx, params.kind.as_deref(), Some("stream"));
     json_with_cors(StatusCode::OK, sessions)
 }
 
@@ -67,13 +115,14 @@ pub(crate) async fn list_sessions(
 pub(crate) async fn get_session(
     State(ctx): State<HttpServerContext>,
     Path(session_id): Path<String>,
-    Query(params): Query<NodeFilterParams>,
+    Extension(scope): Extension<server_utils::auth::AccessScope>,
+    Query(mut params): Query<NodeFilterParams>,
 ) -> Response {
+    if !super::narrow_instance(&mut params.instance_id, &scope) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let include_closed = params.include_closed.unwrap_or(true);
-    match ctx
-        .observability
-        .get_node(params.kind.as_deref(), &session_id, include_closed)
-    {
+    match params.lookup(&ctx, params.kind.as_deref(), &session_id, include_closed) {
         Some(report) if report.meta.kind != "stream" => json_with_cors(StatusCode::OK, report),
         _ => json_with_cors(
             StatusCode::NOT_FOUND,

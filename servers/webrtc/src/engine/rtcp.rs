@@ -210,7 +210,7 @@ impl WebRtcPeerEngine {
                 }
                 let wall_now = self.clock_anchor.wall_at(now);
                 for mut pkt in retransmit_packets {
-                    self.attach_rtp_header_extensions(&mut pkt, wall_now);
+                    self.attach_rtp_header_extensions(&mut pkt, wall_now)?;
                     if is_rtx {
                         self.mux_engine.on_outgoing_rtx(media_ssrc, &pkt, now);
                         self.obs.on_rtx_tx(1);

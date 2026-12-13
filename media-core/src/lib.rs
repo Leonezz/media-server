@@ -1,5 +1,7 @@
 //! Protocol-neutral encoded media. Shared payloads can be cloned without copying their bytes.
 
+pub mod delivery;
+
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -35,7 +37,84 @@ pub enum MediaFrame {
     },
 }
 
+impl AsRef<MediaFrame> for MediaFrame {
+    fn as_ref(&self) -> &MediaFrame {
+        self
+    }
+}
+
 impl MediaFrame {
+    /// Logical memory retained by one consumer. Count shared payloads once per
+    /// holder, including the descriptor storage of fragmented access units.
+    pub fn retained_bytes(&self) -> usize {
+        let heap = match self {
+            Self::VideoConfig { config, .. } => {
+                size_of::<VideoConfig>()
+                    + match config.as_ref() {
+                        VideoConfig::H264(c) => {
+                            size_of_val(c.as_ref())
+                                + c.avc_decoder_configuration_record.as_ref().map_or(0, |r| {
+                                    r.sequence_parameter_sets
+                                        .iter()
+                                        .map(|s| {
+                                            size_of_val(s)
+                                                + usize::from(s.sequence_parameter_set_length)
+                                        })
+                                        .sum::<usize>()
+                                        + r.picture_parameter_sets
+                                            .iter()
+                                            .map(|s| {
+                                                size_of_val(s)
+                                                    + usize::from(s.sequence_parameter_set_length)
+                                            })
+                                            .sum::<usize>()
+                                })
+                        }
+                        VideoConfig::Hevc(c) => {
+                            size_of_val(c.as_ref())
+                                + c.hvcc.as_ref().map_or(0, |h| {
+                                    h.arrays
+                                        .iter()
+                                        .map(|a| {
+                                            size_of_val(a)
+                                                + a.nalus
+                                                    .iter()
+                                                    .map(|b| size_of_val(b) + b.len())
+                                                    .sum::<usize>()
+                                        })
+                                        .sum()
+                                })
+                        }
+                        VideoConfig::Av1(c) => size_of_val(c.as_ref()) + c.av1c.config_obus.len(),
+                        VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => 0,
+                    }
+            }
+            Self::AudioConfig { config, .. } => {
+                size_of::<AudioConfig>()
+                    + match config.as_ref() {
+                        AudioConfig::AAC(c) => size_of_val(c.as_ref()),
+                        AudioConfig::Opus(c) => c
+                            .channel_mapping
+                            .as_ref()
+                            .map_or(0, |_| usize::from(c.channels.count())),
+                    }
+            }
+            Self::Metadata { metadata, .. } => size_of_val(metadata.as_ref()),
+            Self::Audio { payload, .. } => payload.len(),
+            Self::Video { payload, .. } => {
+                payload.bytes_cnt(0)
+                    + match payload {
+                        VideoFrameUnit::H264 { nal_units } => size_of_val(nal_units.as_slice()),
+                        VideoFrameUnit::Hevc { nal_units } => size_of_val(nal_units.as_slice()),
+                        _ => 0,
+                    }
+            }
+        };
+        size_of::<Self>()
+            .saturating_add(self.video_layer().map_or(0, str::len))
+            .saturating_add(heap)
+    }
+
     #[inline]
     pub fn is_video(&self) -> bool {
         matches!(self, Self::Video { .. } | Self::VideoConfig { .. })

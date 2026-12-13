@@ -418,4 +418,19 @@ mod tests {
             Some("/webrtc/v1/resource/sess-1/layer")
         );
     }
+    #[test]
+    fn test_ice_server_link_header_and_compact_turn_parse() {
+        let stun = IceServerConfig::stun("stun:stun.example.net:3478");
+        assert_eq!(
+            stun.to_link_header_value(),
+            "<stun:stun.example.net:3478>; rel=\"ice-server\""
+        );
+
+        let turn = IceServerConfig::parse_entry("turn:alice:pass123@127.0.0.1:3478").unwrap();
+        assert!(turn.is_turn());
+        assert_eq!(turn.url, "turn:127.0.0.1:3478");
+        assert_eq!(turn.username.as_deref(), Some("alice"));
+        assert_eq!(turn.credential.as_deref(), Some("pass123"));
+        assert_eq!(turn.host_port(), Some(("127.0.0.1", 3478)));
+    }
 }

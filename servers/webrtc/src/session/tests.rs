@@ -1,7 +1,7 @@
+use ice_formats::IceMode;
 use std::time::Duration;
 use stream_types::StreamIdentifier;
 
-use server_utils::contracts::webrtc::IceMode;
 use stream_center::{
     events::PublishRequest,
     stream_center::{StreamCenter, StreamCenterHandle},
@@ -81,7 +81,7 @@ async fn build_test_session(
     String,
     String,
     mpsc::Sender<SessionCommand>,
-    mpsc::UnboundedReceiver<SessionNotify>,
+    mpsc::Receiver<SessionNotify>,
 ) {
     let peer_addr: SocketAddr = "127.0.0.1:54321".parse().unwrap();
     let mut ice = IceAgent::new(t0, IceAgentConfig::default());
@@ -108,18 +108,16 @@ async fn build_test_session(
         .publish(PublishRequest::new(PublishProtocol::WebRTC, stream_id()))
         .await
         .unwrap();
-    let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+    let (notify_tx, notify_rx) = mpsc::channel(16);
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
 
-    let (hub, _layer) =
-        observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+    let hub = observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
     let obs = WebRtcSessionObs::register(
         &hub,
         "test-session".into(),
         "live/test".into(),
         IceMode::Lite,
         IceRole::Controlled,
-        local_ufrag.clone(),
         &negotiated,
         &[],
         0,
@@ -153,9 +151,10 @@ async fn build_test_session(
 }
 
 pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand>) {
-    let (responder, result) = oneshot::channel();
+    let (responder, result) = webrtc_signaling::server::test_reply();
     commands
         .try_send(SessionCommand::Patch {
+            restart_allowed: false,
             if_match: None,
             payload: WebRtcPatchPayload::TrickleIceSdpFrag(
                 "a=mid:0\r\na=end-of-candidates\r\n".into(),
@@ -173,8 +172,6 @@ pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand
 
 #[tokio::test]
 async fn closing_whip_releases_only_its_own_publication() {
-    use stream_center::test_support::{StreamCenterEvent, forward};
-
     let (center, _task) = spawn_center();
     let cert = ServerCertificate::generate().unwrap();
     let (session, _, _, _, commands, _notify) =
@@ -192,18 +189,6 @@ async fn closing_whip_releases_only_its_own_publication() {
         .unwrap();
     assert_ne!(replacement.key(), &initial);
 
-    // A duplicate close delivered after the name is reused only acknowledges
-    // the old publication. The replacement must still accept frames.
-    let (result_sender, reply) = oneshot::channel();
-    forward(
-        &center,
-        StreamCenterEvent::Unpublish {
-            key: initial,
-            result_sender,
-        },
-    )
-    .unwrap();
-    reply.await.unwrap().unwrap();
     assert_eq!(
         center.describe(&stream_id()).await.unwrap().key(),
         *replacement.key()
@@ -332,7 +317,7 @@ async fn test_dtls_fingerprint_mismatch_aborts_session() {
 }
 
 #[tokio::test]
-async fn test_session_close_command_emits_closed_notify() {
+async fn close_command_releases_session_without_a_final_notification() {
     let (center, _task) = spawn_center();
     let t0 = Instant::now();
     let server_cert = ServerCertificate::generate().unwrap();
@@ -341,12 +326,11 @@ async fn test_session_close_command_emits_closed_notify() {
 
     let handle = tokio::spawn(session.run());
     cmd_tx.send(SessionCommand::Close).await.unwrap();
-    let notify = time::timeout(Duration::from_secs(1), notify_rx.recv())
+    time::timeout(Duration::from_secs(1), handle)
         .await
-        .expect("notify timeout")
-        .expect("notify channel closed");
-    assert!(matches!(notify, SessionNotify::Closed { .. }));
-    handle.await.unwrap();
+        .unwrap()
+        .unwrap();
+    assert!(notify_rx.recv().await.is_none());
 }
 
 #[tokio::test]

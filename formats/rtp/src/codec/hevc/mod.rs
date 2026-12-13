@@ -19,7 +19,7 @@ use crate::{
         RtpTrivialPacket,
         packetizer::{
             RtpPacketizerItem, RtpPacketizerVideoItem, RtpPayloadizer, RtpTrivialPacketPacketizer,
-            wallclock_to_rtp_timestamp,
+            rtp_timestamp_from_pts_ns,
         },
         sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer},
     },
@@ -33,7 +33,6 @@ pub const HEVC_RTP_AP_TYPE: u8 = 48;
 pub const HEVC_RTP_FU_TYPE: u8 = 49;
 pub const HEVC_RTP_PACI_TYPE: u8 = 50;
 
-const RTP_FIXED_HEADER_LEN: usize = 12;
 const FU_OVERHEAD_LEN: usize = 3; // 2-byte PayloadHdr + 1-byte FU Header
 
 /// Normative 1-byte RFC 7798 §4.4.3 Fragmentation Unit header (`S | E | FuType`).
@@ -137,7 +136,7 @@ impl HevcRtpPacket {
                         )));
                     }
                     let unit_bytes = reader.read_bytes(unit_len)?;
-                    let nalu = HevcNalUnit::decode_from_bytes(unit_bytes).map_err(|e| {
+                    let nalu = HevcNalUnit::decode_exact(unit_bytes).map_err(|e| {
                         RtpError::HevcSequenceFailed(format!("invalid NALU inside HEVC AP: {e}"))
                     })?;
                     units.push(nalu);
@@ -197,9 +196,9 @@ pub struct RtpHevcPacketizer {
     vps_nalu: Option<HevcNalUnit>,
     sps_nalu: Option<HevcNalUnit>,
     pps_nalu: Option<HevcNalUnit>,
-    base_wallclock_ms: Option<u64>,
+    origin_ns: Option<u64>,
     base_rtp_ts: u32,
-    frame_timestamp_ms: u64,
+    frame_timestamp_ns: u64,
 }
 
 impl RtpHevcPacketizer {
@@ -217,9 +216,9 @@ impl RtpHevcPacketizer {
             vps_nalu: None,
             sps_nalu: None,
             pps_nalu: None,
-            base_wallclock_ms: None,
+            origin_ns: None,
             base_rtp_ts,
-            frame_timestamp_ms: 0,
+            frame_timestamp_ns: 0,
         }
     }
 
@@ -397,11 +396,11 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
         self.header = header;
     }
 
-    fn set_frame_timestamp(&mut self, timestamp: u64) {
-        if self.base_wallclock_ms.is_none() {
-            self.base_wallclock_ms = Some(timestamp);
+    fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
+        if self.origin_ns.is_none() {
+            self.origin_ns = Some(timestamp);
         }
-        self.frame_timestamp_ms = timestamp;
+        self.frame_timestamp_ns = timestamp;
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -437,7 +436,8 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
         if self.nal_units.is_empty() {
             return Ok(Vec::new());
         }
-        if self.mtu <= RTP_FIXED_HEADER_LEN + FU_OVERHEAD_LEN + 8 {
+        let capacity = (self.mtu & !3).saturating_sub(self.header.encoded_len());
+        if capacity <= FU_OVERHEAD_LEN + 8 {
             return Err(RtpError::MTUTooSmall(self.mtu));
         }
 
@@ -460,15 +460,15 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
         frame_nalus.append(&mut self.nal_units);
 
         let mut payloads = Vec::new();
-        self.payloadize(frame_nalus, self.mtu - RTP_FIXED_HEADER_LEN, &mut payloads)?;
+        self.payloadize(frame_nalus, capacity, &mut payloads)?;
 
-        let base_wc = self.base_wallclock_ms.unwrap_or(self.frame_timestamp_ms);
-        let rtp_ts = wallclock_to_rtp_timestamp(
-            self.frame_timestamp_ms,
+        let base_wc = self.origin_ns.unwrap_or(self.frame_timestamp_ns);
+        let rtp_ts = rtp_timestamp_from_pts_ns(
+            self.frame_timestamp_ns,
             base_wc,
             u64::from(self.base_rtp_ts),
             HEVC_RTP_CLOCK_RATE,
-        ) as u32;
+        );
 
         let mut packets = Vec::with_capacity(payloads.len());
         for (marker, payload) in payloads {
@@ -484,6 +484,7 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
 
 #[derive(Debug)]
 struct InProgressHevcFu {
+    ssrc: u32,
     header: HevcNaluHeader,
     rtp_timestamp: u32,
     last_seq: u16,
@@ -506,6 +507,7 @@ pub struct RtpHevcSequencer {
     vps: Option<HevcNalUnit>,
     sps: Option<HevcNalUnit>,
     pps: Option<HevcNalUnit>,
+    budget: crate::packet::sequencer::ReassemblyBudget,
     ready: Vec<RtpBufferItem>,
 }
 
@@ -518,6 +520,7 @@ impl RtpHevcSequencer {
             vps: None,
             sps: None,
             pps: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -530,6 +533,7 @@ impl RtpHevcSequencer {
             vps: None,
             sps: None,
             pps: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -542,6 +546,7 @@ impl RtpHevcSequencer {
             vps: None,
             sps: None,
             pps: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -597,6 +602,19 @@ impl RtpHevcSequencer {
     }
 
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
+        if let Err(error) = self.budget.admit(&pkt) {
+            self.current_fu = None;
+            self.current_au = None;
+            return Err(error);
+        }
+        if self
+            .current_au
+            .as_ref()
+            .is_some_and(|au| au.first_header.ssrc != pkt.header.ssrc)
+        {
+            self.current_au = None;
+            self.current_fu = None;
+        }
         if let Some(ref au) = self.current_au
             && au.first_header.timestamp != pkt.header.timestamp
         {
@@ -625,6 +643,7 @@ impl RtpHevcSequencer {
                     let mut buf = BytesMut::with_capacity(fragment.len() * 2);
                     buf.extend_from_slice(&fragment);
                     self.current_fu = Some(InProgressHevcFu {
+                        ssrc: pkt.header.ssrc,
                         header: HevcNaluHeader {
                             nal_unit_type: fu_header.fu_type,
                             layer_id,
@@ -637,6 +656,7 @@ impl RtpHevcSequencer {
                 } else if let Some(mut fu) = self.current_fu.take() {
                     let contiguous = pkt.header.sequence_number == fu.last_seq.wrapping_add(1)
                         && pkt.header.timestamp == fu.rtp_timestamp
+                        && pkt.header.ssrc == fu.ssrc
                         && fu.header.nal_unit_type == fu_header.fu_type;
                     if contiguous {
                         fu.buf.extend_from_slice(&fragment);
@@ -747,7 +767,7 @@ mod tests {
         let pps_nalu = HevcNalUnit::from(&pps);
 
         let mut packetizer = RtpHevcPacketizer::with_mtu_and_ssrc(400, 0xCAFE_1234);
-        packetizer.set_frame_timestamp(100);
+        packetizer.set_frame_timestamp_ns(100);
         // Feed parameter sets first (like MediaFrame::VideoConfig)
         packetizer
             .packetize(RtpPacketizerItem::Video(RtpPacketizerVideoItem::Hevc(

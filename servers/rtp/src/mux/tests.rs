@@ -179,12 +179,19 @@ fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
     let snap = engine
         .inspect_outbound_track(video_ssrc, rr_recv_time)
         .unwrap();
+    assert_eq!(
+        dedicated.inspect_outbound(rr_recv_time).retransmitted_pkts,
+        0
+    );
+    for packet in prepared {
+        dedicated.confirm_retransmission(rr_recv_time, packet);
+    }
     let other = dedicated.inspect_outbound(rr_recv_time);
     assert_eq!(snap.retransmitted_pkts, other.retransmitted_pkts);
     assert_eq!(snap.rtx_packets_tx, other.rtx_packets_tx);
     assert_eq!(snap.rtx_bytes_tx, other.rtx_bytes_tx);
     assert_eq!(snap.pli_rx_count, other.pli_rx_count);
-    assert_eq!(snap.packets_tx, 4);
+    assert_eq!(snap.packets_tx, 5);
     assert_eq!(snap.sr_tx_count, 1);
     assert_eq!(snap.rr_rx_count, 1);
     assert_eq!(snap.nack_rx_count, 1);

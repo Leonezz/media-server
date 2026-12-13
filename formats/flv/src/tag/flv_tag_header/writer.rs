@@ -1,4 +1,4 @@
-use wire_codec::{ByteWriter, U24BeSlot, WireEncode};
+use wire_codec::{ByteWriter, WireEncode};
 
 use crate::{
     errors::FLVError,
@@ -9,25 +9,22 @@ use crate::{
     },
 };
 
-use super::{FLVTagHeader, FLVTagType};
+use super::FLVTagHeader;
 
 impl FLVTagHeader {
-    /// Write the 11-byte FLV tag header while reserving the 24-bit `data_size` slot for single-pass backpatching.
-    pub fn encode_with_data_size_slot(
+    pub(in crate::tag) fn encode_flags(&self, writer: &mut ByteWriter<'_>) {
+        let ty: u8 = self.tag_type.into();
+        writer.write_u8(ty | (u8::from(self.filter_enabled) << 5));
+    }
+
+    pub(in crate::tag) fn encode_suffix(
         &self,
         writer: &mut ByteWriter<'_>,
-    ) -> Result<U24BeSlot, FLVError> {
-        let mut byte: u8 = 0;
-        if self.filter_enabled {
-            byte = 0b0010_0000;
-        }
-        byte |= <FLVTagType as Into<u8>>::into(self.tag_type);
-        writer.write_u8(byte);
-        let data_size_slot = writer.reserve_u24_be();
+    ) -> Result<(), FLVError> {
         writer.write_u24_be(self.timestamp & 0x00FF_FFFF)?;
-        writer.write_u8(((self.timestamp >> 24) & 0xFF) as u8);
+        writer.write_u8((self.timestamp >> 24) as u8);
         writer.write_u24_be(0)?;
-        Ok(data_size_slot)
+        Ok(())
     }
 }
 
@@ -35,9 +32,11 @@ impl WireEncode for FLVTagHeader {
     type Error = FLVError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let data_size_slot = self.encode_with_data_size_slot(writer)?;
-        writer.patch_u24_be(data_size_slot, self.data_size)?;
-        Ok(())
+        writer.transaction(|writer| {
+            self.encode_flags(writer);
+            writer.write_u24_be(self.data_size)?;
+            self.encode_suffix(writer)
+        })
     }
 
     fn encoded_size_hint(&self) -> usize {

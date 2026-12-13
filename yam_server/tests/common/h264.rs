@@ -17,10 +17,10 @@ const TEST_IDR_NALU: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
 const TEST_NON_IDR_NALU: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
 pub(super) fn make_test_video_config() -> (NalUnit, NalUnit, NalUnit, NalUnit, VideoConfig) {
-    let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_SPS_NALU)).unwrap();
-    let pps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_PPS_NALU)).unwrap();
-    let idr_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_IDR_NALU)).unwrap();
-    let p_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+    let sps_nalu = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+    let pps_nalu = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+    let idr_nalu = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let p_nalu = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
     let vcfg = VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap());

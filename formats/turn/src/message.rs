@@ -54,7 +54,7 @@ impl From<ChannelData> for Message {
 impl Message {
     /// Decode a single UDP datagram (or pre-framed packet) without copying the input slice.
     pub fn decode(raw: &[u8]) -> TurnMessageResult<Self> {
-        Self::decode_from_slice(raw)
+        Self::decode_exact(raw)
     }
 
     /// Encode a single UDP datagram (unpadded `ChannelData` per RFC 8656 §12.5).

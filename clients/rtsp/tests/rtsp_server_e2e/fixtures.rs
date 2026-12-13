@@ -38,13 +38,13 @@ use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
 
 pub(super) fn build_h264_aac_fua_sequence() -> Vec<MediaFrame> {
-    let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(&[
+    let sps_nalu = NalUnit::decode_exact(Bytes::from_static(&[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
         0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
     ]))
     .unwrap();
     let pps_nalu =
-        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+        NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
     let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
@@ -54,8 +54,8 @@ pub(super) fn build_h264_aac_fua_sequence() -> Vec<MediaFrame> {
     let mut big_idr_bytes = vec![0x65u8; 9_000];
     big_idr_bytes[1] = 0x88;
     big_idr_bytes[2] = 0x84;
-    let big_idr = NalUnit::decode_from_bytes(Bytes::from(big_idr_bytes)).unwrap();
-    let pframe = NalUnit::decode_from_bytes(Bytes::from_static(&[0x41, 0x9A, 0x24, 0x6C])).unwrap();
+    let big_idr = NalUnit::decode_exact(Bytes::from(big_idr_bytes)).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(&[0x41, 0x9A, 0x24, 0x6C])).unwrap();
 
     vec![
         MediaFrame::Metadata {

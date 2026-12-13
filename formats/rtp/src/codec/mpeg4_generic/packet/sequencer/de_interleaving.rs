@@ -19,7 +19,7 @@ impl RtpMpeg4GenericDeInterleavingBuffer {
         Self {
             de_interleaving_buffer_capacity: capacity,
             max_displacement,
-            buffer: VecDeque::with_capacity(capacity),
+            buffer: VecDeque::new(),
             next_au_index: 0,
             initial_buffer_size,
             last_packet_dumping_instant: None,
@@ -44,24 +44,6 @@ impl RtpMpeg4GenericDeInterleavingBuffer {
         }
         Some(result)
     }
-
-    fn max_timestamp_diff(&self) -> Option<(u32, usize)> {
-        if self.buffer.len() < 2 {
-            return None;
-        }
-        let mut result = (u32::MAX, 0, u32::MIN, 0);
-        for (i, item) in self.buffer.iter().enumerate() {
-            if item.access_unit.presentation_timestamp_ms < result.0 {
-                result.0 = item.access_unit.presentation_timestamp_ms;
-                result.1 = i;
-            }
-            if item.access_unit.presentation_timestamp_ms > result.2 {
-                result.2 = item.access_unit.presentation_timestamp_ms;
-                result.3 = i;
-            }
-        }
-        Some((result.2 - result.0, result.1))
-    }
 }
 
 impl GenericSequencer for RtpMpeg4GenericDeInterleavingBuffer {
@@ -69,6 +51,14 @@ impl GenericSequencer for RtpMpeg4GenericDeInterleavingBuffer {
     type In = Vec<RtpMpeg4GenericBufferItem>;
     type Out = RtpMpeg4GenericBufferItem;
     fn enqueue(&mut self, mut packet: Self::In) -> Result<(), Self::Error> {
+        let bytes = self.buffer.iter().chain(&packet).fold(0usize, |n, item| {
+            n.saturating_add(item.access_unit.body.len())
+        });
+        if bytes > crate::packet::sequencer::ReassemblyBudget::MAX_BYTES
+            || self.buffer.len().saturating_add(packet.len()) > self.de_interleaving_buffer_capacity
+        {
+            return Err(crate::errors::RtpError::ReorderCapacity.into());
+        }
         let _ = packet.iter_mut().fold(None, |prev, item| {
             item.access_unit.header.au_index = Some(if let Some(prev) = prev {
                 prev + item.access_unit.header.au_index_delta.unwrap_or(0) + 1
@@ -85,6 +75,11 @@ impl GenericSequencer for RtpMpeg4GenericDeInterleavingBuffer {
     fn try_dump(&mut self) -> Vec<Self::Out> {
         if self.buffer.is_empty() {
             return vec![];
+        }
+        // The outer RTP sequence window already put these packets in order.
+        // Fragmented access units consume several RTP sequence numbers, not several AU indices.
+        if self.max_displacement == 0 {
+            return self.buffer.drain(..).collect();
         }
         if self.initial_buffering && self.buffer.len() < self.initial_buffer_size {
             return vec![];
@@ -142,18 +137,6 @@ impl GenericSequencer for RtpMpeg4GenericDeInterleavingBuffer {
             // here: min_au_index = self.next_au_index
             result.push(self.buffer.remove(index).unwrap());
             self.next_au_index = min_au_index + 1;
-        }
-
-        while self.buffer.len() > self.de_interleaving_buffer_capacity
-            && let Some((max_ts_diff, min_ts_index)) = self.max_timestamp_diff()
-            && max_ts_diff as u64 > self.max_displacement
-        {
-            let dropped_item = self.buffer.remove(min_ts_index).unwrap();
-            tracing::warn!(
-                "de_interleaving_buffer overflow max_displacement, drop earliest one. rtp_header: {:?}, au_header: {:?}",
-                dropped_item.rtp_header,
-                dropped_item.access_unit.header
-            );
         }
 
         if !result.is_empty() {

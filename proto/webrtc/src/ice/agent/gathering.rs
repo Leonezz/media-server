@@ -102,7 +102,7 @@ impl IceAgent {
         &mut self,
         candidate_ips: &[IpAddr],
         udp_port: u16,
-        tcp_port: Option<u16>,
+        tcp_port: Option<crate::transport::TcpPorts>,
     ) {
         for (idx, &ip) in candidate_ips.iter().enumerate() {
             let tid = if ip.is_ipv4() {
@@ -122,7 +122,7 @@ impl IceAgent {
                 base_addr: addr,
                 pinned_remote_addr: None,
             });
-            if let Some(tp) = tcp_port {
+            if let Some(tp) = tcp_port.and_then(|ports| ports.for_ip(ip)) {
                 let tcp_cand = Candidate::tcp_passive_host(idx, ip, tp);
                 self.local_candidates.push(LocalIceCandidate {
                     candidate: tcp_cand,

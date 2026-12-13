@@ -50,6 +50,10 @@ pub enum RtpError {
     InvalidLossReport,
     #[error("only the last RTCP packet may be padded")]
     UnexpectedRtcpPadding,
+    #[error("RTP reorder buffer exceeds its byte limit")]
+    ReorderCapacity,
+    #[error("RTP access unit exceeds the reassembly limit or contains a sequence gap")]
+    IncompleteAccessUnit,
     #[error("rtp payload is empty")]
     EmptyPayload,
     #[error("Bad padding size: {0}")]

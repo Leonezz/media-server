@@ -129,7 +129,7 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                     ChannelLayout::Stereo,
                     20_000_000,
                 ),
-                payload: Bytes::from_static(b"opus-sans-io"),
+                payload: Bytes::from_static(b"\x84\xff\xfe"),
             })
             .unwrap();
 
@@ -312,13 +312,12 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
     use wire_codec::{WireDecode as _, WireEncode as _};
 
     // Baseline 320x192 H.264 SPS & PPS
-    let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+    let sps = NalUnit::decode_exact(Bytes::from_static(&[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
         0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
     ]))
     .unwrap();
-    let pps =
-        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let parsed_sps = Sps::try_from(&sps).unwrap();
     let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
     let avcc = AvcDecoderConfigurationRecord::try_from((&parsed_sps, &parsed_pps)).unwrap();

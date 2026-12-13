@@ -22,7 +22,7 @@ fn unknown_application_feedback_keeps_the_complete_fci() {
             2,
         ];
         raw.extend_from_slice(fci);
-        let packet = RtcpPacket::decode_from_slice(&raw).unwrap();
+        let packet = RtcpPacket::decode_exact(&raw[..]).unwrap();
         assert!(matches!(
             &packet,
             RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Unknown {
@@ -79,7 +79,7 @@ fn twcc_header_and_padding_follow_the_current_status_list() {
     assert_eq!(&wire[..4], &[0xaf, 205, 0, 5]);
     assert_eq!(&wire[20..], &[0xa0, 0, 9, 1]);
     assert_eq!(
-        RtcpCommonHeader::decode_from_slice(&wire).unwrap(),
+        RtcpCommonHeader::decode_prefix(&wire[..]).unwrap().0,
         packet.get_header()
     );
 }
@@ -107,7 +107,7 @@ fn test_nack_pli_fir_roundtrip() {
         NackEntry::from_sequence_numbers(&[500, 502, 505]),
     )));
     let buf = nack.encode_to_bytes().unwrap();
-    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    let decoded = RtcpPacket::decode_exact(buf).unwrap();
     match decoded {
         RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(p)) => {
             assert_eq!(p.sender_ssrc, 0x1111_2222);
@@ -122,7 +122,7 @@ fn test_nack_pli_fir_roundtrip() {
         0xCCCC_DDDD,
     )));
     let buf = pli.encode_to_bytes().unwrap();
-    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    let decoded = RtcpPacket::decode_exact(buf).unwrap();
     match decoded {
         RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(p)) => {
             assert_eq!(p.sender_ssrc, 0xAAAA_BBBB);
@@ -140,7 +140,7 @@ fn test_nack_pli_fir_roundtrip() {
         }],
     )));
     let buf = fir.encode_to_bytes().unwrap();
-    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    let decoded = RtcpPacket::decode_exact(buf).unwrap();
     match decoded {
         RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Fir(p)) => {
             assert_eq!(p.entries.len(), 1);
@@ -155,7 +155,7 @@ fn test_nack_pli_fir_roundtrip() {
         vec![0xABCD_EF01],
     )));
     let buf = remb.encode_to_bytes().unwrap();
-    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    let decoded = RtcpPacket::decode_exact(buf).unwrap();
     match decoded {
         RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(p)) => {
             assert_eq!(p.sender_ssrc, 0x1234_5678);

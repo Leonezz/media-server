@@ -8,7 +8,7 @@ use crate::{
     header::{RtpHeader, RtpHeaderBuilder},
     packet::{
         RtpTrivialPacket,
-        packetizer::{RtpTrivialPacketPacketizer, wallclock_to_rtp_timestamp},
+        packetizer::{RtpTrivialPacketPacketizer, rtp_timestamp_from_pts_ns},
     },
     payload_types::rtp_payload_type::{audio_get_rtp_clockrate, get_audio_rtp_payload_type},
 };
@@ -85,12 +85,18 @@ impl RtpMpeg4GenericPacketPacketizer {
         let layout = AuHeaderLayout::try_from(&self.params)?;
         let mut header = self.rtp_header.clone();
         header.timestamp =
-            wallclock_to_rtp_timestamp(last, first, self.rtp_timestamp_base, self.rtp_clockrate)
-                as u32;
-        let duration =
-            u32::try_from(self.params.constant_duration.unwrap_or(1024)).map_err(|_| {
-                RtpMpeg4Error::SyntaxError("constant duration exceeds RTP timestamp width".into())
-            })?;
+            rtp_timestamp_from_pts_ns(last, first, self.rtp_timestamp_base, self.rtp_clockrate);
+        let duration = if self.access_units.len() == 1 {
+            0
+        } else {
+            self.params
+                .au_duration()
+                .and_then(|ticks| u32::try_from(ticks).ok())
+                .filter(|&ticks| ticks != 0)
+                .ok_or_else(|| {
+                    RtpMpeg4Error::SyntaxError("missing or invalid AU duration".into())
+                })?
+        };
         let mut result = Vec::new();
         for (number, au) in self.access_units.iter().enumerate() {
             if au.is_empty() {
@@ -189,7 +195,12 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
         self.rtp_header = header;
     }
 
-    fn set_frame_timestamp(&mut self, timestamp: u64) {
+    fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
+        // A retry can call build() again. Starting a new timestamp explicitly
+        // cancels the old, uncommitted batch rather than retiming its samples.
+        if self.last_frame_timestamp != Some(timestamp) {
+            self.access_units.clear();
+        }
         self.last_frame_timestamp = Some(timestamp);
         if self.first_frame_timestamp.is_none() {
             self.first_frame_timestamp = Some(timestamp);
@@ -219,7 +230,7 @@ mod tests {
             ..Default::default()
         };
         let mut packetizer = RtpMpeg4GenericPacketPacketizer::new(25, params.clone(), 42);
-        packetizer.set_frame_timestamp(123);
+        packetizer.set_frame_timestamp_ns(123);
         let data = Bytes::from_static(b"fragmented access unit");
         packetizer.access_units = vec![data.clone(), Bytes::from_static(b"next")];
         let mut packets = packetizer.build().unwrap();
@@ -230,7 +241,7 @@ mod tests {
         for (i, packet) in packets.iter().enumerate() {
             let encoded = packet.encode_to_bytes().unwrap();
             assert!(encoded.len() <= 25);
-            let decoded = RtpTrivialPacket::decode_from_bytes(encoded).unwrap();
+            let decoded = RtpTrivialPacket::decode_exact(encoded).unwrap();
             assert_eq!(decoded.header.marker, i + 1 == packets.len());
             assert_eq!(decoded.header.timestamp, first.timestamp);
             assert_eq!(
@@ -257,9 +268,39 @@ mod tests {
     }
 
     #[test]
+    fn aac_reassembly_checks_sequence_size_and_final_fragment() {
+        use crate::{
+            codec::mpeg4_generic::packet::sequencer::RtpMpeg4GenericSequencer,
+            packet::sequencer::RtpBufferedSequencer,
+        };
+        let params = RtpMpeg4Fmtp::default();
+        let mut packetizer = RtpMpeg4GenericPacketPacketizer::new(24, params.clone(), 42);
+        packetizer.set_frame_timestamp_ns(0);
+        packetizer.access_units.push(Bytes::from(vec![0x33; 22]));
+        let packets = packetizer.build().unwrap();
+        assert_eq!(packets.len(), 3);
+        let mut sequence = RtpMpeg4GenericSequencer::new(params.clone(), 22, 1);
+        sequence.enqueue(packets[0].clone()).unwrap();
+        assert!(sequence.enqueue(packets[2].clone()).is_err());
+        assert!(sequence.try_dump().is_empty());
+        let mut small = RtpMpeg4GenericSequencer::new(params, 21, 1);
+        assert!(small.enqueue(packets[0].clone()).is_err());
+        for pkt in packets {
+            sequence.enqueue(pkt).unwrap();
+        }
+        assert_eq!(sequence.try_dump().len(), 1);
+        packetizer.set_frame_timestamp_ns(21_333_333);
+        packetizer.access_units.push(Bytes::from(vec![0x44; 22]));
+        for pkt in packetizer.build().unwrap() {
+            sequence.enqueue(pkt).unwrap();
+        }
+        assert_eq!(sequence.try_dump().len(), 1);
+    }
+
+    #[test]
     fn tiny_mtu_rejects_before_consuming_a_frame_or_sequence_number() {
         let mut packetizer = RtpMpeg4GenericPacketPacketizer::new(16, Default::default(), 42);
-        packetizer.set_frame_timestamp(0);
+        packetizer.set_frame_timestamp_ns(0);
         packetizer.access_units.push(Bytes::from_static(b"abc"));
         let seq = packetizer.rtp_header.sequence_number;
         assert!(matches!(packetizer.build(), Err(RtpError::MTUTooSmall(16))));

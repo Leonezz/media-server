@@ -1,7 +1,7 @@
 use tokio_util::bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireFrame,
-    WireInspect, WireInspectWith, WireSchema,
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireInspectWith, WireSchema,
 };
 
 use crate::errors::{RtpError, RtpResult};
@@ -66,27 +66,6 @@ impl WireEncode for RtcpCompoundPacket {
     #[inline]
     fn encoded_size_hint(&self) -> usize {
         self.encoded_len()
-    }
-}
-
-impl WireFrame for RtcpCompoundPacket {
-    fn peek_frame_len(buf: &[u8]) -> Result<Option<usize>, Self::Error> {
-        if buf.is_empty() {
-            return Ok(None);
-        }
-        let mut offset = 0usize;
-        while offset < buf.len() {
-            if buf.len() - offset < RtcpCommonHeader::LEN {
-                return Ok(None);
-            }
-            let words_minus_one = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
-            let pkt_len = (words_minus_one + 1) * 4;
-            if buf.len() - offset < pkt_len {
-                return Ok(None);
-            }
-            offset += pkt_len;
-        }
-        Ok(Some(offset))
     }
 }
 
@@ -243,7 +222,7 @@ mod tests {
             .build()
             .unwrap();
         let decoded =
-            RtcpCompoundPacket::decode_from_bytes(compound.encode_to_bytes().unwrap()).unwrap();
+            RtcpCompoundPacket::decode_exact(compound.encode_to_bytes().unwrap()).unwrap();
         let packets = decoded.packets();
         assert_eq!(
             packets[..3]
@@ -290,9 +269,7 @@ mod tests {
                 .packets(packets)
                 .build_reduced()
                 .unwrap();
-            assert!(
-                RtcpCompoundPacket::decode_from_bytes(reduced.encode_to_bytes().unwrap()).is_ok()
-            );
+            assert!(RtcpCompoundPacket::decode_exact(reduced.encode_to_bytes().unwrap()).is_ok());
         }
     }
 

@@ -27,6 +27,7 @@ const LABEL_SRTCP_AUTH: u8 = 0x04;
 const LABEL_SRTCP_SALT: u8 = 0x05;
 
 const GCM_TAG_LEN: usize = 16;
+pub(crate) const MAX_RTP_TAG_LEN: usize = GCM_TAG_LEN;
 const SHA1_80_TAG_LEN: usize = 10;
 const SRTCP_E_FLAG: u32 = 0x8000_0000;
 
@@ -305,6 +306,13 @@ pub struct SrtpContext {
 }
 
 impl SrtpContext {
+    pub(crate) fn rtp_tag_len(&self) -> usize {
+        match self.profile {
+            SrtpProfile::AES128_CM_SHA1_80 => SHA1_80_TAG_LEN,
+            _ => GCM_TAG_LEN,
+        }
+    }
+
     pub fn new(
         profile: SrtpProfile,
         master_key: &[u8],

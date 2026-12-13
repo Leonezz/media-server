@@ -1,13 +1,15 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Weak,
     task::{Context, Poll},
 };
 use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
 
-use super::NegotiationSnapshot;
+use super::{IngressSender, NegotiationSnapshot, ResourceLifetime};
+use crate::{
+    delivery::MediaReceiver,
+    stream_center::{Cleanup, CleanupTicket, Dispatch},
+};
+use media_core::delivery::DeliveryPolicy;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -23,7 +25,7 @@ use super::{
     SubscriptionId, TrackSnapshot, TrackState,
 };
 
-type Center = mpsc::WeakUnboundedSender<StreamCenterEvent>;
+type Center = Weak<Dispatch>;
 
 #[derive(Debug)]
 pub struct PublishRequest {
@@ -52,6 +54,7 @@ pub struct SubscribeRequest {
     pub endpoint: EndpointInfo,
     pub attributes: PublicAttributes,
     pub(crate) condition: SubscribeCondition,
+    pub(crate) delivery: Option<DeliveryPolicy>,
 }
 
 impl SubscribeRequest {
@@ -59,9 +62,14 @@ impl SubscribeRequest {
         Self {
             protocol,
             condition,
+            delivery: None,
             endpoint: Default::default(),
             attributes: Default::default(),
         }
+    }
+    pub fn with_delivery(mut self, policy: DeliveryPolicy) -> Self {
+        self.delivery = Some(policy);
+        self
     }
     pub fn current(
         protocol: PlayProtocol,
@@ -99,6 +107,8 @@ impl SubscribeRequest {
 pub enum PublishError {
     #[error("publication queue is full")]
     Full(Box<MediaFrame>),
+    #[error("frame exceeds publication budget")]
+    FrameTooLarge(Box<MediaFrame>),
     #[error("publication is closed")]
     Closed(Box<MediaFrame>),
 }
@@ -109,7 +119,9 @@ pub enum PublishError {
 pub struct Publication {
     pub(crate) key: PublicationKey,
     pub(crate) center: Center,
-    pub(crate) frames: mpsc::Sender<MediaFrame>,
+    pub(crate) frames: IngressSender,
+    pub(crate) lifetime: ResourceLifetime,
+    pub(crate) ticket: Weak<CleanupTicket>,
     pub(crate) control: mpsc::Receiver<StreamControl>,
 }
 
@@ -124,18 +136,8 @@ impl Publication {
         self.frames.is_closed()
     }
 
-    pub async fn send(&self, frame: MediaFrame) -> Result<(), PublishError> {
-        self.frames
-            .send(frame)
-            .await
-            .map_err(|e| PublishError::Closed(Box::new(e.0)))
-    }
-
-    pub fn try_send(&self, frame: MediaFrame) -> Result<(), PublishError> {
-        self.frames.try_send(frame).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(frame) => PublishError::Full(Box::new(frame)),
-            mpsc::error::TrySendError::Closed(frame) => PublishError::Closed(Box::new(frame)),
-        })
+    pub fn lifetime(&self) -> ResourceLifetime {
+        self.lifetime.clone()
     }
 
     pub async fn recv_control(&mut self) -> Option<StreamControl> {
@@ -148,13 +150,13 @@ impl Publication {
 
     /// The registry holds the name until it has joined the source and closed its probe.
     pub async fn close(self) -> StreamCenterResult<()> {
-        let center = self.center.upgrade().ok_or(StreamCenterError::Closed)?;
-        let reply = request(&center, |result_sender| StreamCenterEvent::Unpublish {
-            key: self.key,
-            result_sender,
-        })?;
-        drop(self.frames);
-        reply.await
+        self.lifetime.begin_close();
+        if let (Some(center), Some(ticket)) = (self.center.upgrade(), self.ticket.upgrade()) {
+            center.cleanup(Cleanup::Stop(self.key, self.frames), ticket);
+        } else {
+            drop(self.frames);
+        }
+        self.lifetime.released().await
     }
 }
 
@@ -166,35 +168,30 @@ pub enum TryRecvError {
     Failed(#[from] StreamCenterError),
 }
 
-/// Created before the subscribe request leaves the registry. Even a dropped
-/// oneshot response or a cancelled reply task owns this cleanup.
+/// One responsibility shared by explicit close, cancelled replies and Drop.
 #[derive(Debug)]
 pub(crate) struct Registration {
-    pub(crate) removed: tokio_util::sync::CancellationToken,
+    pub(crate) lifetime: ResourceLifetime,
     pub(crate) key: PublicationKey,
     pub(crate) id: SubscriptionId,
     pub(crate) center: Center,
-    pub(crate) active: bool,
+    pub(crate) cleanup_center: Center,
+    pub(crate) ticket: Weak<CleanupTicket>,
 }
-
 impl Registration {
-    fn remove(&mut self) -> StreamCenterResult<()> {
-        if !std::mem::take(&mut self.active) || self.removed.is_cancelled() {
-            return Ok(());
+    fn remove(&mut self) {
+        self.lifetime.begin_close();
+        if let (Some(ticket), Some(center)) = (
+            std::mem::take(&mut self.ticket).upgrade(),
+            self.cleanup_center.upgrade(),
+        ) {
+            center.cleanup(Cleanup::Unsubscribe(self.key.clone(), self.id), ticket);
         }
-        let center = self.center.upgrade().ok_or(StreamCenterError::Closed)?;
-        center
-            .send(StreamCenterEvent::Unsubscribe {
-                key: self.key.clone(),
-                id: self.id,
-            })
-            .map_err(|_| StreamCenterError::Closed)
     }
 }
-
 impl Drop for Registration {
     fn drop(&mut self) {
-        let _ = self.remove();
+        self.remove();
     }
 }
 
@@ -202,14 +199,13 @@ impl Drop for Registration {
 #[derive(Debug)]
 #[must_use = "dropping a subscription unregisters it"]
 pub struct Subscription {
+    pub(crate) publication_trace: observability::PublicationTrace,
     pub(crate) registration: Registration,
-    pub(crate) frames: mpsc::Receiver<MediaFrame>,
+    pub(crate) frames: MediaReceiver,
     pub(crate) control: mpsc::Sender<StreamControl>,
     pub(crate) snapshot: TrackSnapshot,
     pub(crate) selected_layer: Option<String>,
     pub(crate) available_layers: Vec<String>,
-    pub(crate) clean_exit: Arc<AtomicBool>,
-    pub(crate) finished: bool,
 }
 
 impl Subscription {
@@ -228,11 +224,19 @@ impl Subscription {
     pub fn has_video(&self) -> bool {
         self.snapshot.video != TrackState::Absent
     }
+    /// Apply an accepted subset after the signaling transaction commits.
+    /// A failed or cancelled validation must leave the original queue intact.
+    pub fn restrict_tracks(&mut self, audio: bool, video: bool) {
+        self.frames.restrict_tracks(audio, video);
+    }
     pub fn selected_layer(&self) -> Option<&str> {
         self.selected_layer.as_deref()
     }
     pub fn available_layers(&self) -> &[String] {
         &self.available_layers
+    }
+    pub fn delivery_stats(&self) -> super::DeliveryStats {
+        self.frames.stats()
     }
     pub fn len(&self) -> usize {
         self.frames.len()
@@ -241,46 +245,42 @@ impl Subscription {
         self.frames.is_empty()
     }
 
-    fn eof(&mut self) -> StreamCenterResult<Option<MediaFrame>> {
-        if !std::mem::replace(&mut self.finished, true) && !self.clean_exit.load(Ordering::Acquire)
-        {
-            return Err(StreamCenterError::SourceFailed);
-        }
-        Ok(None)
+    pub fn lifetime(&self) -> ResourceLifetime {
+        self.registration.lifetime.clone()
     }
 
     pub async fn recv(&mut self) -> StreamCenterResult<Option<MediaFrame>> {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
-
     pub async fn recv_many(
         &mut self,
         dst: &mut Vec<MediaFrame>,
         limit: usize,
     ) -> StreamCenterResult<usize> {
-        let count = self.frames.recv_many(dst, limit).await;
-        if count == 0 && limit != 0 {
-            self.eof()?;
+        if limit == 0 {
+            return Ok(0);
+        }
+        let Some(frame) = self.recv().await? else {
+            return Ok(0);
+        };
+        dst.push(frame);
+        let mut count = 1;
+        while count < limit
+            && let Some(frame) = self.frames.pop()
+        {
+            dst.push(frame);
+            count += 1;
         }
         Ok(count)
     }
-
     pub fn try_recv(&mut self) -> Result<Option<MediaFrame>, TryRecvError> {
-        match self.frames.try_recv() {
-            Ok(frame) => Ok(Some(frame)),
-            Err(mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
-            Err(mpsc::error::TryRecvError::Disconnected) => Ok(self.eof()?),
-        }
+        self.frames.try_recv()
     }
-
     pub fn poll_recv(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<StreamCenterResult<Option<MediaFrame>>> {
-        match self.frames.poll_recv(cx) {
-            Poll::Ready(None) => Poll::Ready(self.eof()),
-            other => other.map(Ok),
-        }
+        self.frames.poll_recv(cx)
     }
 
     pub fn request_keyframe(&self) -> StreamCenterResult<()> {
@@ -288,6 +288,13 @@ impl Subscription {
     }
 
     pub fn try_control(&self, control: StreamControl) -> StreamCenterResult<()> {
+        if !self.registration.lifetime.is_active() {
+            return Err(StreamCenterError::Closed);
+        }
+        if matches!(&control,StreamControl::RequestLayerKeyFrame{layer_id} if layer_id.is_empty() || layer_id.len()>256)
+        {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
         self.control.try_send(control).map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => StreamCenterError::Busy,
             mpsc::error::TrySendError::Closed(_) => StreamCenterError::Closed,
@@ -347,9 +354,8 @@ impl Subscription {
     }
 
     pub async fn close(mut self) -> StreamCenterResult<()> {
-        self.registration.remove()?;
-        self.registration.removed.cancelled().await;
-        Ok(())
+        self.registration.remove();
+        self.registration.lifetime.released().await
     }
 }
 

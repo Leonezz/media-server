@@ -4,14 +4,8 @@ use std::time::{Instant, SystemTime};
 use client_utils::tap::{TapEvent, TapQosEvent, TapUnitId, WireTap};
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use media_core::MediaFrame;
-use rtp_formats::{
-    header::{
-        RtpHeaderExtension, RtpHeaderExtensionEntry, encode_abs_send_time, encode_transport_wide_cc,
-    },
-    packet::RtpTrivialPacket,
-};
+use rtp_formats::packet::RtpTrivialPacket;
 use smallvec::SmallVec;
-use tokio_util::bytes::Bytes;
 
 use super::{
     WebRtcClientEngine,
@@ -19,18 +13,11 @@ use super::{
 };
 use crate::errors::WebRtcClientResult;
 
-impl VideoLayer {
-    fn packetize(&mut self, mut frame: MediaFrame) -> WebRtcClientResult<Vec<RtpTrivialPacket>> {
-        let mut ts_ms = frame.get_presentation_timestamp_ms();
-        if let Some(prev) = self.last_ts_ms
-            && ts_ms <= prev
-        {
-            ts_ms = prev + 1;
-            frame.set_presentation_timestamp_ns(ts_ms * 1_000_000);
-        }
-        self.last_ts_ms = Some(ts_ms);
-        Ok(self.egress.packetize_frame(frame)?)
-    }
+pub(super) struct PendingFrame {
+    video: bool,
+    is_keyframe: bool,
+    rid: Option<String>,
+    units: SmallVec<[TapUnitId; 4]>,
 }
 
 impl Publisher {
@@ -41,13 +28,14 @@ impl Publisher {
             .and_then(|layer| layer.rid.as_deref())
     }
 
-    fn cache_config(&mut self, frame: MediaFrame) {
+    fn cache_config(&mut self, frame: MediaFrame) -> WebRtcClientResult<()> {
         let target = frame.video_layer();
         for layer in &mut self.layers {
             if target.is_none() || layer.rid.as_deref() == target {
-                let _ = layer.egress.cache_config(frame.clone());
+                layer.egress.cache_config(frame.clone())?;
             }
         }
+        Ok(())
     }
 
     fn select_layer(&mut self, rid: Option<&str>) -> Option<&mut VideoLayer> {
@@ -63,22 +51,26 @@ impl Publisher {
 }
 
 impl<T: WireTap> WebRtcClientEngine<T> {
-    /// Packetize, apply negotiated headers and queue an outbound WHIP frame.
+    /// Start a WHIP frame and queue at most one batch of protected packets.
+    /// Resume unfinished frames with advance_media before accepting new input.
     pub fn push_media_frame(&mut self, now: Instant, frame: MediaFrame) -> WebRtcClientResult<()> {
         let ClientMedia::Publish(tx) = &mut self.media else {
             return Ok(());
         };
+        if tx.pending.is_some() {
+            return Err(rtp_adapter::errors::RtpAdapterError::PendingSample.into());
+        }
         // Prime packetizers even before DTLS completes without advancing sequence numbers.
         if matches!(frame, MediaFrame::VideoConfig { .. }) {
-            tx.cache_config(frame);
-            return Ok(());
+            return tx.cache_config(frame);
         }
         if !self.transport.can_send_media() {
             return Ok(());
         }
 
         let is_keyframe = frame.is_video_key_frame();
-        let (packets, rid) = match &frame {
+        let video = frame.is_video();
+        let rid = match &frame {
             MediaFrame::Video { frame_info, .. } => {
                 if let Some(ref v) = self.negotiated.video
                     && frame_info.codec_id != VideoCodecCommon::from(v.codec)
@@ -88,7 +80,8 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 let Some(layer) = tx.select_layer(frame.video_layer()) else {
                     return Ok(());
                 };
-                (layer.packetize(frame)?, layer.rid.clone())
+                layer.egress.begin_frame(frame)?;
+                layer.rid.clone()
             }
             MediaFrame::Audio { frame_info, .. }
                 if frame_info.codec_id == AudioCodecCommon::OPUS =>
@@ -96,31 +89,98 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 let Some(audio) = &mut tx.audio else {
                     return Ok(());
                 };
-                (audio.packetize_frame(frame)?, None)
+                audio.begin_frame(frame)?;
+                None
             }
             _ => return Ok(()),
         };
+        tx.pending = Some(PendingFrame {
+            video,
+            is_keyframe,
+            rid,
+            units: SmallVec::new(),
+        });
+        self.advance_media(now)
+    }
+
+    pub fn has_pending_media(&self) -> bool {
+        matches!(&self.media, ClientMedia::Publish(tx) if tx.pending.is_some())
+    }
+
+    /// Re-enter the driver after one batch. Packet lineage stays with the
+    /// pending frame and is published exactly once, after its final batch.
+    pub fn advance_media(&mut self, now: Instant) -> WebRtcClientResult<()> {
+        let ClientMedia::Publish(tx) = &mut self.media else {
+            return Ok(());
+        };
+        let Some(mut frame) = tx.pending.take() else {
+            return Ok(());
+        };
+        let rid = frame.rid.as_deref();
+        let can_send = self.transport.can_send_media();
+        // Use the negotiated wire MTU here, since raw RTP lengths exclude
+        // the MID / RID extensions and the SRTP authentication tag.
+        const BATCH_BYTES: usize = 64 * 1024;
+        let max_packets = (BATCH_BYTES / self.mtu).clamp(1, 32);
+        let track = self.outbound_track(frame.video, rid);
+        if !can_send {
+            track.cancel_pending();
+            return Ok(());
+        }
+        let packets = match track.take_batch(max_packets, BATCH_BYTES) {
+            Ok(packets) => packets,
+            Err(error) => {
+                track.cancel_pending();
+                return Err(error.into());
+            }
+        };
+        let more = track.has_pending();
         let wall_now = self.clock_anchor.wall_at(now);
-        let mut units: SmallVec<[TapUnitId; 4]> = SmallVec::new();
         for mut packet in packets {
-            self.attach_rtp_header_extensions(&mut packet, wall_now, rid.as_deref(), false);
-            if let Some(id) = self.send_rtp_packet(now, &packet, true, false)? {
-                units.push(id);
+            let result = self
+                .attach_rtp_header_extensions(&mut packet, wall_now, rid, false)
+                .and_then(|()| self.send_rtp_packet(now, &packet, true, false));
+            match result {
+                Ok(Some(id)) => frame.units.push(id),
+                Ok(None) => {}
+                Err(err) => {
+                    self.outbound_track(frame.video, rid).cancel_pending();
+                    return Err(err);
+                }
             }
         }
-        if T::ENABLED && !units.is_empty() {
+        if more {
+            if let ClientMedia::Publish(tx) = &mut self.media {
+                tx.pending = Some(frame);
+            }
+        } else if T::ENABLED && !frame.units.is_empty() {
             let frame_seq = self.tap_seq.next_frame_seq();
             self.tap.on_event(
                 now,
                 TapEvent::Qos(TapQosEvent::FrameLineage {
                     frame_seq,
-                    units,
+                    units: frame.units,
                     missing_fragments: 0,
-                    is_keyframe,
+                    is_keyframe: frame.is_keyframe,
                 }),
             );
         }
         Ok(())
+    }
+
+    fn outbound_track(
+        &mut self,
+        video: bool,
+        rid: Option<&str>,
+    ) -> &mut rtp_adapter::RtpEgressTrackEngine {
+        let ClientMedia::Publish(tx) = &mut self.media else {
+            unreachable!("WHIP track selected")
+        };
+        if video {
+            &mut tx.select_layer(rid).expect("selected WHIP layer").egress
+        } else {
+            tx.audio.as_mut().expect("selected WHIP audio")
+        }
     }
 
     pub(super) fn attach_rtp_header_extensions(
@@ -129,70 +189,35 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         wall_now: SystemTime,
         rid: Option<&str>,
         is_rtx: bool,
-    ) {
+    ) -> WebRtcClientResult<()> {
         if self.negotiated.extmap.is_empty() {
-            return;
+            return Ok(());
         }
         let ClientMedia::Publish(tx) = &mut self.media else {
-            return;
+            return Ok(());
         };
-        let mut entries = Vec::with_capacity(4);
-        if let Some(mid_id) = self.negotiated.extmap.mid {
-            let is_video_ssrc = tx
-                .layers
-                .iter()
-                .any(|l| l.egress.ssrc() == pkt.header.ssrc || l.rtx_ssrc == Some(pkt.header.ssrc));
-            let mid = if is_video_ssrc {
-                self.negotiated.video.as_ref().map(|v| v.mid.as_str())
-            } else {
-                self.negotiated
-                    .audio
-                    .as_ref()
-                    .filter(|a| a.ssrc == pkt.header.ssrc)
-                    .map(|a| a.mid.as_str())
-            };
-            if let Some(mid_str) = mid
-                && !mid_str.is_empty()
-            {
-                entries.push(RtpHeaderExtensionEntry {
-                    id: mid_id,
-                    payload: Bytes::copy_from_slice(mid_str.as_bytes()),
-                });
-            }
-        }
-        if let Some(ast_id) = self.negotiated.extmap.abs_send_time {
-            entries.push(RtpHeaderExtensionEntry {
-                id: ast_id,
-                payload: Bytes::copy_from_slice(&encode_abs_send_time(wall_now)),
-            });
-        }
-        if let Some(twcc_id) = self.negotiated.extmap.transport_wide_cc {
-            let seq = tx.twcc_seq;
-            tx.twcc_seq = seq.wrapping_add(1);
-            entries.push(RtpHeaderExtensionEntry {
-                id: twcc_id,
-                payload: Bytes::copy_from_slice(&encode_transport_wide_cc(seq)),
-            });
-        }
-        if let Some(rid_str) = rid
-            && !rid_str.is_empty()
+        let video = tx
+            .layers
+            .iter()
+            .any(|l| l.egress.ssrc() == pkt.header.ssrc || l.rtx_ssrc == Some(pkt.header.ssrc));
+        let mid = if video {
+            self.negotiated.video.as_ref().map(|v| v.mid.as_str())
+        } else {
+            self.negotiated.audio.as_ref().map(|a| a.mid.as_str())
+        };
+        let seq = &mut tx.twcc_seq;
+        if let Some(extension) = self
+            .negotiated
+            .extmap
+            .outbound_extension(mid, rid, is_rtx, wall_now, *seq)?
         {
-            let ext_id = if is_rtx {
-                self.negotiated.extmap.repaired_rtp_stream_id
-            } else {
-                self.negotiated.extmap.rtp_stream_id
-            };
-            if let Some(id) = ext_id {
-                entries.push(RtpHeaderExtensionEntry {
-                    id,
-                    payload: Bytes::copy_from_slice(rid_str.as_bytes()),
-                });
+            pkt.header.set_extension(extension);
+            if self.negotiated.extmap.transport_wide_cc.is_some() {
+                *seq = seq.wrapping_add(1);
             }
+        } else {
+            pkt.header.clear_extension();
         }
-        if !entries.is_empty()
-            && let Ok(ext) = RtpHeaderExtension::from_entries(&entries)
-        {
-            pkt.header.set_extension(ext);
-        }
+        Ok(())
     }
 }

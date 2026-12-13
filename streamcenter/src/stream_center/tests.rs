@@ -1,14 +1,19 @@
 use super::*;
 use crate::{events::SubscribeRequest, stream_source::PlayProtocol};
 
-use crate::{control::OpaqueControl, gop::MediaFrame};
-
-#[derive(Debug, PartialEq, Eq)]
-struct CustomProtoFeedback(u32);
+use crate::{
+    control::StreamControl,
+    events::{StreamTrackIds, Subscription},
+    gop::MediaFrame,
+    stream_source::PublishProtocol,
+};
+use codec_common::{audio::AudioConfig, video::VideoConfig};
+use std::time::Duration;
+use stream_types::EndpointInfo;
 
 #[tokio::test]
 async fn test_reverse_control_channel_and_throttling() {
-    let (hub, _layer) = ObservabilityHub::with_defaults();
+    let hub = ObservabilityHub::with_defaults();
     let mut center = StreamCenter::with_observability(hub.clone());
     let tx = center.handle();
     let handle = tokio::spawn(async move {
@@ -52,31 +57,15 @@ async fn test_reverse_control_channel_and_throttling() {
     sub_res.request_keyframe().unwrap();
     sub_res.request_keyframe().unwrap();
 
-    // Opaque protocol-specific control should always pass through untouched
-    sub_res
-        .try_control(StreamControl::Opaque(OpaqueControl::new(
-            "webrtc",
-            CustomProtoFeedback(42),
-        )))
-        .unwrap();
-
-    let first = pub_res.recv_control().await.unwrap();
-    assert!(matches!(first, StreamControl::RequestKeyFrame));
-
-    let second = pub_res.recv_control().await.unwrap();
-    match second {
-        StreamControl::Opaque(ctrl) => {
-            assert_eq!(ctrl.domain, "webrtc");
-            assert_eq!(
-                ctrl.downcast_ref::<CustomProtoFeedback>(),
-                Some(&CustomProtoFeedback(42))
-            );
-        }
-        other => panic!(
-            "expected Opaque control (second RequestKeyFrame should be throttled), got {:?}",
-            other
-        ),
-    }
+    assert_eq!(
+        pub_res.recv_control().await,
+        Some(StreamControl::RequestKeyFrame)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), pub_res.recv_control())
+            .await
+            .is_err()
+    );
 
     pub_res.close().await.unwrap();
     assert!(hub.get_node(Some("stream"), "live/test", false).is_none());
@@ -332,222 +321,6 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     handle.abort();
 }
 
-#[tokio::test]
-async fn stalled_source_requests_do_not_block_another_publication() {
-    let mut center = StreamCenter::new();
-    let slow = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "slow".into(),
-    };
-    let fast = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "fast".into(),
-    };
-    let publish = |center: &mut StreamCenter, id: &StreamIdentifier| {
-        let (reply, mut result) = oneshot::channel();
-        center.process_publish_event(
-            PublishRequest::new(PublishProtocol::WebRTC, id.clone()),
-            reply,
-        );
-        result.try_recv().unwrap().unwrap()
-    };
-    let slow_publication = publish(&mut center, &slow);
-    let _fast_publication = publish(&mut center, &fast);
-    // Hold only the first source's mailbox. It cannot answer a single request.
-    let (signals, mut blocked) = mpsc::channel(4);
-    let previous = std::mem::replace(
-        &mut center.streams.get_mut(&slow).unwrap().signal_sender,
-        signals,
-    );
-    let (describe_tx, mut description) = oneshot::channel();
-    let (subscribe_tx, mut subscription) = oneshot::channel();
-    let (select_tx, mut selection) = oneshot::channel();
-    let (other_tx, other) = oneshot::channel();
-    let removed = [
-        SubscriptionId::new(),
-        SubscriptionId::new(),
-        SubscriptionId::new(),
-    ];
-    let (busy_tx, busy) = oneshot::channel();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        for event in [
-            StreamCenterEvent::Describe {
-                preferred_layer: None,
-                stream_id: slow.clone(),
-                result_sender: describe_tx,
-            },
-            StreamCenterEvent::Subscribe {
-                request: SubscribeRequest::current(
-                    PlayProtocol::WebRTC,
-                    slow.clone(),
-                    Default::default(),
-                ),
-                result_sender: subscribe_tx,
-            },
-            StreamCenterEvent::SelectLayer {
-                key: slow_publication.key().clone(),
-                subscribe_id: SubscriptionId::new(),
-                target_layer: None,
-                result_sender: select_tx,
-            },
-            StreamCenterEvent::Unsubscribe {
-                key: slow_publication.key().clone(),
-                id: removed[0],
-            },
-            StreamCenterEvent::Unsubscribe {
-                key: slow_publication.key().clone(),
-                id: removed[1],
-            },
-            StreamCenterEvent::Unsubscribe {
-                key: slow_publication.key().clone(),
-                id: removed[2],
-            },
-            StreamCenterEvent::Describe {
-                preferred_layer: None,
-                stream_id: slow.clone(),
-                result_sender: busy_tx,
-            },
-            StreamCenterEvent::Describe {
-                preferred_layer: None,
-                stream_id: fast.clone(),
-                result_sender: other_tx,
-            },
-        ] {
-            center.process_event(event);
-        }
-        assert_eq!(other.await.unwrap().unwrap().stream_id, fast);
-        assert!(matches!(busy.await.unwrap(), Err(StreamCenterError::Busy)));
-    })
-    .await
-    .expect("one stalled source blocked the registry");
-    assert!(matches!(
-        description.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    assert!(matches!(
-        subscription.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    assert!(matches!(
-        selection.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-    assert!(matches!(
-        blocked.try_recv(),
-        Ok(StreamSignal::Describe { .. })
-    ));
-    assert!(matches!(
-        blocked.try_recv(),
-        Ok(StreamSignal::Subscribe { .. })
-    ));
-    assert!(matches!(
-        blocked.try_recv(),
-        Ok(StreamSignal::SelectLayer { .. })
-    ));
-    for expected in removed {
-        let signal = tokio::time::timeout(std::time::Duration::from_secs(2), blocked.recv())
-            .await
-            .unwrap();
-        assert!(matches!(signal, Some(StreamSignal::Unsubscribe(id)) if id == expected));
-    }
-    center.streams.get_mut(&slow).unwrap().signal_sender = previous;
-    center.shutdown().await;
-}
-
-#[tokio::test]
-async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair() {
-    use crate::{
-        obs::{StreamNode, StreamSourceObs},
-        signal::StreamSignal,
-        stream_source::{StreamSource, SubscribeHandler},
-    };
-    use std::sync::Arc;
-    use tokio::sync::mpsc;
-
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "layer".into(),
-    };
-    let node = Arc::new(StreamNode::new(
-        id.app.clone(),
-        id.stream_name.clone(),
-        Default::default(),
-    ));
-    let obs = StreamSourceObs::new(
-        node.clone(),
-        id.to_string(),
-        PublishProtocol::WebRTC,
-        EndpointInfo::default(),
-    );
-    let (frames, data) = mpsc::channel(8);
-    let (signals, commands) = mpsc::channel(8);
-    let mut source = StreamSource::new(
-        id,
-        data,
-        commands,
-        mpsc::channel(1).1,
-        mpsc::channel(1).0,
-        Default::default(),
-        obs,
-    )
-    .with_simulcast_rids(vec!["low".into()]);
-    let task = tokio::spawn(async move { source.run().await.unwrap() });
-
-    let mut receivers = Vec::new();
-    for capacity in [1, 2] {
-        let (data_sender, receiver) = mpsc::channel(capacity);
-        let (responder, reply) = oneshot::channel();
-        signals
-            .send(StreamSignal::Subscribe {
-                handler: Box::new(SubscribeHandler {
-                    id: SubscriptionId::new(),
-                    negotiation: None,
-                    _on_remove: tokio_util::sync::CancellationToken::new().drop_guard(),
-                    endpoint: Default::default(),
-                    attributes: Default::default(),
-                    options: Default::default(),
-                    data_sender,
-                    stat: Default::default(),
-                    play_protocol: PlayProtocol::WebRTC,
-                    layer_state: Default::default(),
-                }),
-                responder,
-            })
-            .await
-            .unwrap();
-        reply.await.unwrap().unwrap();
-        receivers.push(receiver);
-    }
-    // Reject the initial delta. The first keyframe has no config, so only
-    // the second one can activate the layer.
-    for frame in [
-        make_vframe(0, false, "low"),
-        make_vframe(10, true, "low"),
-        make_vconfig(0, "low"),
-        make_vframe(40, true, "low"),
-    ] {
-        frames.send(frame).await.unwrap();
-    }
-    signals.send(StreamSignal::Stop).await.unwrap();
-    task.await.unwrap();
-    assert!(
-        receivers[0].recv().await.is_none(),
-        "partial switch reached a slow subscriber"
-    );
-    assert!(matches!(
-        receivers[1].recv().await,
-        Some(MediaFrame::VideoConfig { .. })
-    ));
-    let first = receivers[1].recv().await.unwrap();
-    assert!(first.is_video_key_frame());
-    assert_eq!(first.get_decode_timestamp_ms(), 40);
-    assert!(receivers[1].recv().await.is_none());
-    assert_eq!(
-        node.gop_and_sync.get_cloned().unwrap().non_keyframe_drops,
-        1
-    );
-}
-
 fn source_id(name: &str) -> StreamIdentifier {
     StreamIdentifier {
         app: "live".into(),
@@ -557,54 +330,167 @@ fn source_id(name: &str) -> StreamIdentifier {
 
 fn local_publish(center: &mut StreamCenter, id: &StreamIdentifier) -> Publication {
     let (tx, mut rx) = oneshot::channel();
-    center.process_publish_event(PublishRequest::new(PublishProtocol::RTMP, id.clone()), tx);
+    center.process_publish_event(
+        PublishRequest::new(PublishProtocol::RTMP, id.clone()),
+        Default::default(),
+        tx,
+    );
     rx.try_recv().unwrap().unwrap()
+}
+
+fn local_subscribe(
+    center: &mut StreamCenter,
+    id: &StreamIdentifier,
+) -> oneshot::Receiver<StreamCenterResult<Subscription>> {
+    let (result_sender, rx) = oneshot::channel();
+    center.route(
+        StreamCenterEvent::Subscribe {
+            request: SubscribeRequest::current(
+                PlayProtocol::WebRTC,
+                id.clone(),
+                Default::default(),
+            ),
+            result_sender,
+        },
+        acquire(&Arc::new(Semaphore::new(1))).unwrap(),
+    );
+    rx
+}
+fn local_describe(
+    center: &mut StreamCenter,
+    id: &StreamIdentifier,
+) -> oneshot::Receiver<
+    StreamCenterResult<(
+        crate::events::StreamDescription,
+        tokio::sync::OwnedSemaphorePermit,
+    )>,
+> {
+    let (result_sender, rx) = oneshot::channel();
+    center.route(
+        StreamCenterEvent::Describe {
+            stream_id: id.clone(),
+            preferred_layer: None,
+            result_sender,
+        },
+        acquire(&Arc::new(Semaphore::new(1))).unwrap(),
+    );
+    rx
+}
+
+#[tokio::test]
+async fn minimum_mailboxes_preserve_cleanup_fifo_and_other_publications() {
+    for close in [false, true] {
+        let mut center = StreamCenter::with_limits(
+            ObservabilityHub::noop(),
+            CenterLimits {
+                center_requests: 1,
+                source_requests: 1,
+                subscriptions: 2,
+                subscriptions_per_source: 2,
+                publications: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let slow = source_id("stalled");
+        let fast = source_id("other");
+        let publisher = local_publish(&mut center, &slow);
+        let _other = local_publish(&mut center, &fast);
+        let a = local_subscribe(&mut center, &slow).await.unwrap().unwrap();
+        let b = local_subscribe(&mut center, &slow).await.unwrap().unwrap();
+        let ids = [a.id(), b.id()];
+        let (blocked_tx, mut blocked) = mpsc::channel(4);
+        let source = std::mem::replace(
+            &mut center.streams.get_mut(&slow).unwrap().signal_sender,
+            blocked_tx,
+        );
+        let tx = center.handle();
+        let mut first = Box::pin(tx.describe(&slow));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(matches!(
+            tx.describe(&fast).await,
+            Err(StreamCenterError::Busy)
+        ));
+        drop(a);
+        drop(b);
+        let mut closing = Box::pin(publisher.close());
+        if close {
+            assert!(futures::poll!(&mut closing).is_pending());
+        }
+        while let Ok(event) = center.event_receiver.try_recv() {
+            center.process_event(event);
+        }
+        assert!(local_describe(&mut center, &fast).await.unwrap().is_ok());
+        assert!(matches!(
+            local_describe(&mut center, &slow).await.unwrap(),
+            Err(StreamCenterError::Busy | StreamCenterError::Closed)
+        ));
+        let describe = blocked.try_recv().unwrap();
+        assert!(matches!(describe, SourceCommand::Describe { .. }));
+        source.try_send(describe).unwrap();
+        assert_eq!(first.await.unwrap().subscriber_count, 2);
+        assert!(matches!(
+            local_subscribe(&mut center, &fast).await.unwrap(),
+            Err(StreamCenterError::Busy)
+        ));
+        let next = (!close).then(|| local_describe(&mut center, &slow));
+        for expected in ids {
+            let signal = blocked.try_recv().unwrap();
+            assert!(matches!(&signal,SourceCommand::Unsubscribe{id,..} if *id==expected));
+            source.try_send(signal).unwrap();
+        }
+        let last = blocked.try_recv().unwrap();
+        assert!(match &last {
+            SourceCommand::Stop { .. } => close,
+            SourceCommand::Describe { .. } => !close,
+            _ => false,
+        });
+        source.try_send(last).unwrap();
+        center.streams.get_mut(&slow).unwrap().signal_sender = source;
+        if let Some(next) = next {
+            assert_eq!(next.await.unwrap().unwrap().0.subscriber_count, 0);
+        }
+        center.shutdown().await.unwrap();
+        closing.await.unwrap();
+        assert_eq!(center.subscriptions.available_permits(), 2);
+        assert_eq!(center.publications.available_permits(), 2);
+    }
 }
 
 #[tokio::test]
 async fn stale_shutdown_cannot_close_a_reused_name() {
     let mut center = StreamCenter::new();
     let id = source_id("reused");
-    let a = local_publish(&mut center, &id);
-    let key = a.key().clone();
-    let old_task = center.streams[&id].task_id;
-    let (ack, mut done) = oneshot::channel();
-    center.process_event(StreamCenterEvent::Unpublish {
-        key: key.clone(),
-        result_sender: ack,
-    });
+    let publisher = local_publish(&mut center, &id);
+    let old = publisher.key().clone();
+    let task = center.streams[&id].task_id;
+    let released = publisher.lifetime();
+    let mut close = Box::pin(publisher.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    let stop = center.event_receiver.try_recv().unwrap();
+    center.process_event(stop);
+    assert!(!released.is_active());
+    let (tx, rx) = oneshot::channel();
+    center.process_publish_event(
+        PublishRequest::new(PublishProtocol::RTMP, id.clone()),
+        Default::default(),
+        tx,
+    );
     assert!(matches!(
-        done.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
+        rx.await.unwrap(),
+        Err(StreamCenterError::DuplicateStream(_))
     ));
-    let (tx, mut rx) = oneshot::channel();
-    center.process_publish_event(PublishRequest::new(PublishProtocol::RTMP, id.clone()), tx);
-    assert!(matches!(
-        rx.try_recv(),
-        Ok(Err(StreamCenterError::DuplicateStream(_)))
-    ));
-    // The registry can still process unrelated publications while this one drains.
-    let _other = local_publish(&mut center, &source_id("other"));
-    drop(a);
     let joined = center.sources.join_next_with_id().await.unwrap();
     center.finish_source(joined, false);
-    done.await.unwrap().unwrap();
+    close.await.unwrap();
     let b = local_publish(&mut center, &id);
-    assert_ne!(key.id, b.id());
-    for _ in 0..2 {
-        let (ack, done) = oneshot::channel();
-        center.process_event(StreamCenterEvent::Unpublish {
-            key: key.clone(),
-            result_sender: ack,
-        });
-        done.await.unwrap().unwrap();
-        center.finish_source(Ok((old_task, Ok(()))), false);
-    }
+    assert_ne!(old.id, b.id());
+    center.finish_source(Ok((task, Ok(()))), false);
+    released.released().await.unwrap();
     assert_eq!(center.streams[&id].publication_id, b.id());
-    assert!(!b.is_closed(), "A's late cleanup stopped B");
-    center.shutdown().await;
-    assert!(center.source_keys.is_empty() && center.streams.is_empty());
-    assert!(matches!(b.close().await, Err(StreamCenterError::Closed)));
+    assert!(!b.is_closed());
+    center.shutdown().await.unwrap();
+    b.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -613,10 +499,18 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
     let mut center = StreamCenter::new();
     let (tx, rx) = oneshot::channel();
     drop(rx);
-    center.process_publish_event(PublishRequest::new(PublishProtocol::RTMP, id.clone()), tx);
+    center.process_publish_event(
+        PublishRequest::new(PublishProtocol::RTMP, id.clone()),
+        Default::default(),
+        tx,
+    );
     assert!(center.streams.is_empty());
     let (tx, rx) = oneshot::channel();
-    center.process_publish_event(PublishRequest::new(PublishProtocol::RTMP, id.clone()), tx);
+    center.process_publish_event(
+        PublishRequest::new(PublishProtocol::RTMP, id.clone()),
+        Default::default(),
+        tx,
+    );
     assert!(center.streams.contains_key(&id));
     drop(rx);
     let joined = center.sources.join_next_with_id().await.unwrap();
@@ -631,7 +525,7 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
     let joined = center.sources.join_next_with_id().await.unwrap();
     center.finish_source(joined, false);
     let _replacement = local_publish(&mut center, &id);
-    center.shutdown().await;
+    center.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -639,11 +533,7 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     let id = source_id("aborted");
     let mut center = StreamCenter::new();
     let publisher = local_publish(&mut center, &id);
-    let (tx, rx) = oneshot::channel();
-    center.process_subscribe_event(
-        SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), Default::default()),
-        tx,
-    );
+    let rx = local_subscribe(&mut center, &id);
     let mut sub = rx.await.unwrap().unwrap();
     center.sources.abort_all();
     let joined = center.sources.join_next_with_id().await.unwrap();
@@ -661,7 +551,7 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     drop(sub);
     assert!(center.event_receiver.is_empty());
     assert_eq!(center.streams[&id].publication_id, b.id());
-    center.shutdown().await;
+    center.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -669,72 +559,17 @@ async fn subscription_close_transfers_cleanup_once_even_when_cancelled() {
     let mut center = StreamCenter::new();
     let id = source_id("quiet");
     let _publisher = local_publish(&mut center, &id);
-    let (tx, rx) = oneshot::channel();
-    center.process_subscribe_event(
-        SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default()),
-        tx,
-    );
+    let rx = local_subscribe(&mut center, &id);
     let sub = rx.await.unwrap().unwrap();
     let mut close = Box::pin(sub.close());
     assert!(futures::poll!(&mut close).is_pending());
     drop(close);
     let event = center.event_receiver.try_recv().unwrap();
     center.process_event(event);
-    let (tx, rx) = oneshot::channel();
-    center.process_describe_event(id, None, tx);
-    assert!(rx.await.unwrap().unwrap().subscribers.is_empty());
+    let rx = local_describe(&mut center, &id);
+    assert!(rx.await.unwrap().unwrap().0.subscribers.is_empty());
     assert!(center.event_receiver.is_empty());
-    center.shutdown().await;
-}
-
-#[tokio::test]
-async fn subscription_close_waits_for_release_when_publication_is_closing() {
-    for close_first in [true, false] {
-        let mut center = StreamCenter::new();
-        let id = source_id("simultaneous-close");
-        let publisher = local_publish(&mut center, &id);
-        let (tx, rx) = oneshot::channel();
-        center.process_subscribe_event(
-            SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default()),
-            tx,
-        );
-        let sub = rx.await.unwrap().unwrap();
-
-        // Keep the source alive and its unsubscribe command undelivered.
-        // In both orders only the source exiting can release this handler.
-        let (blocked_tx, blocked) = mpsc::channel(4);
-        let _source = std::mem::replace(
-            &mut center.streams.get_mut(&id).unwrap().signal_sender,
-            blocked_tx,
-        );
-        let (tx, ack) = oneshot::channel();
-        let stop = StreamCenterEvent::Unpublish {
-            key: publisher.key().clone(),
-            result_sender: tx,
-        };
-        let mut close = Box::pin(sub.close());
-        assert!(futures::poll!(&mut close).is_pending());
-        let remove = center.event_receiver.try_recv().unwrap();
-        let events = if close_first {
-            [stop, remove]
-        } else {
-            [remove, stop]
-        };
-        for event in events {
-            center.process_event(event);
-        }
-        assert_eq!(blocked.len(), usize::from(!close_first));
-        assert!(futures::poll!(&mut close).is_pending());
-
-        drop(publisher);
-        let joined = center.sources.join_next_with_id().await.unwrap();
-        center.finish_source(joined, false);
-        ack.await.unwrap().unwrap();
-        assert!(matches!(
-            futures::poll!(&mut close),
-            std::task::Poll::Ready(Ok(()))
-        ));
-    }
+    center.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -744,7 +579,7 @@ async fn cancelled_registration_does_not_request_a_keyframe_or_register() {
     let (tx, rx) = oneshot::channel();
     let mut request = PublishRequest::new(PublishProtocol::WebRTC, id.clone());
     request.track_ids.simulcast_rids = vec!["high".into()];
-    center.process_publish_event(request, tx);
+    center.process_publish_event(request, Default::default(), tx);
     let mut publisher = rx.await.unwrap().unwrap();
 
     let (blocked_tx, mut blocked) = mpsc::channel(4);
@@ -752,34 +587,161 @@ async fn cancelled_registration_does_not_request_a_keyframe_or_register() {
         &mut center.streams.get_mut(&id).unwrap().signal_sender,
         blocked_tx,
     );
-    let (tx, rx) = oneshot::channel();
-    center.process_subscribe_event(
-        SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), Default::default()),
-        tx,
-    );
+    let rx = local_subscribe(&mut center, &id);
     let mut signal = blocked.recv().await.unwrap();
     drop(rx);
-    let StreamSignal::Subscribe { responder, .. } = &mut signal else {
+    let SourceCommand::Subscribe { pending, .. } = &mut signal else {
         unreachable!()
     };
-    responder.closed().await;
+    pending.responder.closed().await;
 
     // Deliver the cancelled subscribe before its queued cleanup. Describe is
     // a barrier on the same FIFO, so any registration or PLI is observable.
     source.send(signal).await.unwrap();
     let (responder, info) = oneshot::channel();
     source
-        .send(StreamSignal::Describe {
+        .send(SourceCommand::Describe {
+            _permit: CommandQuota {
+                _slot: acquire(&center.streams[&id].ordinary).unwrap(),
+                bytes: acquire(&Arc::new(Semaphore::new(1))).unwrap(),
+            },
             preferred_layer: None,
             responder,
         })
         .await
         .unwrap();
-    assert!(info.await.unwrap().unwrap().subscribers.is_empty());
+    assert!(info.await.unwrap().unwrap().0.subscribers.is_empty());
     assert!(matches!(
         publisher.control.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
     center.streams.get_mut(&id).unwrap().signal_sender = source;
-    center.shutdown().await;
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_preexisting_ingress_permits() {
+    for commit in [true, false] {
+        let mut center = StreamCenter::new();
+        let id = source_id("permit");
+        let publisher = local_publish(&mut center, &id);
+        let mut sub = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+        let frame = make_vframe(17, true, "low").with_video_layer(None);
+        let permit = publisher.reserve(&frame).await.unwrap();
+        let lifetime = publisher.lifetime();
+        let mut shutdown = Box::pin(center.shutdown());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        while !publisher.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!lifetime.is_active());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        if commit {
+            permit.send(frame).unwrap()
+        } else {
+            drop(permit)
+        }
+        shutdown.await.unwrap();
+        lifetime.released().await.unwrap();
+        assert_eq!(sub.recv().await.unwrap().is_some(), commit);
+        assert!(sub.recv().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_deadline_aborts_only_the_incomplete_drain() {
+    let mut center = StreamCenter::with_limits(
+        ObservabilityHub::noop(),
+        CenterLimits {
+            shutdown_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stalled = local_publish(&mut center, &source_id("stalled"));
+    let other = local_publish(&mut center, &source_id("other"));
+    let frame = make_vframe(17, true, "low");
+    let permit = stalled.reserve(&frame).await.unwrap();
+    assert!(matches!(
+        center.shutdown().await,
+        Err(StreamCenterError::SourceFailed)
+    ));
+    assert!(matches!(
+        stalled.lifetime().released().await,
+        Err(StreamCenterError::SourceFailed)
+    ));
+    other.lifetime().released().await.unwrap();
+    drop(permit);
+    assert!(center.streams.is_empty());
+}
+
+#[tokio::test]
+async fn publication_rejects_oversize_before_waiting_and_preserves_the_frame() {
+    use crate::events::{PublishError, ReserveError};
+    let mut center = StreamCenter::new();
+    let publisher = local_publish(&mut center, &source_id("oversize"));
+    let mut frame = make_vframe(1, true, "low");
+    if let MediaFrame::Video { payload, .. } = &mut frame {
+        *payload = VideoFrameUnit::Vp8 {
+            frame: Bytes::from(vec![0; 16 * 1024 * 1024]),
+        };
+    }
+    assert!(matches!(
+        publisher.reserve(&frame).await,
+        Err(ReserveError::FrameTooLarge)
+    ));
+    let Err(PublishError::FrameTooLarge(frame)) = publisher.try_send(frame) else {
+        panic!("missing frame-too-large error")
+    };
+    assert_eq!(frame.payload_bytes_len(), 16 * 1024 * 1024);
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn command_and_unread_description_budgets_are_independent_of_cleanup() {
+    let limits = CenterLimits {
+        command_bytes: 4 * 1024,
+        reply_bytes: 72 * 1024,
+        ..Default::default()
+    };
+    let mut center = StreamCenter::with_limits(ObservabilityHub::noop(), limits).unwrap();
+    let id = source_id("reply-budget");
+    let publisher = local_publish(&mut center, &id);
+    let subscriber = local_subscribe(&mut center, &id).await.unwrap().unwrap();
+    let tx = center.handle();
+    let mut first = Box::pin(tx.describe(&id));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(matches!(
+        tx.describe(&id).await,
+        Err(StreamCenterError::Busy)
+    ));
+    let queued = center.event_receiver.try_recv().unwrap();
+    center.process_event(queued);
+    // This second command is a FIFO barrier. The first reply now sits unread
+    // in the oneshot and the command has returned its admission permit.
+    assert!(matches!(
+        local_describe(&mut center, &id).await.unwrap(),
+        Err(StreamCenterError::Busy)
+    ));
+    assert_eq!(center.reply_bytes.available_permits(), 4 * 1024);
+    let mut second = Box::pin(tx.describe(&id));
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(subscriber);
+    drop(first);
+    while let Ok(command) = center.event_receiver.try_recv() {
+        center.process_event(command);
+    }
+    assert_eq!(second.await.unwrap().subscriber_count, 1);
+    assert_eq!(
+        local_describe(&mut center, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .subscriber_count,
+        0
+    );
+    assert_eq!(center.reply_bytes.available_permits(), limits.reply_bytes);
+    drop(publisher);
+    center.shutdown().await.unwrap();
 }

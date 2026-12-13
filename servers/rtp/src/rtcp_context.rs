@@ -18,7 +18,13 @@ use crate::{
     rtp_observer::RtpObserver,
 };
 
-pub trait RtpSessionObserver: RtpObserver + RtcpObserver + Send + Sync {}
+/// Snapshot of the participants and sequence intervals actually represented in one report.
+#[derive(Debug)]
+pub struct PreparedReport {
+    pub packet: RtcpCompoundPacket,
+    intervals: Vec<(u32, crate::participant::ReportInterval)>,
+    jitter: f64,
+}
 
 pub struct RtcpContext {
     ssrc: u32,
@@ -31,7 +37,6 @@ pub struct RtcpContext {
     avg_rtcp_size: u64,
     initial: bool,
     rtp_clockrate: u64,
-    session_observers: Vec<Box<dyn RtpSessionObserver + Send + Sync>>,
     pub(crate) sr_tx_count: u64,
     pub(crate) rr_tx_count: u64,
     pub(crate) sr_rx_count: u64,
@@ -80,10 +85,6 @@ impl RtcpObserver for RtcpContext {
             }
         }
         self.update_avg_rtcp_size(packet.encoded_len() as u64);
-
-        for item in &mut self.session_observers {
-            item.on_rtcp_compound_packet_received(packet, now);
-        }
     }
 
     fn on_rtcp_compound_packet_sent(
@@ -114,20 +115,12 @@ impl RtpObserver for RtcpContext {
                 .entry(*csrc)
                 .and_modify(|p| p.on_rtp_packet_sent(packet, now));
         }
-
-        for item in &mut self.session_observers {
-            item.on_rtp_packet_received(packet, now);
-        }
     }
 
     fn on_rtp_packet_sent(&mut self, packet: &rtp_formats::packet::RtpTrivialPacket, now: Instant) {
         self.participants
             .entry(self.ssrc)
-            .and_modify(|p| p.on_rtp_packet_sent(packet, now));
-
-        for item in &mut self.session_observers {
-            item.on_rtp_packet_sent(packet, now);
-        }
+            .and_modify(|p| p.commit_local_send(packet, now));
     }
 }
 
@@ -167,7 +160,6 @@ impl RtcpContext {
             avg_rtcp_size: 0,
             initial: true,
             rtp_clockrate: rtp_clockrate.max(1),
-            session_observers: Vec::new(),
             sr_tx_count: 0,
             rr_tx_count: 0,
             sr_rx_count: 0,
@@ -191,10 +183,6 @@ impl RtcpContext {
     #[inline]
     pub fn clock_anchor(&self) -> ClockAnchor {
         self.anchor
-    }
-
-    pub fn with_observer(&mut self, observer: Box<dyn RtpSessionObserver + Send + Sync>) {
-        self.session_observers.push(observer);
     }
 
     pub fn reset_at(
@@ -239,6 +227,50 @@ impl RtcpContext {
         now: Instant,
         jitter_factor: f64,
     ) {
+        self.commit_sent(packet, now, jitter_factor);
+        for (ssrc, p) in &mut self.participants {
+            if *ssrc != self.ssrc {
+                p.commit_report_interval();
+            }
+        }
+    }
+
+    pub(crate) fn prepare_report(
+        &mut self,
+        now: Instant,
+        jitter: f64,
+        extra: Vec<RtcpPacket>,
+    ) -> RtpSessionResult<PreparedReport> {
+        self.prune_timed_out_participants(now, jitter);
+        let packet = self.generate_rtcp_compound_packet(now, false, None, extra)?;
+        let intervals = self
+            .participants
+            .iter()
+            .filter(|(ssrc, _)| **ssrc != self.ssrc)
+            .take(31)
+            .map(|(&ssrc, p)| (ssrc, p.report_interval()))
+            .collect();
+        Ok(PreparedReport {
+            packet,
+            intervals,
+            jitter,
+        })
+    }
+
+    pub(crate) fn finish_report(&mut self, report: PreparedReport, now: Instant, sent: bool) {
+        if !sent {
+            self.tn = now + Duration::from_millis(100);
+            return;
+        }
+        self.commit_sent(&report.packet, now, report.jitter);
+        for (ssrc, interval) in report.intervals {
+            if let Some(p) = self.participants.get_mut(&ssrc) {
+                p.commit_interval(interval);
+            }
+        }
+    }
+
+    fn commit_sent(&mut self, packet: &RtcpCompoundPacket, now: Instant, jitter_factor: f64) {
         self.initial = false;
         let t_d = self.compute_deterministic_interval_ms();
         let t = Self::apply_jitter_ms(t_d, jitter_factor);
@@ -263,15 +295,6 @@ impl RtcpContext {
         self.participants
             .entry(self.ssrc)
             .and_modify(|p| p.on_rtcp_compound_packet_received(packet, now));
-        for (ssrc, p) in &mut self.participants {
-            if *ssrc != self.ssrc {
-                p.commit_report_interval();
-            }
-        }
-
-        for item in &mut self.session_observers {
-            item.on_rtcp_compound_packet_sent(packet, now);
-        }
     }
 
     #[inline]

@@ -13,7 +13,6 @@ use rtsp_formats::{consts::version::RtspVersion, interleaved::RtspInterleavedPac
 use wire_codec::{WireDecode, WireEncode};
 
 use super::*;
-use crate::middleware::response_header_appender::ResponseHeaderAppender;
 
 const VP8_ANNOUNCE_SDP: &str = "v=0\r\n\
 o=- 0 0 IN IP4 127.0.0.1\r\n\
@@ -27,7 +26,7 @@ a=control:streamid=0\r\n";
 
 fn take_all_outbound_messages(engine: &mut RtspServerEngine) -> Vec<RtspMessage> {
     let mut buf = BytesMut::from(engine.out_buf());
-    engine.on_outbound_written(buf.len());
+    engine.on_outbound_written(Instant::now(), buf.len());
     let mut codec = RtspMessageFramed;
     let mut msgs = Vec::new();
     while let Some(m) = codec.decode(&mut buf).unwrap() {
@@ -83,7 +82,6 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     let t0 = Instant::now();
     let anchor = ClockAnchor::new(t0, UNIX_EPOCH + Duration::from_secs(1_750_000_000));
     let mut engine = RtspServerEngine::new(anchor);
-    engine.add_middleware(Box::new(ResponseHeaderAppender));
 
     // 1. OPTIONS handled synchronously inside engine
     let options_req = RtspRequest::builder(
@@ -220,12 +218,39 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     assert_eq!(deadline, t0 + Duration::from_millis(2500));
     engine.handle_timeout(deadline, 1.0).unwrap();
 
-    let rtcp_msgs = take_all_outbound_messages(&mut engine);
-    assert_eq!(rtcp_msgs.len(), 1);
-    match &rtcp_msgs[0] {
+    assert_eq!(
+        engine.tracks[0]
+            .rtp_engine
+            .inspect_inbound(None, t0)
+            .rr_tx_count,
+        0
+    );
+    let partial = engine.pending_outbound_len() - 1;
+    let prefix = engine.out_buf()[..partial].to_vec();
+    engine.on_outbound_written(t0 + Duration::from_millis(2500), partial);
+    assert_eq!(
+        engine.tracks[0]
+            .rtp_engine
+            .inspect_inbound(None, t0)
+            .rr_tx_count,
+        0
+    );
+    let mut buf = BytesMut::from(prefix.as_slice());
+    buf.extend_from_slice(engine.out_buf());
+    engine.on_outbound_written(t0 + Duration::from_millis(2500), 1);
+    assert_eq!(
+        engine.tracks[0]
+            .rtp_engine
+            .inspect_inbound(None, t0)
+            .rr_tx_count,
+        1
+    );
+    let rtcp_msg = RtspMessageFramed.decode(&mut buf).unwrap().unwrap();
+    assert!(buf.is_empty());
+    match &rtcp_msg {
         RtspMessage::Interleaved(pkt) => {
             assert_eq!(pkt.channel_id, 1);
-            let compound = RtcpCompoundPacket::decode_from_slice(pkt.payload()).unwrap();
+            let compound = RtcpCompoundPacket::decode_exact(pkt.payload().as_ref()).unwrap();
             let rr = compound
                 .packets()
                 .iter()
@@ -242,9 +267,7 @@ fn tcp_interleaved_publish_emits_frames_and_periodic_rtcp_rr_without_publisher_r
     }
 }
 
-#[test]
-fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
-    let t0 = Instant::now();
+fn udp_player(t0: Instant) -> RtspServerEngine {
     let anchor = ClockAnchor::new(t0, SystemTime::now());
     let mut engine = RtspServerEngine::new(anchor);
 
@@ -298,6 +321,76 @@ a=control:control=video\r\n"
         .commit();
     assert_eq!(commit.server_transport.server_port, Some((60000, 60001)));
     engine.mark_playing(true);
+    engine
+}
+
+#[test]
+fn pipelined_options_yield_without_needing_another_read() {
+    let mut engine = RtspServerEngine::new(ClockAnchor::now());
+    for cseq in 1..=33 {
+        engine.feed_inbound(
+            format!("OPTIONS rtsp://localhost/live/play RTSP/1.0\r\nCSeq: {cseq}\r\n\r\n")
+                .as_bytes(),
+        );
+    }
+    assert!(engine.step(Instant::now()).unwrap().is_none());
+    assert!(engine.needs_step());
+    assert_eq!(take_all_outbound_messages(&mut engine).len(), 32);
+    assert!(engine.step(Instant::now()).unwrap().is_none());
+    assert!(!engine.needs_step());
+    assert_eq!(take_all_outbound_messages(&mut engine).len(), 1);
+}
+
+#[test]
+fn large_udp_sample_yields_between_batches_and_reset_discards_the_cursor() {
+    let now = Instant::now();
+    let mut engine = udp_player(now);
+    let mut data = vec![0u8; 128 * 1024];
+    data[..10].copy_from_slice(&[0x10, 0, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xf0, 0]);
+    let frame = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(33),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: Bytes::from(data),
+        },
+    };
+    engine.push_egress_frame(now, frame.clone()).unwrap();
+    let mut turns = 0;
+    let mut last: Option<u16> = None;
+    loop {
+        turns += 1;
+        let mut count = 0;
+        while let Some(packet) = engine.pop_outbound_udp() {
+            let seq = u16::from_be_bytes([packet.payload[2], packet.payload[3]]);
+            if let Some(prev) = last {
+                assert_eq!(seq, prev.wrapping_add(1));
+            }
+            last = Some(seq);
+            let n = packet.payload.len();
+            engine.finish_udp(now, packet, Ok(n));
+            count += 1;
+        }
+        assert!((1..=32).contains(&count));
+        if !engine.has_pending_sample() {
+            break;
+        }
+        engine.resume_egress(now).unwrap();
+    }
+    assert!(turns > 1);
+    engine.push_egress_frame(now, frame).unwrap();
+    assert!(engine.has_pending_sample());
+    engine.reset_presentation();
+    assert!(!engine.has_pending_sample());
+    assert!(!engine.has_pending_udp());
+}
+
+#[test]
+fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
+    let t0 = Instant::now();
+    let mut engine = udp_player(t0);
 
     // Non-keyframe before first keyframe must be gated
     let inter = MediaFrame::Video {
@@ -327,11 +420,33 @@ a=control:control=video\r\n"
         },
     };
     engine
+        .push_egress_frame(t0 + Duration::from_millis(31), kf.clone())
+        .unwrap();
+    let failed = engine.pop_outbound_udp().unwrap();
+    engine.finish_udp(t0 + Duration::from_millis(32), failed, Ok(1));
+    assert_eq!(
+        engine.tracks[0].rtp_engine.inspect_outbound(t0).packets_tx,
+        0
+    );
+    engine
         .push_egress_frame(t0 + Duration::from_millis(33), kf)
         .unwrap();
     let dgram = engine.pop_outbound_udp().expect("UDP RTP datagram emitted");
     assert_eq!(dgram.track_index, 0);
     assert!(!dgram.is_rtcp);
+    assert_eq!(
+        engine.tracks[0].rtp_engine.inspect_outbound(t0).packets_tx,
+        0
+    );
+    let sent = dgram.payload.len();
+    engine.finish_udp(t0 + Duration::from_millis(33), dgram, Ok(sent));
+    assert_eq!(
+        engine.tracks[0]
+            .rtp_engine
+            .inspect_outbound(t0 + Duration::from_millis(34))
+            .packets_tx,
+        1
+    );
 
     // At t0 + 2500ms, periodic RTCP Sender Report (SR) is queued on UDP RTCP channel!
     engine
@@ -342,11 +457,37 @@ a=control:control=video\r\n"
         .expect("UDP RTCP SR datagram emitted");
     assert_eq!(rtcp_dgram.track_index, 0);
     assert!(rtcp_dgram.is_rtcp);
-    let compound = RtcpCompoundPacket::decode_from_slice(&rtcp_dgram.payload).unwrap();
+    let compound = RtcpCompoundPacket::decode_exact(&rtcp_dgram.payload[..]).unwrap();
     assert!(
         compound
             .packets()
             .iter()
             .any(|p| matches!(p, RtcpPacket::SenderReport(_)))
+    );
+    let now = t0 + Duration::from_millis(2500);
+    assert!(
+        engine.poll_timeout().is_none(),
+        "in-flight report must not fire twice"
+    );
+    engine.finish_udp(now, rtcp_dgram, Err(std::io::ErrorKind::TimedOut.into()));
+    assert_eq!(
+        engine.tracks[0]
+            .rtp_engine
+            .inspect_outbound(now)
+            .sr_tx_count,
+        0
+    );
+    let retry = engine.poll_timeout().unwrap();
+    assert!(retry > now);
+    engine.handle_timeout(retry, 1.0).unwrap();
+    let report = engine.pop_outbound_udp().unwrap();
+    let bytes = report.payload.len();
+    engine.finish_udp(retry, report, Ok(bytes));
+    assert_eq!(
+        engine.tracks[0]
+            .rtp_engine
+            .inspect_outbound(retry)
+            .sr_tx_count,
+        1
     );
 }

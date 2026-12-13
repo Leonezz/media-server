@@ -1,6 +1,11 @@
 //! WHIP and WHEP signaling, subscription ownership, and negotiation races on quiet streams.
 
 use std::{sync::Arc, time::Duration};
+use webrtc_signaling::{
+    WebRtcDeleteSessionRequest, WebRtcPatchPayload, WebRtcPatchSessionRequest,
+    WebRtcPatchSessionResponse, WebRtcSelectLayerRequest, WebRtcSignaling, WebRtcSignalingError,
+    WhepPlayRequest, WhepPlayResponse, WhipPublishRequest, WhipPublishResponse,
+};
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
@@ -11,17 +16,11 @@ use futures::FutureExt;
 use rtp_formats::payload_types::RtpAudioCodec;
 use server_utils::{
     auth::{
-        AuthCredential, AuthFuture, AuthMiddleware, AuthProtocol, AuthRequest, AuthorizedRequest,
-        Grant, Intent, PlayIntent, PublishIntent, RequestMeta, ResourceAction, ResourceIntent,
-        SharedAuthMiddleware, authorize, noop_auth_middleware,
-    },
-    contracts::webrtc::{
-        WebRtcDeleteSessionRequest, WebRtcPatchPayload, WebRtcPatchSessionRequest,
-        WebRtcPatchSessionResponse, WebRtcSelectLayerRequest, WebRtcSignalingError,
-        WhepPlayRequest, WhepPlayResponse, WhipPublishRequest,
+        AccessPolicy, AdmissionService, Approval, AuthCredential, AuthFuture, AuthProtocol,
+        AuthRequest, Authenticator, AuthorizedRequest, Decision, Identity, Intent, PlayIntent,
+        PolicyInput, PublishIntent, RequestMeta, ResourceAction, ResourceIntent, authorize,
     },
     params::parse_playback,
-    service_bus::ServiceBus,
 };
 use stream_center::{
     events::{Publication, PublishRequest, StreamTrackIds},
@@ -56,20 +55,14 @@ fn stream_id() -> StreamIdentifier {
 
 #[derive(Debug)]
 struct TestAuth;
-impl AuthMiddleware for TestAuth {
+impl Authenticator for TestAuth {
     fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
-        Box::pin(async {
-            Ok(Grant {
-                attributes: PublicAttributes::new("retained".into()).unwrap(),
-                subject: Some("viewer".into()),
-                ..Default::default()
-            })
-        })
+        Box::pin(async { Ok(Identity::authenticated("test", "viewer")) })
     }
 }
 
 fn authorized<T: Intent>(protocol: AuthProtocol, intent: T) -> AuthorizedRequest<T> {
-    let policy: SharedAuthMiddleware = Arc::new(TestAuth);
+    let policy = AdmissionService::new(Arc::new(TestAuth), Arc::new(TestAuth));
     authorize(
         &policy,
         RequestMeta::new(protocol, None, None),
@@ -209,29 +202,28 @@ async fn publish(tx: &StreamCenterHandle) -> Publication {
     }
 }
 
-async fn start_server(tx: StreamCenterHandle) -> (ServiceBus, AbortOnDropHandle<()>) {
+async fn start_server(tx: StreamCenterHandle) -> (WebRtcSignaling, AbortOnDropHandle<()>) {
     start_server_until(tx, CancellationToken::new()).await
 }
 
 async fn start_server_until(
     tx: StreamCenterHandle,
     shutdown: CancellationToken,
-) -> (ServiceBus, AbortOnDropHandle<()>) {
-    let bus = ServiceBus::new();
+) -> (WebRtcSignaling, AbortOnDropHandle<()>) {
     let server = WebRtcServer::new(
         WebRtcServerConfig {
             address: "127.0.0.1".parse().unwrap(),
             port: 0,
             candidate_ips: "127.0.0.1".parse().unwrap(),
-            enable_tcp: false,
+            ice_tcp: webrtc_server::config::IceTcp::Disabled,
             ..Default::default()
         },
         tx,
-        bus.clone(),
     )
     .prepare()
     .await
     .unwrap();
+    let bus = server.signaling();
     let task = tokio::spawn(async move {
         server.run_until(shutdown).await.unwrap();
     });
@@ -258,7 +250,7 @@ async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
         let (bus, server) = start_server_until(proxy_tx, shutdown.clone()).await;
 
         // Keep the first request open without forwarding its Describe to StreamCenter.
-        let mut stalled = Box::pin(bus.request(request(None)));
+        let mut stalled = Box::pin(open_play(&bus, request(None)));
         let held = tokio::select! {
             event = proxy_rx.recv() => event.unwrap(),
             result = &mut stalled => panic!("unexpected result: {result:?}"),
@@ -270,26 +262,24 @@ async fn stalled_describe_does_not_block_other_sessions_or_shutdown() {
             panic!("expected Describe");
         };
 
-        let (opened, ()) = tokio::join!(bus.request(request(None)), async {
+        let (opened, ()) = tokio::join!(open_play(&bus, request(None)), async {
             for _ in 0..2 {
                 forward_request(&tx, proxy_rx.recv().await.unwrap()).unwrap();
             }
         });
-        let session = opened.unwrap().unwrap();
+        let session = opened.unwrap();
         assert!(matches!(
-            bus.request(WebRtcPatchSessionRequest {
+            bus.patch(WebRtcPatchSessionRequest {
                 authorization: resource(&session.session_id, ResourceAction::Patch),
                 if_match: Some(session.etag),
                 payload: WebRtcPatchPayload::TrickleIceSdpFrag("a=end-of-candidates\r\n".into()),
             })
-            .await
-            .unwrap(),
+            .await,
             Ok(WebRtcPatchSessionResponse::NoContent)
         ));
         assert!(
-            bus.request(delete(&session.session_id))
+            bus.delete(delete(&session.session_id))
                 .await
-                .unwrap()
                 .unwrap()
                 .deleted
         );
@@ -316,7 +306,7 @@ async fn cancelled_setup_releases_a_pending_slot_without_waiting_for_the_source(
         // Describe establishes that this request was actually admitted.
         let mut held = Vec::new();
         loop {
-            let mut call = Box::pin(bus.request(request(None)));
+            let mut call = Box::pin(open_play(&bus, request(None)));
             tokio::select! {
                 event = proxy_rx.recv() => {
                     let Some(StreamCenterEvent::Describe { result_sender, .. }) = event else {
@@ -326,7 +316,7 @@ async fn cancelled_setup_releases_a_pending_slot_without_waiting_for_the_source(
                     assert!(held.len() < 1024, "setup requests were not bounded");
                 }
                 result = &mut call => {
-                    assert!(matches!(result.unwrap(), Err(WebRtcSignalingError::Internal(_))));
+                    assert!(matches!(result, Err(WebRtcSignalingError::Unavailable)));
                     break;
                 }
             }
@@ -334,7 +324,7 @@ async fn cancelled_setup_releases_a_pending_slot_without_waiting_for_the_source(
         let (call, mut responder) = held.pop().expect("at least one admitted request");
         drop(call);
         responder.closed().await;
-        let mut replacement = Box::pin(bus.request(request(None)));
+        let mut replacement = Box::pin(open_play(&bus, request(None)));
         tokio::select! {
             event = proxy_rx.recv() => assert!(matches!(event, Some(StreamCenterEvent::Describe { .. }))),
             result = &mut replacement => panic!("cancelled slot was not released: {result:?}"),
@@ -351,9 +341,8 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
         for _ in 0..3 {
             let malformed = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
             assert!(
-                bus.request(request(Some(malformed.into())))
+                open_play(&bus, request(Some(malformed.into())))
                     .await
-                    .unwrap()
                     .is_err()
             );
             assert!(
@@ -366,10 +355,15 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
         }
 
         // Drop the response before the dispatcher starts the abandoned call.
-        assert!(bus.request(request(None)).now_or_never().is_none());
+        assert!(open_play(&bus, request(None)).now_or_never().is_none());
+        let mut abandoned = bus.play(request(None)).await.unwrap();
+        let (_reply, lease) = abandoned.take_reply().unwrap();
+        wait_for_subscribers(&tx, 1).await;
+        drop((abandoned, lease));
+        wait_for_subscribers(&tx, 0).await;
         for client_offer in [None, Some(client_offer(true, true))] {
             let is_answer = client_offer.is_some();
-            let response = bus.request(request(client_offer)).await.unwrap().unwrap();
+            let response = open_play(&bus, request(client_offer)).await.unwrap();
             assert!(response.sdp.contains("m=video 9 "));
             assert!(response.sdp.contains("VP8/90000"));
             assert!(!response.sdp.contains("opus/48000"));
@@ -387,11 +381,7 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
                 Some(response.session_id.as_str())
             );
             assert_eq!(sub.attributes.label(), Some("retained"));
-            let deleted = bus
-                .request(delete(&response.session_id))
-                .await
-                .unwrap()
-                .unwrap();
+            let deleted = bus.delete(delete(&response.session_id)).await.unwrap();
             assert!(deleted.deleted);
             wait_for_subscribers(&tx, 0).await;
         }
@@ -403,8 +393,8 @@ async fn quiet_source_survives_failed_cancelled_and_deleted_whep_sessions() {
 /// Hold the Subscribe event until the source has changed, after WHEP has built its SDP.
 async fn play_during_change<T>(
     tx: &StreamCenterHandle,
-    bus: &ServiceBus,
-    proxy: &mut mpsc::UnboundedReceiver<StreamCenterEvent>,
+    bus: &WebRtcSignaling,
+    proxy: &mut mpsc::Receiver<StreamCenterEvent>,
     change: impl Future<Output = T>,
 ) -> (Result<WhepPlayResponse, WebRtcSignalingError>, T) {
     let forward = async {
@@ -417,8 +407,8 @@ async fn play_during_change<T>(
         forward_request(tx, subscribe).unwrap();
         result
     };
-    let (response, result) = tokio::join!(bus.request(request(None)), forward);
-    (response.unwrap(), result)
+    let (response, result) = tokio::join!(open_play(bus, request(None)), forward);
+    (response, result)
 }
 
 #[tokio::test]
@@ -488,9 +478,8 @@ async fn first_headers_confirm_the_offer_but_replacing_the_decoder_invalidates_i
                 assert!(response.sdp.contains("VP8/90000"));
                 assert!(response.sdp.contains("opus/48000"));
                 assert!(
-                    bus.request(delete(&response.session_id))
+                    bus.delete(delete(&response.session_id))
                         .await
-                        .unwrap()
                         .unwrap()
                         .deleted
                 );
@@ -540,30 +529,24 @@ async fn whep_answer_validates_only_accepted_tracks_before_committing_remote_sta
         };
         configure_video(320).await;
         let (bus, _server) = start_server(tx.clone()).await;
-        let offer = bus.request(request(None)).await.unwrap().unwrap();
+        let offer = open_play(&bus, request(None)).await.unwrap();
         let before = tx.describe(&stream_id()).await.unwrap().subscribers;
         assert_eq!(before.len(), 1);
         configure_video(640).await;
 
         assert!(matches!(
-            bus.request(answer_request(&offer, true)).await.unwrap(),
+            bus.patch(answer_request(&offer, true)).await,
             Err(WebRtcSignalingError::Conflict(_))
         ));
         // The failed validation must leave the same offer and subscriber usable.
         assert!(matches!(
-            bus.request(answer_request(&offer, false)).await.unwrap(),
+            bus.patch(answer_request(&offer, false)).await,
             Ok(WebRtcPatchSessionResponse::NoContent)
         ));
         let after = tx.describe(&stream_id()).await.unwrap().subscribers;
         assert_eq!(after.len(), 1);
         assert_eq!(before.keys().next(), after.keys().next());
-        assert!(
-            bus.request(delete(&offer.session_id))
-                .await
-                .unwrap()
-                .unwrap()
-                .deleted
-        );
+        assert!(bus.delete(delete(&offer.session_id)).await.unwrap().deleted);
         wait_for_subscribers(&tx, 0).await;
     })
     .await
@@ -598,7 +581,7 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
         };
         // Cancel after the source has acquired the name but before the session
         // receives its publisher handle. The abandoned reply must release it.
-        let mut call = Box::pin(bus.request(publish.clone()));
+        let mut call = Box::pin(open_publish(&bus, publish.clone()));
         let mut event = tokio::select! {
             event = proxy_rx.recv() => event.unwrap(),
             result = &mut call => panic!("unexpected publish result: {result:?}"),
@@ -615,25 +598,26 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
         drop(call);
         let _ = to_server.send(Ok(publisher));
         assert!(
-            bus.request(WhipPublishRequest {
-                offer_sdp: String::new(),
-                ..publish.clone()
-            })
+            open_publish(
+                &bus,
+                WhipPublishRequest {
+                    offer_sdp: String::new(),
+                    ..publish.clone()
+                }
+            )
             .await
-            .unwrap()
             .is_err()
         );
         while tx.describe(&stream_id()).await.is_ok() {
             yield_now().await;
         }
-        let (replacement, ()) = tokio::join!(bus.request(publish), async {
+        let (replacement, ()) = tokio::join!(open_publish(&bus, publish), async {
             forward_request(&tx, proxy_rx.recv().await.unwrap()).unwrap();
         });
-        let replacement = replacement.unwrap().unwrap();
+        let replacement = replacement.unwrap();
         assert!(
-            bus.request(delete(&replacement.session_id))
+            bus.delete(delete(&replacement.session_id))
                 .await
-                .unwrap()
                 .unwrap()
                 .deleted
         );
@@ -663,7 +647,7 @@ async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
             let playable_audio = audio == Some(AudioCodecCommon::OPUS);
             for sdp in [None, Some(offer.clone())] {
                 let is_answer = sdp.is_some();
-                let res = bus.request(request(sdp)).await.unwrap();
+                let res = open_play(&bus, request(sdp)).await;
                 if playable_audio || playable_video {
                     let res = res.unwrap();
                     for (kind, playable) in [("video", playable_video), ("audio", playable_audio)] {
@@ -673,13 +657,7 @@ async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
                             is_answer && !playable
                         );
                     }
-                    assert!(
-                        bus.request(delete(&res.session_id))
-                            .await
-                            .unwrap()
-                            .unwrap()
-                            .deleted
-                    );
+                    assert!(bus.delete(delete(&res.session_id)).await.unwrap().deleted);
                 } else {
                     assert!(res.is_err(), "an unusable track list must fail negotiation");
                 }
@@ -688,7 +666,7 @@ async fn single_track_and_unknown_sources_do_not_advertise_unusable_media() {
             if playable_audio || playable_video {
                 // The peer requested only the other media kind.
                 let opposite = client_offer(!playable_video, !playable_audio);
-                assert!(bus.request(request(Some(opposite))).await.unwrap().is_err());
+                assert!(open_play(&bus, request(Some(opposite))).await.is_err());
                 wait_for_subscribers(&tx, 0).await;
             }
             publisher.close().await.unwrap();
@@ -743,7 +721,7 @@ async fn pinned_layer_uses_its_own_codec_and_cannot_switch_to_another_codec() {
         // audio-only subscription.
         let missing = play_request(None, Some("layer=missing"));
         assert!(matches!(
-            bus.request(missing).await.unwrap(),
+            open_play(&bus, missing).await,
             Err(WebRtcSignalingError::BadRequest(_))
         ));
         assert!(
@@ -755,11 +733,11 @@ async fn pinned_layer_uses_its_own_codec_and_cannot_switch_to_another_codec() {
         );
         let only_audio = play_request(Some(client_offer(false, true)), Some("layer=low"));
         assert!(matches!(
-            bus.request(only_audio).await.unwrap(),
+            open_play(&bus, only_audio).await,
             Err(WebRtcSignalingError::BadRequest(_))
         ));
         let play = play_request(None, Some("layer=low"));
-        let response = bus.request(play).await.unwrap().unwrap();
+        let response = open_play(&bus, play).await.unwrap();
         assert!(response.sdp.contains("VP8/90000"));
         assert!(!response.sdp.contains("VP9/90000"));
         let select = |rid: &str| WebRtcSelectLayerRequest {
@@ -769,29 +747,28 @@ async fn pinned_layer_uses_its_own_codec_and_cannot_switch_to_another_codec() {
         // Dropping video in a server-offer answer would invalidate the
         // explicitly requested RID. A corrected answer can still commit.
         assert!(matches!(
-            bus.request(answer_request(&response, false)).await.unwrap(),
+            bus.patch(answer_request(&response, false)).await,
             Err(WebRtcSignalingError::Conflict(_))
         ));
         // Both low and mid use VP8. Before the first keyframe a premature
         // switch would replace low as the pending RID and invalidate PATCH.
         assert!(matches!(
-            bus.request(select("mid")).await.unwrap(),
+            bus.select_layer(select("mid")).await,
             Err(WebRtcSignalingError::Conflict(_))
         ));
         assert!(matches!(
-            bus.request(answer_request(&response, true)).await.unwrap(),
+            bus.patch(answer_request(&response, true)).await,
             Ok(WebRtcPatchSessionResponse::NoContent)
         ));
         assert!(matches!(
-            bus.request(select("high")).await.unwrap(),
+            bus.select_layer(select("high")).await,
             Err(WebRtcSignalingError::BadRequest(_))
         ));
-        let switched = bus.request(select("mid")).await.unwrap().unwrap();
+        let switched = bus.select_layer(select("mid")).await.unwrap();
         assert_eq!(switched.target_layer.as_deref(), Some("mid"));
         assert!(
-            bus.request(delete(&response.session_id))
+            bus.delete(delete(&response.session_id))
                 .await
-                .unwrap()
                 .unwrap()
                 .deleted
         );
@@ -815,10 +792,8 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
         .await;
         for (params, video) in [("tracks=audio", false), ("tracks=video", true)] {
             for sdp in [None, Some(client_offer(true, true))] {
-                let reply = bus
-                    .request(play_request(sdp, Some(params)))
+                let reply = open_play(&bus, play_request(sdp, Some(params)))
                     .await
-                    .unwrap()
                     .unwrap();
                 assert_eq!(reply.sdp.contains("m=video 9 "), video);
                 assert_eq!(reply.sdp.contains("m=audio 9 "), !video);
@@ -828,7 +803,7 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
                 assert_eq!(sub.attributes.label(), Some("retained"));
                 let id = &reply.session_id;
                 let anonymous = authorize(
-                    &noop_auth_middleware(),
+                    &server_utils::auth::AdmissionService::local_development(),
                     RequestMeta::new(AuthProtocol::WebRtcResource, None, None),
                     ResourceIntent {
                         session_id: id.clone(),
@@ -840,9 +815,8 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
                 .unwrap();
                 for authorization in [anonymous, resource(id, ResourceAction::Patch)] {
                     let err = bus
-                        .request(WebRtcDeleteSessionRequest { authorization })
+                        .delete(WebRtcDeleteSessionRequest { authorization })
                         .await
-                        .unwrap()
                         .unwrap_err();
                     assert_eq!(err, WebRtcSignalingError::Forbidden);
                 }
@@ -851,17 +825,16 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
                     layer: LayerSelection::Auto,
                 };
                 assert_eq!(
-                    bus.request(wrong_action).await.unwrap().unwrap_err(),
+                    bus.select_layer(wrong_action).await.unwrap_err(),
                     WebRtcSignalingError::Forbidden
                 );
-                assert!(bus.request(delete(id)).await.unwrap().unwrap().deleted);
+                assert!(bus.delete(delete(id)).await.unwrap().deleted);
                 wait_for_subscribers(&tx, 0).await;
             }
             let opposite = client_offer(!video, video);
             assert!(
-                bus.request(play_request(Some(opposite), Some(params)))
+                open_play(&bus, play_request(Some(opposite), Some(params)))
                     .await
-                    .unwrap()
                     .is_err()
             );
             wait_for_subscribers(&tx, 0).await;
@@ -869,4 +842,33 @@ async fn playback_options_bind_the_sdp_and_only_the_owner_can_control_the_sessio
     })
     .await
     .unwrap();
+}
+
+async fn open_play(
+    handle: &WebRtcSignaling,
+    req: WhepPlayRequest,
+) -> Result<WhepPlayResponse, WebRtcSignalingError> {
+    let mut handoff = handle.play(req).await?;
+    let (reply, _) = handoff.take_reply()?;
+    handoff.claim()?;
+    Ok(reply)
+}
+
+async fn open_publish(
+    handle: &WebRtcSignaling,
+    req: WhipPublishRequest,
+) -> Result<WhipPublishResponse, WebRtcSignalingError> {
+    let mut handoff = handle.publish(req).await?;
+    let (reply, _) = handoff.take_reply()?;
+    handoff.claim()?;
+    Ok(reply)
+}
+
+impl AccessPolicy for TestAuth {
+    fn evaluate(&self, _: PolicyInput<'_>) -> Result<Decision, server_utils::auth::AuthError> {
+        Ok(Decision::Allow(Approval {
+            attributes: PublicAttributes::new("retained".into()).unwrap(),
+            ..Default::default()
+        }))
+    }
 }

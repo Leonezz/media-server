@@ -3,13 +3,12 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use futures::StreamExt;
+use ice_formats::IceServerConfig;
 use observability::ObservabilityHub;
-use server_utils::{
-    auth::{SharedAuthMiddleware, noop_auth_middleware},
-    contracts::webrtc::IceServerConfig,
-    service_bus::ServiceBus,
-};
+use server_utils::auth::AdmissionService;
+use std::sync::Arc;
 use stream_center::stream_center::StreamCenterHandle;
+use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -25,10 +24,97 @@ pub struct HttpServerContext {
     pub protocols_info: watch::Receiver<ServerProtocolsInfo>,
     pub moq_cert_hashes_getter: Option<DynamicCertHashesGetter>,
     pub stream_center: StreamCenterHandle,
-    pub service_bus: ServiceBus,
+    pub signaling: Option<webrtc_signaling::WebRtcSignaling>,
     pub observability: ObservabilityHub,
-    pub auth: SharedAuthMiddleware,
-    pub ice_servers: Vec<IceServerConfig>,
+    pub auth: AdmissionService,
+    pub client_ice_servers: Vec<IceServerConfig>,
+}
+
+/// Per-listener limits are shared by all clones of the router. Requests
+/// which allocate long responses hold the lease until their body is dropped.
+#[derive(Clone)]
+struct Capacity {
+    opens: Arc<Semaphore>,
+    control: Arc<Semaphore>,
+    delete: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
+    queries: Arc<Semaphore>,
+    profile: Arc<Semaphore>,
+}
+impl Capacity {
+    fn new(opens: usize, streams: usize) -> Self {
+        Self {
+            opens: Arc::new(Semaphore::new(opens)),
+            streams: Arc::new(Semaphore::new(streams)),
+            control: Arc::new(Semaphore::new(32)),
+            delete: Arc::new(Semaphore::new(16)),
+            queries: Arc::new(Semaphore::new(64)),
+            profile: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+async fn limit_request(
+    axum::extract::State(capacity): axum::extract::State<Capacity>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    use axum::{
+        body::{Body, HttpBody},
+        extract::MatchedPath,
+    };
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("", |p| p.as_str());
+    let lane = match (req.method(), route) {
+        (&Method::GET, "/debug/pprof/profile") => capacity.profile,
+        (&Method::DELETE, "/webrtc/v1/resource/{session_id}/layer") => capacity.control,
+        (&Method::DELETE, "/webrtc/v1/resource/{session_id}") => capacity.delete,
+        (&Method::POST, "/webrtc/v1/whep/{app}/{stream}" | "/webrtc/v1/whip/{app}/{stream}") => {
+            capacity.opens
+        }
+        (&Method::PATCH, _) => capacity.control,
+        (&Method::GET, "/live_stream/v1/{app}/{stream}" | "/rest/v1/events/stream") => {
+            capacity.streams
+        }
+        _ => capacity.queries,
+    };
+    let lease = lane
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let response = next.run(req).await;
+    if response.body().size_hint().exact() == Some(0) {
+        return Ok(response);
+    }
+    Ok(response.map(|body| {
+        Body::new(LeasedBody {
+            body,
+            _lease: lease,
+        })
+    }))
+}
+
+/// Preserve size hints and trailer frames across a capacity lease. In
+/// particular a buffered JSON or SDP response must retain its exact length.
+struct LeasedBody {
+    body: axum::body::Body,
+    _lease: tokio::sync::OwnedSemaphorePermit,
+}
+impl http_body::Body for LeasedBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
 }
 
 pub struct HttpServer {
@@ -40,8 +126,10 @@ impl HttpServer {
     pub fn try_new(
         listener: tokio::net::TcpListener,
         stream_center: StreamCenterHandle,
-        service_bus: ServiceBus,
+        signaling: Option<webrtc_signaling::WebRtcSignaling>,
+        auth: AdmissionService,
     ) -> std::io::Result<Self> {
+        auth.check_listener(listener.local_addr()?.ip())?;
         let protocols_info = ServerProtocolsInfo::from_http_port(listener.local_addr()?.port());
         Ok(Self {
             listener,
@@ -49,10 +137,10 @@ impl HttpServer {
                 protocols_info: watch::channel(protocols_info).1,
                 moq_cert_hashes_getter: None,
                 stream_center,
-                service_bus,
+                signaling,
                 observability: ObservabilityHub::noop(),
-                auth: noop_auth_middleware(),
-                ice_servers: Vec::new(),
+                auth,
+                client_ice_servers: Vec::new(),
             },
         })
     }
@@ -62,13 +150,8 @@ impl HttpServer {
         self
     }
 
-    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
-        self.context.auth = auth;
-        self
-    }
-
-    pub fn with_ice_servers(mut self, ice_servers: Vec<IceServerConfig>) -> Self {
-        self.context.ice_servers = ice_servers;
+    pub fn with_client_ice_servers(mut self, client_ice_servers: Vec<IceServerConfig>) -> Self {
+        self.context.client_ice_servers = client_ice_servers;
         self
     }
 
@@ -90,7 +173,10 @@ impl HttpServer {
     }
 
     pub fn build_router(context: HttpServerContext) -> axum::Router {
-        axum::Router::new()
+        Self::router_with_capacity(context, Capacity::new(16, 512))
+    }
+    fn router_with_capacity(context: HttpServerContext, capacity: Capacity) -> axum::Router {
+        let router = axum::Router::new()
             .route("/rest/v1/hello", get(routes::hello::hello))
             .route(
                 "/metrics",
@@ -147,74 +233,99 @@ impl HttpServer {
                 get(routes::observability::stream_events)
                     .options(routes::observability::cors_preflight),
             )
+            .route_layer(axum::middleware::from_fn_with_state(
+                context.clone(),
+                routes::media::management,
+            ))
             .route(
                 "/live_stream/v1/{app}/{stream}",
                 get(routes::httpflv::serve).options(|| async { StatusCode::NO_CONTENT }),
-            )
-            .route(
-                "/webrtc/v1/whip/{app}/{stream}",
-                post(routes::whip::serve).options(routes::whip::cors_preflight),
-            )
-            .route(
-                "/webrtc/v1/whep/{app}/{stream}",
-                post(routes::whep::serve).options(routes::whip::cors_preflight),
-            )
-            .route(
-                "/webrtc/v1/resource/{session_id}",
-                delete(routes::whip::delete_resource)
-                    .patch(routes::whip::patch_resource)
-                    .options(routes::whip::cors_preflight),
-            )
-            .route(
-                "/webrtc/v1/resource/{session_id}/layer",
-                patch(routes::whep::select_layer)
-                    .delete(routes::whep::reset_layer)
-                    .options(routes::whip::cors_preflight),
-            )
+            );
+        let router = if context.signaling.is_some() {
+            router
+                .route(
+                    "/webrtc/v1/whip/{app}/{stream}",
+                    post(routes::whip::serve).options(routes::whip::discover_ice),
+                )
+                .route(
+                    "/webrtc/v1/whep/{app}/{stream}",
+                    post(routes::whep::serve).options(routes::whip::discover_ice),
+                )
+                .route(
+                    "/webrtc/v1/resource/{session_id}",
+                    delete(routes::whip::delete_resource)
+                        .patch(routes::whip::patch_resource)
+                        .options(|| async { StatusCode::NO_CONTENT }),
+                )
+                .route(
+                    "/webrtc/v1/resource/{session_id}/layer",
+                    patch(routes::whep::select_layer)
+                        .delete(routes::whep::reset_layer)
+                        .options(|| async { StatusCode::NO_CONTENT }),
+                )
+        } else {
+            router
+        };
+        router
+            .route_layer(axum::middleware::from_fn_with_state(
+                capacity,
+                limit_request,
+            ))
             .layer(axum::middleware::from_fn(media_response))
             .with_state(context)
     }
 
     pub async fn run_until(self, shutdown: CancellationToken) -> HttpServerResult<()> {
-        let listener = self.listener;
-        // Axum spawns its own connection tasks. Wake them even if this future is aborted,
-        // without cancelling sibling services that share the parent token.
-        let shutdown = shutdown.child_token();
-        let _cancel_on_drop = shutdown.clone().drop_guard();
-        let stop_streams = shutdown.clone();
-        // Graceful HTTP shutdown otherwise waits forever for live FLV and SSE responses.
-        let app = Self::build_router(self.context).layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let stop = stop_streams.clone();
-                async move {
-                    let streaming = req.uri().path().starts_with("/live_stream/")
-                        || req.uri().path() == "/rest/v1/events/stream";
-                    let response = tokio::select! {
-                        response = next.run(req) => response,
-                        _ = stop.cancelled() => {
-                            return axum::response::Response::builder()
-                                .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
-                                .body(axum::body::Body::empty())
-                                .expect("static shutdown response");
-                        }
-                    };
-                    if streaming {
-                        response.map(|body| {
-                            axum::body::Body::from_stream(
+        use axum::{body::Body, extract::ConnectInfo, response::IntoResponse};
+        use hyper::{server::conn::http1, service::service_fn};
+        use hyper_util::rt::{TokioIo, TokioTimer};
+        use tower::ServiceExt;
+
+        let app = Self::build_router(self.context);
+        server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
+            let app = app.clone();
+            async move {
+                let shutdown = stop.clone();
+                let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let app = app.clone();
+                    let stop = stop.clone();
+                    async move {
+                        let mut req = req.map(Body::new);
+                        req.extensions_mut().insert(ConnectInfo(peer));
+                        let response = tokio::select! {
+                            biased;
+                            _=stop.cancelled()=>StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            response=app.oneshot(req)=>response?,
+                        };
+                        Ok::<_, std::convert::Infallible>(response.map(|body| {
+                            use http_body::Body as _;
+                            if body.size_hint().exact().is_some() {
+                                return body;
+                            }
+                            Body::from_stream(
                                 body.into_data_stream().take_until(stop.cancelled_owned()),
                             )
-                        })
-                    } else {
-                        response
+                        }))
                     }
+                });
+                let conn = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(std::time::Duration::from_secs(10))
+                    .max_buf_size(64 * 1024)
+                    .serve_connection(TokioIo::new(socket), service);
+                tokio::pin!(conn);
+                let result = tokio::select! {
+                    result=&mut conn=>result,
+                    _=shutdown.cancelled()=>{
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%peer,closed=error.is_closed(),"HTTP connection ended");
                 }
-            },
-        ));
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown.cancelled_owned())
+            }
+        })
         .await
         .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")))
     }
@@ -238,7 +349,7 @@ async fn media_response(
 
     let preflight = req.method() == Method::OPTIONS;
     let span = tracing::info_span!(
-        target: "http_server.otlp",
+        target: "yams.span",
         "http.request",
         "otel.name" = %format_args!("{} {}", req.method(), route),
         "http.method" = %req.method(),
@@ -285,6 +396,90 @@ mod tests {
     };
 
     use super::*;
+    #[tokio::test]
+    async fn disabled_signaling_and_management_admission_are_independent() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let center = stream_center::stream_center::StreamCenter::new();
+        let service = AdmissionService::public_playback(vec![server_utils::auth::PlayIntent {
+            stream: stream_types::StreamIdentifier::new("live".into(), "x".into()).unwrap(),
+            options: Default::default(),
+        }])
+        .unwrap();
+        let ctx = HttpServer::try_new(
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            center.handle(),
+            None,
+            service,
+        )
+        .unwrap()
+        .context;
+        let router = HttpServer::build_router(ctx);
+        for (method, path, expected) in [
+            ("POST", "/webrtc/v1/whep/live/x", 404),
+            ("OPTIONS", "/webrtc/v1/whip/live/x", 404),
+            ("GET", "/rest/v1/events", 403),
+            ("GET", "/rest/v1/events/stream", 403),
+            ("GET", "/metrics", 403),
+            ("GET", "/debug/pprof/profile", 403),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                expected,
+                "{path}"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn slow_open_shares_capacity_across_routes_and_leaves_deletion_available() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let center = stream_center::stream_center::StreamCenter::new();
+        let (signaling, mut dispatcher) = webrtc_signaling::server::channel();
+        let ctx = HttpServer::try_new(
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            center.handle(),
+            Some(signaling),
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .context;
+        let limits = Capacity::new(1, 1);
+        let router = HttpServer::router_with_capacity(ctx, limits.clone());
+        let send = |path: &str| {
+            router
+                .clone()
+                .oneshot(Request::post(path).body(Body::empty()).unwrap())
+        };
+        let mut first = Box::pin(send("/webrtc/v1/whep/live/x"));
+        let _pending =
+            tokio::select! {_=&mut first=>panic!("early response"),c=dispatcher.recv()=>c.unwrap()};
+        assert_eq!(send("/webrtc/v1/whip/live/x").await.unwrap().status(), 503);
+        let delete = router.clone().oneshot(
+            Request::delete("/webrtc/v1/resource/session")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let (result, ()) = tokio::join!(delete, async {
+            let webrtc_signaling::server::Command::Delete(call) = dispatcher.recv().await.unwrap()
+            else {
+                panic!()
+            };
+            call.responder
+                .send(Ok(webrtc_signaling::WebRtcDeleteSessionResponse {
+                    deleted: true,
+                }))
+                .unwrap();
+        });
+        assert_eq!(result.unwrap().status(), 200);
+        drop(first);
+        assert_eq!(limits.opens.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn aborting_http_closes_active_sse_without_cancelling_siblings() {
@@ -292,10 +487,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let center = stream_center::stream_center::StreamCenter::new();
         // Keep the event source open independently of the HTTP server.
-        let (hub, _layer) = ObservabilityHub::with_defaults();
-        let server = HttpServer::try_new(listener, center.handle(), ServiceBus::new())
-            .unwrap()
-            .with_observability(hub.clone());
+        let hub = ObservabilityHub::with_defaults();
+        let server = HttpServer::try_new(
+            listener,
+            center.handle(),
+            None,
+            server_utils::auth::AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_observability(hub.clone());
         assert_eq!(
             server.context.protocols_info.borrow().http.port,
             addr.port()

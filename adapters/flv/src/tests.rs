@@ -18,7 +18,7 @@ fn wire_round_trip(state: &mut FlvDemuxState, frame: &MediaFrame) -> MediaFrame 
     let tag = media_frame_to_flv_tag(frame, 4).unwrap();
     let wire = tag.encode_to_bytes().unwrap();
     assert_eq!(wire.len(), 11 + tag.tag_header.data_size as usize);
-    let tag = FLVTag::decode_from_bytes(wire).unwrap();
+    let tag = FLVTag::decode_exact(wire).unwrap();
     let mut frames = flv_tag_to_media_frames(tag, state).unwrap();
     assert_eq!(frames.len(), 1);
     frames.pop().unwrap()
@@ -446,4 +446,70 @@ fn mux_reports_out_of_range_timestamps() {
         media_frame_to_flv_tag(&frame, 4),
         Err(errors::FlvAdapterError::RemuxFailed(_))
     ));
+}
+
+#[test]
+fn signed_avc_composition_round_trips_with_declared_width() {
+    for width in [1u8, 2, 4] {
+        let mut demux = FlvDemuxState::default();
+        let mut mux = FlvMuxState::default();
+        let cfg = demux
+            .demux_body(
+                FLVTagType::Video,
+                0,
+                Bytes::from(vec![
+                    0x17,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0x42,
+                    0,
+                    0x1e,
+                    0xfc | (width - 1),
+                    0xe0,
+                    0,
+                ]),
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut input = vec![0x17, 1, 0xff, 0xff, 0xec];
+        input.extend_from_slice(&5u32.to_be_bytes()[4 - width as usize..]);
+        input.extend_from_slice(&[0x65, 0x88, 0x84, 0, 0x10]);
+        let input = Bytes::from(input);
+        assert!(
+            demux
+                .demux_body(FLVTagType::Video, 19, input.clone())
+                .is_err()
+        );
+        let mut frame = demux
+            .demux_body(FLVTagType::Video, 100, input.clone())
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(frame.get_decode_timestamp_ns(), 100_000_000);
+        assert_eq!(frame.get_presentation_timestamp_ns(), 80_000_000);
+        assert!(mux.mux(&frame, true).is_err());
+        mux.mux(&cfg, true).unwrap();
+        assert_eq!(
+            mux.mux(&frame, true)
+                .unwrap()
+                .body_with_filter
+                .encode_to_bytes()
+                .unwrap(),
+            input
+        );
+        for (offset, valid) in [
+            (-8_388_609i64, false),
+            (-8_388_608, true),
+            (8_388_607, true),
+            (8_388_608, false),
+        ] {
+            frame.set_decode_timestamp_ns(9_000_000_000_000);
+            frame.set_presentation_timestamp_ns((9_000_000 + offset) as u64 * 1_000_000);
+            assert_eq!(mux.mux(&frame, false).is_ok(), valid);
+        }
+    }
 }

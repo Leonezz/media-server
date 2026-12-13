@@ -18,17 +18,29 @@ impl GenericFragmentComposer for TimestampGrouper {
     type In = RtpH264BufferItem;
     type Out = RtpH264BufferItem;
     fn enqueue(&mut self, packet: Self::In) -> Result<Option<Self::Out>, Self::Error> {
-        if self.buffer.is_none() {
-            self.buffer = Some(packet);
-            return Ok(None);
+        let marker = packet.rtp_header.marker;
+        if let Some(buffer) = self.buffer.as_mut() {
+            if packet.rtp_header.ssrc != buffer.rtp_header.ssrc {
+                self.buffer = None;
+            } else if packet.rtp_header.timestamp == buffer.rtp_header.timestamp
+                && packet.timestamp_offset == buffer.timestamp_offset
+                && packet.decode_order_number == buffer.decode_order_number
+            {
+                buffer.merge(packet);
+                if marker {
+                    buffer.rtp_header.marker = true;
+                    return Ok(self.buffer.take());
+                }
+                return Ok(None);
+            } else {
+                return Ok(self.buffer.replace(packet));
+            }
         }
-        let buffer = self.buffer.as_mut().unwrap();
-        if packet.rtp_header.timestamp == buffer.rtp_header.timestamp {
-            buffer.merge(packet);
+        if marker {
+            Ok(Some(packet))
         } else {
-            let out = self.buffer.replace(packet);
-            return Ok(out);
+            self.buffer = Some(packet);
+            Ok(None)
         }
-        Ok(None)
     }
 }

@@ -1,3 +1,4 @@
+use ice_formats::IceMode;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::{Duration, Instant, UNIX_EPOCH},
@@ -9,7 +10,6 @@ use codec_common::{
 };
 use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
 use rtp_session::clock::ClockAnchor;
-use server_utils::contracts::webrtc::IceMode;
 use stream_center::gop::MediaFrame;
 use stun_formats::{
     attributes::{
@@ -82,8 +82,7 @@ a=rtpmap:96 VP8/90000\r\n"
         )
     };
 
-    let (hub, _layer) =
-        observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+    let hub = observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
 
     // 1. Build pure Sans-I/O WHIP publisher peer engine (zero sockets!)
     let mut whip_ice = IceAgent::new(t0, IceAgentConfig::default());
@@ -112,7 +111,6 @@ a=rtpmap:96 VP8/90000\r\n"
         "live/vp8".into(),
         IceMode::Lite,
         IceRole::Controlled,
-        whip_ufrag.clone(),
         &whip_neg,
         &[],
         8080,
@@ -231,7 +229,6 @@ a=rtpmap:96 VP8/90000\r\n"
         "live/vp8".into(),
         IceMode::Lite,
         IceRole::Controlled,
-        whep_ufrag.clone(),
         &whep_neg,
         &[],
         8080,
@@ -308,7 +305,7 @@ a=rtpmap:96 VP8/90000\r\n"
     let tx1 = whep_engine.pop_transmit().expect("SRTP packet 1");
     assert!(tx1.is_media);
     let dec1 =
-        RtpTrivialPacket::decode_from_slice(&play_srtp.inbound.unprotect_rtp(&tx1.bytes).unwrap())
+        RtpTrivialPacket::decode_exact(&play_srtp.inbound.unprotect_rtp(&tx1.bytes).unwrap()[..])
             .unwrap();
 
     whep_engine
@@ -316,7 +313,7 @@ a=rtpmap:96 VP8/90000\r\n"
         .unwrap();
     let tx2 = whep_engine.pop_transmit().expect("SRTP packet 2");
     let dec2 =
-        RtpTrivialPacket::decode_from_slice(&play_srtp.inbound.unprotect_rtp(&tx2.bytes).unwrap())
+        RtpTrivialPacket::decode_exact(&play_srtp.inbound.unprotect_rtp(&tx2.bytes).unwrap()[..])
             .unwrap();
 
     assert_eq!(
@@ -324,9 +321,66 @@ a=rtpmap:96 VP8/90000\r\n"
         dec1.header.sequence_number.wrapping_add(1)
     );
     assert!(
-        dec2.header.timestamp > dec1.header.timestamp,
+        dec2.header.timestamp == dec1.header.timestamp.wrapping_add(1),
         "Simulcast layer switch must preserve strictly increasing RTP timestamp"
     );
+
+    // A new media sample cannot overtake the unfinished keyframe. STUN must
+    // still be handled immediately between batches, before the last marker.
+    let mut large = make_kf(140, "l");
+    let MediaFrame::Video {
+        payload: VideoFrameUnit::Vp8 { frame },
+        ..
+    } = &mut large
+    else {
+        unreachable!();
+    };
+    let mut payload = frame.to_vec();
+    payload.resize(48 * 1024, 0x42);
+    *frame = payload.into();
+    now += Duration::from_millis(70);
+    whep_engine.push_egress_frame(now, large).unwrap();
+    assert!(whep_engine.has_pending_egress());
+    assert!(
+        whep_engine
+            .push_egress_frame(now, make_kf(180, "l"))
+            .is_err()
+    );
+    let mut seq = dec2.header.sequence_number;
+    for _ in 0..32 {
+        let tx = whep_engine.pop_transmit().unwrap();
+        assert!(tx.is_media && tx.bytes.len() <= 1200);
+        let raw = play_srtp.inbound.unprotect_rtp(&tx.bytes).unwrap();
+        let packet = RtpTrivialPacket::decode_exact(&raw[..]).unwrap();
+        seq = seq.wrapping_add(1);
+        assert_eq!(packet.header.sequence_number, seq);
+        assert!(!packet.header.marker);
+    }
+    assert!(whep_engine.pop_transmit().is_none());
+    let check = make_stun_binding_request(&whep_ufrag, "playUfrag", &whep_pwd);
+    whep_engine
+        .handle_packet(now, TransportId::UdpV4, play_addr, &check)
+        .unwrap();
+    let response = whep_engine.pop_transmit().unwrap();
+    assert_eq!(
+        StunMessage::decode(&response.bytes)
+            .unwrap()
+            .message_class(),
+        MessageClass::SuccessResponse
+    );
+    assert!(whep_engine.has_pending_egress());
+    whep_engine.advance_egress(now).unwrap();
+    assert!(!whep_engine.has_pending_egress());
+    let mut ended = false;
+    while let Some(tx) = whep_engine.pop_transmit() {
+        assert!(!ended);
+        let raw = play_srtp.inbound.unprotect_rtp(&tx.bytes).unwrap();
+        let packet = RtpTrivialPacket::decode_exact(&raw[..]).unwrap();
+        seq = seq.wrapping_add(1);
+        assert_eq!(packet.header.sequence_number, seq);
+        ended = packet.header.marker;
+    }
+    assert!(ended);
 }
 
 #[test]
@@ -373,7 +427,6 @@ fn whep_patch_only_keeps_accepted_mux_tracks_and_video_feedback() {
             "live/patch".into(),
             IceMode::Lite,
             IceRole::Controlled,
-            ice.local_ufrag().to_owned(),
             &offer,
             &[],
             8000,

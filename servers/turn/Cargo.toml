@@ -13,7 +13,7 @@ crate-type = ["lib"]
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true, features = ["codec"] }
+tokio-util = { workspace = true, features = ["codec", "rt"] }
 socket2 = { workspace = true }
 pnet = { workspace = true }
 futures = { workspace = true }
@@ -22,7 +22,7 @@ stun-formats = { workspace = true }
 turn-formats = { workspace = true }
 iana-formats = { workspace = true }
 stun-server = { workspace = true }
-server-utils = { workspace = true }
+server-utils = { workspace = true, features = ["tcp-server"] }
 utils = { workspace = true }
 observability = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

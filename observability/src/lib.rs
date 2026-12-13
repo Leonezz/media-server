@@ -20,6 +20,40 @@ mod macros;
 pub mod otlp;
 pub mod window;
 
+/// An immutable causal link to the span that registered a publication.
+/// Does not keep the request or its span alive for the duration of the stream.
+#[derive(Clone, Default, Debug)]
+pub struct PublicationTrace {
+    #[cfg(feature = "otlp")]
+    context: Option<opentelemetry::trace::SpanContext>,
+}
+
+impl PublicationTrace {
+    pub fn capture() -> Self {
+        #[cfg(feature = "otlp")]
+        {
+            use opentelemetry::trace::TraceContextExt;
+            use tracing_opentelemetry::OpenTelemetrySpanExt;
+            let cx = tracing::Span::current().context();
+            let span = cx.span();
+            let context = span.span_context();
+            Self {
+                context: context.is_valid().then(|| context.clone()),
+            }
+        }
+        #[cfg(not(feature = "otlp"))]
+        Self::default()
+    }
+
+    pub fn link_current(&self) {
+        #[cfg(feature = "otlp")]
+        if let Some(context) = &self.context {
+            use tracing_opentelemetry::OpenTelemetrySpanExt;
+            tracing::Span::current().add_link(context.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -30,22 +64,22 @@ pub use cpu::{
 };
 pub use errors::{ObservabilityError, ObservabilityResult};
 pub use event_layer::{
-    EVENT_TARGET, EventLevel, EventQuery, EventReceiver, EventRecord, EventRingLayer,
-    EventStoreConfig,
+    EVENT_TARGET, EventLevel, EventPage, EventQuery, EventReceiver, EventRecord, EventSink,
+    EventStats, EventStoreConfig, PageStatus,
 };
 #[cfg(feature = "json-schema")]
 pub use hub::snapshot_json_schema;
-pub use hub::{ObservabilityConfig, ObservabilityHub, OverviewReport};
+pub use hub::{ObservabilityConfig, ObservabilityHub, OverviewReport, TelemetryRuntime};
 pub use introspect::{Introspectable, NodeGuard, NodeLifecycle, NodeMeta, NodeReport};
 #[cfg(feature = "otlp-config")]
-pub use otlp::{OtlpConfig, OtlpEndpoint, OtlpTraceLayer};
+pub use otlp::{OtlpConfig, OtlpEndpoint, OtlpRuntime};
 pub use window::{
     Counter, LatencyStats, LatencyWindow, RateStats, RateWindow, StallStats, StallTracker,
 };
 
 #[doc(hidden)]
 pub mod __private {
-    pub use tracing;
+    pub use serde_json;
 
     #[cfg(feature = "enabled")]
     pub use metrics;

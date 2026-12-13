@@ -29,6 +29,7 @@ pub struct OverviewReport {
     pub active_nodes_by_kind: BTreeMap<String, usize>,
     pub closed_archived_nodes: usize,
     pub total_events_emitted: u64,
+    pub event_stats: crate::EventStats,
     pub recent_warn_events: usize,
     pub recent_error_events: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +56,7 @@ mod imp {
             capture_cpu_profile,
         },
         errors::{ObservabilityError, ObservabilityResult},
-        event_layer::{EventQuery, EventReceiver, EventRecord, EventRingLayer, EventStore},
+        event_layer::{EventPage, EventQuery, EventReceiver, EventSink, EventStore},
         introspect::{IntrospectRegistry, Introspectable, NodeGuard, NodeReport},
     };
 
@@ -78,25 +79,23 @@ mod imp {
     }
 
     impl ObservabilityHub {
-        pub fn new(config: ObservabilityConfig) -> (Self, EventRingLayer) {
+        pub fn new(config: ObservabilityConfig) -> Self {
             let events = Arc::new(EventStore::new(config.events));
             let registry = Arc::new(IntrospectRegistry::new(
                 config.closed_archive_capacity,
                 Arc::clone(&events),
             ));
-            let layer = EventRingLayer::new(Arc::clone(&events));
-            let hub = Self {
+            Self {
                 inner: Some(Arc::new(HubInner {
                     started_at: Instant::now(),
                     registry,
                     events,
                     cpu_sampler: CpuSampler::new(),
                 })),
-            };
-            (hub, layer)
+            }
         }
 
-        pub fn with_defaults() -> (Self, EventRingLayer) {
+        pub fn with_defaults() -> Self {
             Self::new(ObservabilityConfig::default())
         }
 
@@ -110,7 +109,10 @@ mod imp {
         }
 
         /// Install the process-wide Prometheus recorder (idempotent across calls/tests).
-        pub fn install_prometheus_recorder(&self) -> ObservabilityResult<()> {
+        fn install_prometheus_recorder(&self) -> ObservabilityResult<()> {
+            if !self.is_active() {
+                return Ok(());
+            }
             #[cfg(feature = "prometheus")]
             {
                 let res = GLOBAL_PROMETHEUS.get_or_init(|| {
@@ -132,14 +134,12 @@ mod imp {
 
         /// Render OpenMetrics / Prometheus exposition text if the `prometheus` feature is enabled.
         pub fn render_prometheus(&self) -> Option<String> {
+            if !self.is_active() {
+                return None;
+            }
             #[cfg(feature = "prometheus")]
             {
                 if let Some(Ok(handle)) = GLOBAL_PROMETHEUS.get() {
-                    return Some(handle.render());
-                }
-                if self.install_prometheus_recorder().is_ok()
-                    && let Some(Ok(handle)) = GLOBAL_PROMETHEUS.get()
-                {
                     return Some(handle.render());
                 }
                 None
@@ -176,12 +176,13 @@ mod imp {
             let Some(ref inner) = self.inner else {
                 return OverviewReport::default();
             };
-            let (warns, errors) = inner.events.recent_severity_counts();
+            let (total_events_emitted, warns, errors, event_stats) = inner.events.summary();
             OverviewReport {
                 uptime_ms: inner.started_at.elapsed().as_millis() as u64,
                 active_nodes_by_kind: inner.registry.active_counts_by_kind(),
                 closed_archived_nodes: inner.registry.closed_count(),
-                total_events_emitted: inner.events.total_emitted(),
+                total_events_emitted,
+                event_stats,
                 recent_warn_events: warns,
                 recent_error_events: errors,
                 cpu: inner.cpu_sampler.sample(),
@@ -215,7 +216,9 @@ mod imp {
             let Some(ref inner) = self.inner else {
                 return Vec::new();
             };
-            inner.registry.list_nodes(kind_filter, include_closed)
+            inner
+                .registry
+                .list_page(kind_filter, include_closed, 0, 200, None)
         }
 
         pub fn get_node(
@@ -228,15 +231,66 @@ mod imp {
             inner.registry.get_node(kind_filter, key, include_closed)
         }
 
-        pub fn query_events(&self, query: &EventQuery) -> Vec<EventRecord> {
-            let Some(ref inner) = self.inner else {
-                return Vec::new();
-            };
-            inner.events.query(query)
+        pub fn get_instance(&self, id: &str) -> Option<NodeReport> {
+            self.inner.as_ref()?.registry.get_instance(id)
         }
+        pub fn list_page(
+            &self,
+            kind: Option<&str>,
+            include_closed: bool,
+            offset: usize,
+            limit: usize,
+            exclude: Option<&str>,
+        ) -> Vec<NodeReport> {
+            self.inner.as_ref().map_or_else(Vec::new, |i| {
+                i.registry
+                    .list_page(kind, include_closed, offset, limit, exclude)
+            })
+        }
+        pub fn events(&self) -> EventSink {
+            self.inner
+                .as_ref()
+                .map(|i| i.events.sink(None))
+                .unwrap_or_default()
+        }
+        pub fn read_events(&self, q: &EventQuery) -> EventPage {
+            self.inner
+                .as_ref()
+                .map(|i| i.events.read(q))
+                .unwrap_or_default()
+        }
+        pub fn subscribe_events(&self, query: EventQuery) -> Option<EventReceiver> {
+            self.inner.as_ref().map(|i| i.events.subscribe(query))
+        }
+    }
 
-        pub fn subscribe_events(&self) -> Option<EventReceiver> {
-            self.inner.as_ref().map(|inner| inner.events.subscribe())
+    /// Application-owned timers. The process recorder is installed at startup only.
+    #[must_use]
+    pub struct TelemetryRuntime(Option<tokio::task::JoinHandle<()>>);
+    impl TelemetryRuntime {
+        pub fn start(hub: &ObservabilityHub) -> Self {
+            let Some(inner) = hub.inner.clone() else {
+                return Self(None);
+            };
+            if let Err(error) = hub.install_prometheus_recorder() {
+                tracing::warn!(%error,"process metrics unavailable");
+            }
+            Self(Some(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    inner.events.tick();
+                    inner.cpu_sampler.sample();
+                }
+            })))
+        }
+    }
+    impl Drop for TelemetryRuntime {
+        fn drop(&mut self) {
+            if let Some(task) = self.0.take() {
+                task.abort()
+            }
         }
     }
 }
@@ -251,7 +305,7 @@ mod imp {
     use crate::{
         cpu::{CpuOverheadSnapshot, CpuProfileReport, ObservabilityCapabilities},
         errors::{ObservabilityError, ObservabilityResult},
-        event_layer::{EventQuery, EventReceiver, EventRecord, EventRingLayer},
+        event_layer::{EventPage, EventQuery, EventReceiver, EventSink},
         introspect::{Introspectable, NodeGuard, NodeReport},
     };
 
@@ -261,12 +315,12 @@ mod imp {
     pub struct ObservabilityHub;
 
     impl ObservabilityHub {
-        pub fn new(_config: ObservabilityConfig) -> (Self, EventRingLayer) {
-            (Self, EventRingLayer)
+        pub fn new(_config: ObservabilityConfig) -> Self {
+            Self
         }
 
-        pub fn with_defaults() -> (Self, EventRingLayer) {
-            (Self, EventRingLayer)
+        pub fn with_defaults() -> Self {
+            Self
         }
 
         pub const fn noop() -> Self {
@@ -277,12 +331,10 @@ mod imp {
             false
         }
 
-        pub fn install_prometheus_recorder(&self) -> ObservabilityResult<()> {
-            let _ = ObservabilityError::RecorderInstall;
-            Ok(())
-        }
-
         pub fn render_prometheus(&self) -> Option<String> {
+            if !self.is_active() {
+                return None;
+            }
             None
         }
 
@@ -340,17 +392,38 @@ mod imp {
             None
         }
 
-        pub fn query_events(&self, _query: &EventQuery) -> Vec<EventRecord> {
+        pub fn get_instance(&self, _: &str) -> Option<NodeReport> {
+            None
+        }
+        pub fn list_page(
+            &self,
+            _: Option<&str>,
+            _: bool,
+            _: usize,
+            _: usize,
+            _: Option<&str>,
+        ) -> Vec<NodeReport> {
             Vec::new()
         }
-
-        pub fn subscribe_events(&self) -> Option<EventReceiver> {
+        pub fn events(&self) -> EventSink {
+            EventSink
+        }
+        pub fn read_events(&self, _: &EventQuery) -> EventPage {
+            EventPage::default()
+        }
+        pub fn subscribe_events(&self, _: EventQuery) -> Option<EventReceiver> {
             None
         }
     }
+    #[must_use]
+    pub struct TelemetryRuntime;
+    impl TelemetryRuntime {
+        pub fn start(_: &ObservabilityHub) -> Self {
+            Self
+        }
+    }
 }
-
-pub use imp::ObservabilityHub;
+pub use imp::{ObservabilityHub, TelemetryRuntime};
 
 /// Generate a JSON Schema document for any Snapshot type when `json-schema` feature is enabled.
 #[cfg(feature = "json-schema")]

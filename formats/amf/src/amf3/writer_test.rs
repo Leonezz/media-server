@@ -165,7 +165,7 @@ mod tests {
         };
 
         let buf = value.encode_to_vec().unwrap();
-        assert_eq!(Value::decode_from_slice(&buf).unwrap(), value);
+        assert_eq!(Value::decode_exact(&buf[..]).unwrap(), value);
     }
 
     #[test]
@@ -282,7 +282,7 @@ mod tests {
         };
         let buf = encode!(value);
 
-        assert_eq!(Value::decode_from_slice(&buf).unwrap(), value);
+        assert_eq!(Value::decode_exact(&buf[..]).unwrap(), value);
     }
 
     #[test]
@@ -308,7 +308,7 @@ mod tests {
             ],
         };
         let buf = encode!(value);
-        assert_eq!(Value::decode_from_slice(&buf).unwrap(), value);
+        assert_eq!(Value::decode_exact(&buf[..]).unwrap(), value);
 
         assert_eq!(
             encode!(Value::Dictionary {

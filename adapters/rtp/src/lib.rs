@@ -66,7 +66,7 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
                     frames: vec![payload],
                 },
             ))),
-            _ => unimplemented!("unsupported audio format {:?}", frame_info),
+            _ => None,
         },
         MediaFrame::VideoConfig {
             timestamp_nano: _,
@@ -144,29 +144,68 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
     }
 }
 
-pub fn rtp_buffer_item_to_media_frame(
-    value: RtpBufferItem,
-    timestamp_base: u32,
-    clock_rate: u64,
-) -> MediaFrame {
-    frame_from_rtp(value, timestamp_base, clock_rate, ChannelLayout::Stereo)
+/// Extend timestamps in packet sequence order. A negative delta may be a
+/// reordered video frame. It must not introduce an extra 2^32 ticks.
+#[derive(Debug, Clone, Copy)]
+pub struct RtpMediaClock {
+    previous: u32,
+    ticks: i128,
+    origin_ns: u64,
+}
+
+impl RtpMediaClock {
+    pub fn new(timestamp: u32, origin_ns: u64) -> Self {
+        Self {
+            previous: timestamp,
+            ticks: 0,
+            origin_ns,
+        }
+    }
+
+    fn presentation_ns(&mut self, timestamp: u32, rate: u64) -> Option<u64> {
+        let delta = timestamp.wrapping_sub(self.previous) as i32;
+        let ticks = self.ticks.checked_add(i128::from(delta))?;
+        let elapsed = ticks
+            .checked_mul(1_000_000_000)?
+            .checked_div(i128::from(rate))?;
+        let pts = u64::try_from(i128::from(self.origin_ns).checked_add(elapsed)?).ok()?;
+        self.previous = timestamp;
+        self.ticks = ticks;
+        Some(pts)
+    }
+
+    pub fn frame(&mut self, value: RtpBufferItem, clock_rate: u64) -> Option<MediaFrame> {
+        let pts = self.presentation_ns(value.rtp_timestamp(), clock_rate)?;
+        Some(frame_from_rtp(
+            value,
+            pts,
+            clock_rate,
+            ChannelLayout::Stereo,
+        ))
+    }
+}
+
+#[test]
+fn extended_clock_handles_multiple_wraps_and_reordering() {
+    let mut clock = RtpMediaClock::new(u32::MAX - 89, 0);
+    assert_eq!(clock.presentation_ns(90, 90_000), Some(2_000_000));
+    assert_eq!(clock.presentation_ns(0, 90_000), Some(1_000_000));
+    assert_eq!(clock.presentation_ns(u32::MAX - 90, 90_000), None);
+    for i in 1..=8u64 {
+        let position = i << 30;
+        assert_eq!(
+            clock.presentation_ns(position as u32, 90_000),
+            Some((position + 90) * 1_000_000_000 / 90_000)
+        );
+    }
 }
 
 fn frame_from_rtp(
     value: RtpBufferItem,
-    timestamp_base: u32,
+    pts_nano: u64,
     clock_rate: u64,
     aac_channels: ChannelLayout,
 ) -> MediaFrame {
-    let pts_nano = {
-        let timestamp_diff = value
-            .get_presentation_timestamp_ms()
-            .wrapping_sub(timestamp_base) as u64;
-        // Use 128-bit arithmetic to prevent overflow
-        let nano_ticks = (timestamp_diff as u128) * 1_000_000_000u128;
-        let result = nano_ticks / (clock_rate as u128);
-        result as u64
-    };
     match value {
         RtpBufferItem::Audio(audio) => match audio {
             RtpBufferAudioItem::AAC(aac) => MediaFrame::Audio {

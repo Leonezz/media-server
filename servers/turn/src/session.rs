@@ -4,7 +4,7 @@ use std::{collections::HashMap, time::Duration};
 
 use iana_formats::address_family::AddressFamily;
 use observability::ObservabilityHub;
-use server_utils::auth::{SharedAuthMiddleware, StunAction, noop_auth_middleware};
+use server_utils::auth::{SharedStunProvider, StunAction};
 use stun_formats::{
     builder::{MessageBuilder, Signing},
     message::Message as StunMessage,
@@ -31,22 +31,21 @@ pub struct Session {
     allocations: HashMap<AddressFamily, mpsc::Sender<AllocationCommond>>,
     alloc_event_tx: mpsc::Sender<AllocationEvent>,
     alloc_event_rx: mpsc::Receiver<AllocationEvent>,
-    alloc_exit_tx: mpsc::UnboundedSender<AddressFamily>,
-    alloc_exit_rx: mpsc::UnboundedReceiver<AddressFamily>,
-    auth: SharedAuthMiddleware,
+    workers: tokio::task::JoinSet<AddressFamily>,
+    auth: SharedStunProvider,
     obs_hub: ObservabilityHub,
 }
 
 impl Session {
     pub(crate) fn new(
         fivetuple: FiveTuple,
+        auth: SharedStunProvider,
         addresses: RelayAddresses,
         reservations: Reservations,
         message_tx: mpsc::Sender<Message>,
         message_rx: mpsc::Receiver<Message>,
     ) -> Self {
         let (alloc_event_tx, alloc_event_rx) = mpsc::channel(512);
-        let (alloc_exit_tx, alloc_exit_rx) = mpsc::unbounded_channel();
         Self {
             addresses,
             reservations,
@@ -56,16 +55,10 @@ impl Session {
             allocations: HashMap::new(),
             alloc_event_tx,
             alloc_event_rx,
-            alloc_exit_tx,
-            alloc_exit_rx,
-            auth: noop_auth_middleware(),
+            workers: tokio::task::JoinSet::new(),
+            auth,
             obs_hub: ObservabilityHub::noop(),
         }
-    }
-
-    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
-        self.auth = auth;
-        self
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
@@ -74,8 +67,10 @@ impl Session {
     }
 
     pub async fn run(mut self) -> TurnSessionResult<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             tokio::select! {
+                _=tokio::time::sleep_until(deadline),if !self.engine.has_allocations()=>break,
                 incoming = self.message_rx.recv() => {
                     let Some(incoming) = incoming else {
                         break;
@@ -86,7 +81,7 @@ impl Session {
                                 continue;
                             }
                             for tx in self.allocations.values() {
-                                let _ = tx.send(AllocationCommond::ChannelData(data.clone())).await;
+                                let _ = tx.try_send(AllocationCommond::ChannelData(data.clone()));
                             }
                         }
                         Message::Stun(stun) => {
@@ -124,11 +119,10 @@ impl Session {
                             mtu,
                         )?,
                     };
-                    if self.message_tx.send(response).await.is_err() {
-                        break;
-                    }
+                    if let Err(mpsc::error::TrySendError::Closed(_))=self.message_tx.try_send(response){break}
                 }
-                Some(exited_family) = self.alloc_exit_rx.recv() => {
+                Some(result) = self.workers.join_next() => {
+                    let Ok(exited_family)=result else{break};
                     self.allocations.remove(&exited_family);
                     if self.engine.on_allocation_exited(exited_family) {
                         break;
@@ -136,16 +130,29 @@ impl Session {
                 }
             }
         }
+        self.workers.shutdown().await;
         Ok(())
     }
 
-    async fn process_message(
+    pub(crate) async fn process_message(
         &mut self,
         message: &StunMessage,
     ) -> TurnSessionResult<Option<StunMessage>> {
         let method = message.message_method();
         let res = match method {
-            StunMethod::BINDING => return Ok(Some(self.engine.build_binding_response(message)?)),
+            StunMethod::BINDING => {
+                return match self
+                    .authenticate_turn_request(message, StunAction::Bind)
+                    .await?
+                {
+                    TurnAuthVerdict::Authorized { signing_key, .. } => Ok(Some(
+                        self.engine
+                            .build_binding_response(message, signing_key.as_deref())?,
+                    )),
+                    TurnAuthVerdict::Reject(reply) => Ok(Some(reply)),
+                    TurnAuthVerdict::SilentDrop => Ok(None),
+                };
+            }
             methods::ALLOCATE => self.process_allocate(message).await,
             methods::CREATE_PERMISSION => self.process_create_permission(message).await,
             methods::CHANNEL_BIND => self.process_channel_binding(message).await,
@@ -168,7 +175,19 @@ impl Session {
         action: StunAction,
     ) -> TurnSessionResult<TurnAuthVerdict> {
         let (auth_req, req_username) = self.engine.build_auth_request(message, action);
-        let auth_res = self.auth.authenticate_stun(&auth_req).await;
+        let auth_res = match tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.auth.lookup(&auth_req),
+        )
+        .await
+        {
+            Ok(Ok(server_utils::auth::StunDecision::Verify(material))) => Ok(material),
+            Ok(Ok(server_utils::auth::StunDecision::OpenBinding)) => {
+                Err(server_utils::auth::StunAuthError::Forbidden)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(server_utils::auth::StunAuthError::Unavailable),
+        };
         self.engine
             .verify_authenticated_request(message, req_username, auth_res)
     }
@@ -180,13 +199,11 @@ impl Session {
         if let Some(plan) = self.engine.prepare_send(message)?
             && let Some(tx) = self.allocations.get(&plan.family)
         {
-            let _ = tx
-                .send(AllocationCommond::Send {
-                    peer_addr: plan.peer_addr,
-                    data: plan.data,
-                    require_no_fragment: plan.dont_fragment,
-                })
-                .await;
+            let _ = tx.try_send(AllocationCommond::Send {
+                peer_addr: plan.peer_addr,
+                data: plan.data,
+                require_no_fragment: plan.dont_fragment,
+            });
         }
         Ok(None)
     }
@@ -376,17 +393,15 @@ impl Session {
             self.engine.five_tuple().remote_addr(),
             relay_address,
             allocation.five_tuple(),
-            self.engine.authenticated_username().unwrap_or_default(),
             initial_expiry,
         );
         let allocation = allocation.with_observability(alloc_obs);
 
         let (command_tx, command_rx) = mpsc::channel(256);
         let event_tx = self.alloc_event_tx.clone();
-        let exit_tx = self.alloc_exit_tx.clone();
         self.allocations.insert(relay_family, command_tx);
 
-        tokio::spawn(async move {
+        self.workers.spawn(async move {
             let reason = match allocation.run(command_rx, event_tx).await {
                 Ok(()) => "expired_or_closed",
                 Err(err) => {
@@ -394,8 +409,8 @@ impl Session {
                     "error"
                 }
             };
-            let _ = exit_tx.send(relay_family);
             obs_guard.close(reason);
+            relay_family
         });
     }
 }

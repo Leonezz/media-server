@@ -53,6 +53,10 @@ impl Transport {
         Ok(&self.current.insert(udp).sockets)
     }
 
+    pub(super) fn can_queue_media(&self) -> bool {
+        self.outbound.is_empty()
+    }
+
     pub(super) fn sockets(&self) -> Option<&BoundUdpSockets> {
         self.current.as_ref().map(|u| &u.sockets)
     }

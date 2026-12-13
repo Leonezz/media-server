@@ -55,10 +55,11 @@ fn test_facets_compile_without_cfg() {
 
     let session_id = "sess-1";
     crate::obs_event!(
-        info,
-        node = %session_id,
-        domain = "webrtc",
-        kind = "dtls.connected",
+        ObservabilityHub::noop().events(),
+        Info,
+        "webrtc",
+        "dtls.connected",
+        node = session_id,
         handshake_ms = 14_u64,
     );
 }
@@ -77,7 +78,7 @@ fn test_disabled_zero_sized_erasure() {
     assert_eq!(size_of::<DummySessionNode>(), 0);
     assert_eq!(size_of::<ObservabilityHub>(), 0);
 
-    let (hub, _layer) = ObservabilityHub::with_defaults();
+    let hub = ObservabilityHub::with_defaults();
     let guard = hub.register_simple("sess-zst", DummySessionNode::default());
     guard.rx_bytes.add(1500);
     guard.stall.beat(200);
@@ -180,91 +181,177 @@ fn test_latency_window_stats() {
 
 #[cfg(feature = "enabled")]
 #[test]
-fn test_node_guard_lifecycle_and_event_coalescing() {
-    use tracing_subscriber::layer::SubscriberExt;
-
+fn close_flushes_pending_summaries_and_cannot_be_suppressed_by_rate_limit() {
     let mut cfg = ObservabilityConfig::default();
-    cfg.events.max_events_per_node_per_sec = 5;
-    let (hub, layer) = ObservabilityHub::new(cfg);
+    cfg.events.max_events_per_node_per_sec = 1;
+    cfg.events.coalesce_window_ms = 60_000;
+    let hub = ObservabilityHub::new(cfg);
+    let guard = hub.register_simple("one", DummySessionNode::default());
+    crate::obs_on_close!(guard, "test", "stopped", stream = "live/camera");
+    let late = guard.events();
+    for _ in 0..4 {
+        crate::obs_event!(late, Warn, "test", "warning");
+    }
+    drop(guard);
+    crate::obs_event!(late, Info, "test", "late");
+    let page = hub.read_events(&EventQuery::default());
+    assert_eq!(page.events.len(), 3);
+    assert_eq!(page.events[1].occurrences, 3);
+    assert_eq!(page.events[2].kind, "stopped");
+    assert_eq!(page.events[2].fields["reason"], "dropped");
+    assert_eq!(page.events[2].stream.as_deref(), Some("live/camera"));
+}
 
-    let subscriber = tracing_subscriber::registry().with(layer);
-    tracing::subscriber::with_default(subscriber, || {
-        let guard = hub.register_simple("sess-42", DummySessionNode::default());
-        guard.stage.set("dtls_connected".to_owned());
-        guard.errors.inc();
-
-        crate::obs_event!(
-            info,
-            node = "sess-42",
-            domain = "webrtc",
-            kind = "dtls.connected",
-            cipher = "AES_128_GCM",
-        );
-
-        for _ in 0..10 {
-            crate::obs_event!(
-                warn,
-                node = "sess-42",
-                domain = "webrtc",
-                kind = "srtp.auth_failed",
-                ssrc = 12345_u64,
-            );
-        }
-
-        for idx in 0..20 {
-            crate::obs_event!(
-                info,
-                node = "sess-42",
-                domain = "webrtc",
-                kind = %format!("custom.{idx}"),
-            );
-        }
-
-        let active = hub
-            .get_node(Some("dummy_session"), "sess-42", false)
-            .expect("active node present");
-        assert_eq!(active.lifecycle, NodeLifecycle::Active);
-        assert_eq!(active.snapshot["stage"], "dtls_connected");
-        assert_eq!(active.recent_events.len(), 5);
-        assert_eq!(active.recent_events[1].kind, "srtp.auth_failed");
-        assert_eq!(active.recent_events[1].occurrences, 10);
-
-        guard.close_with("client_delete");
-    });
-
-    assert!(
-        hub.get_node(Some("dummy_session"), "sess-42", false)
-            .is_none()
-    );
-    let archived = hub
-        .get_node(None, "sess-42", true)
-        .expect("archived node present");
+#[cfg(feature = "enabled")]
+#[test]
+fn guards_are_isolated_and_drop_settles_once() {
+    let hub = ObservabilityHub::with_defaults();
+    let old = hub.register_simple("same", DummySessionNode::default());
+    let old_id = hub.get_node(None, "same", false).unwrap().meta.instance_id;
+    let late = old.events();
+    for _ in 0..2 {
+        old.activate("test", "play", "closed", Some("app/stream"));
+    }
+    let new = hub.register_simple("same", DummySessionNode::default());
+    crate::obs_event!(new.events(), Info, "test", "new");
+    assert_eq!(hub.list_nodes(None, false).len(), 2);
+    drop(old);
+    crate::obs_event!(late, Info, "test", "late");
+    let archived = hub.get_instance(&old_id).unwrap();
+    assert!(matches!(archived.lifecycle,NodeLifecycle::Closed{reason,..} if reason=="dropped"));
+    assert_eq!(archived.recent_events.len(), 1);
+    assert_eq!(archived.recent_events[0].kind, "closed");
+    let current = hub.get_node(Some("dummy_session"), "same", true).unwrap();
+    assert_eq!(current.recent_events.len(), 1);
+    assert_eq!(current.recent_events[0].kind, "new");
+    new.errors.inc();
+    new.close_with("done");
     assert_eq!(
-        archived.lifecycle,
-        NodeLifecycle::Closed {
-            closed_unix_ms: match archived.lifecycle {
-                NodeLifecycle::Closed { closed_unix_ms, .. } => closed_unix_ms,
-                NodeLifecycle::Active => 0,
-            },
-            reason: "client_delete".to_owned(),
-        }
+        hub.get_instance(&current.meta.instance_id)
+            .unwrap()
+            .snapshot["errors"],
+        1
     );
-    assert_eq!(archived.recent_events.len(), 5);
+    assert!(hub.list_nodes(None, false).is_empty());
+}
 
-    let warns = hub.query_events(&EventQuery {
+#[cfg(feature = "enabled")]
+#[test]
+fn immutable_summaries_and_separate_hubs() {
+    let mut cfg = ObservabilityConfig::default();
+    cfg.events.coalesce_window_ms = 50;
+    let hub = ObservabilityHub::new(cfg);
+    let other = ObservabilityHub::with_defaults();
+    let guard = hub.register_simple("one", DummySessionNode::default());
+    for _ in 0..10 {
+        crate::obs_event!(guard.events(), Warn, "test", "error", status = 400);
+    }
+    crate::obs_event!(guard.events(), Warn, "test", "error", status = 403);
+    let query = EventQuery {
         min_level: Some(EventLevel::Warn),
         ..Default::default()
+    };
+    let page = hub.read_events(&query);
+    assert_eq!(page.events.len(), 2);
+    assert_eq!(page.events[0].occurrences, 1);
+    assert!(other.read_events(&query).events.is_empty());
+    std::thread::sleep(Duration::from_millis(60));
+    let summaries = hub.read_events(&EventQuery {
+        cursor: Some(page.cursor),
+        ..query
     });
-    assert_eq!(warns.len(), 1);
-    assert_eq!(warns[0].occurrences, 10);
+    assert_eq!(summaries.events.len(), 1);
+    assert_eq!(summaries.events[0].occurrences, 9);
+    assert_eq!(hub.overview().event_stats.suppressed, 9);
+}
+
+#[cfg(feature = "enabled")]
+#[test]
+fn cursor_recovery_gap_and_reset() {
+    use crate::PageStatus;
+    let mut cfg = ObservabilityConfig::default();
+    cfg.events.global_capacity = 250;
+    cfg.events.max_events_per_node_per_sec = 1000;
+    let hub = ObservabilityHub::new(cfg);
+    let mut q = EventQuery::default();
+    let first = hub.read_events(&q);
+    q.cursor = Some(first.cursor);
+    for n in 1..=250 {
+        crate::obs_event!(hub.events(), Info, "test", "append", n = n);
+    }
+    let page = hub.read_events(&q);
+    assert!(page.has_more);
+    assert_eq!(page.events[0].seq, 1);
+    assert_eq!(page.events.last().unwrap().seq, 200);
+    assert_eq!(
+        serde_json::to_value(&page).unwrap()["events"][0]["seq"],
+        "1"
+    );
+    let rest = hub.read_events(&EventQuery {
+        cursor: Some(page.cursor),
+        ..q.clone()
+    });
+    assert_eq!(rest.events.len(), 50);
+    assert_eq!(rest.events[0].seq, 201);
+    crate::obs_event!(hub.events(), Info, "test", "evict");
+    assert_eq!(hub.read_events(&q).status, PageStatus::Gap);
+    assert_eq!(
+        ObservabilityHub::with_defaults().read_events(&q).status,
+        PageStatus::Reset
+    );
+    q.access_scope = 1;
+    assert_eq!(hub.read_events(&q).status, PageStatus::Reset);
+}
+
+#[cfg(feature = "enabled")]
+#[test]
+fn subscriber_catches_up_and_advances_over_filtered_records() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let hub = ObservabilityHub::with_defaults();
+            let mut rx = hub
+                .subscribe_events(EventQuery {
+                    kind: Some("included".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            let first = rx.recv().await.unwrap();
+            crate::obs_event!(hub.events(), Info, "test", "excluded");
+            let second = rx.recv().await.unwrap();
+            assert_ne!(first.cursor, second.cursor);
+            assert!(second.events.is_empty());
+            crate::obs_event!(hub.events(), Info, "test", "included");
+            assert_eq!(rx.recv().await.unwrap().events[0].seq, 2);
+        });
+}
+
+#[cfg(feature = "enabled")]
+#[test]
+fn latency_percentile_uses_only_last_64_samples() {
+    let lat = LatencyWindow::new();
+    for _ in 0..100 {
+        lat.record(Duration::from_secs(1));
+    }
+    for _ in 0..64 {
+        lat.record(Duration::from_millis(1));
+    }
+    assert!((lat.snapshot().p95_ms - 1.0).abs() < 0.01);
 }
 
 #[cfg(feature = "prometheus")]
 #[test]
 fn test_prometheus_exposition() {
-    let (hub, _layer) = ObservabilityHub::with_defaults();
-    hub.install_prometheus_recorder()
-        .expect("recorder installs cleanly");
+    let hub = ObservabilityHub::with_defaults();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let _telemetry = crate::TelemetryRuntime::start(&hub);
+    assert!(ObservabilityHub::noop().render_prometheus().is_none());
     crate::counter!("yams_test_prom_counter", "suite" => "unit").increment(3);
     let rendered = hub.render_prometheus().expect("renders prometheus text");
     assert!(rendered.contains("yams_test_prom_counter"));

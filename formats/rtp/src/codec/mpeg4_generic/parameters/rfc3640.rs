@@ -58,6 +58,12 @@ impl Default for RtpMpeg4Fmtp {
 }
 
 impl RtpMpeg4Fmtp {
+    pub(crate) fn au_duration(&self) -> Option<u64> {
+        self.constant_duration.or(match self.mode {
+            Mode::AAClbr | Mode::AAChbr => Some(1024),
+            _ => None,
+        })
+    }
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode
     }

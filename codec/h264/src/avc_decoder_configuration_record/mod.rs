@@ -220,7 +220,7 @@ mod tests {
             let encoded = record.encode_to_bytes().unwrap();
             assert_eq!(&encoded[..3], &[0xff, 0xff, 0xfe]);
             assert_eq!(usize::from(encoded[3]), count);
-            let decoded = SpsExtRelated::decode_from_bytes(encoded.clone()).unwrap();
+            let decoded = SpsExtRelated::decode_exact(encoded.clone()).unwrap();
             assert_eq!(decoded.bit_depth_luma_minus8(), 7);
             assert_eq!(decoded.bit_depth_chroma_minus8(), 6);
             assert_eq!(decoded.extensions().len(), count);
@@ -243,12 +243,12 @@ mod tests {
         ]);
         let pps_ebsp = Bytes::from_static(&[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
 
-        let sps_nalu = NalUnit::decode_from_bytes(sps_ebsp.clone()).unwrap();
+        let sps_nalu = NalUnit::decode_exact(sps_ebsp.clone()).unwrap();
         // Zero-copy slice directly into `sps_ebsp` preserving wire EBSP `00 00 03`
         assert_eq!(sps_nalu.body.as_ref(), &sps_ebsp[1..]);
         assert_eq!(sps_nalu.encode_to_bytes().unwrap(), sps_ebsp);
 
-        let pps_nalu = NalUnit::decode_from_bytes(pps_ebsp.clone()).unwrap();
+        let pps_nalu = NalUnit::decode_exact(pps_ebsp.clone()).unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
         let chroma = sps
             .get_chroma_format_idc()
@@ -261,7 +261,7 @@ mod tests {
 
         let record = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
         let wire = record.encode_to_bytes().unwrap();
-        let decoded = AvcDecoderConfigurationRecord::decode_from_bytes(wire.clone()).unwrap();
+        let decoded = AvcDecoderConfigurationRecord::decode_exact(wire.clone()).unwrap();
         assert_eq!(decoded.avc_profile_indication, 100);
         assert_eq!(decoded.sequence_parameter_sets.len(), 1);
         assert_eq!(decoded.picture_parameter_sets.len(), 1);

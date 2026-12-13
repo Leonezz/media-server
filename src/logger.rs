@@ -5,8 +5,7 @@ use tracing_subscriber::fmt::time::LocalTime;
 
 pub fn setup_logger_with_observability(
     config: &yam_server::config::LoggerSection,
-    event_layer: observability::EventRingLayer,
-    otlp_layer: observability::OtlpTraceLayer,
+    _otlp: &observability::OtlpRuntime,
 ) -> Result<(), &'static str> {
     use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
     let log_writer = tracing_appender::rolling::RollingFileAppender::builder()
@@ -28,10 +27,10 @@ pub fn setup_logger_with_observability(
         .with_writer(log_writer)
         .with_filter(filter);
 
-    let subscriber = tracing_subscriber::registry()
-        .with(fmt_layer)
-        .with(event_layer)
-        .with(otlp_layer);
+    let registry = tracing_subscriber::registry();
+    #[cfg(feature = "otlp")]
+    let registry = registry.with(_otlp.layer());
+    let subscriber = registry.with(fmt_layer);
     tracing::dispatcher::set_global_default(Dispatch::new(subscriber))
         .map_err(|_| "global logger already installed")
 }

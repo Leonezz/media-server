@@ -28,7 +28,7 @@ mod tests {
         let header = FLVHeader::new(true, true);
         let header_bytes = header.encode_to_bytes().unwrap();
         assert_eq!(header_bytes.len(), 9);
-        let parsed_header = FLVHeader::decode_from_bytes(header_bytes).unwrap();
+        let parsed_header = FLVHeader::decode_exact(header_bytes).unwrap();
         let _ = parsed_header;
 
         // Script tag with `data_size: 0` in header -> `FLVTag::encode` must backpatch exact 24-bit `data_size`!
@@ -57,7 +57,7 @@ mod tests {
                 .value,
             wire_codec::SyntaxValue::UInt(1234)
         );
-        let decoded_script = FLVTag::decode_from_bytes(encoded_script.clone()).unwrap();
+        let decoded_script = FLVTag::decode_exact(encoded_script.clone()).unwrap();
         assert_eq!(decoded_script.tag_header.tag_type, FLVTagType::Script);
         assert_eq!(decoded_script.tag_header.timestamp, 1234);
         assert_eq!(
@@ -96,7 +96,7 @@ mod tests {
         // Verify zero-copy pointer identity on direct `decode_from_bytes`
         let video_wire = Bytes::copy_from_slice(&wire[encoded_script.len()..]);
         let expected_payload_ptr = unsafe { video_wire.as_ptr().add(FLVTagHeader::LEN + 5) };
-        let direct_video = FLVTag::decode_from_bytes(video_wire).unwrap();
+        let direct_video = FLVTag::decode_exact(video_wire).unwrap();
         match direct_video.body_with_filter.body {
             FLVTagBody::Video { body, .. } => {
                 assert_eq!(&body[..], b"ZERO_COPY_AVCC_PAYLOAD");

@@ -1,21 +1,21 @@
 //! Bounded, cancellable WHIP and WHEP setup. These futures borrow the server
 //! configuration but never own or mutate packet routing tables.
+use ice_formats::IceMode;
 use std::{
     collections::HashSet,
     net::IpAddr,
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
+use webrtc_signaling::{OpenHandoff, server::Call};
+use webrtc_signaling::{
+    WebRtcSignalingError, WhepPlayRequest, WhepPlayResponse, WhipPublishRequest,
+    WhipPublishResponse,
+};
 
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rand::Rng;
-use server_utils::{
-    auth::AuthProtocol,
-    contracts::webrtc::{
-        IceMode, WebRtcSignalingError, WhepPlayRequest, WhepPlayResponse, WhipPublishRequest,
-        WhipPublishResponse,
-    },
-    service_bus::{ServiceCall, ServiceRequest},
-};
+use server_utils::auth::AuthProtocol;
 use stream_center::{
     events::{
         NegotiationSnapshot, PublishRequest, RevisionPolicy, StreamTrackIds, SubscribeRequest,
@@ -41,12 +41,11 @@ use crate::{
 };
 
 const MAX_PENDING_OPENS: usize = 64;
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_QUEUE_CAPACITY: usize = 512;
 
 pub(super) struct ReadySession {
     pub session_id: String,
-    pub subject: Option<String>,
+    pub grant: server_utils::auth::Grant,
     pub local_ufrag: String,
     pub cmd_tx: mpsc::Sender<SessionCommand>,
     pub session: WebRtcSession,
@@ -61,24 +60,27 @@ pub(super) struct PendingOpens<'a> {
 }
 
 impl<'a> PendingOpens<'a> {
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
     pub fn start<R, T, F>(
         &mut self,
         routes: &SessionRoutes,
-        call: ServiceCall<R>,
+        call: Call<R, OpenHandoff<T>>,
         prepare: impl FnOnce(R, u32) -> F,
+        size: fn(&T) -> usize,
+        shutdown: CancellationToken,
     ) where
-        R: ServiceRequest<Response = Result<T, WebRtcSignalingError>>,
         T: Send + 'static,
         F: Future<Output = WebRtcServerResult<(Box<ReadySession>, T)>> + Send + 'a,
     {
-        let (request, mut responder) = call.into_parts();
+        let (request, mut responder) = (call.request, call.responder);
         if responder.is_closed() {
             return;
         }
         if self.pending.len() >= MAX_PENDING_OPENS {
-            let _ = responder.send(Err(WebRtcSignalingError::Internal(
-                "too many pending WebRTC sessions".into(),
-            )));
+            let _ = responder.send(Err(WebRtcSignalingError::Unavailable));
             return;
         }
         // STUN transaction tags must be unique among both live and opening peers.
@@ -88,23 +90,29 @@ impl<'a> PendingOpens<'a> {
                 break tag;
             }
         };
-        let opening = prepare(request, tag);
+        let opening =
+            tracing::Instrument::instrument(prepare(request, tag), responder.request_span());
         self.pending.push(Box::pin(async move {
+            let deadline = responder.deadline();
             let result = tokio::select! {
                 biased;
                 _ = responder.closed() => return (tag, None),
-                result = time::timeout(OPEN_TIMEOUT, opening) => result,
+                result = time::timeout_at(deadline,opening) => result,
             };
             let err = match result {
                 Ok(Ok((ready, reply))) => {
-                    // The dispatcher polls this future and installs routes before
-                    // reading another command. Dropping an orphan releases its
-                    // publication or subscription.
-                    let accepted = responder.send(Ok(reply)).is_ok();
+                    let lifetime = ready.session.lifetime();
+                    let grant = ready.grant.clone();
+                    let n = size(&reply);
+                    let accepted = responder
+                        .offer(reply, n, move || {
+                            !shutdown.is_cancelled() && lifetime.is_active() && !grant.is_expired()
+                        })
+                        .await;
                     return (tag, accepted.then_some(ready));
                 }
                 Ok(Err(err)) => map_server_error_to_signaling(err),
-                Err(_) => WebRtcSignalingError::Internal("WebRTC session setup timed out".into()),
+                Err(_) => WebRtcSignalingError::Unavailable,
             };
             let _ = responder.send(Err(err));
             (tag, None)
@@ -128,8 +136,8 @@ pub(super) struct SessionFactory<'a> {
     pub resolved_ice_servers: &'a [super::ResolvedIceServer],
     pub candidate_ips: &'a [IpAddr],
     pub udp_sockets: &'a BoundUdpSockets,
-    pub tcp_port: Option<u16>,
-    pub notify_tx: mpsc::UnboundedSender<SessionNotify>,
+    pub tcp_port: Option<crate::transport::TcpPorts>,
+    pub notify_tx: mpsc::Sender<SessionNotify>,
 }
 
 impl SessionFactory<'_> {
@@ -162,7 +170,7 @@ impl SessionFactory<'_> {
         &self,
         session_id: String,
         stream_id: StreamIdentifier,
-        subject: Option<String>,
+        grant: server_utils::auth::Grant,
         mut ice: IceAgent,
         negotiated: NegotiatedSession,
         handle: StreamHandle,
@@ -178,7 +186,6 @@ impl SessionFactory<'_> {
             stream_id.to_string(),
             self.server.config.ice_mode,
             ice.role(),
-            local_ufrag.clone(),
             &negotiated,
             self.candidate_ips,
             self.udp_sockets.port,
@@ -197,13 +204,14 @@ impl SessionFactory<'_> {
         )?;
         Ok(Box::new(ReadySession {
             session_id,
-            subject,
+            grant,
             local_ufrag,
             cmd_tx,
             session,
         }))
     }
 
+    #[tracing::instrument(target = "yams.span", name = "whip.negotiate", skip_all)]
     pub async fn publish(
         &self,
         req: WhipPublishRequest,
@@ -270,6 +278,9 @@ impl SessionFactory<'_> {
                 .map(|t| codec_common::video::VideoCodecCommon::from(t.codec)),
         };
 
+        if grant.is_expired() {
+            return Err(WebRtcServerError::Forbidden);
+        }
         let publication = self
             .server
             .center
@@ -277,7 +288,7 @@ impl SessionFactory<'_> {
                 protocol: PublishProtocol::WebRTC,
                 stream_id: stream_id.clone(),
                 endpoint: EndpointInfo::new(Some(session_id.clone()), meta.peer_addr),
-                attributes: grant.attributes,
+                attributes: grant.attributes.clone(),
                 track_ids,
             })
             .await?;
@@ -290,7 +301,7 @@ impl SessionFactory<'_> {
         let ready = self.build(
             session_id,
             stream_id,
-            grant.subject,
+            grant,
             ice,
             negotiated,
             StreamHandle::Publish(publication),
@@ -298,6 +309,7 @@ impl SessionFactory<'_> {
         Ok((ready, reply))
     }
 
+    #[tracing::instrument(target = "yams.span", name = "whep.negotiate", skip_all)]
     pub async fn play(
         &self,
         req: WhepPlayRequest,
@@ -400,7 +412,10 @@ impl SessionFactory<'_> {
             negotiated.video.is_some(),
         )?;
         request.endpoint = EndpointInfo::new(Some(session_id.clone()), meta.peer_addr);
-        request.attributes = grant.attributes;
+        request.attributes = grant.attributes.clone();
+        if grant.is_expired() {
+            return Err(WebRtcServerError::Forbidden);
+        }
         let subscription = self.server.center.subscribe(request).await?;
 
         let reply = WhepPlayResponse {
@@ -413,7 +428,7 @@ impl SessionFactory<'_> {
         let ready = self.build(
             session_id,
             stream_id,
-            grant.subject,
+            grant,
             ice,
             negotiated,
             StreamHandle::Subscribe(Box::new(subscription)),

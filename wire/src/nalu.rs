@@ -1,4 +1,4 @@
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 
 use crate::{
     byte_reader::ByteReader,
@@ -74,7 +74,7 @@ pub fn split_length_prefixed_nalus<B: Buf + Clone>(
     while !reader.is_empty() {
         let nalu_len = reader.read_uint_be(width)? as usize;
         if nalu_len == 0 {
-            continue;
+            return Err(WireCodecError::InvalidData("zero-length NAL unit"));
         }
         out.push(reader.read_bytes(nalu_len)?);
     }

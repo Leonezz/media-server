@@ -137,6 +137,26 @@ impl RtpObserver for RtpParticipant {
 }
 
 impl RtpParticipant {
+    /// Local packets have already been accepted by the transport. Receiver
+    /// sequence probation must never discard the first successful send.
+    pub(crate) fn commit_local_send(
+        &mut self,
+        packet: &rtp_formats::packet::RtpTrivialPacket,
+        now: Instant,
+    ) {
+        self.is_sender = true;
+        self.last_rtp_sent_rtcp_report_round = self.rtcp_report_round;
+        self.rtp_packets_sent = self.rtp_packets_sent.saturating_add(1);
+        self.rtp_bytes_sent = self
+            .rtp_bytes_sent
+            .saturating_add(packet.payload.len() as u64);
+        self.first_rtp_sent_at.get_or_insert(now);
+        self.first_rtp_sent_timestamp_rtp
+            .get_or_insert(packet.header.timestamp);
+        self.last_rtp_sent_at = Some(now);
+        self.last_rtp_sent_timestamp_rtp = Some(packet.header.timestamp);
+    }
+
     pub fn new_at(ssrc: u32, cname: Option<String>, rtp_clockrate: u64, now: Instant) -> Self {
         Self {
             ssrc,
@@ -265,10 +285,20 @@ impl RtpParticipant {
     }
 
     /// Snapshot current expected/received counters at the end of an RTCP RR interval (RFC 3550 Appendix A.3).
+    pub(crate) fn report_interval(&self) -> ReportInterval {
+        ReportInterval {
+            lost: self.rtp_fraction_lost_report(),
+            expected: self.expected_packets(),
+            received: self.rtp_packets_sent,
+        }
+    }
+    pub(crate) fn commit_interval(&mut self, interval: ReportInterval) {
+        self.last_reported_fraction_lost = interval.lost;
+        self.rtp_packets_expected_prior = interval.expected;
+        self.rtp_packets_sent_prior = interval.received;
+    }
     pub fn commit_report_interval(&mut self) {
-        self.last_reported_fraction_lost = self.rtp_fraction_lost_report();
-        self.rtp_packets_expected_prior = self.expected_packets();
-        self.rtp_packets_sent_prior = self.rtp_packets_sent;
+        self.commit_interval(self.report_interval());
     }
 
     pub fn observable_fraction_lost(&self) -> f64 {
@@ -341,6 +371,13 @@ impl RtpParticipant {
     pub fn rtp_bytes_sent(&self) -> u64 {
         self.rtp_bytes_sent
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct ReportInterval {
+    lost: f64,
+    expected: u64,
+    received: u64,
 }
 
 #[cfg(test)]

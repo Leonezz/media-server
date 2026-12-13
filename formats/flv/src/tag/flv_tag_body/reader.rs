@@ -213,10 +213,8 @@ mod tests {
             panic!()
         };
         assert_eq!(value[1], value[2]);
-        let FLVTagBody::Script { value: plain } = FLVTag::decode_from_bytes(tag)
-            .unwrap()
-            .body_with_filter
-            .body
+        let FLVTagBody::Script { value: plain } =
+            FLVTag::decode_exact(tag).unwrap().body_with_filter.body
         else {
             panic!()
         };
@@ -234,10 +232,7 @@ mod tests {
             .unwrap();
         assert_eq!(number.status, NodeStatus::Truncated);
         assert_eq!(number.span.byte_range(), tag.len() - 2..tag.len());
-        let FLVTagBody::Script { value } = FLVTag::decode_from_bytes(tag)
-            .unwrap()
-            .body_with_filter
-            .body
+        let FLVTagBody::Script { value } = FLVTag::decode_exact(tag).unwrap().body_with_filter.body
         else {
             panic!()
         };

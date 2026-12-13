@@ -1,6 +1,6 @@
 //! Sans-I/O RFC 8489 STUN Server Validation & Binding Responder Engine.
 //!
-//! Wraps [`stun_proto::validation`] with [`server_utils::auth::AuthMiddleware`] adapters for
+//! Wraps [`stun_proto::validation`] with [`server_utils::auth::StunCredentialProvider`] adapters for
 //! standalone `STUNServer` and `TurnServer`.
 
 use std::net::SocketAddr;
@@ -19,7 +19,7 @@ pub use stun_proto::validation::{
     validate_stun_request,
 };
 
-/// Build wire-level integrity verification parameters from an [`AuthMiddleware`] [`StunSecret`].
+/// Build wire-level integrity verification parameters from an [`StunCredentialProvider`] [`StunSecret`].
 pub fn integrity_from_secret(
     expected_username: Option<String>,
     secret: Option<StunSecret>,
@@ -92,7 +92,7 @@ impl StunServerEngine {
     }
 
     /// Pre-check a raw STUN packet (`decode`, `FINGERPRINT`, `MessageClass::Request`) and extract
-    /// its [`StunCredential`] before invoking [`server_utils::auth::AuthMiddleware`].
+    /// its [`StunCredential`] before invoking [`server_utils::auth::StunCredentialProvider`].
     pub fn decode_request_credential(
         raw: &[u8],
         require_fingerprint: bool,
@@ -116,7 +116,9 @@ impl StunServerEngine {
         decision: &StunAuthError,
     ) -> StunMessageResult<(StunErrorKind, Vec<u8>)> {
         let (code, kind, realm_nonce) = match decision {
-            StunAuthError::Forbidden => (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None),
+            StunAuthError::Unavailable | StunAuthError::Forbidden => {
+                (ERROR_CODE_FORBIDDEN, StunErrorKind::Forbidden403, None)
+            }
             StunAuthError::Unauthorized | StunAuthError::Challenge { .. } => (
                 ERROR_CODE_UNAUTHENTICATED,
                 StunErrorKind::Unauthenticated401,

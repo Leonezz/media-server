@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use utils::traits::buffer::GenericFragmentComposer;
 
 use crate::{
@@ -11,17 +9,20 @@ use super::RtpMpeg4GenericBufferItem;
 
 pub struct RtpMpeg4GenericFragmentBufferItem {
     fragment: AccessUnitFragment,
+    ssrc: u32,
+    timestamp: u32,
+    next_seq: u16,
 }
 
 pub struct RtpMpeg4GenericFragmentationBuffer {
-    buffer: HashMap<u32, RtpMpeg4GenericFragmentBufferItem>,
+    current: Option<RtpMpeg4GenericFragmentBufferItem>,
     fragment_buffer_capacity: usize,
 }
 
 impl RtpMpeg4GenericFragmentationBuffer {
     pub fn new(capacity: usize) -> Self {
         Self {
-            buffer: HashMap::new(),
+            current: None,
             fragment_buffer_capacity: capacity,
         }
     }
@@ -33,36 +34,48 @@ impl GenericFragmentComposer for RtpMpeg4GenericFragmentationBuffer {
     type Out = RtpMpeg4GenericBufferItem;
     fn enqueue(&mut self, packet: Self::In) -> Result<Option<Self::Out>, Self::Error> {
         let (rtp_header, packet) = packet;
-        if let Some(fragment) = self.buffer.get_mut(&rtp_header.timestamp) {
-            if fragment.fragment.body.len() + packet.body.len() > self.fragment_buffer_capacity {
-                let item = self.buffer.remove(&rtp_header.timestamp).unwrap();
-                tracing::warn!(
-                    "fragment buffer overflow: {}, drop item: {:?}",
-                    self.fragment_buffer_capacity,
-                    item.fragment.header
-                );
-            } else {
-                fragment.fragment.body.extend_from_slice(&packet.body);
-            }
-        } else {
-            self.buffer.insert(
-                rtp_header.timestamp,
-                RtpMpeg4GenericFragmentBufferItem { fragment: packet },
-            );
+        let reject =
+            || RtpMpeg4Error::UnexpectedFragmentPacket("invalid fragmented AAC access unit".into());
+        let previous = self.current.take();
+        let declared = packet
+            .header
+            .au_size()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(reject)?;
+        if declared > self.fragment_buffer_capacity || packet.body.len() > declared {
+            return Err(reject());
         }
-
+        let mut state = if let Some(mut state) = previous.filter(|state| {
+            state.timestamp == rtp_header.timestamp && state.ssrc == rtp_header.ssrc
+        }) {
+            if state.next_seq != rtp_header.sequence_number
+                || state.fragment.header.au_size() != packet.header.au_size()
+                || state.fragment.header.au_index() != packet.header.au_index()
+                || state.fragment.body.len().saturating_add(packet.body.len()) > declared
+            {
+                return Err(reject());
+            }
+            state.fragment.body.extend_from_slice(&packet.body);
+            state
+        } else {
+            RtpMpeg4GenericFragmentBufferItem {
+                fragment: packet,
+                ssrc: rtp_header.ssrc,
+                timestamp: rtp_header.timestamp,
+                next_seq: 0,
+            }
+        };
         if rtp_header.marker {
+            if state.fragment.body.len() != declared {
+                return Err(reject());
+            }
             return Ok(Some(RtpMpeg4GenericBufferItem {
-                access_unit: self
-                    .buffer
-                    .remove(&rtp_header.timestamp)
-                    .unwrap()
-                    .fragment
-                    .complete(),
+                access_unit: state.fragment.complete(),
                 rtp_header,
             }));
         }
-
+        state.next_seq = rtp_header.sequence_number.wrapping_add(1);
+        self.current = Some(state);
         Ok(None)
     }
 }

@@ -75,7 +75,6 @@ export interface SimulcastLayerSnapshot {
 }
 
 export interface WebRtcSignalingSnapshot {
-  etag: string;
   dtls_setup?: string;
   transport_cc?: boolean;
   extmap?: WebRtcExtMapSnapshot;
@@ -117,7 +116,6 @@ export interface IceLiteSnapshot {
   mode?: 'lite' | 'full' | string;
   role?: 'controlling' | 'controlled' | string;
   state?: 'new' | 'checking' | 'connected' | 'completed' | 'disconnected' | 'failed' | string;
-  local_ufrag: string;
   peer_addr?: string;
   selected_transport?: 'udp' | 'tcp' | 'turn_relay' | string;
   selected_pair_types?: string;
@@ -139,7 +137,6 @@ export type DtlsStageSnapshot =
   | {
       stage: 'connected';
       profile: string;
-      peer_fingerprint?: string;
       fingerprint_verified: boolean;
       handshake_ms: number;
     }
@@ -376,7 +373,6 @@ export interface TurnSubTablesSnapshot {
 export interface TurnAllocationSnapshot {
   five_tuple: string;
   relayed_addr: string;
-  username: string;
   expiry_epoch_ms: number;
   lifetime_remaining_s: number;
   sub_tables: TurnSubTablesSnapshot;
@@ -393,7 +389,6 @@ export interface TurnAllocationSnapshot {
 // ============================================================================
 export interface TurnClientSnapshot {
   server_addr: string;
-  username: string;
   state: 'idle' | 'allocating' | 'active' | 'refreshing' | 'deallocating' | 'closed' | 'failed' | string;
   relayed_addr?: string;
   mapped_addr?: string;
@@ -471,6 +466,8 @@ export interface MoqTrackSnapshot {
 }
 
 export interface MoqSessionSnapshot {
+  tx_bitrate_kbps: number;
+  rx_bitrate_kbps: number;
   role: MoqSessionRole;
   stream_id?: string;
   transport: MoqTransportSnapshot;

@@ -12,7 +12,7 @@ use crate::{
         RtpTrivialPacket,
         packetizer::{
             RtpPacketizerAudioItem, RtpPacketizerItem, RtpTrivialPacketPacketizer,
-            wallclock_to_rtp_timestamp,
+            rtp_timestamp_from_pts_ns,
         },
         sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferedSequencer, RtpTrivialSequencer},
     },
@@ -41,9 +41,9 @@ impl RtpOpusBufferItem {
 #[derive(Debug, Clone)]
 pub struct RtpOpusPacketizer {
     header: RtpHeader,
-    base_wallclock_ms: Option<u64>,
+    origin_ns: Option<u64>,
     base_rtp_ts: u32,
-    frame_timestamp_ms: u64,
+    frame_timestamp_ns: u64,
     pending_packets: Vec<RtpTrivialPacket>,
 }
 
@@ -52,9 +52,9 @@ impl RtpOpusPacketizer {
         let base_rtp_ts = header.timestamp;
         Self {
             header,
-            base_wallclock_ms: None,
+            origin_ns: None,
             base_rtp_ts,
-            frame_timestamp_ms: 0,
+            frame_timestamp_ns: 0,
             pending_packets: Vec::new(),
         }
     }
@@ -78,11 +78,11 @@ impl RtpTrivialPacketPacketizer for RtpOpusPacketizer {
         self.header = header;
     }
 
-    fn set_frame_timestamp(&mut self, timestamp: u64) {
-        if self.base_wallclock_ms.is_none() {
-            self.base_wallclock_ms = Some(timestamp);
+    fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
+        if self.origin_ns.is_none() {
+            self.origin_ns = Some(timestamp);
         }
-        self.frame_timestamp_ms = timestamp;
+        self.frame_timestamp_ns = timestamp;
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -104,13 +104,13 @@ impl RtpTrivialPacketPacketizer for RtpOpusPacketizer {
             }
         };
 
-        let base_wc = self.base_wallclock_ms.unwrap_or(self.frame_timestamp_ms);
-        let mut rtp_ts = wallclock_to_rtp_timestamp(
-            self.frame_timestamp_ms,
+        let base_wc = self.origin_ns.unwrap_or(self.frame_timestamp_ns);
+        let mut rtp_ts = rtp_timestamp_from_pts_ns(
+            self.frame_timestamp_ns,
             base_wc,
             self.base_rtp_ts as u64,
             OPUS_RTP_CLOCK_RATE,
-        ) as u32;
+        );
 
         for frame in frames {
             if frame.is_empty() {
@@ -193,7 +193,7 @@ mod tests {
         // Two packets in a single batch:
         // - Packet 0: 0xF4 (`config=30` Fullband CELT 10ms = 480 samples, stereo, Code 0)
         // - Packet 1: 0xFC (`config=31` Fullband CELT 20ms = 960 samples, stereo, Code 0)
-        packetizer.set_frame_timestamp(100);
+        packetizer.set_frame_timestamp_ns(100);
         packetizer
             .packetize(RtpPacketizerItem::Audio(RtpPacketizerAudioItem::Opus(
                 RtpTrivialPacketizerOpusItem {

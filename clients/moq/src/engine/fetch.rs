@@ -217,7 +217,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             fetched.payload.clone(),
         ) {
             for frame in frames {
-                let seq = self.emit_sequenced_frame_item(now, frame, unit_id);
+                let seq = self.emit_sequenced_frame_item(now, frame.frame, unit_id);
                 if live_id.is_some() {
                     self.pending_events.push(MoqClientEngineEvent::Frame(seq));
                 } else if let Some(fetch) = &mut self.fetch {

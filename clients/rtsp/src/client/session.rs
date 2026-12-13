@@ -1,13 +1,14 @@
 //! Shared RTSP dialog driver. A UDP fallback creates a fresh connection and
 //! fresh transport state while keeping the same sink, control channel and tap.
 use std::{
-    future::{pending, ready},
+    future::ready,
     net::SocketAddr,
     time::{Duration, Instant},
 };
 
 use client_utils::{
-    sink::{ClientControl, MediaSink, SequencedMediaFrame},
+    dial::{ConnectedStream, Dialer, TransportStream, write_step},
+    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame},
     tap::WireTap,
 };
 use media_core::MediaFrame;
@@ -21,7 +22,7 @@ use tokio::{
 
 use super::{
     RtspClient, RtspClientConfig, RtspSessionReport,
-    transport::{RtspTransportStream, UdpTracks, flush_all_outbound},
+    transport::{UdpTracks, flush_all_outbound},
 };
 use crate::{
     engine::{
@@ -38,30 +39,34 @@ pub(super) trait Media: Send {
         None
     }
 
-    fn start_recording<T: WireTap>(
-        &mut self,
-        _engine: &mut RtspClientEngine,
-        _tap: &mut T,
-    ) -> RtspClientResult<()> {
+    fn progress(&mut self) -> impl Future<Output = RtspClientResult<MediaProgress>> + Send;
+    fn deliver(&mut self, _item: SequencedMediaFrame) -> RtspClientResult<()> {
         Ok(())
     }
-
-    fn next_frame(&mut self) -> impl Future<Output = Option<MediaFrame>> + Send {
-        pending()
-    }
-
-    fn deliver(
-        &mut self,
-        _item: SequencedMediaFrame,
-    ) -> impl Future<Output = RtspClientResult<()>> + Send {
+    fn finish(&mut self) -> impl Future<Output = RtspClientResult<()>> + Send {
         ready(Ok(()))
     }
 }
 
-impl<S: MediaSink> Media for &mut S {
-    async fn deliver(&mut self, item: SequencedMediaFrame) -> RtspClientResult<()> {
-        self.send_frame(item).await?;
-        Ok(())
+pub(super) enum MediaProgress {
+    Frame(Box<MediaFrame>),
+    Advanced,
+    Keyframe,
+    End,
+}
+impl<S: FrameSink> Media for DeliveryDriver<S> {
+    fn deliver(&mut self, item: SequencedMediaFrame) -> RtspClientResult<()> {
+        Ok(self.offer(item)?)
+    }
+    async fn progress(&mut self) -> RtspClientResult<MediaProgress> {
+        Ok(match self.progress().await? {
+            DeliveryProgress::ConsumerClosed => MediaProgress::End,
+            DeliveryProgress::Advanced => MediaProgress::Advanced,
+            DeliveryProgress::RequestKeyframe => MediaProgress::Keyframe,
+        })
+    }
+    async fn finish(&mut self) -> RtspClientResult<()> {
+        Ok(self.drain(false).await?)
     }
 }
 
@@ -72,7 +77,8 @@ enum Exit {
 
 struct Session {
     engine: RtspClientEngine,
-    tcp: RtspTransportStream,
+    reader: tokio::io::ReadHalf<TransportStream>,
+    tcp: tokio::io::WriteHalf<TransportStream>,
     udp: UdpTracks,
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
@@ -98,12 +104,25 @@ impl<T: WireTap> RtspClient<T> {
         }
         let mut forced_tcp = false;
         loop {
-            let mut session =
-                Session::connect(&target, &self.config, media.tracks(), &mut self.tap).await?;
-            match session
+            let mut session = self
+                .config
+                .session
+                .setup(
+                    &mut controls,
+                    Session::connect(&target, &self.config, media.tracks(), &mut self.tap),
+                )
+                .await?;
+            let exit = session
                 .drive(&self.config, &mut self.tap, &mut media, &mut controls)
-                .await?
-            {
+                .await;
+            let exit = match exit {
+                Ok(exit) => exit,
+                Err(error) => {
+                    session.teardown(&mut [0; 8192], &mut self.tap).await;
+                    return Err(error);
+                }
+            };
+            match exit {
                 Exit::Complete => return Ok(session.report(target, forced_tcp)),
                 Exit::RetryOverTcp => {
                     tracing::warn!(
@@ -125,8 +144,13 @@ impl Session {
         tracks: Option<&RtspPublishTracks>,
         tap: &mut T,
     ) -> RtspClientResult<Self> {
-        let (tcp, local_addr, peer_addr) =
-            RtspTransportStream::dial(target, &config.tls, config.connect_timeout, tap).await?;
+        let ConnectedStream {
+            stream: tcp,
+            local_addr,
+            peer_addr,
+        } = Dialer::new(config.connect_timeout, target.is_tls.then_some(&config.tls))
+            .connect(&target.host, target.port, tap)
+            .await?;
         let anchor = ClockAnchor::now();
         let engine = match tracks {
             Some(tracks) => RtspClientEngine::new_publish(
@@ -145,8 +169,10 @@ impl Session {
                 Instant::now(),
             ),
         };
+        let (reader, tcp) = tokio::io::split(tcp);
         Ok(Self {
             engine,
+            reader,
             tcp,
             udp: UdpTracks::default(),
             local_addr,
@@ -202,17 +228,36 @@ impl Session {
         let mut tcp_scratch = vec![0u8; if publishing { 8192 } else { 16384 }];
         let mut udp_scratch = vec![0u8; 2048];
 
+        let mut flush_pending = false;
         let exit = loop {
+            if config.session.cancellation.is_cancelled() {
+                break Exit::Complete;
+            }
             self.drain_events(media, tap).await?;
-            flush_all_outbound(&mut self.engine, &mut self.tcp, &self.udp).await?;
             if self.engine.phase() == RtspClientPhase::Closed {
+                config.session.until_cancelled(media.finish()).await?;
                 return Ok(Exit::Complete);
             }
 
             let deadline = self.engine.poll_timeout();
             let fallback = self.fallback_deadline(config);
+            let can_publish = self.engine.is_recording()
+                && !self.engine.has_pending_sample()
+                && !self.engine.has_pending_outbound()
+                && !self.engine.has_pending_udp();
             tokio::select! {
-                biased;
+                _ = config.session.cancellation.cancelled() => break Exit::Complete,
+                result = write_step(&mut self.tcp, self.engine.out_buf()), if self.engine.has_pending_outbound() || flush_pending => {
+                    let written = result?;
+                    flush_pending = written.is_some();
+                    if let Some(n) = written {
+                        self.engine.on_outbound_written(Instant::now(), n);
+                    }
+                }
+                sent = self.udp.send(self.engine.pending_udp()), if self.engine.has_pending_udp() => {
+                    sent?;
+                    self.engine.pop_outbound_udp();
+                }
                 ctrl = recv_control(controls) => match ctrl {
                     ClientControl::Stop => break Exit::Complete,
                     ClientControl::RequestKeyFrame if !publishing => {
@@ -230,7 +275,7 @@ impl Session {
                     let (index, is_rtcp, n) = result?;
                     self.engine.handle_udp_datagram(Instant::now(), index, is_rtcp, &udp_scratch[..n], tap)?;
                 }
-                result = self.tcp.read(&mut tcp_scratch) => {
+                result = self.reader.read(&mut tcp_scratch) => {
                     let n = result?;
                     if n == 0 {
                         if publishing {
@@ -246,13 +291,24 @@ impl Session {
                             self.engine.handle_udp_datagram(Instant::now(), index, is_rtcp, &udp_scratch[..n], tap)?;
                         }
                         self.drain_events(media, tap).await?;
+                        config.session.until_cancelled(media.finish()).await?;
                         return Ok(Exit::Complete);
                     }
                     self.engine.feed_inbound(Instant::now(), &tcp_scratch[..n]);
                 }
-                frame = media.next_frame(), if self.engine.is_recording() => {
-                    let Some(frame) = frame else { break Exit::Complete };
-                    self.engine.push_media_frame(Instant::now(), frame, tap)?;
+                // The next source frame (including EOF) cannot overtake a
+                // partially submitted sample. Re-enter select after each batch.
+                _ = ready(()), if self.engine.can_resume_egress() => {
+                    self.engine.resume_egress(Instant::now(), tap)?;
+                    tokio::task::yield_now().await;
+                }
+                result = media.progress(), if !publishing || can_publish => {
+                    match result? {
+                        MediaProgress::End => break Exit::Complete,
+                        MediaProgress::Frame(frame) => self.engine.push_media_frame(Instant::now(), *frame, tap)?,
+                        MediaProgress::Keyframe => self.engine.request_keyframe(Instant::now(), random_rtcp_jitter(), tap)?,
+                        MediaProgress::Advanced => {}
+                    }
                 }
             }
         };
@@ -285,10 +341,8 @@ impl Session {
                     self.negotiated.push(transport);
                 }
                 RtspClientEvent::PlayStarted { .. } => self.play_started = Some(Instant::now()),
-                RtspClientEvent::PublishStarted { .. } => {
-                    media.start_recording(&mut self.engine, tap)?
-                }
-                RtspClientEvent::MediaFrame(item) => media.deliver(item).await?,
+                RtspClientEvent::PublishStarted { .. } => {}
+                RtspClientEvent::MediaFrame(item) => media.deliver(item)?,
                 RtspClientEvent::KeyFrameRequested | RtspClientEvent::TeardownCompleted => {}
             }
         }
@@ -300,7 +354,7 @@ impl Session {
             if self.engine.initiate_teardown(Instant::now(), tap).is_ok() {
                 let _ = flush_all_outbound(&mut self.engine, &mut self.tcp, &self.udp).await;
                 while self.engine.phase() == RtspClientPhase::WaitingTeardown {
-                    match self.tcp.read(scratch).await {
+                    match self.reader.read(scratch).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             self.engine.feed_inbound(Instant::now(), &scratch[..n]);
