@@ -251,7 +251,7 @@ async fn rejected_targets<B: HttpClientBackend>() {
     );
 }
 
-async fn redirected_resources<B: HttpClientBackend>() {
+async fn redirected_resources<B: HttpClientBackend>(explicit_link: bool) {
     const CHALLENGE: &str = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let foreign = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -306,16 +306,30 @@ async fn redirected_resources<B: HttpClientBackend>() {
             request(&listener, redirect).await,
             "POST /service/whep HTTP/1.1"
         );
+        let (link, control) = if explicit_link {
+            (
+                format!("Link: <./control?layer=1>; rel=\"{LAYER_REL}\"\r\n"),
+                "/v2/control?layer=1",
+            )
+        } else {
+            (String::new(), "/v2/session/1/layer")
+        };
         let created = format!(
-            "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nLink: <./control>; rel=\"{LAYER_REL}\"\r\nETag: \"tag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 201 Created\r\nLocation: ./session/1?resource=1\r\n{link}ETag: \"tag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
+        let patch = format!("PATCH {control}");
+        let delete = format!("DELETE {control}");
         for (path, payload, reply) in [
             ("POST /v2/offer", "offer", created.as_str()),
-            ("PATCH /v2/session/1", "answer", cross_origin.as_str()),
-            ("PATCH /v2/control", r#"{"layer":"auto"}"#, NO_CONTENT),
-            ("PATCH /v2/control", r#"{"layer":"LoW"}"#, NO_CONTENT),
-            ("DELETE /v2/control", "", NO_CONTENT),
-            ("DELETE /v2/session/1", "", cross_origin.as_str()),
+            (
+                "PATCH /v2/session/1?resource=1",
+                "answer",
+                cross_origin.as_str(),
+            ),
+            (patch.as_str(), r#"{"layer":"auto"}"#, NO_CONTENT),
+            (patch.as_str(), r#"{"layer":"LoW"}"#, NO_CONTENT),
+            (delete.as_str(), "", NO_CONTENT),
+            ("DELETE /v2/session/1?resource=1", "", cross_origin.as_str()),
         ] {
             assert_eq!(
                 request(&listener, CHALLENGE).await,
@@ -342,7 +356,8 @@ async fn redirected_resources<B: HttpClientBackend>() {
 async fn check_resource_scope<B: HttpClientBackend>() {
     timeout(Duration::from_secs(5), async {
         rejected_targets::<B>().await;
-        redirected_resources::<B>().await;
+        redirected_resources::<B>(true).await;
+        redirected_resources::<B>(false).await;
     })
     .await
     .expect("signaling did not finish");

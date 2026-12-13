@@ -270,6 +270,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 let mut fallback = resource.resource_url.clone();
                 let base_path = fallback.path().trim_end_matches('/').to_owned();
                 fallback.set_path(&format!("{base_path}/layer"));
+                fallback.set_query(None);
                 fallback
             }
         };

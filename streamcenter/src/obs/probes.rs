@@ -44,16 +44,16 @@ impl StreamCenterObs {
         let proto_label = publish_protocol_label(protocol).to_owned();
         let initial_topology = StreamTopologySnapshot::build(protocol, endpoint, &HashMap::new());
         let mut labels = BTreeMap::new();
-        labels.insert("app".to_owned(), stream_id.app.clone());
-        labels.insert("stream".to_owned(), stream_id.stream_name.clone());
+        labels.insert("app".to_owned(), stream_id.app().to_owned());
+        labels.insert("stream".to_owned(), stream_id.stream_name().to_owned());
         labels.insert("protocol".to_owned(), proto_label.clone());
 
         let guard = hub.register(
             &stream_key,
             labels,
             StreamNode::new(
-                stream_id.app.clone(),
-                stream_id.stream_name.clone(),
+                stream_id.app().to_owned(),
+                stream_id.stream_name().to_owned(),
                 initial_topology,
             ),
         );

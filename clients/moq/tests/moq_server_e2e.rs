@@ -137,10 +137,7 @@ impl TestMoqEnv {
 
     async fn wait_stream_ready(&self, app: &str, stream: &str) {
         let deadline = Instant::now() + Duration::from_secs(4);
-        let id = StreamIdentifier {
-            app: app.to_owned(),
-            stream_name: stream.to_owned(),
-        };
+        let id = StreamIdentifier::new(app.to_owned(), stream.to_owned()).unwrap();
         loop {
             if let Ok(desc) = self.center.describe(&id).await
                 && (desc.video_config.is_some() || desc.audio_config.is_some())

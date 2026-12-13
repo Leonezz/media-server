@@ -41,10 +41,7 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
     };
     use stream_center::stream_source::{PlayProtocol, PublishProtocol};
 
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "viewer".into(),
-    };
+    let id = StreamIdentifier::new("live".into(), "viewer".into()).unwrap();
     let (tx, task) = spawn_center();
     let publisher = tx
         .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))

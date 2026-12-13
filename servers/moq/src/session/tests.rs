@@ -212,10 +212,7 @@ async fn first_success_pins_the_connection_for_both_directions() {
         Message::PublishOk(_)
     ));
     session.bindings.close().await;
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "a".into(),
-    };
+    let id = StreamIdentifier::new("live".into(), "a".into()).unwrap();
     assert!(session.center.describe(&id).await.is_err());
 }
 
@@ -223,10 +220,7 @@ async fn first_success_pins_the_connection_for_both_directions() {
 async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
     for follow_up in [subscribe(2, "a", "audio"), fetch(2, "a")] {
         let mut session = Session::new().await;
-        let id = StreamIdentifier {
-            app: "live".to_owned(),
-            stream_name: "a".to_owned(),
-        };
+        let id = StreamIdentifier::new("live".to_owned(), "a".to_owned()).unwrap();
         let publisher = session
             .center
             .publish(CenterPublish::new(PublishProtocol::RTMP, id))
@@ -275,10 +269,7 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
 #[tokio::test]
 async fn retired_subscriber_cannot_publish_into_its_own_cached_generation() {
     let mut session = Session::new().await;
-    let id = StreamIdentifier {
-        app: "live".to_owned(),
-        stream_name: "a".to_owned(),
-    };
+    let id = StreamIdentifier::new("live".to_owned(), "a".to_owned()).unwrap();
     let publisher = session
         .center
         .publish(CenterPublish::new(PublishProtocol::RTMP, id.clone()))
@@ -413,10 +404,10 @@ impl AuthMiddleware for RequireNativeToken {
             assert_eq!(request.meta.peer_addr.unwrap().port(), 55000);
             match request.action {
                 AuthAction::Play(play) => {
-                    assert_eq!(play.stream.stream_name, "a");
+                    assert_eq!(play.stream.stream_name(), "a");
                     assert_eq!(play.options.replay(), stream_types::ReplayPolicy::from(1));
                 }
-                AuthAction::Publish(publish) => assert_eq!(publish.stream.stream_name, "a"),
+                AuthAction::Publish(publish) => assert_eq!(publish.stream.stream_name(), "a"),
                 _ => panic!("unexpected action"),
             }
             let subject = match request.credential {

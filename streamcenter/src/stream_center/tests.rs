@@ -15,10 +15,7 @@ async fn test_reverse_control_channel_and_throttling() {
         let _ = center.run().await;
     });
 
-    let stream_id = StreamIdentifier {
-        app: "live".to_string(),
-        stream_name: "test".to_string(),
-    };
+    let stream_id = source_id("test");
 
     let mut pub_res = tx
         .publish(PublishRequest {
@@ -143,10 +140,7 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
         let _ = center.run().await;
     });
 
-    let stream_id = StreamIdentifier {
-        app: "live".to_string(),
-        stream_name: "sim".to_string(),
-    };
+    let stream_id = source_id("sim");
 
     let mut pub_res = tx
         .publish(PublishRequest {
@@ -335,14 +329,8 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
 #[tokio::test]
 async fn stalled_source_requests_do_not_block_another_publication() {
     let mut center = StreamCenter::new();
-    let slow = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "slow".into(),
-    };
-    let fast = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "fast".into(),
-    };
+    let slow = source_id("slow");
+    let fast = source_id("fast");
     let publish = |center: &mut StreamCenter, id: &StreamIdentifier| {
         let (reply, mut result) = oneshot::channel();
         center.process_publish_event(
@@ -464,13 +452,10 @@ async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair(
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "layer".into(),
-    };
+    let id = source_id("layer");
     let node = Arc::new(StreamNode::new(
-        id.app.clone(),
-        id.stream_name.clone(),
+        id.app().to_owned(),
+        id.stream_name().to_owned(),
         Default::default(),
     ));
     let obs = StreamSourceObs::new(
@@ -549,10 +534,7 @@ async fn layer_activation_needs_config_and_space_for_the_complete_keyframe_pair(
 }
 
 fn source_id(name: &str) -> StreamIdentifier {
-    StreamIdentifier {
-        app: "live".into(),
-        stream_name: name.into(),
-    }
+    StreamIdentifier::new("live".into(), name.into()).unwrap()
 }
 
 fn local_publish(center: &mut StreamCenter, id: &StreamIdentifier) -> Publication {

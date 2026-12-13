@@ -82,10 +82,7 @@ fn center() -> (StreamCenterHandle, StreamIdentifier) {
     tokio::spawn(async move { center.run().await.unwrap() });
     (
         tx,
-        StreamIdentifier {
-            app: "live".to_owned(),
-            stream_name: "timeline".to_owned(),
-        },
+        StreamIdentifier::new("live".to_owned(), "timeline".to_owned()).unwrap(),
     )
 }
 

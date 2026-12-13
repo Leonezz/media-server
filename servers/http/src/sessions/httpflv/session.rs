@@ -301,10 +301,7 @@ mod tests {
         let mut center = StreamCenter::new();
         let handle = center.handle();
         let task = tokio::spawn(async move { center.run().await.unwrap() });
-        let id = StreamIdentifier {
-            app: "live".into(),
-            stream_name: "quiet".into(),
-        };
+        let id = StreamIdentifier::new("live".into(), "quiet".into()).unwrap();
         let open = || handle.publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()));
         let body = || session(&handle, &id, None).into_body_stream();
 
@@ -329,10 +326,7 @@ mod tests {
         let mut center = StreamCenter::new();
         let handle = center.handle();
         let task = tokio::spawn(async move { center.run().await.unwrap() });
-        let id = StreamIdentifier {
-            app: "live".into(),
-            stream_name: "standard".into(),
-        };
+        let id = StreamIdentifier::new("live".into(), "standard".into()).unwrap();
         let mut publisher = handle
             .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
             .await
@@ -367,10 +361,7 @@ mod tests {
                 let standard = option == Some("flv=standard");
                 let video_only = option == Some("tracks=video");
                 let audio_only = option == Some("tracks=audio");
-                let id = StreamIdentifier {
-                    app: "live".into(),
-                    stream_name: "test".into(),
-                };
+                let id = StreamIdentifier::new("live".into(), "test".into()).unwrap();
                 let publisher = handle
                     .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
                     .await

@@ -327,10 +327,7 @@ async fn verify_publication(audio_config: AudioConfig) {
     let stop = shutdown.clone();
     tasks.spawn(async move { center.run_until(stop.cancelled()).await.unwrap() });
     let services = Services::start(tx.clone(), &mut tasks, &shutdown).await;
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "matrix".into(),
-    };
+    let id = StreamIdentifier::new("live".into(), "matrix".into()).unwrap();
     let publisher = tx
         .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
         .await

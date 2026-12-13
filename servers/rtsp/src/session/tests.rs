@@ -56,12 +56,20 @@ fn spawn_stream_center() -> StreamCenterHandle {
 fn spawn_rtsp_session(
     stream_center_tx: StreamCenterHandle,
 ) -> Framed<DuplexStream, RtspMessageFramed> {
+    spawn_authenticated_session(stream_center_tx, noop_auth_middleware())
+}
+
+fn spawn_authenticated_session(
+    stream_center_tx: StreamCenterHandle,
+    auth: SharedAuthMiddleware,
+) -> Framed<DuplexStream, RtspMessageFramed> {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let mut session = RtspSession::new(
         stream_center_tx,
         server_io,
         "127.0.0.1:50000".parse().unwrap(),
     )
+    .with_auth(auth)
     .with_middleware(Box::new(ResponseHeaderAppender));
 
     tokio::spawn(async move {
@@ -182,10 +190,7 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
             .unwrap();
     }
 
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "tcp_test".into(),
-    };
+    let id = StreamIdentifier::new("live".into(), "tcp_test".into()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while stream_center_tx
             .describe(&id)
@@ -464,10 +469,7 @@ fn session_id(response: &RtspResponse) -> String {
 }
 
 fn test_id() -> StreamIdentifier {
-    StreamIdentifier {
-        app: "live".into(),
-        stream_name: "source".into(),
-    }
+    StreamIdentifier::new("live".into(), "source".into()).unwrap()
 }
 
 #[tokio::test]
@@ -658,6 +660,131 @@ fn play(sid: &str) -> RtspRequest {
         .header(RtspHeader::Session, sid)
         .build()
         .unwrap()
+}
+
+#[derive(Debug)]
+struct PlayAuth {
+    describe_expiry: Option<std::time::SystemTime>,
+}
+
+impl server_utils::auth::AuthMiddleware for PlayAuth {
+    fn authenticate<'a>(
+        &'a self,
+        req: &'a server_utils::auth::AuthRequest<'_>,
+    ) -> server_utils::auth::AuthFuture<'a> {
+        use server_utils::auth::{AuthCredential, AuthError, Grant};
+        Box::pin(async move {
+            let line = req.rtsp.expect("RTSP request line");
+            let subject = match req.credential {
+                AuthCredential::RawAuthorization(value) => {
+                    assert_eq!(line.method, "DESCRIBE");
+                    if !value.contains(&format!("uri=\"{}\"", line.target)) {
+                        return Err(AuthError::forbidden("Digest target mismatch"));
+                    }
+                    "alice"
+                }
+                AuthCredential::Bearer(subject) => subject,
+                _ => "alice",
+            };
+            if line.method == "PLAY"
+                && let Some(expiry) = self.describe_expiry
+            {
+                tokio::time::sleep(
+                    expiry
+                        .duration_since(std::time::SystemTime::now())
+                        .unwrap_or_default(),
+                )
+                .await;
+            }
+            Ok(Grant {
+                subject: Some(subject.to_owned()),
+                expires_at: self.describe_expiry.filter(|_| line.method == "DESCRIBE"),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn digest_uses_exact_request_line_and_play_cannot_switch_subjects() {
+    let center = spawn_stream_center();
+    let _source = video_source(&center).await;
+    let mut client = spawn_authenticated_session(
+        center.clone(),
+        std::sync::Arc::new(PlayAuth {
+            describe_expiry: None,
+        }),
+    );
+    let target = "RTSP://127.0.0.1:8554/live/./source";
+    for (claimed, expected) in [
+        ("rtsp://127.0.0.1:8554/live/source", RtspStatus::Forbidden),
+        (target, RtspStatus::OK),
+    ] {
+        let request = RtspRequest::parse(&format!(
+            "DESCRIBE {target} RTSP/1.0\r\nCSeq: 1\r\nAuthorization: Digest username=\"alice\", realm=\"live\", nonce=\"n\", uri=\"{claimed}\", response=\"abc\"\r\n\r\n"
+        )).unwrap();
+        assert_eq!(
+            send_and_recv_response(&mut client, request).await.status(),
+            expected
+        );
+    }
+    let setup = control(RtspMethod::Setup, "source/control=video")
+        .header(RtspHeader::Transport, PLAY_TRANSPORT)
+        .build()
+        .unwrap();
+    let sid = session_id(&send_and_recv_response(&mut client, setup).await);
+    let switch = control(RtspMethod::Play, "source")
+        .header(RtspHeader::Session, &sid)
+        .header(RtspHeader::Authorization, "Bearer bob")
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, switch).await.status(),
+        RtspStatus::Forbidden
+    );
+    assert!(
+        center
+            .describe(&test_id())
+            .await
+            .unwrap()
+            .subscribers
+            .is_empty()
+    );
+    assert_eq!(
+        send_and_recv_response(&mut client, play(&sid))
+            .await
+            .status(),
+        RtspStatus::OK
+    );
+}
+
+#[tokio::test]
+async fn expired_describe_grant_is_forbidden_during_and_before_play_authentication() {
+    let center = spawn_stream_center();
+    let _source = video_source(&center).await;
+    let mut client = spawn_authenticated_session(
+        center.clone(),
+        std::sync::Arc::new(PlayAuth {
+            describe_expiry: Some(std::time::SystemTime::now() + Duration::from_millis(250)),
+        }),
+    );
+    let sid = session_id(&setup_player(&mut client, PLAY_TRANSPORT).await);
+    for _ in 0..2 {
+        assert_eq!(
+            send_and_recv_response(&mut client, play(&sid))
+                .await
+                .status(),
+            RtspStatus::Forbidden
+        );
+    }
+    assert!(
+        center
+            .describe(&test_id())
+            .await
+            .unwrap()
+            .subscribers
+            .is_empty()
+    );
 }
 
 #[tokio::test]

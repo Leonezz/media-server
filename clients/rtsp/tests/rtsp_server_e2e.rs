@@ -85,10 +85,7 @@ impl TestRtspEnv {
     // SETUP registers the stream before the first packets expose the codec
     // configuration used by DESCRIBE. PLAY creates the subscription later.
     async fn wait_for(&self, name: &str, ready: fn(&StreamDescription) -> bool) {
-        let id = StreamIdentifier {
-            app: "live".into(),
-            stream_name: name.into(),
-        };
+        let id = StreamIdentifier::new("live".into(), name.into()).unwrap();
         tokio::time::timeout(Duration::from_secs(4), async {
             loop {
                 match self.sc_tx.describe(&id).await {

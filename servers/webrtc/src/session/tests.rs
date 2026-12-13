@@ -66,10 +66,7 @@ pub(super) fn spawn_center() -> (StreamCenterHandle, AbortOnDropHandle<()>) {
 }
 
 fn stream_id() -> StreamIdentifier {
-    StreamIdentifier {
-        app: "live".into(),
-        stream_name: "test".into(),
-    }
+    StreamIdentifier::new("live".into(), "test".into()).unwrap()
 }
 
 async fn build_test_session(

@@ -122,10 +122,19 @@ impl fmt::Debug for Grant {
     }
 }
 
+/// Borrowed only while checking the current request. The target may contain
+/// sensitive data and is never stored in RequestMeta or AuthorizedRequest.
+#[derive(Clone, Copy)]
+pub struct RtspRequestLine<'a> {
+    pub method: &'static str,
+    pub target: &'a str,
+}
+
 pub struct AuthRequest<'a> {
     pub meta: &'a RequestMeta,
     pub action: Action<'a>,
     pub credential: &'a AuthCredential,
+    pub rtsp: Option<RtspRequestLine<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +204,31 @@ pub async fn authorize<T: Intent>(
     payload: T,
     credential: &AuthCredential,
 ) -> Result<AuthorizedRequest<T>, AuthError> {
+    authorize_request(auth, meta, payload, credential, None).await
+}
+
+pub async fn authorize_rtsp<T: Intent>(
+    auth: &SharedAuthMiddleware,
+    meta: RequestMeta,
+    payload: T,
+    credential: &AuthCredential,
+    line: RtspRequestLine<'_>,
+) -> Result<AuthorizedRequest<T>, AuthError> {
+    authorize_request(auth, meta, payload, credential, Some(line)).await
+}
+
+async fn authorize_request<T: Intent>(
+    auth: &SharedAuthMiddleware,
+    meta: RequestMeta,
+    payload: T,
+    credential: &AuthCredential,
+    rtsp: Option<RtspRequestLine<'_>>,
+) -> Result<AuthorizedRequest<T>, AuthError> {
+    if rtsp.is_some() != (meta.protocol == AuthProtocol::Rtsp) {
+        return Err(AuthError::forbidden(
+            "missing or unexpected RTSP request line",
+        ));
+    }
     let action = payload.action();
     let allowed = match action {
         Action::Publish(_) => matches!(
@@ -219,6 +253,7 @@ pub async fn authorize<T: Intent>(
         meta: &meta,
         action,
         credential,
+        rtsp,
     };
     let grant = auth.authenticate(&request).await?;
     if grant.is_expired() {
@@ -256,7 +291,7 @@ mod tests {
                 let Action::Play(play) = req.action else {
                     return Err(AuthError::forbidden("action"));
                 };
-                if play.stream.stream_name != "allowed" {
+                if play.stream.stream_name() != "allowed" {
                     return Err(AuthError::forbidden("target"));
                 }
                 if !matches!(req.credential,AuthCredential::Bearer(t) if t=="NEVER_LOG") {

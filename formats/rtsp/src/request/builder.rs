@@ -79,6 +79,7 @@ impl RtspRequestBuilder {
         Ok(RtspRequest {
             method: self.method.unwrap(),
             uri: self.uri.unwrap(),
+            original_target: None,
             version: self.version.unwrap_or_default(),
             headers: self.headers,
             body: self.body,

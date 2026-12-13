@@ -5,7 +5,7 @@ use rtmp_formats::{
     chunk::ChunkMessageCommonHeader,
     commands::{
         CallCommandRequest, ConnectCommandRequest, CreateStreamCommandRequest, RtmpC2SCommands,
-        consts::RESPONSE_STREAM_ID,
+        consts::{RESPONSE_STREAM_ID, four_cc},
     },
     protocol_control::SetPeerBandWidthLimitType,
 };
@@ -74,12 +74,7 @@ impl RtmpSessionEngine {
                 .four_cc_list
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|cc| {
-                    matches!(
-                        cc.as_str(),
-                        "avc1" | "hvc1" | "hev1" | "av01" | "vp08" | "vp09" | "mp4a" | "Opus"
-                    )
-                })
+                .filter(|cc| four_cc::is_known(cc))
                 .collect(),
         };
         self.phase = RtmpEnginePhase::Connected;

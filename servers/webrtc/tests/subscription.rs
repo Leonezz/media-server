@@ -48,10 +48,7 @@ use webrtc_server::{
 };
 
 fn stream_id() -> StreamIdentifier {
-    StreamIdentifier {
-        app: "live".into(),
-        stream_name: "quiet".into(),
-    }
+    StreamIdentifier::new("live".into(), "quiet".into()).unwrap()
 }
 
 #[derive(Debug)]
@@ -583,7 +580,7 @@ async fn cancelled_whip_response_releases_the_publisher_name() {
             local_pwd: "testPassword1234567890123",
             cert_fingerprint: &WebRtcCertificate::generate().unwrap().sha256_fingerprint,
             local_candidates: &[],
-            stream_id: &id.stream_name,
+            stream_id: id.stream_name(),
             video_codec: None,
             video_fmtp: None,
             enable_video_rtx: false,

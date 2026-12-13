@@ -17,10 +17,16 @@ pub enum InvalidStreamValue {
     Label,
 }
 
+/// A validated pair of single path segments. Construct it with [Self::new].
+///
+/// ```compile_fail
+/// use stream_types::StreamIdentifier;
+/// let id = StreamIdentifier { app: "live".into(), stream_name: "../cam".into() };
+/// ```
 #[derive(Debug, Hash, Clone, PartialEq, Eq)]
 pub struct StreamIdentifier {
-    pub stream_name: String,
-    pub app: String,
+    stream_name: String,
+    app: String,
 }
 
 pub fn validate_segment(value: &str) -> Result<(), InvalidStreamValue> {
@@ -38,6 +44,14 @@ impl StreamIdentifier {
         validate_segment(&app)?;
         validate_segment(&stream_name)?;
         Ok(Self { app, stream_name })
+    }
+
+    pub fn app(&self) -> &str {
+        &self.app
+    }
+
+    pub fn stream_name(&self) -> &str {
+        &self.stream_name
     }
 }
 impl fmt::Display for StreamIdentifier {
@@ -249,10 +263,19 @@ mod tests {
         assert_eq!(selected.options().replay(), ReplayPolicy::LiveOnly);
     }
     #[test]
-    fn targets_and_approved_metadata_are_bounded() {
+    fn stream_identifiers_validate_both_segments_and_preserve_their_values() {
+        let id = StreamIdentifier::new("live".into(), "cam%2B".into()).unwrap();
+        assert_eq!(id.app(), "live");
+        assert_eq!(id.stream_name(), "cam%2B");
+        assert_eq!(id.to_string(), "live/cam%2B");
         for segment in ["", ".", "..", "a/b", "a\\b", "cam?x", "cam#x", "a\nb"] {
+            assert!(StreamIdentifier::new(segment.into(), "cam".into()).is_err());
             assert!(StreamIdentifier::new("live".into(), segment.into()).is_err());
         }
+    }
+
+    #[test]
+    fn approved_metadata_is_bounded() {
         assert!(PublicAttributes::new("x".repeat(65)).is_err());
         assert!(PublicAttributes::new("token=secret".into()).is_err());
     }

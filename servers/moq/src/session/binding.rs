@@ -412,7 +412,7 @@ impl SessionBindings {
     ) -> RequestResult<AuthorizedRequest<T>> {
         let denied = || (RequestErrorCode::Unauthorized, "unauthorized".to_owned());
         let namespace =
-            |id: &StreamIdentifier| TrackNamespace::from_yams_stream(&id.app, &id.stream_name);
+            |id: &StreamIdentifier| TrackNamespace::from_yams_stream(id.app(), id.stream_name());
         let scope = match intent.action() {
             Action::Play(play) => TokenScope::Play(namespace(&play.stream)),
             Action::Publish(publish) => TokenScope::Publish(namespace(&publish.stream)),
