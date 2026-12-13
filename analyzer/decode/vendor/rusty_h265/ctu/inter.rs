@@ -154,21 +154,7 @@ fn scale_mv(mv: [i32; 2], td: i32, tb: i32) -> ([i32; 2], Option<TemporalScale>)
 /// which are `put_uni` and `put_bi` term for term. Detecting it routes the
 /// block to the cheaper kernel — and re-opens the full-pel fast path, which is
 /// gated on "no weighting" and was therefore closed for every P slice.
-/// Bring-up switch: `RH265_NO_NEUTRAL_WP=1` forces every weighted slice down
-/// the weighted path, so the gate can be A/B'd inside one binary.
-///
-/// Read once per prediction unit by the caller, not once per COMPONENT inside
-/// `neutral_weights` -- a `OnceLock` read is an atomic load and a branch, and
-/// on a weighted slice this ran three times for every unit.
-fn neutral_wp_off() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("RH265_NO_NEUTRAL_WP").is_some())
-}
-
-fn neutral_weights(t: &PredWeightTable, pu: &PuMv, used: [bool; 2], c: usize, off: bool) -> bool {
-    if off {
-        return false;
-    }
+fn neutral_weights(t: &PredWeightTable, pu: &PuMv, used: [bool; 2], c: usize) -> bool {
     let denom = if c == 0 { t.luma_log2_weight_denom } else { t.chroma_log2_weight_denom };
     let unit = 1i32 << denom;
     for l in 0..2usize {
@@ -334,7 +320,6 @@ impl<const R: bool> SliceDecoder<'_, R> {
             }
             pu
         };
-        self.probe.finish(rect(xp, yp, w, h), part_idx, self.part_mode, pu, self.sh);
         self.store_motion(xp, yp, w, h, &pu);
         // 4:2:0 and 4:0:0 take the instantiation whose chroma geometry is
         // constant; only 4:2:2 / 4:4:4 compile run-time subsampling in.
@@ -343,6 +328,8 @@ impl<const R: bool> SliceDecoder<'_, R> {
         } else {
             self.motion_compensate::<false>(xp, yp, w, h, &pu)?;
         }
+        // Interpolation taps belong to the same observation as the selected vectors.
+        self.probe.finish(rect(xp, yp, w, h), part_idx, self.part_mode, pu, self.sh);
         Ok(merge)
     }
 
@@ -790,7 +777,6 @@ impl<const R: bool> SliceDecoder<'_, R> {
         // was looked up three times per COMPONENT -- in the full-pel scan, in
         // the interpolation loop, and again through the `refp` closure at the
         // write -- each a bounds-checked index into the reference list.
-        let wp_off = weights.is_some() && neutral_wp_off();
         let rp = [
             (pu.flags & 1 != 0).then(|| &refs.l0[pu.ref_idx[0] as usize]),
             (pu.flags & 2 != 0).then(|| &refs.l1[pu.ref_idx[1] as usize]),
@@ -897,7 +883,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
                 let pair = fits
                     && match weights {
                         None => true,
-                        Some(t) => neutral_weights(t, pu, used, 1, wp_off) && neutral_weights(t, pu, used, 2, wp_off),
+                        Some(t) => neutral_weights(t, pu, used, 1) && neutral_weights(t, pu, used, 2),
                     };
                 if pair {
                     pair_done = true;
@@ -1001,7 +987,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
             // is not weighting. Collapsing it here re-opens both the full-pel
             // fast path below and the default uni/bi writes.
             let weights = match weights {
-                Some(t) if neutral_weights(t, pu, used, c, wp_off) => None,
+                Some(t) if neutral_weights(t, pu, used, c) => None,
                 other => other,
             };
             let fp = if !observing && weights.is_none() && bit_depth <= 12 { fp_geo } else { [None; 2] };
@@ -1061,7 +1047,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
             match (used[0], used[1], weights) {
                 // Keep the signed interpolation results before combining lists.
                 // The same public kernels still produce every output sample.
-                (_, _, None) if observing => {
+                (true, _, None) | (_, true, None) if observing => {
                     if used[0] { interp(0, p0, pad, tmp, accel::mc::Out::Pred); }
                     if used[1] { interp(1, p1, pad, tmp, accel::mc::Out::Pred); }
                     if used == [true, true] {

@@ -71,14 +71,14 @@ impl AvcDecoder {
         }
         let w = expected.width as usize;
         let h = expected.height as usize;
-        let chroma = w.div_ceil(2) * h.div_ceil(2);
+        let chroma = w.div_ceil(2).checked_mul(h.div_ceil(2));
         if expected.source_bit_depth != 8
             || expected.pts_ms != target.pts_ms
             || expected.label != format!("{} (OpenH264)", target.summary)
             || expected.block_error.is_some()
-            || expected.y_plane.len() != w * h
-            || expected.u_plane.len() != chroma
-            || expected.v_plane.len() != chroma
+            || Some(expected.y_plane.len()) != w.checked_mul(h)
+            || Some(expected.u_plane.len()) != chroma
+            || Some(expected.v_plane.len()) != chroma
         {
             return Err("AVC probe disagrees with the displayed picture".into());
         }

@@ -383,6 +383,64 @@ fn filtered_references_survive_cross_slice_windows_and_out_of_order_seeks() {
 }
 
 #[test]
+fn dependent_segment_reuses_cabac_context_and_traces_its_own_pcm_samples() {
+    // A 32×16 IDR with two 16×16 PCM CTUs, QP 26. The second segment
+    // inherits the first segment's header and updated split_cu context.
+    // FFmpeg trace_headers confirms dependent_slice_segment_flag=1 at CTU 1.
+    let mut data = vec![
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03,
+        0x00, 0x9f, 0xa8, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0xba, 0x02, 0x40, 0x00, 0x00, 0x00,
+        0x01, 0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9f, 0xa8, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x1e, 0xa0, 0x42, 0x11, 0x65, 0xba, 0xab, 0xc5, 0xdd, 0x77, 0x80, 0xb4, 0x04,
+        0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x64, 0x20, 0x00, 0x00, 0x00, 0x01,
+        0x44, 0x01, 0xe1, 0x71, 0x81, 0xa4, 0x80,
+    ];
+    let samples = [[44, 96, 128], [181, 145, 161]];
+    for (header, [y, cb, cr]) in [
+        ([0xaf, 0x86, 0x80], samples[0]),
+        ([0x3c, 0x8d, 0], samples[1]),
+    ] {
+        data.extend([0, 0, 0, 1, 0x28, 1]);
+        data.extend(header);
+        data.extend([y; 256]);
+        data.extend([cb; 64]);
+        data.extend([cr; 64]);
+        data.extend([0xfe, 0x80]);
+    }
+    let session = AnalysisSession::from_source(
+        ByteSource::from_bytes("pcm.h265", data.into()),
+        InputFormat::AnnexBHevc,
+    )
+    .unwrap();
+    let id = session.frames.last().unwrap().id;
+    let picture = session.picture_references(id).unwrap();
+    assert_eq!(picture.slices.len(), 2);
+    assert!(!picture.slices[0].dependent && picture.slices[1].dependent);
+    let state = HybridVideoDecoder::new().decode_frame(&session, id);
+    let frame = state.frame().unwrap();
+    let mut replay = HybridVideoDecoder::new();
+    for (x, slice) in [(31, 1), (15, 0), (16, 1)] {
+        let trace = replay
+            .trace_prediction(&session, id, frame, (x, 15), || false)
+            .unwrap();
+        assert_eq!(trace.block.slice_index, slice);
+        assert_eq!(trace.slice, picture.slices[slice].sub_unit_id);
+        assert_eq!(trace.unit.decision, Decision::Pcm);
+        for (c, v) in samples[slice].into_iter().enumerate() {
+            let block = trace.reconstruction.planes[c].as_ref().unwrap();
+            assert_eq!(block.source, ResidualSource::Pcm);
+            assert_eq!(
+                block.pre_filter,
+                vec![u16::from(v); if c == 0 { 256 } else { 64 }]
+            );
+            assert!(block.predictor.is_empty() && block.residual.is_empty());
+            assert_eq!(trace.inputs.planes[c].issue, None);
+            assert!(trace.inputs.planes[c].groups.is_empty());
+        }
+    }
+}
+
+#[test]
 fn edge_sao_without_deblocking_preserves_native_ten_bit_chroma() {
     // 32×32 yuv420p10le libx265 IDR, ctu=32:qp=28:sao=1:no-deblock=1.
     // Each component is 4*(base + (3*x + 2*y)%24) for bases 100, 85, 165.
@@ -405,6 +463,8 @@ fn edge_sao_without_deblocking_preserves_native_ten_bit_chroma() {
         0xbf, 0x64, 0x1d, 0xa1, 0x76, 0x21, 0x5f, 0xac, 0x82, 0x89, 0xb5, 0x4b, 0xdb,
     ];
     let trace = trace_one(EDGE, (1, 1));
+    assert_eq!(trace.reconstruction.bit_depth, 10);
+    assert!(matches!(trace.unit.decision, Decision::Intra { .. }));
     let sao = trace.inputs.planes[0].groups.last().unwrap();
     assert!(matches!(
         sao.kind,
@@ -604,6 +664,70 @@ fn complete_first_slice_is_not_a_complete_picture() {
         missing_prereq.contains("Missing CTU at raster address 3"),
         "{missing_prereq}"
     );
+}
+
+#[test]
+fn small_merge_suppresses_l1_but_bipredicted_amvp_infers_its_zero_difference() {
+    // x265 16×16 I/P anchors (Y=16,176), CTU 16, QP 26, one slot/list,
+    // no TMVP, weighting or filters. B slice with mvd_l1_zero_flag=1.
+    // Top 8×8 CUs split horizontally and vertically, merge_idx=1.
+    // Bottom CUs use bi-predicted AMVP. FFmpeg Y is 16 above and 96 below.
+    const DATA: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03,
+        0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x91, 0x30, 0x24, 0x00, 0x00,
+        0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x88, 0x45, 0x96, 0x44, 0xea, 0xf0, 0x99, 0xa0, 0x20,
+        0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x03, 0x21, 0x00, 0x00, 0x00, 0x01, 0x44,
+        0x01, 0xc1, 0x71, 0x81, 0xa4, 0x80, 0x00, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf, 0x04, 0xfb,
+        0xfe, 0xcd, 0xdf, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xd0, 0x11, 0x54, 0xf0, 0x93, 0x6d,
+        0x4b, 0x8f, 0x7e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0xe0, 0x24, 0xbd, 0x78, 0xeb, 0x9a,
+        0x4b, 0x9e, 0x97, 0x71,
+    ];
+    let (session, ids) = stream(DATA);
+    let id = ids[2];
+    let state = HybridVideoDecoder::new().decode_frame(&session, id);
+    let frame = state.frame().unwrap();
+    let mut replay = HybridVideoDecoder::new();
+    for (x, y) in [(0, 0), (0, 4), (8, 0), (12, 0), (1, 8), (12, 8)] {
+        let trace = replay
+            .trace_prediction(&session, id, frame, (x, y), || false)
+            .unwrap();
+        let unit = trace.unit;
+        let reads = &trace.inputs.planes[0];
+        assert_eq!(reads.issue, None);
+        let expected = if y < 8 { 16 } else { 96 };
+        assert_eq!(frame.y_plane[(y * 16 + x) as usize], expected);
+        assert_eq!(
+            trace.reconstruction.planes[0].as_ref().unwrap().predictor[0],
+            u16::from(expected)
+        );
+        if y < 8 {
+            let Decision::Merge {
+                selected,
+                candidates,
+                suppressed_l1,
+            } = unit.decision
+            else {
+                panic!("expected merge")
+            };
+            assert_eq!(
+                (unit.rect.width, unit.rect.height),
+                if x < 8 { (8, 4) } else { (4, 8) }
+            );
+            assert!(suppressed_l1);
+            assert_eq!(selected, 1);
+            assert!(candidates[selected].motion.iter().all(Option::is_some));
+            assert_eq!(unit.motion, [candidates[selected].motion[0], None]);
+            assert_eq!(reads.groups.len(), 1);
+        } else {
+            let Decision::Amvp([Some(a), Some(b)]) = unit.decision else {
+                panic!("expected AMVP")
+            };
+            assert!(!a.inferred_zero && b.inferred_zero);
+            assert_eq!(b.difference, [0, 0]);
+            assert_eq!(reads.groups.len(), 2);
+        }
+    }
 }
 
 #[test]

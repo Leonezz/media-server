@@ -86,14 +86,25 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
                 .find(|g| matches!(g.kind, InputKind::Deblock { .. }))
             {
                 assert_eq!(edge.reads.len(), if c == 0 { 8 } else { 4 });
-                assert!(edge.reads.iter().all(|r| r.role == ReadRole::Kernel));
                 let InputKind::Deblock {
-                    vertical, before, ..
+                    vertical,
+                    before,
+                    strength,
+                    ..
                 } = edge.kind
                 else {
                     unreachable!()
                 };
                 assert_eq!(vertical, point.0 != 0);
+                assert_eq!(strength, if vertical { 4 } else { 3 });
+                for (i, read) in edge.reads.iter().enumerate() {
+                    let role = if !vertical && c == 0 && matches!(i, 0 | 7) {
+                        ReadRole::LoadedOnly
+                    } else {
+                        ReadRole::Kernel
+                    };
+                    assert_eq!(read.role, role, "component {c}, read {i}");
+                }
                 assert_eq!(edge.reads[edge.reads.len() / 2].value, before);
             }
         }
@@ -301,6 +312,94 @@ fn trace_temporal_direct_uses_collocated_motion_and_implicit_bi_weights() {
 }
 
 #[test]
+fn cavlc_pcm_retains_raw_samples_without_inventing_predictions() {
+    // One baseline 16×16 IDR. mb_type=25, deblocking disabled, raw I420.
+    let mut data = vec![
+        0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xdd, 0xe8, 0x40, 0, 0, 3, 0, 0x40, 0, 0, 0x0c, 0x83,
+        0xc4, 0x89, 0xe0, 0, 0, 0, 1, 0x68, 0xce, 6, 0x4b, 0x20, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+        0xa0, 0xd0,
+    ];
+    data.extend([74; 256]);
+    data.extend([96; 64]);
+    data.extend([147; 64]);
+    data.push(0x80);
+    let session = AnalysisSession::from_source(
+        ByteSource::from_bytes("pcm.h264", data.into()),
+        InputFormat::AnnexBH264,
+    )
+    .unwrap();
+    let id = session.frames.last().unwrap().id;
+    let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
+    let trace = HybridVideoDecoder::new()
+        .trace_prediction(&session, id, &frame, (15, 15), || false)
+        .unwrap();
+    assert_eq!(trace.unit.decision, Decision::Pcm);
+    assert_eq!(trace.block.mode, Prediction::Pcm);
+    for (c, v) in [74, 96, 147].into_iter().enumerate() {
+        let block = trace.reconstruction.planes[c].as_ref().unwrap();
+        assert_eq!(block.source, ResidualSource::Pcm);
+        assert_eq!(block.pre_filter, vec![v; if c == 0 { 256 } else { 64 }]);
+        assert!(block.predictor.is_empty() && block.residual.is_empty());
+        assert_eq!(trace.inputs.planes[c].issue, None);
+        assert!(trace.inputs.planes[c].groups.is_empty());
+    }
+}
+
+#[test]
+fn explicit_biprediction_keeps_both_list_weights_and_the_combined_sample() {
+    // CABAC with weighted_bipred_idc=1. The B slice has denominator 0,
+    // unit weights and luma offsets +4/+12. The coded bins are unchanged.
+    let mut data = CABAC.to_vec();
+    let pps = data
+        .windows(5)
+        .position(|n| n == [0x68, 0xee, 0x0b, 0x2c, 0x80])
+        .unwrap();
+    data[pps + 2] = 0x4b;
+    let b = data.len() - 7;
+    assert_eq!(&data[b..], &[1, 0x9e, 0x45, 0x12, 0x2f, 0x53, 0x41]);
+    data.splice(b..b + 5, [1, 0x9e, 0x45, 0x1d, 8, 0x50, 0x61, 0x22]);
+    let session = AnalysisSession::from_source(
+        ByteSource::from_bytes("explicit.h264", data.into()),
+        InputFormat::AnnexBH264,
+    )
+    .unwrap();
+    let id = session.frames.last().unwrap().id;
+    let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
+    let trace = HybridVideoDecoder::new()
+        .trace_prediction(&session, id, &frame, (0, 0), || false)
+        .unwrap();
+    // FFmpeg raw Y = (16 + 176) / 2 + (4 + 12) / 2.
+    assert_eq!(frame.y_plane[0], 104);
+    let Weighting::Explicit([Some(a), Some(b)]) = trace.unit.weighting else {
+        panic!("expected L0 and L1")
+    };
+    for (list, offset) in [(a, 4), (b, 12)] {
+        assert_eq!(
+            list[0],
+            Weight {
+                weight: 1,
+                offset,
+                log2_denom: 0
+            }
+        );
+        assert_eq!(
+            list[1..],
+            [Weight {
+                weight: 1,
+                offset: 0,
+                log2_denom: 0
+            }; 2]
+        );
+    }
+    assert_eq!(
+        trace.reconstruction.planes[0].as_ref().unwrap().predictor[0],
+        104
+    );
+    assert_eq!(trace.inputs.planes[0].issue, None);
+    assert_eq!(trace.inputs.planes[0].groups.len(), 2);
+}
+
+#[test]
 fn trace_explicit_weight_survives_zero_displacement_skip() {
     let (session, [idr, p, _]) = stream(WEIGHTED);
     let mut primary = HybridVideoDecoder::new();
@@ -417,6 +516,7 @@ fn trace_cabac_b_skip_records_spatial_direct_and_only_observed_collocated_inputs
                 }
             );
             assert_eq!(trace.block.mode, Prediction::Skip);
+            assert_eq!(trace.unit.partition, "B Skip · 8×8 inference");
             assert!(trace.unit.motion.iter().all(Option::is_some));
             assert!(matches!(
                 trace.unit.decision,
@@ -436,6 +536,14 @@ fn trace_cabac_b_skip_records_spatial_direct_and_only_observed_collocated_inputs
                 .trace_prediction(&session, frame, &image, (0, 0), || false)
                 .unwrap();
             assert!(top.unit.collocated.is_empty());
+            let Decision::Avc { lists, .. } = &top.unit.decision else {
+                unreachable!()
+            };
+            for list in lists {
+                let p = list.as_ref().unwrap();
+                assert_eq!(p.rule, AvcRule::DirectZero);
+                assert_eq!(p.neighbors, [None; 3]);
+            }
             assert!(matches!(
                 top.unit.decision,
                 Decision::Avc {

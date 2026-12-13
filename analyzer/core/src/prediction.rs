@@ -121,6 +121,8 @@ pub enum AvcRule {
     Median,
     NoNeighbors,
     SkipZero,
+    /// No usable reference in either list among A, B and C (or D).
+    DirectZero,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -393,7 +393,8 @@ fn derive_and_mc_b_direct(
         let ref_idx_l1 = min_non_neg([a, b, c].map(|o| o.map_or(-1, |i| state.ref_idx_l1[i])));
 
         if ref_idx_l0 < 0 && ref_idx_l1 < 0 {
-            state.b_partition((mb_x, mb_y), [Some((0, [0, 0])); 2], [None; 2],
+            let fallback = Some((([0, 0], AvcRule::DirectZero), None));
+            state.b_partition((mb_x, mb_y), [Some((0, [0, 0])); 2], [fallback; 2],
                 AvcMethod::SpatialDirect { zero_fallback: true, col_zero: false },
                 None, ctx.direct_8x8_inference_flag);
             return mc_b_partition(

@@ -267,6 +267,9 @@ impl Probe<'_> {
     }
 
     fn begin(&mut self, area: BlockRect) {
+        self.merge = None;
+        self.amvp = [None; 2];
+        self.temporal.clear();
         self.active = self.capture.contains(area);
     }
 
@@ -278,7 +281,7 @@ impl Probe<'_> {
         pu: ctu::PuMv,
         sh: &SliceHeader,
     ) {
-        if !self.active {
+        if !std::mem::take(&mut self.active) {
             return;
         }
         let motion = vectors(pu);

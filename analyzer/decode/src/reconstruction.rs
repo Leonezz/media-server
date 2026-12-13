@@ -22,14 +22,23 @@ pub(crate) fn samples<T: Copy + Into<u16>>(
     stride: usize,
     area: BlockRect,
 ) -> Vec<u16> {
-    let (x, y, n) = (area.x as usize, area.y as usize, area.width as usize);
-    if stride == 0 || x + n > stride || y + n > plane.len() / stride {
+    let (x, y) = (area.x as usize, area.y as usize);
+    let (width, height) = (area.width as usize, area.height as usize);
+    let Some(bottom) = y.checked_add(height) else {
+        return Vec::new();
+    };
+    if stride == 0
+        || width == 0
+        || height == 0
+        || x.checked_add(width).is_none_or(|right| right > stride)
+        || bottom > plane.len() / stride
+    {
         return Vec::new();
     }
-    let mut values = Vec::with_capacity(n * n);
-    for row in y..y + n {
+    let mut values = Vec::with_capacity(width * height);
+    for row in y..bottom {
         let start = row * stride + x;
-        values.extend(plane[start..start + n].iter().copied().map(Into::into));
+        values.extend(plane[start..start + width].iter().copied().map(Into::into));
     }
     values
 }
@@ -227,6 +236,22 @@ mod tests {
             dequantized: Some(vec![32; 16]),
             before_modification: None,
         }
+    }
+
+    #[test]
+    fn reading_a_rectangular_window_checks_both_axes() {
+        let plane = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        assert_eq!(samples(&plane, 4, rect(1, 1, 3, 2)), [5, 6, 7, 9, 10, 11]);
+        for area in [
+            rect(1, 1, 3, 3),
+            rect(2, 1, 3, 1),
+            rect(1, 1, 3, 0),
+            rect(u32::MAX as usize, 0, 2, 1),
+            rect(0, u32::MAX as usize, 1, 2),
+        ] {
+            assert!(samples(&plane, 4, area).is_empty());
+        }
+        assert!(samples(&plane, 0, rect(0, 0, 1, 1)).is_empty());
     }
 
     #[test]

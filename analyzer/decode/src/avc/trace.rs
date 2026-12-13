@@ -416,14 +416,27 @@ impl mb::PictureState<'_, '_> {
         // Direct predictors use MB neighbors, but collocated motion is
         // inferred at 8×8 or 4×4 granularity. Preserve that partition even
         // when the backend coalesces equal vectors for compensation.
-        let (partition, step) = match kind {
-            AvcMethod::Inter => ("B 16×16", 16),
-            AvcMethod::SpatialDirect {
-                zero_fallback: true,
-                ..
-            } => ("B Direct · zero", 16),
-            _ if infer_8x8 => ("B Direct · 8×8 inference", 8),
-            _ => ("B Direct · 4×4 inference", 4),
+        let skip = self.mb_skip[mb.1 * self.mb_w + mb.0];
+        let (partition, step) = match (kind, skip) {
+            (AvcMethod::Inter, _) => ("B 16×16", 16),
+            (
+                AvcMethod::SpatialDirect {
+                    zero_fallback: true,
+                    ..
+                },
+                true,
+            ) => ("B Skip · zero", 16),
+            (
+                AvcMethod::SpatialDirect {
+                    zero_fallback: true,
+                    ..
+                },
+                false,
+            ) => ("B Direct · zero", 16),
+            (_, true) if infer_8x8 => ("B Skip · 8×8 inference", 8),
+            (_, false) if infer_8x8 => ("B Direct · 8×8 inference", 8),
+            (_, true) => ("B Skip · 4×4 inference", 4),
+            (_, false) => ("B Direct · 4×4 inference", 4),
         };
         let (x, y) = self.probe.capture.point;
         let (x, y) = (x as usize / step * step, y as usize / step * step);

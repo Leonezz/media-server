@@ -86,10 +86,20 @@ pub(super) fn observe(
                             let reads = (edge - n..edge + n)
                                 .map(|a| {
                                     let (i, j) = if vertical { (a, v) } else { (u, a) };
+                                    // Weak luma filtering loads p3/q3 but only
+                                    // strength 4 can use them in a kernel.
+                                    let role = if c == 0
+                                        && strength < 4
+                                        && (a == edge - n || a == edge + n - 1)
+                                    {
+                                        ReadRole::LoadedOnly
+                                    } else {
+                                        ReadRole::Kernel
+                                    };
                                     SampleRead::new(
                                         (i as u32, j as u32),
                                         plane[j * stride + i].into(),
-                                        ReadRole::Kernel,
+                                        role,
                                     )
                                 })
                                 .collect();

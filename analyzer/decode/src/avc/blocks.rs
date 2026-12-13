@@ -144,6 +144,18 @@ impl Macroblock {
 }
 
 impl AvcBlockMap {
+    fn valid_crop(mb_w: usize, mb_h: usize, crop: BlockRect) -> bool {
+        let fits = |blocks: usize, start: u32, extent: u32| {
+            let coded = u32::try_from(blocks).ok().and_then(|n| n.checked_mul(16));
+            extent > 0
+                && start
+                    .checked_add(extent)
+                    .zip(coded)
+                    .is_some_and(|(end, limit)| end <= limit)
+        };
+        fits(mb_w, crop.x, crop.width) && fits(mb_h, crop.y, crop.height)
+    }
+
     pub(super) fn capture(
         state: &mut PictureState,
         crop: BlockRect,
@@ -151,6 +163,11 @@ impl AvcBlockMap {
         pps: &Pps,
         pocs: [Vec<Option<i32>>; 2],
     ) -> Result<Self, &'static str> {
+        if !Self::valid_crop(state.mb_w, state.mb_h, crop)
+            || state.mb_w.checked_mul(state.mb_h) != Some(state.mb_qp.len())
+        {
+            return Err("Invalid AVC macroblock grid or crop");
+        }
         let cabac = pps.entropy_coding_mode_flag;
         let mbs = (0..state.mb_qp.len())
             .map(|i| Macroblock::capture(state, i, cabac))
@@ -272,6 +289,31 @@ impl AvcBlockMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_requires_a_nonempty_crop_inside_the_macroblock_grid() {
+        let crop = BlockRect {
+            x: 2,
+            y: 2,
+            width: 30,
+            height: 14,
+        };
+        assert!(AvcBlockMap::valid_crop(2, 1, crop));
+        for (w, h) in [(0, 1), (2, 0), (1, 1), (usize::MAX, 1)] {
+            assert!(!AvcBlockMap::valid_crop(w, h, crop));
+        }
+        for invalid in [
+            BlockRect { width: 0, ..crop },
+            BlockRect { height: 0, ..crop },
+            BlockRect {
+                x: u32::MAX,
+                ..crop
+            },
+            BlockRect { y: 3, ..crop },
+        ] {
+            assert!(!AvcBlockMap::valid_crop(2, 1, invalid));
+        }
+    }
 
     #[test]
     fn cabac_intra_nxn_reports_transform_size_even_without_luma_coefficients() {

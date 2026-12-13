@@ -5,7 +5,7 @@
 use analyzer_core::{
     AnalysisSession, CodecKind, FrameId,
     model::{BlockDetails, BlockRect, MotionVector, Prediction, VideoBlock},
-    prediction::{AvcMethod, Decision, PredictionTrace, PredictionUnit},
+    prediction::{AvcMethod, AvcRule, Decision, PredictionTrace, PredictionUnit, Weighting},
 };
 
 use crate::{
@@ -136,6 +136,20 @@ fn consistent(unit: &PredictionUnit) -> bool {
     let vectors = unit
         .motion
         .map(|m| m.map(|MotionVector { dx, dy, .. }| [dx, dy]));
+    let active = unit.motion.map(|m| m.is_some());
+    let weights_match = match unit.weighting {
+        Weighting::Default => true,
+        Weighting::Implicit(_) => active == [true, true],
+        Weighting::Explicit(weights) => {
+            weights.map(|w| w.is_some()) == active && active.contains(&true)
+        }
+    };
+    if !weights_match
+        || (!active.contains(&true)
+            && !matches!(unit.decision, Decision::Intra { .. } | Decision::Pcm))
+    {
+        return false;
+    }
     match &unit.decision {
         Decision::Intra {
             selected,
@@ -153,7 +167,9 @@ fn consistent(unit: &PredictionUnit) -> bool {
             };
             let mut mv = chosen.motion;
             if *suppressed_l1 {
-                if unit.rect.width + unit.rect.height != 12 || mv.contains(&None) {
+                if !matches!((unit.rect.width, unit.rect.height), (4, 8) | (8, 4))
+                    || mv.contains(&None)
+                {
                     return false;
                 }
                 mv[1] = None;
@@ -163,32 +179,63 @@ fn consistent(unit: &PredictionUnit) -> bool {
         Decision::Amvp(lists) => (0..2).all(|i| match (lists[i], vectors[i]) {
             (None, None) => true,
             (Some(p), Some(mv)) => p.candidates.get(p.selected).is_some_and(|&(_, v)| {
-                add(v, p.difference) == mv && (!p.inferred_zero || p.difference == [0, 0])
+                add(v, p.difference) == mv
+                    && (!p.inferred_zero || (i == 1 && active[0] && p.difference == [0, 0]))
             }),
             _ => false,
         }),
-        Decision::Avc { kind, lists } => (0..2).all(|i| {
-            let Some(mv) = vectors[i] else {
-                return lists[i].is_none();
-            };
+        Decision::Avc { kind, lists } => {
+            let slots = unit.motion.map(|m| m.map(|v| v.ref_idx));
             match kind {
-                AvcMethod::TemporalDirect => lists[i].is_none(),
+                AvcMethod::TemporalDirect => {
+                    return active[0] && slots[1] == Some(0) && lists.iter().all(Option::is_none);
+                }
+                AvcMethod::Skip { .. } if slots != [Some(0), None] => return false,
                 AvcMethod::SpatialDirect {
                     zero_fallback: true,
-                    ..
+                    col_zero,
+                } => {
+                    return !col_zero
+                        && slots == [Some(0); 2]
+                        && vectors == [Some([0; 2]); 2]
+                        && lists.iter().all(|list| {
+                            list.as_ref().is_some_and(|p| {
+                                p.rule == AvcRule::DirectZero
+                                    && p.difference.is_none()
+                                    && p.predictor == [0, 0]
+                                    && p.neighbors.iter().flatten().all(|n| n.motion.is_none())
+                            })
+                        });
                 }
-                | AvcMethod::Skip { forced_zero: true } => mv == [0; 2],
-                AvcMethod::SpatialDirect { col_zero: true, .. }
-                    if unit.motion[i].is_some_and(|m| m.ref_idx == 0) =>
-                {
-                    mv == [0; 2]
-                }
-                _ => lists[i].as_ref().is_some_and(|p| {
-                    p.difference.is_some() == (*kind == AvcMethod::Inter)
-                        && add(p.predictor, p.difference.unwrap_or_default().map(i32::from)) == mv
-                }),
+                _ => {}
             }
-        }),
+            (0..2).all(|i| {
+                let Some(mv) = vectors[i] else {
+                    return lists[i].is_none();
+                };
+                let Some(p) = &lists[i] else { return false };
+                if p.difference.is_some() != (*kind == AvcMethod::Inter)
+                    || p.rule == AvcRule::DirectZero
+                {
+                    return false;
+                }
+                if matches!(kind, AvcMethod::Skip { forced_zero: true }) {
+                    return p.rule == AvcRule::SkipZero
+                        && p.neighbors[2].is_none()
+                        && p.predictor == [0, 0]
+                        && mv == [0, 0];
+                }
+                if p.rule == AvcRule::SkipZero {
+                    return false;
+                }
+                if matches!(kind, AvcMethod::SpatialDirect { col_zero: true, .. })
+                    && slots[i] == Some(0)
+                {
+                    return mv == [0; 2];
+                }
+                add(p.predictor, p.difference.unwrap_or_default().map(i32::from)) == mv
+            })
+        }
     }
 }
 
@@ -330,6 +377,79 @@ mod tests {
 
     use super::*;
     use crate::VideoDecoder;
+
+    #[test]
+    fn inferred_avc_vectors_require_the_matching_slots_rules_and_weights() {
+        use analyzer_core::prediction::{AvcPredictor, Weight};
+        let zero = Some(MotionVector {
+            dx: 0,
+            dy: 0,
+            ref_idx: 0,
+        });
+        let predictor = |rule| {
+            Some(AvcPredictor {
+                neighbors: [None; 3],
+                rule,
+                predictor: [0; 2],
+                difference: None,
+            })
+        };
+        let mut unit = PredictionUnit {
+            rect: rect(0, 0, 16, 16),
+            partition: "P Skip",
+            index: 0,
+            sub_index: None,
+            decision: Decision::Avc {
+                kind: AvcMethod::Skip { forced_zero: true },
+                lists: [predictor(AvcRule::SkipZero), None],
+            },
+            motion: [zero, None],
+            weighting: Weighting::Default,
+            collocated: Vec::new(),
+        };
+        assert!(consistent(&unit));
+        unit.motion[0].as_mut().unwrap().ref_idx = 1;
+        assert!(!consistent(&unit));
+        unit.motion = [zero, None];
+        unit.weighting = Weighting::Implicit([32, 32]);
+        assert!(!consistent(&unit));
+        let weights = Some(
+            [Weight {
+                weight: 1,
+                offset: 0,
+                log2_denom: 0,
+            }; 3],
+        );
+        unit.weighting = Weighting::Explicit([weights, None]);
+        assert!(consistent(&unit));
+        unit.weighting = Weighting::Explicit([weights, weights]);
+        assert!(!consistent(&unit));
+        unit.motion = [zero; 2];
+        unit.decision = Decision::Avc {
+            kind: AvcMethod::SpatialDirect {
+                zero_fallback: true,
+                col_zero: false,
+            },
+            lists: std::array::from_fn(|_| predictor(AvcRule::DirectZero)),
+        };
+        assert!(consistent(&unit));
+        unit.motion[1].as_mut().unwrap().ref_idx = 1;
+        assert!(!consistent(&unit));
+        unit.motion = [zero; 2];
+        unit.decision = Decision::Avc {
+            kind: AvcMethod::SpatialDirect {
+                zero_fallback: false,
+                col_zero: true,
+            },
+            lists: [predictor(AvcRule::Median), None],
+        };
+        assert!(!consistent(&unit));
+        unit.motion[1] = None;
+        unit.weighting = Weighting::Default;
+        assert!(consistent(&unit));
+        unit.motion[0].as_mut().unwrap().dx = 1;
+        assert!(!consistent(&unit));
+    }
 
     #[test]
     fn repeated_probes_replay_one_picture_and_recheck_the_preview() {

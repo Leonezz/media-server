@@ -112,9 +112,6 @@ pub struct SliceDecoder<'a, const R: bool> {
     coeffs: Vec<i32>,
     /// Stage-1 scratch for the inverse transform, reused across blocks.
     itx_tmp: Vec<i32>,
-    /// Bring-up traces (`RH265_DBG_CU` / `RH265_DBG_SUB`), read once per slice.
-    dbg_cu: bool,
-    dbg_sub: bool,
     /// Stage ablation for the ceiling probes (`codec-measurement`): parse
     /// everything, skip one pixel stage. Read once per slice so the hot loops
     /// see a plain bool, never an env lookup or an atomic.
@@ -337,8 +334,6 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
             cu_qp_offset_c: [0; 2],
             coeffs: vec![0; 32 * 32],
             itx_tmp: vec![0; 32 * 32],
-            dbg_cu: std::env::var_os("RH265_DBG_CU").is_some(),
-            dbg_sub: std::env::var_os("RH265_DBG_SUB").is_some(),
             ablate: inp.ablate,
             scratch: crate::hevc::trace::mcscratch::McScratch::new(),
             iref: rusty_h265::intra::RefSamples::new(),
@@ -440,14 +435,6 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
                     Some(&s) => s,
                     None => natural,
                 };
-                if self.dbg_sub {
-                    eprintln!(
-                        "sub poc={} next_rs={rs} idx={} entry_start={start} natural={natural} nsub={}",
-                        self.poc,
-                        self.substream_idx,
-                        self.substreams.len()
-                    );
-                }
                 self.cab.reinit_at(start);
             }
         }
@@ -739,7 +726,6 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
             // The coding block boundary is a transform block boundary.
             self.bs_edges(x0, y0, n, n, true, true, true);
             self.last_cu_qp = self.qp_y;
-            self.dbg_cu(x0, y0, n);
             return Ok(());
         }
         self.cu_intra = if self.sh.slice_type.is_intra() { true } else { self.cab.decode(CTX_PRED_MODE) == 1 };
@@ -803,26 +789,7 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
         // exactly once.
         self.bs_edges(x0, y0, n, n, true, true, true);
         self.last_cu_qp = self.qp_y;
-        self.dbg_cu(x0, y0, n);
         Ok(())
-    }
-
-    /// `RH265_DBG_CU=1`: one line per coding unit, in HM's `HM_DBG_CU` format.
-    fn dbg_cu(&self, x0: usize, y0: usize, n: usize) {
-        if !self.dbg_cu {
-            return;
-        }
-        let i = self.st.idx4(x0, y0);
-        let part = self.part_mode as u8;
-        if self.cu_intra {
-            eprintln!("cu poc={} x={x0} y={y0} w={n} intra qp={} part={part} mode={}", self.poc, self.qp_y, self.st.cell[i].intra_mode);
-        } else {
-            let m = self.st.motion[i];
-            eprintln!(
-                "cu poc={} x={x0} y={y0} w={n} inter qp={} part={part} mv0={},{} r0={} mv1={},{} r1={}",
-                self.poc, self.qp_y, m.mv[0][0], m.mv[0][1], m.ref_idx[0], m.mv[1][0], m.mv[1][1], m.ref_idx[1]
-            );
-        }
     }
 
     #[allow(clippy::unnecessary_wraps)] // one `Result` signature for every syntax step of the CTU decoder: its siblings can fail, and `?` composes them uniformly

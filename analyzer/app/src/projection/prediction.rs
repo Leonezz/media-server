@@ -126,6 +126,7 @@ fn avc_groups(groups: &mut Vec<DecisionGroup>, kind: AvcMethod, lists: &[Option<
             AvcRule::Median => ("Component median", None),
             AvcRule::NoNeighbors => ("No available neighbors", None),
             AvcRule::SkipZero => ("Skip zero test", None),
+            AvcRule::DirectZero => ("No neighboring reference", None),
         };
         let mut group = DecisionGroup::new(format!("L{list} · {label}"));
         let third = if p.neighbors[2]
@@ -151,7 +152,7 @@ fn avc_groups(groups: &mut Vec<DecisionGroup>, kind: AvcMethod, lists: &[Option<
             );
             group.row(name, text).selected = selected == Some(i);
         }
-        if p.rule != AvcRule::SkipZero {
+        if !matches!(p.rule, AvcRule::SkipZero | AvcRule::DirectZero) {
             group.row("MVP", vector(p.predictor));
         }
         if let Some(d) = p.difference {
@@ -320,7 +321,7 @@ fn weights(weighting: Weighting) -> Option<DecisionGroup> {
                     );
                 }
             }
-            Some(g)
+            (!g.rows.is_empty()).then_some(g)
         }
         Weighting::Implicit([w0, w1]) => {
             let mut g = DecisionGroup::new("Implicit bi-prediction weights");
