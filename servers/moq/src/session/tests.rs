@@ -616,7 +616,10 @@ async fn shared_playback_and_joining_fetch_reauthorize_the_active_subscription()
 #[tokio::test]
 async fn rejected_target_registration_cannot_cross_streams_or_be_deleted_elsewhere() {
     let mut session = Session::with_auth(
-        AdmissionService::authenticated(Arc::new(RequireNativeToken)),
+        AdmissionService::new(
+            Arc::new(RequireNativeToken),
+            std::sync::Arc::new(server_utils::auth::RequireIdentity),
+        ),
         vec![],
     )
     .await;
@@ -764,5 +767,113 @@ async fn fin_while_center_result_is_waiting_releases_the_unclaimed_publication()
     })
     .await
     .unwrap();
+    session.bindings.close().await;
+}
+
+#[tokio::test]
+async fn pipelined_alias_and_join_wait_for_their_parent() {
+    let mut session = Session::with_auth(
+        AdmissionService::new(Arc::new(RequireNativeToken), Arc::new(RequireNativeToken)),
+        vec![],
+    )
+    .await;
+    session
+        .request(authenticated(announce(0, "a"), register(1)))
+        .await;
+    let mut pending = super::binding::Admissions::default();
+    let mut joining = fetch(6, "a");
+    let Message::Fetch(req) = &mut joining else {
+        unreachable!()
+    };
+    req.mode = FetchMode::RelativeJoining {
+        joining_request_id: RequestId(2),
+        joining_start_offset: 0,
+    };
+    for message in [
+        authenticated(subscribe(2, "a", "video"), register(2)),
+        authenticated(subscribe(4, "a", "audio"), AuthToken::UseAlias { alias: 2 }),
+        authenticated(
+            joining,
+            AuthToken::UseValue {
+                token_type: 7,
+                token_value: Bytes::from_static(b"\xffPRIVATE"),
+            },
+        ),
+    ] {
+        let id = message.request_id();
+        let sid = StreamId::new(Side::Client, Dir::Bi, id.0 / 2 + 1);
+        session
+            .engine
+            .handle_bi_stream_data(sid, &message.encode_to_bytes().unwrap(), false);
+        for event in session.engine.poll().events {
+            pending.dispatch(
+                &mut session.bindings,
+                &mut session.engine,
+                Instant::now(),
+                event,
+            );
+        }
+    }
+    assert_eq!(pending.tasks.len(), 1);
+    while !pending.is_idle() {
+        let result = pending.next().await;
+        pending.complete(&mut session.bindings, &mut session.engine, result);
+    }
+    let mut replies = Vec::new();
+    for action in session.engine.poll().actions {
+        if let Action::WriteStream { bytes, .. } = action {
+            let msg = Message::decode_exact(bytes).unwrap();
+            assert!(
+                matches!(msg, Message::SubscribeOk(_) | Message::FetchOk(_)),
+                "{msg:?}"
+            );
+            replies.push(msg.request_id().0);
+        }
+    }
+    replies.sort();
+    assert_eq!(replies, [2, 4, 6]);
+    session.bindings.close().await;
+}
+
+#[tokio::test]
+async fn fin_during_bind_does_not_install_registered_alias() {
+    let mut session = Session::with_auth(
+        AdmissionService::new(Arc::new(RequireNativeToken), Arc::new(RequireNativeToken)),
+        vec![],
+    )
+    .await;
+    let mut pending = super::binding::Admissions::default();
+    let sid = StreamId::new(Side::Client, Dir::Bi, 1);
+    let message = authenticated(announce(0, "a"), register(3));
+    session
+        .engine
+        .handle_bi_stream_data(sid, &message.encode_to_bytes().unwrap(), false);
+    for event in session.engine.poll().events {
+        pending.dispatch(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            event,
+        );
+    }
+    let result = pending.next().await;
+    pending.complete(&mut session.bindings, &mut session.engine, result);
+    let ready = pending.next().await;
+    session.engine.handle_bi_stream_data(sid, &[], true);
+    for event in session.engine.poll().events {
+        pending.dispatch(
+            &mut session.bindings,
+            &mut session.engine,
+            Instant::now(),
+            event,
+        );
+    }
+    pending.complete(&mut session.bindings, &mut session.engine, ready);
+    rejected(
+        &mut session,
+        authenticated(announce(2, "a"), AuthToken::UseAlias { alias: 3 }),
+        RequestErrorCode::UnknownAuthTokenAlias,
+    )
+    .await;
     session.bindings.close().await;
 }

@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use moq_adapter::egress::{
-    MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject,
+    MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
 };
 use moq_formats::{
     primitives::{Location, RequestId, TrackAlias},
@@ -25,7 +25,7 @@ use crate::obs::{MoqSessionObs, MoqTrackSnapshot};
 struct SubscriberTrack {
     request_id: RequestId,
     kind: MoqStandardTrackKind,
-    filter: SubscriptionFilter,
+    range: SubscriptionRange,
     alias: TrackAlias,
     order: GroupOrder,
     groups: u64,
@@ -34,29 +34,15 @@ struct SubscriberTrack {
 }
 
 impl SubscriberTrack {
-    fn permits(&self, first: Location, last: Location) -> bool {
-        first <= last
-            && match self.filter {
-                SubscriptionFilter::AbsoluteStart { start } => first >= start,
-                SubscriptionFilter::AbsoluteRange { start, end_group } => {
-                    first >= start && last.group <= end_group
-                }
-                SubscriptionFilter::LatestObject | SubscriptionFilter::NextGroupStart => true,
-            }
-    }
-
-    fn send(&mut self, moqt: &mut MoqtSessionEngine, obj: &PackagedMoqObject) {
-        let location = Location {
-            group: obj.group_id,
-            object: obj.object_id,
-        };
-        if !self.permits(location, location) {
-            return;
+    fn send(&mut self, moqt: &mut MoqtSessionEngine, obj: &PackagedMoqObject) -> bool {
+        if !self.range.includes(obj) {
+            return false;
         }
         self.groups += u64::from(obj.object_id.0 == 0);
         self.objects += 1;
         self.bytes += obj.payload.len() as u64;
         moqt.send_subgroup_object(self.alias, obj, self.order);
+        true
     }
 }
 
@@ -99,16 +85,14 @@ impl Egress {
         let mut track = SubscriberTrack {
             request_id: request.request_id,
             kind,
-            filter: request.filter(),
+            range: SubscriptionRange::new(request.filter(), self.packager.largest_location(kind)),
             alias,
             order: request.group_order(),
             groups: 0,
             objects: 0,
             bytes: 0,
         };
-        if kind == MoqStandardTrackKind::Catalog
-            || request.filter() != SubscriptionFilter::NextGroupStart
-        {
+        if request.filter() != SubscriptionFilter::NextGroupStart {
             for object in self.packager.latest_cached_group(kind) {
                 track.send(moqt, &object);
             }
@@ -135,7 +119,7 @@ impl Egress {
             && self
                 .tracks
                 .iter()
-                .any(|t| t.request_id == id && t.permits(first, last))
+                .any(|t| t.request_id == id && t.range.permits(first, last))
     }
 
     pub(super) fn joining_range(
@@ -238,8 +222,7 @@ impl Egress {
                 MoqEgressEvent::Object(obj) => {
                     let mut bytes = 0;
                     for sub in &mut self.tracks {
-                        if sub.kind == obj.track {
-                            sub.send(moqt, &obj);
+                        if sub.kind == obj.track && sub.send(moqt, &obj) {
                             bytes += obj.payload.len();
                         }
                     }

@@ -101,7 +101,7 @@ impl SessionBindings {
     ) {
         let mut queue = Admissions::default();
         queue.dispatch(self, moqt, now, event);
-        while !queue.tasks.is_empty() || !queue.waiting.is_empty() {
+        while !queue.is_idle() {
             let result = queue.next().await;
             queue.complete(self, moqt, result);
         }

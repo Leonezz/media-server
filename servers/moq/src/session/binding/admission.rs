@@ -6,7 +6,7 @@ use moq_formats::{
     transport::{
         error_codes::RequestErrorCode,
         messages::FetchMode,
-        params::{MessageParameter, SubscriptionFilter},
+        params::{AuthToken, MessageParameter, SubscriptionFilter},
     },
 };
 use moq_proto::moqt_engine::{MoqtSessionEngine, MoqtSessionEvent, TokenScope};
@@ -93,15 +93,61 @@ pub(in crate::session) type Completed = (
     Option<RequestResult<Prepared>>,
 );
 
+// Preserve arrival order only across dependent requests. Independent tracks
+// can authorize concurrently while a parent or token registration is pending.
+struct AdmissionSlot {
+    id: RequestId,
+    alias: Option<u64>,
+    parent: Option<RequestId>,
+    event: Option<MoqtSessionEvent>,
+}
+
+impl AdmissionSlot {
+    fn new(id: RequestId, event: MoqtSessionEvent) -> Self {
+        let alias = request(&event).unwrap().1.iter().find_map(|p| match p {
+            MessageParameter::AuthorizationToken(
+                AuthToken::UseAlias { alias }
+                | AuthToken::Delete { alias }
+                | AuthToken::Register { alias, .. },
+            ) => Some(*alias),
+            _ => None,
+        });
+        let parent = match &event {
+            MoqtSessionEvent::FetchRequested { request, .. } => match &request.mode {
+                FetchMode::AbsoluteJoining {
+                    joining_request_id, ..
+                }
+                | FetchMode::RelativeJoining {
+                    joining_request_id, ..
+                } => Some(*joining_request_id),
+                _ => None,
+            },
+            _ => None,
+        };
+        Self {
+            id,
+            alias,
+            parent,
+            event: Some(event),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::session) struct Admissions {
     pub(in crate::session) tasks: tokio::task::JoinSet<Completed>,
     live: std::collections::HashMap<RequestId, tokio::task::AbortHandle>,
     preparing: Option<RequestId>,
-    pub(super) waiting: std::collections::VecDeque<Completed>,
+    order: std::collections::VecDeque<AdmissionSlot>,
+    waiting: std::collections::VecDeque<Completed>,
 }
 
 impl Admissions {
+    #[cfg(test)]
+    pub(in crate::session) fn is_idle(&self) -> bool {
+        self.tasks.is_empty() && self.waiting.is_empty() && self.order.is_empty()
+    }
+
     pub(in crate::session) async fn next(&mut self) -> Result<Completed, tokio::task::JoinError> {
         if self.preparing.is_none()
             && let Some(item) = self.waiting.pop_front()
@@ -131,10 +177,16 @@ impl Admissions {
                     self.preparing = None;
                 }
             }
+            let cancelled = matches!(event, MoqtSessionEvent::RequestCancelled { .. });
             bindings.notification(moqt, now, event);
+            if cancelled {
+                self.start_ready(bindings, moqt);
+            }
             return;
         };
-        if self.tasks.len() + self.waiting.len() >= MAX_ADMISSIONS {
+        if self.order.len() >= MAX_ADMISSIONS
+            || self.tasks.len() + self.waiting.len() >= MAX_ADMISSIONS
+        {
             moqt.reject_request(
                 id,
                 RequestErrorCode::InternalError,
@@ -142,27 +194,63 @@ impl Admissions {
             );
             return;
         }
-        let work = match bindings.prepare(moqt, event) {
-            Ok(work) => work,
-            Err((code, reason)) => {
-                moqt.reject_request(id, code, reason);
-                return;
+        self.order.push_back(AdmissionSlot::new(id, event));
+        self.start_ready(bindings, moqt);
+    }
+
+    fn start_ready(&mut self, bindings: &mut SessionBindings, moqt: &mut MoqtSessionEngine) {
+        for mut slot in std::mem::take(&mut self.order) {
+            let id = slot.id;
+            if !moqt.peer_request_active(id) {
+                continue;
             }
-        };
-        let auth = bindings.auth.clone();
-        let task = self.tasks.spawn(async move {
-            let result =
-                tokio::time::timeout(std::time::Duration::from_secs(5), work.evaluate(&auth))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err((RequestErrorCode::InternalError, "admission timeout".into()))
-                    });
-            (id, work, result, None)
-        });
-        self.live.insert(id, task);
+            if slot.event.is_none() {
+                if self.live.contains_key(&id) {
+                    self.order.push_back(slot);
+                }
+                continue;
+            }
+            if self.order.iter().any(|old| {
+                slot.parent == Some(old.id) || (slot.alias.is_some() && old.alias == slot.alias)
+            }) {
+                self.order.push_back(slot);
+                continue;
+            }
+            let event = slot.event.take().unwrap();
+            let work = match bindings.prepare(moqt, event) {
+                Ok(work) => work,
+                Err((code, reason)) => {
+                    moqt.reject_request(id, code, reason);
+                    continue;
+                }
+            };
+            let auth = bindings.auth.clone();
+            let task = self.tasks.spawn(async move {
+                let result =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), work.evaluate(&auth))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err((RequestErrorCode::InternalError, "admission timeout".into()))
+                        });
+                (id, work, result, None)
+            });
+            self.live.insert(id, task);
+
+            self.order.push_back(slot);
+        }
     }
 
     pub(in crate::session) fn complete(
+        &mut self,
+        bindings: &mut SessionBindings,
+        moqt: &mut MoqtSessionEngine,
+        result: Result<Completed, tokio::task::JoinError>,
+    ) {
+        self.finish(bindings, moqt, result);
+        self.start_ready(bindings, moqt);
+    }
+
+    fn finish(
         &mut self,
         bindings: &mut SessionBindings,
         moqt: &mut MoqtSessionEngine,
@@ -469,9 +557,9 @@ impl SessionBindings {
         if let MoqtSessionEvent::SubscribeRequested { request, .. } = event {
             standard_track(&request.track.name)?;
         }
-        // A token alias belongs to the authenticated scope. It remains valid
-        // even if the requested publication does not yet exist.
-        if first && !delete {
+        // A completed authorization may outlive a missing publication. Defer
+        // installation across the async bind so a cancellation leaves no alias.
+        if !delete && (!first || !self.needs_binding(work)) {
             moqt.resolve_authorization(scope.clone(), params)
                 .map_err(invalid_token)?;
         }

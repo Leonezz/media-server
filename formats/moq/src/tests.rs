@@ -522,3 +522,43 @@ fn test_webcodecs_codec_concrete_rfc6381_parsing_and_display() {
         WebCodecsCodec::Custom(_)
     ));
 }
+
+#[test]
+fn object_lengths_are_bounded_before_waiting_or_reserving() {
+    let huge = QuicVarInt::new(QUIC_VARINT_MAX)
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+    let limit = QuicVarInt::new(wire_codec::DEFAULT_MAX_WIRE_FRAME_LEN as u64)
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+    for fetch in [false, true] {
+        let header: &[u8] = if fetch { &[0, 0, 0, 0] } else { &[0] };
+        let decode = |buf: &mut BytesMut| {
+            if fetch {
+                FetchObjectRecord::try_decode(buf).map(|r| r.is_some())
+            } else {
+                SubgroupObjectRecord::try_decode(true, buf).map(|r| r.is_some())
+            }
+        };
+        for length in [&huge, &limit] {
+            for properties in [true, false] {
+                let mut buf = BytesMut::from(header);
+                if !properties {
+                    buf.extend_from_slice(&[0]);
+                }
+                buf.extend_from_slice(length);
+                let before = buf.clone();
+                assert!(decode(&mut buf).is_err());
+                assert_eq!(buf, before);
+            }
+        }
+        let mut buf = BytesMut::from(header);
+        buf.extend_from_slice(&[0]);
+        buf.extend_from_slice(&QuicVarInt::new(65536).unwrap().encode_to_bytes().unwrap());
+        let capacity = buf.capacity();
+        assert!(!decode(&mut buf).unwrap());
+        assert_eq!(buf.capacity(), capacity);
+    }
+}

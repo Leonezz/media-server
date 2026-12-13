@@ -202,13 +202,15 @@ impl Rotation {
                     next.sha256_hex.clone(),
                 ]));
                 self.pending = Some(next);
-                Ok(HASH_PROPAGATION.min(remaining))
+                // Leave headroom for wakeup and scheduling delays even when
+                // recovery begins less than one propagation window from expiry.
+                Ok(HASH_PROPAGATION.min(remaining / 2))
             }
             Err(error) => {
                 self.failures = self.failures.saturating_add(1);
                 let retry = Duration::from_secs(30 << self.failures.min(6));
                 tracing::warn!(%error,?retry,"MoQ certificate preparation failed");
-                Ok(retry.min(remaining))
+                Ok(retry.min(remaining / 2))
             }
         }
     }
@@ -409,7 +411,9 @@ fn rotation_publishes_before_switch_and_expires_closed() {
         sha256_hex: original.sha256_hex.clone(),
     }));
     let mut rotation = Rotation::default();
-    assert_eq!(rotation.maintain(&resolver, now).unwrap(), HASH_PROPAGATION);
+    let delay = rotation.maintain(&resolver, now).unwrap();
+    assert_eq!(delay, (HASH_PROPAGATION + Duration::from_secs(1)) / 2);
+    assert!(now + delay < expires);
     let both = pins.current_sha256_hashes();
     assert_eq!(both.len(), 2);
     assert_ne!(both[0], both[1]);
@@ -421,9 +425,7 @@ fn rotation_publishes_before_switch_and_expires_closed() {
             .remaining(serving.valid_from - Duration::from_secs(1))
             .is_err()
     );
-    rotation
-        .maintain(&resolver, now + HASH_PROPAGATION)
-        .unwrap();
+    rotation.maintain(&resolver, now + delay).unwrap();
     assert_eq!(resolver.active.load().sha256_hex, both[1]);
     assert_eq!(pins.current_sha256_hashes(), [both[1].clone()]);
 }

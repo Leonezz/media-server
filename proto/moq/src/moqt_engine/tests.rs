@@ -457,3 +457,50 @@ fn setup_timeout_overflow_fails_before_initializing_the_engine() {
     ));
     assert_eq!(DEFAULT_PENDING_VIDEO_GROUPS.get(), 2);
 }
+
+#[test]
+fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
+    let (mut client, mut server) = pair();
+    let id = client
+        .send_publish_namespace(track().namespace, vec![])
+        .unwrap();
+    let sid = open(&mut client, &mut server, id);
+    server.handle_stream_reset(sid);
+    server.handle_stream_reset(sid);
+    assert!(!server.peer_request_active(id));
+    assert!(
+        matches!(server.poll().events.as_slice(), [MoqtSessionEvent::RequestCancelled { request_id }] if *request_id == id)
+    );
+    let uni = StreamId::new(Side::Client, Dir::Uni, 0);
+    server.handle_uni_stream_data(uni, &[0x40], false);
+    assert!(server.inbound_uni.contains_key(&uni));
+    server.handle_stream_reset(uni);
+    assert!(!server.inbound_uni.contains_key(&uni));
+    assert!(server.poll().events.is_empty());
+}
+
+#[test]
+fn stop_retires_a_subgroup_even_before_its_fin() {
+    let (_, mut server) = pair();
+    let obj = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(1),
+        object_id: ObjectId(0),
+        publisher_priority: Default::default(),
+        properties: vec![],
+        payload: Bytes::from_static(b"sample"),
+        is_keyframe: true,
+    };
+    server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending);
+    let MoqtTransportAction::OpenUniDataStream { context, .. } =
+        server.poll().actions.pop().unwrap()
+    else {
+        panic!()
+    };
+    let sid = StreamId::new(Side::Server, Dir::Uni, 0);
+    server.register_opened_uni_stream(&context, sid);
+    server.notify_stream_stopped(sid);
+    assert!(server.uni_stream_to_subgroup.is_empty());
+    assert!(server.outbound_subgroups.is_empty());
+    assert!(server.active_video_group_order.is_empty());
+}

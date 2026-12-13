@@ -203,13 +203,14 @@ mod tests {
             })
             .unwrap();
         let mut endings = vec![];
-        for _ in 0..3 {
+        for index in 0..3 {
             for event in egress.push_frame(&test_avc_keyframe()).unwrap() {
                 if let MoqEgressEvent::GroupEnded {
                     track: MoqStandardTrackKind::Audio,
                     group_id,
                 } = event
                 {
+                    assert_eq!(index, 0);
                     endings.push(group_id.0);
                 }
             }
@@ -234,6 +235,90 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0, 49), (1, 0), (2, 0)]
         );
+    }
+
+    #[test]
+    fn conflicting_parameter_sets_do_not_install_an_unannounced_codec() {
+        let mut engine = MoqEgressEngine::default();
+        let mut bad = make_test_video_config();
+        let VideoConfig::H264(cfg) = &mut bad else {
+            unreachable!()
+        };
+        cfg.sps.as_mut().unwrap().seq_parameter_set_id += 1;
+        assert!(
+            engine
+                .push_frame(&MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    layer_id: None,
+                    config: Box::new(bad),
+                })
+                .is_err()
+        );
+        assert!(engine.latest_catalog_object().is_none());
+        assert!(engine.push_frame(&test_avc_keyframe()).is_err());
+    }
+
+    #[test]
+    fn early_avc1_waits_for_length_width_and_rate_updates_keep_audio() {
+        let mut ingest = MoqIngestEngine::new();
+        let (audio, _) = crate::codec_bridge::build_audio_msf_track(
+            &AudioConfig::Opus(OpusConfig::default()),
+            Some(64000),
+        )
+        .unwrap();
+        let (video, _) = crate::codec_bridge::build_video_msf_track(
+            &make_test_video_config(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut payload = (TEST_IDR_NALU.len() as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(TEST_IDR_NALU);
+        let early = ingest
+            .on_media_object(
+                "video",
+                GroupId(0),
+                ObjectId(0),
+                &[
+                    LocProperty::Timestamp(200),
+                    LocProperty::CodecString(video.codec.clone().unwrap()),
+                ],
+                Bytes::from(payload),
+            )
+            .unwrap();
+        assert!(early.is_empty());
+        assert!(ingest.declared_media_track_names().is_empty());
+        let mut snap = MsfCatalog {
+            tracks: vec![audio, video],
+            ..Default::default()
+        };
+        let changes = ingest
+            .on_catalog_object(
+                &MsfCatalogDocument::Snapshot(snap.clone())
+                    .to_json_vec()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|item| matches!(item.frame, MediaFrame::Video { .. }))
+        );
+        snap.tracks[1].bitrate = Some(2500000);
+        snap.tracks[1].framerate = Some(25.0);
+        let changed = ingest
+            .on_catalog_object(&MsfCatalogDocument::Snapshot(snap).to_json_vec().unwrap())
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        let MediaFrame::Metadata { metadata, .. } = &changed[0].frame else {
+            panic!()
+        };
+        assert_eq!(metadata.audio_codec, Some(AudioCodecCommon::OPUS));
+        assert_eq!(metadata.audio_data_rate, Some(64.0));
+        assert_eq!(metadata.video_data_rate, Some(2500.0));
+        assert_eq!(metadata.frame_rate, Some(25.0));
     }
 
     #[test]

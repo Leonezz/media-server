@@ -183,6 +183,11 @@ impl MoqSessionTask {
             }
         }
 
+        // Local lifecycle exits (grant expiry, publication end, server shutdown)
+        // must emit CONNECTION_CLOSE before dropping the endpoint's session.
+        let now = Instant::now();
+        self.driver.close(now, 0, close_reason);
+        self.flush_udp_transmits(now, &mut tx_buf).await;
         self.cleanup(close_reason).await;
     }
 

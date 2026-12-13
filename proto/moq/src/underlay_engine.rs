@@ -305,6 +305,17 @@ impl UnderlayFramingEngine {
         poll
     }
 
+    /// Release all framing state without interpreting a reset as a successful FIN.
+    /// A reset on an HTTP/3 control or WebTransport CONNECT stream is fatal.
+    pub(crate) fn reset_stream(&mut self, id: StreamId) -> bool {
+        self.ignored_uni_streams.remove(&id);
+        self.active_app_bi.remove(&id);
+        self.active_app_uni.remove(&id);
+        self.pending_bi.remove(&id);
+        self.pending_uni.remove(&id);
+        self.peer_h3_control_stream == Some(id) || self.wt_connect_stream == Some(id)
+    }
+
     /// Feed incoming stream chunk `(stream_id, data, fin)` from `quinn_proto::Connection`.
     pub fn handle_stream_data(
         &mut self,

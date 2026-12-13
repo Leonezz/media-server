@@ -80,6 +80,25 @@ const STREAM_READ_BYTES: usize = 64 * 1024;
 const STREAM_READ_CHUNKS: usize = 32;
 const EVENTS_PER_TURN: usize = 128;
 
+// Include blocked opens, FINs awaiting acknowledgement, and chunks queued
+// behind QUIC flow control. Bound tiny writes independently of their payloads.
+const MAX_PENDING_STREAMS: usize = 1024;
+const MAX_PENDING_CHUNKS: usize = 16384;
+
+fn within_send_budget(streams: usize, chunks: impl Iterator<Item = usize>) -> bool {
+    let mut remaining = crate::moqt_engine::MAX_QUEUED_STREAM_BYTES;
+    if streams > MAX_PENDING_STREAMS {
+        return false;
+    }
+    for (index, bytes) in chunks.enumerate() {
+        if index >= MAX_PENDING_CHUNKS || bytes > remaining {
+            return false;
+        }
+        remaining -= bytes;
+    }
+    true
+}
+
 #[derive(Default)]
 struct ReadQueue {
     ids: HashSet<StreamId>,
@@ -326,9 +345,10 @@ impl QuicMoqConnectionDriver {
                         Dir::Bi => self.try_open_queued_bi_streams(),
                         Dir::Uni => self.try_open_queued_uni_streams(),
                     },
-                    StreamEvent::Finished { id } | StreamEvent::Stopped { id, .. } => {
+                    StreamEvent::Finished { id } => {
                         self.in_flight_fin_streams.remove(&id);
                     }
+                    StreamEvent::Stopped { id, .. } => self.stop_outbound(id),
                 },
                 Event::DatagramReceived => self.reads.datagrams = true,
                 Event::DatagramsUnblocked => {}
@@ -379,6 +399,13 @@ impl QuicMoqConnectionDriver {
         // 3. A later read in this drive may cancel an earlier request. Deliver
         // application events only after all chunks (including FIN) are processed.
         self.pump_moqt_actions(now);
+        if !self.closed && !self.within_send_budget() {
+            self.close(
+                now,
+                SessionErrorCode::InternalError.to_code(),
+                "QUIC send queue full",
+            );
+        }
         if let Some(moqt) = &mut self.moqt {
             out.moqt_events = moqt.drain_events();
             if self.record_wire_traces {
@@ -456,6 +483,7 @@ impl QuicMoqConnectionDriver {
     }
 
     fn drain_readable_stream(&mut self, now: Instant, sid: StreamId) {
+        let mut reset = false;
         let mut chunks_collected: Vec<(Bytes, bool)> = Vec::new();
         {
             let mut recv = self.conn.recv_stream(sid);
@@ -467,7 +495,15 @@ impl QuicMoqConnectionDriver {
                             remaining -= chunk.bytes.len();
                             chunks_collected.push((chunk.bytes, false));
                             if remaining == 0 || index + 1 == STREAM_READ_CHUNKS {
-                                self.reads.insert(sid);
+                                // Probe FIN at the budget boundary without consuming any
+                                // of the next turn's data. Quinn returns an empty chunk if
+                                // more bytes are already buffered.
+                                match chunks.next(0) {
+                                    Ok(None) => chunks_collected.push((Bytes::new(), true)),
+                                    Ok(Some(_)) => self.reads.insert(sid),
+                                    Err(ReadError::Reset(_)) => reset = true,
+                                    Err(ReadError::Blocked) => {}
+                                }
                                 break;
                             }
                         }
@@ -475,13 +511,34 @@ impl QuicMoqConnectionDriver {
                             chunks_collected.push((Bytes::new(), true));
                             break;
                         }
-                        Err(ReadError::Blocked | ReadError::Reset(_)) => break,
+                        Err(ReadError::Blocked) => break,
+                        Err(ReadError::Reset(_)) => {
+                            reset = true;
+                            break;
+                        }
                     }
                 }
                 let _ = chunks.finalize();
             }
         }
 
+        if reset {
+            if self
+                .underlay
+                .as_mut()
+                .is_some_and(|ul| ul.reset_stream(sid))
+            {
+                self.close(
+                    now,
+                    SessionErrorCode::ProtocolViolation.to_code(),
+                    "critical stream reset",
+                );
+            } else if let Some(moqt) = &mut self.moqt {
+                moqt.handle_stream_reset(sid);
+                self.pump_moqt_actions(now);
+            }
+            return;
+        }
         for (bytes, fin) in chunks_collected {
             if self.closed {
                 break;
@@ -710,6 +767,25 @@ impl QuicMoqConnectionDriver {
         }
     }
 
+    fn within_send_budget(&self) -> bool {
+        let streams = self.send_buffers.len()
+            + self.in_flight_fin_streams.len()
+            + self.pending_bi_opens.len()
+            + self.pending_uni_opens.len();
+        let chunks = self
+            .send_buffers
+            .values()
+            .flat_map(|buf| buf.chunks.iter().map(Bytes::len))
+            .chain(self.pending_bi_opens.iter().map(|p| p.initial_bytes.len()))
+            .chain(self.pending_uni_opens.iter().map(|p| p.initial_bytes.len()))
+            .chain(
+                self.moqt
+                    .iter()
+                    .flat_map(MoqtSessionEngine::pending_subgroup_bytes),
+            );
+        within_send_budget(streams, chunks)
+    }
+
     fn try_open_queued_bi_streams(&mut self) {
         if let Some(wt_req) = self.pending_client_wt_connect_bi.take() {
             if let Some(sid) = self.conn.streams().open(Dir::Bi) {
@@ -787,10 +863,18 @@ impl QuicMoqConnectionDriver {
             }
             full.extend_from_slice(&item.initial_bytes);
 
-            self.enqueue_stream_write(sid, full.freeze(), item.fin);
             if let Some(moqt) = &mut self.moqt {
                 moqt.register_opened_uni_stream(&item.context, sid);
             }
+            self.enqueue_stream_write(sid, full.freeze(), item.fin);
+        }
+    }
+
+    fn stop_outbound(&mut self, sid: StreamId) {
+        self.in_flight_fin_streams.remove(&sid);
+        self.send_buffers.remove(&sid);
+        if let Some(moqt) = &mut self.moqt {
+            moqt.notify_stream_stopped(sid);
         }
     }
 
@@ -819,10 +903,7 @@ impl QuicMoqConnectionDriver {
                     return;
                 }
                 Err(WriteError::Stopped(_) | WriteError::ClosedStream) => {
-                    self.send_buffers.remove(&sid);
-                    if let Some(moqt) = &mut self.moqt {
-                        moqt.notify_uni_stream_flushed(sid);
-                    }
+                    self.stop_outbound(sid);
                     return;
                 }
             }
@@ -838,11 +919,7 @@ impl QuicMoqConnectionDriver {
                     }
                 }
                 Err(FinishError::ClosedStream | FinishError::Stopped(_)) => {
-                    self.in_flight_fin_streams.remove(&sid);
-                    self.send_buffers.remove(&sid);
-                    if let Some(moqt) = &mut self.moqt {
-                        moqt.notify_uni_stream_flushed(sid);
-                    }
+                    self.stop_outbound(sid);
                 }
             }
         } else if buf.is_empty_and_no_fin() {
@@ -868,6 +945,24 @@ fn connection_error_label(err: &ConnectionError) -> String {
 mod read_tests {
     use super::*;
     use quinn_proto::Side;
+
+    #[test]
+    fn blocked_streams_are_limited_by_bytes_and_count() {
+        let max = crate::moqt_engine::MAX_QUEUED_STREAM_BYTES;
+        assert!(within_send_budget(
+            MAX_PENDING_STREAMS,
+            [max - 1, 1].into_iter()
+        ));
+        assert!(!within_send_budget(2, [max, 1].into_iter()));
+        assert!(!within_send_budget(
+            MAX_PENDING_STREAMS + 1,
+            std::iter::empty()
+        ));
+        assert!(!within_send_budget(
+            1,
+            std::iter::repeat_n(1, MAX_PENDING_CHUNKS + 1)
+        ));
+    }
 
     #[test]
     fn a_busy_stream_rotates_and_control_cannot_starve_media() {

@@ -705,9 +705,12 @@ impl Authenticator for StaticMoqAuth {
 
 #[tokio::test]
 async fn test_moq_standalone_fetch_and_binary_token_auth() {
-    let auth_mw = AdmissionService::authenticated(Arc::new(StaticMoqAuth {
-        expected_token: b"\xffmoq-secret-2026",
-    }));
+    let auth_mw = AdmissionService::new(
+        Arc::new(StaticMoqAuth {
+            expected_token: b"\xffmoq-secret-2026",
+        }),
+        std::sync::Arc::new(server_utils::auth::RequireIdentity),
+    );
     let env = TestMoqEnv::start(Some(auth_mw)).await;
 
     let raw_url = env.raw_quic_url("live", "auth_fetch_stream");

@@ -40,6 +40,7 @@ pub type ParsedHevcObjectPayload = (Vec<HevcNalUnit>, Option<(Vec<u8>, VideoConf
 
 /// Serialize an [`AvcDecoderConfigurationRecord`] into raw bytes and compute its `avc1.PPCCLL` codec identifier.
 pub fn encode_h264_config(cfg: &H264VideoConfig) -> MoqAdapterResult<EncodedH264CatalogConfig> {
+    cfg.validate_parameter_sets()?;
     let mut record = if let Some(rec) = &cfg.avc_decoder_configuration_record {
         rec.clone()
     } else if let (Some(sps), Some(pps)) = (&cfg.sps, &cfg.pps) {
@@ -117,6 +118,7 @@ pub fn build_video_msf_track(
             Ok((track, Some(Bytes::from(raw_avcc))))
         }
         VideoConfig::Hevc(hevc) => {
+            hevc.validate_parameter_sets()?;
             let mut hvcc = hevc.to_or_get_hvcc().ok_or_else(|| {
                 MoqAdapterError::UnsupportedCodec(
                     "HevcVideoConfig lacks both HevcDecoderConfigurationRecord and SPS".to_owned(),
@@ -127,7 +129,8 @@ pub fn build_video_msf_track(
             let sps_dims = hevc
                 .sps
                 .as_ref()
-                .map(|s| (s.cropped_width(), s.cropped_height()));
+                .map(|s| (s.cropped_width(), s.cropped_height()))
+                .or_else(|| VideoConfig::from(hvcc.clone()).dimensions());
             let track = MsfTrack {
                 namespace: None,
                 name: FullTrackName::VIDEO_TRACK_NAME.to_owned(),
@@ -312,7 +315,7 @@ pub fn decode_video_config_from_track(track: &MsfTrack) -> MoqAdapterResult<Opti
                 return Ok(None);
             };
             let hvcc = HevcDecoderConfigurationRecord::decode_exact(&raw[..])?;
-            Ok(Some(VideoConfig::from(hvcc)))
+            validated_config(VideoConfig::from(hvcc)).map(Some)
         }
         Some(WebCodecsCodec::Av01(params)) => {
             let mut av1_cfg = match track.decoded_init_data()? {
@@ -368,7 +371,7 @@ pub fn decode_inline_loc_video_config(
     match codec {
         WebCodecsCodec::Hvc1(_) | WebCodecsCodec::Hev1(_) => {
             let hvcc = HevcDecoderConfigurationRecord::decode_exact(raw)?;
-            Ok(VideoConfig::from(hvcc))
+            validated_config(VideoConfig::from(hvcc))
         }
         WebCodecsCodec::Av01(_) => {
             let av1c = Av1CodecConfigurationRecord::decode_exact(raw)?;
@@ -388,7 +391,12 @@ pub fn decode_inline_loc_video_config(
 
 pub fn decode_avcc_video_config(raw: &[u8]) -> MoqAdapterResult<VideoConfig> {
     let record = AvcDecoderConfigurationRecord::decode_exact(raw)?;
-    Ok(VideoConfig::from(record))
+    validated_config(VideoConfig::from(record))
+}
+
+fn validated_config(config: VideoConfig) -> MoqAdapterResult<VideoConfig> {
+    config.validate_parameter_sets()?;
+    Ok(config)
 }
 
 /// Decode an [`AudioConfig`] and [`AudioFormat`] from an [`MsfTrack`] descriptor.

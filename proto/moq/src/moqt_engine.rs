@@ -229,6 +229,7 @@ struct ActiveOutboundSubgroup {
     next_expected_obj_id: ObjectId,
 }
 
+pub(crate) const MAX_QUEUED_STREAM_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_PENDING_VIDEO_GROUPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 #[derive(Debug, Clone)]

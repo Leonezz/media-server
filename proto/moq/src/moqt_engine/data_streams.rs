@@ -21,6 +21,36 @@ use super::{
 };
 
 impl MoqtSessionEngine {
+    pub(crate) fn pending_subgroup_bytes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.outbound_subgroups
+            .values()
+            .filter(|sub| sub.stream_id.is_none())
+            .map(|sub| sub.pending_buf.len())
+    }
+
+    pub(crate) fn handle_stream_reset(&mut self, id: StreamId) {
+        if self.control_stream == Some(id) {
+            self.fail_session(
+                SessionErrorCode::ProtocolViolation,
+                "MOQT control stream reset",
+            );
+        } else if id.dir() == quinn_proto::Dir::Bi {
+            self.cancel_peer_stream(id);
+            self.reset_local_stream(id);
+        } else if let Some(state) = self.inbound_uni.remove(&id)
+            && let Some(UniStreamHeader::Fetch(header)) = state.header
+            && self.inbound_fetches.contains_key(&header.request_id)
+        {
+            self.reject_reset_request(header.request_id);
+        }
+    }
+
+    pub(crate) fn notify_stream_stopped(&mut self, id: StreamId) {
+        if let Some(key) = self.uni_stream_to_subgroup.get(&id).copied() {
+            self.remove_outbound_subgroup(&key);
+        }
+    }
+
     /// Bind a newly allocated QUIC unidirectional stream requested via `OpenUniDataStream`.
     pub fn register_opened_uni_stream(
         &mut self,
@@ -141,6 +171,11 @@ impl MoqtSessionEngine {
                     } else if state.buf.len() <= 256 * 1024 {
                         // Hold out-of-order subgroup data until SUBSCRIBE_OK / PUBLISH registers `track_alias`.
                         waiting_for_alias = true;
+                    } else {
+                        protocol_err = Some((
+                            SessionErrorCode::ProtocolViolation,
+                            "unresolved track alias buffer full".into(),
+                        ));
                     }
                 }
                 UniStreamHeader::Fetch(fetch_hdr)
@@ -359,6 +394,10 @@ impl MoqtSessionEngine {
                 bytes: obj_buf.freeze(),
                 fin: false,
             });
+        } else if sub.pending_buf.len().saturating_add(obj_buf.len())
+            > super::MAX_QUEUED_STREAM_BYTES
+        {
+            self.fail_session(SessionErrorCode::InternalError, "subgroup queue full");
         } else {
             sub.pending_buf.extend_from_slice(&obj_buf);
         }

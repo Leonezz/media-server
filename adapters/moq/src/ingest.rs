@@ -186,12 +186,7 @@ impl MoqIngestEngine {
                             "wrong codec on video track {name}"
                         )));
                     }
-                    meta.width = track.width;
-                    meta.height = track.height;
-                    meta.frame_rate = track.framerate;
-                    meta.video_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
                     decode_video_config_from_track(track)?.map(|cfg| {
-                        meta.video_codec = Some((&cfg).into());
                         binding.progress.nalu_width = cfg.nalu_length_size();
                         MediaFrame::VideoConfig {
                             timestamp_nano: 0,
@@ -204,11 +199,6 @@ impl MoqIngestEngine {
                     let (afmt, acfg) = decode_audio_config_from_track(track)?.ok_or_else(|| {
                         MoqAdapterError::Catalog(format!("missing audio config on {name}"))
                     })?;
-                    meta.audio_codec = Some((&acfg).into());
-                    meta.audio_sample_rate = Some(afmt.sample_rate.as_hz());
-                    meta.audio_sample_size = Some(afmt.sample_format.bit_depth());
-                    meta.audio_channels = Some(afmt.channels.count());
-                    meta.audio_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
                     binding.audio_format = Some(afmt);
                     Some(MediaFrame::AudioConfig {
                         timestamp_nano: 0,
@@ -232,7 +222,41 @@ impl MoqIngestEngine {
             }
             candidate.tracks.insert(name.clone(), binding);
         }
-        if !out.is_empty() {
+        // Reused bindings preserve their decoder and timing state, but metadata
+        // always describes the complete snapshot, including rate-only updates.
+        if self
+            .catalog
+            .as_ref()
+            .is_some_and(|old| old.tracks != snap.tracks)
+            || !out.is_empty()
+        {
+            for track in &snap.tracks {
+                let Some(binding) = candidate.tracks.get(&track.name) else {
+                    continue;
+                };
+                let rate = track.bitrate.map(|b| b as f64 / 1000.0);
+                match binding.config.as_deref() {
+                    Some(MediaFrame::VideoConfig { config, .. }) => {
+                        meta.width = track.width;
+                        meta.height = track.height;
+                        meta.frame_rate = track.framerate;
+                        meta.video_data_rate = rate;
+                        meta.video_codec = Some(config.as_ref().into());
+                    }
+                    Some(MediaFrame::AudioConfig {
+                        config,
+                        audio_format,
+                        ..
+                    }) => {
+                        meta.audio_codec = Some(config.as_ref().into());
+                        meta.audio_sample_rate = Some(audio_format.sample_rate.as_hz());
+                        meta.audio_sample_size = Some(audio_format.sample_format.bit_depth());
+                        meta.audio_channels = Some(audio_format.channels.count());
+                        meta.audio_data_rate = rate;
+                    }
+                    _ => {}
+                }
+            }
             out.insert(
                 0,
                 MoqIngestItem {
@@ -283,22 +307,22 @@ impl MoqIngestEngine {
         let mut out = Vec::with_capacity(2);
         let loc_view = LocHeaderView::from_properties(properties);
 
+        let mut provisional = None;
         if !self.tracks.contains_key(track_name) && self.catalog.is_none() {
             if let Some(codec) = &loc_view.codec_string
                 && codec.is_video()
+                && (loc_view.video_config.is_some()
+                    || !matches!(codec, WebCodecsCodec::Avc1 { .. } | WebCodecsCodec::Hvc1(_)))
             {
-                self.tracks.insert(
-                    track_name.to_owned(),
-                    IngestTrackBinding {
-                        role: MsfTrackRole::Video,
-                        codec: codec.clone(),
-                        name: Arc::from(track_name),
-                        timescale: None,
-                        audio_format: None,
-                        config: None,
-                        progress: TrackProgress::default(),
-                    },
-                );
+                provisional = Some(IngestTrackBinding {
+                    role: MsfTrackRole::Video,
+                    codec: codec.clone(),
+                    name: Arc::from(track_name),
+                    timescale: None,
+                    audio_format: None,
+                    config: None,
+                    progress: TrackProgress::default(),
+                });
             } else {
                 let mut size = payload.len().saturating_add(track_name.len());
                 for prop in properties {
@@ -327,6 +351,7 @@ impl MoqIngestEngine {
         let binding = self
             .tracks
             .get_mut(track_name)
+            .or(provisional.as_mut())
             .ok_or_else(|| MoqAdapterError::UnknownTrack(track_name.to_owned()))?;
         let mut state = binding.progress.clone();
         let previous = state.next_timestamp.take();
@@ -556,7 +581,7 @@ impl MoqIngestEngine {
         }
 
         binding.progress = state;
-        Ok(out
+        let frames = out
             .into_iter()
             .map(|frame| {
                 if matches!(
@@ -571,7 +596,11 @@ impl MoqIngestEngine {
                     inferred_timestamp: loc_view.timestamp.is_none(),
                 }
             })
-            .collect())
+            .collect();
+        if let Some(new) = provisional {
+            self.tracks.insert(track_name.to_owned(), new);
+        }
+        Ok(frames)
     }
 }
 
