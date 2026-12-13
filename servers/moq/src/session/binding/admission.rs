@@ -98,20 +98,27 @@ pub(in crate::session) type Completed = (
 struct AdmissionSlot {
     id: RequestId,
     alias: Option<u64>,
+    writes_cache: bool,
     parent: Option<RequestId>,
     event: Option<MoqtSessionEvent>,
 }
 
 impl AdmissionSlot {
     fn new(id: RequestId, event: MoqtSessionEvent) -> Self {
-        let alias = request(&event).unwrap().1.iter().find_map(|p| match p {
-            MessageParameter::AuthorizationToken(
-                AuthToken::UseAlias { alias }
-                | AuthToken::Delete { alias }
-                | AuthToken::Register { alias, .. },
-            ) => Some(*alias),
-            _ => None,
-        });
+        let (alias, writes_cache) = request(&event)
+            .unwrap()
+            .1
+            .iter()
+            .find_map(|p| match p {
+                MessageParameter::AuthorizationToken(AuthToken::UseAlias { alias }) => {
+                    Some((Some(*alias), false))
+                }
+                MessageParameter::AuthorizationToken(
+                    AuthToken::Delete { alias } | AuthToken::Register { alias, .. },
+                ) => Some((Some(*alias), true)),
+                _ => None,
+            })
+            .unwrap_or_default();
         let parent = match &event {
             MoqtSessionEvent::FetchRequested { request, .. } => match &request.mode {
                 FetchMode::AbsoluteJoining {
@@ -127,6 +134,7 @@ impl AdmissionSlot {
         Self {
             id,
             alias,
+            writes_cache,
             parent,
             event: Some(event),
         }
@@ -148,11 +156,30 @@ impl Admissions {
         self.tasks.is_empty() && self.waiting.is_empty() && self.order.is_empty()
     }
 
+    // All aliases draw on the same byte budget. Authentication may run
+    // concurrently, but DELETE and REGISTER commit in receipt order even
+    // when an earlier mutation is still waiting for its center binding.
+    fn can_finish(&self, id: RequestId) -> bool {
+        if self.preparing.is_some() {
+            return false;
+        }
+        let mut earlier_write = false;
+        for slot in &self.order {
+            if slot.id == id {
+                return !slot.writes_cache || !earlier_write;
+            }
+            earlier_write |= slot.writes_cache;
+        }
+        true
+    }
+
     pub(in crate::session) async fn next(&mut self) -> Result<Completed, tokio::task::JoinError> {
-        if self.preparing.is_none()
-            && let Some(item) = self.waiting.pop_front()
+        if let Some(i) = self
+            .waiting
+            .iter()
+            .position(|(id, ..)| self.can_finish(*id))
         {
-            return Ok(item);
+            return Ok(self.waiting.remove(i).unwrap());
         }
         match self.tasks.join_next().await {
             Some(item) => item,
@@ -272,7 +299,7 @@ impl Admissions {
             self.live.remove(&id);
             return;
         }
-        if self.preparing.is_some() {
+        if !self.can_finish(id) {
             self.waiting.push_back((id, work, result, prepared));
             return;
         }

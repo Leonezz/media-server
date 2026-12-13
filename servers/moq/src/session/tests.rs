@@ -771,6 +771,80 @@ async fn fin_while_center_result_is_waiting_releases_the_unclaimed_publication()
 }
 
 #[tokio::test]
+async fn pipelined_delete_frees_shared_cache_before_a_faster_registration() {
+    // Fill the 1024-byte budget including the 16-byte entry overhead.
+    let full = AuthToken::Register {
+        alias: 1,
+        token_type: 7,
+        token_value: Bytes::from(vec![1; 1008]),
+    };
+    let mut session = Session::with_auth(
+        AdmissionService::new(Arc::new(RequireNativeToken), Arc::new(RequireNativeToken)),
+        vec![SetupOption::AuthorizationToken(full)],
+    )
+    .await;
+    let mut pending = super::binding::Admissions::default();
+    for message in [
+        authenticated(announce(0, "a"), AuthToken::Delete { alias: 1 }),
+        authenticated(announce(2, "a"), register(2)),
+    ] {
+        let sid = StreamId::new(Side::Client, Dir::Bi, message.request_id().0 / 2 + 1);
+        session
+            .engine
+            .handle_bi_stream_data(sid, &message.encode_to_bytes().unwrap(), false);
+        for event in session.engine.poll().events {
+            pending.dispatch(
+                &mut session.bindings,
+                &mut session.engine,
+                Instant::now(),
+                event,
+            );
+        }
+    }
+    // Keep both authorizations concurrent, then force the later result to win
+    // the race. It cannot publish or charge the cache before DELETE commits.
+    assert_eq!(pending.tasks.len(), 2);
+    let mut decisions = [pending.next().await.unwrap(), pending.next().await.unwrap()];
+    decisions.sort_by_key(|(id, ..)| id.0);
+    let [delete, register] = decisions;
+    pending.complete(&mut session.bindings, &mut session.engine, Ok(register));
+    assert!(pending.tasks.is_empty());
+    assert!(session.engine.poll().actions.is_empty());
+    pending.complete(&mut session.bindings, &mut session.engine, Ok(delete));
+    while !pending.is_idle() {
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), pending.next())
+            .await
+            .unwrap();
+        pending.complete(&mut session.bindings, &mut session.engine, result);
+    }
+    assert!(
+        !session
+            .engine
+            .poll()
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::CloseSession { .. }))
+    );
+    rejected(
+        &mut session,
+        authenticated(announce(4, "a"), AuthToken::UseAlias { alias: 1 }),
+        RequestErrorCode::UnknownAuthTokenAlias,
+    )
+    .await;
+    assert!(matches!(
+        session
+            .request(authenticated(
+                publish(6, "a"),
+                AuthToken::UseAlias { alias: 2 }
+            ))
+            .await
+            .0,
+        Message::PublishOk(_)
+    ));
+    session.bindings.close().await;
+}
+
+#[tokio::test]
 async fn pipelined_alias_and_join_wait_for_their_parent() {
     let mut session = Session::with_auth(
         AdmissionService::new(Arc::new(RequireNativeToken), Arc::new(RequireNativeToken)),
