@@ -6,7 +6,7 @@ use wire_codec::{BitCursor, WireCodecError, WireSchema};
 use super::{references::ReferenceSets, se, ue};
 use crate::{
     errors::{HevcCodecError, HevcCodecResult},
-    params::{HevcPps, HevcSps},
+    params::{HevcChromaFormatIdc, HevcPps, HevcSps},
     vui::Vui,
 };
 
@@ -74,6 +74,11 @@ fn scaling_list_data(b: &mut impl BitCursor) -> HevcCodecResult<()> {
 #[wire_transient(strong_intra_smoothing_enabled_flag)]
 #[wire_transient(vui_parameters_present_flag)]
 #[wire_scope(vui_parameters)]
+#[wire_transient(sps_extension_present_flag)]
+#[wire_transient(sps_range_extension_flag)]
+#[wire_transient(sps_multilayer_extension_flag)]
+#[wire_transient(sps_3d_extension_flag)]
+#[wire_transient(sps_extension_4bits)]
 pub(crate) struct SliceSps {
     #[wire(skip)]
     pub(crate) sps: HevcSps,
@@ -87,6 +92,7 @@ pub(crate) struct SliceSps {
     pub(super) pic_height_in_ctbs: u64,
     pub(super) sample_adaptive_offset_enabled_flag: bool,
     pub(super) sps_temporal_mvp_enabled_flag: bool,
+    pub(super) sps_scc_extension_flag: bool,
     #[wire(skip)]
     pub(super) rps: ReferenceSets,
     #[wire(skip)]
@@ -158,12 +164,17 @@ impl SliceSps {
         b.bit(f.amp_enabled_flag)?;
         let sample_adaptive_offset_enabled_flag = b.bit(f.sample_adaptive_offset_enabled_flag)?;
         if b.bit(f.pcm_enabled_flag)? {
+            let chroma = !sps.separate_colour_plane_flag
+                && sps.chroma_format_idc != HevcChromaFormatIdc::Monochrome;
             for (field, depth) in [
-                (f.pcm_sample_bit_depth_luma_minus1, sps.bit_depth_luma),
-                (f.pcm_sample_bit_depth_chroma_minus1, sps.bit_depth_chroma),
+                (f.pcm_sample_bit_depth_luma_minus1, Some(sps.bit_depth_luma)),
+                (
+                    f.pcm_sample_bit_depth_chroma_minus1,
+                    chroma.then_some(sps.bit_depth_chroma),
+                ),
             ] {
                 b.try_map_bits(field, 4, |v| {
-                    if v >= u64::from(depth.get()) {
+                    if depth.is_some_and(|depth| v >= u64::from(depth.get())) {
                         return Err(WireCodecError::InvalidData(
                             "HEVC PCM sample depth exceeds coded bit depth",
                         ));
@@ -188,7 +199,18 @@ impl SliceSps {
         } else {
             Vui::default()
         };
-        // The SPS extensions remain on the enclosing EBSP payload.
+        // Read the extension selector even when profile_idc is unspecified.
+        // The extension bodies remain on the enclosing EBSP payload.
+        let sps_scc_extension_flag = if b.bit(f.sps_extension_present_flag)? {
+            b.bit(f.sps_range_extension_flag)?;
+            b.bit(f.sps_multilayer_extension_flag)?;
+            b.bit(f.sps_3d_extension_flag)?;
+            let scc = b.bit(f.sps_scc_extension_flag)?;
+            b.bits(f.sps_extension_4bits, 4)?;
+            scc
+        } else {
+            false
+        };
         Ok(Self {
             sps,
             poc_lsb_bits,
@@ -197,6 +219,7 @@ impl SliceSps {
             pic_height_in_ctbs: rows,
             sample_adaptive_offset_enabled_flag,
             sps_temporal_mvp_enabled_flag,
+            sps_scc_extension_flag,
             rps,
             vui,
         })

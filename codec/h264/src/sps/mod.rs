@@ -38,7 +38,7 @@ pub struct PicOrderCntType1 {
     pub offset_for_ref_frame: Vec<i64>,         // se(v)
 }
 
-#[derive(Debug, Clone, WireSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 pub struct FrameCropping {
     pub frame_crop_left_offset: u64,   // ue(v)
     pub frame_crop_right_offset: u64,  // ue(v)
@@ -102,6 +102,19 @@ impl Sps {
         self.frame_mbs_only_flag
     }
 
+    // H.264 §7.4.2.1.1. A field pair doubles the vertical crop unit.
+    fn crop_units(&self) -> (u64, u64) {
+        let (x, y) = match self
+            .get_chroma_format_idc()
+            .unwrap_or(ChromaFormatIdc::Chroma420)
+        {
+            ChromaFormatIdc::Monochrome | ChromaFormatIdc::Chroma444 => (1, 1),
+            ChromaFormatIdc::Chroma420 => (2, 2),
+            ChromaFormatIdc::Chroma422 => (2, 1),
+        };
+        (x, y * (2 - self.frame_mbs_only_flag as u64))
+    }
+
     pub fn get_video_height(&self) -> u64 {
         let field_factor = 2u64.saturating_sub(self.frame_mbs_only_flag as u64);
         let raw_h = self
@@ -109,15 +122,12 @@ impl Sps {
             .saturating_add(1)
             .saturating_mul(16)
             .saturating_mul(field_factor);
-        let crop_top = self
-            .frame_cropping
-            .as_ref()
-            .map_or(0, |v| v.frame_crop_top_offset.saturating_mul(2));
-        let crop_bottom = self
-            .frame_cropping
-            .as_ref()
-            .map_or(0, |v| v.frame_crop_bottom_offset.saturating_mul(2));
-        raw_h.saturating_sub(crop_top).saturating_sub(crop_bottom)
+        let cropped = self.frame_cropping.as_ref().map_or(0, |v| {
+            v.frame_crop_top_offset
+                .saturating_add(v.frame_crop_bottom_offset)
+                .saturating_mul(self.crop_units().1)
+        });
+        raw_h.saturating_sub(cropped)
     }
 
     pub fn get_video_width(&self) -> u64 {
@@ -125,15 +135,12 @@ impl Sps {
             .pic_width_in_mbs_minus1
             .saturating_add(1)
             .saturating_mul(16);
-        let crop_left = self
-            .frame_cropping
-            .as_ref()
-            .map_or(0, |v| v.frame_crop_left_offset.saturating_mul(2));
-        let crop_right = self
-            .frame_cropping
-            .as_ref()
-            .map_or(0, |v| v.frame_crop_right_offset.saturating_mul(2));
-        raw_w.saturating_sub(crop_left).saturating_sub(crop_right)
+        let cropped = self.frame_cropping.as_ref().map_or(0, |v| {
+            v.frame_crop_left_offset
+                .saturating_add(v.frame_crop_right_offset)
+                .saturating_mul(self.crop_units().0)
+        });
+        raw_w.saturating_sub(cropped)
     }
 
     pub fn get_chroma_format_idc(&self) -> Option<ChromaFormatIdc> {

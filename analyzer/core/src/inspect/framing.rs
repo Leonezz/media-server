@@ -26,7 +26,10 @@ pub(super) fn inspect(
         InspectTarget::IvfFrame => {
             super::from_report(slice, IvfFrame::inspect_bytes(slice.clone()))
         }
-        InspectTarget::AnnexB => super::from_report(slice, AnnexB::inspect_bytes(slice.clone())),
+        InspectTarget::AnnexB => super::from_report(
+            slice,
+            AnnexB::inspect_bytes_with(slice.clone(), AnnexB::payload_range(slice)),
+        ),
         _ => unreachable!("framing target"),
     };
     // Even a truncated payload has a span covering precisely the received bytes.

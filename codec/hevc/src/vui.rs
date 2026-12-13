@@ -109,7 +109,7 @@ impl Vui {
             ue(b, f.max_bytes_per_pic_denom, 16)?;
             ue(b, f.max_bits_per_min_cu_denom, 16)?;
             ue(b, f.log2_max_mv_length_horizontal, 16)?;
-            ue(b, f.log2_max_mv_length_vertical, 16)?;
+            ue(b, f.log2_max_mv_length_vertical, 15)?;
         }
         Ok(Self {
             frame_field_info_present_flag,

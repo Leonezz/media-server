@@ -63,7 +63,11 @@ impl Timing {
         };
         match (&vui.nal_hrd_parameters, &vui.vcl_hrd_parameters) {
             (Some(nal), Some(vcl)) if widths(nal) != widths(vcl) => None,
-            (Some(hrd), _) | (_, Some(hrd)) => Some(widths(hrd)),
+            (Some(hrd), _) | (_, Some(hrd)) => {
+                let timing = widths(hrd);
+                (timing.cpb_bits <= 32 && timing.dpb_bits <= 32 && timing.time_offset_bits <= 31)
+                    .then_some(timing)
+            }
             (None, None) => pic_struct.then_some(Self {
                 cpb_bits: 0,
                 dpb_bits: 0,
@@ -294,6 +298,26 @@ mod tests {
             node(&tree, "clock_timestamp_flag").value,
             SyntaxValue::Bool(false)
         );
+    }
+
+    #[test]
+    fn invalid_hrd_widths_do_not_supply_a_pic_timing_layout() {
+        for i in 0..3 {
+            let mut sps = sps();
+            let hrd = sps
+                .vui_parameters
+                .as_mut()
+                .unwrap()
+                .nal_hrd_parameters
+                .as_mut()
+                .unwrap();
+            match i {
+                0 => hrd.cpb_removal_delay_length_minus1 = 32,
+                1 => hrd.dpb_output_delay_length_minus1 = 32,
+                _ => hrd.time_offset_length = 32,
+            }
+            assert!(Timing::from_sps(&sps).is_none());
+        }
     }
 
     #[test]

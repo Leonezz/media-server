@@ -365,9 +365,12 @@ fn decode_header<C: BitCursor>(
         })?;
     }
     let slice_type = b.try_map_ue(f.slice_type, |v| match v {
-        0 => Ok(SliceType::B),
-        1 => Ok(SliceType::P),
+        0 if !ty.is_irap() => Ok(SliceType::B),
+        1 if !ty.is_irap() => Ok(SliceType::P),
         2 => Ok(SliceType::I),
+        0 | 1 => Err(WireCodecError::InvalidData(
+            "HEVC IRAP requires intra slices",
+        )),
         _ => Err(WireCodecError::InvalidData("invalid HEVC slice_type")),
     })?;
     if pps.pps.output_flag_present_flag {
@@ -390,10 +393,12 @@ fn decode_header<C: BitCursor>(
     };
     // Screen-content streams may signal more fields via SPS extensions. Do not
     // let unparsed extensions shift the quantizer and CABAC boundary.
-    if matches!(
-        sps.sps.profile_tier_level.general_profile_idc,
-        HevcProfileIdc::ScreenContentCoding | HevcProfileIdc::HighThroughputScreenContentCoding
-    ) {
+    if sps.sps_scc_extension_flag
+        || matches!(
+            sps.sps.profile_tier_level.general_profile_idc,
+            HevcProfileIdc::ScreenContentCoding | HevcProfileIdc::HighThroughputScreenContentCoding
+        )
+    {
         return Err(WireCodecError::InvalidData(
             "HEVC screen content slice extensions are unsupported",
         )
@@ -467,6 +472,11 @@ fn prediction(
     let f = SliceHeader::F;
     let bi = slice.slice_type == SliceType::B;
     let total_curr = slice.rps.num_pic_total_curr();
+    if total_curr == 0 {
+        return Err(
+            WireCodecError::InvalidData("HEVC inter slice has no current references").into(),
+        );
+    }
     let mut counts = [
         pps.num_ref_idx_l0_default_active_minus1 + 1,
         pps.num_ref_idx_l1_default_active_minus1 + 1,
@@ -1036,15 +1046,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn non_first_slice_uses_uncropped_ctb_geometry_and_the_referenced_sps() {
+    fn separate_colour_planes(scc: bool) -> HevcParameterSets {
         let mut b = MsbBitWriter::new();
         b.write_bits(4, 0).unwrap();
         b.write_bits(3, 1).unwrap();
         b.write_bit(true);
-        HevcProfileTierLevel::default()
-            .write_rbsp(&mut b, HevcSubLayerCountMinus1::try_new(1).unwrap())
-            .unwrap();
+        HevcProfileTierLevel {
+            general_profile_idc: HevcProfileIdc::try_from_u8(0).unwrap(),
+            general_profile_compatibility_flags: 1 << (31 - 9),
+            ..Default::default()
+        }
+        .write_rbsp(&mut b, HevcSubLayerCountMinus1::try_new(1).unwrap())
+        .unwrap();
         b.write_ue(3).unwrap(); // SPS 3
         b.write_ue(3).unwrap(); // 4:4:4
         b.write_bit(true); // separate colour planes
@@ -1065,7 +1078,12 @@ mod tests {
         }
         b.write_bits(4, 0).unwrap(); // scaling, AMP, SAO and PCM
         b.write_ue(0).unwrap(); // no short-term sets in SPS
-        b.write_bits(5, 0).unwrap(); // no long-term refs, MVP, smoothing, VUI or extensions
+        b.write_bits(4, 0).unwrap(); // no long-term refs, MVP, smoothing or VUI
+        b.write_bit(scc);
+        if scc {
+            b.write_bits(8, 0x10).unwrap(); // sps_scc_extension_flag
+            b.write_bits(5, 0).unwrap(); // all SCC tools disabled
+        }
         b.write_rbsp_trailing_bits();
         let sps = HevcNalUnit::new(
             HevcNaluHeader::new(HevcNaluType::SpsNut),
@@ -1083,7 +1101,20 @@ mod tests {
         cfg.arrays[2]
             .nalus
             .push(pps.to_nalu().encode_to_bytes().unwrap());
-        let sets = HevcParameterSets::from_hvcc(&cfg);
+        HevcParameterSets::from_hvcc(&cfg)
+    }
+
+    #[test]
+    fn scc_extension_is_detected_even_with_unspecified_profile() {
+        let nal = &[2, 2, 0x35, 0x56, 0xa2, 0xee];
+        assert!(separate_colour_planes(false).parse_slice(nal).is_ok());
+        let err = separate_colour_planes(true).parse_slice(nal).unwrap_err();
+        assert!(err.to_string().contains("screen content"));
+    }
+
+    #[test]
+    fn non_first_slice_uses_uncropped_ctb_geometry_and_the_referenced_sps() {
+        let sets = separate_colour_planes(false);
         let inspect = |data: &[u8]| HevcNalUnit::inspect_slice_with(data, &sets).tree;
         let segment = sets.parse_slice(&[2, 2, 0x35, 0x56, 0xa2, 0xee]).unwrap();
         assert_eq!(

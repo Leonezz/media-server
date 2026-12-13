@@ -159,7 +159,15 @@ impl PictureTracker {
                 return Err(invalid("HEVC SPS changed inside a coded video sequence"));
             }
             let poc = derive_poc(prev.prev_tid0, lsb, modulus)?;
-            if poc == prev.prev_tid0 || self.dpb.contains(poc) {
+            if ty == CraNut && poc <= prev.irap_poc {
+                return Err(invalid(
+                    "HEVC CRA does not follow the preceding IRAP in output order",
+                ));
+            }
+            if poc == prev.prev_tid0
+                || self.dpb.contains(poc)
+                || self.skipped_dpb.as_ref().is_some_and(|d| d.contains(poc))
+            {
                 return Err(invalid("duplicate HEVC picture order count"));
             }
             poc
@@ -250,7 +258,10 @@ impl PictureTracker {
         if skipped_rasl {
             self.skipped_dpb = Some(next);
         } else {
-            self.skipped_dpb = None;
+            // Decoding order can interleave RADL and RASL for one IRAP.
+            if !ty.is_radl() {
+                self.skipped_dpb = None;
+            }
             self.dpb = next;
         }
         Ok(Picture {
@@ -328,6 +339,31 @@ mod tests {
 
     fn push(t: &mut PictureTracker, id: u32, s: SliceSegment) -> Picture {
         t.push(id, [Ok(s)]).unwrap()
+    }
+
+    #[test]
+    fn continuous_cra_must_advance_the_irap_poc() {
+        let mut tracker = PictureTracker::default();
+        push(&mut tracker, 0, segment(CraNut, 6, &[]));
+        assert!(tracker.push(1, [Ok(segment(CraNut, 5, &[]))]).is_err());
+        // After discontinuity this is a new random access point.
+        assert_eq!(push(&mut tracker, 2, segment(CraNut, 5, &[])).poc, 5);
+    }
+
+    #[test]
+    fn interleaved_radl_preserves_skipped_rasl_references_until_trailing_picture() {
+        let mut t = PictureTracker::default();
+        push(&mut t, 0, segment(CraNut, 6, &[]));
+        assert!(push(&mut t, 1, segment(RaslR, 2, &[(4, true)])).skipped_rasl);
+        assert!(t.clone().push(2, [Ok(segment(RaslR, 2, &[]))]).is_err());
+        let radl = push(&mut t, 2, segment(RadlR, 5, &[(1, true)]));
+        assert_eq!(radl.slices[0].lists[0], [Some(0)]);
+        let rasl = push(&mut t, 3, segment(RaslR, 3, &[(-1, true)]));
+        assert!(rasl.skipped_rasl);
+        assert_eq!(rasl.slices[0].lists[0], [Some(1)]);
+        let trailing = push(&mut t, 4, segment(TrailR, 7, &[(-1, true)]));
+        assert_eq!(trailing.slices[0].lists[0], [Some(0)]);
+        assert!(t.skipped_dpb.is_none());
     }
 
     #[test]

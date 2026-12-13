@@ -116,6 +116,10 @@ fn same_sequence(a: &Sps, b: &Sps) -> bool {
         && a.pic_width_in_mbs_minus1 == b.pic_width_in_mbs_minus1
         && a.pic_height_in_map_units_minus1 == b.pic_height_in_map_units_minus1
         && a.frame_mbs_only() == b.frame_mbs_only()
+        && a.frame_cropping == b.frame_cropping
+        && a.get_chroma_format_idc() == b.get_chroma_format_idc()
+        && a.get_bit_depth_luma_minus8() == b.get_bit_depth_luma_minus8()
+        && a.get_bit_depth_chroma_minus8() == b.get_bit_depth_chroma_minus8()
 }
 
 /// One independent tracker per elementary stream. Cloning snapshots only
@@ -128,7 +132,7 @@ pub struct PictureTracker {
 }
 
 impl PictureTracker {
-    /// Consume the primary slices of one picture. An incomplete or unsupported
+    /// Consume the slices of one picture. An incomplete or unsupported
     /// AU invalidates the chain rather than attributing later slots to stale IDs.
     pub fn push<'a>(
         &mut self,
@@ -148,6 +152,9 @@ impl PictureTracker {
         mut slices: impl Iterator<Item = H264CodecResult<(SliceHeader, &'a Sps)>>,
     ) -> H264CodecResult<Picture> {
         let (first, sps) = slices.next().ok_or_else(|| invalid("no AVC slices"))??;
+        if first.redundant_pic_cnt != 0 {
+            return Err(invalid("missing primary AVC coded picture"));
+        }
         if first.field_pic_flag == Some(true) {
             return Err(invalid("AVC field picture reference lists are unsupported"));
         }
@@ -179,7 +186,7 @@ impl PictureTracker {
         };
         let mut has_origin = false;
         let mut add = |slice: &SliceHeader| -> H264CodecResult<()> {
-            has_origin |= slice.first_mb_in_slice == 0;
+            has_origin |= slice.redundant_pic_cnt == 0 && slice.first_mb_in_slice == 0;
             picture.slices.push(SliceReferences {
                 slice_type: slice.slice_type,
                 lists: self.dpb.lists(slice, sps, prediction_poc)?,
@@ -302,6 +309,11 @@ impl OrderState {
                 )
             }
             2 => {
+                if !reference && self.previous_frame == h.frame_num {
+                    return Err(invalid(
+                        "consecutive non-reference AVC pictures with POC type 2",
+                    ));
+                }
                 let n = 2 * number - i128::from(!reference);
                 (n, n)
             }
@@ -370,6 +382,23 @@ mod tests {
         let sets = sets();
         let (header, sps) = sets.parse_slice(IDR).unwrap();
         (header, sps.clone())
+    }
+
+    #[test]
+    fn redundant_slice_can_change_pps_without_advancing_the_picture() {
+        let (primary, sps) = fixture();
+        let mut redundant = primary.clone();
+        redundant.pic_parameter_set_id += 1;
+        assert!(!primary.same_picture(&redundant));
+        redundant.redundant_pic_cnt = 1;
+        assert!(primary.same_picture(&redundant));
+        let mut tracker = PictureTracker::default();
+        assert!(tracker.push(0, [Ok((redundant.clone(), &sps))]).is_err());
+        let picture = tracker
+            .push(1, [Ok((primary, &sps)), Ok((redundant, &sps))])
+            .unwrap();
+        assert_eq!(picture.slices.len(), 2);
+        assert_eq!(picture.poc, 0);
     }
 
     #[test]
@@ -511,6 +540,7 @@ mod tests {
             if n == 16 {
                 h.nal_ref_idc = 0;
                 assert_eq!(order.next(&h, &s).unwrap().0, expected - 1);
+                assert!(order.next(&h, &s).is_err());
             }
             h.nal_ref_idc = 1;
             assert_eq!(order.next(&h, &s).unwrap().0, expected);

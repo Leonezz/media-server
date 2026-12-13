@@ -55,7 +55,7 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
     let mut avc = codec_h264::picture::PictureBoundary::default();
     let mut hevc = codec_hevc::picture::PictureBoundary::default();
 
-    for (sc_range, nalu_range) in nalu_ranges {
+    for (full_range, nalu_range) in nalu_ranges {
         let nalu_bytes = &bytes[nalu_range.clone()];
         let packet_id = PacketId(draft.packets.len() as u32);
         let nal = source.slice_bytes(nalu_range.clone())?;
@@ -73,7 +73,7 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
                 arrival_us: frame_dts_ms.saturating_mul(1000),
                 protocol: "Annex-B".into(),
                 seq: Some(packet_id.0),
-                byte_range: sc_range,
+                byte_range: full_range,
                 frame_id: None,
                 extra_frame_ids: Vec::new(),
                 inspect_target: InspectTarget::AnnexB,
@@ -91,7 +91,6 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
             gop_index = gop_index.saturating_add(1);
         }
         let summary = unit.label.clone();
-        let full_range = sc_range.start..nalu_range.end;
 
         if placement == NalPlacement::Start {
             draft.frames.push(MediaFrame {
@@ -117,7 +116,7 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
             let frame = draft.frames.last_mut().expect("prefix or previous slice");
             unit.frame_id = frame.id;
             frame.byte_range.end = full_range.end;
-            frame.payload_range.end = full_range.end;
+            frame.payload_range.end = nalu_range.end;
             frame.sub_units.push(id);
             frame.packet_ids.push(packet_id);
             if placement == NalPlacement::AfterPrefix {
@@ -339,6 +338,70 @@ mod tests {
     const HEVC_P8: &[u8] = &[
         2, 1, 0x61, 0, 0x97, 0x88, 0x39, 0x26, 0x9f, 0x84, 0x22, 0xa0,
     ];
+
+    #[test]
+    fn annex_b_padding_belongs_to_the_packet_but_not_the_parameter_set() {
+        for (format, units) in [
+            (InputFormat::AnnexBH264, [SPS, PPS, IDR_0]),
+            (InputFormat::AnnexBHevc, [HEVC_SPS, HEVC_PPS, HEVC_IDR0]),
+        ] {
+            for padding in [1, 2, 4, 33] {
+                let mut bytes = Vec::new();
+                for nal in units {
+                    bytes.extend_from_slice(&[0, 0, 0, 1]);
+                    bytes.extend_from_slice(nal);
+                    bytes.resize(bytes.len() + padding, 0);
+                }
+                let source = ByteSource::from_bytes("padded", Bytes::from(bytes));
+                let session = AnalysisSession::from_source(source, format).unwrap();
+                assert_eq!(session.picture_references(FrameId(2)).unwrap().poc, 0);
+                let mut start = 0;
+                for (i, nal) in units.iter().enumerate() {
+                    let end = start + 4 + nal.len();
+                    let packet = &session.packets[i];
+                    assert_eq!(packet.byte_range, start..end + padding);
+                    assert_eq!(session.sub_units[i].byte_range, start + 4..end);
+                    let stack = session.resolve_lineage(EntityAnchor::Packet(packet.id));
+                    let view =
+                        inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+                    let span = |field| view.tree.find_by_path(field).unwrap().span.byte_range();
+                    assert_eq!(span("payload"), 4..4 + nal.len());
+                    assert_eq!(
+                        span("trailing_zero_8bits"),
+                        4 + nal.len()..4 + nal.len() + padding
+                    );
+                    start = end + padding;
+                }
+                let export = export_sample_bytes(
+                    &session,
+                    ExportRange {
+                        start_frame: 2,
+                        end_frame: 2,
+                        snap_to_gop_idr: true,
+                    },
+                )
+                .unwrap();
+                assert_eq!(export.as_ref(), session.source.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn hevc_filler_between_segments_keeps_one_picture_and_one_timestamp() {
+        let filler = &[0x4c, 1, 0xff, 0x80][..];
+        let session = stream(
+            InputFormat::AnnexBHevc,
+            &[HEVC_SPS, HEVC_PPS, HEVC_IDR0, HEVC_P0, filler, HEVC_P8],
+        );
+        assert_eq!(session.frames.len(), 4);
+        let picture = session.picture_references(FrameId(3)).unwrap();
+        assert_eq!(picture.slices.len(), 2);
+        assert_eq!(picture.slices[1].sub_unit_id, SubUnitId(5));
+        for packet in session.packets.range(3..) {
+            assert_eq!(packet.frame_id, Some(FrameId(3)));
+            assert_eq!(packet.arrival_us, 33_000);
+        }
+    }
 
     #[test]
     fn hevc_access_units_keep_prefix_suffix_segment_coordinates_and_export_bytes() {

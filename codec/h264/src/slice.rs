@@ -54,6 +54,8 @@ fn valid_sps(s: &Sps) -> bool {
         && s.get_bit_depth_chroma_minus8().unwrap_or(0) <= 6
         && s.pic_width_in_mbs_minus1 < 139264
         && s.pic_height_in_map_units_minus1 < 139264
+        && s.get_video_width() != 0
+        && s.get_video_height() != 0
         && match s.pic_order_cnt_type {
             0 => s.log2_max_pic_order_cnt_lsb_minus4.is_some_and(|n| n <= 12),
             1 => s.pic_order_cnt_type_1.is_some(),
@@ -104,6 +106,21 @@ fn invalid_header_escape(body: &[u8], end: usize) -> Option<usize> {
 }
 
 impl ParameterSets {
+    /// Replay the entire active configuration in dependency order. Each map
+    /// is keyed by parameter-set ID, including IDs unused by the first slice.
+    pub fn annex_b(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (body, _) in self.sequences.values() {
+            bytes.extend_from_slice(&[0, 0, 0, 1, 0x67]);
+            bytes.extend_from_slice(body);
+        }
+        for (body, _) in self.pictures.values() {
+            bytes.extend_from_slice(&[0, 0, 0, 1, 0x68]);
+            bytes.extend_from_slice(body);
+        }
+        bytes
+    }
+
     pub(crate) fn sequences(&self) -> impl Iterator<Item = &Sps> {
         self.sequences.values().map(|(_, sps)| sps.as_ref())
     }
@@ -284,7 +301,6 @@ pub enum Mmco {
 #[wire(name = "slice_header")]
 #[wire_transient(colour_plane_id)]
 #[wire_scope(poc)]
-#[wire_transient(redundant_pic_cnt)]
 #[wire_transient(direct_spatial_mv_pred_flag)]
 #[wire_transient(num_ref_idx_active_override_flag)]
 #[wire_transient(num_ref_idx_l0_active_minus1)]
@@ -340,6 +356,9 @@ pub struct SliceHeader {
     pub pic_order_cnt_lsb: Option<u16>,
     pub delta_pic_order_cnt_bottom: i64,
     pub delta_pic_order_cnt: [i64; 2],
+    pub redundant_pic_cnt: u8,
+    #[wire(skip)]
+    bottom_field_pic_order_in_frame_present_flag: bool,
     /// Actual L0 / L1 counts, including PPS defaults. Unused lists are empty.
     #[wire(skip)]
     pub active_refs: [u8; 2],
@@ -417,7 +436,11 @@ impl SliceHeader {
     /// signalled frame number before MMCO 5. Slice order and type may vary.
     pub fn same_picture(&self, other: &Self) -> bool {
         self.frame_num == other.frame_num
-            && self.pic_parameter_set_id == other.pic_parameter_set_id
+            // A redundant coded picture may use a different compatible PPS.
+            && self.redundant_pic_cnt <= other.redundant_pic_cnt
+            && self.bottom_field_pic_order_in_frame_present_flag == other.bottom_field_pic_order_in_frame_present_flag
+            && (self.pic_parameter_set_id == other.pic_parameter_set_id
+                || self.redundant_pic_cnt < other.redundant_pic_cnt)
             && self.field_pic_flag.unwrap_or(false) == other.field_pic_flag.unwrap_or(false)
             && self.bottom_field_flag == other.bottom_field_flag
             && (self.nal_ref_idc == 0) == (other.nal_ref_idc == 0)
@@ -537,9 +560,11 @@ impl SliceHeader {
                 })?;
             }
         }
-        if p.redundant_pic_cnt_present_flag {
-            ue(c, f.redundant_pic_cnt, 127)?;
-        }
+        let redundant_pic_cnt = if p.redundant_pic_cnt_present_flag {
+            ue(c, f.redundant_pic_cnt, 127)? as u8
+        } else {
+            0
+        };
         if slice_type == B {
             c.bit(f.direct_spatial_mv_pred_flag)?;
         }
@@ -651,6 +676,9 @@ impl SliceHeader {
             pic_order_cnt_lsb,
             delta_pic_order_cnt_bottom,
             delta_pic_order_cnt,
+            redundant_pic_cnt,
+            bottom_field_pic_order_in_frame_present_flag: p
+                .bottom_field_pic_order_in_frame_present_flag,
             active_refs,
             modifications,
             marking,
@@ -1142,6 +1170,48 @@ mod tests {
             );
             assert!(report.tree.diagnostics[0].span.byte_range().end <= len);
         }
+    }
+
+    #[test]
+    fn decoder_configuration_replays_every_parameter_set_in_dependency_order() {
+        let mut sets = ParameterSets::default();
+        let (mut s, mut p) = params();
+        s.seq_parameter_set_id = 1;
+        p.seq_parameter_set_id = 1;
+        p.pic_parameter_set_id = 9;
+        let another_sps = NalUnit::from(&s).encode_to_bytes().unwrap();
+        let another_pps = NalUnit::from(&p).encode_to_bytes().unwrap();
+        assert!(sets.observe_bytes(another_sps.clone()));
+        assert!(sets.observe_bytes(another_pps.clone()));
+        assert!(sets.observe_bytes(Bytes::from_static(SPS)));
+        assert!(sets.observe_bytes(Bytes::from_static(PPS)));
+        let mut expected = Vec::new();
+        for nal in [SPS, &another_sps, PPS, &another_pps] {
+            expected.extend_from_slice(&[0, 0, 0, 1]);
+            expected.extend_from_slice(nal);
+        }
+        assert_eq!(sets.annex_b(), expected);
+    }
+
+    #[test]
+    fn invalid_crop_cannot_replace_an_active_sps() {
+        let (mut s, _) = params();
+        let mut sets = sets();
+        let before = sets.annex_b();
+        for (left, bottom) in [(0x7fff_ffff, 0), (0, 360)] {
+            s.frame_cropping = Some(crate::sps::FrameCropping {
+                frame_crop_left_offset: left,
+                frame_crop_right_offset: 1,
+                frame_crop_top_offset: 0,
+                frame_crop_bottom_offset: bottom,
+            });
+            assert!(!valid_sps(&s));
+            assert!(!sets.observe_bytes(NalUnit::from(&s).encode_to_bytes().unwrap()));
+            assert_eq!(sets.annex_b(), before);
+        }
+        s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;
+        assert!(valid_sps(&s));
+        assert_eq!(s.get_video_height(), 360);
     }
 
     #[test]

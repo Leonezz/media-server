@@ -153,6 +153,9 @@ impl Reconstructor {
             sh,
             mut reader,
         } = ParsedSlice::parse(&unit, &nal)?;
+        if !preview.valid_layout(sps.display_width(), sps.display_height()) {
+            return Err(invalid("AVC preview layout disagrees with the SPS"));
+        }
         let poc =
             i32::try_from(unit.prediction_poc).map_err(|_| invalid("AVC POC out of range"))?;
         let [l0, l1] = unit.lists.each_ref().map(|list| self.resolve(list, &sps));
@@ -217,7 +220,7 @@ impl Reconstructor {
         }
         if sh.slice_type == SliceType::B
             && !sh.direct_spatial_mv_pred_flag
-            && state.mb_is_direct.contains(&true)
+            && state.b4_is_direct.contains(&true)
         {
             let col = l1
                 .first()
@@ -353,10 +356,28 @@ fn check_temporal_direct(
 }
 
 impl Preview<'_> {
-    fn matches(&self, frame: &FrameBuf, crop: BlockRect) -> bool {
-        if (self.width, self.height) != (crop.width, crop.height) {
+    fn valid_layout(&self, width: u32, height: u32) -> bool {
+        if (self.width, self.height) != (width, height) {
             return false;
         }
+        self.planes
+            .iter()
+            .zip(self.strides)
+            .enumerate()
+            .all(|(i, (plane, stride))| {
+                let div = if i == 0 { 1 } else { 2 };
+                let w = width as usize / div;
+                let h = height as usize / div;
+                // Only the visible pixels are required in the final row.
+                w != 0
+                    && h != 0
+                    && stride >= w
+                    && plane.len() >= w
+                    && (plane.len() - w) / stride >= h - 1
+            })
+    }
+
+    fn matches(&self, frame: &FrameBuf, crop: BlockRect) -> bool {
         [&frame.y, &frame.u, &frame.v]
             .into_iter()
             .enumerate()
@@ -367,15 +388,14 @@ impl Preview<'_> {
                 let h = crop.height as usize / div;
                 let start = crop.y as usize / div * stride + crop.x as usize / div;
                 let pitch = self.strides[c];
-                pitch >= w
-                    && w > 0
-                    && self.planes[c].len() / pitch >= h
-                    && self.planes[c].chunks_exact(pitch).take(h).enumerate().all(
-                        |(row, expected)| {
-                            let offset = start + row * stride;
-                            plane.get(offset..offset + w) == Some(&expected[..w])
-                        },
-                    )
+                self.planes[c]
+                    .chunks(pitch)
+                    .take(h)
+                    .enumerate()
+                    .all(|(row, expected)| {
+                        let offset = start + row * stride;
+                        plane.get(offset..offset + w) == Some(&expected[..w])
+                    })
             })
     }
 }
@@ -467,7 +487,7 @@ impl AvcBlockMap {
                     mode,
                     cbp,
                     transform_8x8: cbp
-                        .filter(|v| v & 15 != 0)
+                        .filter(|v| v & 15 != 0 || state.mb_is_i_nxn[i])
                         .map(|_| state.mb_transform_8x8[i]),
                 }
             })
@@ -550,6 +570,25 @@ impl AvcBlockMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_layout_requires_visible_pixels_but_not_final_row_padding() {
+        let mut preview = Preview {
+            width: 4,
+            height: 4,
+            planes: [&[0; 22], &[0; 5], &[0; 5]],
+            strides: [6, 3, 3],
+        };
+        assert!(preview.valid_layout(4, 4));
+        assert!(!preview.valid_layout(4, 8));
+        for stride in [0, 1, usize::MAX] {
+            preview.strides[2] = stride;
+            assert!(!preview.valid_layout(4, 4));
+        }
+        preview.strides[2] = 3;
+        preview.planes[2] = &[0; 4];
+        assert!(!preview.valid_layout(4, 4));
+    }
 
     #[test]
     fn temporal_direct_cannot_substitute_the_first_reference() {

@@ -72,6 +72,10 @@ impl PictureBoundary {
             SuffixSeiNut | FdNut | ReservedNonVcl(45..=47) | Unspecified(56..=63)
                 if previous == UnitState::Picture =>
             {
+                // Filler may sit between two segments of the same picture.
+                if ty == FdNut {
+                    self.first = first;
+                }
                 self.state = UnitState::Picture;
                 return SamePicture;
             }

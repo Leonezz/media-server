@@ -159,7 +159,15 @@ pub fn inspect_sei_with(
         // A byte-aligned message cannot start at the final stop bit. Find the
         // last nonzero octet once, avoiding quadratic scans on empty messages.
         // Validate the stop and alignment bits separately, even if malformed.
-        let last_nonzero = ebsp.iter().rposition(|&b| b != 0).unwrap_or(0);
+        let last_nonzero = ebsp
+            .iter()
+            .enumerate()
+            .rposition(|(i, &b)| {
+                // A capture may have escaped the zero padding as well. Keep the
+                // original offset, but never treat its EPB as another message.
+                b != 0 && !(b == 3 && i >= 2 && ebsp[i - 2..].starts_with(&[0, 0, 3, 0]))
+            })
+            .unwrap_or(0);
         let mut index = 0;
         let mut invalid = None;
         while (c.current_pos().byte as usize) < last_nonzero || (index == 0 && c.more_rbsp_data()) {
@@ -504,6 +512,19 @@ mod tests {
             node(&inspect_aud(&[], false), "primary_pic_type").status,
             NodeStatus::Truncated
         );
+    }
+
+    #[test]
+    fn escaped_zero_padding_does_not_create_an_extra_sei_message() {
+        let tree = inspect_sei(&[42, 1, 7, 0x80, 0, 0, 3, 0, 0, 3, 0]);
+        assert!(tree.diagnostics.is_empty(), "{tree}");
+        assert!(tree.find_by_path("message[1]").is_none());
+        assert_eq!(
+            node(&tree, "rbsp_stop_one_bit").span.start,
+            BitPos::from_byte(3)
+        );
+        assert_eq!(node(&tree, "trailing_zero_8bits").span.byte_range(), 4..11);
+        assert_eq!(tree.ebsp_escapes, [6, 9]);
     }
 
     #[test]
