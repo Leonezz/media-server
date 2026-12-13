@@ -319,8 +319,7 @@ export async function startPersistentSession(
       }
       sess.moqHandle = handle;
       vEl.srcObject = handle.stream;
-      await vEl.play().catch(() => {});
-      if (sess.attempt !== myAttempt) return;
+      void vEl.play().catch(() => {});
       sess.state = { ...sess.state, playing: true, connecting: false };
       startStatsLoop(sess);
       notifySession(sess);

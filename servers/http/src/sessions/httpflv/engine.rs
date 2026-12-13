@@ -64,6 +64,8 @@ pub struct FlvStreamMuxEngine {
     has_audio_sequence_header: bool,
     first_video_frame_flushed: bool,
     first_audio_frame_flushed: bool,
+    pending_has_coded_video: bool,
+    pending_ingested_at: Option<Instant>,
 }
 
 impl FlvStreamMuxEngine {
@@ -90,6 +92,8 @@ impl FlvStreamMuxEngine {
             has_audio_sequence_header: !config.has_audio,
             first_video_frame_flushed: false,
             first_audio_frame_flushed: false,
+            pending_has_coded_video: false,
+            pending_ingested_at: None,
         })
     }
 
@@ -166,6 +170,10 @@ impl FlvStreamMuxEngine {
         let is_coded_audio = matches!(frame, MediaFrame::Audio { .. });
         self.write_flv_tag(frame)?;
         obs.on_tag_written(is_video_seq, is_audio_seq, is_video, is_audio);
+        self.pending_has_coded_video |= is_coded_video;
+        if let Some(t0) = ingested_at {
+            self.pending_ingested_at = Some(t0);
+        }
 
         let force_initial_flush = (!self.first_video_frame_flushed && is_coded_video)
             || (!self.first_audio_frame_flushed && is_coded_audio);
@@ -177,7 +185,9 @@ impl FlvStreamMuxEngine {
 
         let chunk = self.buf.split().freeze();
         self.buf.reserve(self.config.chunk_size);
-        obs.on_chunk_flushed_at(now, chunk.len() as u64, ingested_at, is_coded_video);
+        let has_coded_video = std::mem::take(&mut self.pending_has_coded_video);
+        let chunk_ingested_at = self.pending_ingested_at.take();
+        obs.on_chunk_flushed_at(now, chunk.len() as u64, chunk_ingested_at, has_coded_video);
         Ok(Some(chunk))
     }
 
@@ -187,7 +197,13 @@ impl FlvStreamMuxEngine {
             return None;
         }
         let chunk = self.buf.split().freeze();
-        obs.on_trailing_bytes_flushed_at(now, chunk.len() as u64);
+        let has_coded_video = std::mem::take(&mut self.pending_has_coded_video);
+        let chunk_ingested_at = self.pending_ingested_at.take();
+        if has_coded_video || chunk_ingested_at.is_some() {
+            obs.on_chunk_flushed_at(now, chunk.len() as u64, chunk_ingested_at, has_coded_video);
+        } else {
+            obs.on_trailing_bytes_flushed_at(now, chunk.len() as u64);
+        }
         Some(chunk)
     }
 
@@ -350,5 +366,103 @@ mod tests {
         assert!(engine.push_frame(opus_pkt, &obs, t0).unwrap().is_none());
         // Still only the 13-byte FLV header (no Enhanced Audio Opus tags written!)
         assert_eq!(engine.pending_len(), 13);
+    }
+
+    #[test]
+    fn timer_trailing_flush_and_audio_crossed_chunk_record_stall_and_latency() {
+        use std::time::Duration;
+
+        use observability::ObservabilityHub;
+
+        let t0 = Instant::now();
+        let hub = ObservabilityHub::with_defaults();
+        let obs = HttpFlvSessionObs::register(&hub, "live/test".to_owned(), 4096);
+        let mut engine = FlvStreamMuxEngine::new(FlvStreamMuxConfig {
+            chunk_size: 4096,
+            has_video: true,
+            has_audio: true,
+            mode: FlvMode::Enhanced,
+        })
+        .unwrap();
+
+        let opus_cfg = MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: AudioFormat {
+                sample_rate: SampleRate::Hz48000,
+                sample_format: SampleFormat::S16,
+                channels: ChannelLayout::Stereo,
+            },
+            config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+        };
+        engine
+            .push_frame(make_vp8_config_frame(), &obs, t0)
+            .unwrap();
+        engine.push_frame(opus_cfg, &obs, t0).unwrap();
+
+        let mut first_video = make_vp8_video_frame(0, true);
+        first_video.set_ingested_at(t0);
+        assert!(
+            engine
+                .push_frame(first_video, &obs, t0 + Duration::from_millis(5))
+                .unwrap()
+                .is_some()
+        );
+
+        // Simulate low-bitrate video frames (<4096B) flushed by the 50ms timer via flush_trailing.
+        let mut t = t0;
+        for i in 1..=8 {
+            t = t0 + Duration::from_millis(i * 50);
+            let mut vf = make_vp8_video_frame(i * 50, false);
+            vf.set_ingested_at(t);
+            assert!(
+                engine
+                    .push_frame(vf, &obs, t + Duration::from_millis(2))
+                    .unwrap()
+                    .is_none()
+            );
+            let flushed = engine
+                .flush_trailing(&obs, t + Duration::from_millis(12))
+                .expect("timer flush should emit buffered video tag");
+            assert!(!flushed.is_empty());
+        }
+
+        // Now buffer a coded video frame followed by a large audio frame that crosses chunk_size.
+        let t_v = t + Duration::from_millis(50);
+        let mut vf = make_vp8_video_frame(450, false);
+        vf.set_ingested_at(t_v);
+        assert!(engine.push_frame(vf, &obs, t_v).unwrap().is_none());
+
+        let mut big_audio = MediaFrame::Audio {
+            frame_info: codec_common::audio::AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                470_000_000,
+            ),
+            payload: Bytes::from(vec![0xF8; 4100]),
+        };
+        let t_a = t_v + Duration::from_millis(20);
+        big_audio.set_ingested_at(t_a);
+        assert!(
+            engine
+                .push_frame(big_audio, &obs, t_a + Duration::from_millis(3))
+                .unwrap()
+                .is_some()
+        );
+
+        let report = hub
+            .get_node(Some("httpflv_session"), obs.session_id(), false)
+            .expect("httpflv session registered");
+        let stall = &report.snapshot["delivery_stall"];
+        assert_eq!(stall["current_freeze_ms"], 0);
+        assert_eq!(stall["stall_count"], 0);
+        assert!(
+            report.snapshot["pipeline_latency"]["count"]
+                .as_u64()
+                .unwrap()
+                >= 10
+        );
     }
 }
