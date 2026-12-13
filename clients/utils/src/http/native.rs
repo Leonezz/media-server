@@ -13,7 +13,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
-        HttpResponseHead, message::response_header_value,
+        HttpResponseHead, HttpStreamingUpload, message::response_header_value,
     },
     tap::{
         HttpBodyKind, MAX_HTTP_HEAD_BYTES, NoopTap, TapDir, TapEvent, TapSignalingEvent, WireTap,
@@ -126,6 +126,39 @@ impl Http1ClientCodec {
             out.extend_from_slice(&req.body);
         }
 
+        self.state = BodyFraming::WaitingHeaders {
+            req_method: req.method,
+        };
+        raw_head
+    }
+
+    /// Encode an [`HttpRequest`] header block using `Transfer-Encoding: chunked` (without sending
+    /// a fixed `Content-Length`) and transition the codec to `WaitingHeaders`.
+    pub fn encode_chunked_request_head(&mut self, req: &HttpRequest, out: &mut BytesMut) -> Bytes {
+        let start = out.len();
+        out.extend_from_slice(req.method.as_str().as_bytes());
+        out.extend_from_slice(b" ");
+        out.extend_from_slice(req.target.as_bytes());
+        out.extend_from_slice(b" HTTP/1.1\r\n");
+
+        let mut has_te = false;
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_te = true;
+            }
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(v.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        if !has_te {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        let raw_head = Bytes::copy_from_slice(&out[start..]);
         self.state = BodyFraming::WaitingHeaders {
             req_method: req.method,
         };
@@ -502,6 +535,7 @@ pub struct NativeHttp1Connection<T: WireTap> {
 
 impl HttpClientBackend for NativeHttp1Backend {
     type Connection<T: WireTap> = NativeHttp1Connection<T>;
+    type Upload<T: WireTap> = NativeHttp1Upload<T>;
 
     async fn connect<T: WireTap>(
         endpoint: &HttpEndpoint,
@@ -521,6 +555,168 @@ impl HttpClientBackend for NativeHttp1Backend {
             body_finished: true,
             tap,
         })
+    }
+
+    async fn start_streaming_upload<T: WireTap>(
+        endpoint: &HttpEndpoint,
+        req_head: HttpRequest,
+        tls_cfg: &ClientTlsConfig,
+        connect_timeout: Duration,
+        tap: Arc<Mutex<T>>,
+    ) -> ClientUtilsResult<Self::Upload<T>> {
+        let mut conn = Self::connect(endpoint, tls_cfg, connect_timeout, tap).await?;
+        conn.out_buf.clear();
+        let raw_req_head = conn
+            .codec
+            .encode_chunked_request_head(&req_head, &mut conn.out_buf);
+        conn.stream.write_all(&conn.out_buf).await?;
+        conn.stream.flush().await?;
+        if T::ENABLED
+            && let Ok(mut guard) = conn.tap.lock()
+        {
+            guard.on_event(
+                Instant::now(),
+                TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                    direction: TapDir::Tx,
+                    status_code: None,
+                    raw_head: raw_req_head,
+                }),
+            );
+        }
+        Ok(NativeHttp1Upload {
+            conn,
+            early_response: None,
+        })
+    }
+}
+
+pub struct NativeHttp1Upload<T: WireTap> {
+    conn: NativeHttp1Connection<T>,
+    early_response: Option<HttpResponseHead>,
+}
+
+impl<T: WireTap> NativeHttp1Upload<T> {
+    async fn read_response_head(&mut self) -> ClientUtilsResult<HttpResponseHead> {
+        loop {
+            match self
+                .conn
+                .codec
+                .decode_step_tapped(&mut self.conn.in_buf, &mut self.conn.tap)?
+            {
+                Http1DecodeOutput::Informational { head, raw_head } => {
+                    if T::ENABLED
+                        && let Ok(mut guard) = self.conn.tap.lock()
+                    {
+                        guard.on_event(
+                            Instant::now(),
+                            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                                direction: TapDir::Rx,
+                                status_code: Some(head.status),
+                                raw_head,
+                            }),
+                        );
+                    }
+                }
+                Http1DecodeOutput::ResponseHead {
+                    head,
+                    raw_head,
+                    body_complete,
+                } => {
+                    if T::ENABLED
+                        && let Ok(mut guard) = self.conn.tap.lock()
+                    {
+                        guard.on_event(
+                            Instant::now(),
+                            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                                direction: TapDir::Rx,
+                                status_code: Some(head.status),
+                                raw_head,
+                            }),
+                        );
+                    }
+                    self.conn.body_finished = body_complete;
+                    return Ok(head);
+                }
+                Http1DecodeOutput::NeedMoreData => {
+                    let n = self
+                        .conn
+                        .stream
+                        .read_buf(&mut self.conn.in_buf)
+                        .await
+                        .inspect_err(|_| {
+                            tap_failed_response_head(&mut self.conn.tap, &self.conn.in_buf)
+                        })?;
+                    if n == 0 {
+                        tap_failed_response_head(&mut self.conn.tap, &self.conn.in_buf);
+                        return Err(ClientUtilsError::HttpProtocol(
+                            "EOF while waiting for HTTP/1.1 upload response headers".into(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(ClientUtilsError::HttpProtocol(
+                        "unexpected codec state while reading upload response headers".into(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl<T: WireTap> HttpStreamingUpload for NativeHttp1Upload<T> {
+    async fn write_chunk(&mut self, chunk: Bytes) -> ClientUtilsResult<Option<HttpResponseHead>> {
+        if let Some(head) = &self.early_response {
+            return Ok(Some(head.clone()));
+        }
+        if chunk.is_empty() {
+            return Ok(None);
+        }
+
+        let chunk_hdr = format!("{:X}\r\n", chunk.len());
+        let io_res = async {
+            self.conn.stream.write_all(chunk_hdr.as_bytes()).await?;
+            self.conn.stream.write_all(&chunk).await?;
+            self.conn.stream.write_all(b"\r\n").await?;
+            self.conn.stream.flush().await
+        }
+        .await;
+
+        if let Err(err) = io_res {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ) && let Ok(head) = self.read_response_head().await
+            {
+                self.early_response = Some(head.clone());
+                return Ok(Some(head));
+            }
+            return Err(err.into());
+        }
+        Ok(None)
+    }
+
+    async fn finish(mut self) -> ClientUtilsResult<(HttpResponseHead, Bytes)> {
+        if let Some(head) = self.early_response.take() {
+            let body = self.conn.collect_body(64 * 1024).await.unwrap_or_default();
+            return Ok((head, body));
+        }
+
+        if let Err(err) = self.conn.stream.write_all(b"0\r\n\r\n").await
+            && !matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        {
+            return Err(err.into());
+        }
+        let _ = self.conn.stream.flush().await;
+        let head = self.read_response_head().await?;
+        let body = self.conn.collect_body(64 * 1024).await?;
+        Ok((head, body))
     }
 }
 

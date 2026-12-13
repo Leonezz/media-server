@@ -220,6 +220,9 @@ pub enum TapTransportKind {
         peer_addr: SocketAddr,
         channel_number: Option<u16>,
     },
+    IsobmffBox {
+        box_type: [u8; 4],
+    },
 }
 
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.

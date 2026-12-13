@@ -70,9 +70,23 @@ pub trait HttpClientConnection: Send + 'static {
     }
 }
 
+/// Streaming chunked HTTP/1.1 upload handle (`POST` / `PUT`) for live ingest protocols.
+pub trait HttpStreamingUpload: Send + 'static {
+    /// Stream one non-empty payload chunk. Returns `Ok(Some(head))` if the server already
+    /// responded early (e.g. `401`/`403`/`409`) so the caller can abort immediately.
+    fn write_chunk(
+        &mut self,
+        chunk: Bytes,
+    ) -> impl Future<Output = ClientUtilsResult<Option<HttpResponseHead>>> + Send;
+
+    /// Close the chunked upload body and await the final server response head and body (capped at 64 KiB).
+    fn finish(self) -> impl Future<Output = ClientUtilsResult<(HttpResponseHead, Bytes)>> + Send;
+}
+
 /// Compile-time selectable HTTP client backend (`NativeHttp1Backend` or `HyperHttpBackend`).
 pub trait HttpClientBackend: Send + Sync + 'static {
     type Connection<T: WireTap>: HttpClientConnection;
+    type Upload<T: WireTap>: HttpStreamingUpload;
 
     fn connect<T: WireTap>(
         endpoint: &HttpEndpoint,
@@ -80,6 +94,14 @@ pub trait HttpClientBackend: Send + Sync + 'static {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> impl Future<Output = ClientUtilsResult<Self::Connection<T>>> + Send;
+
+    fn start_streaming_upload<T: WireTap>(
+        endpoint: &HttpEndpoint,
+        req_head: HttpRequest,
+        tls_cfg: &ClientTlsConfig,
+        connect_timeout: Duration,
+        tap: Arc<Mutex<T>>,
+    ) -> impl Future<Output = ClientUtilsResult<Self::Upload<T>>> + Send;
 }
 
 #[derive(Debug, Clone)]
@@ -173,5 +195,33 @@ impl<B: HttpClientBackend> HttpClient<B> {
                 cached_conn = Some(conn);
             }
         }
+    }
+
+    /// Open a streaming chunked HTTP/1.1 upload (`POST`/`PUT`) validated against [`CredentialScope`].
+    pub async fn start_streaming_upload_with_tap<T: WireTap>(
+        &self,
+        url: &Url,
+        method: HttpMethod,
+        extra_headers: Vec<(String, String)>,
+        tap: Arc<Mutex<T>>,
+    ) -> ClientUtilsResult<(Url, B::Upload<T>)> {
+        let policy = RequestPolicy::new(
+            &self.config,
+            &self.scope,
+            url,
+            method,
+            extra_headers,
+            Bytes::new(),
+        )?;
+        let req_head = policy.request()?;
+        let upload = B::start_streaming_upload(
+            &policy.endpoint,
+            req_head,
+            &self.config.tls,
+            self.config.connect_timeout,
+            tap,
+        )
+        .await?;
+        Ok((policy.url, upload))
     }
 }

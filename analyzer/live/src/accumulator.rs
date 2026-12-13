@@ -464,6 +464,15 @@ impl LiveSessionAccumulator {
                         },
                         format!("TURN Data ({}B)", payload.len()),
                     ),
+                    TapTransportKind::IsobmffBox { box_type } => {
+                        let tag = std::str::from_utf8(&box_type).unwrap_or("box ");
+                        (
+                            "ISOBMFF".to_owned(),
+                            Some(self.draft.packets.len() as u32),
+                            InspectTarget::RawBytes,
+                            format!("ISO BMFF `{tag}` ({}B)", payload.len()),
+                        )
+                    }
                 };
 
                 let pkt_id = PacketId(self.draft.packets.len() as u32);

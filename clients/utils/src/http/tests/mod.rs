@@ -16,7 +16,8 @@ use crate::{
 #[cfg(feature = "hyper-client")]
 use super::hyper_backend;
 use super::{
-    HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection, HttpMethod, native,
+    HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection, HttpMethod,
+    HttpStreamingUpload, native,
 };
 
 mod redirects;
@@ -170,4 +171,124 @@ async fn test_native_http1_backend_redirect_digest_chunked_and_tap() {
 #[tokio::test]
 async fn test_hyper_http_backend_redirect_digest_chunked_and_tap() {
     run_backend_suite::<hyper_backend::HyperHttpBackend>().await;
+}
+
+async fn read_chunked_request_from_socket(sock: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    let mut raw = Vec::new();
+    let header_end = loop {
+        let mut b = [0u8; 1024];
+        let n = sock.read(&mut b).await.unwrap();
+        assert!(n > 0, "unexpected EOF before headers");
+        raw.extend_from_slice(&b[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut rest = raw[header_end..].to_vec();
+    let mut body = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        while rest[pos..].windows(2).position(|w| w == b"\r\n").is_none() {
+            let mut b = [0u8; 1024];
+            let n = sock.read(&mut b).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading chunk size");
+            rest.extend_from_slice(&b[..n]);
+        }
+        let crlf = pos + rest[pos..].windows(2).position(|w| w == b"\r\n").unwrap();
+        let size_str = std::str::from_utf8(&rest[pos..crlf]).unwrap().trim();
+        let size = usize::from_str_radix(size_str, 16).unwrap();
+        pos = crlf + 2;
+        if size == 0 {
+            while rest.len() < pos + 2 {
+                let mut b = [0u8; 1024];
+                let n = sock.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                rest.extend_from_slice(&b[..n]);
+            }
+            break;
+        }
+        while rest.len() < pos + size + 2 {
+            let mut b = [0u8; 1024];
+            let n = sock.read(&mut b).await.unwrap();
+            assert!(n > 0);
+            rest.extend_from_slice(&b[..n]);
+        }
+        body.extend_from_slice(&rest[pos..pos + size]);
+        pos += size + 2;
+    }
+    (head, body)
+}
+
+async fn run_streaming_upload_suite<B: HttpClientBackend>() {
+    // 1. Multi-chunk POST -> 200 OK
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (head, body) = read_chunked_request_from_socket(&mut sock).await;
+        assert!(head.starts_with("POST /cmaf/v1/live/cam HTTP/1.1\r\n"));
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("transfer-encoding: chunked")
+        );
+        assert!(head.contains("Authorization: Bearer tok"));
+        assert_eq!(&body, b"chunk-one-chunk-two");
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+
+    let url = Url::parse(&format!("http://{addr}/cmaf/v1/live/cam")).unwrap();
+    let cfg = HttpClientConfig {
+        auth: Some(ClientAuth::Bearer {
+            token: "tok".into(),
+        }),
+        ..Default::default()
+    };
+    let client = HttpClient::<B>::new(cfg, &url).unwrap();
+    let tap = Arc::new(Mutex::new(MemoryTap::new()));
+    let (_, mut upload) = client
+        .start_streaming_upload_with_tap(&url, HttpMethod::Post, Vec::new(), tap)
+        .await
+        .unwrap();
+    assert!(
+        upload
+            .write_chunk(Bytes::from_static(b"chunk-one-"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        upload
+            .write_chunk(Bytes::from_static(b"chunk-two"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (head, resp_body) = upload.finish().await.unwrap();
+    assert_eq!(head.status, 200);
+    assert_eq!(&resp_body[..], b"ok");
+    server.await.unwrap();
+
+    // 2. CredentialScope rejects cross-origin upload target without dialing.
+    let cross_origin = Url::parse("http://127.0.0.1:9999/cmaf/v1/live/other").unwrap();
+    let tap2 = Arc::new(Mutex::new(MemoryTap::new()));
+    assert!(
+        client
+            .start_streaming_upload_with_tap(&cross_origin, HttpMethod::Post, Vec::new(), tap2)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn test_native_streaming_chunked_upload() {
+    run_streaming_upload_suite::<native::NativeHttp1Backend>().await;
+}
+
+#[cfg(feature = "hyper-client")]
+#[tokio::test]
+async fn test_hyper_streaming_chunked_upload() {
+    run_streaming_upload_suite::<hyper_backend::HyperHttpBackend>().await;
 }

@@ -157,6 +157,7 @@ impl Input {
                     TapTransportKind::RtmpChunk { raw_header, .. } => raw_header.len(),
                     TapTransportKind::MoqObject { loc_header, .. } => loc_header.len(),
                     TapTransportKind::FlvTag { .. } => 4, // PreviousTagSize
+                    TapTransportKind::IsobmffBox { .. } => 0,
                     _ => 0,
                 };
                 (payload.len() + extra, 1)

@@ -13,7 +13,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection, HttpEndpoint,
-        HttpMethod, HttpRequest, HttpResponseHead,
+        HttpMethod, HttpRequest, HttpResponseHead, HttpStreamingUpload,
     },
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
@@ -40,6 +40,7 @@ tokio::task_local! {
 
 impl HttpClientBackend for ScriptedBackend {
     type Connection<T: WireTap> = Connection;
+    type Upload<T: WireTap> = ScriptedUpload;
 
     async fn connect<T: WireTap>(
         endpoint: &HttpEndpoint,
@@ -53,6 +54,30 @@ impl HttpClientBackend for ScriptedBackend {
             script.connections.len() - 1
         });
         Ok(Connection { id, body: None })
+    }
+
+    async fn start_streaming_upload<T: WireTap>(
+        _endpoint: &HttpEndpoint,
+        _req_head: HttpRequest,
+        _tls_cfg: &ClientTlsConfig,
+        _connect_timeout: Duration,
+        _tap: Arc<Mutex<T>>,
+    ) -> ClientUtilsResult<Self::Upload<T>> {
+        Err(ClientUtilsError::HttpProtocol(
+            "ScriptedBackend does not script streaming uploads".into(),
+        ))
+    }
+}
+
+struct ScriptedUpload;
+
+impl HttpStreamingUpload for ScriptedUpload {
+    async fn write_chunk(&mut self, _chunk: Bytes) -> ClientUtilsResult<Option<HttpResponseHead>> {
+        Err(ClientUtilsError::HttpProtocol("unsupported".into()))
+    }
+
+    async fn finish(self) -> ClientUtilsResult<(HttpResponseHead, Bytes)> {
+        Err(ClientUtilsError::HttpProtocol("unsupported".into()))
     }
 }
 
