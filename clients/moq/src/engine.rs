@@ -109,6 +109,10 @@ pub enum MoqClientEngineEvent {
         underlay: MoqUnderlayKind,
         version: MoqtVersion,
     },
+    /// The selected video subscription was accepted or withdrawn.
+    VideoTrack {
+        active: bool,
+    },
     Frame(SequencedMediaFrame),
     FetchCompleted(MoqFetchBatch),
     PublishReady,
@@ -506,8 +510,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 self.pending_events
                     .push(MoqClientEngineEvent::Goaway { timeout });
             }
-            MoqtSessionEvent::ServerSubscribeAccepted { .. }
-            | MoqtSessionEvent::FetchAccepted { .. }
+            MoqtSessionEvent::ServerSubscribeAccepted { request_id, .. } => {
+                if self.video_subscribe_request_id() == Some(request_id) {
+                    self.pending_events
+                        .push(MoqClientEngineEvent::VideoTrack { active: true });
+                }
+            }
+            MoqtSessionEvent::FetchAccepted { .. }
             | MoqtSessionEvent::PublishNamespaceRequested { .. }
             | MoqtSessionEvent::PublishRequested { .. } => {}
         }

@@ -46,6 +46,7 @@ pub(super) trait Media: Send {
     fn deliver(&mut self, _item: SequencedMediaFrame) -> RtspClientResult<()> {
         Ok(())
     }
+    fn set_video_track(&mut self, _active: bool) {}
     fn finish(&mut self) -> impl Future<Output = RtspClientResult<()>> + Send {
         ready(Ok(()))
     }
@@ -58,6 +59,9 @@ pub(super) enum MediaProgress {
     End,
 }
 impl<S: FrameSink> Media for DeliveryDriver<S> {
+    fn set_video_track(&mut self, active: bool) {
+        DeliveryDriver::set_video_track(self, active);
+    }
     fn can_accept(&self, item: &SequencedMediaFrame) -> bool {
         DeliveryDriver::can_accept(self, item)
     }
@@ -89,6 +93,7 @@ struct Session {
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
     negotiated: Vec<RtspNegotiatedTransport>,
+    video_setup: bool,
     fell_back: bool,
     pending: Option<SequencedMediaFrame>,
     play_started: Option<Instant>,
@@ -137,6 +142,7 @@ impl<T: WireTap> RtspClient<T> {
             match exit {
                 Exit::Complete => return Ok(session.report(target, forced_tcp)),
                 Exit::RetryOverTcp => {
+                    media.set_video_track(false);
                     tracing::warn!(
                         "no UDP RTP packets arrived within {:?}, falling back to TCP Interleaved",
                         self.config.udp_media_fallback_timeout
@@ -190,6 +196,7 @@ impl Session {
             local_addr,
             peer_addr,
             negotiated: Vec::new(),
+            video_setup: false,
             fell_back: false,
             pending: None,
             play_started: None,
@@ -366,13 +373,19 @@ impl Session {
                 }
                 RtspClientEvent::TrackSetupCompleted {
                     track_index,
+                    media_type,
                     transport,
                     ..
                 } => {
                     self.udp.connect(track_index, &transport).await?;
+                    self.video_setup |=
+                        matches!(media_type, sdp_formats::session::SDPMediaType::Video);
                     self.negotiated.push(transport);
                 }
-                RtspClientEvent::PlayStarted { .. } => self.play_started = Some(Instant::now()),
+                RtspClientEvent::PlayStarted { .. } => {
+                    self.play_started = Some(Instant::now());
+                    media.set_video_track(self.video_setup);
+                }
                 RtspClientEvent::PublishStarted { .. } => {}
                 RtspClientEvent::MediaFrame(item) => {
                     if !media.can_accept(&item) {

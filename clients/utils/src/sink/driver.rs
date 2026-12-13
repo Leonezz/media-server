@@ -97,6 +97,8 @@ pub struct DeliveryDriver<S> {
 }
 
 impl<S: FrameSink> DeliveryDriver<S> {
+    /// `video` enables decoder recovery. The caller confirms the track once
+    /// playback starts, since a requested video track may be negotiated away.
     pub fn new(sink: S, policy: DeliveryPolicy, video: bool) -> ClientUtilsResult<Self> {
         policy.validate()?;
         let queue = match policy {
@@ -118,6 +120,15 @@ impl<S: FrameSink> DeliveryDriver<S> {
             feedback: false,
             submitted: 0,
         })
+    }
+    /// Start the first-keyframe deadline only for a confirmed active track.
+    /// Repeated announcements never extend an outstanding deadline.
+    pub fn set_video_track(&mut self, active: bool) {
+        if let Queue::Live(q) = &mut self.queue {
+            let waiting = q.waiting_for_keyframe();
+            q.set_video_track(active, tokio::time::Instant::now().into_std());
+            self.feedback = q.waiting_for_keyframe() && (!waiting || self.feedback);
+        }
     }
     pub fn offer(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
         let now = tokio::time::Instant::now().into_std();
@@ -291,6 +302,27 @@ mod tests {
                 metadata: Box::new(StreamMetadata::default()),
             },
         }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn silence_times_out_only_after_video_is_confirmed() {
+        let (sink, _rx) = crate::sink::frame_channel(1);
+        let policy = DeliveryPolicy::Live {
+            limits: QueueLimits::new(2, 4096, Duration::from_secs(3)).unwrap(),
+            recovery_timeout: Duration::from_millis(20),
+        };
+        let mut driver = DeliveryDriver::new(sink, policy, true).unwrap();
+        assert!(driver.deadline().is_none());
+        driver.set_video_track(false);
+        assert!(driver.deadline().is_none());
+        driver.set_video_track(true);
+        assert_eq!(
+            driver.progress().await.unwrap(),
+            DeliveryProgress::RequestKeyframe
+        );
+        assert!(matches!(
+            driver.progress().await,
+            Err(ClientUtilsError::Delivery(DeliveryError::RecoveryTimeout))
+        ));
     }
     #[tokio::test]
     async fn repeated_progress_cancellation_never_resubmits_an_accepted_frame() {

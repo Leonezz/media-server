@@ -195,7 +195,11 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
                 }
             };
             batch.clear();
+            let awaiting_header = demux.flv_header().is_none();
             demux.push_bytes(&chunk, Instant::now(), &mut shared_tap, &mut batch)?;
+            if awaiting_header && demux.flv_header().is_some_and(|h| h.has_video()) {
+                delivery.set_video_track(true);
+            }
             for item in batch.drain(..) {
                 while !delivery.can_accept(&item) {
                     tokio::select! {

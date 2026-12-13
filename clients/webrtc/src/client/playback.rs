@@ -13,6 +13,10 @@ pub(super) fn new<'a, S: FrameSink>(
 }
 
 impl<S: FrameSink> Media for DeliveryDriver<S> {
+    fn on_media_established(&mut self, session: &webrtc_proto::negotiate::ClientNegotiatedSession) {
+        self.set_video_track(session.video.is_some());
+    }
+
     fn on_event(&mut self, event: WebRtcClientEvent) -> WebRtcClientResult<()> {
         if let WebRtcClientEvent::MediaFrame(frame) = event {
             self.offer(*frame)?;

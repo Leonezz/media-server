@@ -192,6 +192,17 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                 .sum::<usize>();
     }
 
+    /// A negotiated video track may be silent before its first config or AU.
+    /// Withdrawing it also invalidates decoder state for a future rendition.
+    pub fn set_video_track(&mut self, active: bool, now: Instant) {
+        if active {
+            self.video = true;
+            self.wait_for_keyframe(now);
+        } else {
+            self.restrict_tracks(true, false);
+        }
+    }
+
     pub fn wait_for_keyframe(&mut self, now: Instant) {
         if self.video && !self.decodable {
             self.waiting_until
@@ -608,6 +619,30 @@ mod tests {
         assert_eq!(q.deadline(), Some(end));
         assert_eq!(q.expire(end), Err(DeliveryError::RecoveryTimeout));
     }
+    #[test]
+    fn negotiated_video_wait_survives_audio_and_clears_on_keyframe_or_withdrawal() {
+        let now = Instant::now();
+        let mut q = queue(10, true);
+        assert_eq!(q.deadline(), None);
+        q.set_video_track(true, now);
+        let end = q.deadline().unwrap();
+        q.offer(audio(0), now).unwrap();
+        q.pop_front().unwrap();
+        q.set_video_track(true, now + Duration::from_millis(1));
+        assert_eq!(q.deadline(), Some(end));
+        assert_eq!(q.expire(end), Err(DeliveryError::RecoveryTimeout));
+
+        let mut q = queue(10, true);
+        q.set_video_track(true, now);
+        q.set_video_track(false, now);
+        assert_eq!(q.deadline(), None);
+        q.set_video_track(true, end);
+        assert!(q.waiting_for_keyframe());
+        q.offer(video(1, true, "new"), end).unwrap();
+        assert!(q.pop_front().unwrap().is_video_key_frame());
+        assert_eq!(q.deadline(), None);
+    }
+
     #[test]
     fn pure_audio_rolls_without_requesting_video() {
         let now = Instant::now();

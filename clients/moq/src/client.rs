@@ -233,6 +233,7 @@ impl<T: WireTap> MoqClient<T> {
 
             for ev in engine.poll_events() {
                 match ev {
+                    MoqClientEngineEvent::VideoTrack { active } => delivery.set_video_track(active),
                     MoqClientEngineEvent::Frame(item) => {
                         delivery.offer(item)?;
                     }
@@ -350,6 +351,7 @@ impl<T: WireTap> MoqClient<T> {
                         return Err(MoqClientError::ConnectionClosed);
                     }
                     MoqClientEngineEvent::SetupCompleted { .. }
+                    | MoqClientEngineEvent::VideoTrack { .. }
                     | MoqClientEngineEvent::Frame(_)
                     | MoqClientEngineEvent::PublishReady
                     | MoqClientEngineEvent::KeyframeRequested
@@ -441,6 +443,7 @@ impl<T: WireTap> MoqClient<T> {
                         return Err(MoqClientError::ConnectionClosed);
                     }
                     MoqClientEngineEvent::SetupCompleted { .. }
+                    | MoqClientEngineEvent::VideoTrack { .. }
                     | MoqClientEngineEvent::Frame(_)
                     | MoqClientEngineEvent::FetchCompleted(_)
                     | MoqClientEngineEvent::PublishReady

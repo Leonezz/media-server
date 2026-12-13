@@ -16,7 +16,7 @@ use moq_formats::{
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 
-use super::{MoqClientEngine, MoqSessionMode};
+use super::{MoqClientEngine, MoqClientEngineEvent, MoqSessionMode};
 
 #[derive(Default)]
 pub(super) struct CatalogSelection {
@@ -214,9 +214,14 @@ impl<T: WireTap> MoqClientEngine<T> {
             return;
         };
         let auth = self.auth_params();
+        let video = self.video_subscribe_request_id();
         if let Some(moqt) = self.driver.moqt_mut() {
             self.catalog
                 .reconcile(&self.mode, &self.namespace, cat, auth, moqt);
+        }
+        if video.is_some() && video != self.video_subscribe_request_id() {
+            self.pending_events
+                .push(MoqClientEngineEvent::VideoTrack { active: false });
         }
         for frame in self.catalog.config_changes(&self.mode, cat, &self.ingest) {
             self.emit_pull_frame(now, frame, unit_id);

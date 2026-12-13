@@ -36,7 +36,7 @@ m=audio 0 RTP/AVP 111\r\n\
 a=rtpmap:111 opus/48000/2\r\n\
 a=control:streamid=1\r\n";
 
-async fn serve_mixed_tracks(listener: TcpListener) {
+async fn serve_mixed_tracks(listener: TcpListener, send_frames: bool) {
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_port = udp.local_addr().unwrap().port();
     let (tcp, _) = listener.accept().await.unwrap();
@@ -107,7 +107,7 @@ async fn serve_mixed_tracks(listener: TcpListener) {
             .await
             .unwrap();
         match req.method() {
-            RtspMethod::Play => {
+            RtspMethod::Play if send_frames => {
                 send_media(
                     &mut dialog,
                     &udp,
@@ -159,7 +159,7 @@ async fn send_media(
 async fn test_rtsp_single_track_tcp_fallback_preserves_earlier_udp_track() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("rtsp://{}/live/mixed", listener.local_addr().unwrap());
-    let server_task = tokio::spawn(serve_mixed_tracks(listener));
+    let server_task = tokio::spawn(serve_mixed_tracks(listener, true));
     let cfg = RtspClientConfig {
         engine: RtspClientEngineConfig {
             transport: RtspTransportPreference::UdpWithTcpFallback,
@@ -198,4 +198,41 @@ async fn test_rtsp_single_track_tcp_fallback_preserves_earlier_udp_track() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn silent_negotiated_video_times_out_and_tears_down_the_dialog() {
+    use client_utils::errors::ClientUtilsError;
+    use media_core::delivery::{DeliveryError, DeliveryPolicy};
+    use rtsp_client::errors::RtspClientError;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("rtsp://{}/live/silent", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_mixed_tracks(listener, false));
+    let mut cfg = RtspClientConfig {
+        engine: RtspClientEngineConfig {
+            transport: RtspTransportPreference::UdpWithTcpFallback,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let DeliveryPolicy::Live {
+        recovery_timeout, ..
+    } = &mut cfg.session.delivery
+    else {
+        panic!("expected live playback");
+    };
+    *recovery_timeout = Duration::from_millis(50);
+    let (_rx, player) = start_player(&url, RtspClient::new(cfg), None);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert!(matches!(
+            player.await.unwrap(),
+            Err(RtspClientError::ClientUtils(ClientUtilsError::Delivery(
+                DeliveryError::RecoveryTimeout
+            )))
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 }

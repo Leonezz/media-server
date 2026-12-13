@@ -190,6 +190,10 @@ impl<T: WireTap> RtmpClient<T> {
                             active_stream_id = Some(stream_id);
                         }
                         RtmpClientEvent::MediaFrame(item) => {
+                            if matches!(&item.frame, MediaFrame::Metadata { metadata, .. } if metadata.video_codec.is_some())
+                            {
+                                delivery.set_video_track(true);
+                            }
                             if !delivery.can_accept(&item) {
                                 pending = Some(item);
                                 break;

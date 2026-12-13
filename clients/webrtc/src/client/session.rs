@@ -61,6 +61,7 @@ pub(super) trait Media: Send {
     fn drive_media(&mut self) -> impl Future<Output = WebRtcClientResult<MediaAction>> + Send;
 
     fn on_event(&mut self, event: WebRtcClientEvent) -> WebRtcClientResult<()>;
+    fn on_media_established(&mut self, _session: &ClientNegotiatedSession) {}
     fn finish(&mut self) -> impl Future<Output = WebRtcClientResult<()>> + Send {
         std::future::ready(Ok(()))
     }
@@ -270,6 +271,9 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                             if client.config.trickle_ice {
                                 queue.trickle(candidate);
                             }
+                        }
+                        WebRtcClientEvent::MediaEstablished => {
+                            self.media.on_media_established(self.engine.negotiated());
                         }
                         WebRtcClientEvent::Closed(_) => {
                             return client

@@ -136,6 +136,7 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
         let mut tx_buf = Vec::with_capacity(65536);
         let mut srv_resp_buf = Vec::with_capacity(4096);
         let mut received_frames = Vec::new();
+        let mut video_tracks = Vec::new();
 
         for _ in 0..40 {
             let mut progressed = false;
@@ -202,8 +203,10 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
             }
 
             for ev in cli.poll_events() {
-                if let MoqClientEngineEvent::Frame(f) = ev {
-                    received_frames.push(f);
+                match ev {
+                    MoqClientEngineEvent::Frame(f) => received_frames.push(f),
+                    MoqClientEngineEvent::VideoTrack { active } => video_tracks.push(active),
+                    _ => {}
                 }
             }
 
@@ -212,6 +215,7 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
             }
         }
 
+        assert_eq!(video_tracks, [true]);
         assert!(
             received_frames
                 .iter()
@@ -557,9 +561,18 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
     // Switching to `video_high` must cancel `video_low`, subscribe `video_high`, and immediately emit VP9 config!
     let mut switch_frames = Vec::new();
     cli.select_video_track(now, "video_high");
+    let mut withdrawn = false;
     for ev in cli.poll_events() {
-        if let MoqClientEngineEvent::Frame(sf) = ev {
-            switch_frames.push(sf.frame);
+        match ev {
+            MoqClientEngineEvent::VideoTrack { active: false } => withdrawn = true,
+            MoqClientEngineEvent::Frame(sf) => {
+                assert!(
+                    withdrawn,
+                    "retire the previous video before delivering new config"
+                );
+                switch_frames.push(sf.frame);
+            }
+            _ => {}
         }
     }
     assert!(switch_frames.iter().any(|f| matches!(
