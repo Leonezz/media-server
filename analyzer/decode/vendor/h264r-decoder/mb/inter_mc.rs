@@ -112,6 +112,10 @@ pub(crate) fn decode_skip_mb(
         8,
     );
 
+    state.probe.motion(
+        [mb_x * 16, mb_y * 16, 16, 16], (0, 0), mv0, &ref0.frame,
+        [&pred_y0, &pred_u0, &pred_v0],
+    );
     if slice_type == SliceType::B
         && let Some(&ref1_idx) = ref_l1.first()
         && let Some(ref1) = dpb.get(ref1_idx)
@@ -358,6 +362,10 @@ pub(crate) fn mc_p_partition(
         cw,
     );
 
+    state.probe.motion(
+        [mb_x * 16 + ox, mb_y * 16 + oy, pw, ph], (0, ref_idx as usize), mv, &ref_pic.frame,
+        [py_slice, pu_slice, pv_slice],
+    );
     let weighted_l0 = pps.weighted_pred_flag.then_some((sh, ref_idx));
     store_p_pred_planes(
         weighted_l0,

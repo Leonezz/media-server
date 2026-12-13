@@ -1,3 +1,4 @@
+use analyzer_core::dependencies::{InputKind, Link, Observation, ReadRole, Stage};
 use analyzer_core::prediction::{
     CandidateOrigin, Decision, PredictionTrace, TemporalScale, Weight, Weighting,
 };
@@ -206,6 +207,53 @@ fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
         let trace = replay
             .trace_prediction(&session, ids[0], &frame, point, || false)
             .unwrap();
+        for plane in &trace.inputs.planes {
+            assert_eq!(plane.issue, None, "filter inputs at {point:?}");
+        }
+        if point == (32, 32) {
+            let groups = &trace.inputs.planes[0].groups;
+            let edge = groups
+                .iter()
+                .find(|g| matches!(g.kind, InputKind::Deblock { vertical: true, .. }))
+                .unwrap();
+            assert_eq!(edge.reads.len(), 32);
+            assert_eq!((edge.reads[4].at, edge.reads[4].value), (point, 101));
+            for (stage, value, n_edges) in [
+                (Stage::PreFilter, 101, 0),
+                (Stage::BeforeEdge(0), 101, 0),
+                (Stage::BeforeEdge(1), 103, 1),
+                (Stage::Deblocked, 103, 2),
+                (Stage::Output, 102, 2),
+            ] {
+                let node =
+                    Observation::from_trace(&session, &trace, Component::Y, stage, 0).unwrap();
+                assert_eq!(node.value, value);
+                let mut count = 0;
+                for op in &node.operations {
+                    match op.kind {
+                        InputKind::Deblock { order, .. } => {
+                            assert_eq!(op.input_stage, Stage::BeforeEdge(order));
+                            count += 1;
+                        }
+                        InputKind::Sao { .. } => {
+                            assert_eq!(stage, Stage::Output);
+                            assert_eq!(op.input_stage, Stage::Deblocked);
+                        }
+                        _ => continue,
+                    }
+                    assert_eq!(op.edges.iter().filter(|e| e.link == Link::Local).count(), 1);
+                }
+                assert_eq!(count, n_edges);
+            }
+            assert!(matches!(
+                groups.last().unwrap().kind,
+                InputKind::Sao {
+                    before: 103,
+                    after: 102,
+                    ..
+                }
+            ));
+        }
         if point == (32, 0) {
             let block = trace.reconstruction.planes[0].as_ref().unwrap();
             assert_eq!(block.pre_filter[0], 101);
@@ -305,6 +353,18 @@ fn filtered_references_survive_cross_slice_windows_and_out_of_order_seeks() {
             .trace_prediction(&session, id, state.frame().unwrap(), point, || false)
             .unwrap();
         let picture = &display[[0, 3, 2, 1][index]];
+        for (c, plane) in trace.inputs.planes.iter().enumerate() {
+            assert_eq!(plane.issue, None, "picture {index}, component {c}");
+            for input in &plane.groups {
+                if let InputKind::Inter { frame, .. } = input.kind {
+                    let poc = session.picture_references(frame).unwrap().poc;
+                    let source = &display[poc as usize].planes[c];
+                    for r in &input.reads {
+                        assert_eq!(r.value, source.get(r.at.0 as usize, r.at.1 as usize));
+                    }
+                }
+            }
+        }
         assert_eq!(
             session.picture_references(id).unwrap().poc,
             i64::from(picture.poc)
@@ -345,6 +405,30 @@ fn edge_sao_without_deblocking_preserves_native_ten_bit_chroma() {
         0xbf, 0x64, 0x1d, 0xa1, 0x76, 0x21, 0x5f, 0xac, 0x82, 0x89, 0xb5, 0x4b, 0xdb,
     ];
     let trace = trace_one(EDGE, (1, 1));
+    let sao = trace.inputs.planes[0].groups.last().unwrap();
+    assert!(matches!(
+        sao.kind,
+        InputKind::Sao {
+            before: 437,
+            after: 432,
+            offset: -5,
+            edge_class: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(sao.reads[0].value, 437);
+    assert_eq!(sao.reads.len(), 3);
+    assert!(
+        sao.reads[1..]
+            .iter()
+            .all(|r| r.role == ReadRole::SaoNeighbor)
+    );
+    assert!(
+        trace.inputs.planes[1]
+            .groups
+            .iter()
+            .all(|g| !matches!(g.kind, InputKind::Sao { .. }))
+    );
     assert_native_filters(EDGE, &trace);
     let filters = trace.filters.unwrap();
     assert_eq!(
@@ -774,6 +858,60 @@ fn trace_open_gop_follows_the_selected_segment_and_rejects_inconsistent_replay()
         .trace_prediction(&session, ids[6], &image, (0, 0), || false)
         .unwrap();
     assert!(recovered.unit.motion.iter().all(Option::is_some));
+}
+
+#[test]
+fn direct_inputs_preserve_extended_coordinates_slots_and_missing_neighbors() {
+    let (session, ids) = stream(TRANSLATION);
+    let mut primary = HybridVideoDecoder::new();
+    let mut replay = HybridVideoDecoder::new();
+    for index in [1, 0, 2, 1] {
+        let id = ids[index];
+        let state = primary.decode_frame(&session, id);
+        for point in [(0, 0), (8, 0), (32, 32)] {
+            let trace = replay
+                .trace_prediction(&session, id, state.frame().unwrap(), point, || false)
+                .unwrap();
+            for (c, plane) in trace.inputs.planes.iter().enumerate() {
+                assert_eq!(plane.issue, None);
+                let group = &plane.groups[0];
+                if index == 0 {
+                    let InputKind::Intra { default_value, .. } = group.kind else {
+                        panic!("intra")
+                    };
+                    if point == (0, 0) {
+                        assert!(group.reads.is_empty());
+                        assert_eq!(default_value, Some(128));
+                    } else if c == 0 && point == (8, 0) {
+                        assert_eq!(group.reads[0].at, (7, 0));
+                        assert_eq!(group.reads[0].value, 64);
+                        assert_eq!(group.reads[0].role, ReadRole::Left);
+                    }
+                } else if point == (32, 32) || (index == 1 && point == (0, 0)) {
+                    let InputKind::Inter {
+                        list, slot, frame, ..
+                    } = group.kind
+                    else {
+                        panic!("reference")
+                    };
+                    assert_eq!((list, slot, frame), (0, index - 1, ids[0]));
+                    assert_eq!(group.reads.len(), 1);
+                    let read = group.reads[0];
+                    if point == (0, 0) {
+                        assert_eq!(read.at, (0, 0));
+                        assert_eq!(
+                            read.extended_from,
+                            Some(if c == 0 { (-4, -2) } else { (-2, -1) })
+                        );
+                    } else {
+                        assert_eq!(read.extended_from, None);
+                        let source = if index == 1 { (28, 30) } else { (32, 32) };
+                        assert_eq!(read.at, Component::ALL[c].point(source));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

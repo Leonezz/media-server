@@ -1,4 +1,5 @@
 mod blocks;
+mod dependencies;
 mod filters;
 mod matrix;
 mod paired;
@@ -708,7 +709,7 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                         Button::new("trace-prediction")
                             .label("Trace pixel")
                             .tooltip(
-                                "Inspect prediction, coefficients, reconstruction and loop filters at this pixel",
+                                "Inspect prediction, reconstruction, loop filters and sample dependencies",
                             )
                             .xsmall()
                             .outline()

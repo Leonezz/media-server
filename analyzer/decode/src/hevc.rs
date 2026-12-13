@@ -2,6 +2,7 @@
 //! access-unit boundaries and open-GOP dependencies, independently of pixels.
 
 mod blocks;
+mod inputs;
 mod reconstruct;
 mod trace;
 

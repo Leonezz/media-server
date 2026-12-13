@@ -357,9 +357,9 @@ block map against the displayed picture, then checks the selected reference
 slots, candidate arithmetic and every visible 4×4 cell in the reported
 partition, including partially cropped cells. A missing map, unsupported slice,
 damaged picture or disagreement leaves the ordinary preview intact. A
-[trace](core/src/prediction.rs) retains one decision, its inputs, the
-selected reconstruction blocks and three small filter windows. Frames, decoder scratch and reference
-handles stay with the decoder.
+[trace](core/src/prediction.rs) retains one decision, the selected reconstruction
+blocks, three small filter windows and native input groups at the locked point.
+Frames, decoder scratch and reference handles stay with the decoder.
 
 * [AVC](decode/src/avc/trace.rs) captures macroblock and subpartition
   geometry, neighbor inputs, directional, single-match and median rules,
@@ -450,13 +450,15 @@ subsampling. Each [window](core/src/reconstruction.rs) covers up to 8×8
 visible samples in coded component coordinates. At the picture edges the
 window shifts inward. The decoder copies just those samples at each boundary.
 
-* [AVC](decode/src/avc/trace.rs) observes the real deblocking call and records
-  the slice disable mode and effective αC0 and β offsets.
+* [AVC](decode/src/avc/trace.rs) records the slice disable mode and effective
+  αC0 and β offsets. Its [trace dispatcher](decode/src/avc/deblock.rs) calls
+  the backend kernels in macroblock, direction, edge and lane order.
 * [HEVC](decode/src/hevc/trace.rs) observes reconstruction, deblocking and SAO
   after all segments have decoded. The pinned backend exposes one combined
-  call. When both stages are enabled, the replay masks SAO for the first call
-  and deblocking for the second. Each kernel runs once. The replay restores
-  the flags before building the block map or retaining the reference. The
+  call. The replay masks SAO and temporarily replaces the inactive direction's
+  strengths with zeros to observe vertical and horizontal deblocking separately.
+  It then masks deblocking for SAO. The replay restores the strengths and
+  flags before building the block map or retaining the reference. The
   [CTU reader](decode/vendor/rusty_h265/ctu.rs) records an explicit left or
   above SAO merge at the lock. Resolved offsets, bypass and boundary strengths
   come from the verified block map.
@@ -466,6 +468,69 @@ blocks, verifies disabled stages and per-sample bypass, then compares the
 output with the displayed YUV planes after bit-depth conversion. A failed
 check leaves the other trace pages available. Ordinary replay, thumbnail
 generation and the primary decoder cursor do not collect these windows.
+
+### Sample dependencies
+
+Lock a pixel in **Picture** and open **Trace pixel → Dependencies**.
+**Direct** shows the inputs observed during that replay. The toolbar keeps
+the visible luma lock while the [detail panel](gpui/src/presenters/stage/video/dependencies.rs)
+uses coded **Y**, **Cb** or **Cr** coordinates. **Area** requests 1×1,
+2×2 or 4×4 samples on that component's grid. The square shifts inward at
+the crop boundary. Changing component returns to one direct sample.
+
+Choose **1 hop** to reconstruct the sources of the direct inputs. **2 hops**
+and **3 hops** continue from those sources. Click **Sample** in a row to
+inspect its upstream operations. The left list keeps the lock and all
+expanded samples available. **Slice** opens the selected sample's own slice.
+For example, at Y (32, 32) in [translation.h265](decode/tests/translation.h265),
+#4 reads #3 at (28, 30). At the same lock #5 selects L0[1] and reads #3
+at (32, 32). Its other candidate #4 contributes no samples.
+
+**Trace input** replays one chosen row, including a tap beyond the scan
+budget. It keeps the lock and the verified chain to that row. Continue up
+to three hops or choose a different branch from an earlier sample.
+**Back to results** restores the original graph and selection immediately.
+Only one previous result is retained. The JSON for a single path marks
+`focused` as true and labels unselected branches `deferred`.
+
+The [capture](decode/src/dependencies.rs) records logical inputs at native
+precision. The [graph](core/src/dependencies.rs) distinguishes four boundaries.
+
+| Operation | Input boundary | Meaning of one row |
+| --- | --- | --- |
+| Inter prediction | Reference picture output | One interpolation input on the selected list and slot. An arrow between coordinates shows the requested position and the clamped read. Coded padding outside the crop has a value but no visible probe. |
+| Intra prediction | Same picture before filtering | A neighbor gathered for the block before substitution or smoothing. A default for a block with no neighbors has no source edge. |
+| Deblocking | Immediately before that ordered edge | One sample in the lane or segment consulted by the kernel. Earlier edges can already have changed its value. |
+| HEVC SAO | After deblocking | The center and, for edge classification, the available neighbor pair. Band classification uses the center alone. |
+
+[AVC](decode/src/avc/inputs.rs) reads the same decoded reference planes as the
+block kernel and verifies each list's result after half-pel rounding, clipping
+and quarter-pel averaging. [HEVC](decode/src/hevc/inputs.rs) captures the
+kernel's reference or padded input, checks it against the decoded picture and
+verifies the signed intermediate before weighting. Repeated taps on one
+clamped position keep their own coefficients. Discarded inputs and local
+filter centers have no upstream replay. A gathered neighbor or filter input
+shows a potential dependency. A measured change comes from comparing the
+sample before and after an operation.
+
+The [runtime](runtime/src/dependencies.rs) starts with the lock and visits
+the rest of the region in raster order before expanding inputs breadth first.
+Within a component it shares probes by frame, coded position and boundary,
+including the deblocking edge order. An upstream value must agree with the
+observed input before the graph links it. The workbench allows 24 probes
+including the lock, 128 KiB of compact JSON and 512 track records per cold
+seek. Depth, probe and byte limits leave explicit stops. Missing references,
+damaged pictures, unavailable decode stages and mismatched values have
+distinct outcomes. **Stop replay** preserves the last completed graph.
+
+**Export JSON** saves the current graph as `yams.pixel-dependencies.v1`.
+It includes the source name, byte count, session-local source ID and revision,
+track, component, crop, lock, region, limits and root outcomes. Each node
+identifies the frame, POC, slice and its half-open byte range in the analyzed
+source. Operations retain inputs and weights alongside reconstruction and
+filter values. Links index the `nodes` array from zero. The
+[workbench](app/src/projection/dependencies.rs) numbers samples from one.
+The export retains neither the source buffer nor any decoder surfaces.
 
 ### Data ownership and acquisition
 
@@ -477,6 +542,7 @@ generation and the primary decoder cursor do not collect these windows.
 | Locked prediction unit | Decode replays the picture, copying the decision and inputs for one selected luma position. App resolves the owning slice and final references. | Prediction trace and paired viewer. |
 | Locked reconstruction | Decode copies the selected component blocks, scan positions, inverse stages and native samples during the prediction replay. App projects independent sample and coefficient cursors. | Reconstruction inspector. |
 | Locked filter region | Decode retains bounded native windows at each filter boundary. App compares stages, computes signed deltas and locates changed samples. | Filters inspector. |
+| Sample dependencies | Decode captures native inputs. Core models stage-specific edges. Runtime verifies upstream samples under replay and size limits. App projects navigation and stop reasons. | Dependencies inspector and JSON export. |
 
 **Request identity.** Bind a detail request to source, revision, track, frame,
 decode generation and requested data. A pixel replay includes all three planes
@@ -487,7 +553,7 @@ close or source change. Bound replay, cached bytes and displayed edges independe
 A partial range must report its examined extent and gaps.
 
 **Coordinates and precision.** Preserve coded size, visible crop, chroma subsampling
-and source bit depth alongside future traces. Convert a displayed luma point to
+and source bit depth alongside traces. Convert a displayed luma point to
 coded coordinates, add the signed motion vector in quarter-sample units, then
 subtract the reference crop origin for display. Preserve fractional and out-of-view
 positions. Distinguish coded padding from boundary extension. Show interpolation
@@ -511,7 +577,7 @@ inferring transform boundaries from identical cells or pixel changes from filter
 | 4 · Prediction decisions (implemented) | [Inspect reference marking and replay a locked prediction unit](#prediction-decisions). | [AVC](decode/tests/avc.rs) checks subpartitions, prediction rules, Skip and Direct. [HEVC](decode/tests/hevc.rs) checks asymmetric splits, duplicate candidates and unused temporal inputs. Both verify weights and bidirectional motion against ordinary replay. |
 | 5 · Residual and reconstruction (implemented) | [Inspect native samples and coefficients](#residual-and-reconstruction) for the locked Y, Cb and Cr blocks. | [AVC](decode/tests/avc.rs) covers 4×4, 8×8, DC routing, weighted Skip, CAVLC scans and PCM. [HEVC](decode/tests/hevc.rs) covers clipping, uncoded blocks, transform skip, transquant bypass, chroma, 10/12-bit sources and pre-filter differences. |
 | 6 · In-loop filters (implemented) | [Compare native filter stages](#in-loop-filters) and step through changed samples at a locked point. | [AVC](decode/tests/avc.rs) checks inner and macroblock edges and all three disable modes. [HEVC](decode/tests/hevc.rs) checks both merge directions, bypass, disabled stages and native output against ordinary single-call filtering before preview conversion. |
-| 7 · Dependency tracing | For a selected region, record actual reference reads, interpolation taps, intra neighbors and filter inputs. Traverse typed edges under depth and byte limits. Export source identity, coordinates, observations and incomplete paths. | Compare traced inputs to decoder reads on small fixtures. Keep potential dependencies distinct from measured pixel changes. Report the first unsupported stage on an incomplete path. |
+| 7 · Dependency tracing (implemented) | [Follow sample inputs](#sample-dependencies) for a locked region and export the verified graph and its incomplete paths. | [AVC](decode/src/avc/inputs.rs) and [HEVC](decode/src/hevc/inputs.rs) verify every interpolation phase. [Traversal tests](runtime/src/dependencies.rs) cover both lists, edge extension, value mismatches, cancellation, budget limits and export. [Store tests](gpui/src/stores/engine_store/prediction.rs) reject stale completions. |
 
 For each new observation, compare trace-on and trace-off output, random seeks
 and sequential replay. Exercise stale completions, large frames and cancellation

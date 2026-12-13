@@ -908,6 +908,13 @@ impl EngineStore {
                 format!("slice_{}_{}.{}", range.start_frame, range.end_frame, ext)
             }
             Export::Report => format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
+            Export::Dependencies(graph) => {
+                let (x, y) = graph.locked_visible_luma;
+                format!(
+                    "dependencies_{}_{:?}_{x}_{y}.json",
+                    graph.nodes[0].address.frame.0, graph.component
+                )
+            }
             Export::Audio { context, samples } => {
                 let millis = |n: usize| {
                     (context.start_us as f64 / 1000.

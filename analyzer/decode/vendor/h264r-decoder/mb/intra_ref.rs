@@ -13,18 +13,20 @@ use h264r_common::transform::hadamard::hadamard_2x2;
 use h264r_common::transform::quant::{dequant_4x4, dequant_chroma_dc_2x2};
 
 use super::PictureState;
+use crate::{dependencies::InputCapture, prediction::rect};
 
 pub(crate) fn write_intra_chroma_pred(
     frame: &mut FrameBuf,
     mb_x: usize,
     mb_y: usize,
     chroma_mode: IntraChromaMode,
+    inputs: &mut InputCapture,
 ) {
     let c_stride = frame.c_stride();
     let cx = mb_x * 8;
     let cy = mb_y * 8;
 
-    let ref_u = gather_intra_chroma_ref(&frame.u, c_stride, cx, cy);
+    let ref_u = gather_intra_chroma_ref(&frame.u, c_stride, cx, cy, (inputs, 1, chroma_mode as u8));
     let mut pred_u = [0u8; 64];
     predict_chroma_8x8(chroma_mode, &ref_u, &mut pred_u, 8);
     for row in 0..8 {
@@ -32,7 +34,7 @@ pub(crate) fn write_intra_chroma_pred(
             .copy_from_slice(&pred_u[row * 8..row * 8 + 8]);
     }
 
-    let ref_v = gather_intra_chroma_ref(&frame.v, c_stride, cx, cy);
+    let ref_v = gather_intra_chroma_ref(&frame.v, c_stride, cx, cy, (inputs, 2, chroma_mode as u8));
     let mut pred_v = [0u8; 64];
     predict_chroma_8x8(chroma_mode, &ref_v, &mut pred_v, 8);
     for row in 0..8 {
@@ -126,14 +128,15 @@ pub(crate) fn gather_intra_4x4_ref(
     px: usize,
     py: usize,
     blk_idx: usize,
+    (inputs, mode): (&mut InputCapture, u8),
 ) -> Intra4x4Ref {
     let has_top = py > 0;
     let has_left = px > 0;
     let mut top = [128u8; 8];
     let mut left = [128u8; 4];
+    let tr_avail = px + 4 < width && !matches!(blk_idx, 3 | 7 | 11 | 13 | 15);
 
     if has_top {
-        let tr_avail = px + 4 < width && !matches!(blk_idx, 3 | 7 | 11 | 13 | 15);
         for (i, slot) in top.iter_mut().take(4).enumerate() {
             *slot = y[(py - 1) * stride + px + i];
         }
@@ -156,6 +159,10 @@ pub(crate) fn gather_intra_4x4_ref(
     } else {
         128
     };
+    inputs.intra(0, rect(px, py, 4, 4), mode,
+        top.into_iter().take(if tr_avail { 8 } else { 4 }).map(|v| has_top.then_some(v)),
+        left.into_iter().map(|v| has_left.then_some(v)),
+        (has_top && has_left).then_some(top_left));
     Intra4x4Ref {
         top,
         left,
@@ -171,17 +178,18 @@ pub(crate) fn gather_intra_8x8_ref(
     width: usize,
     px: usize,
     py: usize,
+    (inputs, mode): (&mut InputCapture, u8),
 ) -> Intra8x8Ref {
     let has_top = py > 0;
     let has_left = px > 0;
     let has_top_left = has_top && has_left;
     let mut top = [128u8; 16];
     let mut left = [128u8; 8];
+    let tr_avail = px + 8 < width && !((px & 15) == 8 && (py & 15) == 8);
     if has_top {
         for (i, slot) in top.iter_mut().take(8).enumerate() {
             *slot = y[(py - 1) * stride + px + i];
         }
-        let tr_avail = px + 8 < width && !((px & 15) == 8 && (py & 15) == 8);
         if tr_avail {
             for i in 0..8 {
                 top[8 + i] = y[(py - 1) * stride + px + 8 + i];
@@ -201,6 +209,10 @@ pub(crate) fn gather_intra_8x8_ref(
     } else {
         128
     };
+    inputs.intra(0, rect(px, py, 8, 8), mode,
+        top.into_iter().take(if tr_avail { 16 } else { 8 }).map(|v| has_top.then_some(v)),
+        left.into_iter().map(|v| has_left.then_some(v)),
+        (has_top && has_left).then_some(top_left));
     Intra8x8Ref {
         top,
         left,
@@ -216,6 +228,7 @@ pub(crate) fn gather_intra_16x16_ref(
     stride: usize,
     px: usize,
     py: usize,
+    (inputs, mode): (&mut InputCapture, u8),
 ) -> Intra16x16Ref {
     let has_top = py > 0;
     let has_left = px > 0;
@@ -234,6 +247,10 @@ pub(crate) fn gather_intra_16x16_ref(
     } else {
         128
     };
+    inputs.intra(0, rect(px, py, 16, 16), mode,
+        top.into_iter().take(16).map(|v| has_top.then_some(v)),
+        left.into_iter().map(|v| has_left.then_some(v)),
+        (has_top && has_left).then_some(top_left));
     Intra16x16Ref {
         top,
         left,
@@ -248,6 +265,7 @@ pub(crate) fn gather_intra_chroma_ref(
     stride: usize,
     cx: usize,
     cy: usize,
+    (inputs, component, mode): (&mut InputCapture, usize, u8),
 ) -> IntraChromaRef {
     let has_top = cy > 0;
     let has_left = cx > 0;
@@ -266,6 +284,10 @@ pub(crate) fn gather_intra_chroma_ref(
     } else {
         128
     };
+    inputs.intra(component, rect(cx, cy, 8, 8), mode,
+        top.into_iter().take(8).map(|v| has_top.then_some(v)),
+        left.into_iter().map(|v| has_left.then_some(v)),
+        (has_top && has_left).then_some(top_left));
     IntraChromaRef {
         top,
         left,

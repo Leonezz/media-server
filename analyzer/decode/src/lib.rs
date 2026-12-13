@@ -3,6 +3,7 @@ mod avc;
 mod blocks;
 mod context;
 pub mod demo;
+mod dependencies;
 #[cfg(test)]
 mod diagnostic;
 pub mod errors;

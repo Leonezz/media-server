@@ -37,14 +37,20 @@ pub(super) mod cabac_mb;
 mod cabac_b;
 
 pub(super) struct Probe<'a> {
-    capture: &'a mut Capture,
+    pub(super) capture: &'a mut Capture,
+    pub(super) references: &'a std::collections::BTreeMap<i64, super::reconstruct::ReferenceInfo>,
     cabac: bool,
     dc: [Option<DcGroup>; 3],
 }
 
 impl<'a> Probe<'a> {
-    pub fn new(capture: &'a mut Capture, cabac: bool) -> Self {
+    pub fn new(
+        capture: &'a mut Capture,
+        cabac: bool,
+        references: &'a std::collections::BTreeMap<i64, super::reconstruct::ReferenceInfo>,
+    ) -> Self {
         Self {
+            references,
             capture,
             cabac,
             dc: [const { None }; 3],

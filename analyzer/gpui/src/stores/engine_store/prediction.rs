@@ -6,9 +6,17 @@ use std::sync::{
 };
 
 use analyzer_app::{ReconstructionSelection, SessionState};
-use analyzer_core::{SourceId, prediction::PredictionTrace};
+use analyzer_core::{
+    SourceId,
+    dependencies::{DependencyGraph, InputIndex, Limits},
+    prediction::PredictionTrace,
+};
 use analyzer_decode::DecodeState;
-use analyzer_runtime::decode::DecodeKey;
+use analyzer_runtime::{
+    Export,
+    decode::DecodeKey,
+    dependencies::{trace_dependencies, trace_input},
+};
 use gpui::Context;
 
 use super::{EngineStore, matches_target};
@@ -18,6 +26,64 @@ pub(crate) enum TracePage {
     Prediction,
     Reconstruction,
     Filters,
+    Dependencies,
+}
+
+#[derive(Default)]
+pub(crate) struct DependencyView {
+    pub graph: Option<Arc<DependencyGraph>>,
+    pub selected: usize,
+    pub error: Option<String>,
+    // One return point for the entire path, independent of the number of hops.
+    previous: Option<(Arc<DependencyGraph>, usize)>,
+    pending: Option<(Limits, Arc<AtomicBool>)>,
+}
+
+impl DependencyView {
+    pub fn pending(&self) -> Option<Limits> {
+        self.pending.as_ref().map(|(limits, _)| *limits)
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(_, stop)| stop.load(Ordering::Relaxed))
+    }
+
+    fn stop(&self) {
+        if let Some((_, token)) = &self.pending {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn publish(&mut self, result: Result<DependencyGraph, String>) {
+        match result {
+            Ok(graph) => {
+                if graph.focused {
+                    if self.previous.is_none() {
+                        self.previous = self.graph.take().map(|old| (old, self.selected));
+                    }
+                    self.selected = graph.nodes.len() - 1;
+                } else {
+                    self.previous = None;
+                    self.selected = 0;
+                }
+                self.graph = Some(Arc::new(graph));
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn restore(&mut self) {
+        if self.pending.is_none()
+            && let Some((graph, selected)) = self.previous.take()
+        {
+            self.graph = Some(graph);
+            self.selected = selected;
+            self.error = None;
+        }
+    }
 }
 
 pub(crate) struct PredictionView {
@@ -29,6 +95,7 @@ pub(crate) struct PredictionView {
     pub result: Option<Result<PredictionTrace, String>>,
     pub page: TracePage,
     pub selection: ReconstructionSelection,
+    pub dependencies: DependencyView,
 }
 
 impl PredictionView {
@@ -42,6 +109,7 @@ impl PredictionView {
             result: None,
             page: TracePage::Prediction,
             selection: ReconstructionSelection::default(),
+            dependencies: DependencyView::default(),
         }
     }
 
@@ -56,6 +124,7 @@ impl PredictionView {
 
 impl Drop for PredictionView {
     fn drop(&mut self) {
+        self.dependencies.stop();
         self.stop.store(true, Ordering::Relaxed);
     }
 }
@@ -68,21 +137,39 @@ impl EngineStore {
     }
 
     pub(crate) fn prediction_busy(&self) -> bool {
-        self.prediction.as_ref().is_some_and(|v| v.result.is_none())
+        self.prediction
+            .as_ref()
+            .is_some_and(|v| v.result.is_none() || v.dependencies.pending.is_some())
     }
 
-    /// All three pages inspect one immutable replay. Keep the plane and
-    /// independent matrix cursors across page switches.
+    /// Direct inputs come from the same immutable replay as the matrices.
+    /// Only a region or an explicit request for more hops starts a worker.
     pub(crate) fn update_trace_view(
         &mut self,
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut TracePage, &mut ReconstructionSelection),
     ) {
+        let session = self.active_tab().session.clone();
         if let Some(view) = self.prediction.as_mut()
-            && matches!(view.result, Some(Ok(_)))
+            && let Some(Ok(trace)) = view.result.as_ref()
             && !view.stop.load(Ordering::Relaxed)
         {
+            let previous = view.selection.component;
             update(&mut view.page, &mut view.selection);
+            let component = view.selection.component;
+            if previous != component {
+                view.dependencies.stop();
+                view.dependencies.graph = None;
+                view.dependencies.previous = None;
+                view.dependencies.selected = 0;
+                view.dependencies.error = None;
+            }
+            if view.page == TracePage::Dependencies && view.dependencies.graph.is_none() {
+                view.dependencies.publish(
+                    DependencyGraph::start(&session, trace, component, Limits::default())
+                        .map_err(str::to_owned),
+                );
+            }
             cx.notify();
         }
     }
@@ -90,9 +177,10 @@ impl EngineStore {
     fn cancel_prediction(&mut self) {
         if let Some(view) = self.prediction.as_ref() {
             view.stop.store(true, Ordering::Relaxed);
+            view.dependencies.stop();
             // A running request retains its slot until the worker acknowledges
             // cancellation, preventing repeated clicks from spawning replays.
-            if view.result.is_some() {
+            if view.result.is_some() && view.dependencies.pending.is_none() {
                 self.prediction = None;
             }
         }
@@ -107,6 +195,154 @@ impl EngineStore {
     pub(crate) fn close_prediction(&mut self, cx: &mut Context<Self>) {
         self.cancel_prediction();
         cx.notify();
+    }
+
+    pub(crate) fn select_dependency(&mut self, node: usize, cx: &mut Context<Self>) {
+        if let Some(view) = self.prediction.as_mut()
+            && view
+                .dependencies
+                .graph
+                .as_ref()
+                .is_some_and(|g| node < g.nodes.len())
+        {
+            view.dependencies.selected = node;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn stop_dependencies(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_prediction() {
+            view.dependencies.stop();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn restore_dependencies(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.prediction.as_mut() {
+            view.dependencies.restore();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn follow_input(&mut self, input: InputIndex, cx: &mut Context<Self>) {
+        let Some(view) = self.active_prediction() else {
+            return;
+        };
+        let Some(graph) = view.dependencies.graph.clone() else {
+            return;
+        };
+        if input.node != view.dependencies.selected || view.dependencies.pending.is_some() {
+            return;
+        }
+        let session = self.active_tab().session.clone();
+        self.run_dependencies(
+            graph.limits,
+            move |stop| trace_input(&session, &graph, input, || stop.load(Ordering::Relaxed)),
+            cx,
+        );
+    }
+
+    pub(crate) fn follow_dependencies(&mut self, limits: Limits, cx: &mut Context<Self>) {
+        let session = self.active_tab().session.clone();
+        let Some(view) = self.prediction.as_mut() else {
+            return;
+        };
+        let Some(Ok(trace)) = view.result.as_ref() else {
+            return;
+        };
+        if view.stop.load(Ordering::Relaxed) || view.dependencies.pending.is_some() {
+            return;
+        }
+        let component = view.selection.component;
+        if limits.side == 1 && limits.depth == 0 {
+            view.dependencies.publish(
+                DependencyGraph::start(&session, trace, component, limits).map_err(str::to_owned),
+            );
+            cx.notify();
+            return;
+        }
+        let trace = trace.clone();
+        self.run_dependencies(
+            limits,
+            move |stop| {
+                trace_dependencies(&session, &trace, component, limits, || {
+                    stop.load(Ordering::Relaxed)
+                })
+            },
+            cx,
+        );
+    }
+
+    fn run_dependencies(
+        &mut self,
+        limits: Limits,
+        task: impl FnOnce(&AtomicBool) -> Result<DependencyGraph, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.prediction.as_mut() else {
+            return;
+        };
+        let token = Arc::new(AtomicBool::new(false));
+        view.dependencies.pending = Some((limits, token.clone()));
+        view.dependencies.error = None;
+        cx.spawn(async move |this, cx| {
+            let stop = token.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { task(&stop) })
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                store.finish_dependencies(&token, result);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_dependencies(
+        &mut self,
+        token: &Arc<AtomicBool>,
+        result: Result<DependencyGraph, String>,
+    ) {
+        let Some(view) = self.prediction.as_ref() else {
+            return;
+        };
+        if !view
+            .dependencies
+            .pending
+            .as_ref()
+            .is_some_and(|(_, t)| Arc::ptr_eq(token, t))
+        {
+            return;
+        }
+        if !view.current(self.active_tab()) || self.engine.secondary_tab().is_some() {
+            self.prediction = None;
+            return;
+        }
+        let view = self.prediction.as_mut().unwrap();
+        view.dependencies.pending = None;
+        if !token.load(Ordering::Relaxed) {
+            view.dependencies.publish(result);
+        }
+    }
+
+    pub(crate) fn export_dependencies(&mut self, cx: &mut Context<Self>) {
+        let Some(graph) = self
+            .active_prediction()
+            .and_then(|v| v.dependencies.graph.clone())
+        else {
+            return;
+        };
+        let task_id = self.engine.begin_export();
+        let tab = self.active_tab();
+        self.prompt_export(
+            task_id,
+            tab.id,
+            tab.session.clone(),
+            Export::Dependencies(graph),
+            cx,
+        );
     }
 
     fn finish_prediction(&mut self, result: Result<PredictionTrace, String>) {
@@ -172,10 +408,124 @@ mod tests {
     use analyzer_core::{
         ByteSource, EntityAnchor, FrameId, InputFormat, SessionBuilder, SessionOrigin, ingest,
     };
-    use analyzer_decode::ChannelView;
+    use analyzer_decode::{ChannelView, HybridVideoDecoder, VideoDecoder};
     use analyzer_runtime::decode::DecodeMode;
 
     use super::*;
+
+    fn begin(store: &mut EngineStore) {
+        let tab = store.active_tab();
+        let key = DecodeKey {
+            session_id: tab.id,
+            frame_id: FrameId(4),
+            decode_gen: tab.decode_gen,
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        store.prediction = Some(PredictionView::new(tab, key, (32, 32)));
+    }
+
+    #[test]
+    fn stopped_and_stale_dependency_workers_cannot_replace_the_visible_graph() {
+        let bytes = include_bytes!("../../../../decode/tests/translation.h265");
+        let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
+        let mut draft = ingest::annexb::ingest_annexb(&source, true).unwrap();
+        let mut builder =
+            SessionBuilder::new(InputFormat::AnnexBHevc, SessionOrigin::LiveTransport);
+        let input = builder.snapshot_appended(source.clone(), &mut draft);
+        let mut store = EngineStore::new(vec![("live".into(), None, PreparedSession::new(input))]);
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(4))));
+        begin(&mut store);
+        let session = store.active_tab().session.clone();
+        let view = store.active_prediction().unwrap();
+        let id = view.key.frame_id;
+        let state = HybridVideoDecoder::new().decode_frame(&session, id);
+        let trace = HybridVideoDecoder::new()
+            .trace_prediction(&session, id, state.frame().unwrap(), view.point, || false)
+            .unwrap();
+        let component = view.selection.component;
+        let direct =
+            DependencyGraph::start(&session, &trace, component, Limits::default()).unwrap();
+        let limits = Limits {
+            depth: 1,
+            ..Limits::default()
+        };
+        let deeper = trace_dependencies(&session, &trace, component, limits, || false).unwrap();
+        store.finish_prediction(Ok(trace));
+        store
+            .prediction
+            .as_mut()
+            .unwrap()
+            .dependencies
+            .publish(Ok(direct));
+        let pending = |store: &mut EngineStore| {
+            let token = Arc::new(AtomicBool::new(false));
+            store.prediction.as_mut().unwrap().dependencies.pending = Some((limits, token.clone()));
+            token
+        };
+        let depth = |store: &EngineStore| {
+            store
+                .active_prediction()
+                .unwrap()
+                .dependencies
+                .graph
+                .as_ref()
+                .unwrap()
+                .limits
+                .depth
+        };
+        let cancelled = pending(&mut store);
+        store.active_prediction().unwrap().dependencies.stop();
+        assert!(store.prediction_busy());
+        store.finish_dependencies(&cancelled, Ok(deeper.clone()));
+        assert_eq!(depth(&store), 0);
+        assert!(!store.prediction_busy());
+        let next = pending(&mut store);
+        store.finish_dependencies(&cancelled, Err("Old task".into()));
+        assert!(store.prediction_busy());
+        assert!(
+            store
+                .active_prediction()
+                .unwrap()
+                .dependencies
+                .error
+                .is_none()
+        );
+        store.engine.active_tab_mut().session =
+            Arc::new(builder.snapshot_appended(source.clone(), &mut draft));
+        store.finish_dependencies(&next, Ok(deeper.clone()));
+        assert_eq!(depth(&store), 1);
+        let original = store
+            .active_prediction()
+            .unwrap()
+            .dependencies
+            .graph
+            .clone()
+            .unwrap();
+        let chosen = InputIndex {
+            node: 1,
+            operation: 0,
+            edge: 0,
+        };
+        let path = trace_input(&session, &original, chosen, || false).unwrap();
+        let state = &mut store.prediction.as_mut().unwrap().dependencies;
+        state.selected = 1;
+        state.publish(Ok(path));
+        assert_eq!(state.selected, 2);
+        assert!(state.graph.as_ref().unwrap().focused);
+        state.restore();
+        assert_eq!(state.selected, 1);
+        assert!(Arc::ptr_eq(state.graph.as_ref().unwrap(), &original));
+        let damaged = pending(&mut store);
+        draft.frames[3].is_corrupted = true;
+        builder.reset_diagnostics();
+        store.engine.active_tab_mut().session =
+            Arc::new(builder.snapshot_appended(source, &mut draft));
+        store.finish_dependencies(&damaged, Ok(deeper));
+        assert!(store.prediction.is_none());
+        assert!(damaged.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn a_stopped_or_replaced_prediction_never_reappears_on_return() {
@@ -189,16 +539,6 @@ mod tests {
             EngineStore::new(vec![("live".into(), None, PreparedSession::new(session))]);
         let select = |id| AppCommand::SelectAnchor(EntityAnchor::Frame(FrameId(id)));
         store.engine.reduce(select(4));
-        let begin = |store: &mut EngineStore| {
-            let tab = store.active_tab();
-            let key = DecodeKey {
-                session_id: tab.id,
-                frame_id: FrameId(4),
-                decode_gen: tab.decode_gen,
-                mode: DecodeMode::Video(ChannelView::Rgb),
-            };
-            store.prediction = Some(PredictionView::new(tab, key, (32, 32)));
-        };
         begin(&mut store);
         store.cancel_prediction();
         assert!(store.prediction_busy() && store.active_prediction().is_none());

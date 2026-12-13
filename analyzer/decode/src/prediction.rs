@@ -9,8 +9,8 @@ use analyzer_core::{
 };
 
 use crate::{
-    DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap, filters::FilterCapture,
-    reconstruction::ReconstructionCapture,
+    DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap, dependencies::InputCapture,
+    filters::FilterCapture, reconstruction::ReconstructionCapture,
 };
 
 pub(crate) struct Capture {
@@ -19,6 +19,7 @@ pub(crate) struct Capture {
     pub unit: Option<PredictionUnit>,
     pub reconstruction: ReconstructionCapture,
     pub filters: FilterCapture,
+    pub inputs: InputCapture,
     duplicate: bool,
 }
 
@@ -225,6 +226,12 @@ impl HybridVideoDecoder {
             unit: None,
             reconstruction: ReconstructionCapture::new(coded, expected.source_bit_depth),
             filters: FilterCapture::new(coded, crop),
+            inputs: InputCapture::new(
+                coded,
+                map.picture_geometry(),
+                &slice.lists,
+                expected.source_bit_depth,
+            ),
             duplicate: false,
         };
         let replay = self.decode(session, frame, true, Some(&mut capture), &mut cancelled);
@@ -269,7 +276,12 @@ impl HybridVideoDecoder {
         }
         let reconstruction = capture.reconstruction.finish();
         let filters = capture.filters.finish(map, expected, &reconstruction);
+        let inputs = capture
+            .inputs
+            .finish(&unit, &reconstruction, filters.as_deref().ok());
         Ok(PredictionTrace {
+            source_id: session.source_id,
+            revision: session.revision,
             frame,
             slice: slice.sub_unit_id,
             visible,
@@ -278,6 +290,7 @@ impl HybridVideoDecoder {
             unit,
             reconstruction,
             filters,
+            inputs,
         })
     }
 }

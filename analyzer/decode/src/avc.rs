@@ -1,6 +1,8 @@
 //! OpenH264 preview and optional macroblock reconstruction share one AVC replay.
 
 mod blocks;
+mod deblock;
+mod inputs;
 mod reconstruct;
 mod trace;
 

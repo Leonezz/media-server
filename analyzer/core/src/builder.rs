@@ -16,7 +16,7 @@ pub enum SessionOrigin {
 }
 
 /// A source retains its identity across snapshots. Entity IDs are dense within that source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct SourceId(u64);
 
 /// Consume an append-only draft. Files finish once and live captures publish immutable snapshots.

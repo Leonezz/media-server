@@ -274,7 +274,7 @@ fn decode_i_mb_cavlc(
                 let px = mb_x * 16 + ox;
                 let py = mb_y * 16 + oy;
                 let mode = Intra4x4Mode::from_u8(mode_u8).unwrap_or(Intra4x4Mode::Dc);
-                let ref8 = gather_intra_8x8_ref(&frame.y, y_stride, frame.coded_width, px, py);
+                let ref8 = gather_intra_8x8_ref(&frame.y, y_stride, frame.coded_width, px, py, (&mut state.probe.capture.inputs, mode as u8));
                 let mut pred_blk = [0u8; 64];
                 predict_8x8(mode, &ref8, &mut pred_blk, 8);
                 for row in 0..8 {
@@ -312,7 +312,7 @@ fn decode_i_mb_cavlc(
                 let by = mb_y * 4 + usize::from(oy / 4);
                 let mode = Intra4x4Mode::from_u8(modes_4x4[blk_idx]).unwrap_or(Intra4x4Mode::Dc);
                 let ref4 =
-                    gather_intra_4x4_ref(&frame.y, y_stride, frame.coded_width, px, py, blk_idx);
+                    gather_intra_4x4_ref(&frame.y, y_stride, frame.coded_width, px, py, blk_idx, (&mut state.probe.capture.inputs, mode as u8));
                 let mut pred_blk = [0u8; 16];
                 predict_4x4(mode, &ref4, &mut pred_blk, 4);
                 for row in 0..4 {
@@ -380,7 +380,7 @@ fn decode_i_mb_cavlc(
         state.mb_qp[mb_addr] = *cur_qp;
 
         // Predict 16x16 luma.
-        let ref16 = gather_intra_16x16_ref(&frame.y, y_stride, mb_x * 16, mb_y * 16);
+        let ref16 = gather_intra_16x16_ref(&frame.y, y_stride, mb_x * 16, mb_y * 16, (&mut state.probe.capture.inputs, pred_mode as u8));
         let mut pred16 = [0u8; 256];
         predict_16x16(pred_mode, &ref16, &mut pred16, 16);
         for row in 0..16 {
@@ -466,7 +466,7 @@ fn reconstruct_intra_chroma_cavlc(
     frame: &mut FrameBuf,
     state: &mut PictureState,
 ) -> Result<()> {
-    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode);
+    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode, &mut state.probe.capture.inputs);
     decode_chroma_residual_cavlc(
         r, pps, scaling, mb_x, mb_y, cbp_chroma, luma_qp, true, frame, state,
     )

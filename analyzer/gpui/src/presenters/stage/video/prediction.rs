@@ -284,6 +284,7 @@ pub(super) fn render(
                 super::reconstruction::render(services, trace, view.selection)
             }
             TracePage::Filters => super::filters::render(services, trace, view.selection),
+            TracePage::Dependencies => super::dependencies::render(services, view),
         },
     };
     let engine = services.engine.clone();
@@ -301,6 +302,7 @@ pub(super) fn render(
             ("Prediction", TracePage::Prediction),
             ("Reconstruction", TracePage::Reconstruction),
             ("Filters", TracePage::Filters),
+            ("Dependencies", TracePage::Dependencies),
         ] {
             let engine = services.engine.clone();
             let selected = page == view.page;
@@ -321,11 +323,28 @@ pub(super) fn render(
         }
         shell = shell.header_left(tabs);
         let svc = services.clone();
-        let target = EntityAnchor::SubUnit(trace.slice);
+        let selected = view
+            .dependencies
+            .graph
+            .as_ref()
+            .filter(|_| view.page == TracePage::Dependencies)
+            .and_then(|graph| graph.nodes.get(view.dependencies.selected));
+        let target = EntityAnchor::SubUnit(selected.map_or(trace.slice, |node| node.slice));
+        let slice = selected
+            .and_then(|node| {
+                store
+                    .active_tab()
+                    .session
+                    .picture_references(node.address.frame)?
+                    .slices
+                    .iter()
+                    .position(|s| s.sub_unit_id == node.slice)
+            })
+            .unwrap_or(trace.block.slice_index);
         shell = shell.header_right(
             Button::new("prediction-slice")
-                .label(format!("Slice {}", trace.block.slice_index + 1))
-                .tooltip("Inspect the slice that owns this partition")
+                .label(format!("Slice {}", slice + 1))
+                .tooltip("Inspect the slice that owns this sample")
                 .xsmall()
                 .outline()
                 .on_click(move |_, window, cx| {

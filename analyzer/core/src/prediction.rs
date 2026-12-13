@@ -2,13 +2,16 @@
 //! the decision use the coded luma grid, including cropped-away neighbors.
 
 use crate::{
-    FrameId, SubUnitId,
+    FrameId, SourceId, SubUnitId,
+    dependencies::SampleInputs,
     model::{BlockRect, MotionVector, VideoBlock},
     reconstruction::{FilterTrace, Reconstruction},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictionTrace {
+    pub source_id: SourceId,
+    pub revision: u64,
     pub frame: FrameId,
     pub slice: SubUnitId,
     pub visible: (u32, u32),
@@ -18,6 +21,8 @@ pub struct PredictionTrace {
     pub reconstruction: Box<Reconstruction>,
     /// An incomplete comparison must not hide valid prediction decisions.
     pub filters: Result<Box<FilterTrace>, &'static str>,
+    /// Native inputs at the lock. These do not include collocated motion candidates.
+    pub inputs: Box<SampleInputs>,
 }
 
 impl PredictionTrace {
@@ -168,7 +173,8 @@ pub struct TemporalScale {
     pub factor: i32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Weighting {
     #[default]
     Default,
@@ -179,7 +185,7 @@ pub enum Weighting {
     Implicit([i32; 2]),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Weight {
     pub weight: i32,
     pub offset: i32,

@@ -7,6 +7,7 @@ pub use index::references::{
 };
 pub use index::{FrameTime, SourceSpan};
 pub mod demo;
+pub mod dependencies;
 pub mod detect;
 pub mod doctor;
 pub mod errors;

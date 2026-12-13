@@ -716,6 +716,10 @@ fn mc_b_partition(
             &mut pu0[..cw * ch],
             &mut pv0[..cw * ch],
         );
+        state.probe.motion(
+            [mb_x * 16 + ox, mb_y * 16 + oy, pw, ph], (0, ref0_i), mv0, &rp.frame,
+            [&py0, &pu0, &pv0],
+        );
     }
     if let Some(rp) = rp1 {
         mc_ref_planes(
@@ -730,6 +734,10 @@ fn mc_b_partition(
             &mut py1[..pw * ph],
             &mut pu1[..cw * ch],
             &mut pv1[..cw * ch],
+        );
+        state.probe.motion(
+            [mb_x * 16 + ox, mb_y * 16 + oy, pw, ph], (1, ref1_i), mv1, &rp.frame,
+            [&py1, &pu1, &pv1],
         );
     }
 

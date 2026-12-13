@@ -456,6 +456,12 @@ impl<const R: bool> SliceDecoder<'_, R> {
                 refs.corner = plane.get(xbm, yb.wrapping_sub(1));
             }
             let all_avail = a_left && a_corner && a_top && bl_count == n && tr_count == n;
+            if let Some(block) = self.probe.capture.reconstruction.selected(c, xb, yb, n) {
+                self.probe.capture.inputs.intra(c, block, mode,
+                    (0..2*n).map(|i| (if i < n { a_top } else { i < n + tr_count }).then_some(refs.top[i])),
+                    (0..2*n).map(|i| (if i < n { a_left } else { i < n + bl_count }).then_some(refs.left[i])),
+                    a_corner.then_some(refs.corner));
+            }
             if accel::census::ALWAYS {
                 accel::census::route(all_avail, &accel::census::RT_INTRA_ALL_AVAIL, &accel::census::RT_INTRA_SUBSTITUTED);
             }
@@ -565,6 +571,12 @@ impl<const R: bool> SliceDecoder<'_, R> {
         // boundaries, constrained intra).
         if accel::census::ALWAYS {
             accel::census::route(all_avail, &accel::census::RT_INTRA_ALL_AVAIL, &accel::census::RT_INTRA_SUBSTITUTED);
+        }
+        if let Some(block) = self.probe.capture.reconstruction.selected(c, xb, yb, n) {
+            self.probe.capture.inputs.intra(c, block, mode,
+                (0..2*n).map(|i| refs.top_avail[i].then_some(refs.top[i])),
+                (0..2*n).map(|i| refs.left_avail[i].then_some(refs.left[i])),
+                refs.corner_avail.then_some(refs.corner));
         }
         refs.substitute(n, bit_depth, all_avail);
         let plane = &mut self.pic.planes[c];

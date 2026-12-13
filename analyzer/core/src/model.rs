@@ -15,7 +15,7 @@ use crate::{
 
 /// Half-open sample rectangle. Block probes use visible luma coordinates.
 /// Reconstruction blocks use coded coordinates in their own component.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct BlockRect {
     pub x: u32,
     pub y: u32,
@@ -24,7 +24,7 @@ pub struct BlockRect {
 }
 
 /// Reconstructed picture bounds in luma samples, excluding decoder padding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct PictureGeometry {
     /// Visible window relative to the coded picture origin.
     pub crop: BlockRect,

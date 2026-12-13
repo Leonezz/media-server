@@ -63,7 +63,12 @@ pub(super) struct Reconstructor {
     dpb: Dpb,
     // Preserve picture identity for temporal direct prediction. The backend
     // retains only POCs and may fall back to slot zero on a failed lookup.
-    slots: BTreeMap<i64, [Vec<Option<u32>>; 2]>,
+    slots: BTreeMap<i64, ReferenceInfo>,
+}
+
+pub(super) struct ReferenceInfo {
+    pub lists: [Vec<Option<u32>>; 2],
+    pub crop: BlockRect,
 }
 
 struct ParsedSlice<'a> {
@@ -185,8 +190,9 @@ impl Reconstructor {
             u8::MAX,
         );
         state.cur_poc = poc;
-        let mut probe =
-            capture.map(|capture| super::trace::Probe::new(capture, pps.entropy_coding_mode_flag));
+        let mut probe = capture.map(|capture| {
+            super::trace::Probe::new(capture, pps.entropy_coding_mode_flag, &self.slots)
+        });
         if pps.entropy_coding_mode_flag {
             while !reader.is_byte_aligned() {
                 if !reader.read_bit("cabac_alignment_one_bit")? {
@@ -281,7 +287,7 @@ impl Reconstructor {
                 &state,
                 sps.direct_8x8_inference_flag,
                 [&col.ref_idx_l0, &col.ref_idx_l1],
-                slots,
+                &slots.lists,
                 &unit.lists[0],
             )?;
         }
@@ -290,8 +296,10 @@ impl Reconstructor {
                 return Err(Invalid("AVC seek cancelled"));
             }
             probe.pre_filter(&frame, &state);
+            super::deblock::observe(&mut frame, &state, &pps, &sh, &mut probe.capture.inputs);
+        } else {
+            deblock_picture(&mut frame, &state, &pps, &sh);
         }
-        deblock_picture(&mut frame, &state, &pps, &sh);
         if let Some(mut probe) = probe {
             probe.deblocked(&frame, &sh);
             probe.finish(&sh, &pps, &state, &self.dpb, [&l0, &l1]);
@@ -334,7 +342,13 @@ impl Reconstructor {
             if self.dpb.get(16).is_some() {
                 return Err(Invalid("AVC reference buffer exceeded 16 pictures"));
             }
-            self.slots.insert(i64::from(unit.id), unit.lists);
+            self.slots.insert(
+                i64::from(unit.id),
+                ReferenceInfo {
+                    lists: unit.lists,
+                    crop,
+                },
+            );
             self.slots.retain(|&id, _| {
                 (0..16).any(|i| self.dpb.get(i).is_some_and(|p| p.frame.pts == id))
             });

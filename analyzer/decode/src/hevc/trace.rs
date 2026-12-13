@@ -88,7 +88,7 @@ pub(super) fn filter_picture(
         saved
     });
     if picture_deblock {
-        apply_in_loop_filters(cur, scratch);
+        super::inputs::deblock(cur, scratch, &mut capture.inputs);
     }
     for (c, plane) in cur.pic.planes.iter().enumerate() {
         capture.filters.deblocked(c, &plane.data, plane.stride);
@@ -107,6 +107,7 @@ pub(super) fn filter_picture(
         }
     }
     if picture_sao {
+        super::inputs::sao(cur, &mut capture.inputs);
         apply_in_loop_filters(cur, scratch);
     }
     if let Some(original) = saved {

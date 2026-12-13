@@ -888,7 +888,9 @@ impl<const R: bool> SliceDecoder<'_, R> {
             // `pred` and half of `pad`: a chroma block is at most 32x32 and
             // its footprint 35x35, so both halves always fit. Weighted chroma
             // (Cb and Cr carry separate weights) keeps the per-plane path.
-            if c == 1 && (used[0] || used[1]) {
+            // Expose the two chroma intermediates separately for this PU.
+            let observing = self.probe.active;
+            if !observing && c == 1 && (used[0] || used[1]) {
                 // Both halves of `pred` and `pad` must hold one plane's block:
                 // always true in 4:2:0, not for the largest 4:4:4 blocks.
                 let fits = !RANGE || (2 * bw * bh <= scratch.pred[0].len() && 2 * (fw * fh + accel::pixel::PAD_SLACK) <= scratch.pad.len());
@@ -1002,7 +1004,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
                 Some(t) if neutral_weights(t, pu, used, c, wp_off) => None,
                 other => other,
             };
-            let fp = if weights.is_none() && bit_depth <= 12 { fp_geo } else { [None; 2] };
+            let fp = if !observing && weights.is_none() && bit_depth <= 12 { fp_geo } else { [None; 2] };
 
             // One list's interpolation, into `pred` or -- when `out` says so --
             // straight into the picture with the default weighting fused into
@@ -1010,7 +1012,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
             // reference plane itself when it is inside the picture, and the
             // edge-extended copy in `pad` otherwise.
             let McScratch { pred, tmp, pad } = scratch;
-            let interp = |l: usize, dst_pred: &mut [i16], pad: &mut Vec<u16>, tmp: &mut Vec<i16>, out: accel::mc::Out<'_>| {
+            let mut interp = |l: usize, dst_pred: &mut [i16], pad: &mut Vec<u16>, tmp: &mut Vec<i16>, out: accel::mc::Out<'_>| {
                 // Cannot fail: only invoked for the lists `pu.flags` uses (see `rp`).
                 let r = rp[l].expect("list resolved");
                 let plane = &r.pic.planes[c];
@@ -1033,6 +1035,14 @@ impl<const R: bool> SliceDecoder<'_, R> {
                 } else {
                     accel::mc::interp_chroma(src, stride, fx, fy, bw, bh, bit_depth, dst_pred, tmp, out);
                 }
+                if observing {
+                    crate::hevc::inputs::Interpolation {
+                        reference: &r.pic, list: l, slot: pu.ref_idx[l] as usize,
+                        motion: pu.mv[l].map(|v| v as i16),
+                        block: (xb, yb, bw), origin: (xi, yi), phase: (fx, fy),
+                        src, stride, pred: dst_pred,
+                    }.observe(&mut self.probe.capture.inputs, c);
+                }
             };
 
             // NOT a profiler scope. Timing the combine step directly needs a
@@ -1049,6 +1059,17 @@ impl<const R: bool> SliceDecoder<'_, R> {
             let (p0, p1) = pred.split_at_mut(1);
             let (p0, p1) = (&mut p0[0], &mut p1[0]);
             match (used[0], used[1], weights) {
+                // Keep the signed interpolation results before combining lists.
+                // The same public kernels still produce every output sample.
+                (_, _, None) if observing => {
+                    if used[0] { interp(0, p0, pad, tmp, accel::mc::Out::Pred); }
+                    if used[1] { interp(1, p1, pad, tmp, accel::mc::Out::Pred); }
+                    if used == [true, true] {
+                        accel::pixel::put_bi(dst, stride, p0, p1, bw, bh, bit_depth);
+                    } else {
+                        accel::pixel::put_uni(dst, stride, if used[0] { p0 } else { p1 }, bw, bh, bit_depth);
+                    }
+                }
                 (true, false, None) | (false, true, None) => {
                     let l = usize::from(!used[0]);
                     match fp[l] {

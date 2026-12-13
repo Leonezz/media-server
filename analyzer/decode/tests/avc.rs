@@ -1,3 +1,4 @@
+use analyzer_core::dependencies::{InputKind, ReadRole};
 use analyzer_core::prediction::{AvcMethod, AvcRule, Decision, TemporalScale, Weight, Weighting};
 use analyzer_core::reconstruction::{
     Component, FilterSettings, ResidualSource, Scan, TransformKind,
@@ -74,11 +75,29 @@ fn loop_filter_windows_span_both_sides_of_avc_edges() {
         let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
         let id = session.frames.last().unwrap().id;
         let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
-        HybridVideoDecoder::new()
+        let trace = HybridVideoDecoder::new()
             .trace_prediction(&session, id, &frame, point, || false)
-            .unwrap()
-            .filters
-            .unwrap()
+            .unwrap();
+        for (c, plane) in trace.inputs.planes.iter().enumerate() {
+            assert_eq!(plane.issue, None, "at {point:?} in component {c}");
+            if let Some(edge) = plane
+                .groups
+                .iter()
+                .find(|g| matches!(g.kind, InputKind::Deblock { .. }))
+            {
+                assert_eq!(edge.reads.len(), if c == 0 { 8 } else { 4 });
+                assert!(edge.reads.iter().all(|r| r.role == ReadRole::Kernel));
+                let InputKind::Deblock {
+                    vertical, before, ..
+                } = edge.kind
+                else {
+                    unreachable!()
+                };
+                assert_eq!(vertical, point.0 != 0);
+                assert_eq!(edge.reads[edge.reads.len() / 2].value, before);
+            }
+        }
+        trace.filters.unwrap()
     };
     // FFmpeg raw I420 with and without -skip_loop_filter all.
     for (data, point, neighbor, before, after) in [
@@ -198,10 +217,40 @@ fn trace_temporal_direct_uses_collocated_motion_and_implicit_bi_weights() {
     let (session, [_, _, id]) = stream(TEMPORAL);
     let image = ready(HybridVideoDecoder::new().decode_frame(&session, id));
     let mut replay = HybridVideoDecoder::new();
-    let unit = replay
+    let trace = replay
         .trace_prediction(&session, id, &image, (32, 32), || false)
-        .unwrap()
-        .unit;
+        .unwrap();
+    for (c, plane) in trace.inputs.planes.iter().enumerate() {
+        assert_eq!(plane.issue, None);
+        let mut lists = Vec::new();
+        for input in &plane.groups {
+            if let InputKind::Inter {
+                list,
+                frame,
+                slot,
+                interpolated,
+                phase,
+                ..
+            } = input.kind
+            {
+                lists.push(list);
+                assert_eq!(
+                    session.picture_references(id).unwrap().slices[0].lists[list][slot],
+                    Some(frame)
+                );
+                assert_eq!(phase, [0, 0]);
+                assert_eq!(i32::from(input.reads[0].value), interpolated);
+                assert_eq!(input.reads.len(), if c == 0 { 1 } else { 4 });
+                assert!(
+                    input.reads[1..]
+                        .iter()
+                        .all(|r| r.role == ReadRole::LoadedOnly)
+                );
+            }
+        }
+        assert_eq!(lists, [0, 1]);
+    }
+    let unit = trace.unit;
     assert!(matches!(
         unit.decision,
         Decision::Avc {

@@ -3,7 +3,7 @@
 
 use crate::model::BlockRect;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum Component {
     #[default]
     Y,

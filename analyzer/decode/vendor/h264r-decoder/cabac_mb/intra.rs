@@ -259,7 +259,7 @@ fn decode_i_nxn_cabac(
         for (blk8, &mode_u8) in modes_8x8.iter().enumerate() {
             let (px, py) = (mb_x * 16 + (blk8 & 1) * 8, mb_y * 16 + (blk8 >> 1) * 8);
             let mode = Intra4x4Mode::from_u8(mode_u8).unwrap_or(Intra4x4Mode::Dc);
-            let ref8 = gather_intra_8x8_ref(&frame.y, y_stride, frame.coded_width, px, py);
+            let ref8 = gather_intra_8x8_ref(&frame.y, y_stride, frame.coded_width, px, py, (&mut state.probe.capture.inputs, mode as u8));
             let mut pred = [0u8; 64];
             predict_8x8(mode, &ref8, &mut pred, 8);
             copy_luma_block(frame, px, py, 8, &pred);
@@ -279,7 +279,7 @@ fn decode_i_nxn_cabac(
         for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
             let (px, py) = (mb_x * 16 + usize::from(ox), mb_y * 16 + usize::from(oy));
             let mode = Intra4x4Mode::from_u8(modes_4x4[blk_idx]).unwrap_or(Intra4x4Mode::Dc);
-            let ref4 = gather_intra_4x4_ref(&frame.y, y_stride, frame.coded_width, px, py, blk_idx);
+            let ref4 = gather_intra_4x4_ref(&frame.y, y_stride, frame.coded_width, px, py, blk_idx, (&mut state.probe.capture.inputs, mode as u8));
             let mut pred = [0u8; 16];
             predict_4x4(mode, &ref4, &mut pred, 4);
             copy_luma_block(frame, px, py, 4, &pred);
@@ -298,7 +298,7 @@ fn decode_i_nxn_cabac(
         }
     }
 
-    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode);
+    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode, &mut state.probe.capture.inputs);
     decode_chroma_residual_cabac(cabac, ctx, mb_x, mb_y, cbp_chroma, true, frame, state)
 }
 
@@ -326,7 +326,7 @@ fn decode_i_16x16_cabac(
     state.intra_chroma_mode[mb_addr] = chroma_mode as u8;
     decode_qp_if_coded(cabac, state, ctx, mb_addr, true)?;
 
-    let ref16 = gather_intra_16x16_ref(&frame.y, frame.y_stride(), mb_x * 16, mb_y * 16);
+    let ref16 = gather_intra_16x16_ref(&frame.y, frame.y_stride(), mb_x * 16, mb_y * 16, (&mut state.probe.capture.inputs, pred_mode as u8));
     let mut pred16 = [0u8; 256];
     predict_16x16(pred_mode, &ref16, &mut pred16, 16);
     copy_luma_block(frame, mb_x * 16, mb_y * 16, 16, &pred16);
@@ -400,6 +400,6 @@ fn decode_i_16x16_cabac(
         }
     }
 
-    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode);
+    write_intra_chroma_pred(frame, mb_x, mb_y, chroma_mode, &mut state.probe.capture.inputs);
     decode_chroma_residual_cabac(cabac, ctx, mb_x, mb_y, cbp_chroma, true, frame, state)
 }
