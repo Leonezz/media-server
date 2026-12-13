@@ -76,6 +76,11 @@ impl View<'_> {
         let policy = options.replay();
         let audio_only = !options.tracks().video();
         let video_only = !options.tracks().audio();
+        if (!audio_only && self.video.lost_config(true))
+            || (!video_only && self.shared.lost_config(false))
+        {
+            return Err(StreamCenterError::ReplayTooLarge);
+        }
         if let Some(metadata) = self.metadata() {
             cursor.push(Arc::new(metadata))?;
         }

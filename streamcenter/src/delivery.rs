@@ -39,6 +39,22 @@ fn live_policy() -> DeliveryPolicy {
     }
 }
 
+/// Split the global media cap evenly between history and delivery. A full
+/// subscriber pool cannot prevent a publisher from recording its next GOP.
+#[derive(Clone, Debug)]
+pub(crate) struct MediaPools {
+    pub cache: Arc<Semaphore>,
+    pub delivery: Arc<Semaphore>,
+}
+impl MediaPools {
+    pub fn new(bytes_per_pool: usize) -> Self {
+        Self {
+            cache: Arc::new(Semaphore::new(bytes_per_pool)),
+            delivery: Arc::new(Semaphore::new(bytes_per_pool)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MediaBudget {
     global: Arc<Semaphore>,
@@ -48,7 +64,7 @@ impl MediaBudget {
     pub fn new(global: Arc<Semaphore>) -> Self {
         Self {
             global,
-            source: Arc::new(Semaphore::new(256 * 1024 * 1024)),
+            source: Arc::new(Semaphore::new(128 * 1024 * 1024)),
         }
     }
     pub fn account(&self) -> Account {
@@ -147,6 +163,9 @@ impl Backlog {
             Self::Ordered(q) => q.queue.len(),
         }
     }
+    fn waiting(&self) -> bool {
+        matches!(self, Self::Live(q) if q.waiting_for_keyframe())
+    }
     fn bytes(&self) -> usize {
         match self {
             Self::Live(q) => q.retained_bytes(),
@@ -240,7 +259,11 @@ impl State {
             let _ = self.charge();
         }
     }
-    fn apply(&mut self, outcome: Result<Offer, DeliveryError>) -> StreamCenterResult<Offer> {
+    fn apply(
+        &mut self,
+        outcome: Result<Offer, DeliveryError>,
+        was_waiting: bool,
+    ) -> StreamCenterResult<Offer> {
         let result = outcome.and_then(|outcome| {
             if outcome != Offer::Accepted {
                 if outcome == Offer::Recovered {
@@ -255,8 +278,8 @@ impl State {
                     );
                 }
                 self.replay = ReplayCursor::default();
-                self.feedback = outcome == Offer::WaitingForKeyframe;
             }
+            self.feedback = self.backlog.waiting() && (self.feedback || !was_waiting);
             self.charge()?;
             Ok(outcome)
         });
@@ -288,6 +311,7 @@ pub(crate) struct MediaReceiver(Arc<Shared>);
 pub(crate) fn channel(
     policy: DeliveryPolicy,
     video: bool,
+    announced_video: bool,
     replay: ReplayCursor,
     budget: &MediaBudget,
     now: Instant,
@@ -306,6 +330,9 @@ pub(crate) fn channel(
                 if frame.is_metadata() || frame.is_sequence_header() || frame.is_video_key_frame() {
                     q.seed(frame.clone(), now)?;
                 }
+            }
+            if announced_video {
+                q.wait_for_keyframe(now);
             }
             Backlog::Live(Box::new(q))
         }
@@ -389,10 +416,14 @@ impl MediaSender {
                 return Err(error.into());
             }
         }
+        let was_waiting = state.backlog.waiting();
         let result = state.backlog.offer(frames, now);
-        let result = state.apply(result);
+        let result = state.apply(result, was_waiting);
+        let wake = result.is_err() || state.backlog.len() != 0;
         drop(state);
-        self.shared.waker.wake();
+        if wake {
+            self.shared.waker.wake();
+        }
         result
     }
     pub fn expire(&self, now: Instant) -> bool {
@@ -403,11 +434,12 @@ impl MediaSender {
         if state.backlog.deadline().is_none_or(|d| d > now) {
             return true;
         }
+        let was_waiting = state.backlog.waiting();
         let result = match &mut state.backlog {
             Backlog::Live(q) => q.expire(now),
             Backlog::Ordered(_) => Err(DeliveryError::Overloaded),
         };
-        let keep = state.apply(result).is_ok();
+        let keep = state.apply(result, was_waiting).is_ok();
         drop(state);
         self.shared.waker.wake();
         keep
@@ -429,6 +461,10 @@ impl Drop for MediaSender {
 }
 
 impl MediaReceiver {
+    pub fn expects_video(&self) -> bool {
+        self.0.state.lock().unwrap().video
+    }
+
     pub fn stats(&self) -> crate::events::DeliveryStats {
         let state = self.0.state.lock().unwrap();
         let (oldest, waiting) = match &state.backlog {

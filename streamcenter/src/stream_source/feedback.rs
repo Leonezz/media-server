@@ -28,7 +28,12 @@ impl StreamSource {
     pub(super) fn on_subscriber_control(&mut self, control: StreamControl) {
         self.request_keyframe(match control {
             StreamControl::RequestKeyFrame => None,
-            StreamControl::RequestLayerKeyFrame { layer_id } => Some(layer_id),
+            StreamControl::RequestLayerKeyFrame { layer_id }
+                if self.timeline.layers.id(&layer_id).is_some() =>
+            {
+                Some(layer_id)
+            }
+            StreamControl::RequestLayerKeyFrame { .. } => return,
         });
     }
     pub(super) fn request_keyframe(&mut self, rid: Option<String>) {
@@ -144,7 +149,7 @@ mod tests {
             mpsc::channel(1).1,
             control,
             obs,
-            Arc::new(Semaphore::new(1024)),
+            crate::delivery::MediaPools::new(1024),
             Arc::new(Semaphore::new(1024)),
         );
         let layer = Some("low".to_owned());

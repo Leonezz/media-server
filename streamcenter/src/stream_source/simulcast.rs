@@ -67,6 +67,10 @@ impl Layers {
         self.0.get_mut(rid).unwrap()
     }
 
+    pub(super) fn caches_mut(&mut self) -> impl Iterator<Item = &mut GopQueue> {
+        self.0.values_mut().map(|layer| &mut layer.cache)
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         self.0
             .values()

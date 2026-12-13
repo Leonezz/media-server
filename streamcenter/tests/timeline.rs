@@ -1130,3 +1130,42 @@ async fn mixed_slow_and_fast_subscribers_remain_isolated() {
     shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn announced_video_without_a_frame_has_a_deadline_and_audio_cannot_request_video() {
+    use stream_center::errors::StreamCenterError;
+    let (center, id) = center();
+    let mut request = PublishRequest::new(PublishProtocol::WebRTC, id.clone());
+    request.track_ids.announced_video_codec = Some(VideoCodecCommon::VP8);
+    let publisher = center.publish(request).await.unwrap();
+    let subscribe = || {
+        center.subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        ))
+    };
+    let mut video = subscribe().await.unwrap();
+    let mut audio = subscribe().await.unwrap();
+    audio.restrict_tracks(true, false);
+    assert!(matches!(
+        audio.request_keyframe(),
+        Err(StreamCenterError::TrackUnavailable)
+    ));
+    assert!(matches!(
+        video.try_control(
+            stream_center::control::StreamControl::RequestLayerKeyFrame {
+                layer_id: "missing".into()
+            }
+        ),
+        Err(StreamCenterError::InvalidLayer(_))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(9), video.recv()).await.unwrap(),
+        Err(StreamCenterError::Delivery(
+            media_core::delivery::DeliveryError::RecoveryTimeout
+        ))
+    ));
+    assert_eq!(center.describe(&id).await.unwrap().subscriber_count, 1);
+    publisher.close().await.unwrap();
+}

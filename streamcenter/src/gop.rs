@@ -47,6 +47,7 @@ pub struct GopQueue {
     total_frame_cnt: u64,
     bytes: usize,
     header_bytes: [usize; 3],
+    evicted_config: [bool; 2],
     video_count: usize,
     max_duration_ms: u64,
     max_frame_cnt: u64,
@@ -68,6 +69,7 @@ impl GopQueue {
             total_frame_cnt: 0,
             bytes: 0,
             header_bytes: [0; 3],
+            evicted_config: [false; 2],
             video_count: 0,
             dropped_gops_cnt: 0,
             dropped_video_cnt: 0,
@@ -174,6 +176,62 @@ impl GopQueue {
         self.gops.retain(|g| !g.media_frames.is_empty());
     }
 
+    pub(crate) fn oldest_dts(&self) -> Option<u64> {
+        Some(
+            self.gops
+                .front()?
+                .media_frames
+                .front()?
+                .get_decode_timestamp_ns(),
+        )
+    }
+
+    pub(crate) fn lost_config(&self, video: bool) -> bool {
+        self.evicted_config[usize::from(video)]
+    }
+
+    /// If even the headers overflow, keep other tracks usable. A late joiner
+    /// must not consume coded frames until the missing config is available.
+    pub(crate) fn evict_header(&mut self) -> bool {
+        if self.metadata_frame.take().is_some() {
+            self.header_bytes[0] = 0;
+        } else if self.video_config.take().is_some() {
+            self.header_bytes[2] = 0;
+            self.evicted_config[1] = true;
+        } else if self.audio_config.take().is_some() {
+            self.header_bytes[1] = 0;
+            self.evicted_config[0] = true;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn evict_oldest(&mut self) {
+        // Audio-only history rolls one frame at a time. A dependent video
+        // suffix may only be evicted as a complete GOP.
+        if self.gops[0].video_count == 0 {
+            let gop = self.gops.front_mut().unwrap();
+            let old = gop.media_frames.pop_front().unwrap();
+            let size = old.retained_bytes();
+            self.bytes -= size;
+            gop.bytes -= size;
+            self.total_frame_cnt -= 1;
+            self.dropped_audio_cnt += 1;
+            if gop.media_frames.is_empty() {
+                self.gops.pop_front();
+            }
+        } else {
+            let gop = self.gops.pop_front().unwrap();
+            self.bytes -= gop.bytes;
+            self.dropped_gops_cnt += 1;
+            self.video_count -= gop.video_count;
+            self.dropped_video_cnt += gop.video_count as u64;
+            self.dropped_audio_cnt += (gop.media_frames.len() - gop.video_count) as u64;
+            self.total_frame_cnt -= gop.media_frames.len() as u64;
+        }
+    }
+
     pub(crate) fn append_frame(&mut self, frame: MediaFrame) -> CacheUpdate {
         if frame.is_sequence_header() {
             if !self.changes_decoder(&frame) {
@@ -186,6 +244,7 @@ impl GopQueue {
             {
                 self.invalidate(video);
             }
+            self.evicted_config[usize::from(video)] = false;
             self.header_bytes[1 + usize::from(video)] = frame.retained_bytes();
             match frame {
                 MediaFrame::VideoConfig { config, .. } => self.video_config = Some(*config),
@@ -214,28 +273,7 @@ impl GopQueue {
             {
                 break;
             }
-            // Audio-only history rolls one frame at a time. A dependent video
-            // suffix may only be evicted as a complete GOP.
-            if self.gops[0].video_count == 0 {
-                let gop = self.gops.front_mut().unwrap();
-                let old = gop.media_frames.pop_front().unwrap();
-                let size = old.retained_bytes();
-                self.bytes -= size;
-                gop.bytes -= size;
-                self.total_frame_cnt -= 1;
-                self.dropped_audio_cnt += 1;
-                if gop.media_frames.is_empty() {
-                    self.gops.pop_front();
-                }
-            } else {
-                let gop = self.gops.pop_front().unwrap();
-                self.bytes -= gop.bytes;
-                self.dropped_gops_cnt += 1;
-                self.video_count -= gop.video_count;
-                self.dropped_video_cnt += gop.video_count as u64;
-                self.dropped_audio_cnt += (gop.media_frames.len() - gop.video_count) as u64;
-                self.total_frame_cnt -= gop.media_frames.len() as u64;
-            }
+            self.evict_oldest();
         }
         if bytes > 32 * 1024 * 1024 || self.max_frame_cnt == 0 {
             return CacheUpdate::Uncached;

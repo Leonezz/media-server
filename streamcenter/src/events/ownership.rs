@@ -295,6 +295,15 @@ impl Subscription {
         {
             return Err(StreamCenterError::RequestTooLarge);
         }
+        if !self.frames.expects_video() {
+            return Err(StreamCenterError::TrackUnavailable);
+        }
+        if let StreamControl::RequestLayerKeyFrame { layer_id } = &control
+            && !self.snapshot.layers.contains_key(layer_id)
+            && !self.available_layers.contains(layer_id)
+        {
+            return Err(StreamCenterError::InvalidLayer(layer_id.clone()));
+        }
         self.control.try_send(control).map_err(|err| match err {
             mpsc::error::TrySendError::Full(_) => StreamCenterError::Busy,
             mpsc::error::TrySendError::Closed(_) => StreamCenterError::Closed,

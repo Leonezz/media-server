@@ -116,6 +116,7 @@ pub struct LiveBacklog<T = MediaFrame> {
     decodable: bool,
     waiting_until: Option<Instant>,
     restore_headers: bool,
+    pending_video_config: bool,
 }
 
 impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
@@ -136,6 +137,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
             decodable: false,
             waiting_until: None,
             restore_headers: false,
+            pending_video_config: false,
         })
     }
     pub fn len(&self) -> usize {
@@ -176,6 +178,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         }
         if !video {
             self.headers[2] = None;
+            self.pending_video_config = false;
             self.video = false;
             self.waiting_until = None;
             self.decodable = false;
@@ -229,6 +232,7 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                     !matches!(old.item.as_ref().as_ref(),MediaFrame::VideoConfig{config: prior,layer_id:rid,..} if rid==layer_id && prior.same_decoder_config(config))
                 });
                 if changed {
+                    self.pending_video_config = self.headers[2].is_some() || self.decodable;
                     self.generation += 1;
                     self.decodable = false;
                     self.wait_for_keyframe(at);
@@ -275,7 +279,8 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
     }
 
     fn over(&self) -> bool {
-        self.queue.len() > self.limits.max_frames() || self.bytes > self.limits.max_bytes()
+        self.queue.len() + usize::from(self.pending_video_config) > self.limits.max_frames()
+            || self.bytes > self.limits.max_bytes()
     }
 
     pub fn offer(&mut self, item: T, now: Instant) -> Result<Offer, DeliveryError> {
@@ -288,22 +293,51 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
                 && (config.item.as_ref().as_ref().video_layer() != frame.video_layer()
                     || config.item.as_ref().as_ref().get_codec_name() != frame.get_codec_name())
             {
-                return Ok(if self.waiting_for_keyframe() {
-                    Offer::WaitingForKeyframe
+                return if self.waiting_for_keyframe() {
+                    self.recover(now)
                 } else {
-                    Offer::Accepted
-                });
+                    Ok(Offer::Accepted)
+                };
             }
             if !frame.is_video_key_frame() && !self.decodable {
                 self.waiting_until
                     .get_or_insert(now + self.recovery_timeout);
-                return Ok(Offer::WaitingForKeyframe);
+                return self.recover(now);
             }
+        }
+        // Recovery invalidates the separate replay prefix, including its
+        // audio config. Align subsequent media to the next decodable video.
+        if self.restore_headers
+            && self.waiting_for_keyframe()
+            && matches!(frame, MediaFrame::Audio { .. })
+        {
+            return Ok(Offer::WaitingForKeyframe);
         }
         let restore = self.restore_headers
             && (frame.is_video_key_frame()
                 || (!self.waiting_for_keyframe() && matches!(frame, MediaFrame::Audio { .. })));
+        let keyframe = frame.is_video_key_frame();
+        let video_config = matches!(frame, MediaFrame::VideoConfig { .. });
         let entry = self.observe(item, now)?;
+        if video_config && self.pending_video_config {
+            // Preserve already queued media of the preceding generation.
+            // The new header becomes readable atomically with its keyframe.
+            return if self.over() {
+                self.recover(now)
+            } else {
+                Ok(Offer::Accepted)
+            };
+        }
+        if keyframe
+            && std::mem::take(&mut self.pending_video_config)
+            && !restore
+            && let Some(header) = &self.headers[2]
+        {
+            self.queue.push_back(Entry {
+                at: now,
+                ..header.clone()
+            });
+        }
         if !self.is_header_ref(&entry) {
             if self.headers.iter().flatten().count() >= self.limits.max_frames() {
                 return Err(DeliveryError::FrameTooLarge);
@@ -516,6 +550,50 @@ mod tests {
             assert!(q.pop_front().unwrap().is_video_key_frame());
         }
     }
+    #[test]
+    fn unread_replay_cannot_leak_audio_before_its_header_is_restored() {
+        use codec_common::audio::{AudioConfig, OpusConfig};
+        let now = Instant::now();
+        let mut q = queue(16, true);
+        let config = AudioConfig::Opus(OpusConfig::default());
+        q.seed(
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: config.audio_format().unwrap(),
+                config: Box::new(config),
+            },
+            now,
+        )
+        .unwrap();
+        q.seed(header(320, "low"), now).unwrap();
+        q.offer(video(1, true, "low"), now).unwrap();
+        let expiry = q.deadline().unwrap();
+        assert_eq!(q.expire(expiry), Ok(Offer::WaitingForKeyframe));
+        assert_eq!(q.offer(audio(2), expiry), Ok(Offer::WaitingForKeyframe));
+        assert!(q.is_empty());
+        assert_eq!(q.offer(video(3, true, "low"), expiry), Ok(Offer::Recovered));
+        assert!(matches!(
+            q.pop_front(),
+            Some(MediaFrame::AudioConfig { .. })
+        ));
+        assert!(q.pop_front().unwrap().is_sequence_header());
+        assert!(q.pop_front().unwrap().is_video_key_frame());
+    }
+
+    #[test]
+    fn changed_video_config_is_published_with_its_keyframe() {
+        let now = Instant::now();
+        let mut q = queue(16, true);
+        q.seed(header(320, "low"), now).unwrap();
+        q.seed(video(1, true, "low"), now).unwrap();
+        q.offer(header(640, "low"), now).unwrap();
+        assert!(q.waiting_for_keyframe());
+        assert!(q.is_empty());
+        q.offer(video(2, true, "low"), now).unwrap();
+        assert!(q.pop_front().unwrap().is_sequence_header());
+        assert!(q.pop_front().unwrap().is_video_key_frame());
+    }
+
     #[test]
     fn age_and_recovery_deadlines_fire_on_a_quiet_source() {
         let now = Instant::now();

@@ -100,11 +100,13 @@ impl StreamSource {
         view.replay(&options, &mut replay)?;
         let started = replay.has_keyframe();
         let video = options.tracks().video() && snapshot.video != TrackState::Absent;
+        let announced_video = video && (rid.is_some() || snapshot.video.codec().is_some());
         let (data_sender, frames) = delivery::channel(
             request
                 .delivery
                 .unwrap_or_else(|| delivery::default_policy(&request.protocol)),
             video,
+            announced_video,
             replay,
             &self.media,
             now,
@@ -155,7 +157,7 @@ impl StreamSource {
             &joined.endpoint,
             &self.subscribers,
         );
-        if video && !started && (rid.is_some() || snapshot.video.codec().is_some()) {
+        if announced_video && !started {
             self.request_keyframe(rid.clone());
         }
         Ok(Subscription {

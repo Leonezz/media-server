@@ -198,7 +198,7 @@ impl StreamSourceObs {
         publish_protocol: PublishProtocol,
         publisher_endpoint: EndpointInfo,
     ) -> Self {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         Self {
             publication_trace: Default::default(),
             events: Default::default(),
@@ -484,7 +484,8 @@ impl StreamSourceObs {
         if !self.events.enabled() {
             return false;
         }
-        if force || now.duration_since(self.last_topology_sample) >= OBS_SAMPLE_INTERVAL {
+        if force || now.saturating_duration_since(self.last_topology_sample) >= OBS_SAMPLE_INTERVAL
+        {
             self.last_topology_sample = now;
             true
         } else {

@@ -83,7 +83,7 @@ impl StreamSource {
         signal_receiver: mpsc::Receiver<SourceCommand>,
         publisher_control_sender: mpsc::Sender<StreamControl>,
         obs: StreamSourceObs,
-        global: Arc<Semaphore>,
+        pools: crate::delivery::MediaPools,
         reply_bytes: Arc<Semaphore>,
     ) -> Self {
         let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
@@ -91,13 +91,13 @@ impl StreamSource {
         timeline
             .layers
             .declare(request.track_ids.simulcast_rids.clone());
-        let media = MediaBudget::new(global);
+        let media = MediaBudget::new(pools.delivery);
         Self {
             identifier: request.stream_id.clone(),
             request,
             sequence: 0,
             clean_exit: false,
-            cache: media.account(),
+            cache: MediaBudget::new(pools.cache).account(),
             reply_bytes,
             media,
             publish_start_time: SystemTime::now(),
@@ -135,9 +135,11 @@ impl StreamSource {
         if !handler.options.tracks().video() {
             return Err(StreamCenterError::TrackUnavailable);
         }
-        let result = handler
-            .layer_state
-            .select(&self.timeline, target_layer, Instant::now())?;
+        let result = handler.layer_state.select(
+            &self.timeline,
+            target_layer,
+            tokio::time::Instant::now().into_std(),
+        )?;
         if let Some(pending) = handler.layer_state.pending_layer.clone() {
             self.request_keyframe(Some(pending));
         }
@@ -261,8 +263,10 @@ impl StreamSource {
         let now = tokio::time::Instant::now().into_std();
         self.sequence += 1;
         let update = self.timeline.record(&frame, now);
-        self.cache
-            .set(self.timeline.shared.retained_bytes() + self.timeline.layers.retained_bytes())?;
+        if let Some(metadata) = self.timeline.synthesize_metadata() {
+            self.obs.on_synthesized_metadata(metadata);
+        }
+        self.timeline.fit_cache(&mut self.cache);
         let Some(update) = update else {
             self.obs.on_non_keyframe_dropped();
             return Ok(());
@@ -272,9 +276,6 @@ impl StreamSource {
         }
         if update.primary {
             self.obs.on_frame_arrived(&frame, now);
-        }
-        if let Some(metadata) = self.timeline.synthesize_metadata() {
-            self.obs.on_synthesized_metadata(metadata);
         }
         let ingest_q_len = self.data_receiver.len();
         let ingest_q_cap = self.data_receiver.max_capacity();
