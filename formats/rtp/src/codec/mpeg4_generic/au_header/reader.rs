@@ -20,10 +20,10 @@ impl AuHeader {
         let index = reader.read_bits(layout.index_width(position).into())?;
         let mut builder = layout.builder(position, size, index)?;
         if layout.cts != 0 && reader.read_bit()? {
-            builder = builder.cts_delta(reader.read_bits(layout.cts.into())?)?;
+            builder = builder.cts_delta(reader.read_signed(layout.cts.into())?)?;
         }
         if layout.dts != 0 && reader.read_bit()? {
-            builder = builder.dts_delta(reader.read_bits(layout.dts.into())?)?;
+            builder = builder.dts_delta(reader.read_signed(layout.dts.into())?)?;
         }
         if layout.rap {
             builder = builder.rap_flag(reader.read_bit()?);

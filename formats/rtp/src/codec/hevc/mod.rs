@@ -193,9 +193,9 @@ pub struct RtpHevcPacketizer {
     header: RtpHeader,
     mtu: usize,
     nal_units: Vec<HevcNalUnit>,
-    vps_nalu: Option<HevcNalUnit>,
-    sps_nalu: Option<HevcNalUnit>,
-    pps_nalu: Option<HevcNalUnit>,
+    vps_nalus: Vec<HevcNalUnit>,
+    sps_nalus: Vec<HevcNalUnit>,
+    pps_nalus: Vec<HevcNalUnit>,
     origin_ns: Option<u64>,
     base_rtp_ts: u32,
     frame_timestamp_ns: u64,
@@ -213,9 +213,9 @@ impl RtpHevcPacketizer {
             header,
             mtu,
             nal_units: Vec::new(),
-            vps_nalu: None,
-            sps_nalu: None,
-            pps_nalu: None,
+            vps_nalus: Vec::new(),
+            sps_nalus: Vec::new(),
+            pps_nalus: Vec::new(),
             origin_ns: None,
             base_rtp_ts,
             frame_timestamp_ns: 0,
@@ -421,13 +421,23 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
                 )));
             }
         };
+        let (mut vps, mut sps, mut pps) = (Vec::new(), Vec::new(), Vec::new());
         for nalu in nalus {
             match nalu.header.nal_unit_type {
-                HevcNaluType::VpsNut => self.vps_nalu = Some(nalu),
-                HevcNaluType::SpsNut => self.sps_nalu = Some(nalu),
-                HevcNaluType::PpsNut => self.pps_nalu = Some(nalu),
+                HevcNaluType::VpsNut => vps.push(nalu),
+                HevcNaluType::SpsNut => sps.push(nalu),
+                HevcNaluType::PpsNut => pps.push(nalu),
                 _ => self.nal_units.push(nalu),
             }
+        }
+        if !vps.is_empty() {
+            self.vps_nalus = vps;
+        }
+        if !sps.is_empty() {
+            self.sps_nalus = sps;
+        }
+        if !pps.is_empty() {
+            self.pps_nalus = pps;
         }
         Ok(())
     }
@@ -447,15 +457,13 @@ impl RtpTrivialPacketPacketizer for RtpHevcPacketizer {
             .any(|n| n.header.nal_unit_type.is_irap());
         let mut frame_nalus = Vec::with_capacity(self.nal_units.len() + 3);
         if has_irap {
-            if let Some(ref vps) = self.vps_nalu {
-                frame_nalus.push(vps.clone());
-            }
-            if let Some(ref sps) = self.sps_nalu {
-                frame_nalus.push(sps.clone());
-            }
-            if let Some(ref pps) = self.pps_nalu {
-                frame_nalus.push(pps.clone());
-            }
+            frame_nalus.extend(
+                self.vps_nalus
+                    .iter()
+                    .chain(&self.sps_nalus)
+                    .chain(&self.pps_nalus)
+                    .cloned(),
+            );
         }
         frame_nalus.append(&mut self.nal_units);
 
@@ -601,25 +609,30 @@ impl RtpHevcSequencer {
         au.nal_units.push(nalu);
     }
 
+    fn drain_ordered(&mut self) -> Result<(), RtpError> {
+        let mut first_error = None;
+        for packet in self.seq.try_dump() {
+            if let Err(error) = self.process_ordered_packet(packet) {
+                self.current_au = None;
+                self.current_fu = None;
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
         if let Err(error) = self.budget.admit(&pkt) {
             self.current_fu = None;
             self.current_au = None;
             return Err(error);
         }
-        if self
-            .current_au
-            .as_ref()
-            .is_some_and(|au| au.first_header.ssrc != pkt.header.ssrc)
-        {
+        if self.current_au.as_ref().is_some_and(|unit| {
+            unit.first_header.ssrc != pkt.header.ssrc
+                || unit.first_header.timestamp != pkt.header.timestamp
+        }) {
             self.current_au = None;
             self.current_fu = None;
-        }
-        if let Some(ref au) = self.current_au
-            && au.first_header.timestamp != pkt.header.timestamp
-        {
-            self.current_fu = None;
-            self.flush_current_au();
         }
 
         match HevcRtpPacket::decode_payload(pkt.payload)? {
@@ -702,17 +715,12 @@ impl RtpHevcSequencer {
 impl RtpBufferedSequencer for RtpHevcSequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         self.seq.enqueue(packet)?;
-        for ordered in self.seq.try_dump() {
-            self.process_ordered_packet(ordered)?;
-        }
-        Ok(())
+        self.drain_ordered()
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        for ordered in self.seq.try_dump() {
-            if let Err(err) = self.process_ordered_packet(ordered) {
-                tracing::debug!("dropping malformed HEVC RTP packet: {}", err);
-            }
+        if let Err(error) = self.drain_ordered() {
+            tracing::debug!(%error, "dropping malformed RTP packet");
         }
         std::mem::take(&mut self.ready)
     }
@@ -750,6 +758,40 @@ mod tests {
             hvcc: None,
         };
         (vps, sps, pps, cfg)
+    }
+
+    #[test]
+    fn irap_includes_each_cached_pps_in_order() {
+        let (vps, sps, mut pps, _) = sample_hevc_config();
+        let first = HevcNalUnit::from(&pps);
+        pps.pps_id = codec_hevc::params::HevcPpsId::try_new(1).unwrap();
+        let second = HevcNalUnit::from(&pps);
+        let mut packetizer = RtpHevcPacketizer::with_mtu_and_ssrc(1200, 42);
+        for nalus in [
+            vec![
+                HevcNalUnit::from(&vps),
+                HevcNalUnit::from(&sps),
+                first.clone(),
+                second.clone(),
+            ],
+            vec![HevcNalUnit::new(
+                HevcNaluHeader::new(HevcNaluType::IdrWRadl),
+                Bytes::from_static(&[1, 2, 3]),
+            )],
+        ] {
+            packetizer
+                .packetize(RtpPacketizerItem::Video(RtpPacketizerVideoItem::Hevc(
+                    RtpTrivialPacketizerHevcItem { nalus },
+                )))
+                .unwrap();
+        }
+        let packets = packetizer.build().unwrap();
+        let HevcRtpPacket::Aggregation(units) =
+            HevcRtpPacket::decode_payload(packets[0].payload.clone()).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(&units[2..4], &[first, second]);
     }
 
     #[test]
@@ -810,7 +852,14 @@ mod tests {
         assert!(!packets[0].header.marker);
         assert!(packets.last().unwrap().header.marker);
 
+        // A marker-less prefix from the preceding timestamp must not be
+        // emitted when the next complete frame arrives.
+        let mut prefix = packets[0].clone();
+        prefix.header.timestamp = prefix.header.timestamp.wrapping_sub(1);
+        prefix.header.sequence_number = prefix.header.sequence_number.wrapping_sub(1);
+        prefix.header.marker = false;
         let mut sequencer = RtpHevcSequencer::new_realtime(64);
+        sequencer.enqueue(prefix).unwrap();
         for pkt in packets {
             sequencer.enqueue(pkt).unwrap();
         }

@@ -114,7 +114,11 @@ impl TryInto<video_tag_header::LegacyVideoTagHeader> for &VideoTagHeaderWithoutM
             codec_id,
             avc_packet_type,
             video_command: self.video_command,
-            composition_time: self.composition_time,
+            composition_time: if self.packet_type == VideoPacketType::CodedFramesX {
+                Some(self.composition_time.unwrap_or(0))
+            } else {
+                self.composition_time
+            },
         })
     }
 }
@@ -133,7 +137,13 @@ impl TryInto<ExVideoTagHeader> for &VideoTagHeaderWithoutMultiTrack {
         );
 
         Ok(ExVideoTagHeader {
-            packet_type: self.packet_type,
+            packet_type: if self.packet_type == VideoPacketType::CodedFramesX
+                && self.composition_time.unwrap_or(0) != 0
+            {
+                VideoPacketType::CodedFrames
+            } else {
+                self.packet_type
+            },
             frame_type: self.frame_type,
             packet_mod_ex: VideoModEx {
                 timestamp_nano: self.timestamp_nano,
@@ -218,4 +228,32 @@ impl TryFrom<&VideoTagHeader> for VideoTagHeaderWithoutMultiTrack {
             VideoTagHeader::Enhanced(header) => Ok(header.try_into()?),
         }
     }
+}
+
+#[test]
+fn coded_frames_x_conversion_preserves_zero_and_nonzero_composition_times() {
+    use wire_codec::WireEncode;
+    let mut info = VideoTagHeaderWithoutMultiTrack {
+        packet_type: VideoPacketType::CodedFramesX,
+        codec_id: VideoCodecCommon::AVC,
+        frame_type: FrameTypeFLV::KeyFrame,
+        video_command: None,
+        composition_time: None,
+        timestamp_nano: None,
+        track_type: None,
+        is_enhanced_rtmp: true,
+    };
+    let legacy: video_tag_header::LegacyVideoTagHeader = (&info).try_into().unwrap();
+    assert_eq!(legacy.composition_time, Some(0));
+    assert_eq!(
+        legacy.encode_to_bytes().unwrap().as_ref(),
+        &[0x17, 1, 0, 0, 0]
+    );
+    info.composition_time = Some(-2);
+    let enhanced: ExVideoTagHeader = (&info).try_into().unwrap();
+    assert_eq!(enhanced.packet_type, VideoPacketType::CodedFrames);
+    assert_eq!(
+        &enhanced.encode_to_bytes().unwrap()[5..],
+        &[0xff, 0xff, 0xfe]
+    );
 }

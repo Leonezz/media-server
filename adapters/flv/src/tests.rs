@@ -513,3 +513,25 @@ fn signed_avc_composition_round_trips_with_declared_width() {
         }
     }
 }
+
+#[test]
+fn legacy_seek_command_does_not_invalidate_track_zero() {
+    let mut state = FlvDemuxState::default();
+    let config = Bytes::from_static(&[0x17, 0, 0, 0, 0, 1, 0x42, 0, 0x1e, 0xfc, 0xe0, 0]);
+    state.demux_body(FLVTagType::Video, 0, config).unwrap();
+    let command = Bytes::from_static(&[0x57, 0, 0, 0, 0, 0]);
+    assert!(
+        state
+            .demux_body(FLVTagType::Video, 1, command)
+            .unwrap()
+            .is_empty()
+    );
+    let sample = Bytes::from_static(&[0x17, 1, 0, 0, 0, 5, 0x65, 0x88, 0x84, 0, 0x10]);
+    assert!(matches!(
+        state
+            .demux_body(FLVTagType::Video, 2, sample)
+            .unwrap()
+            .as_slice(),
+        [MediaFrame::Video { .. }]
+    ));
+}

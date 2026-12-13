@@ -142,6 +142,9 @@ pub fn unwrap_rtx_packet(
         return RtxUnwrapOutcome::Malformed;
     };
     let orig_payload = reader.read_remaining_bytes();
+    if orig_payload.is_empty() {
+        return RtxUnwrapOutcome::PaddingProbe;
+    }
 
     let mut header = rtx_pkt.header.clone();
     let Ok(payload_type) = PayloadType::try_from(media_payload_type) else {
@@ -222,6 +225,11 @@ mod tests {
         ));
 
         // 1-byte truncated payload -> Malformed
+        let probe = RtpTrivialPacket::new(probe_hdr.clone(), Bytes::from_static(&[0, 42]));
+        assert!(matches!(
+            unwrap_rtx_packet(&probe, 96, 1),
+            RtxUnwrapOutcome::PaddingProbe
+        ));
         let bad_pkt = RtpTrivialPacket::new(probe_hdr, Bytes::from_static(&[0xFF]));
         assert!(matches!(
             unwrap_rtx_packet(&bad_pkt, 96, 0x1122_3344),

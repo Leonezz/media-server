@@ -42,11 +42,10 @@ impl FeedbackFormat {
         }
     }
 
-    // Fixed-width feedback preserves the original version and padding flags.
+    // Padding belongs to the encoded body, not to the source packet.
     fn update(self, original: RtcpCommonHeader, raw_len: usize) -> RtcpCommonHeader {
         RtcpCommonHeader {
             version: original.version,
-            padding: original.padding,
             ..self.header(raw_len)
         }
     }

@@ -4,7 +4,6 @@ use crate::codec::mpeg4_generic::{
 };
 use sdp_formats::attributes::extension::SdpAttributeExtension;
 use tokio_util::bytes::Bytes;
-use utils::bytes::bytes_to_hex;
 use wire_codec::WireSchema;
 
 #[derive(Debug, Clone, WireSchema)]
@@ -239,7 +238,7 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
     ) -> Result<Self, Self::Error> {
         let mut result = Self::default();
         let config = value.to_bytes()?;
-        result.config = Bytes::from_owner(bytes_to_hex(&config));
+        result.config = config;
         Ok(result)
     }
 }

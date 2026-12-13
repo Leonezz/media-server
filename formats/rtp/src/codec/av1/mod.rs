@@ -658,25 +658,30 @@ impl RtpAv1Sequencer {
             )));
     }
 
+    fn drain_ordered(&mut self) -> Result<(), RtpError> {
+        let mut first_error = None;
+        for packet in self.seq.try_dump() {
+            if let Err(error) = self.process_ordered_packet(packet) {
+                self.current_tu = None;
+                self.current_frag = None;
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
         if let Err(error) = self.budget.admit(&pkt) {
             self.current_frag = None;
             self.current_tu = None;
             return Err(error);
         }
-        if self
-            .current_tu
-            .as_ref()
-            .is_some_and(|tu| tu.first_header.ssrc != pkt.header.ssrc)
-        {
+        if self.current_tu.as_ref().is_some_and(|unit| {
+            unit.first_header.ssrc != pkt.header.ssrc
+                || unit.first_header.timestamp != pkt.header.timestamp
+        }) {
             self.current_tu = None;
             self.current_frag = None;
-        }
-        if let Some(ref tu) = self.current_tu
-            && tu.first_header.timestamp != pkt.header.timestamp
-        {
-            self.current_frag = None;
-            self.flush_current_tu();
         }
 
         let (agg, elements) = parse_av1_rtp_payload(pkt.payload)?;
@@ -742,17 +747,12 @@ impl RtpAv1Sequencer {
 impl RtpBufferedSequencer for RtpAv1Sequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         self.seq.enqueue(packet)?;
-        for ordered in self.seq.try_dump() {
-            self.process_ordered_packet(ordered)?;
-        }
-        Ok(())
+        self.drain_ordered()
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        for ordered in self.seq.try_dump() {
-            if let Err(err) = self.process_ordered_packet(ordered) {
-                tracing::debug!("dropping malformed AV1 RTP packet: {}", err);
-            }
+        if let Err(error) = self.drain_ordered() {
+            tracing::debug!(%error, "dropping malformed RTP packet");
         }
         std::mem::take(&mut self.ready)
     }
@@ -838,7 +838,14 @@ mod tests {
         assert_eq!(first_elems.len(), 2); // SequenceHeader + Metadata aggregated into packet 0!
         assert!(packets.last().unwrap().header.marker);
 
+        // A marker-less prefix from the preceding timestamp must not be
+        // emitted when the next complete frame arrives.
+        let mut prefix = packets[0].clone();
+        prefix.header.timestamp = prefix.header.timestamp.wrapping_sub(1);
+        prefix.header.sequence_number = prefix.header.sequence_number.wrapping_sub(1);
+        prefix.header.marker = false;
         let mut sequencer = RtpAv1Sequencer::new_realtime(64);
+        sequencer.enqueue(prefix).unwrap();
         for pkt in packets {
             sequencer.enqueue(pkt).unwrap();
         }

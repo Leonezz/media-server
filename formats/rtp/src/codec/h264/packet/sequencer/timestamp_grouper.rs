@@ -33,7 +33,9 @@ impl GenericFragmentComposer for TimestampGrouper {
                 }
                 return Ok(None);
             } else {
-                return Ok(self.buffer.replace(packet));
+                // Crossing an AU boundary without a marker invalidates the
+                // old prefix. The new packet may already be a complete AU.
+                self.buffer = None;
             }
         }
         if marker {
@@ -42,5 +44,29 @@ impl GenericFragmentComposer for TimestampGrouper {
             self.buffer = Some(packet);
             Ok(None)
         }
+    }
+}
+
+#[test]
+fn lost_marker_does_not_delay_following_single_packet_frames() {
+    let mut grouper = TimestampGrouper::new();
+    let item = |timestamp, marker| {
+        RtpH264BufferItem::new(
+            vec![],
+            crate::header::RtpHeaderBuilder::new(Default::default())
+                .timestamp(timestamp)
+                .marker(marker)
+                .build(),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    assert!(grouper.enqueue(item(10, false)).unwrap().is_none());
+    for ts in [20, 30] {
+        let complete = grouper.enqueue(item(ts, true)).unwrap().unwrap();
+        assert_eq!(complete.rtp_header.timestamp, ts);
+        assert!(complete.rtp_header.marker);
     }
 }

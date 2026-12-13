@@ -60,7 +60,11 @@ impl RtpOpusPacketizer {
     }
 
     pub fn with_ssrc_and_payload_type(ssrc: u32, payload_type: PayloadType) -> Self {
-        let header = RtpHeaderBuilder::new(payload_type).ssrc(ssrc).build();
+        let header = RtpHeaderBuilder::new(payload_type)
+            .sequence_number(utils::random::random_u16())
+            .timestamp(utils::random::random_u32())
+            .ssrc(ssrc)
+            .build();
         Self::new(header)
     }
 

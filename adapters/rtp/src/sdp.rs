@@ -11,6 +11,8 @@ use rtp_formats::{
         hevc::RtpHevcFmtp,
         mpeg4_generic::parameters::rfc3640::RtpMpeg4Fmtp,
         opus::RtpOpusFmtp,
+        vp8::RtpVp8Fmtp,
+        vp9::RtpVp9Fmtp,
     },
     payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec},
 };
@@ -75,13 +77,28 @@ impl RtpMediaParameters {
     }
 
     pub fn from_video_config(config: &VideoConfig) -> RtpAdapterResult<Self> {
+        config.validate_parameter_sets()?;
         let codec = RtpVideoCodec::try_from(VideoCodecCommon::from(config))?;
         let payload_type = codec.default_payload_type();
         let params = match config {
-            VideoConfig::H264(h264) => RtpH264FmtpBuilder::from(h264.as_ref())
-                .packetization_mode(PacketizationMode::NonInterleaved)
-                .build()
-                .to_string(),
+            VideoConfig::H264(h264) => {
+                let builder = if let Some(record) = &h264.avc_decoder_configuration_record {
+                    let mut builder = RtpH264FmtpBuilder::new();
+                    for set in &record.sequence_parameter_sets {
+                        builder = builder.sps(set.parameter_set.clone());
+                    }
+                    for set in &record.picture_parameter_sets {
+                        builder = builder.pps(set.parameter_set.clone());
+                    }
+                    builder
+                } else {
+                    RtpH264FmtpBuilder::from(h264.as_ref())
+                };
+                builder
+                    .packetization_mode(PacketizationMode::NonInterleaved)
+                    .build()
+                    .to_string()
+            }
             VideoConfig::Hevc(hevc) => RtpHevcFmtp::from(hevc.as_ref()).to_string(),
             VideoConfig::Av1(av1) => RtpAv1Fmtp::from(&av1.av1c).to_string(),
             VideoConfig::Vp8(_) => String::new(),
@@ -201,13 +218,31 @@ impl RtpTrackSpec {
                 {
                     return Err(invalid());
                 }
-                if codec == RtpVideoCodec::H264
-                    && let Some(f) = fmtp
-                    && rtp_formats::codec::h264::paramters::rfc6184::RtpH264Fmtp::try_from(f)?
-                        .packetization_mode
-                        == Some(PacketizationMode::Interleaved)
-                {
-                    return Err(invalid());
+                if let Some(f) = fmtp {
+                    match codec {
+                        RtpVideoCodec::H264 => {
+                            if rtp_formats::codec::h264::paramters::rfc6184::RtpH264Fmtp::try_from(
+                                f,
+                            )?
+                            .packetization_mode
+                                == Some(PacketizationMode::Interleaved)
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                        RtpVideoCodec::H265 => {
+                            f.params.parse::<RtpHevcFmtp>()?;
+                        }
+                        RtpVideoCodec::Vp8 => {
+                            f.params.parse::<RtpVp8Fmtp>()?;
+                        }
+                        RtpVideoCodec::Vp9 => {
+                            f.params.parse::<RtpVp9Fmtp>()?;
+                        }
+                        RtpVideoCodec::Av1 => {
+                            f.params.parse::<RtpAv1Fmtp>()?;
+                        }
+                    }
                 }
             }
             RtpCodec::Audio(codec) => {
@@ -220,6 +255,11 @@ impl RtpTrackSpec {
                     && (map.clock_rate != 48_000 || map.encoding_params != Some(2))
                 {
                     return Err(invalid());
+                }
+                if codec == RtpAudioCodec::Opus
+                    && let Some(f) = fmtp
+                {
+                    f.params.parse::<RtpOpusFmtp>()?;
                 }
                 if codec == RtpAudioCodec::Mpeg4Generic {
                     let params = fmtp.ok_or_else(invalid)?.params.parse::<RtpMpeg4Fmtp>()?;

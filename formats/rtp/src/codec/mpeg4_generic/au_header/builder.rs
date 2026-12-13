@@ -59,6 +59,15 @@ fn checked_field(width: u8, value: u64) -> RtpMpeg4Result<Option<u64>> {
     Ok(Some(value))
 }
 
+fn checked_delta(width: u8, value: i64) -> RtpMpeg4Result<Option<i64>> {
+    if width == 0 || (width < 64 && ((value << (64 - width)) >> (64 - width)) != value) {
+        return Err(RtpMpeg4Error::SyntaxError(format!(
+            "signed AU delta {value} exceeds {width} bits"
+        )));
+    }
+    Ok(Some(value))
+}
+
 impl AuHeaderLayout {
     /// The first header in each packet carries the absolute index, subsequent
     /// headers carry a delta. A zero width omits only the corresponding field.
@@ -91,15 +100,6 @@ impl AuHeaderLayout {
         Ok(AuHeaderBuilder(header))
     }
 
-    /// Sequence numbers wrap modulo the negotiated index width.
-    pub(in crate::codec::mpeg4_generic) fn sequence_index(self, number: u64) -> u64 {
-        if self.index == 64 {
-            number
-        } else {
-            number % (1u64 << self.index)
-        }
-    }
-
     pub(super) fn index_width(self, position: AuPosition) -> u8 {
         match position {
             AuPosition::Following => self.delta,
@@ -112,18 +112,18 @@ impl AuHeaderLayout {
 pub struct AuHeaderBuilder(AuHeader);
 
 impl AuHeaderBuilder {
-    pub fn cts_delta(mut self, value: u64) -> RtpMpeg4Result<Self> {
+    pub fn cts_delta(mut self, value: i64) -> RtpMpeg4Result<Self> {
         if self.0.position != AuPosition::Following {
             return Err(RtpMpeg4Error::SyntaxError(
                 "the first AU cannot signal CTS-delta".into(),
             ));
         }
-        self.0.cts_delta = checked_field(self.0.layout.cts, value)?;
+        self.0.cts_delta = checked_delta(self.0.layout.cts, value)?;
         Ok(self)
     }
 
-    pub fn dts_delta(mut self, value: u64) -> RtpMpeg4Result<Self> {
-        self.0.dts_delta = checked_field(self.0.layout.dts, value)?;
+    pub fn dts_delta(mut self, value: i64) -> RtpMpeg4Result<Self> {
+        self.0.dts_delta = checked_delta(self.0.layout.dts, value)?;
         Ok(self)
     }
 

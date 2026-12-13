@@ -52,7 +52,8 @@ pub trait RtcpPacketTrait {
 #[wire(name = "rtcp_packet")]
 #[wire_scope(common_header)]
 #[wire_scope(body)]
-#[wire_transient(raw_payload)]
+#[wire_scope(unpadded)]
+#[wire_transient(padding)]
 pub enum RtcpPacket {
     SenderReport(RtcpSenderReport),
     ReceiverReport(RtcpReceiverReport),
@@ -206,14 +207,24 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpPacket {
         let f = &Self::F;
         let bytes_remaining = (header.length as usize) * 4;
         cursor.sub_bytes(f.body, bytes_remaining, |sub| {
-            if header.padding && sub.has_remaining() {
-                let raw = sub.remaining_bytes(f.raw_payload);
-                let padding_bytes = *raw.last().unwrap() as usize;
-                if padding_bytes == 0 || padding_bytes > raw.len() {
-                    return Err(RtpError::BadPaddingSize(padding_bytes));
+            if header.padding {
+                let mut tail = [0];
+                sub.peek_tail(&mut tail);
+                let padding = usize::from(tail[0]);
+                if padding == 0 || padding > sub.remaining() {
+                    return Err(RtpError::BadPaddingSize(padding));
                 }
-                let unpadded = raw.slice(..raw.len() - padding_bytes);
-                return Self::decode_unpadded_cursor(&mut ByteReader::from_bytes(unpadded), header);
+                let len = sub.remaining() - padding;
+                let normalized = RtcpCommonHeader {
+                    padding: false,
+                    length: RtcpCommonHeader::checked_length(RtcpCommonHeader::LEN + len)?,
+                    ..header
+                };
+                let packet = sub.sub_bytes(f.unpadded, len, |body| {
+                    Self::decode_unpadded_cursor(body, normalized)
+                })?;
+                sub.advance(f.padding, padding)?;
+                return Ok(packet);
             }
 
             Self::decode_unpadded_cursor(sub, header)

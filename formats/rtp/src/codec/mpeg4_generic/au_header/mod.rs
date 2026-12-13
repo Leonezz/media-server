@@ -31,8 +31,8 @@ pub struct AuHeader {
     pub(super) au_size: Option<u64>,
     pub(super) au_index: Option<u64>,
     pub(super) au_index_delta: Option<u64>,
-    pub(super) cts_delta: Option<u64>,
-    dts_delta: Option<u64>,
+    pub(super) cts_delta: Option<i64>,
+    dts_delta: Option<i64>,
     rap_flag: Option<bool>,
     stream_state: Option<u64>,
 }
@@ -47,10 +47,10 @@ impl AuHeader {
     pub fn au_index_delta(&self) -> Option<u64> {
         self.au_index_delta
     }
-    pub fn cts_delta(&self) -> Option<u64> {
+    pub fn cts_delta(&self) -> Option<i64> {
         self.cts_delta
     }
-    pub fn dts_delta(&self) -> Option<u64> {
+    pub fn dts_delta(&self) -> Option<i64> {
         self.dts_delta
     }
     pub fn rap_flag(&self) -> Option<bool> {
@@ -135,9 +135,9 @@ mod tests {
         let next = layout
             .builder(AuPosition::Following, 42, 3)
             .unwrap()
-            .cts_delta(15)
+            .cts_delta(-1)
             .unwrap()
-            .dts_delta(7)
+            .dts_delta(-4)
             .unwrap()
             .stream_state(3)
             .unwrap()
@@ -148,6 +148,15 @@ mod tests {
         assert_eq!(bytes.len(), section.encoded_len());
         let decoded = AuHeaderSection::decode_with_exact(bytes, &params).unwrap();
         assert_eq!(decoded.headers(), section.headers());
+        assert_eq!(decoded.headers()[1].cts_delta(), Some(-1));
+        assert_eq!(decoded.headers()[1].dts_delta(), Some(-4));
+        assert!(
+            layout
+                .builder(AuPosition::Following, 1, 0)
+                .unwrap()
+                .cts_delta(8)
+                .is_err()
+        );
         assert!(layout.builder(AuPosition::First, 1, 8).is_err());
         assert!(layout.builder(AuPosition::Following, 1, 4).is_err());
         assert!(

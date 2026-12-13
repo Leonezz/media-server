@@ -241,3 +241,19 @@ fn oversized_feedback_counts_and_invalid_time_leave_output_untouched() {
         );
     }
 }
+
+#[test]
+fn padded_pli_reencodes_with_current_length_and_retains_inspection_fields() {
+    use wire_codec::WireInspect;
+    let wire = [0xa1, 206, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 4];
+    let report = RtcpPacket::inspect_slice(&wire);
+    assert!(
+        report
+            .tree
+            .find_by_path("body.unpadded.sender_ssrc")
+            .is_some()
+    );
+    let canonical = report.parsed.unwrap().encode_to_bytes().unwrap();
+    assert_eq!(&canonical[..4], &[0x81, 206, 0, 2]);
+    assert!(RtcpPacket::decode_exact(canonical).is_ok());
+}

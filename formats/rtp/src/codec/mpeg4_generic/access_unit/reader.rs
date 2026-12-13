@@ -28,8 +28,8 @@ impl WireInspectWith<(&AuHeader, u32, &RtpMpeg4Fmtp)> for AccessUnit {
         }
 
         let body = cursor.bytes(Self::F.body, bytes_cnt)?;
-        let delta = u32::try_from(au_header.cts_delta.unwrap_or(0))
-            .map_err(|_| RtpMpeg4Error::SyntaxError("AU timestamp delta overflow".into()))?;
+        // RTP timestamps are modulo 2^32, including negative CTS offsets.
+        let delta = au_header.cts_delta.unwrap_or(0) as u32;
         Ok(Self {
             header: au_header.clone(),
             body,
@@ -63,11 +63,7 @@ impl WireInspectWith<(u32, &AuHeader)> for AccessUnitFragment {
         Ok(Self {
             header: au_header.clone(),
             body,
-            timestamp: timestamp.wrapping_add(
-                u32::try_from(au_header.cts_delta.unwrap_or(0)).map_err(|_| {
-                    RtpMpeg4Error::SyntaxError("AU timestamp delta overflow".into())
-                })?,
-            ),
+            timestamp: timestamp.wrapping_add(au_header.cts_delta.unwrap_or(0) as u32),
         })
     }
 }
@@ -176,7 +172,7 @@ mod tests {
                 layout
                     .builder(AuPosition::Following, 1, 0)
                     .unwrap()
-                    .cts_delta(4000)
+                    .cts_delta(-96)
                     .unwrap()
                     .build(),
             ];
@@ -194,7 +190,7 @@ mod tests {
                     .iter()
                     .map(|u| u.rtp_timestamp.wrapping_sub(start))
                     .collect::<Vec<_>>(),
-                [0, step, 3 * step, 4000]
+                [0, step, 3 * step, (-96i32) as u32]
             );
         }
     }

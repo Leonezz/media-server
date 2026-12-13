@@ -20,7 +20,7 @@ impl AuHeader {
             if width != 0 {
                 writer.write_bit(delta.is_some());
                 if let Some(value) = delta {
-                    writer.write_bits(width.into(), value)?;
+                    writer.write_signed(width.into(), value)?;
                 }
             }
         }

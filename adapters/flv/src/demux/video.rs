@@ -32,6 +32,9 @@ impl FlvDemuxState {
         let mut ids = SmallVec::<[u8; 4]>::new();
         match header {
             VideoTagHeader::Legacy(legacy) => {
+                if legacy.frame_type == FrameTypeFLV::CommandFrame {
+                    return Ok(frames);
+                }
                 let info = VideoTagHeaderWithoutMultiTrack::from(&legacy);
                 if info.packet_type == VideoPacketType::SequenceStart {
                     self.awaiting_config.insert(0);
@@ -96,9 +99,6 @@ impl FlvDemuxState {
         let layer_id = self
             .video_tracks
             .select(track_id, info.track_type.is_some())?;
-        if info.frame_type == FrameTypeFLV::CommandFrame {
-            return Ok(None);
-        }
         let timestamp_nano = timestamp_ns(dts_ms, info.timestamp_nano);
         let codec_id = info.codec_id;
         match info.packet_type {

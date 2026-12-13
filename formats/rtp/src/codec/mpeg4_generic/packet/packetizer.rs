@@ -98,13 +98,14 @@ impl RtpMpeg4GenericPacketPacketizer {
                 })?
         };
         let mut result = Vec::new();
-        for (number, au) in self.access_units.iter().enumerate() {
+        for au in &self.access_units {
             if au.is_empty() {
                 return Err(RtpMpeg4Error::AccessUnitEmpty);
             }
             let size = u64::try_from(au.len())
                 .map_err(|_| RtpMpeg4Error::SyntaxError("AU too large".into()))?;
-            let index = layout.sequence_index(number as u64);
+            // Each non-interleaved packet starts with AU index zero.
+            let index = 0;
             let whole = layout.builder(AuPosition::First, size, index)?.build();
             let overhead = header.encoded_len() + 2 + usize::from(whole.bits_len()).div_ceil(8);
             // RtpTrivialPacket aligns the complete packet to four bytes.
@@ -263,7 +264,7 @@ mod tests {
         let decoded = RtpMpeg4GenericPacket::try_from((next, &params)).unwrap();
         assert_eq!(
             decoded.au_header_section.unwrap().headers()[0].au_index(),
-            Some(1)
+            Some(0)
         );
     }
 

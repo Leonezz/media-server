@@ -32,8 +32,8 @@ pub struct RtpH264PacketPacketizer {
     header: RtpHeader,
     mtu: usize,
     nal_units: Vec<NalUnit>,
-    sps_nalu: Option<NalUnit>,
-    pps_nalu: Option<NalUnit>,
+    sps_nalus: Vec<NalUnit>,
+    pps_nalus: Vec<NalUnit>,
     first_frame_timestamp: Option<u64>,
     last_frame_timestamp: Option<u64>,
     rtp_timestamp_base: u64,
@@ -54,8 +54,8 @@ impl Default for RtpH264PacketPacketizer {
             .build(),
             mtu: DEFAULT_MTU,
             nal_units: Default::default(),
-            sps_nalu: Default::default(),
-            pps_nalu: Default::default(),
+            sps_nalus: Default::default(),
+            pps_nalus: Default::default(),
             first_frame_timestamp: None,
             last_frame_timestamp: None,
             rtp_clockrate: video_get_rtp_clockrate(VideoCodecCommon::AVC).unwrap(),
@@ -96,17 +96,18 @@ impl RtpH264PacketPacketizer {
     }
 
     fn packetize_sps_pps(&self) -> RtpH264Result<Vec<RtpH264NalUnit>> {
-        let (Some(sps), Some(pps)) = (self.sps_nalu.as_ref(), self.pps_nalu.as_ref()) else {
-            return Ok(vec![]);
-        };
+        if self.sps_nalus.is_empty() || self.pps_nalus.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sets = self.sps_nalus.iter().chain(&self.pps_nalus);
         if !matches!(self.packetization_mode, PacketizationMode::SingleNalu)
-            && let Ok(res) = self.packetize_aggregated_nalu(vec![sps.clone(), pps.clone()])
+            && let Ok(res) = self.packetize_aggregated_nalu(sets.clone().cloned().collect())
         {
             return Ok(vec![res]);
         }
 
         let mut result = vec![];
-        for item in [sps.clone(), pps.clone()].into_iter() {
+        for item in sets.cloned() {
             if let Ok(res) = self.packetize_single_nalu(item.clone()) {
                 result.push(res);
             } else if matches!(self.packetization_mode, PacketizationMode::SingleNalu) {
@@ -340,14 +341,23 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
             crate::packet::packetizer::RtpPacketizerItem::Video(
                 crate::packet::packetizer::RtpPacketizerVideoItem::H264(h264_item),
             ) => {
+                // A configuration update replaces each supplied kind as a set.
+                let mut sps = Vec::new();
+                let mut pps = Vec::new();
                 for nalu in h264_item.nalus {
                     if matches!(nalu.header.nal_unit_type, NALUType::SPS) {
-                        self.sps_nalu = Some(nalu);
+                        sps.push(nalu);
                     } else if matches!(nalu.header.nal_unit_type, NALUType::PPS) {
-                        self.pps_nalu = Some(nalu);
+                        pps.push(nalu);
                     } else {
                         self.nal_units.push(nalu);
                     }
+                }
+                if !sps.is_empty() {
+                    self.sps_nalus = sps;
+                }
+                if !pps.is_empty() {
+                    self.pps_nalus = pps;
                 }
                 Ok(())
             }
