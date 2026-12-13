@@ -184,7 +184,8 @@ impl Reconstructor {
             u8::MAX,
         );
         state.cur_poc = poc;
-        let mut probe = capture.map(super::trace::Probe::new);
+        let mut probe =
+            capture.map(|capture| super::trace::Probe::new(capture, pps.entropy_coding_mode_flag));
         if pps.entropy_coding_mode_flag {
             while !reader.is_byte_aligned() {
                 if !reader.read_bit("cabac_alignment_one_bit")? {
@@ -283,7 +284,8 @@ impl Reconstructor {
                 &unit.lists[0],
             )?;
         }
-        if let Some(probe) = probe {
+        if let Some(mut probe) = probe {
+            probe.pre_filter(&frame, &state);
             probe.finish(&sh, &pps, &state, &self.dpb, [&l0, &l1]);
         }
         deblock_picture(&mut frame, &state, &pps, &sh);

@@ -1,5 +1,5 @@
-//! A trace owns one decision. Intermediate replay pictures, thumbnails and
-//! normal seeks never enter the instrumented entropy readers.
+//! A trace owns one prediction decision and the corresponding reconstruction
+//! blocks. Only the selected slice enters the instrumented entropy readers.
 
 use analyzer_core::{
     AnalysisSession, FrameId,
@@ -7,12 +7,16 @@ use analyzer_core::{
     prediction::{AvcMethod, Decision, PredictionTrace, PredictionUnit},
 };
 
-use crate::{DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap};
+use crate::{
+    DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap,
+    reconstruction::ReconstructionCapture,
+};
 
 pub(crate) struct Capture {
     pub point: (u32, u32),
     pub slice: usize,
     pub unit: Option<PredictionUnit>,
+    pub reconstruction: ReconstructionCapture,
     duplicate: bool,
 }
 
@@ -212,6 +216,7 @@ impl HybridVideoDecoder {
             point: coded,
             slice: block.slice_index,
             unit: None,
+            reconstruction: ReconstructionCapture::new(coded, expected.source_bit_depth),
             duplicate: false,
         };
         let replay = self.decode(session, frame, true, Some(&mut capture), &mut cancelled);
@@ -261,6 +266,7 @@ impl HybridVideoDecoder {
             coded,
             block,
             unit,
+            reconstruction: capture.reconstruction.finish(),
         })
     }
 }

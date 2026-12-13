@@ -10,6 +10,7 @@ pub mod frame;
 mod hevc;
 mod opus;
 mod prediction;
+mod reconstruction;
 mod spectrum;
 pub mod traits;
 mod video;

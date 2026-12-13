@@ -15,6 +15,7 @@ mod residual;
 pub(super) use inter::PuMv;
 use crate::prediction::rect;
 use analyzer_core::prediction::Decision;
+use analyzer_core::reconstruction::ResidualSource;
 use rusty_h265::bits::BitReader;
 use rusty_h265::cabac::*;
 use rusty_h265::decoder::{RefLists, RefPic};
@@ -724,6 +725,7 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
             self.cu_intra = false;
             self.part_mode = PartMode::Part2Nx2N;
             self.prediction_unit(x0, y0, n, x0, y0, n, n, 0, depth, true)?;
+            self.probe.capture.reconstruction.coding_unit(x0, y0, n, ResidualSource::Skip);
             // The coding block boundary is a transform block boundary.
             self.bs_edges(x0, y0, n, n, true, true, true);
             self.last_cu_qp = self.qp_y;
@@ -762,6 +764,7 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
                     self.st.any_bypass = true;
                 }
                 self.pcm_samples(x0, y0, n)?;
+                self.probe.capture.reconstruction.coding_unit(x0, y0, n, ResidualSource::Pcm);
             } else {
                 self.parse_intra_modes(x0, y0, n)?;
             }
@@ -780,6 +783,8 @@ impl<'a, const R: bool> SliceDecoder<'a, R> {
                     self.sps.max_transform_hierarchy_depth_inter
                 };
                 self.transform_tree(x0, y0, x0, y0, log2cb, 0, 0, 0, 0)?;
+            } else {
+                self.probe.capture.reconstruction.coding_unit(x0, y0, n, ResidualSource::NoTransformTree);
             }
         }
         // The coding block boundary, after every prediction and transform

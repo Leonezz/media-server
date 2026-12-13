@@ -298,7 +298,10 @@ fn decode_i_mb_cavlc(
                     }
                     let dq = dequant_8x8(&coeffs8, *cur_qp, &scaling.scaling_8x8[0]);
                     let res = inverse_8x8(&dq);
+                    state.probe.residual(frame, 0, (px, py), *cur_qp, [&coeffs8, &dq], &res);
                     add_residual_8x8(&mut frame.y[py * y_stride + px..], y_stride, &res);
+                } else {
+                    state.probe.uncoded(0, px, py, 8);
                 }
             }
         } else {
@@ -331,8 +334,13 @@ fn decode_i_mb_cavlc(
                         }
                         let dq = dequant_4x4(&raster, *cur_qp, &scaling.scaling_4x4[0]);
                         let res = inverse_4x4(&dq);
+                        state.probe.residual(frame, 0, (px, py), *cur_qp, [&raster, &dq], &res);
                         add_residual_4x4(&mut frame.y[py * y_stride + px..], y_stride, &res);
+                    } else {
+                        state.probe.uncoded(0, px, py, 4);
                     }
+                } else {
+                    state.probe.uncoded(0, px, py, 4);
                 }
             }
         }
@@ -390,6 +398,7 @@ fn decode_i_mb_cavlc(
         }
         let dc_had = inverse_hadamard_4x4(&dc_raster);
         let dc_dq = dequant_luma_dc_4x4(&dc_had, *cur_qp, scaling.scaling_4x4[0][0]);
+        state.probe.dc_group(0, mb_x, mb_y, &dc_raster, &dc_had, &dc_dq);
 
         // Decode 16 AC blocks and reconstruct.
         for &(ox, oy) in &BLOCK_4X4_XY {
@@ -415,6 +424,7 @@ fn decode_i_mb_cavlc(
             let mut dq = dequant_4x4(&raster, *cur_qp, &scaling.scaling_4x4[0]);
             dq[0] = dc_dq[dc_pos];
             let res = inverse_4x4(&dq);
+            state.probe.residual(frame, 0, (px, py), *cur_qp, [&raster, &dq], &res);
             add_residual_4x4(&mut frame.y[py * y_stride + px..], y_stride, &res);
         }
 
@@ -476,6 +486,7 @@ pub(super) fn decode_chroma_residual_cavlc(
     state: &mut PictureState,
 ) -> Result<()> {
     if cbp_chroma == 0 {
+        state.probe.uncoded_chroma(mb_x, mb_y);
         return Ok(());
     }
     let mut dc_u = [0i32; 4];

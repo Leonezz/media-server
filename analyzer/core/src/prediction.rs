@@ -4,6 +4,7 @@
 use crate::{
     FrameId, SubUnitId,
     model::{BlockRect, MotionVector, VideoBlock},
+    reconstruction::Reconstruction,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,6 +15,7 @@ pub struct PredictionTrace {
     pub coded: (u32, u32),
     pub block: VideoBlock,
     pub unit: PredictionUnit,
+    pub reconstruction: Box<Reconstruction>,
 }
 
 impl PredictionTrace {

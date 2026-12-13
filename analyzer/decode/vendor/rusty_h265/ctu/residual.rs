@@ -6,6 +6,7 @@
 //! `SliceDecoder` fields.
 
 use super::{wrap_qp, IntraComp, PartMode, SliceDecoder};
+use super::super::Coefficients;
 use rusty_h265::cabac::*;
 use rusty_h265::{Error, Result};
 use rusty_h265::intra;
@@ -143,6 +144,8 @@ impl<const R: bool> SliceDecoder<'_, R> {
             self.residual_block_any(x0, y0, log2, 0, luma_mode, dc_luma)?;
             let w4 = self.st.w4;
             PicState::fill4_with(&mut self.st.cell, w4, x0, y0, n, n, |c| c.nz = 1);
+        } else {
+            self.probe.capture.reconstruction.uncoded(0, x0, y0, n, None);
         }
         // This transform block's edges, now that its `nz` is known. The sides
         // on the coding block boundary belong to `coding_unit`.
@@ -189,6 +192,8 @@ impl<const R: bool> SliceDecoder<'_, R> {
                         self.residual_block_any(xc, ycs, log2c, c, cmode, dc_c)?;
                     } else if R && self.ccp_active && self.res_scale[c - 1] != 0 {
                         self.ccp_only(xc, ycs, log2c, c);
+                    } else {
+                        self.probe.capture.reconstruction.uncoded(c, xc, ycs, nc, None);
                     }
                 }
             }
@@ -719,6 +724,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
         // 20 s 720p clip the separate pass was 239 M instructions, 600 per block.
         //
         // `None` is transquant bypass, where the levels ARE the residual.
+        let mut effective_qp = None;
         let dq = if self.cu_transquant_bypass {
             None
         } else {
@@ -736,6 +742,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
                 // `!R` is 4:2:0 here (4:0:0 has no chroma residual).
                 chroma_qp(qpi, if R { self.cat } else { 1 }) + sps.qp_bd_offset_c
             };
+            effective_qp = Some(qp);
             let m: Option<&[u8]> = match self.scaling {
                 Some(sf) if !(transform_skip && n > 4) => {
                     let size_id = log2 - 2;
@@ -752,6 +759,8 @@ impl<const R: bool> SliceDecoder<'_, R> {
             let scale = rusty_h265::tables::LEVEL_SCALE[(qp % 6) as usize] << (qp / 6);
             Some((scale as i64, bd_shift, 1i64 << (bd_shift - 1), m))
         };
+        let mut observation = self.probe.capture.reconstruction.selected(c_idx, x0, y0, n)
+            .map(|area| Coefficients::new(area, scan_idx, sc, effective_qp));
         // The non-zero rectangle actually written, which bounds the work the
         // inverse transform has to do (see `itx`'s module docs).
         let (mut nz_w, mut nz_h) = (0usize, 0usize);
@@ -983,6 +992,9 @@ impl<const R: bool> SliceDecoder<'_, R> {
                         ((level as i64).wrapping_mul(f).wrapping_mul(scale).wrapping_add(add).wrapping_shr(bd_shift as u32)).clamp(itx::COEFF_MIN as i64, itx::COEFF_MAX as i64) as i32
                     }
                 };
+                if let Some(observation) = &mut observation {
+                    observation.write(idx, v, co[idx]);
+                }
             }
             // §9.3.3.11: the sub-block's first remaining level nudges
             // StatCoeff[sbType], which seeds the next sub-block's parameter.
@@ -1002,7 +1014,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
         // §8.6.2: a 4x4 intra block that skips the transform is rotated by
         // 180 degrees under `transform_skip_rotation_enabled_flag`.
         let rotate = rt.rotate && n == 4;
-        self.reconstruct_residual(x0, y0, log2, c_idx, transform_skip, nz_w, nz_h, dc, Untransformed { rotate, rdpcm })
+        self.reconstruct_residual(x0, y0, log2, c_idx, transform_skip, nz_w, nz_h, dc, Untransformed { rotate, rdpcm }, observation)
     }
 
     /// `coeff_abs_level_remaining` (§9.3.3.11), HM's equivalent form.
@@ -1049,7 +1061,7 @@ impl<const R: bool> SliceDecoder<'_, R> {
     /// §8.6.2–8.6.4 on `self.coeffs`, then adds the residual to the picture.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::unnecessary_wraps)] // one `Result` signature for every syntax step of the CTU decoder: its siblings can fail, and `?` composes them uniformly
-    fn reconstruct_residual(&mut self, x0: usize, y0: usize, log2: usize, c_idx: usize, transform_skip: bool, nz_w: usize, nz_h: usize, dc: Option<u16>, ut: Untransformed) -> Result<()> {
+    fn reconstruct_residual(&mut self, x0: usize, y0: usize, log2: usize, c_idx: usize, transform_skip: bool, nz_w: usize, nz_h: usize, dc: Option<u16>, ut: Untransformed, mut observation: Option<Coefficients>) -> Result<()> {
         if self.ablate.residual {
             return Ok(());
         }
@@ -1091,6 +1103,9 @@ impl<const R: bool> SliceDecoder<'_, R> {
         }
         itx::inverse_transform(&mut self.coeffs[..nn], &mut self.itx_tmp, n, nz_w, nz_h, bit_depth, kind);
         if R && (ut.rotate || ut.rdpcm.is_some() || self.ccp_active) {
+            if let Some(observation) = &mut observation {
+                observation.before_modification = Some(self.coeffs[..nn].to_vec());
+            }
             self.modify_residual(n, c_idx, ut);
         }
         let max = (1i32 << bit_depth) - 1;
@@ -1099,6 +1114,9 @@ impl<const R: bool> SliceDecoder<'_, R> {
         let coeffs = &self.coeffs[..nn];
         let plane = &mut self.pic.planes[c_idx];
         let stride = plane.stride;
+        if let Some(observation) = observation {
+            observation.record(&mut self.probe.capture.reconstruction, c_idx, kind, plane, dc, coeffs);
+        }
         match dc {
             // The prediction was a single value the fill never wrote; adding
             // the residual to it directly is the whole reconstruction.

@@ -1,6 +1,7 @@
 mod blocks;
 mod paired;
 mod prediction;
+mod reconstruction;
 mod references;
 
 use analyzer_app::AppCommand;
@@ -703,9 +704,9 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                 .when_some(trace_point, |el, point| {
                     el.child(
                         Button::new("trace-prediction")
-                            .label("Trace prediction")
+                            .label("Trace pixel")
                             .tooltip(
-                                "Replay the locked partition and inspect the decoder's choices",
+                                "Replay this pixel to inspect prediction, coefficients and reconstruction",
                             )
                             .xsmall()
                             .outline()

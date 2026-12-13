@@ -287,6 +287,7 @@ pub(super) fn decode_cabac_block(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_4x4_residual(
+    state: &mut PictureState,
     frame: &mut FrameBuf,
     px: usize,
     py: usize,
@@ -306,6 +307,7 @@ pub(super) fn apply_4x4_residual(
     }
     let res = inverse_4x4(&dq);
     let y_stride = frame.y_stride();
+    state.probe.residual(frame, 0, (px, py), qp, [&raster, &dq], &res);
     add_residual_4x4(&mut frame.y[py * y_stride + px..], y_stride, &res);
 }
 
@@ -343,11 +345,16 @@ pub(super) fn decode_luma_8x8_block(
                 coeffs8[usize::from(ZIGZAG_8X8[k])] = v;
             }
             let scale = &ctx.scaling.scaling_8x8[usize::from(!is_intra)];
-            let res = inverse_8x8(&dequant_8x8(&coeffs8, ctx.cur_qp, scale));
+            let dq = dequant_8x8(&coeffs8, ctx.cur_qp, scale);
+            let res = inverse_8x8(&dq);
             let y_stride = frame.y_stride();
             let off = (mb_y * 16 + oy) * y_stride + mb_x * 16 + ox;
+            state.probe.residual(frame, 0, (mb_x * 16 + ox, mb_y * 16 + oy), ctx.cur_qp, [&coeffs8, &dq], &res);
             add_residual_8x8(&mut frame.y[off..], y_stride, &res);
         }
+    }
+    if !has_nz {
+        state.probe.uncoded(0, mb_x * 16 + ox, mb_y * 16 + oy, 8);
     }
     for dy in 0..2 {
         for dx in 0..2 {
@@ -379,6 +386,9 @@ pub(super) fn decode_luma_4x4_block(
     );
     let idx = state.b4_idx(bx, by);
     if !coded {
+        if is_intra || state.mb_cbp[mb_y * state.mb_w + mb_x] & 15 != 0 {
+            state.probe.uncoded(0, bx * 4, by * 4, 4);
+        }
         state.cbf_luma_ac[idx] = false;
         state.nz_luma[idx] = 0;
         state.deblock_info[idx].has_nz_coeff = false;
@@ -402,6 +412,7 @@ pub(super) fn decode_luma_4x4_block(
     if tc > 0 {
         let scale = &ctx.scaling.scaling_4x4[if is_intra { 0 } else { 3 }];
         apply_4x4_residual(
+            state,
             frame,
             mb_x * 16 + usize::from(ox),
             mb_y * 16 + usize::from(oy),
@@ -411,6 +422,8 @@ pub(super) fn decode_luma_4x4_block(
             scale,
             0,
         );
+    } else {
+        state.probe.uncoded(0, bx * 4, by * 4, 4);
     }
     Ok(())
 }
@@ -439,6 +452,7 @@ pub(super) fn decode_chroma_residual_cabac(
 ) -> Result<()> {
     let mb_addr = mb_y * state.mb_w + mb_x;
     if cbp_chroma == 0 {
+        state.probe.uncoded_chroma(mb_x, mb_y);
         state.cbf_cb_dc[mb_addr] = false;
         state.cbf_cr_dc[mb_addr] = false;
         for blk in 0..4usize {
@@ -546,6 +560,11 @@ pub(crate) fn decode_inter_residual_cabac(
 ) -> Result<()> {
     let mb_addr = mb_y * state.mb_w + mb_x;
     let (cbp_luma, cbp_chroma) = decode_cbp_cabac(cabac, state, mb_x, mb_y, ctx.first_mb)?;
+    // With no coded inter luma the decoder visits 4×4 context cells but
+    // never decodes a transform size. Retain the whole macroblock.
+    if cbp_luma == 0 {
+        state.probe.uncoded(0, mb_x * 16, mb_y * 16, 16);
+    }
     let use_8x8 = ctx.pps.transform_8x8_mode_flag
         && no_sub_lt_8x8
         && cbp_luma != 0

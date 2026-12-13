@@ -528,6 +528,24 @@ mod tests {
         assert_eq!(trace.unit.motion[0].unwrap().dx, -16);
         let report = analyzer_app::project_prediction(&input, &trace).unwrap();
         assert_eq!(report.title, "HEVC · Skip · Merge");
+        let reconstruction = analyzer_app::project_reconstruction(
+            &trace.reconstruction,
+            trace.coded,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            reconstruction.samples.stage,
+            analyzer_app::MatrixStage::PreFilter
+        );
+        assert!(reconstruction.coefficients.is_err());
+        assert!(
+            reconstruction
+                .samples
+                .fields
+                .iter()
+                .any(|(name, value)| { *name == "Residual" && value == "+0" })
+        );
         let Some(analyzer_app::DecisionLink::Pair(slot, target)) =
             report.motion.unwrap().rows[0].link
         else {

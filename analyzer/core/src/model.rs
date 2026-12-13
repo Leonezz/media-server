@@ -13,7 +13,8 @@ use crate::{
     source::ByteSource,
 };
 
-/// Half-open rectangle in luma samples. Block probes use visible coordinates.
+/// Half-open sample rectangle. Block probes use visible luma coordinates.
+/// Reconstruction blocks use coded coordinates in their own component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockRect {
     pub x: u32,

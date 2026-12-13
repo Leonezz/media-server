@@ -17,6 +17,7 @@ pub mod inspect;
 pub mod lineage;
 pub mod model;
 pub mod prediction;
+pub mod reconstruction;
 pub mod schema;
 mod snapshot;
 pub mod source;

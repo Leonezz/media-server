@@ -97,6 +97,13 @@ impl Reconstructor {
             return Err(Error::invalid("HEVC seek cancelled"));
         }
 
+        if let Some(capture) = capture {
+            for (c, plane) in cur.pic.planes.iter().enumerate() {
+                capture
+                    .reconstruction
+                    .pre_filter(c, &plane.data, plane.stride);
+            }
+        }
         apply_in_loop_filters(&mut cur, &mut self.scratch);
         let preview = if output == Output::ReferenceOnly {
             None

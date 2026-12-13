@@ -71,8 +71,12 @@ pub(crate) fn recon_chroma_from_coeffs(
     } else {
         &scaling.scaling_4x4[5]
     };
-    let dc_u_dq = dequant_chroma_dc_2x2(&hadamard_2x2(dc_u), qp_cb, scale_cb[0]);
-    let dc_v_dq = dequant_chroma_dc_2x2(&hadamard_2x2(dc_v), qp_cr, scale_cr[0]);
+    let dc_u_had = hadamard_2x2(dc_u);
+    let dc_v_had = hadamard_2x2(dc_v);
+    let dc_u_dq = dequant_chroma_dc_2x2(&dc_u_had, qp_cb, scale_cb[0]);
+    let dc_v_dq = dequant_chroma_dc_2x2(&dc_v_had, qp_cr, scale_cr[0]);
+    state.probe.dc_group(1, mb_x, mb_y, dc_u, &dc_u_had, &dc_u_dq);
+    state.probe.dc_group(2, mb_x, mb_y, dc_v, &dc_v_had, &dc_v_dq);
 
     for is_cr in [false, true] {
         let qp_c = if is_cr { qp_cr } else { qp_cb };
@@ -96,8 +100,11 @@ pub(crate) fn recon_chroma_from_coeffs(
                 let res = inverse_4x4(&dq);
                 let px = bx * 4;
                 let py = by * 4;
+                state.probe.residual(frame, 1 + usize::from(is_cr), (px, py), qp_c, [&ac_blocks[blk], &dq], &res);
                 let plane = if is_cr { &mut frame.v } else { &mut frame.u };
                 add_residual_4x4(&mut plane[py * c_stride + px..], c_stride, &res);
+            } else {
+                state.probe.uncoded(1 + usize::from(is_cr), bx * 4, by * 4, 4);
             }
         }
     }

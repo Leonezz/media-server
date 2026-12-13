@@ -44,6 +44,9 @@ pub(super) fn decode_inter_residual_cavlc(
     let mb_addr = mb_y * state.mb_w + mb_x;
     state.mb_qp[mb_addr] = *cur_qp;
 
+    if cbp_luma == 0 {
+        state.probe.uncoded(0, mb_x * 16, mb_y * 16, 16);
+    }
     let y_stride = frame.y_stride();
     for (blk_idx, &(ox, oy)) in BLOCK_4X4_XY.iter().enumerate() {
         let blk8 = blk_idx / 4;
@@ -65,8 +68,13 @@ pub(super) fn decode_inter_residual_cavlc(
                 }
                 let dq = dequant_4x4(&raster, *cur_qp, &scaling.scaling_4x4[3]);
                 let res = inverse_4x4(&dq);
+                state.probe.residual(frame, 0, (px, py), *cur_qp, [&raster, &dq], &res);
                 add_residual_4x4(&mut frame.y[py * y_stride + px..], y_stride, &res);
+            } else {
+                state.probe.uncoded(0, px, py, 4);
             }
+        } else if cbp_luma != 0 {
+            state.probe.uncoded(0, mb_x * 16 + usize::from(ox), mb_y * 16 + usize::from(oy), 4);
         }
     }
 

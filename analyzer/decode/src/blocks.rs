@@ -198,6 +198,13 @@ mod tests {
                     .trace_prediction(&session, id, frame, (u, v), || false)
                     .unwrap();
                 assert_eq!(trace.coded, (x + u, y + v));
+                for (c, plane) in trace.reconstruction.planes.iter().enumerate() {
+                    let block = plane.as_ref().unwrap();
+                    let shift = usize::from(c != 0);
+                    let (px, py) = ((x + u) >> shift, (y + v) >> shift);
+                    assert!(px.wrapping_sub(block.rect.x) < block.rect.width);
+                    assert!(py.wrapping_sub(block.rect.y) < block.rect.height);
+                }
                 let part = trace.visible_partition();
                 assert!((part.x..part.x + part.width).contains(&u));
                 assert!((part.y..part.y + part.height).contains(&v));

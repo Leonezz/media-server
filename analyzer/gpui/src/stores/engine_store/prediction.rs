@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use analyzer_app::SessionState;
+use analyzer_app::{ReconstructionSelection, SessionState};
 use analyzer_core::{SourceId, prediction::PredictionTrace};
 use analyzer_decode::DecodeState;
 use analyzer_runtime::decode::DecodeKey;
@@ -20,6 +20,8 @@ pub(crate) struct PredictionView {
     stop: Arc<AtomicBool>,
     pub point: (u32, u32),
     pub result: Option<Result<PredictionTrace, String>>,
+    pub show_reconstruction: bool,
+    pub selection: ReconstructionSelection,
 }
 
 impl PredictionView {
@@ -31,6 +33,8 @@ impl PredictionView {
             stop: Arc::new(AtomicBool::new(false)),
             point,
             result: None,
+            show_reconstruction: false,
+            selection: ReconstructionSelection::default(),
         }
     }
 
@@ -58,6 +62,25 @@ impl EngineStore {
 
     pub(crate) fn prediction_busy(&self) -> bool {
         self.prediction.as_ref().is_some_and(|v| v.result.is_none())
+    }
+
+    /// Both pages inspect a single immutable replay. Keep the plane and
+    /// cursors when switching back to the motion decision.
+    pub(crate) fn show_prediction_page(
+        &mut self,
+        reconstruction: Option<ReconstructionSelection>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.prediction.as_mut()
+            && matches!(view.result, Some(Ok(_)))
+            && !view.stop.load(Ordering::Relaxed)
+        {
+            view.show_reconstruction = reconstruction.is_some();
+            if let Some(selection) = reconstruction {
+                view.selection = selection;
+            }
+            cx.notify();
+        }
     }
 
     fn cancel_prediction(&mut self) {

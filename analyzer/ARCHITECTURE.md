@@ -329,7 +329,8 @@ can advance list resolution while the decoded reference buffer stays unchanged.
 This history covers reference marking only. Display reordering and pixel
 storage remain separate.
 
-In **Picture**, click to lock a visible pixel and choose **Trace prediction**.
+In **Picture**, click to lock a visible pixel and choose **Trace pixel**.
+The replay opens on **Prediction**.
 The [detail view](gpui/src/presenters/stage/video/prediction.rs) marks the
 visible coding unit, prediction partition and sample. Partition coordinates
 use the coded luma grid. Motion vectors and differences use quarter-luma
@@ -351,8 +352,9 @@ block map against the displayed picture, then checks the selected reference
 slots, candidate arithmetic and every visible 4×4 cell in the reported
 partition, including partially cropped cells. A missing map, unsupported slice,
 damaged picture or disagreement leaves the ordinary preview intact. A
-[trace](core/src/prediction.rs) retains one decision and its inputs. It
-does not keep frames, decoder scratch or reconstructed reference handles.
+[trace](core/src/prediction.rs) retains one decision, its inputs and the
+selected reconstruction blocks. Frames, decoder scratch and reference
+handles stay with the decoder.
 
 * [AVC](decode/src/avc/trace.rs) captures macroblock and subpartition
   geometry, neighbor inputs, directional, single-match and median rules,
@@ -372,6 +374,55 @@ thumbnails and GOP scans use the published crates. When upgrading either
 pin in [Cargo.toml](../Cargo.toml), refresh the corresponding modules and
 compare instrumented and ordinary output on the fixtures below.
 
+### Residual and reconstruction
+
+Open **Trace pixel → Reconstruction** to inspect **Y**, **Cb** or **Cr**.
+The [inspector](gpui/src/presenters/stage/video/reconstruction.rs) and
+[projection](app/src/projection/reconstruction.rs) use the same completed
+replay as **Prediction**. Switching pages, components or matrices takes no
+further decoding. The locked pixel uses visible luma coordinates. The block
+origin and sample coordinates use the selected component's coded plane.
+For 4:2:0, add the crop offset first and halve both coordinates for chroma.
+The decoder visits each component independently. In HEVC, four 4×4 luma
+transforms can share one 4×4 chroma transform per chroma plane.
+
+* **Samples** shows the predictor, signed residual and pre-filter result.
+  The arrows follow raster order. Click or drag over the grid to inspect
+  another cell. **Locked sample** returns to the original point. Grayscale
+  spans the native sample range. Blue and orange show negative and positive
+  values with magnitude scaled within each signed matrix. **4×4** magnifies
+  the selected tile of a larger matrix. The readout retains exact integers.
+* **Coefficients** has a separate cursor. A transform mixes the whole block.
+  The grid uses raster layout and the arrows follow the decoder's logical
+  scan, including AVC CAVLC's four interleaved lists for 8×8. **Levels**
+  shows signed decoded levels. **Dequant** shows the actual inverse input
+  after scaling. QP′ is the effective component quantizer, including any
+  bit-depth offset. For AVC Intra16×16 luma and chroma, **DC**, **Hadamard**
+  and **DC out** show the separately coded group. Each Hadamard output
+  combines all DC inputs. The inputs and outputs keep independent cursors.
+  Outputs step in block raster order. The marked output feeds coefficient
+  zero of the selected 4×4 block.
+
+The [capture](decode/src/reconstruction.rs) retains one
+[owned block](core/src/reconstruction.rs) per component. It copies the
+predictor and inverse output before addition, then reads the reconstructed
+plane immediately before [AVC deblocking](decode/src/avc/reconstruct.rs)
+or [HEVC in-loop filters](decode/src/hevc/reconstruct.rs). Each sample must
+equal the sum clipped to the source bit depth. The readout includes the
+unclipped sum when clipping changes it. The final preview may differ after
+filtering and conversion to eight bits.
+
+HEVC transform skip retains inverse scaling. Transquant bypass has no
+inverse quantization. If rotation or residual DPCM intervenes, **Inverse**
+also exposes the values before those operations. Explicitly uncoded blocks
+and skipped units use prediction directly. A zero root coded block flag
+leaves the whole HEVC coding unit without a transform tree. PCM has raw
+samples only. Missing, overlapping or inconsistent observations report a
+component error while the original presence flags remain available in
+**Picture**. The existing [block inspection limits](#inspecting-a-coding-block)
+apply. AVC transform bypass is unsupported by the pinned decoder. HEVC
+supports 8-, 10- and 12-bit 4:2:0 here.
+
 ### Data ownership and acquisition
 
 | Lifetime | Producer and contract | Consumer |
@@ -380,11 +431,12 @@ compare instrumented and ordinary output on the fixtures below.
 | Selected picture and optional reference | Decode owns preview planes and compact backend maps. Runtime runs work off the UI thread. App projects shared values and summaries without importing decoder libraries. | Picture, Blocks, QP, probe, reference coverage and paired viewer. |
 | Requested GOPs | Runtime aggregates a bounded replay into per-picture status, sparse reference measurements and a reverse index. | Decode and display timeline, direct users, listed candidates and overlap estimates. |
 | Locked prediction unit | Decode replays the picture, copying the decision and inputs for one selected luma position. App resolves the owning slice and final references. | Prediction trace and paired viewer. |
-| Locked transform or filter region (planned) | Copy requested rectangles and intermediate samples into owned records. Keep decoder scratch and DPB handles private. | Residual and filter inspectors. |
+| Locked reconstruction | Decode copies the selected component blocks, scan positions, inverse stages and native samples during the prediction replay. App projects independent sample and coefficient cursors. | Reconstruction inspector. |
+| Locked filter region (planned) | Copy requested rectangles at the filter boundaries. Keep decoder scratch and DPB handles private. | Filter inspector. |
 
 **Request identity.** Bind a detail request to source, revision, track, frame,
-decode generation and requested data. Include the plane, coded region and stage
-for a sample trace. Match the tab and request generation on delivery. Reuse results
+decode generation and requested data. A pixel replay includes all three planes
+and stages for the locked point. Match the tab and request generation on delivery. Reuse results
 only across verified appends. Growing a reverse query requires examining new
 pictures even when its original picture is unchanged. Cancel obsolete work on seek,
 close or source change. Bound replay, cached bytes and displayed edges independently.
@@ -413,7 +465,7 @@ inferring transform boundaries from identical cells or pixel changes from filter
 | 2 · Paired references (implemented) | [Compare a chosen slot](#paired-references) while preserving the main selection, zoom and history. | [HEVC replay](runtime/src/decode.rs) maps #4 at (32, 32) to #3 at (28, 30). Comparing #5 with unused #4 produces no point. Tests cover fractional motion, different crops, zoom, late damage and cancelled replies. |
 | 3 · GOP and reverse queries (implemented) | [Scan GOPs](#gop-scans-and-reverse-queries), follow direct users, compare decode and display order, inspect reference and prediction overlays and estimate cell overlap. | [Scan tests](runtime/src/reference_scan.rs) cover cross-GOP edges, reordered pictures, zero use, cancellation, damage and range limits. [Store tests](gpui/src/stores/engine_store/scan.rs) cover navigation, appends and late damage. |
 | 4 · Prediction decisions (implemented) | [Inspect reference marking and replay a locked prediction unit](#prediction-decisions). | [AVC](decode/tests/avc.rs) checks subpartitions, prediction rules, Skip and Direct. [HEVC](decode/tests/hevc.rs) checks asymmetric splits, duplicate candidates and unused temporal inputs. Both verify weights and bidirectional motion against ordinary replay. |
-| 5 · Residual and reconstruction | Capture transform boundaries, scanned coefficients, inverse quantization and transform outputs, predictor and pre-filter reconstruction at native precision. Show Y, Cb and Cr separately for a locked transform block. | Check reconstructed samples after codec rounding and clipping. Include zero residual, bypass, chroma and higher bit depths. Keep presence-only values where coefficients are unavailable. |
+| 5 · Residual and reconstruction (implemented) | [Inspect native samples and coefficients](#residual-and-reconstruction) for the locked Y, Cb and Cr blocks. | [AVC](decode/tests/avc.rs) covers 4×4, 8×8, DC routing, weighted Skip, CAVLC scans and PCM. [HEVC](decode/tests/hevc.rs) covers clipping, uncoded blocks, transform skip, transquant bypass, chroma, 10/12-bit sources and pre-filter differences. |
 | 6 · In-loop filters | Capture AVC samples around [deblocking](decode/src/avc/reconstruct.rs). Instrument the [combined HEVC filter call](decode/src/hevc/reconstruct.rs) to capture pre-filter, post-deblock and post-SAO planes. Compare stages and signed deltas at the same point. | Verify disabled stages are identical and final native samples match ordinary replay before preview conversion. Check edges, bypass and SAO merges on [HEVC fixtures](decode/tests/hevc.rs). |
 | 7 · Dependency tracing | For a selected region, record actual reference reads, interpolation taps, intra neighbors and filter inputs. Traverse typed edges under depth and byte limits. Export source identity, coordinates, observations and incomplete paths. | Compare traced inputs to decoder reads on small fixtures. Keep potential dependencies distinct from measured pixel changes. Report the first unsupported stage on an incomplete path. |
 

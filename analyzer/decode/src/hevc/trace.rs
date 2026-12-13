@@ -7,13 +7,20 @@ use analyzer_core::{
         Amvp, CandidateOrigin, Collocated, Decision, MergeCandidate, PredictionUnit, Weight,
         Weighting,
     },
+    reconstruction::{Scan, Transform, TransformKind},
 };
 use rusty_h265::{
     ctu::{PartMode, SliceInputs},
+    frame::Plane,
+    itx::TransformKind as Inverse,
     slice::SliceHeader,
+    tables::ScanSet,
 };
 
-use crate::prediction::Capture;
+use crate::{
+    prediction::Capture,
+    reconstruction::{ReconstructionCapture, samples},
+};
 
 // Keep imported decoder code close to its upstream formatting for updates.
 #[allow(clippy::collapsible_if, clippy::needless_range_loop, clippy::too_many_arguments)]
@@ -52,6 +59,86 @@ struct Probe<'a> {
     merge: Option<Decision>,
     amvp: [Option<Amvp>; 2],
     temporal: Vec<Collocated>,
+}
+
+/// The decoder clears only a bounding box in its reusable coefficient buffer.
+/// Collect actual signed writes into fresh storage for just the selected TU.
+struct Coefficients {
+    rect: BlockRect,
+    scan: Scan,
+    scan_to_raster: Vec<u16>,
+    qp: Option<i32>,
+    levels: Vec<i32>,
+    dequantized: Option<Vec<i32>>,
+    before_modification: Option<Vec<i32>>,
+}
+
+impl Coefficients {
+    fn new(rect: BlockRect, index: usize, order: &ScanSet, qp: Option<i32>) -> Self {
+        let n = rect.width as usize;
+        let mut scan_to_raster = Vec::with_capacity(n * n);
+        for &(sx, sy) in order.sb {
+            for &(x, y) in order.pos {
+                let row = 4 * usize::from(sy) + usize::from(y);
+                let col = 4 * usize::from(sx) + usize::from(x);
+                scan_to_raster.push((row * n + col) as u16);
+            }
+        }
+        Self {
+            rect,
+            scan: [Scan::Diagonal, Scan::Horizontal, Scan::Vertical][index],
+            scan_to_raster,
+            qp,
+            levels: vec![0; n * n],
+            dequantized: qp.map(|_| vec![0; n * n]),
+            before_modification: None,
+        }
+    }
+
+    fn write(&mut self, index: usize, level: i32, scaled: i32) {
+        self.levels[index] = level;
+        if let Some(values) = &mut self.dequantized {
+            values[index] = scaled;
+        }
+    }
+
+    fn record(
+        self,
+        capture: &mut ReconstructionCapture,
+        c: usize,
+        inverse: Inverse,
+        plane: &Plane,
+        dc: Option<u16>,
+        residual: &[i32],
+    ) {
+        let kind = match inverse {
+            Inverse::Dct => TransformKind::Dct,
+            Inverse::Dst => TransformKind::Dst,
+            Inverse::Skip => TransformKind::TransformSkip,
+            Inverse::Bypass => TransformKind::TransquantBypass,
+        };
+        // Constant intra prediction may go straight into add_residual_const.
+        let predictor = match dc {
+            Some(value) => vec![value; residual.len()],
+            None => samples(&plane.data, plane.stride, self.rect),
+        };
+        capture.coded(
+            c,
+            self.rect,
+            Transform {
+                kind,
+                qp: self.qp,
+                scan: self.scan,
+                scan_to_raster: self.scan_to_raster,
+                levels: self.levels,
+                dequantized: self.dequantized,
+                before_modification: self.before_modification,
+            },
+            None,
+            predictor,
+            residual.to_vec(),
+        );
+    }
 }
 
 fn partition(mode: PartMode) -> &'static str {

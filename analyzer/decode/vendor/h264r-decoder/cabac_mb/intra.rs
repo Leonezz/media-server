@@ -348,11 +348,13 @@ fn decode_i_16x16_cabac(
     for (k, &v) in dc_scan.iter().enumerate() {
         dc_raster[usize::from(ZIGZAG_4X4[k])] = v;
     }
+    let dc_had = inverse_hadamard_4x4(&dc_raster);
     let dc_dq = dequant_luma_dc_4x4(
-        &inverse_hadamard_4x4(&dc_raster),
+        &dc_had,
         ctx.cur_qp,
         ctx.scaling.scaling_4x4[0][0],
     );
+    state.probe.dc_group(0, mb_x, mb_y, &dc_raster, &dc_had, &dc_dq);
 
     for &(ox, oy) in &BLOCK_4X4_XY {
         let (bx, by) = (
@@ -383,6 +385,7 @@ fn decode_i_16x16_cabac(
         state.deblock_info[idx].has_nz_coeff = has_nz;
         if has_nz {
             apply_4x4_residual(
+                state,
                 frame,
                 mb_x * 16 + usize::from(ox),
                 mb_y * 16 + usize::from(oy),
@@ -392,6 +395,8 @@ fn decode_i_16x16_cabac(
                 &ctx.scaling.scaling_4x4[0],
                 1,
             );
+        } else {
+            state.probe.uncoded(0, bx * 4, by * 4, 4);
         }
     }
 

@@ -10,7 +10,10 @@ use gpui::{
     StatefulInteractiveElement as _, Styled, assets::IconName, canvas, div, outline,
     prelude::FluentBuilder, px, size,
 };
-use gpui_kit::component::{Sizable as _, button::Button};
+use gpui_kit::component::{
+    Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
+};
 
 use crate::{
     actions::ToggleReviewMode,
@@ -268,25 +271,45 @@ pub(super) fn render(
             view.point.0, view.point.1
         )),
         Some(Err(error)) => message(error.clone()),
+        Some(Ok(trace)) if view.show_reconstruction => {
+            super::reconstruction::render(services, trace, view.selection)
+        }
         Some(Ok(trace)) => match project_prediction(&store.active_tab().session, trace) {
             Some(report) => detail(services, store, trace, report),
             None => message("The selected slice is no longer available".into()),
         },
     };
     let engine = services.engine.clone();
-    let mut shell = StageShell::new(body)
-        .header_left(
-            Button::new("exit-prediction")
-                .icon(IconName::ChevronLeft)
-                .label("Picture")
-                .xsmall()
-                .outline()
-                .on_click(move |_, _, cx| {
-                    engine.update(cx, |store, cx| store.close_prediction(cx))
-                }),
-        )
-        .header_left(div().text_xs().child("Prediction trace"));
+    let mut shell = StageShell::new(body).header_left(
+        Button::new("exit-prediction")
+            .icon(IconName::ChevronLeft)
+            .label("Picture")
+            .xsmall()
+            .outline()
+            .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.close_prediction(cx))),
+    );
     if let Some(Ok(trace)) = &view.result {
+        let mut tabs = ButtonGroup::new("trace-page").xsmall();
+        for (label, page) in [
+            ("Prediction", None),
+            ("Reconstruction", Some(view.selection)),
+        ] {
+            let engine = services.engine.clone();
+            let selected = page.is_some() == view.show_reconstruction;
+            let button =
+                Button::new(label)
+                    .label(label)
+                    .selected(selected)
+                    .on_click(move |_, _, cx| {
+                        engine.update(cx, |store, cx| store.show_prediction_page(page, cx));
+                    });
+            tabs = tabs.child(if selected {
+                button.primary()
+            } else {
+                button.outline()
+            });
+        }
+        shell = shell.header_left(tabs);
         let svc = services.clone();
         let target = EntityAnchor::SubUnit(trace.slice);
         shell = shell.header_right(

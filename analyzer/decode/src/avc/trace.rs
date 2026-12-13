@@ -7,10 +7,13 @@ use analyzer_core::{
         AvcMethod, AvcPredictor, AvcRule, Collocated, Decision, Neighbor, PredictionUnit,
         TemporalScale, Weight, Weighting,
     },
+    reconstruction::{DcGroup, ResidualSource, Scan, Transform, TransformKind},
 };
 use h264r_common::{
+    frame::FrameBuf,
     inter::{WeightParam, implicit_weights},
     params::Pps,
+    tables::scan::{ZIGZAG_4X4, ZIGZAG_8X8},
 };
 use h264r_decoder::{
     dpb::{Dpb, DpbPicture, RefStatus},
@@ -18,7 +21,10 @@ use h264r_decoder::{
     slice::{SliceHeader, SliceType},
 };
 
-use crate::prediction::{Capture, rect};
+use crate::{
+    prediction::{Capture, rect},
+    reconstruction::samples,
+};
 
 #[rustfmt::skip]
 #[path = "../../vendor/h264r-decoder/mb/mod.rs"]
@@ -32,11 +38,135 @@ mod cabac_b;
 
 pub(super) struct Probe<'a> {
     capture: &'a mut Capture,
+    cabac: bool,
+    dc: [Option<DcGroup>; 3],
 }
 
 impl<'a> Probe<'a> {
-    pub fn new(capture: &'a mut Capture) -> Self {
-        Self { capture }
+    pub fn new(capture: &'a mut Capture, cabac: bool) -> Self {
+        Self {
+            capture,
+            cabac,
+            dc: [const { None }; 3],
+        }
+    }
+
+    /// DC is decoded once for the macroblock. Its outputs feed the individual
+    /// 4×4 blocks in raster order, independent of the luma block visit order.
+    fn dc_group(
+        &mut self,
+        c: usize,
+        mb_x: usize,
+        mb_y: usize,
+        levels: &[i32],
+        hadamard: &[i32],
+        dequantized: &[i32],
+    ) {
+        if !self.capture.contains(rect(mb_x * 16, mb_y * 16, 16, 16)) {
+            return;
+        }
+        let (x, y) = self.capture.point;
+        let (scan_to_raster, selected) = if c == 0 {
+            (
+                ZIGZAG_4X4.map(u16::from).to_vec(),
+                (y % 16 / 4) * 4 + (x % 16 / 4),
+            )
+        } else {
+            (vec![0, 1, 2, 3], (y % 16 / 8) * 2 + (x % 16 / 8))
+        };
+        self.dc[c] = Some(DcGroup {
+            scan_to_raster,
+            selected: selected as usize,
+            levels: levels.to_vec(),
+            hadamard: hadamard.to_vec(),
+            dequantized: dequantized.to_vec(),
+        });
+    }
+
+    fn uncoded(&mut self, c: usize, x: usize, y: usize, n: usize) {
+        let capture = &mut self.capture.reconstruction;
+        if capture.selected(c, x, y, n).is_some() {
+            capture.uncoded(c, x, y, n, self.dc[c].take());
+        }
+    }
+
+    fn uncoded_chroma(&mut self, mb_x: usize, mb_y: usize) {
+        for c in 1..3 {
+            self.uncoded(c, mb_x * 8, mb_y * 8, 8);
+        }
+    }
+
+    fn residual(
+        &mut self,
+        frame: &FrameBuf,
+        c: usize,
+        (x, y): (usize, usize),
+        qp: u8,
+        [levels, dq]: [&[i32]; 2],
+        residual: &[i16],
+    ) {
+        let n = if levels.len() == 64 { 8 } else { 4 };
+        let Some(area) = self.capture.reconstruction.selected(c, x, y, n) else {
+            return;
+        };
+        let dc = self.dc[c].take();
+        let (kind, scan, scan_to_raster) = if n == 4 {
+            let start = usize::from(dc.is_some());
+            (
+                TransformKind::Avc4x4,
+                Scan::Zigzag,
+                ZIGZAG_4X4[start..].iter().copied().map(u16::from).collect(),
+            )
+        } else if self.cabac {
+            (
+                TransformKind::Avc8x8,
+                Scan::Zigzag,
+                ZIGZAG_8X8.map(u16::from).to_vec(),
+            )
+        } else {
+            let order = (0..64)
+                .map(|i| u16::from(ZIGZAG_8X8[(i % 16) * 4 + i / 16]))
+                .collect();
+            (TransformKind::Avc8x8, Scan::Interleaved, order)
+        };
+        let (plane, stride) = match c {
+            0 => (&frame.y, frame.y_stride()),
+            1 => (&frame.u, frame.c_stride()),
+            _ => (&frame.v, frame.c_stride()),
+        };
+        self.capture.reconstruction.coded(
+            c,
+            area,
+            Transform {
+                kind,
+                scan,
+                scan_to_raster,
+                qp: Some(i32::from(qp)),
+                levels: levels.to_vec(),
+                dequantized: Some(dq.to_vec()),
+                before_modification: None,
+            },
+            dc,
+            samples(plane, stride, area),
+            residual.iter().copied().map(i32::from).collect(),
+        );
+    }
+
+    pub fn pre_filter(&mut self, frame: &FrameBuf, state: &Decoded) {
+        let (x, y) = self.capture.point;
+        let (mx, my) = (x as usize / 16, y as usize / 16);
+        let capture = &mut self.capture.reconstruction;
+        if matches!(
+            self.capture.unit.as_ref().map(|u| &u.decision),
+            Some(Decision::Pcm)
+        ) {
+            capture.coding_unit(mx * 16, my * 16, 16, ResidualSource::Pcm);
+        } else if state.mb_skip[my * state.mb_w + mx] {
+            capture.coding_unit(mx * 16, my * 16, 16, ResidualSource::Skip);
+        }
+        capture.pre_filter(0, &frame.y, frame.y_stride());
+        capture.pre_filter(1, &frame.u, frame.c_stride());
+        capture.pre_filter(2, &frame.v, frame.c_stride());
     }
 
     fn intra(&mut self, x: usize, y: usize, size: usize, index: usize, mode: u8, pred: Option<u8>) {
