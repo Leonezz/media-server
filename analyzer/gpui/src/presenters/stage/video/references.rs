@@ -194,7 +194,7 @@ pub(super) fn render_strip(
                 .tooltip("Explore this slice’s candidates and the frames listing this picture")
                 .on_click(move |_, _, cx| {
                     viewport.update(cx, |vp, cx| {
-                        vp.reference_graph = Some(view);
+                        vp.video.reference_graph = Some(view);
                         cx.notify();
                     })
                 }),
@@ -281,7 +281,7 @@ fn lane_header(
             .tooltip(if next { "Next page" } else { "Previous page" })
             .on_click(move |_, _, cx| {
                 viewport.update(cx, |vp, cx| {
-                    vp.reference_graph = Some(dest);
+                    vp.video.reference_graph = Some(dest);
                     cx.notify();
                 })
             })
@@ -467,7 +467,7 @@ pub(super) fn render_graph(
                 .outline()
                 .on_click(move |_, _, cx| {
                     viewport.update(cx, |vp, cx| {
-                        vp.reference_graph = None;
+                        vp.video.reference_graph = None;
                         cx.notify();
                     })
                 }),

@@ -53,10 +53,7 @@ impl ViewRevision {
     pub fn can_append_to(self, tab: &SessionState) -> bool {
         self.session == tab.id
             && self.source == tab.session.source_id
-            && tab
-                .session
-                .append_base_revision()
-                .is_some_and(|base| self.revision <= base)
+            && tab.session.extends_revision(self.revision)
             && self.filter != tab.filter.revision
             && tab.filter.has_stable_prefix_since(self.filter)
     }

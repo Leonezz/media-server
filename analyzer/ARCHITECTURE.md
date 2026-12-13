@@ -101,7 +101,7 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
 | [`NavigationState` and `FilterState`](app/src/session_state/navigation.rs) | History and export marks, query and track visibility, ordered visible IDs, matches and cursor. |
 | [`LiveState`](app/src/session_state/live.rs) | Capture status, pause, follow and pending final publication. |
 | [`EngineStore`](gpui/src/stores/engine_store.rs) | The engine, capture handles, job queues, per-tab pictures, histograms, thumbnails and GPUI image handles. |
-| [`ViewportStore`](gpui/src/stores/viewport.rs) | Canvas zoom, probe, hover, drag, scroll position and the scroll sequences consumed by the list and timeline. |
+| [`ViewportStore`](gpui/src/stores/viewport.rs) | Canvas zoom, probe, hover, drag, scroll position and scroll requests. Video state owns the block overlay and reference graph, both scoped to the current tab and video track. |
 
 ### Selecting a video frame
 
@@ -116,14 +116,14 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
    `DecodeQueue` coalesces pending requests per tab and allows two running jobs in total.
    The worker can cancel a superseded seek during GOP replay.
    [HybridVideoDecoder](decode/src/video.rs) routes H.264 to
-   [OpenH264](decode/src/openh264_backend.rs) and HEVC to
+   [OpenH264](decode/src/avc.rs) and HEVC to
    the [HEVC replay adapter](decode/src/hevc.rs). Both return `Ready`,
    `CorruptedBestEffort` or `Undecodable`.
 4. For H.264, OpenH264 owns the preview. The [AVC picture tracker](../codec/h264/src/picture.rs)
    supplies the POC before and after reference marking and the active reference slots.
    The [session index](core/src/index/references.rs) resolves SPS and PPS at the first
    slice. The optional [codec-h264 reconstruction module](../codec/h264/src/reconstruct.rs)
-   runs `h264r-decoder` alongside OpenH264 on the same source, track, revision and GOP.
+   runs `h264r-decoder` alongside OpenH264 on the same source, track and GOP. Both decoders can reuse a cursor across multiple verified appends.
    It skips thumbnails and non-reference pictures passed during a seek. A replayed
    reference must cover every macroblock and match all three visible preview planes
    before entering the reference buffer. The same checks apply to the selected picture.
@@ -141,7 +141,7 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
    keeps the most significant eight bits and labels the conversion.
 6. The adapter checks the tab, target frame, generation and channel before installing
    a picture. Reusing decoded planes requires the same source and either the
-   same revision or a verified append. The adapter keeps
+   same revision or a chain of verified appends. `extends_revision` checks the entire chain, including revisions skipped between requests. A late repair breaks that chain. The adapter keeps
    the pixels and sends `FrameDecoded(DecodeSummary)` to the engine for the pending
    request. A slow decode cannot replace a newer selection.
 7. The selected picture can carry a [block map](decode/src/blocks.rs). Its backing
@@ -153,9 +153,7 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
 
 The [canvas overlay](gpui/src/presenters/stage/video/blocks.rs) draws boundaries and
 luma QP separately from the image. Pixel probes and histograms always sample the
-preview. The reference graph shows candidate lists. Locking a pixel resolves the
-motion vectors at its 4×4 location through the slice’s active list slots to actual
-frame IDs. The slice link opens the original syntax and bytes. The decoder does
+preview. The reference graph shows candidate lists. The [block projection](app/src/projection/stage.rs) resolves motion vectors under the pointer through the active slice lists to frame IDs. Locking the pixel enables navigation. Dense QP views use a sampled texture cached with the displayed frame. Probes always use the original block map. The slice link opens the original syntax and bytes. The decoder does
 not assign individual byte ranges to derived motion vectors.
 
 - **AVC** stores QP and prediction per 16×16 macroblock, with motion per 4×4

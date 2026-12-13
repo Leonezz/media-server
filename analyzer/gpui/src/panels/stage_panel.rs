@@ -68,9 +68,9 @@ impl StagePanel {
         let mut source = video_source(services.engine.read(cx).active_tab());
         let sub_engine = cx.observe(&services.engine, move |this, store, cx| {
             // Keep a probe across frame steps, never across video tracks or tabs.
-            if let Some(active) = video_source(store.read(cx).active_tab())
-                && source.replace(active) != Some(active)
-            {
+            let active = video_source(store.read(cx).active_tab());
+            if source != active {
+                source = active;
                 this.services
                     .viewport
                     .update(cx, |vp, _| vp.video = Default::default());

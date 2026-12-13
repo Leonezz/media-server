@@ -1,4 +1,5 @@
 mod blocks;
+mod references;
 
 use analyzer_app::AppCommand;
 use analyzer_app::{StageDataKind, VideoMetaSummary, project_reference_graph};
@@ -21,7 +22,7 @@ use crate::{
     components::StatusBadge,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
-        stage::{references, render_entity_diagnostics},
+        stage::render_entity_diagnostics,
     },
     slots::{StageShell, StageSlotContribution},
     stores::{AppServices, ViewportStore, viewport::VideoViewport},
@@ -138,6 +139,7 @@ fn render_video_stage(
     let graph = project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack);
     if let Some(graph) = &graph
         && let Some(view) = vp
+            .video
             .reference_graph
             .filter(|view| view.source == tab.session.source_id)
     {
@@ -444,7 +446,7 @@ fn update_video(
     viewport.update(cx, |state, cx| {
         let before = state.video;
         change(&mut state.video);
-        if before != state.video {
+        if state.video.needs_repaint(before) {
             cx.notify();
         }
     });
@@ -457,6 +459,7 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let dims = decoded.map(|f| (f.width, f.height)).unwrap_or_default();
     let blocks = decoded.and_then(|frame| Some((frame.blocks.clone()?, frame.source_bit_depth)));
     let vp = &services.viewport;
+    let overview = decoded.and_then(|frame| blocks::qp_overview(store, &vp.read(cx).video, frame));
     let vp_layout = vp.clone();
     let vp_move = vp.clone();
     let vp_press = vp.clone();
@@ -553,7 +556,7 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                         false,
                     );
                     if let Some((map, depth)) = blocks {
-                        blocks::paint(window, bounds, &video, &image, &map, depth);
+                        blocks::paint(window, bounds, &video, &image, &map, depth, overview);
                     }
                     if let Some(center) = video.probe().and_then(|p| image.pixel_center(p))
                         && bounds.contains(&center)

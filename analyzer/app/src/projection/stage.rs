@@ -1,3 +1,4 @@
+use analyzer_core::model::{BlockDetails, Prediction, VideoBlock};
 use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
     LineageStack, PictureReferences, SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId,
@@ -535,6 +536,129 @@ pub fn project_video_references(
     Some(project_reference_graph(session, frame_id, stack)?.summary())
 }
 
+/// One coding-unit readout. List slots stay in slice order even when an
+/// unavailable candidate precedes the reference selected by the block.
+pub struct VideoBlockProbe {
+    pub summary: String,
+    pub tooltip: String,
+    pub slice: SubUnitId,
+    pub motion: [Option<MotionTarget>; 2],
+}
+
+pub struct MotionTarget {
+    pub frame: FrameId,
+    pub label: String,
+    pub tooltip: String,
+}
+
+pub fn project_video_block(
+    picture: &PictureReferences,
+    block: VideoBlock,
+) -> Option<VideoBlockProbe> {
+    let slice = picture.slices.get(block.slice_index)?;
+    let (summary, tooltip) = describe(block);
+    let motion = std::array::from_fn(|list| {
+        let mv = block.motion[list]?;
+        let frame = (*slice.lists[list].get(usize::from(mv.ref_idx))?)?;
+        Some(MotionTarget {
+            frame,
+            label: format!(
+                "L{list}[{}] ({:+}, {:+}) px",
+                mv.ref_idx,
+                f32::from(mv.dx) / 4.,
+                f32::from(mv.dy) / 4.
+            ),
+            tooltip: format!(
+                "Open actual L{list} reference · MV ({}, {}) in quarter pixels",
+                mv.dx, mv.dy
+            ),
+        })
+    });
+    Some(VideoBlockProbe {
+        summary,
+        tooltip,
+        slice: slice.sub_unit_id,
+        motion,
+    })
+}
+
+fn describe(block: VideoBlock) -> (String, String) {
+    let origin = format!(
+        "Origin ({}, {}) · Slice QP {}",
+        block.unit.x, block.unit.y, block.slice_qp_y
+    );
+    let size = block.unit_size;
+    let mode = match block.mode {
+        Prediction::Intra => "Intra",
+        Prediction::Inter => "Inter",
+        Prediction::Skip => "Skip",
+        Prediction::Direct => "Direct",
+        Prediction::Pcm => "PCM",
+    };
+    match block.details {
+        BlockDetails::Avc {
+            transform_8x8,
+            cbp,
+            cabac,
+        } => {
+            let entropy = if cabac { "CABAC" } else { "CAVLC" };
+            let mut label = format!("MB #{} · {size}×{size} · {mode}", block.address);
+            let mut tooltip = format!("{entropy} · {origin}");
+            if block.mode != Prediction::Pcm {
+                label.push_str(&format!(" · QP {}", block.qp_y));
+                if let Some(pattern) = cbp {
+                    label.push_str(&format!(" · CBP {pattern:#04x}"));
+                    let luma = pattern & 15;
+                    tooltip.push_str(&format!(
+                        "\nCoded block pattern · Luma {luma:04b} · Chroma {}",
+                        pattern >> 4
+                    ));
+                    if let Some(large) = transform_8x8 {
+                        label.push_str(if large { " · Y 8×8" } else { " · Y 4×4" });
+                        tooltip.push_str("\nY indicates the luma transform size.");
+                    }
+                }
+            }
+            (label, tooltip)
+        }
+        BlockDetails::Hevc {
+            tile_id,
+            cell,
+            intra_mode,
+            luma_cbf,
+        } => {
+            let mut label = format!("CTU #{} · CU {size}×{size} · {mode}", block.address);
+            match intra_mode {
+                Some(0) => label.push_str(" Planar"),
+                Some(1) => label.push_str(" DC"),
+                Some(n @ 2..=34) => label.push_str(&format!(" Angular {n}")),
+                _ => {}
+            }
+            let grid_size = block.grid_size;
+            let mut tooltip = format!(
+                "Tile {tile_id} · CTU {grid_size}×{grid_size} · {origin}\n4×4 sample at ({}, {})",
+                cell.x, cell.y
+            );
+            if block.mode != Prediction::Pcm {
+                label.push_str(&format!(" · QP {}", block.qp_y));
+            }
+            if let Some(coded) = luma_cbf {
+                label.push_str(if coded {
+                    " · Y coeffs"
+                } else {
+                    " · No Y coeffs"
+                });
+                tooltip.push_str(if coded {
+                    "\nThe luma transform block at this sample has coded coefficients."
+                } else {
+                    "\nThe luma transform block at this sample has no coded coefficients."
+                });
+            }
+            (label, tooltip)
+        }
+    }
+}
+
 fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDataKind {
     let Some(frame) = session.frame(frame_id) else {
         return StageDataKind::Empty {
@@ -768,4 +892,122 @@ fn nearest_video_pts(session: &AnalysisSession, audio_pts: i64) -> Option<i64> {
         .filter_map(|track| session.frame(session.nearest_presentation(track.id, audio_pts)?))
         .min_by_key(|frame| frame.pts_ms.abs_diff(audio_pts))
         .map(|frame| frame.pts_ms)
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+    use analyzer_core::{
+        PictureDetails, SliceKind,
+        model::{BlockRect, MotionVector},
+    };
+
+    fn sample(details: BlockDetails) -> VideoBlock {
+        let unit = BlockRect {
+            x: 0,
+            y: 16,
+            width: 16,
+            height: 16,
+        };
+        VideoBlock {
+            address: 1,
+            grid: unit,
+            grid_size: 16,
+            unit,
+            unit_size: 16,
+            mode: Prediction::Intra,
+            slice_index: 0,
+            qp_y: 21,
+            slice_qp_y: 26,
+            motion: [None; 2],
+            details,
+        }
+    }
+
+    #[test]
+    fn avc_transform_size_follows_the_decoded_flag() {
+        let mb = |cbp: Option<u8>, transform_8x8| {
+            sample(BlockDetails::Avc {
+                cabac: cbp.is_some(),
+                transform_8x8,
+                cbp,
+            })
+        };
+        let (label, tooltip) = describe(mb(Some(0x23), Some(true)));
+        assert_eq!(label, "MB #1 · 16×16 · Intra · QP 21 · CBP 0x23 · Y 8×8");
+        assert!(tooltip.contains("Luma 0011 · Chroma 2"));
+        assert!(describe(mb(Some(1), Some(false))).0.ends_with("Y 4×4"));
+        assert!(describe(mb(Some(0x20), Some(true))).0.ends_with("Y 8×8"));
+        assert!(!describe(mb(Some(1), None)).0.contains(" · Y "));
+        let (label, tooltip) = describe(mb(None, None));
+        assert!(tooltip.contains("CAVLC"));
+        assert!(!label.contains("CBP"));
+        let mut raw = mb(Some(0x2f), Some(false));
+        raw.mode = Prediction::Pcm;
+        assert_eq!(describe(raw).0, "MB #1 · 16×16 · PCM");
+    }
+
+    #[test]
+    fn hevc_probe_distinguishes_unknown_state_from_planar_and_zero_coefficients() {
+        let cu = |intra_mode, luma_cbf| {
+            sample(BlockDetails::Hevc {
+                tile_id: 2,
+                cell: BlockRect {
+                    x: 8,
+                    y: 16,
+                    width: 4,
+                    height: 4,
+                },
+                intra_mode,
+                luma_cbf,
+            })
+        };
+        let (label, tooltip) = describe(cu(Some(0), Some(false)));
+        assert!(label.contains("Intra Planar · QP 21 · No Y coeffs"));
+        assert!(tooltip.contains("4×4 sample at (8, 16)"));
+        assert!(
+            describe(cu(Some(1), Some(true)))
+                .0
+                .contains("Intra DC · QP 21 · Y coeffs")
+        );
+        assert!(describe(cu(Some(34), None)).0.contains("Angular 34"));
+        assert!(describe(cu(None, None)).0.ends_with("Intra · QP 21"));
+    }
+
+    #[test]
+    fn motion_uses_the_indexed_slice_and_preserves_missing_slots() {
+        let mut block = sample(BlockDetails::Avc {
+            cabac: true,
+            transform_8x8: None,
+            cbp: None,
+        });
+        let mv = MotionVector {
+            dx: 3,
+            dy: -4,
+            ref_idx: 1,
+        };
+        block.motion = [Some(mv), Some(mv)];
+        let picture = PictureReferences {
+            poc: 2,
+            details: PictureDetails::Avc {
+                frame_num: 3,
+                prediction_poc: 2,
+            },
+            is_reference: false,
+            slices: vec![SliceReferences {
+                sub_unit_id: SubUnitId(20),
+                slice_type: SliceKind::B,
+                dependent: false,
+                lists: [vec![None, Some(FrameId(7))], vec![Some(FrameId(5))]],
+            }],
+        };
+        let probe = project_video_block(&picture, block).unwrap();
+        assert_eq!(probe.slice, SubUnitId(20));
+        let target = probe.motion[0].as_ref().unwrap();
+        assert_eq!(target.frame, FrameId(7));
+        assert_eq!(target.label, "L0[1] (+0.75, -1) px");
+        assert!(probe.motion[1].is_none());
+        block.slice_index = 1;
+        assert!(project_video_block(&picture, block).is_none());
+    }
 }

@@ -629,10 +629,12 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                             // Outer border ring (2px accent blue when selected, crimson/amber on fault, subtle border otherwise)
                             let (border_col, bw) = if d.is_selected {
                                 (colors::accent_blue(), 2.0)
+                            } else if d.is_error_propagated
+                                && d.severity != Some(DiagnosticSeverity::Error)
+                            {
+                                (colors::warn_amber(), 1.5)
                             } else if let Some(severity) = d.severity {
                                 (severity_color(severity), 1.5)
-                            } else if d.is_error_propagated {
-                                (colors::warn_amber(), 1.5)
                             } else if d.is_hovered {
                                 (colors::text_secondary(), 1.0)
                             } else {

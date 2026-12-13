@@ -314,8 +314,13 @@ fn render_inspect_report(
             out.push_str(&format!("  {rps}\n"));
         }
         for (index, slice) in picture.slices.iter().enumerate() {
+            let label = if slice.lists.iter().all(Vec::is_empty) {
+                ""
+            } else {
+                " (candidate frames)"
+            };
             out.push_str(&format!(
-                "  Slice {}/{} (candidate frames): {slice}\n",
+                "  Slice {}/{}{label}: {slice}\n",
                 index + 1,
                 picture.slices.len()
             ));

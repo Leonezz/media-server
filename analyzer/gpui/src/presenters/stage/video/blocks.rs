@@ -1,25 +1,28 @@
 //! AVC and HEVC inspection uses source coordinates. Keep the overlay out of the RGB
 //! texture so toggling it never changes the sampled values or histogram.
 
-use analyzer_app::{AppCommand, StageDataKind};
+use std::sync::Arc;
+
+use analyzer_app::{AppCommand, StageDataKind, project_video_block};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{
-    BlockDetails, BlockRect, DecodedVideoFrame, MotionVector, Prediction, VideoBlock, VideoBlockMap,
+    BlockDetails, BlockRect, DecodedVideoFrame, MotionVector, Prediction, VideoBlockMap,
 };
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, Hsla, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, Pixels, Point, StatefulInteractiveElement as _, Styled, Window,
-    div, fill, hsla, outline, point, px,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, Hsla, InteractiveElement,
+    IntoElement, ParentElement, PathBuilder, Pixels, Point, RenderImage,
+    StatefulInteractiveElement as _, Styled, Window, div, fill, hsla, outline, point, px,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     tooltip::Tooltip,
 };
+use image::{Rgba, RgbaImage};
 
 use crate::{
     stores::{
-        AppServices,
+        AppServices, EngineStore,
         viewport::{BlockOverlay, VideoGeometry, VideoViewport},
     },
     theme::colors,
@@ -100,14 +103,72 @@ fn arrow(window: &mut Window, start: Point<Pixels>, delta: Point<Pixels>, color:
     }
 }
 
-// Budget by the smallest coding unit. A full 4K AVC picture fits the
-// same number of 16×16 macroblocks as a 1080p HEVC picture of 8×8 CUs.
+// Bound individual fills and outlines. Zoomed-out views use one cached
+// texture and still show the exact coding units under the probe.
 fn dense(area: BlockRect, details: BlockDetails) -> bool {
     let min_unit = match details {
         BlockDetails::Avc { .. } => 16,
         BlockDetails::Hevc { .. } => 8,
     };
-    u64::from(area.width) * u64::from(area.height) > 32_768 * min_unit * min_unit
+    u64::from(area.width) * u64::from(area.height) > 8_192 * min_unit * min_unit
+}
+
+fn overview_size(w: u32, h: u32, details: BlockDetails) -> (u32, u32) {
+    let step = if matches!(details, BlockDetails::Avc { .. }) {
+        16
+    } else {
+        8
+    };
+    let step = step.max(w.max(h).div_ceil(640));
+    (w.div_ceil(step), h.div_ceil(step))
+}
+
+pub(super) fn qp_overview(
+    store: &EngineStore,
+    video: &VideoViewport,
+    frame: &DecodedVideoFrame,
+) -> Option<Arc<RenderImage>> {
+    if video.blocks != BlockOverlay::Qp {
+        return None;
+    }
+    let map = frame.blocks.as_ref()?;
+    let details = map.at(0, 0)?.details;
+    let (w, h) = (frame.width, frame.height);
+    if !dense(
+        BlockRect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        },
+        details,
+    ) {
+        return None;
+    }
+    let (cols, rows) = overview_size(w, h, details);
+    store.active_qp_overview(|| {
+        // Sample the center of each tile in visible, cropped luma coordinates.
+        let center = |i: u32, count: u32, extent: u32| {
+            (u64::from(2 * i + 1) * u64::from(extent) / u64::from(2 * count)) as u32
+        };
+        RgbaImage::from_fn(cols, rows, |x, y| {
+            let Some(block) = map.at(center(x, cols, w), center(y, rows, h)) else {
+                return Rgba([0; 4]);
+            };
+            let color = if block.mode == Prediction::Pcm {
+                colors::text_muted()
+            } else {
+                qp_color(block.qp_y, frame.source_bit_depth)
+            }
+            .to_rgb();
+            Rgba([
+                (color.b * 255.) as u8,
+                (color.g * 255.) as u8,
+                (color.r * 255.) as u8,
+                255,
+            ])
+        })
+    })
 }
 
 pub(super) fn paint(
@@ -117,6 +178,7 @@ pub(super) fn paint(
     image: &VideoGeometry,
     map: &VideoBlockMap,
     depth: u8,
+    overview: Option<Arc<RenderImage>>,
 ) {
     if video.blocks == BlockOverlay::Off {
         return;
@@ -133,6 +195,16 @@ pub(super) fn paint(
     let clip = bounds.intersect(&image.bounds);
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
         let detail = if dense(area, first.details) {
+            if let Some(texture) = overview {
+                let _ = window.paint_image(
+                    image.bounds,
+                    image.bounds,
+                    Corners::all(px(0.)),
+                    texture,
+                    0,
+                    false,
+                );
+            }
             probe.map(|(b, _)| b.grid)
         } else {
             Some(area)
@@ -223,7 +295,8 @@ pub(super) fn paint(
             // lie inside a prediction or transform unit.
             if let BlockDetails::Hevc { cell, .. } = block.details {
                 let quad = image.block_bounds(cell);
-                if quad.size.width >= px(14.) && quad.size.height >= px(14.) {
+                let threshold = px(14. / window.scale_factor());
+                if quad.size.width >= threshold && quad.size.height >= threshold {
                     window.paint_quad(outline(quad, colors::text_primary(), BorderStyle::Dashed));
                 }
             }
@@ -264,85 +337,6 @@ fn target(
         .into_any_element()
 }
 
-fn describe(block: VideoBlock) -> (String, String) {
-    let origin = format!(
-        "Origin ({}, {}) · Slice QP {}",
-        block.unit.x, block.unit.y, block.slice_qp_y
-    );
-    let size = block.unit_size;
-    let mode = match block.mode {
-        Prediction::Intra => "Intra",
-        Prediction::Inter => "Inter",
-        Prediction::Skip => "Skip",
-        Prediction::Direct => "Direct",
-        Prediction::Pcm => "PCM",
-    };
-    match block.details {
-        BlockDetails::Avc {
-            transform_8x8,
-            cbp,
-            cabac,
-        } => {
-            let entropy = if cabac { "CABAC" } else { "CAVLC" };
-            let mut label = format!("MB #{} · {size}×{size} · {mode}", block.address);
-            let mut tooltip = format!("{entropy} · {origin}");
-            if block.mode != Prediction::Pcm {
-                label.push_str(&format!(" · QP {}", block.qp_y));
-                if let Some(pattern) = cbp {
-                    label.push_str(&format!(" · CBP {pattern:#04x}"));
-                    let luma = pattern & 15;
-                    tooltip.push_str(&format!(
-                        "\nCoded block pattern · Luma {luma:04b} · Chroma {}",
-                        pattern >> 4
-                    ));
-                    if luma != 0
-                        && let Some(large) = transform_8x8
-                    {
-                        label.push_str(if large { " · Y 8×8" } else { " · Y 4×4" });
-                        tooltip.push_str("\nY indicates the luma transform size.");
-                    }
-                }
-            }
-            (label, tooltip)
-        }
-        BlockDetails::Hevc {
-            tile_id,
-            cell,
-            intra_mode,
-            luma_cbf,
-        } => {
-            let mut label = format!("CTU #{} · CU {size}×{size} · {mode}", block.address);
-            match intra_mode {
-                Some(0) => label.push_str(" Planar"),
-                Some(1) => label.push_str(" DC"),
-                Some(n @ 2..=34) => label.push_str(&format!(" Angular {n}")),
-                _ => {}
-            }
-            let grid_size = block.grid_size;
-            let mut tooltip = format!(
-                "Tile {tile_id} · CTU {grid_size}×{grid_size} · {origin}\n4×4 sample at ({}, {})",
-                cell.x, cell.y
-            );
-            if block.mode != Prediction::Pcm {
-                label.push_str(&format!(" · QP {}", block.qp_y));
-            }
-            if let Some(coded) = luma_cbf {
-                label.push_str(if coded {
-                    " · Y coeffs"
-                } else {
-                    " · No Y coeffs"
-                });
-                tooltip.push_str(if coded {
-                    "\nThe luma transform block at this sample has coded coefficients."
-                } else {
-                    "\nThe luma transform block at this sample has no coded coefficients."
-                });
-            }
-            (label, tooltip)
-        }
-    }
-}
-
 pub(super) fn readout(
     services: &AppServices,
     cx: &App,
@@ -370,13 +364,17 @@ pub(super) fn readout(
             .visible_pixels()
             .is_some_and(|area| dense(area, details))
         {
-            "Hover for block detail · Zoom in for the full map"
+            if video.blocks == BlockOverlay::Qp {
+                "Sampled overview · Hover for exact QP · Zoom in for individual blocks"
+            } else {
+                "Hover for block detail · Zoom in for the full map"
+            }
         } else {
             "Hover to inspect a block · Lock a pixel to open its slice and references"
         };
         if video.blocks == BlockOverlay::Qp {
             row = row.child("QP");
-            let low = -6 * (frame.source_bit_depth as i8 - 8);
+            let low = -6 * frame.source_bit_depth.saturating_sub(8).min(8) as i8;
             for qp in [low, 12, 24, 36, 51] {
                 row = row.child(
                     div()
@@ -404,19 +402,15 @@ pub(super) fn readout(
     let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return None;
     };
-    let slice = tab
-        .session
-        .picture_references(frame_id)?
-        .slices
-        .get(block.slice_index)?;
+    let probe = project_video_block(tab.session.picture_references(frame_id)?, block)?;
     let locked = video.locked.is_some();
-    let (summary, tooltip) = describe(block);
+    let tooltip = probe.tooltip;
     row = row
         .child(
             div()
                 .id("video-block-detail")
                 .flex_none()
-                .child(summary)
+                .child(probe.summary)
                 .tooltip(move |w, cx| Tooltip::new(tooltip.clone()).build(w, cx)),
         )
         .child(target(
@@ -424,36 +418,25 @@ pub(super) fn readout(
             locked,
             "video-slice",
             format!("Slice {}", block.slice_index + 1),
-            EntityAnchor::SubUnit(slice.sub_unit_id),
+            EntityAnchor::SubUnit(probe.slice),
             format!("Inspect this segment · Slice QP {}", block.slice_qp_y),
         ));
-    for (list, vector) in block.motion.into_iter().enumerate() {
-        let Some(mv) = vector else { continue };
-        let Some(&Some(id)) = slice.lists[list].get(usize::from(mv.ref_idx)) else {
-            continue;
-        };
-        let displacement = format!(
-            "({:+}, {:+}) px",
-            f32::from(mv.dx) / 4.,
-            f32::from(mv.dy) / 4.
-        );
+    for (list, motion) in probe.motion.into_iter().enumerate() {
+        let Some(motion) = motion else { continue };
         row = row
             .child(
                 div()
                     .flex_none()
                     .text_color(motion_color(list))
-                    .child(format!("L{list}[{}] {displacement}", mv.ref_idx)),
+                    .child(motion.label),
             )
             .child(target(
                 services,
                 locked,
                 if list == 0 { "video-l0" } else { "video-l1" },
-                format!("#{}", id.0),
-                EntityAnchor::Frame(id),
-                format!(
-                    "Open actual L{list} reference · MV ({}, {}) in quarter pixels",
-                    mv.dx, mv.dy
-                ),
+                format!("#{}", motion.frame.0),
+                EntityAnchor::Frame(motion.frame),
+                motion.tooltip,
             ));
     }
     if !locked {
@@ -470,78 +453,6 @@ pub(super) fn readout(
 mod tests {
     use super::*;
 
-    fn sample(details: BlockDetails) -> VideoBlock {
-        let unit = BlockRect {
-            x: 0,
-            y: 16,
-            width: 16,
-            height: 16,
-        };
-        VideoBlock {
-            address: 1,
-            grid: unit,
-            grid_size: 16,
-            unit,
-            unit_size: 16,
-            mode: Prediction::Intra,
-            slice_index: 0,
-            qp_y: 21,
-            slice_qp_y: 26,
-            motion: [None; 2],
-            details,
-        }
-    }
-
-    #[test]
-    fn avc_transform_size_requires_coded_luma_and_known_flags() {
-        let mb = |cbp: Option<u8>, transform_8x8| {
-            sample(BlockDetails::Avc {
-                cabac: cbp.is_some(),
-                transform_8x8,
-                cbp,
-            })
-        };
-        let (label, tooltip) = describe(mb(Some(0x23), Some(true)));
-        assert_eq!(label, "MB #1 · 16×16 · Intra · QP 21 · CBP 0x23 · Y 8×8");
-        assert!(tooltip.contains("Luma 0011 · Chroma 2"));
-        assert!(describe(mb(Some(1), Some(false))).0.ends_with("Y 4×4"));
-        assert!(!describe(mb(Some(0x20), Some(false))).0.contains(" · Y "));
-        assert!(!describe(mb(Some(1), None)).0.contains(" · Y "));
-        let (label, tooltip) = describe(mb(None, None));
-        assert!(tooltip.contains("CAVLC"));
-        assert!(!label.contains("CBP"));
-        let mut raw = mb(Some(0x2f), Some(false));
-        raw.mode = Prediction::Pcm;
-        assert_eq!(describe(raw).0, "MB #1 · 16×16 · PCM");
-    }
-
-    #[test]
-    fn hevc_probe_distinguishes_unknown_state_from_planar_and_zero_coefficients() {
-        let cu = |intra_mode, luma_cbf| {
-            sample(BlockDetails::Hevc {
-                tile_id: 2,
-                cell: BlockRect {
-                    x: 8,
-                    y: 16,
-                    width: 4,
-                    height: 4,
-                },
-                intra_mode,
-                luma_cbf,
-            })
-        };
-        let (label, tooltip) = describe(cu(Some(0), Some(false)));
-        assert!(label.contains("Intra Planar · QP 21 · No Y coeffs"));
-        assert!(tooltip.contains("4×4 sample at (8, 16)"));
-        assert!(
-            describe(cu(Some(1), Some(true)))
-                .0
-                .contains("Intra DC · QP 21 · Y coeffs")
-        );
-        assert!(describe(cu(Some(34), None)).0.contains("Angular 34"));
-        assert!(describe(cu(None, None)).0.ends_with("Intra · QP 21"));
-    }
-
     #[test]
     fn full_map_budget_tracks_the_smallest_unit() {
         let area = BlockRect {
@@ -550,7 +461,7 @@ mod tests {
             width: 3840,
             height: 2160,
         };
-        assert!(!dense(
+        assert!(dense(
             area,
             BlockDetails::Avc {
                 cabac: true,
@@ -570,6 +481,21 @@ mod tests {
                 intra_mode: None,
                 luma_cbf: None,
             }
+        ));
+        let avc = BlockDetails::Avc {
+            cabac: true,
+            cbp: None,
+            transform_8x8: None,
+        };
+        assert_eq!(overview_size(3840, 2160, avc), (240, 135));
+        assert_eq!(overview_size(16384, 8192, avc), (631, 316));
+        assert!(!dense(
+            BlockRect {
+                width: 800,
+                height: 600,
+                ..area
+            },
+            avc
         ));
     }
 

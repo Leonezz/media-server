@@ -31,7 +31,7 @@ pub fn append_timeline_item(spans: &mut Vec<(f32, f32)>, category: TimelineItemC
 
 /// Follow jumps within one recording. Paging belongs to a particular slice,
 /// including when a live snapshot adds more reverse links to a pinned frame.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ReferenceViewport {
     pub source: SourceId,
     pub frame: FrameId,
@@ -45,7 +45,6 @@ pub struct ReferenceViewport {
 /// scroll only repaint the active stage/timeline panel and never leak UI ephemera into headless state.
 pub struct ViewportStore {
     pub video: VideoViewport,
-    pub reference_graph: Option<ReferenceViewport>,
     pub show_histogram: bool,
     pub show_audio_spectrum: bool,
     pub last_consumed_scroll_seq: u64,
@@ -64,7 +63,6 @@ impl Default for ViewportStore {
     fn default() -> Self {
         Self {
             video: VideoViewport::default(),
-            reference_graph: None,
             show_histogram: false,
             show_audio_spectrum: false,
             last_consumed_scroll_seq: 0,
@@ -199,6 +197,7 @@ pub(crate) enum BlockOverlay {
 /// the image, including after docking or moving a window between displays.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct VideoViewport {
+    pub reference_graph: Option<ReferenceViewport>,
     viewport: Bounds<Pixels>,
     dims: (u32, u32),
     device_scale: f32,
@@ -223,6 +222,8 @@ impl VideoViewport {
             return;
         }
         if self.dims != dims {
+            self.zoom = None;
+            self.pointer = None;
             self.locked = None;
             self.pan = Point::default();
         }
@@ -334,6 +335,17 @@ impl VideoViewport {
             .or_else(|| self.pointer.and_then(|p| self.pixel_at(p)))
     }
 
+    /// Keep subpixel pointer motion for subsequent zoom/resize, but only
+    /// invalidate the stage when the visible probe or interaction changes.
+    pub fn needs_repaint(&self, before: Self) -> bool {
+        self.probe() != before.probe()
+            || *self
+                != Self {
+                    pointer: self.pointer,
+                    ..before
+                }
+    }
+
     pub fn can_pan(&self) -> bool {
         self.zoom.is_some()
             && self.geometry().is_some_and(|image| {
@@ -443,6 +455,22 @@ mod tests {
             dpr,
         );
         view
+    }
+
+    #[test]
+    fn motion_within_one_pixel_is_quiet_and_resolution_changes_reset_the_probe() {
+        let mut view = preview((320, 180), 1.);
+        view.zoom_by(2., None);
+        view.hover(Some(point(px(420.1), px(290.1))));
+        let initial = view;
+        view.hover(Some(point(px(420.2), px(290.2))));
+        assert!(!view.needs_repaint(initial));
+        view.hover(Some(point(px(430.), px(290.))));
+        assert!(view.needs_repaint(initial));
+        view.locked = view.probe();
+        view.layout(view.viewport, (120, 80), 1.);
+        assert_eq!(view.probe(), None);
+        assert!(view.zoom.is_none());
     }
 
     #[test]
