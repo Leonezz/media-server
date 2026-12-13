@@ -1,3 +1,5 @@
+mod scan;
+
 use std::{
     cell::OnceCell,
     collections::HashMap,
@@ -27,13 +29,14 @@ use gpui::{Context, PathPromptOptions, RenderImage, Window};
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
 
+use super::viewport::BlockOverlay;
 use crate::panels::export_dialog;
 
 struct DisplayFrame {
     key: DecodeKey,
     picture: DecodedPicture,
     image: Option<Arc<RenderImage>>,
-    qp_overview: OnceCell<Arc<RenderImage>>,
+    overviews: [OnceCell<Arc<RenderImage>>; 3],
 }
 
 impl DisplayFrame {
@@ -42,12 +45,14 @@ impl DisplayFrame {
             key: result.key,
             picture: result.picture,
             image: result.bgra.map(render_image),
-            qp_overview: OnceCell::new(),
+            overviews: Default::default(),
         }
     }
 
     fn images(self) -> impl Iterator<Item = Arc<RenderImage>> {
-        self.image.into_iter().chain(self.qp_overview.into_inner())
+        self.image
+            .into_iter()
+            .chain(self.overviews.into_iter().filter_map(OnceCell::into_inner))
     }
 }
 
@@ -108,6 +113,7 @@ pub struct EngineStore {
     decode: DecodeQueue,
     reference_decode: DecodeQueue,
     reference: Option<ReferencePair>,
+    scan: scan::ScanState,
     caches: HashMap<SessionId, SessionCache>,
     thumbnail_job: Option<(SessionId, Arc<AtomicBool>)>,
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
@@ -124,6 +130,7 @@ impl EngineStore {
             decode: DecodeQueue::default(),
             reference_decode: DecodeQueue::default(),
             reference: None,
+            scan: Default::default(),
             caches: HashMap::new(),
             thumbnail_job: None,
             live_handles: HashMap::new(),
@@ -305,16 +312,22 @@ impl EngineStore {
         self.frame_for(self.active_tab())?.image.clone()
     }
 
-    /// The QP texture is independent of the pointer and zoom. Keep it for
-    /// exactly the lifetime of the displayed picture, including GPU eviction.
-    pub fn active_qp_overview(
+    /// Each sampled overlay is independent of the pointer and zoom. Evict
+    /// all materialized textures together with their source picture.
+    pub(crate) fn active_block_overview(
         &self,
+        mode: BlockOverlay,
         build: impl FnOnce() -> RgbaImage,
     ) -> Option<Arc<RenderImage>> {
         let frame = self.frame_for(self.active_tab())?;
+        let index = match mode {
+            BlockOverlay::Qp => 0,
+            BlockOverlay::References => 1,
+            BlockOverlay::Prediction => 2,
+            BlockOverlay::Off | BlockOverlay::Grid => return None,
+        };
         Some(
-            frame
-                .qp_overview
+            frame.overviews[index]
                 .get_or_init(|| render_image(build()))
                 .clone(),
         )
@@ -458,6 +471,10 @@ impl EngineStore {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.scan.reconcile(
+            self.engine.active_tab(),
+            self.engine.secondary_tab().is_some(),
+        );
         if let Some(pair) = &self.reference
             && !pair.current(self.active_tab(), self.active_channel_view())
         {

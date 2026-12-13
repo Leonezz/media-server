@@ -37,6 +37,7 @@ pub struct ReferenceViewport {
     pub frame: FrameId,
     pub slice: Option<SubUnitId>,
     pub pages: [usize; 2],
+    pub show_all_candidates: bool,
 }
 
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
@@ -191,6 +192,8 @@ pub(crate) enum BlockOverlay {
     Off,
     Grid,
     Qp,
+    References,
+    Prediction,
 }
 
 /// Zoom is expressed in device pixels per source pixel. None continuously fits
@@ -217,6 +220,10 @@ struct VideoDrag {
 }
 
 impl VideoViewport {
+    pub(crate) fn viewport_width(&self) -> Pixels {
+        self.viewport.size.width
+    }
+
     pub fn layout(&mut self, viewport: Bounds<Pixels>, dims: (u32, u32), device_scale: f32) {
         if (self.viewport, self.dims, self.device_scale) == (viewport, dims, device_scale) {
             return;

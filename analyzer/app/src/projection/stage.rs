@@ -455,6 +455,73 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentationBasis {
+    Pts,
+    Poc,
+}
+
+/// Indices into the caller's bounded, single-track sequence in decoding order.
+/// A raw elementary stream has synthetic spacing, so only use its codec POC.
+/// Keep the lane empty rather than guessing when the source gives no unique order.
+pub fn project_reference_order(
+    session: &AnalysisSession,
+    decoded: &[FrameId],
+) -> Option<(PresentationBasis, Vec<usize>)> {
+    use analyzer_core::{ClockDomain, PictureDetails};
+
+    let first = *decoded.first()?;
+    let track = session.frame(first)?.track_id;
+    if !decoded.iter().all(|&id| {
+        session.frame(id).is_some_and(|f| {
+            f.track_id == track && matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+        })
+    }) {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(decoded.len());
+    let basis = if let Some(clock) = session.frame_time(first)
+        && matches!(
+            clock.domain,
+            ClockDomain::MediaPts { .. } | ClockDomain::RtpClock { .. }
+        ) {
+        for &id in decoded {
+            let time = session.frame_time(id)?;
+            if (time.domain, time.numerator, time.denominator)
+                != (clock.domain, clock.numerator, clock.denominator)
+            {
+                return None;
+            }
+            keys.push((0, time.elapsed_ticks));
+        }
+        PresentationBasis::Pts
+    } else {
+        let mut epoch = 0usize;
+        for &id in decoded {
+            let picture = session.picture_references(id)?;
+            if picture.skipped_rasl() {
+                return None;
+            }
+            // An IDR can restart POC at zero. Keep each access point in
+            // its own group, sorting the CRA *with* its following RASLs.
+            // AVC MMCO 5 also restarts POC between random access points.
+            if session.frame(id)?.kind == FrameKind::VideoKey
+                || matches!(picture.details, PictureDetails::Avc { prediction_poc, .. } if prediction_poc != picture.poc)
+            {
+                epoch += 1;
+            }
+            keys.push((epoch, i128::from(picture.poc)));
+        }
+        PresentationBasis::Poc
+    };
+    let mut order: Vec<_> = (0..decoded.len()).collect();
+    order.sort_unstable_by_key(|&i| keys[i]);
+    if order.windows(2).any(|pair| keys[pair[0]] == keys[pair[1]]) {
+        return None;
+    }
+    Some((basis, order))
+}
+
 /// A one-hop view of the selected picture. Forward slots belong to the
 /// selected slice, while reverse links include every slice of later pictures.
 /// Borrow both from the same snapshot so idle repaints never walk the stream.
@@ -1007,6 +1074,55 @@ fn nearest_video_pts(session: &AnalysisSession, audio_pts: i64) -> Option<i64> {
         .filter_map(|track| session.frame(session.nearest_presentation(track.id, audio_pts)?))
         .min_by_key(|frame| frame.pts_ms.abs_diff(audio_pts))
         .map(|frame| frame.pts_ms)
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use analyzer_core::{ByteSource, InputFormat, demo};
+
+    fn video(session: &AnalysisSession) -> Vec<FrameId> {
+        session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect()
+    }
+
+    #[test]
+    fn open_gop_leading_pictures_precede_cra_and_idr_starts_a_new_order() {
+        let bytes = include_bytes!("../../../decode/tests/open_gop.h265");
+        let source = ByteSource::from_bytes("raw.h265", bytes.repeat(2).into());
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let ids = video(&session);
+        assert_eq!(ids.len(), 20);
+        let (basis, order) = project_reference_order(&session, &ids).unwrap();
+        assert_eq!(basis, PresentationBasis::Poc);
+        assert_eq!(&order[..10], &[0, 3, 2, 4, 1, 7, 6, 8, 5, 9]);
+        assert!(order[10..].iter().all(|&i| i >= 10));
+        let pocs = order
+            .iter()
+            .map(|&i| session.picture_references(ids[i]).unwrap().poc)
+            .collect::<Vec<_>>();
+        assert_eq!(pocs, (0..10).cycle().take(20).collect::<Vec<_>>());
+        assert!(project_reference_order(&session, &[ids[1], ids[1]]).is_none());
+    }
+
+    #[test]
+    fn container_presentation_time_precedes_codec_order_and_ties_are_ambiguous() {
+        let mut session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let ids = video(&session);
+        session.frames[ids[0].0 as usize].pts_ms = 120;
+        session.frames[ids[1].0 as usize].pts_ms = 90;
+        assert_eq!(
+            project_reference_order(&session, &ids[..2]),
+            Some((PresentationBasis::Pts, vec![1, 0]))
+        );
+        session.frames[ids[1].0 as usize].pts_ms = 120;
+        assert!(project_reference_order(&session, &ids[..2]).is_none());
+    }
 }
 
 #[cfg(test)]

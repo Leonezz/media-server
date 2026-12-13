@@ -1,6 +1,8 @@
 //! One hop in decoding order. The left lane is slot-accurate, including
 //! repeats and holes. The right lane lists each dependent picture once.
 
+mod reverse;
+
 use analyzer_app::{
     AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceSlot, ReferenceUsage, SessionState,
 };
@@ -169,6 +171,7 @@ fn initial_view(tab: &SessionState, graph: &ReferenceGraph<'_>) -> ReferenceView
         frame: graph.frame,
         slice: graph.slice().map(|s| s.sub_unit_id),
         pages: [0, 0],
+        show_all_candidates: false,
     }
 }
 
@@ -395,12 +398,8 @@ fn lane_header(
     view: ReferenceViewport,
     lane: usize,
     count: usize,
+    label: &'static str,
 ) -> impl IntoElement {
-    let label = if lane == 0 {
-        "Slice coverage"
-    } else {
-        "Listed by"
-    };
     let range = page_range(view.pages[lane], count);
     let step = |next: bool| {
         let viewport = services.viewport.clone();
@@ -475,12 +474,19 @@ pub(super) fn render_graph(
     usage: Option<&ReferenceUsage>,
     mut view: ReferenceViewport,
     contributions: Vec<StageSlotContribution>,
+    cx: &App,
 ) -> AnyElement {
     let current = initial_view(tab, graph);
     if view.frame != current.frame || view.slice != current.slice {
         view = current;
     }
     let viewport = services.viewport.clone();
+    let store = services.engine.read(cx);
+    let scan = store.active_reference_scan();
+    let users = scan
+        .map(|data| data.users(graph.frame))
+        .filter(|_| !view.show_all_candidates);
+    let right_count = users.map_or(graph.dependents.len(), |ids| ids.len());
     let slice = graph.slice();
     let slots = slice.map_or(0, |s| s.lists[0].len() + s.lists[1].len());
     let range = page_range(view.pages[0], slots);
@@ -523,24 +529,25 @@ pub(super) fn render_graph(
         }
     }
     let mut right = Vec::new();
-    for i in page_range(view.pages[1], graph.dependents.len()) {
-        if let Some((id, unit)) = graph.dependent_target(i) {
-            let Some(picture) = tab.session.picture_references(id) else {
-                continue;
-            };
-            let btn = Button::new(("graph-dependent", i))
-                .label(format!("#{}   POC {}", id.0, picture.poc))
-                .small()
-                .outline()
-                .w_full()
-                .h(px(ROW))
-                .tooltip(format!(
-                    "Open {} · Jump to the first slice listing #{}",
-                    location(tab, id),
-                    graph.frame.0
-                ));
-            right.push(jump(services, btn, EntityAnchor::SubUnit(unit)).into_any_element());
-        }
+    let mut verified = Vec::new();
+    for i in page_range(view.pages[1], right_count) {
+        let (id, candidate_slice) = if let Some(ids) = users {
+            (ids[i], None)
+        } else if let Some((id, unit)) = graph.dependent_target(i) {
+            (id, Some(unit))
+        } else {
+            continue;
+        };
+        let row = reverse::readout(tab, scan, graph.frame, id, candidate_slice);
+        verified.push(row.used);
+        let btn = Button::new(("graph-dependent", id.0 as usize))
+            .label(row.label)
+            .small()
+            .outline()
+            .w_full()
+            .h(px(ROW))
+            .tooltip(row.hint);
+        right.push(jump(services, btn, row.anchor).into_any_element());
     }
     let tooltip = detail(graph);
     let center = div()
@@ -571,14 +578,24 @@ pub(super) fn render_graph(
         .flex()
         .items_center()
         .text_color(colors::text_secondary())
-        .child(lane_header(services, view, 0, slots))
+        .child(lane_header(services, view, 0, slots, "Slice coverage"))
         .child(
             div()
                 .w(px(CENTER + GUTTER * 2.))
                 .text_center()
                 .child("Selected picture"),
         )
-        .child(lane_header(services, view, 1, graph.dependents.len()));
+        .child(lane_header(
+            services,
+            view,
+            1,
+            right_count,
+            if users.is_some() {
+                "Direct users in scan"
+            } else {
+                "Listed by"
+            },
+        ));
     let lines = div()
         .w_full()
         .h(px(PAGE as f32 * (ROW + GAP)))
@@ -594,8 +611,15 @@ pub(super) fn render_graph(
         ))
         .child(branches(confirmed, false))
         .child(center)
-        .child(branches(vec![false; right.len()], true))
-        .child(lane(right, "No later frame lists this picture"));
+        .child(branches(verified, true))
+        .child(lane(
+            right,
+            if users.is_some() {
+                "No verified users in this scan"
+            } else {
+                "No later frame lists this picture"
+            },
+        ));
     let note = if graph.picture.skipped_rasl() {
         "RASL skipped at random access. Earlier candidates can be outside the capture."
     } else {
@@ -614,13 +638,19 @@ pub(super) fn render_graph(
                 .flex_col()
                 .gap_2()
                 .text_xs()
+                .when_some(scan, |el, data| el.child(reverse::summary(services, graph, view, data)))
                 .child(heading)
                 .child(lines)
                 .child(div().text_color(colors::text_secondary()).child(note))
-                .child(div().text_color(colors::text_secondary()).child(
-                    "Slice coverage can overlap across L0 and L1. Select a picture under Listed by to check its use."
-                )),
+                .child(div().text_color(colors::text_secondary()).child(if scan.is_some_and(|s| s.anchor == graph.frame && s.region.is_some()) {
+                    "Percentages cover a slice on the left and a picture on the right. ≈ counts samples projected into the locked cell."
+                } else if scan.is_some() {
+                    "Left percentages cover the selected slice. Right percentages cover each later picture. A sample can use both lists."
+                } else {
+                    "Scan GOPs to measure direct users. Lock a pixel in Picture first to estimate overlap with its cell."
+                })),
         );
+    let engine = services.engine.clone();
     let mut shell = StageShell::new(body)
         .header_left(
             Button::new("return-to-picture")
@@ -629,13 +659,17 @@ pub(super) fn render_graph(
                 .xsmall()
                 .outline()
                 .on_click(move |_, _, cx| {
+                    if engine.read(cx).scan_running() {
+                        engine.update(cx, |store, cx| store.clear_scan(cx));
+                    }
                     viewport.update(cx, |vp, cx| {
                         vp.video.reference_graph = None;
                         cx.notify();
                     })
                 }),
         )
-        .header_left(div().text_xs().child("Reference graph"));
+        .header_left(div().text_xs().child("Reference graph"))
+        .header_left(reverse::controls(services, view, cx));
     if let Some(index) = graph.slice_index {
         let slices = &graph.picture.slices;
         let step = |next: bool| {

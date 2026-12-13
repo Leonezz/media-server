@@ -176,8 +176,11 @@ Lock a pixel to follow a reference or hover over the block readout for details. 
 slice link opens the original syntax and bytes. Derived values such as motion vectors
 have no individual byte ranges.
 
-Dense QP views use a sampled texture cached with the displayed frame. Detailed views
-batch interior CU edges into one path. Probes always use the original block map.
+In Picture, **Refs** colors cells by L0, L1, both, no reference or unknown.
+A zero motion vector still selects a reference. **Pred** shows the decoder's
+prediction mode, including skip and direct. Dense QP, Refs and Pred views use
+sampled textures cached with the displayed frame. Detailed views batch interior
+CU edges into one path. Probes always use the original block map.
 Both adapters [clip the coded grid](decode/src/blocks.rs) to the visible picture.
 When zoomed in, a dashed box marks the queried 4×4 luma cell. Prediction and transform
 blocks can span several cells.
@@ -237,8 +240,8 @@ arrows point toward references. A solid line marks verified use. A dashed line
 indicates a candidate without confirmed use in that slot. Hover a slot for exact
 counts and the target's whole-picture percentage. Zero means
 no visible sample selected that slot. Unknown means no verified coverage for this
-slice. Missing and skipped entries keep their original positions. Follow a **Listed by**
-link to inspect the later picture's first matching slice.
+slice. Missing and skipped entries keep their original positions. Before a scan,
+**Listed by** links open the first slice that lists the current picture.
 
 In [translation.h265](decode/tests/translation.h265), picture #5 lists #4 and #3
 but uses only #3 via L0[1]. In [avc_cabac.h264](decode/tests/avc_cabac.h264), both
@@ -276,13 +279,48 @@ closing the pair or invalidating the source revision cancels auxiliary work.
 Late results must still match the main request, source history, target and channel.
 They never complete a pending main-frame decode.
 
+### GOP scans and reverse queries
+
+Choose **Scan GOPs** in the reference graph to measure the current and next GOP
+on the selected track. The [runtime scan](runtime/src/reference_scan.rs) visits
+up to 128 pictures in decode order, prioritizing the anchor and later pictures.
+It bounds track searches and cold replay to 512 records. An independent decoder
+reuses its cursor and releases each preview and block map after aggregation.
+Only per-picture status, sparse candidate edges, counts and direct users survive.
+
+The [reverse links](gpui/src/presenters/stage/video/references/reverse.rs) show
+**Direct** users with positive measured coverage in the scan. Select **Listed**
+to include every indexed candidate, including those outside the scan. A solid
+link opens the first slice that used the target. The percentage on the right
+covers the entire predicting picture. A measured 0% stays distinct from missing,
+damaged, unavailable and unscanned pictures.
+
+Lock a pixel in Picture before scanning to estimate overlap with its cell.
+The ≈ count includes each predicting luma sample once if either list projects
+its center into that cell. It excludes interpolation taps. The scan retains
+the original cell and anchor while following links. **Rescan here** captures
+the current selection.
+
+The [timeline](gpui/src/panels/timeline_panel/reference_lane.rs) lets either
+row select a picture. [Display order](app/src/projection/stage.rs) uses a
+common media or RTP clock, or an explicitly marked POC estimate for raw video.
+Ambiguous ordering leaves only the decode row. In
+[open_gop.h265](decode/tests/open_gop.h265), six pictures list #4. Only #5,
+#7, #12 and #13 use it, with the last two across the GOP boundary.
+
+**Stop scan** keeps completed measurements and labels the untouched suffix
+unscanned. **Clear** restores the ordinary timeline. The
+[store](gpui/src/stores/engine_store/scan.rs) discards obsolete work on a seek,
+tab switch or source invalidation. Verified live appends preserve the measured
+range. Scan again to include new pictures.
+
 ### Data ownership and acquisition
 
 | Lifetime | Producer and contract | Consumer |
 | --- | --- | --- |
 | Immutable snapshot | Codec crates parse syntax and track picture state. Core indexes frame IDs, slice IDs, reference slots and source spans. | Timeline, syntax tree, hex view, candidate graph and CLI. |
 | Selected picture and optional reference | Decode owns preview planes and compact backend maps. Runtime runs work off the UI thread. App projects shared values and summaries without importing decoder libraries. | Picture, Blocks, QP, probe, reference coverage and paired viewer. |
-| Requested frame range (planned) | Runtime replays a bounded track range in decode order and retains sparse direct edges, coverage and analysis status per picture. Release intermediate maps after aggregation. | GOP timeline, reverse search and a list of unexamined or unavailable pictures. |
+| Requested GOPs | Runtime aggregates a bounded replay into per-picture status, sparse reference measurements and a reverse index. | Decode and display timeline, direct users, listed candidates and overlap estimates. |
 | Locked region or sample (planned) | Decode replays with explicit capture points. Copy only requested rectangles, intermediate values and decisions into owned records. Keep decoder scratch and DPB handles private. | Prediction, residual and filter inspectors. |
 
 **Request identity.** Bind a detail request to source, revision, track, frame,
@@ -314,7 +352,7 @@ inferring transform boundaries from identical cells or pixel changes from filter
 | --- | --- | --- |
 | 1 · Reference coverage (implemented) | Join active lists and motion cells. Show slice and frame coverage in the existing reference UI. | [Runtime fixtures](runtime/src/decode.rs) cover unused candidates, B-skip, crop, multiple slices and late damage. [Projection tests](app/src/projection/reference_usage.rs) cover duplicate targets, missing slots and cancellation. |
 | 2 · Paired references (implemented) | [Compare a chosen slot](#paired-references) while preserving the main selection, zoom and history. | [HEVC replay](runtime/src/decode.rs) maps #4 at (32, 32) to #3 at (28, 30). Comparing #5 with unused #4 produces no point. Tests cover fractional motion, different crops, zoom, late damage and cancelled replies. |
-| 3 · GOP and reverse queries | Add an opt-in range scan, reference and prediction overlays, and a timeline lane with decode and presentation order. Index direct users of a frame. Show candidate edges separately. Label region overlap projected from motion as an estimate. | In [open_gop.h265](decode/tests/open_gop.h265), preserve cross-GOP edges and reordered pictures. Cancelling a scan leaves unsampled frames unknown. A candidate with zero verified use produces no actual edge. |
+| 3 · GOP and reverse queries (implemented) | [Scan GOPs](#gop-scans-and-reverse-queries), follow direct users, compare decode and display order, inspect reference and prediction overlays and estimate cell overlap. | [Scan tests](runtime/src/reference_scan.rs) cover cross-GOP edges, reordered pictures, zero use, cancellation, damage and range limits. [Store tests](gpui/src/stores/engine_store/scan.rs) cover navigation, appends and late damage. |
 | 4 · Prediction decisions | Record DPB changes in codec trackers. Capture AVC partitions and HEVC CU/PU splits, merge and motion predictor candidates, selected index, vector differences, weights and collocated inputs at decoder decision points. Link each decision to its owner. | Replay must reproduce the final slot and vector at every sampled cell. Check direct, skip, bi-prediction and missing-reference paths. |
 | 5 · Residual and reconstruction | Capture transform boundaries, scanned coefficients, inverse quantization and transform outputs, predictor and pre-filter reconstruction at native precision. Show Y, Cb and Cr separately for a locked transform block. | Check reconstructed samples after codec rounding and clipping. Include zero residual, bypass, chroma and higher bit depths. Keep presence-only values where coefficients are unavailable. |
 | 6 · In-loop filters | Capture AVC samples around [deblocking](decode/src/avc/reconstruct.rs). Instrument the [combined HEVC filter call](decode/src/hevc/reconstruct.rs) to capture pre-filter, post-deblock and post-SAO planes. Compare stages and signed deltas at the same point. | Verify disabled stages are identical and final native samples match ordinary replay before preview conversion. Check edges, bypass and SAO merges on [HEVC fixtures](decode/tests/hevc.rs). |

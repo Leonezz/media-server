@@ -1,6 +1,7 @@
 //! Platform-independent blocking work for analyzer frontends. Call the work
 //! functions on a background executor and deliver their results on the UI thread.
 pub mod decode;
+pub mod reference_scan;
 pub mod thumbnails;
 
 use std::{

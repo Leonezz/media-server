@@ -141,7 +141,7 @@ fn render_video_stage(
             .reference_graph
             .filter(|view| view.source == tab.session.source_id)
     {
-        return references::render_graph(services, tab, graph, usage, view, contributions);
+        return references::render_graph(services, tab, graph, usage, view, contributions, cx);
     }
     let (track_id, nalu_chips) = {
         let track_id = tab.session.frame(frame_id).map(|f| f.track_id);
@@ -333,7 +333,7 @@ fn render_video_stage(
         );
     if let Some(frame) = decoded {
         if frame.blocks.is_some() {
-            shell = shell.header_left(blocks::buttons(services, vp.video.blocks));
+            shell = shell.header_left(blocks::buttons(services, &vp.video));
         } else if let Some(reason) = frame.block_error.clone() {
             shell = shell.header_left(
                 div()
@@ -552,7 +552,7 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                     let overview = store
                         .active_decode_state()
                         .and_then(DecodeState::frame)
-                        .and_then(|frame| blocks::qp_overview(store, &video, frame));
+                        .and_then(|frame| blocks::overview(store, &video, frame));
                     (video, overview)
                 },
                 move |bounds, (video, overview), window, _cx| {

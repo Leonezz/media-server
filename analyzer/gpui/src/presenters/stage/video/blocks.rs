@@ -6,16 +6,17 @@ use std::sync::Arc;
 use analyzer_app::{AppCommand, StageDataKind, project_video_block};
 use analyzer_core::EntityAnchor;
 use analyzer_decode::{
-    BlockDetails, BlockRect, DecodedVideoFrame, MotionVector, Prediction, VideoBlockMap,
+    BlockDetails, BlockRect, DecodedVideoFrame, MotionVector, Prediction, VideoBlock, VideoBlockMap,
 };
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, Hsla, InteractiveElement,
+    Anchor, AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, Hsla, InteractiveElement,
     IntoElement, ParentElement, PathBuilder, Pixels, Point, RenderImage,
     StatefulInteractiveElement as _, Styled, Window, div, fill, hsla, outline, point, px,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
+    menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
 };
 use image::{Rgba, RgbaImage};
@@ -28,8 +29,61 @@ use crate::{
     theme::colors,
 };
 
-pub(super) fn buttons(services: &AppServices, selected: BlockOverlay) -> impl IntoElement {
-    let button = |mode, label: &'static str, tooltip: &'static str| {
+pub(super) fn buttons(services: &AppServices, video: &VideoViewport) -> AnyElement {
+    const MODES: [(BlockOverlay, &str, &str); 4] = [
+        (
+            BlockOverlay::Grid,
+            "Blocks",
+            "Inspect coding blocks, prediction and filters · Lock a pixel and hover over the readout for details",
+        ),
+        (
+            BlockOverlay::Qp,
+            "QP",
+            "Map luma QP from blue (low) to red (high) · Probes sample the source",
+        ),
+        (
+            BlockOverlay::References,
+            "Refs",
+            "Map reference lists used by each 4×4 cell · L0, L1 or both",
+        ),
+        (
+            BlockOverlay::Prediction,
+            "Pred",
+            "Map prediction modes · Intra, Inter, Skip, Direct or PCM",
+        ),
+    ];
+    let selected = video.blocks;
+    if video.viewport_width() < px(580.) {
+        let viewport = services.viewport.clone();
+        let label = MODES
+            .iter()
+            .find(|(mode, ..)| *mode == selected)
+            .map_or("Overlay", |(_, label, _)| *label);
+        return Button::new("video-overlay-menu")
+            .label(label)
+            .dropdown_caret(true)
+            .xsmall()
+            .outline()
+            .tooltip("Choose an overlay for the current picture")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                for (mode, name) in [
+                    (BlockOverlay::Off, "No overlay"),
+                    (BlockOverlay::Grid, "Blocks"),
+                    (BlockOverlay::Qp, "Luma QP"),
+                    (BlockOverlay::References, "Reference lists"),
+                    (BlockOverlay::Prediction, "Prediction modes"),
+                ] {
+                    let vp = viewport.clone();
+                    menu = menu.item(PopupMenuItem::new(name).checked(mode == selected).on_click(
+                        move |_, _, cx| super::update_video(&vp, cx, |v| v.blocks = mode),
+                    ));
+                }
+                menu
+            })
+            .into_any_element();
+    }
+    let mut group = ButtonGroup::new("video-overlay").xsmall();
+    for (mode, label, tooltip) in MODES {
         let vp = services.viewport.clone();
         let button = Button::new(label)
             .label(label)
@@ -44,24 +98,13 @@ pub(super) fn buttons(services: &AppServices, selected: BlockOverlay) -> impl In
                     };
                 });
             });
-        if mode == selected {
+        group = group.child(if mode == selected {
             button.primary()
         } else {
             button.outline()
-        }
-    };
-    ButtonGroup::new("video-overlay")
-        .xsmall()
-        .child(button(
-            BlockOverlay::Grid,
-            "Blocks",
-            "Inspect coding blocks, prediction and filters · Lock a pixel and hover over the readout for details",
-        ))
-        .child(button(
-            BlockOverlay::Qp,
-            "QP",
-            "Map luma QP from blue (low) to red (high) · Probes sample the source",
-        ))
+        });
+    }
+    group.into_any_element()
 }
 
 fn qp_color(qp: i8, depth: u8) -> Hsla {
@@ -78,6 +121,83 @@ fn motion_color(list: usize) -> Hsla {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Band {
+    L0,
+    L1,
+    Both,
+    NoRef,
+    Unknown,
+    Mode(Prediction),
+}
+
+impl Band {
+    fn at(
+        overlay: BlockOverlay,
+        mode: Prediction,
+        motion: [Option<MotionVector>; 2],
+    ) -> Option<Self> {
+        match overlay {
+            BlockOverlay::Prediction => Some(Self::Mode(mode)),
+            BlockOverlay::References => {
+                // A zero vector is still a real reference. Missing vectors on
+                // an inter cell cannot prove that no reference was used.
+                let intra = matches!(mode, Prediction::Intra | Prediction::Pcm);
+                Some(match (intra, motion) {
+                    (true, [None, None]) => Self::NoRef,
+                    (false, [Some(_), None]) => Self::L0,
+                    (false, [None, Some(_)]) => Self::L1,
+                    (false, [Some(_), Some(_)]) => Self::Both,
+                    _ => Self::Unknown,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn legend(overlay: BlockOverlay) -> &'static [Self] {
+        match overlay {
+            BlockOverlay::References => {
+                &[Self::L0, Self::L1, Self::Both, Self::NoRef, Self::Unknown]
+            }
+            BlockOverlay::Prediction => &[
+                Self::Mode(Prediction::Intra),
+                Self::Mode(Prediction::Inter),
+                Self::Mode(Prediction::Skip),
+                Self::Mode(Prediction::Direct),
+                Self::Mode(Prediction::Pcm),
+            ],
+            _ => &[],
+        }
+    }
+
+    fn swatch(self) -> (&'static str, Hsla) {
+        match self {
+            Self::L0 => ("L0", motion_color(0)),
+            Self::L1 => ("L1", motion_color(1)),
+            Self::Both => ("Bi", colors::ebsp_purple()),
+            Self::NoRef => ("No ref", colors::delta_slate()),
+            Self::Unknown => ("Unknown", colors::error_crimson()),
+            Self::Mode(Prediction::Intra) => ("Intra", colors::audio_emerald()),
+            Self::Mode(Prediction::Inter) => ("Inter", colors::accent_blue()),
+            Self::Mode(Prediction::Skip) => ("Skip", colors::warn_amber()),
+            Self::Mode(Prediction::Direct) => ("Direct", colors::ebsp_purple()),
+            Self::Mode(Prediction::Pcm) => ("PCM", colors::text_muted()),
+        }
+    }
+}
+
+fn block_color(overlay: BlockOverlay, block: VideoBlock, depth: u8) -> Option<Hsla> {
+    if overlay == BlockOverlay::Qp {
+        return Some(if block.mode == Prediction::Pcm {
+            colors::text_muted()
+        } else {
+            qp_color(block.qp_y, depth)
+        });
+    }
+    Band::at(overlay, block.mode, block.motion).map(|band| band.swatch().1)
+}
+
 fn motion_delta(mv: MotionVector, scale: f32) -> Point<Pixels> {
     let offset = |n: i16| px(f32::from(n) * 0.25 * scale);
     point(offset(mv.dx), offset(mv.dy))
@@ -91,68 +211,76 @@ fn arrow(window: &mut Window, start: Point<Pixels>, delta: Point<Pixels>, color:
     }
     let end = start + delta;
     let head = length.min(6.) / length;
-    let mut path = PathBuilder::stroke(px(2.));
-    path.move_to(start);
-    path.line_to(end);
-    for sign in [-0.55, 0.55] {
-        path.move_to(end);
-        path.line_to(end - point(px((x + sign * y) * head), px((y - sign * x) * head)));
-    }
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
+    // In the reference map an L0/L1 arrow has the same hue as its cell.
+    for (width, ink) in [(4., colors::bg_canvas()), (2., color)] {
+        let mut path = PathBuilder::stroke(px(width));
+        path.move_to(start);
+        path.line_to(end);
+        for sign in [-0.55, 0.55] {
+            path.move_to(end);
+            path.line_to(end - point(px((x + sign * y) * head), px((y - sign * x) * head)));
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, ink);
+        }
     }
 }
 
 // Bound individual fills and outlines. Zoomed-out views use one cached
 // texture and still show the exact coding units under the probe.
-fn dense(area: BlockRect, details: BlockDetails) -> bool {
-    let min_unit = match details {
-        BlockDetails::Avc { .. } => 16,
-        BlockDetails::Hevc { .. } => 8,
-    };
-    u64::from(area.width) * u64::from(area.height) > 8_192 * min_unit * min_unit
+fn sample_step(overlay: BlockOverlay, details: BlockDetails) -> u32 {
+    match (overlay, details) {
+        (BlockOverlay::References | BlockOverlay::Prediction, _) => 4,
+        (_, BlockDetails::Avc { .. }) => 16,
+        (_, BlockDetails::Hevc { .. }) => 8,
+    }
 }
 
-fn overview_size(w: u32, h: u32, details: BlockDetails) -> (u32, u32) {
-    let step = if matches!(details, BlockDetails::Avc { .. }) {
-        16
-    } else {
-        8
-    };
+fn dense(area: BlockRect, step: u32) -> bool {
+    // Either viewport edge can cut through a cell in a cropped or panned image.
+    let count = |n: u32| u64::from(n.saturating_sub(1).div_ceil(step)) + 1;
+    count(area.width) * count(area.height) > 8_192
+}
+
+fn overview_size(w: u32, h: u32, step: u32) -> (u32, u32) {
     let step = step.max(w.max(h).div_ceil(640));
     (w.div_ceil(step), h.div_ceil(step))
 }
 
-pub(super) fn qp_overview(
+pub(super) fn overview(
     store: &EngineStore,
     video: &VideoViewport,
     frame: &DecodedVideoFrame,
 ) -> Option<Arc<RenderImage>> {
-    if video.blocks != BlockOverlay::Qp {
+    if matches!(video.blocks, BlockOverlay::Off | BlockOverlay::Grid) {
         return None;
     }
     let map = frame.blocks.as_ref()?;
-    let details = map.at(0, 0)?.details;
+    let step = sample_step(video.blocks, map.at(0, 0)?.details);
     let (w, h) = (frame.width, frame.height);
-    if !dense(video.visible_pixels()?, details) {
+    if !dense(video.visible_pixels()?, step) {
         return None;
     }
-    let (cols, rows) = overview_size(w, h, details);
-    store.active_qp_overview(|| {
+    let (cols, rows) = overview_size(w, h, step);
+    store.active_block_overview(video.blocks, || {
         // Sample the center of each tile in visible, cropped luma coordinates.
         let center = |i: u32, count: u32, extent: u32| {
             (u64::from(2 * i + 1) * u64::from(extent) / u64::from(2 * count)) as u32
         };
         RgbaImage::from_fn(cols, rows, |x, y| {
-            let Some(block) = map.at(center(x, cols, w), center(y, rows, h)) else {
+            let (x, y) = (center(x, cols, w), center(y, rows, h));
+            let color = if video.blocks == BlockOverlay::Qp {
+                map.at(x, y)
+                    .and_then(|b| block_color(video.blocks, b, frame.source_bit_depth))
+            } else {
+                map.prediction_at(x, y)
+                    .and_then(|c| Band::at(video.blocks, c.mode, c.motion))
+                    .map(|band| band.swatch().1)
+            };
+            let Some(color) = color else {
                 return Rgba([0; 4]);
             };
-            let color = if block.mode == Prediction::Pcm {
-                colors::text_muted()
-            } else {
-                qp_color(block.qp_y, frame.source_bit_depth)
-            }
-            .to_rgb();
+            let color = color.to_rgb();
             Rgba([
                 (color.b * 255.) as u8,
                 (color.g * 255.) as u8,
@@ -202,7 +330,8 @@ pub(super) fn paint(
         .and_then(|p| Some((map.at(p.0, p.1)?, image.pixel_center(p)?)));
     let clip = bounds.intersect(&image.bounds);
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-        let detail = if dense(area, first.details) {
+        let step = sample_step(video.blocks, first.details);
+        let detail = if dense(area, step) {
             if let Some(texture) = overview {
                 let _ = window.paint_image(
                     image.bounds,
@@ -218,7 +347,7 @@ pub(super) fn paint(
             Some(area)
         };
         if let Some(rect) = detail
-            && (video.blocks == BlockOverlay::Qp
+            && (video.blocks != BlockOverlay::Grid
                 || matches!(first.details, BlockDetails::Hevc { .. }))
         {
             // Adjacent CUs can have different heights. Advance to the nearest
@@ -230,26 +359,24 @@ pub(super) fn paint(
                 let mut next_y = rect.y + rect.height;
                 while x < rect.x + rect.width {
                     let Some(block) = map.at(x, y) else { return };
-                    let unit = block.unit;
-                    if y == rect.y || y == unit.y {
-                        let quad = image.block_bounds(unit);
-                        if video.blocks == BlockOverlay::Qp {
-                            // A given QP must have the same hue over every source color.
-                            let color = if block.mode == Prediction::Pcm {
-                                colors::text_muted()
-                            } else {
-                                qp_color(block.qp_y, depth)
-                            };
-                            window.paint_quad(fill(quad, color));
-                        }
-                        for (start, end) in cu_edges(block.grid, unit, quad) {
+                    // A single MB or CU can select several reference lists.
+                    // Keep the actual CU edges independent of the color grid.
+                    let tile = if step == 4 { block.cell } else { block.unit };
+                    if (y == rect.y || y == tile.y)
+                        && let Some(color) = block_color(video.blocks, block, depth)
+                    {
+                        window.paint_quad(fill(image.block_bounds(tile), color));
+                    }
+                    if (x == rect.x || x == block.unit.x) && (y == rect.y || y == block.unit.y) {
+                        let quad = image.block_bounds(block.unit);
+                        for (start, end) in cu_edges(block.grid, block.unit, quad) {
                             let path = edges.get_or_insert_with(|| PathBuilder::stroke(px(1.)));
                             path.move_to(start);
                             path.line_to(end);
                         }
                     }
-                    x = unit.x + unit.width;
-                    next_y = next_y.min(unit.y + unit.height);
+                    x = tile.x + tile.width;
+                    next_y = next_y.min(tile.y + tile.height);
                 }
                 y = next_y;
             }
@@ -279,7 +406,7 @@ pub(super) fn paint(
                 grid.line_to(point(clip.right(), edge));
             }
             if let Ok(path) = grid.build() {
-                let color = if video.blocks == BlockOverlay::Qp {
+                let color = if video.blocks != BlockOverlay::Grid {
                     colors::bg_canvas().opacity(0.55)
                 } else {
                     colors::config_cyan().opacity(0.9)
@@ -344,6 +471,16 @@ fn target(
         .into_any_element()
 }
 
+fn swatch(label: impl IntoElement, color: Hsla) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().size(px(9.)).rounded_sm().bg(color))
+        .child(label)
+}
+
 pub(super) fn readout(
     services: &AppServices,
     cx: &App,
@@ -369,12 +506,14 @@ pub(super) fn readout(
         let details = map.at(0, 0)?.details;
         let message = if video
             .visible_pixels()
-            .is_some_and(|area| dense(area, details))
+            .is_some_and(|area| dense(area, sample_step(video.blocks, details)))
         {
-            if video.blocks == BlockOverlay::Qp {
-                "Sampled overview · Hover for exact QP · Zoom in for individual blocks"
-            } else {
-                "Hover for block detail · Zoom in for the full map"
+            match video.blocks {
+                BlockOverlay::Grid => "Hover for block detail · Zoom in for the full map",
+                BlockOverlay::Qp => {
+                    "Sampled overview · Hover for exact QP · Zoom in for individual blocks"
+                }
+                _ => "Sampled overview · Hover for exact cells · Zoom in for the full map",
             }
         } else {
             "Hover to inspect a block · Lock a pixel to open its slice and references"
@@ -383,21 +522,12 @@ pub(super) fn readout(
             row = row.child("QP");
             let low = -6 * frame.source_bit_depth.saturating_sub(8).min(8) as i8;
             for qp in [low, 12, 24, 36, 51] {
-                row = row.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .size(px(9.))
-                                .rounded_sm()
-                                .bg(qp_color(qp, frame.source_bit_depth)),
-                        )
-                        .child(qp.to_string()),
-                );
+                row = row.child(swatch(qp.to_string(), qp_color(qp, frame.source_bit_depth)));
             }
+        }
+        for band in Band::legend(video.blocks) {
+            let (label, color) = band.swatch();
+            row = row.child(swatch(label, color));
         }
         return Some(
             row.text_color(colors::text_secondary())
@@ -409,7 +539,20 @@ pub(super) fn readout(
     let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return None;
     };
-    let probe = project_video_block(tab.session.picture_references(frame_id)?, block)?;
+    if let Some(band) = Band::at(video.blocks, block.mode, block.motion) {
+        let (label, color) = band.swatch();
+        row = row.child(swatch(label, color));
+    }
+    let Some(probe) = tab
+        .session
+        .picture_references(frame_id)
+        .and_then(|picture| project_video_block(picture, block))
+    else {
+        return Some(
+            row.child("Slice reference information unavailable")
+                .into_any_element(),
+        );
+    };
     let locked = video.locked.is_some();
     let tooltip = probe.tooltip;
     row = row
@@ -429,7 +572,12 @@ pub(super) fn readout(
             format!("Inspect this segment · Slice QP {}", block.slice_qp_y),
         ));
     for (list, motion) in probe.motion.into_iter().enumerate() {
-        let Some(motion) = motion else { continue };
+        let Some(motion) = motion else {
+            if let Some(mv) = block.motion[list] {
+                row = row.child(format!("L{list}[{}] · Unresolved frame", mv.ref_idx));
+            }
+            continue;
+        };
         row = row
             .child(
                 div()
@@ -510,40 +658,107 @@ mod tests {
             width: 3840,
             height: 2160,
         };
-        assert!(dense(
-            area,
-            BlockDetails::Avc {
-                cabac: true,
-                cbp: None,
-                transform_8x8: None,
-                sample: None,
-            }
-        ));
-        assert!(dense(
-            area,
-            BlockDetails::Hevc {
-                tile_id: 0,
-                intra_mode: None,
-                luma_cbf: None,
-                filters: Default::default(),
-            }
-        ));
+        let hevc = BlockDetails::Hevc {
+            tile_id: 0,
+            intra_mode: None,
+            luma_cbf: None,
+            filters: Default::default(),
+        };
         let avc = BlockDetails::Avc {
             cabac: true,
             cbp: None,
             transform_8x8: None,
             sample: None,
         };
-        assert_eq!(overview_size(3840, 2160, avc), (240, 135));
-        assert_eq!(overview_size(16384, 8192, avc), (631, 316));
-        assert!(!dense(
-            BlockRect {
-                width: 800,
-                height: 600,
-                ..area
-            },
-            avc
-        ));
+        let step = sample_step(BlockOverlay::Qp, avc);
+        assert!(dense(area, step));
+        assert!(dense(area, sample_step(BlockOverlay::Grid, hevc)));
+        assert_eq!(overview_size(3840, 2160, step), (240, 135));
+        assert_eq!(overview_size(16384, 8192, step), (631, 316));
+        let small = BlockRect {
+            width: 800,
+            height: 600,
+            ..area
+        };
+        assert!(!dense(small, step));
+        for mode in [BlockOverlay::References, BlockOverlay::Prediction] {
+            for details in [avc, hevc] {
+                let step = sample_step(mode, details);
+                assert_eq!(step, 4);
+                assert!(dense(small, step));
+                assert!(!dense(
+                    BlockRect {
+                        width: 320,
+                        height: 240,
+                        ..area
+                    },
+                    step
+                ));
+                assert_eq!(overview_size(3840, 2160, step), (640, 360));
+            }
+        }
+    }
+
+    #[test]
+    fn reference_colors_use_real_slots_even_at_zero_motion() {
+        let mv = Some(MotionVector {
+            dx: 0,
+            dy: 0,
+            ref_idx: 1,
+        });
+        let band = |mode, motion| Band::at(BlockOverlay::References, mode, motion).unwrap();
+        assert_eq!(band(Prediction::Inter, [mv, None]), Band::L0);
+        assert_eq!(band(Prediction::Inter, [None, mv]), Band::L1);
+        assert_eq!(band(Prediction::Skip, [mv, mv]), Band::Both);
+        assert_eq!(band(Prediction::Direct, [None, None]), Band::Unknown);
+        assert_eq!(band(Prediction::Intra, [None, None]), Band::NoRef);
+        assert_eq!(band(Prediction::Pcm, [None, None]), Band::NoRef);
+        assert_eq!(band(Prediction::Intra, [mv, None]), Band::Unknown);
+        for mode in [BlockOverlay::References, BlockOverlay::Prediction] {
+            for (i, band) in Band::legend(mode).iter().enumerate() {
+                for previous in &Band::legend(mode)[..i] {
+                    assert_ne!(band.swatch().1, previous.swatch().1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_probe_and_overview_agree_on_reference_and_prediction_colors() {
+        use analyzer_core::{AnalysisSession, ByteSource, FrameId, InputFormat};
+        use analyzer_decode::{HybridVideoDecoder, VideoDecoder};
+
+        for (input, format, expected) in [
+            (
+                include_bytes!("../../../../../decode/tests/avc_cabac.h264").as_slice(),
+                InputFormat::AnnexBH264,
+                Band::Both,
+            ),
+            (
+                include_bytes!("../../../../../decode/tests/translation.h265").as_slice(),
+                InputFormat::AnnexBHevc,
+                Band::L0,
+            ),
+        ] {
+            let source = ByteSource::from_bytes("fixture", input.into());
+            let session = AnalysisSession::from_source(source, format).unwrap();
+            let state = HybridVideoDecoder::new().decode_frame(&session, FrameId(4));
+            let frame = state.frame().unwrap();
+            let map = frame.blocks.as_ref().unwrap();
+            let cell = map.prediction_at(32, 32).unwrap();
+            let block = map.at(32, 32).unwrap();
+            for (overlay, band) in [
+                (BlockOverlay::References, expected),
+                (BlockOverlay::Prediction, Band::Mode(block.mode)),
+            ] {
+                let sampled = Band::at(overlay, cell.mode, cell.motion).unwrap();
+                assert_eq!(sampled, band);
+                assert_eq!(
+                    block_color(overlay, block, frame.source_bit_depth),
+                    Some(sampled.swatch().1)
+                );
+            }
+        }
     }
 
     #[test]
