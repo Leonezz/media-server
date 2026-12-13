@@ -132,7 +132,7 @@ impl AvcDecoderConfigurationRecord {
         pps: Option<&Pps>,
     ) -> H264CodecResult<Self> {
         let sps_ext_related = match profile {
-            100 | 110 | 122 | 144 => {
+            100 | 110 | 122 | 144 | 244 => {
                 let fields = sps
                     .and_then(|s| s.profile_idc_related.as_ref())
                     .ok_or_else(|| {
@@ -275,5 +275,20 @@ mod tests {
             .unwrap()
             .bit_depth_luma_minus8 = 256;
         assert!(AvcDecoderConfigurationRecord::try_from((&invalid, &pps)).is_err());
+    }
+
+    #[test]
+    fn round_trip_high444_predictive_avcc() {
+        let wire = Bytes::from_static(&[
+            0x01, 0xf4, 0x00, 0x0d, 0xff, 0xe1, 0x00, 0x1a, 0x67, 0xf4, 0x00, 0x0d, 0x91, 0x96,
+            0x81, 0x41, 0x9f, 0x8d, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
+            0x00, 0xf2, 0x3c, 0x50, 0xaa, 0x80, 0x01, 0x00, 0x05, 0x68, 0xce, 0x0f, 0x19, 0x20,
+            0xff, 0xf8, 0xf8, 0x00,
+        ]);
+        let decoded = AvcDecoderConfigurationRecord::decode_exact(wire.clone()).unwrap();
+        assert_eq!(decoded.avc_profile_indication, 244);
+        let ext = decoded.sps_ext_related.as_ref().unwrap();
+        assert_eq!(ext.chroma_format_idc, ChromaFormatIdc::Chroma444);
+        assert_eq!(decoded.encode_to_bytes().unwrap(), wire);
     }
 }
