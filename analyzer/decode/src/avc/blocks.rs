@@ -1,12 +1,16 @@
 //! Compact AVC macroblock data and motion at 4×4 sample resolution.
 //! Lookup maps visible coordinates back to the original cropped picture.
 
-use analyzer_core::model::{AvcLuma, AvcSample, BlockRect, MotionVector, Prediction};
+use analyzer_core::model::{
+    AvcLuma, AvcSample, BlockRect, MotionVector, Prediction, PredictionCell,
+};
 use h264r_common::{params::Pps, tables::scan::chroma_qp};
 use h264r_decoder::{
     mb::PictureState,
     slice::{SliceHeader, SliceType},
 };
+
+use crate::blocks::{motion_vectors, visible_square};
 
 /// One 16×16 macroblock and the motion sampled at the queried 4×4 location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,16 +202,34 @@ impl AvcBlockMap {
         })
     }
 
-    pub fn at(&self, x: u32, y: u32) -> Option<AvcBlock> {
+    // Return the macroblock and 4×4 indices too, for the full probe.
+    fn lookup(&self, x: u32, y: u32) -> Option<(PredictionCell, usize, usize)> {
         if x >= self.crop.width || y >= self.crop.height {
             return None;
         }
         let (x, y) = (x + self.crop.x, y + self.crop.y);
         let address = (y / 16) as usize * self.stride + (x / 16) as usize;
-        let mb = &self.mbs[address];
-        let visible = |size| crate::blocks::visible_square(self.crop, x, y, size);
         let i = (y / 4) as usize * self.stride * 4 + (x / 4) as usize;
-        let motion = self.motion.get(i);
+        let prediction = PredictionCell {
+            cell: visible_square(self.crop, x, y, 4),
+            slice_index: 0,
+            mode: self.mbs[address].mode,
+            motion: self
+                .motion
+                .get(i)
+                .map_or([None; 2], |m| motion_vectors(m.indices, m.vectors)),
+        };
+        Some((prediction, address, i))
+    }
+
+    pub(crate) fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
+        Some(self.lookup(x, y)?.0)
+    }
+
+    pub fn at(&self, x: u32, y: u32) -> Option<AvcBlock> {
+        let (prediction, address, i) = self.lookup(x, y)?;
+        let (x, y) = (x + self.crop.x, y + self.crop.y);
+        let mb = &self.mbs[address];
         let sample = (!matches!(mb.mode, Prediction::Pcm | Prediction::Skip)).then(|| {
             let c = (y / 8) as usize * self.stride * 2 + (x / 8) as usize;
             AvcSample {
@@ -223,8 +245,8 @@ impl AvcBlockMap {
             }
         });
         Some(AvcBlock {
-            rect: visible(16),
-            cell: visible(4),
+            rect: visible_square(self.crop, x, y, 16),
+            cell: prediction.cell,
             sample,
             address: address as u32,
             qp_y: mb.qp_y,
@@ -233,12 +255,7 @@ impl AvcBlockMap {
             cabac: self.cabac,
             cbp: mb.cbp,
             transform_8x8: mb.transform_8x8,
-            motion: std::array::from_fn(|list| {
-                let m = motion?;
-                let ref_idx = u8::try_from(m.indices[list]).ok()?;
-                let [dx, dy] = m.vectors[list];
-                Some(MotionVector { dx, dy, ref_idx })
-            }),
+            motion: prediction.motion,
         })
     }
 }
@@ -301,6 +318,7 @@ mod tests {
             sample(11, 11).luma,
             Some(AvcLuma::FourByFour { nonzero: 15 })
         );
+        crate::VideoBlockMap::Avc(map).assert_prediction_grid(12, 12);
     }
 
     #[test]

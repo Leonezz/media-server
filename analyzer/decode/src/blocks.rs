@@ -1,9 +1,23 @@
-//! A common probe over backend-specific maps. Keep the backing arrays in their
-//! native layouts and project only the block requested by the viewport.
+//! Common probes over backend-specific maps. Reference scans read prediction
+//! cells directly and leave coefficient and filter details to the viewport.
 
-use crate::{AvcBlockMap, BlockRect, HevcBlockMap};
+use analyzer_core::model::PredictionCell;
+
+use crate::{AvcBlockMap, BlockRect, HevcBlockMap, MotionVector};
 
 pub use analyzer_core::model::{BlockDetails, VideoBlock};
+
+/// Both backends keep signed list indices with -1 denoting an unused list.
+pub(crate) fn motion_vectors(
+    indices: [i8; 2],
+    vectors: [[i16; 2]; 2],
+) -> [Option<MotionVector>; 2] {
+    std::array::from_fn(|i| {
+        let ref_idx = u8::try_from(indices[i]).ok()?;
+        let [dx, dy] = vectors[i];
+        Some(MotionVector { dx, dy, ref_idx })
+    })
+}
 
 /// Clip the square containing a coded pixel to the displayed viewport. The
 /// sample grid stays aligned to the coded origin even with a left/top crop.
@@ -27,6 +41,14 @@ pub enum VideoBlockMap {
 }
 
 impl VideoBlockMap {
+    /// Lightweight lookup in visible luma coordinates, on the same grid as `at`.
+    pub fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
+        match self {
+            Self::Avc(map) => map.prediction_at(x, y),
+            Self::Hevc(map) => map.prediction_at(x, y),
+        }
+    }
+
     pub fn at(&self, x: u32, y: u32) -> Option<VideoBlock> {
         Some(match self {
             Self::Avc(map) => {
@@ -74,5 +96,26 @@ impl VideoBlockMap {
                 }
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_prediction_grid(&self, width: u32, height: u32) {
+        for y in 0..height {
+            for x in 0..width {
+                let block = self.at(x, y).unwrap();
+                assert_eq!(
+                    self.prediction_at(x, y),
+                    Some(PredictionCell {
+                        cell: block.cell,
+                        slice_index: block.slice_index,
+                        mode: block.mode,
+                        motion: block.motion,
+                    }),
+                    "prediction at ({x}, {y})"
+                );
+            }
+        }
+        assert_eq!(self.prediction_at(width, 0), None);
+        assert_eq!(self.prediction_at(0, height), None);
     }
 }

@@ -1,7 +1,7 @@
 //! One hop in decoding order. The left lane is slot-accurate, including
 //! repeats and holes. The right lane lists each dependent picture once.
 
-use analyzer_app::{AppCommand, ReferenceGraph, SessionState};
+use analyzer_app::{AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceUsage, SessionState};
 use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, ParentElement, PathBuilder,
@@ -32,10 +32,74 @@ fn detail(graph: &ReferenceGraph<'_>) -> String {
         text.push('\n');
         text.push_str(&rps);
     }
-    text.push_str(
-        "\nL0 and L1 are candidate lists. When Blocks is available, lock a pixel in the preview to see its actual references.",
-    );
+    text.push_str("\nL0 and L1 list candidates. Percentages show the visible area of this slice using each slot.\nBoth lists can cover the same area. Lock a pixel in Blocks to inspect its references.");
     text
+}
+
+/// Preserve the difference between no use, a small measured area, and no data.
+fn percent(area: ReferenceCoverage) -> String {
+    if area.used == 0 {
+        return "0%".into();
+    }
+    if area.used == area.total {
+        return "100%".into();
+    }
+    let pct = 100. * area.used as f64 / area.total as f64;
+    if pct < 0.1 {
+        "<0.1%".into()
+    } else if pct > 99.9 {
+        ">99.9%".into()
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+struct SlotReadout {
+    label: String,
+    hint: String,
+    used: bool,
+}
+
+fn slot_readout(
+    tab: &SessionState,
+    usage: Option<&ReferenceUsage>,
+    slice: usize,
+    list: usize,
+    index: usize,
+    id: FrameId,
+) -> SlotReadout {
+    let mut hint = format!("L{list}[{index}] · {}", location(tab, id));
+    let Some(coverage) = usage.and_then(|u| u.slot(slice, list, index)) else {
+        hint.push_str("\nCandidate · No verified coverage for this slice.");
+        return SlotReadout {
+            label: format!("#{} · Unknown", id.0),
+            hint,
+            used: false,
+        };
+    };
+    let label = format!("#{} · {}", id.0, percent(coverage));
+    let status = if coverage.used == 0 {
+        "Unused in this slot"
+    } else {
+        "Used"
+    };
+    hint.push_str(&format!(
+        "\n{status} · {} / {} visible luma samples in this slice",
+        coverage.used, coverage.total
+    ));
+    if let Some(frame) = usage.and_then(|u| u.target(id)) {
+        hint.push_str(&format!(
+            "\nWhole picture · {} ({} / {} samples across all slots, counted once)",
+            percent(frame),
+            frame.used,
+            frame.total
+        ));
+    }
+    SlotReadout {
+        label,
+        hint,
+        used: coverage.used > 0,
+    }
 }
 
 fn location(tab: &SessionState, id: FrameId) -> String {
@@ -109,6 +173,7 @@ pub(super) fn render_strip(
     services: &AppServices,
     tab: &SessionState,
     graph: &ReferenceGraph<'_>,
+    usage: Option<&ReferenceUsage>,
 ) -> AnyElement {
     let viewport = services.viewport.clone();
     let view = initial_view(tab, graph);
@@ -152,8 +217,8 @@ pub(super) fn render_strip(
                     .child(format!("L{list}")),
             );
             for (index, id) in slots.iter().enumerate() {
-                let slot = format!("L{list}[{index}]");
                 strip = if let Some(id) = id {
+                    let readout = slot_readout(tab, usage, i, list, index, *id);
                     strip.child(jump(
                         services,
                         Button::new((
@@ -167,12 +232,12 @@ pub(super) fn render_strip(
                         .xsmall()
                         .outline()
                         .flex_none()
-                        .label(format!("#{}", id.0))
-                        .tooltip(format!("{slot} · {}", location(tab, *id))),
+                        .label(readout.label)
+                        .tooltip(readout.hint),
                         EntityAnchor::Frame(*id),
                     ))
                 } else {
-                    strip.child(missing(graph, slot, true))
+                    strip.child(missing(graph, format!("L{list}[{index}]"), true))
                 };
             }
         }
@@ -191,7 +256,9 @@ pub(super) fn render_strip(
                 .xsmall()
                 .outline()
                 .flex_none()
-                .tooltip("Explore this slice’s candidates and the frames listing this picture")
+                .tooltip(
+                    "Inspect slice coverage and the frames listing this picture as a candidate",
+                )
                 .on_click(move |_, _, cx| {
                     viewport.update(cx, |vp, cx| {
                         vp.video.reference_graph = Some(view);
@@ -202,39 +269,54 @@ pub(super) fn render_strip(
         .into_any_element()
 }
 
-// Layout centers each stack on the same axis. Keep one branch per visible
-// slot so two slots pointing to the same frame remain distinguishable.
-fn branches(count: usize, outgoing: bool) -> impl IntoElement {
+// Arrows point to the reference. Separate the endpoints on the center
+// node so overlapping lines cannot make an unused slot look confirmed.
+fn branches(confirmed: Vec<bool>, right_lane: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            if count == 0 {
-                return;
-            }
             let w = f32::from(bounds.size.width);
             let mid = f32::from(bounds.size.height) / 2.;
             let at = |x, y| bounds.origin + point(px(x), px(y));
-            let mut path = PathBuilder::stroke(px(1.25));
-            for i in 0..count {
-                let y = mid + (i as f32 - (count - 1) as f32 / 2.) * (ROW + GAP);
-                let (left, right) = if outgoing { (mid, y) } else { (y, mid) };
-                path.move_to(at(0., left));
-                path.line_to(at(w * 0.5, left));
-                path.line_to(at(w * 0.5, right));
-                path.line_to(at(w - 1., right));
-                path.move_to(at(w - 6., right - 4.));
-                path.line_to(at(w - 1., right));
-                path.line_to(at(w - 6., right + 4.));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(
-                    path,
-                    if outgoing {
-                        colors::accent_blue()
-                    } else {
-                        colors::config_cyan()
-                    },
-                );
+            for (i, &used) in confirmed.iter().enumerate() {
+                let row = i as f32 - (confirmed.len() - 1) as f32 / 2.;
+                let outer = mid + row * (ROW + GAP);
+                let inner = mid + row * 12.;
+                let (from, to) = if right_lane {
+                    (outer, inner)
+                } else {
+                    (inner, outer)
+                };
+                let mut path = PathBuilder::stroke(px(1.5));
+                if used {
+                    path.move_to(at(w, from));
+                    path.line_to(at(7., to));
+                } else {
+                    let length = (w - 7.).hypot(to - from);
+                    let along =
+                        |d: f32| at(w - (w - 7.) * d / length, from + (to - from) * d / length);
+                    let mut d = 0.;
+                    while d < length {
+                        path.move_to(along(d));
+                        path.line_to(along((d + 4.).min(length)));
+                        d += 7.;
+                    }
+                }
+                path.move_to(at(7., to));
+                path.line_to(at(1., to));
+                path.move_to(at(6., to - 4.));
+                path.line_to(at(1., to));
+                path.line_to(at(6., to + 4.));
+                if let Ok(path) = path.build() {
+                    window.paint_path(
+                        path,
+                        if used {
+                            colors::config_cyan()
+                        } else {
+                            colors::text_secondary()
+                        },
+                    );
+                }
             }
         },
     )
@@ -254,7 +336,11 @@ fn lane_header(
     lane: usize,
     count: usize,
 ) -> impl IntoElement {
-    let label = if lane == 0 { "Candidates" } else { "Listed by" };
+    let label = if lane == 0 {
+        "Slice coverage"
+    } else {
+        "Listed by"
+    };
     let range = page_range(view.pages[lane], count);
     let step = |next: bool| {
         let viewport = services.viewport.clone();
@@ -326,6 +412,7 @@ pub(super) fn render_graph(
     services: &AppServices,
     tab: &SessionState,
     graph: &ReferenceGraph<'_>,
+    usage: Option<&ReferenceUsage>,
     mut view: ReferenceViewport,
     contributions: Vec<StageSlotContribution>,
 ) -> AnyElement {
@@ -338,7 +425,8 @@ pub(super) fn render_graph(
     let slots = slice.map_or(0, |s| s.lists[0].len() + s.lists[1].len());
     let range = page_range(view.pages[0], slots);
     let mut left = Vec::new();
-    if let Some(slice) = slice {
+    let mut confirmed = Vec::with_capacity(range.len());
+    if let (Some(slice_index), Some(slice)) = (graph.slice_index, slice) {
         for i in range {
             let list = usize::from(i >= slice.lists[0].len());
             let index = if list == 0 {
@@ -348,16 +436,19 @@ pub(super) fn render_graph(
             };
             let slot = format!("L{list}[{index}]");
             let Some(id) = slice.lists[list][index] else {
+                confirmed.push(false);
                 left.push(missing(graph, slot, false));
                 continue;
             };
+            let readout = slot_readout(tab, usage, slice_index, list, index, id);
+            confirmed.push(readout.used);
             let btn = Button::new(("graph-slot", i))
-                .label(format!("{slot}   #{}", id.0))
+                .label(format!("{slot}   {}", readout.label))
                 .small()
                 .outline()
                 .w_full()
                 .h(px(ROW))
-                .tooltip(location(tab, id));
+                .tooltip(readout.hint);
             left.push(jump(services, btn, EntityAnchor::Frame(id)).into_any_element());
         }
     }
@@ -405,7 +496,6 @@ pub(super) fn render_graph(
         .child(format!("POC {}", graph.picture.poc))
         .when_some(slice, |el, s| el.child(format!("{:?} slice", s.slice_type)))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx));
-    let incoming = left.len();
     let heading = div()
         .w_full()
         .flex()
@@ -432,14 +522,14 @@ pub(super) fn render_graph(
                 "No active references"
             },
         ))
-        .child(branches(incoming, false))
+        .child(branches(confirmed, false))
         .child(center)
-        .child(branches(right.len(), true))
+        .child(branches(vec![false; right.len()], true))
         .child(lane(right, "No later frame lists this picture"));
     let note = if graph.picture.skipped_rasl() {
         "RASL skipped at random access. Earlier candidates can be outside the capture."
     } else {
-        "Arrows show candidate references from slice headers. Select a frame to follow the link."
+        "Solid arrows show verified use. Dashed arrows show candidate links. Hover a slot for whole-picture coverage."
     };
     let body = div()
         .id("reference-diagram")
@@ -448,7 +538,7 @@ pub(super) fn render_graph(
         .child(
             div()
                 .w_full()
-                .min_w(px(548.))
+                .min_w(px(640.))
                 .p_3()
                 .flex()
                 .flex_col()
@@ -456,7 +546,10 @@ pub(super) fn render_graph(
                 .text_xs()
                 .child(heading)
                 .child(lines)
-                .child(div().text_color(colors::text_secondary()).child(note)),
+                .child(div().text_color(colors::text_secondary()).child(note))
+                .child(div().text_color(colors::text_secondary()).child(
+                    "Slice coverage can overlap across L0 and L1. Select a picture under Listed by to check its use."
+                )),
         );
     let mut shell = StageShell::new(body)
         .header_left(
@@ -518,6 +611,35 @@ pub(super) fn render_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_frame_without_verified_coverage_stays_unknown() {
+        use analyzer_app::SessionId;
+        use analyzer_core::{AnalysisSession, demo};
+
+        let session =
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session);
+        let slot = slot_readout(&tab, None, 1, 0, 2, FrameId(3));
+        assert!(!slot.used);
+        assert_eq!(slot.label, "#3 · Unknown");
+        assert!(slot.hint.contains("L0[2]"));
+    }
+
+    #[test]
+    fn rounded_coverage_reserves_zero_and_full_for_exact_counts() {
+        let label = |used| {
+            percent(ReferenceCoverage {
+                used,
+                total: 10_000,
+            })
+        };
+        assert_eq!(label(0), "0%");
+        assert_eq!(label(1), "<0.1%");
+        assert_eq!(label(3250), "32.5%");
+        assert_eq!(label(9999), ">99.9%");
+        assert_eq!(label(10_000), "100%");
+    }
 
     #[test]
     fn graph_pages_cover_each_slot_once_and_clamp_after_replay() {

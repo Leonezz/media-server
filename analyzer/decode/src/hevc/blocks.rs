@@ -2,7 +2,7 @@
 //! reference picture handles or decoder scratch buffers escape into this map.
 
 use analyzer_core::model::{
-    BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, Prediction,
+    BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, Prediction, PredictionCell,
 };
 use rusty_h265::{
     decoder::{CurrentPicture, RefLists},
@@ -10,6 +10,8 @@ use rusty_h265::{
     pic::{Cell as DecodedCell, Motion, PRED_INTER, PRED_INTRA, PRED_SKIP, SaoParams},
     ps::Sps,
 };
+
+use crate::blocks::{motion_vectors, visible_square};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HevcBlock {
@@ -233,9 +235,7 @@ impl HevcBlockMap {
         self.crop.height
     }
 
-    /// Look up a displayed pixel on the original coded grid. Both grids start
-    /// at the coded origin, even when cropping cuts through a coding unit.
-    pub fn at(&self, x: u32, y: u32) -> Option<HevcBlock> {
+    fn lookup(&self, x: u32, y: u32) -> Option<(PredictionCell, u32, &Cell)> {
         if x >= self.width() || y >= self.height() {
             return None;
         }
@@ -243,29 +243,43 @@ impl HevcBlockMap {
         let y = y + self.crop.y;
         let address = (y / self.ctu_size) * self.ctu_stride + x / self.ctu_size;
         let ctu = &self.ctus[address as usize];
-        let cell = self.cells[((y / 4) * self.cell_stride + x / 4) as usize];
-        let visible = |size| crate::blocks::visible_square(self.crop, x, y, size);
+        let cell = &self.cells[((y / 4) * self.cell_stride + x / 4) as usize];
+        let prediction = PredictionCell {
+            cell: visible_square(self.crop, x, y, 4),
+            slice_index: usize::from(ctu.slice_index),
+            mode: cell.mode,
+            motion: motion_vectors(cell.ref_idx, cell.mv),
+        };
+        Some((prediction, address, cell))
+    }
+
+    pub(crate) fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
+        Some(self.lookup(x, y)?.0)
+    }
+
+    /// Look up a displayed pixel on the original coded grid. Both grids start
+    /// at the coded origin, even when cropping cuts through a coding unit.
+    pub fn at(&self, x: u32, y: u32) -> Option<HevcBlock> {
+        let (prediction, address, cell) = self.lookup(x, y)?;
+        let ctu = &self.ctus[address as usize];
+        let visible = |size| visible_square(self.crop, x + self.crop.x, y + self.crop.y, size);
         let cu_size = u32::from(cell.cu_size);
         Some(HevcBlock {
             ctu: visible(self.ctu_size),
             cu: visible(cu_size),
-            cell: visible(4),
+            cell: prediction.cell,
             ctu_size: self.ctu_size,
             cu_size,
             ctu_address: address,
             tile_id: ctu.tile_id,
-            slice_index: usize::from(ctu.slice_index),
+            slice_index: prediction.slice_index,
             qp_y: cell.qp_y,
             slice_qp_y: ctu.slice_qp_y,
             mode: cell.mode,
             intra_mode: cell.luma.intra_mode(cell.mode),
             luma_cbf: cell.luma.cbf(),
             filters: cell.filters.resolve(ctu),
-            motion: std::array::from_fn(|i| {
-                let ref_idx = u8::try_from(cell.ref_idx[i]).ok()?;
-                let [dx, dy] = cell.mv[i];
-                Some(MotionVector { dx, dy, ref_idx })
-            }),
+            motion: prediction.motion,
         })
     }
 }
@@ -385,6 +399,7 @@ mod tests {
         assert_eq!((last.cell.width, last.cell.height), (2, 2));
         assert!(map.at(60, 0).is_none());
         assert!(map.at(0, 28).is_none());
+        crate::VideoBlockMap::Hevc(map).assert_prediction_grid(60, 28);
     }
 
     #[test]

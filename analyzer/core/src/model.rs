@@ -39,6 +39,17 @@ pub struct MotionVector {
     pub ref_idx: u8,
 }
 
+/// Prediction at one location on the coded 4×4 luma grid. The rectangle
+/// covers only visible samples, including partial cells along cropped edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PredictionCell {
+    pub cell: BlockRect,
+    pub slice_index: usize,
+    pub mode: Prediction,
+    /// An unused list has no vector. A zero displacement still uses a reference.
+    pub motion: [Option<MotionVector>; 2],
+}
+
 /// Luma information with the granularity retained by the AVC entropy decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvcLuma {

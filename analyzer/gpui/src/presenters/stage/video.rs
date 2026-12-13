@@ -102,15 +102,12 @@ fn render_video_stage(
     cx: &App,
 ) -> AnyElement {
     let vp = services.viewport.read(cx);
-    let active_channel = services.engine.read(cx).active_channel_view();
+    let store = services.engine.read(cx);
+    let active_channel = store.active_channel_view();
     let show_hist = vp.show_histogram;
     let zoom = vp.video.zoom;
 
-    let decoded = services
-        .engine
-        .read(cx)
-        .active_decode_state()
-        .and_then(DecodeState::frame);
+    let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let dim_str = decoded
         .map(|f| (f.width, f.height))
         .or(meta.dimensions)
@@ -131,19 +128,19 @@ fn render_video_stage(
     let vp_reset = services.viewport.clone();
     let vp_actual = services.viewport.clone();
 
-    let StageDataKind::Video { frame_id, .. } = services.engine.read(cx).active_tab().stage_data
-    else {
+    let tab = store.active_tab();
+    let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return div().into_any_element();
     };
-    let tab = services.engine.read(cx).active_tab();
     let graph = project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack);
+    let usage = store.active_reference_usage();
     if let Some(graph) = &graph
         && let Some(view) = vp
             .video
             .reference_graph
             .filter(|view| view.source == tab.session.source_id)
     {
-        return references::render_graph(services, tab, graph, view, contributions);
+        return references::render_graph(services, tab, graph, usage, view, contributions);
     }
     let (track_id, nalu_chips) = {
         let track_id = tab.session.frame(frame_id).map(|f| f.track_id);
@@ -215,7 +212,7 @@ fn render_video_stage(
         );
     }
     if let Some(graph) = &graph {
-        body = body.child(references::render_strip(services, tab, graph));
+        body = body.child(references::render_strip(services, tab, graph, usage));
     } else if let Some(reason) = tab.session.reference_error(frame_id) {
         let label = format!("References unavailable · {reason}");
         body = body.child(

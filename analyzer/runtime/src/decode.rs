@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use analyzer_app::{DecodeGen, DecodeSummary, SessionId};
+use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
 use analyzer_decode::{
     AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder, SessionAudioDecoder,
@@ -39,6 +39,8 @@ pub struct DecodedPicture {
     decoded_for: DecodeKey,
     pub state: Arc<DecodeState>,
     pub histogram: Option<Arc<YuvHistogram>>,
+    /// Shared with the decoded planes across channel changes and verified appends.
+    pub reference_usage: Option<Arc<ReferenceUsage>>,
 }
 
 pub struct RenderedPicture {
@@ -135,6 +137,26 @@ impl DecodeJob {
                 if cancelled() {
                     return None;
                 }
+                // A best-effort preview can still have pixels. Only a verified map
+                // can distinguish an unused candidate from missing observations.
+                let reference_usage = if let DecodeState::Ready(frame) = &state
+                    && let Some(map) = &frame.blocks
+                    && let Some(picture) = session.picture_references(key.frame_id)
+                {
+                    ReferenceUsage::analyze(
+                        picture,
+                        frame.width,
+                        frame.height,
+                        |x, y| map.prediction_at(x, y),
+                        cancelled,
+                    )
+                    .map(Arc::new)
+                } else {
+                    None
+                };
+                if cancelled() {
+                    return None;
+                }
                 let histogram = state.frame().map(|frame| Arc::new(frame.yuv_histogram()));
                 DecodedPicture {
                     source: session.source_id,
@@ -142,6 +164,7 @@ impl DecodeJob {
                     decoded_for: key,
                     state: Arc::new(state),
                     histogram,
+                    reference_usage,
                 }
             };
             if cancelled() {
@@ -411,6 +434,62 @@ mod tests {
         }
     }
 
+    fn render_annex_b(bytes: &'static [u8], format: InputFormat, picture: usize) -> DecodedPicture {
+        let source = ByteSource::from_bytes("test", bytes.into());
+        let session = AnalysisSession::from_source(source, format).unwrap();
+        let frame_id = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .nth(picture)
+            .unwrap()
+            .id;
+        let key = DecodeKey {
+            session_id: SessionId(1),
+            frame_id,
+            decode_gen: DecodeGen(1),
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        let mut queue = DecodeQueue::default();
+        queue.enqueue(key, Arc::new(session), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        finish_video(&mut queue, done).picture
+    }
+
+    #[test]
+    fn hevc_skip_uses_the_second_slot_across_the_entire_picture() {
+        let bytes = include_bytes!("../../decode/tests/translation.h265");
+        let picture = render_annex_b(bytes, InputFormat::AnnexBHevc, 2);
+        let usage = picture.reference_usage.unwrap();
+        for (slot, id, used) in [(0, FrameId(4), 0), (1, FrameId(3), 64 * 64)] {
+            let coverage = usage.slot(0, 0, slot).unwrap();
+            assert_eq!((coverage.used, coverage.total), (used, 64 * 64));
+            let target = usage.target(id).unwrap();
+            assert_eq!((target.used, target.total), (used, 64 * 64));
+        }
+    }
+
+    #[test]
+    fn avc_coverage_distinguishes_unused_bipredicted_and_unavailable() {
+        let bytes = include_bytes!("../../decode/tests/avc_cabac.h264");
+        let p = render_annex_b(bytes, InputFormat::AnnexBH264, 1);
+        let coverage = p.reference_usage.unwrap().slot(0, 0, 0).unwrap();
+        assert_eq!((coverage.used, coverage.total), (0, 62 * 46));
+
+        // B-skip uses both lists, even with zero displacement. Ignore coded padding.
+        let b = render_annex_b(bytes, InputFormat::AnnexBH264, 2);
+        let usage = b.reference_usage.unwrap();
+        for list in 0..2 {
+            let coverage = usage.slot(0, list, 0).unwrap();
+            assert_eq!((coverage.used, coverage.total), (62 * 46, 62 * 46));
+        }
+
+        let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");
+        let multi = render_annex_b(bytes, InputFormat::AnnexBH264, 2);
+        assert!(matches!(&*multi.state, DecodeState::Ready(frame) if frame.blocks.is_none()));
+        assert!(multi.reference_usage.is_none());
+    }
+
     #[test]
     fn cached_hevc_planes_follow_stable_appends_but_not_late_damage_replay() {
         let stream = include_bytes!("../../decode/tests/open_gop.h265");
@@ -434,12 +513,23 @@ mod tests {
         let mut picture = render(snapshot, ChannelView::Rgb, None).picture;
         assert!(matches!(&*picture.state, DecodeState::Ready(_)));
         let original = picture.state.clone();
+        let usage = picture.reference_usage.clone().unwrap();
+        for (index, height) in [32, 30].into_iter().enumerate() {
+            let coverage = usage.slot(index, 0, 0).unwrap();
+            assert_eq!((coverage.used, coverage.total), (94 * height, 94 * height));
+        }
+        let target = usage.target(FrameId(3)).unwrap();
+        assert_eq!((target.used, target.total), (94 * 62, 94 * 62));
         for view in [ChannelView::LumaY, ChannelView::ChromaV] {
             // The decoder may not be polled at every publication.
             builder.snapshot_appended(source.clone(), &mut draft);
             let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
             picture = render(snapshot, view, Some(picture)).picture;
             assert!(Arc::ptr_eq(&original, &picture.state));
+            assert!(Arc::ptr_eq(
+                &usage,
+                picture.reference_usage.as_ref().unwrap()
+            ));
         }
 
         // A late report damages the IDR referenced by the selected delta picture.
@@ -454,6 +544,7 @@ mod tests {
         assert!(damaged.summary().corrupted);
         assert!(damaged.bgra.is_none());
         assert!(damaged.picture.histogram.is_none());
+        assert!(damaged.picture.reference_usage.is_none());
     }
 
     #[test]

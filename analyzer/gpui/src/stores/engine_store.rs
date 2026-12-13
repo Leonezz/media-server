@@ -10,8 +10,8 @@ use std::{
 };
 
 use analyzer_app::{
-    AppCommand, AppEffect, AppEvent, FrontendCapabilities, ScrollRequest, SessionId, SessionState,
-    StageDataKind, TaskId, WorkspaceEngine,
+    AppCommand, AppEffect, AppEvent, FrontendCapabilities, ReferenceUsage, ScrollRequest,
+    SessionId, SessionState, StageDataKind, TaskId, WorkspaceEngine,
 };
 use analyzer_core::{AnalysisSession, FrameId, InputFormat};
 use analyzer_decode::{AudioAnalysis, ChannelView, DecodeState, YuvHistogram};
@@ -122,6 +122,13 @@ impl EngineStore {
         self.frame_for(self.active_tab())?
             .picture
             .histogram
+            .as_deref()
+    }
+
+    pub fn active_reference_usage(&self) -> Option<&ReferenceUsage> {
+        self.frame_for(self.active_tab())?
+            .picture
+            .reference_usage
             .as_deref()
     }
 
