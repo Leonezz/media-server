@@ -14,6 +14,7 @@ use super::{Value, amf0_marker, amf3};
 #[derive(Debug, Default)]
 pub struct Amf0DecodeContext {
     objects: Vec<Value>,
+    pub(crate) budget: crate::ExpansionBudget,
     depth: usize,
     inspected_values: usize,
 }
@@ -105,7 +106,7 @@ where
     let result = f(cursor, ctx);
     ctx.depth -= 1;
     let result = result?;
-    ctx.objects[len] = result.clone();
+    ctx.objects[len] = ctx.budget.copy(&result, ctx.depth)?;
     Ok(result)
 }
 
@@ -126,6 +127,7 @@ impl WireInspectWith<&mut Amf0DecodeContext> for Value {
             }
         }
         let f = &Self::F;
+        ctx.budget.charge(1, 0)?;
         let marker = cursor.u8(f.marker)?;
         cursor.annotate_field(f.marker, || {
             (
@@ -161,7 +163,7 @@ impl WireInspectWith<&mut Amf0DecodeContext> for Value {
                     .ok_or(AmfError::OutOfRangeReference { index })
                     .and_then(|v| match *v {
                         Value::Null => Err(AmfError::CircularReference { index }),
-                        _ => Ok(v.clone()),
+                        _ => ctx.budget.copy(v, ctx.depth),
                     })
             }
             amf0_marker::ECMA_ARRAY => read_and_record_referenceable(cursor, ctx, |r, c| {
@@ -217,9 +219,14 @@ impl WireInspectWith<&mut Amf0DecodeContext> for Value {
                     entries,
                 })
             }),
-            amf0_marker::AVMPLUS_OBJECT => Ok(Value::AVMPlus(
-                cursor.scope(f.avmplus, amf3::Value::decode_wire)?,
-            )),
+            amf0_marker::AVMPLUS_OBJECT => {
+                let mut nested = amf3::Amf3DecodeContext::default();
+                std::mem::swap(&mut nested.budget, &mut ctx.budget);
+                let value =
+                    cursor.scope(f.avmplus, |c| amf3::Value::decode_wire_with(c, &mut nested));
+                ctx.budget = nested.budget;
+                value.map(Value::AVMPlus)
+            }
             _ => Err(AmfError::Unknown { marker }),
         }
     }
@@ -616,4 +623,16 @@ mod tests {
             })
         );
     }
+}
+
+#[test]
+fn references_charge_descendants_before_copying() {
+    let mut ctx = Amf0DecodeContext::default();
+    ctx.objects.push(Value::StrictArray(vec![Value::Null]));
+    ctx.budget.charge(262_142, 0).unwrap();
+    let mut reader = ByteReader::new(&[amf0_marker::REFERENCE, 0, 0][..]);
+    assert!(matches!(
+        Value::decode_with(&mut reader, &mut ctx),
+        Err(AmfError::ExpansionLimit)
+    ));
 }

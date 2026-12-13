@@ -1,4 +1,3 @@
-use num::ToPrimitive;
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
     BitRead, ByteCursor, ByteReader, MsbBitReader, StructSchema, WireDecodeWith, WireInspectWith,
@@ -17,32 +16,28 @@ impl WireInspectWith<&RtpMpeg4Fmtp> for AuxiliaryData {
         param: &RtpMpeg4Fmtp,
     ) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let auxiliary_data_size_length = param.auxiliary_data_size_length.unwrap_or(0);
+        let auxiliary_data_size_length = param.auxiliary_width()?;
         if auxiliary_data_size_length == 0 {
             return Err(RtpMpeg4Error::AuxiliaryDataEmpty);
         }
 
-        let len_bits = auxiliary_data_size_length
-            .to_usize()
-            .expect("integer overflow usize");
+        let len_bits = auxiliary_data_size_length as usize;
         let init_bytes_len = len_bits.div_ceil(8);
         let first_part = cursor.bytes(f.auxiliary_data_size, init_bytes_len)?;
         let auxiliary_data_size = {
             let mut br = MsbBitReader::new(&first_part);
-            br.read_bits(len_bits.to_u32().expect("integer overflow u32"))?
+            br.read_bits(auxiliary_data_size_length)?
         };
 
-        let total_bits = len_bits
-            + auxiliary_data_size
-                .to_usize()
-                .expect("integer overflow usize");
+        let total_bits = usize::try_from(auxiliary_data_size)
+            .ok()
+            .and_then(|size| size.checked_add(len_bits))
+            .ok_or_else(|| RtpMpeg4Error::SyntaxError("auxiliary data length overflow".into()))?;
         let total_bytes_len = total_bits.div_ceil(8);
+        let rest = cursor.bytes(f.data, total_bytes_len - init_bytes_len)?;
         let mut raw_section = Vec::with_capacity(total_bytes_len);
         raw_section.extend_from_slice(&first_part);
-        if total_bytes_len > init_bytes_len {
-            let rest = cursor.bytes(f.data, total_bytes_len - init_bytes_len)?;
-            raw_section.extend_from_slice(&rest);
-        }
+        raw_section.extend_from_slice(&rest);
 
         let mut br = MsbBitReader::new(&raw_section);
         br.skip_bits(len_bits as u32)?;
@@ -68,5 +63,20 @@ impl WireDecodeWith<&RtpMpeg4Fmtp> for AuxiliaryData {
         param: &RtpMpeg4Fmtp,
     ) -> Result<Self, Self::Error> {
         Self::decode_wire_with(reader, param)
+    }
+}
+
+#[test]
+fn rejects_invalid_width_overflow_and_truncated_auxiliary_data() {
+    for (width, bytes) in [
+        (65, &[0u8; 8][..]),
+        (64, &[255u8; 8][..]),
+        (16, &[0u8, 16][..]),
+    ] {
+        let param = RtpMpeg4Fmtp {
+            auxiliary_data_size_length: Some(width),
+            ..Default::default()
+        };
+        assert!(AuxiliaryData::decode_with(&mut ByteReader::new(bytes), &param).is_err());
     }
 }

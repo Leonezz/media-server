@@ -155,7 +155,17 @@ impl RtpMpeg4Fmtp {
             || self.random_access_indication.is_some()
     }
 
+    pub(crate) fn auxiliary_width(&self) -> RtpMpeg4Result<u32> {
+        match self.auxiliary_data_size_length.unwrap_or(0) {
+            bits @ 0..=64 => Ok(bits as u32),
+            _ => Err(RtpMpeg4Error::SyntaxError(
+                "auxiliaryDataSizeLength exceeds 64".into(),
+            )),
+        }
+    }
+
     pub fn validate(&self) -> RtpMpeg4Result<()> {
+        self.auxiliary_width()?;
         // The constantSize and the sizeLength parameters MUST NOT be simultaneously present.
         if self.constant_size.is_some() && self.size_length.is_some() {
             return Err(RtpMpeg4Error::SyntaxError(

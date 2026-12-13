@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, mem::size_of_val};
 
 use tokio_util::bytes::Buf;
 use wire_codec::{
@@ -14,6 +14,112 @@ pub mod errors;
 
 // Bound recursive containers in both AMF0 and embedded AVM+ data.
 const MAX_NESTING: usize = 32;
+
+/// Charge every materialized node, including copies held by reference tables.
+/// Wire nesting alone cannot bound the height or cost of a referenced tree.
+#[derive(Debug, Default)]
+struct ExpansionBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl ExpansionBudget {
+    fn charge(&mut self, nodes: usize, bytes: usize) -> AmfResult<()> {
+        self.nodes = self.nodes.saturating_add(nodes);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.nodes > 262_144 || self.bytes > 32 * 1024 * 1024 {
+            return Err(AmfError::ExpansionLimit);
+        }
+        Ok(())
+    }
+
+    fn copy<T: ExpandedValue>(&mut self, value: &T, depth: usize) -> AmfResult<T> {
+        value.account(self, depth)?;
+        Ok(value.clone())
+    }
+
+    fn pairs<T: ExpandedValue>(&mut self, entries: &[(String, T)], depth: usize) -> AmfResult<()> {
+        for (name, value) in entries {
+            self.charge(0, name.len())?;
+            value.account(self, depth)?;
+        }
+        Ok(())
+    }
+
+    fn items<T: ExpandedValue>(&mut self, entries: &[T], depth: usize) -> AmfResult<()> {
+        for value in entries {
+            value.account(self, depth)?;
+        }
+        Ok(())
+    }
+}
+
+trait ExpandedValue: Clone {
+    fn account(&self, budget: &mut ExpansionBudget, depth: usize) -> AmfResult<()>;
+}
+
+impl ExpandedValue for amf0::Value {
+    fn account(&self, budget: &mut ExpansionBudget, depth: usize) -> AmfResult<()> {
+        if depth > MAX_NESTING {
+            return Err(AmfError::NestingTooDeep);
+        }
+        budget.charge(1, 0)?;
+        match self {
+            Self::String(s) | Self::XMLDocument(s) => budget.charge(0, s.len()),
+            Self::Object { name, entries } => {
+                budget.charge(0, name.as_ref().map_or(0, String::len))?;
+                budget.pairs(entries, depth + 1)
+            }
+            Self::ECMAArray(entries) => budget.pairs(entries, depth + 1),
+            Self::StrictArray(entries) => budget.items(entries, depth + 1),
+            Self::AVMPlus(value) => value.account(budget, depth),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl ExpandedValue for amf3::Value {
+    fn account(&self, budget: &mut ExpansionBudget, depth: usize) -> AmfResult<()> {
+        if depth > MAX_NESTING {
+            return Err(AmfError::NestingTooDeep);
+        }
+        budget.charge(1, 0)?;
+        match self {
+            Self::String(s) | Self::XMLDocument(s) | Self::XML(s) => budget.charge(0, s.len()),
+            Self::Object { name, entries, .. } => {
+                budget.charge(0, name.as_ref().map_or(0, String::len))?;
+                budget.pairs(entries, depth + 1)
+            }
+            Self::Array {
+                assoc_entries,
+                dense_entries,
+            } => {
+                budget.pairs(assoc_entries, depth + 1)?;
+                budget.items(dense_entries, depth + 1)
+            }
+            Self::ObjectVector {
+                class_name,
+                entries,
+                ..
+            } => {
+                budget.charge(0, class_name.as_ref().map_or(0, String::len))?;
+                budget.items(entries, depth + 1)
+            }
+            Self::Dictionary { entries, .. } => {
+                for (key, value) in entries {
+                    key.account(budget, depth + 1)?;
+                    value.account(budget, depth + 1)?;
+                }
+                Ok(())
+            }
+            Self::ByteArray(bytes) => budget.charge(0, bytes.len()),
+            Self::I32Vector { entries, .. } => budget.charge(0, size_of_val(entries.as_slice())),
+            Self::U32Vector { entries, .. } => budget.charge(0, size_of_val(entries.as_slice())),
+            Self::DoubleVector { entries, .. } => budget.charge(0, size_of_val(entries.as_slice())),
+            _ => Ok(()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "amf_value")]
