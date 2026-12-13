@@ -3,6 +3,7 @@
 pub mod demux;
 pub mod errors;
 pub mod fragment;
+pub mod live;
 pub mod mux;
 pub mod stream;
 pub mod timeline;

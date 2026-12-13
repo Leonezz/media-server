@@ -28,10 +28,10 @@ use crate::{
     track::{encode_audio_sample_entry, encode_video_sample_entry},
 };
 
-const MOVIE_TIMESCALE: u32 = 1_000;
-const VIDEO_TIMESCALE: u32 = 90_000;
-const DEFAULT_VIDEO_STEP_TICKS: u32 = 3_000; // ~30 fps at 90 kHz
-const DEFAULT_FRAGMENT_DURATION_NS: u64 = 2_000_000_000; // 2s
+pub(crate) const MOVIE_TIMESCALE: u32 = 1_000;
+pub(crate) const VIDEO_TIMESCALE: u32 = 90_000;
+pub(crate) const DEFAULT_VIDEO_STEP_TICKS: u32 = 3_000; // ~30 fps at 90 kHz
+pub(crate) const DEFAULT_FRAGMENT_DURATION_NS: u64 = 2_000_000_000; // 2s
 
 /// Summary counters produced by [`Mp4Muxer`] or [`Fmp4Muxer`] upon finishing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,7 +48,7 @@ fn rescale_ns_to_ticks(ns: u64, timescale: u32) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
-fn encode_video_sample_payload(
+pub(crate) fn encode_video_sample_payload(
     payload: &VideoFrameUnit,
     nalu_len_bytes: Option<u8>,
 ) -> Mp4AdapterResult<Bytes> {
@@ -71,26 +71,26 @@ fn encode_video_sample_payload(
 }
 
 #[derive(Debug, Clone)]
-struct MuxVideoConfig {
-    entry: SampleEntry,
-    width: u32,
-    height: u32,
-    nalu_len_bytes: Option<u8>,
-    selected_layer: Option<String>,
+pub(crate) struct MuxVideoConfig {
+    pub(crate) entry: SampleEntry,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) nalu_len_bytes: Option<u8>,
+    pub(crate) selected_layer: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct MuxAudioConfig {
-    entry: SampleEntry,
-    timescale: u32,
+pub(crate) struct MuxAudioConfig {
+    pub(crate) entry: SampleEntry,
+    pub(crate) timescale: u32,
 }
 
 #[derive(Debug, Clone)]
-struct BufferedSample {
-    dts_ns: u64,
-    pts_ns: u64,
-    is_sync: bool,
-    payload: Bytes,
+pub(crate) struct BufferedSample {
+    pub(crate) dts_ns: u64,
+    pub(crate) pts_ns: u64,
+    pub(crate) is_sync: bool,
+    pub(crate) payload: Bytes,
 }
 
 #[derive(Debug, Clone)]
@@ -251,7 +251,7 @@ fn build_edit_box(
     })
 }
 
-fn empty_sample_table(entry: SampleEntry) -> SampleTableBox {
+pub(crate) fn empty_sample_table(entry: SampleEntry) -> SampleTableBox {
     SampleTableBox {
         stsd: SampleDescriptionBox {
             full_header: FullBoxHeader::new(0, 0),
@@ -278,13 +278,201 @@ fn empty_sample_table(entry: SampleEntry) -> SampleTableBox {
     }
 }
 
-fn write_mdat_header_64<W: Write>(writer: &mut W, total_box_size: u64) -> Mp4AdapterResult<()> {
+pub(crate) fn write_mdat_header_64<W: Write>(
+    writer: &mut W,
+    total_box_size: u64,
+) -> Mp4AdapterResult<()> {
     let mut header = [0u8; 16];
     header[0..4].copy_from_slice(&1u32.to_be_bytes());
     header[4..8].copy_from_slice(FourCC::MDAT.as_bytes());
     header[8..16].copy_from_slice(&total_box_size.to_be_bytes());
     writer.write_all(&header)?;
     Ok(())
+}
+
+pub(crate) struct PreparedTraf {
+    pub(crate) traf: TrackFragmentBox,
+    pub(crate) payload_len: usize,
+}
+
+pub(crate) fn build_fmp4_init_segment(
+    video_cfg: Option<&MuxVideoConfig>,
+    audio_cfg: Option<&MuxAudioConfig>,
+    include_video: bool,
+    include_audio: bool,
+) -> Mp4AdapterResult<(Bytes, Option<u32>, Option<u32>)> {
+    let mut tracks = Vec::new();
+    let mut trexs = Vec::new();
+    let mut next_track_id = 1u32;
+    let mut video_track_id = None;
+    let mut audio_track_id = None;
+
+    if include_video && let Some(vcfg) = video_cfg {
+        let tid = next_track_id;
+        next_track_id += 1;
+        video_track_id = Some(tid);
+        tracks.push(TrackBox {
+            tkhd: TrackHeaderBox::default_video(
+                tid,
+                vcfg.width.min(u32::from(u16::MAX)) as u16,
+                vcfg.height.min(u32::from(u16::MAX)) as u16,
+                0,
+            ),
+            edts: None,
+            mdia: MediaBox {
+                mdhd: MediaHeaderBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    timescale: NonZeroU32::new(VIDEO_TIMESCALE).expect("non-zero"),
+                    duration: 0,
+                    ..MediaHeaderBox::default()
+                },
+                hdlr: HandlerBox::video("VideoHandler"),
+                minf: MediaInformationBox {
+                    stbl: empty_sample_table(vcfg.entry.clone()),
+                },
+            },
+        });
+        trexs.push(TrackExtendsBox {
+            full_header: FullBoxHeader::new(0, 0),
+            track_id: tid,
+            default_sample_description_index: 1,
+            default_sample_duration: DEFAULT_VIDEO_STEP_TICKS,
+            default_sample_size: 0,
+            default_sample_flags: SampleFlags::non_sync(),
+        });
+    }
+
+    if include_audio && let Some(acfg) = audio_cfg {
+        let tid = next_track_id;
+        next_track_id += 1;
+        audio_track_id = Some(tid);
+        tracks.push(TrackBox {
+            tkhd: TrackHeaderBox::default_audio(tid, 0),
+            edts: None,
+            mdia: MediaBox {
+                mdhd: MediaHeaderBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    timescale: NonZeroU32::new(acfg.timescale.max(1)).expect("non-zero"),
+                    duration: 0,
+                    ..MediaHeaderBox::default()
+                },
+                hdlr: HandlerBox::audio("SoundHandler"),
+                minf: MediaInformationBox {
+                    stbl: empty_sample_table(acfg.entry.clone()),
+                },
+            },
+        });
+        trexs.push(TrackExtendsBox {
+            full_header: FullBoxHeader::new(0, 0),
+            track_id: tid,
+            default_sample_description_index: 1,
+            default_sample_duration: (acfg.timescale / 50).max(1),
+            default_sample_size: 0,
+            default_sample_flags: SampleFlags::keyframe(),
+        });
+    }
+
+    if tracks.is_empty() {
+        return Err(Mp4AdapterError::NoSupportedTracks);
+    }
+
+    let ftyp = FileTypeBox {
+        major_brand: FourCC::ISO5,
+        minor_version: 0x200,
+        compatible_brands: vec![FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
+    };
+    let ftyp_bytes = encode_box(FourCC::FTYP, &ftyp)?;
+
+    let moov = MovieBox {
+        mvhd: MovieHeaderBox {
+            timescale: NonZeroU32::new(MOVIE_TIMESCALE).expect("non-zero"),
+            duration: 0,
+            next_track_id,
+            ..MovieHeaderBox::default()
+        },
+        tracks,
+        mvex: Some(MovieExtendsBox {
+            mehd: Some(MovieExtendsHeaderBox {
+                full_header: FullBoxHeader::new(0, 0),
+                fragment_duration: 0,
+            }),
+            trexs,
+        }),
+    };
+    let moov_bytes = encode_box(FourCC::MOOV, &moov)?;
+
+    let mut init_buf = BytesMut::with_capacity(ftyp_bytes.len() + moov_bytes.len());
+    init_buf.extend_from_slice(&ftyp_bytes);
+    init_buf.extend_from_slice(&moov_bytes);
+    Ok((init_buf.freeze(), video_track_id, audio_track_id))
+}
+
+pub(crate) fn encode_fmp4_fragment(
+    sequence_number: u32,
+    mut prepared: Vec<PreparedTraf>,
+    mdat_payload: &[u8],
+) -> Mp4AdapterResult<Bytes> {
+    let dummy_moof = MovieFragmentBox {
+        mfhd: MovieFragmentHeaderBox {
+            full_header: FullBoxHeader::new(0, 0),
+            sequence_number,
+        },
+        trafs: prepared.iter().map(|p| p.traf.clone()).collect(),
+    };
+    let dummy_bytes = encode_box(FourCC::MOOF, &dummy_moof)?;
+    let moof_len = dummy_bytes.len();
+    let mdat_header_size = if mdat_payload.len() + 8 > u32::MAX as usize {
+        16usize
+    } else {
+        8usize
+    };
+
+    let mut running_offset = moof_len + mdat_header_size;
+    for entry in &mut prepared {
+        let off = i32::try_from(running_offset).map_err(|_| {
+            Mp4AdapterError::InvalidFragment("fMP4 fragment moof+offset exceeds i32".to_owned())
+        })?;
+        entry.traf.truns[0].data_offset = Some(off);
+        running_offset += entry.payload_len;
+    }
+
+    let final_moof = MovieFragmentBox {
+        mfhd: MovieFragmentHeaderBox {
+            full_header: FullBoxHeader::new(0, 0),
+            sequence_number,
+        },
+        trafs: prepared.into_iter().map(|p| p.traf).collect(),
+    };
+    let moof_bytes = encode_box(FourCC::MOOF, &final_moof)?;
+    if moof_bytes.len() != moof_len {
+        return Err(Mp4AdapterError::InvalidFragment(format!(
+            "fMP4 moof encoded size mismatch: {} != {}",
+            moof_bytes.len(),
+            moof_len
+        )));
+    }
+
+    let mut out = BytesMut::with_capacity(moof_bytes.len() + mdat_header_size + mdat_payload.len());
+    out.extend_from_slice(&moof_bytes);
+    if mdat_header_size == 16 {
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&1u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(FourCC::MDAT.as_bytes());
+        hdr[8..16].copy_from_slice(&((16 + mdat_payload.len()) as u64).to_be_bytes());
+        out.extend_from_slice(&hdr);
+    } else {
+        let mut hdr_buf = BytesMut::with_capacity(8);
+        BoxHeader {
+            box_type: FourCC::MDAT,
+            user_type: None,
+            header_size: 8,
+            payload_size: Some(mdat_payload.len() as u64),
+        }
+        .encode(&mut ByteWriter::new(&mut hdr_buf))?;
+        out.extend_from_slice(&hdr_buf);
+    }
+    out.extend_from_slice(mdat_payload);
+    Ok(out.freeze())
 }
 
 /// Seekable standard ISO BMFF MP4 muxer (`ftyp` + 64-bit `mdat` + finalized trailing `moov`).
@@ -763,10 +951,10 @@ pub struct Fmp4MuxConfig {
 }
 
 #[derive(Debug, Default)]
-struct FragmentTrackBuffer {
-    next_dts_ticks: u64,
-    first_dts_ns: Option<u64>,
-    samples: Vec<BufferedSample>,
+pub(crate) struct FragmentTrackBuffer {
+    pub(crate) next_dts_ticks: u64,
+    pub(crate) first_dts_ns: Option<u64>,
+    pub(crate) samples: Vec<BufferedSample>,
 }
 
 /// Streaming non-seekable fragmented MP4 (fMP4 / ISO 14496-12 §8.8) muxer.
@@ -813,113 +1001,20 @@ impl<W: Write> Fmp4Muxer<W> {
         if self.init_written {
             return Ok(());
         }
+        let include_video = !self.video_buf.samples.is_empty() || self.audio_cfg.is_none();
+        let include_audio = !self.audio_buf.samples.is_empty() || self.video_cfg.is_none();
+        let (init_bytes, video_track_id, audio_track_id) = build_fmp4_init_segment(
+            self.video_cfg.as_ref(),
+            self.audio_cfg.as_ref(),
+            include_video,
+            include_audio,
+        )?;
+        self.video_track_id = video_track_id;
+        self.audio_track_id = audio_track_id;
 
-        let mut tracks = Vec::new();
-        let mut trexs = Vec::new();
-        let mut next_track_id = 1u32;
-
-        if let Some(vcfg) = &self.video_cfg
-            && (!self.video_buf.samples.is_empty() || self.audio_cfg.is_none())
-        {
-            let tid = next_track_id;
-            next_track_id += 1;
-            self.video_track_id = Some(tid);
-            tracks.push(TrackBox {
-                tkhd: TrackHeaderBox::default_video(
-                    tid,
-                    vcfg.width.min(u32::from(u16::MAX)) as u16,
-                    vcfg.height.min(u32::from(u16::MAX)) as u16,
-                    0,
-                ),
-                edts: None,
-                mdia: MediaBox {
-                    mdhd: MediaHeaderBox {
-                        full_header: FullBoxHeader::new(0, 0),
-                        timescale: NonZeroU32::new(VIDEO_TIMESCALE).expect("non-zero"),
-                        duration: 0,
-                        ..MediaHeaderBox::default()
-                    },
-                    hdlr: HandlerBox::video("VideoHandler"),
-                    minf: MediaInformationBox {
-                        stbl: empty_sample_table(vcfg.entry.clone()),
-                    },
-                },
-            });
-            trexs.push(TrackExtendsBox {
-                full_header: FullBoxHeader::new(0, 0),
-                track_id: tid,
-                default_sample_description_index: 1,
-                default_sample_duration: DEFAULT_VIDEO_STEP_TICKS,
-                default_sample_size: 0,
-                default_sample_flags: SampleFlags::non_sync(),
-            });
-        }
-
-        if let Some(acfg) = &self.audio_cfg
-            && (!self.audio_buf.samples.is_empty() || self.video_cfg.is_none())
-        {
-            let tid = next_track_id;
-            next_track_id += 1;
-            self.audio_track_id = Some(tid);
-            tracks.push(TrackBox {
-                tkhd: TrackHeaderBox::default_audio(tid, 0),
-                edts: None,
-                mdia: MediaBox {
-                    mdhd: MediaHeaderBox {
-                        full_header: FullBoxHeader::new(0, 0),
-                        timescale: NonZeroU32::new(acfg.timescale.max(1)).expect("non-zero"),
-                        duration: 0,
-                        ..MediaHeaderBox::default()
-                    },
-                    hdlr: HandlerBox::audio("SoundHandler"),
-                    minf: MediaInformationBox {
-                        stbl: empty_sample_table(acfg.entry.clone()),
-                    },
-                },
-            });
-            trexs.push(TrackExtendsBox {
-                full_header: FullBoxHeader::new(0, 0),
-                track_id: tid,
-                default_sample_description_index: 1,
-                default_sample_duration: (acfg.timescale / 50).max(1),
-                default_sample_size: 0,
-                default_sample_flags: SampleFlags::keyframe(),
-            });
-        }
-
-        if tracks.is_empty() {
-            return Err(Mp4AdapterError::NoSupportedTracks);
-        }
-
-        let ftyp = FileTypeBox {
-            major_brand: FourCC::ISO5,
-            minor_version: 0x200,
-            compatible_brands: vec![FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
-        };
-        let ftyp_bytes = encode_box(FourCC::FTYP, &ftyp)?;
-
-        let moov = MovieBox {
-            mvhd: MovieHeaderBox {
-                timescale: NonZeroU32::new(MOVIE_TIMESCALE).expect("non-zero"),
-                duration: 0,
-                next_track_id,
-                ..MovieHeaderBox::default()
-            },
-            tracks,
-            mvex: Some(MovieExtendsBox {
-                mehd: Some(MovieExtendsHeaderBox {
-                    full_header: FullBoxHeader::new(0, 0),
-                    fragment_duration: 0,
-                }),
-                trexs,
-            }),
-        };
-        let moov_bytes = encode_box(FourCC::MOOV, &moov)?;
-
-        self.writer.write_all(&ftyp_bytes)?;
-        self.writer.write_all(&moov_bytes)?;
+        self.writer.write_all(&init_bytes)?;
         self.writer.flush()?;
-        self.stats.bytes_written += (ftyp_bytes.len() + moov_bytes.len()) as u64;
+        self.stats.bytes_written += init_bytes.len() as u64;
         self.init_written = true;
         Ok(())
     }
@@ -938,11 +1033,6 @@ impl<W: Write> Fmp4Muxer<W> {
             };
         }
         let base_ns = self.base_dts_ns.unwrap_or(0);
-
-        struct PreparedTraf {
-            traf: TrackFragmentBox,
-            payload_len: usize,
-        }
 
         let mut prepared: Vec<PreparedTraf> = Vec::with_capacity(2);
         let mut mdat_payload = BytesMut::new();
@@ -988,65 +1078,11 @@ impl<W: Write> Fmp4Muxer<W> {
         }
 
         self.fragment_seq += 1;
-        let dummy_moof = MovieFragmentBox {
-            mfhd: MovieFragmentHeaderBox {
-                full_header: FullBoxHeader::new(0, 0),
-                sequence_number: self.fragment_seq,
-            },
-            trafs: prepared.iter().map(|p| p.traf.clone()).collect(),
-        };
-        let dummy_bytes = encode_box(FourCC::MOOF, &dummy_moof)?;
-        let moof_len = dummy_bytes.len();
-        let mdat_header_size = if mdat_payload.len() + 8 > u32::MAX as usize {
-            16usize
-        } else {
-            8usize
-        };
-
-        let mut running_offset = moof_len + mdat_header_size;
-        for entry in &mut prepared {
-            let off = i32::try_from(running_offset).map_err(|_| {
-                Mp4AdapterError::InvalidFragment("fMP4 fragment moof+offset exceeds i32".to_owned())
-            })?;
-            entry.traf.truns[0].data_offset = Some(off);
-            running_offset += entry.payload_len;
-        }
-
-        let final_moof = MovieFragmentBox {
-            mfhd: MovieFragmentHeaderBox {
-                full_header: FullBoxHeader::new(0, 0),
-                sequence_number: self.fragment_seq,
-            },
-            trafs: prepared.into_iter().map(|p| p.traf).collect(),
-        };
-        let moof_bytes = encode_box(FourCC::MOOF, &final_moof)?;
-        if moof_bytes.len() != moof_len {
-            return Err(Mp4AdapterError::InvalidFragment(format!(
-                "fMP4 moof encoded size mismatch: {} != {}",
-                moof_bytes.len(),
-                moof_len
-            )));
-        }
-
-        self.writer.write_all(&moof_bytes)?;
-        if mdat_header_size == 16 {
-            write_mdat_header_64(&mut self.writer, (16 + mdat_payload.len()) as u64)?;
-        } else {
-            let mut hdr_buf = BytesMut::with_capacity(8);
-            BoxHeader {
-                box_type: FourCC::MDAT,
-                user_type: None,
-                header_size: 8,
-                payload_size: Some(mdat_payload.len() as u64),
-            }
-            .encode(&mut ByteWriter::new(&mut hdr_buf))?;
-            self.writer.write_all(&hdr_buf)?;
-        }
-        self.writer.write_all(&mdat_payload)?;
+        let frag_bytes = encode_fmp4_fragment(self.fragment_seq, prepared, &mdat_payload)?;
+        self.writer.write_all(&frag_bytes)?;
         self.writer.flush()?;
 
-        self.stats.bytes_written +=
-            (moof_bytes.len() + mdat_header_size + mdat_payload.len()) as u64;
+        self.stats.bytes_written += frag_bytes.len() as u64;
         self.stats.fragments_written += 1;
         Ok(())
     }
@@ -1180,7 +1216,7 @@ impl<W: Write> Fmp4Muxer<W> {
     }
 }
 
-fn prepare_track_fragment(
+pub(crate) fn prepare_track_fragment(
     track_id: u32,
     timescale: u32,
     default_step_ticks: u32,

@@ -27,6 +27,9 @@ use codec_opus::dops::OpusSpecificBox;
 use media_core::MediaFrame;
 use mp4_adapter::{
     demux::{Mp4DemuxConfig, Mp4Demuxer},
+    live::{
+        Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine,
+    },
     mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4Muxer},
     stream::Fmp4StreamDemuxer,
 };
@@ -1464,4 +1467,85 @@ fn mux_and_demux_fmp4_non_seekable_roundtrip() {
     }
     assert_eq!(seek_video, 4);
     assert_eq!(seek_audio, 4);
+}
+
+#[test]
+fn sans_io_live_fmp4_mux_and_byte_by_byte_demux_roundtrip() {
+    let frames = build_h264_and_opus_test_frames();
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig::default()).unwrap();
+
+    let mut wire = Vec::new();
+    for frame in &frames {
+        if let Some(chunk) = mux.push_frame(frame).unwrap() {
+            wire.extend_from_slice(&chunk);
+        }
+    }
+    if let Some(tail) = mux.flush().unwrap() {
+        wire.extend_from_slice(&tail);
+    }
+    assert!(mux.init_emitted());
+    assert!(mux.stats().fragments_written >= 2);
+
+    // Feed byte-by-byte plus auxiliary `styp` & `free` boxes into Sans-I/O demux engine.
+    let styp = encode_box(
+        FourCC::STYP,
+        &FileTypeBox {
+            major_brand: FourCC::MSDH,
+            minor_version: 0,
+            compatible_brands: vec![FourCC::MSDH, FourCC::ISO5],
+        },
+    )
+    .unwrap();
+    let free = encode_raw_box(FourCC::FREE, &[0u8; 8]).unwrap();
+    let mut full_wire = Vec::new();
+    full_wire.extend_from_slice(&wire);
+    full_wire.extend_from_slice(&styp);
+    full_wire.extend_from_slice(&free);
+
+    let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut out_frames = Vec::new();
+    let mut seen_boxes = Vec::new();
+    for byte in full_wire.chunks(1) {
+        demux
+            .push_bytes_with_boxes(byte, &mut out_frames, |fourcc, raw| {
+                seen_boxes.push((fourcc, raw.len()));
+            })
+            .unwrap();
+    }
+    demux.finish_eof().unwrap();
+
+    let info = demux.file_info().unwrap();
+    assert!(info.is_fragmented);
+    assert_eq!(info.video_codec, Some(VideoCodecCommon::AVC));
+    assert_eq!(info.audio_codec, Some(AudioCodecCommon::OPUS));
+    assert!(seen_boxes.iter().any(|(c, _)| *c == FourCC::FTYP));
+    assert!(seen_boxes.iter().any(|(c, _)| *c == FourCC::MOOV));
+    assert!(seen_boxes.iter().any(|(c, _)| *c == FourCC::MOOF));
+    assert!(seen_boxes.iter().any(|(c, _)| *c == FourCC::MDAT));
+
+    let v_count = out_frames
+        .iter()
+        .filter(|f| matches!(f, MediaFrame::Video { .. }))
+        .count();
+    let a_count = out_frames
+        .iter()
+        .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+        .count();
+    assert_eq!(v_count, 4);
+    assert_eq!(a_count, 4);
+
+    // Reject truncated trailing box and oversized box pre-allocation.
+    let mut trunc_demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut tmp = Vec::new();
+    trunc_demux
+        .push_bytes(&wire[..wire.len() - 3], &mut tmp)
+        .unwrap();
+    assert!(trunc_demux.finish_eof().is_err());
+
+    let small_cfg = Fmp4StreamDemuxConfig {
+        max_box_size: 64,
+        ..Default::default()
+    };
+    let mut capped = Fmp4StreamDemuxEngine::new(small_cfg);
+    assert!(capped.push_bytes(&wire[..40], &mut tmp).is_err());
 }
