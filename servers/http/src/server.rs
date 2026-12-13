@@ -416,6 +416,36 @@ mod tests {
 
     use super::*;
     #[tokio::test]
+    async fn hello_probe_accepts_empty_and_optional_query_strings() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let center = stream_center::stream_center::StreamCenter::new();
+        let ctx = HttpServer::try_new(
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            center.handle(),
+            None,
+            AdmissionService::local_development(),
+        )
+        .unwrap()
+        .context;
+        let router = HttpServer::build_router(ctx).layer(axum::Extension(
+            axum::extract::ConnectInfo("127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap()),
+        ));
+
+        for uri in ["/rest/v1/hello", "/rest/v1/hello?ping=1"] {
+            let resp = router
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(&body[..], b"hello", "{uri}");
+        }
+    }
+
+    #[tokio::test]
     async fn disabled_signaling_and_management_admission_are_independent() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;

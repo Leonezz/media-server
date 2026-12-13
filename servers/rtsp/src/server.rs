@@ -3,7 +3,32 @@ use server_utils::{auth::AdmissionService, tcp::serve_tcp};
 use stream_center::stream_center::StreamCenterHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::{errors::RtspServerResult, obs::RtspSessionObs, session::RtspSession};
+use crate::{
+    errors::{RtspServerError, RtspServerResult},
+    obs::RtspSessionObs,
+    session::RtspSession,
+};
+
+fn is_peer_disconnect(error: &RtspServerError) -> bool {
+    matches!(
+        error,
+        RtspServerError::IoError(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+    )
+}
+
+fn classify_session_exit(result: &RtspServerResult<()>) -> &'static str {
+    match result {
+        Ok(()) => "graceful",
+        Err(error) if is_peer_disconnect(error) => "closed_or_eof",
+        Err(_) => "error",
+    }
+}
 
 #[derive(Debug)]
 pub struct RtspServer {
@@ -56,15 +81,20 @@ impl RtspServer {
                         }
                         "server_shutdown"
                     }
-                    result = session.run() => match result {
-                        Ok(()) => {
-                            tracing::info!("rtsp session gracefully closed, peer addr: {}", addr);
-                            "graceful"
+                    result = session.run() => {
+                        let reason = classify_session_exit(&result);
+                        match result {
+                            Ok(()) => {
+                                tracing::info!(%addr, "rtsp session gracefully closed");
+                            }
+                            Err(error) if is_peer_disconnect(&error) => {
+                                tracing::info!(%error, %addr, "rtsp session closed by peer");
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, %addr, "rtsp session exit with error");
+                            }
                         }
-                        Err(_) => {
-                            tracing::error!("rtsp session exit with error");
-                            "closed_or_eof"
-                        }
+                        reason
                     }
                 };
                 session.finish_observability(reason);
@@ -72,5 +102,41 @@ impl RtspServer {
         })
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn classify_session_exit_distinguishes_peer_disconnects_from_errors() {
+        assert_eq!(classify_session_exit(&Ok(())), "graceful");
+
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            let err = RtspServerError::IoError(io::Error::new(kind, "peer gone"));
+            assert!(is_peer_disconnect(&err), "{kind:?}");
+            assert_eq!(
+                classify_session_exit(&Err(err)),
+                "closed_or_eof",
+                "{kind:?}"
+            );
+        }
+
+        for err in [
+            RtspServerError::IoError(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+            RtspServerError::IoError(io::Error::new(io::ErrorKind::TimedOut, "timeout")),
+            RtspServerError::InvalidRequest("bad request".into()),
+            RtspServerError::OutputLimit,
+        ] {
+            assert!(!is_peer_disconnect(&err), "{err}");
+            assert_eq!(classify_session_exit(&Err(err)), "error");
+        }
     }
 }
