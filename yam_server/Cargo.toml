@@ -35,6 +35,7 @@ stream-center = { workspace = true }
 
 stream-types = { workspace = true }
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 client-utils = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }

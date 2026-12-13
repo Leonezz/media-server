@@ -100,6 +100,11 @@ impl AppConfig {
         self
     }
 
+    /// Check the composition before starting telemetry or opening listeners.
+    pub fn validate(&self) -> AppResult<()> {
+        self.admission().map(|_| ())
+    }
+
     pub(crate) fn admission(&self) -> AppResult<AdmissionService> {
         let invalid = |field: &str, reason| AppError::InvalidConfig {
             field: field.into(),
@@ -273,11 +278,11 @@ impl TryFrom<RawAppConfig> for AppConfig {
             },
             webrtc_server: Service {
                 enable: raw.get("webrtc_server.enable", false)?,
-                config: raw.webrtc()?,
+                config: raw.webrtc(any)?,
             },
             moq_server: Service {
                 enable: raw.get("moq_server.enable", false)?,
-                config: raw.moq()?,
+                config: raw.moq(any)?,
             },
             observability: raw.observability()?,
         })
@@ -285,7 +290,7 @@ impl TryFrom<RawAppConfig> for AppConfig {
 }
 
 impl RawAppConfig {
-    fn webrtc(&self) -> AppResult<WebRtcServerConfig> {
+    fn webrtc(&self, address: IpAddr) -> AppResult<WebRtcServerConfig> {
         let defaults = WebRtcServerConfig::default();
         let announced_ips = self
             .value("webrtc_server.announced_ips")
@@ -294,7 +299,7 @@ impl RawAppConfig {
             .transpose()
             .map_err(|reason| self.error("webrtc_server.announced_ips", reason))?;
         Ok(WebRtcServerConfig {
-            address: self.get("webrtc_server.address", defaults.address)?,
+            address: self.get("webrtc_server.address", address)?,
             port: self.get("webrtc_server.port", defaults.port)?,
             candidate_ips: self.get("webrtc_server.candidate_ips", defaults.candidate_ips)?,
             announced_ips,
@@ -313,7 +318,7 @@ impl RawAppConfig {
         })
     }
 
-    fn moq(&self) -> AppResult<MoqServerConfig> {
+    fn moq(&self, address: IpAddr) -> AppResult<MoqServerConfig> {
         let defaults = MoqServerConfig::default();
         let cert = self.value("moq_server.cert_path");
         let key = self.value("moq_server.key_path");
@@ -341,7 +346,7 @@ impl RawAppConfig {
                 })?,
         };
         Ok(MoqServerConfig {
-            address: self.get("moq_server.address", defaults.address)?,
+            address: self.get("moq_server.address", address)?,
             port: self.get("moq_server.port", defaults.port)?,
             webtransport_path: self
                 .get("moq_server.webtransport_path", defaults.webtransport_path)?,

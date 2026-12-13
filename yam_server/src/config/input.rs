@@ -67,6 +67,8 @@ fn environment_key(section: &str, name: &str) -> String {
 
 impl RawAppConfig {
     pub(super) fn load(cli: AppCli, env: impl Fn(&str) -> Option<String>) -> AppResult<Self> {
+        let env =
+            |name: &str| env(name).filter(|value| !name.starts_with("OTEL_") || !value.is_empty());
         let mut file = if let Some(path) = cli.config {
             read_file(&path, "CLI")?
         } else if let Some(path) = env("YAM_CONFIG") {
@@ -144,7 +146,10 @@ impl RawAppConfig {
         field("http_server.address", None)?;
         field("http_server.port", cli.http_port.map(|v| v.to_string()))?;
         field("webrtc_server.enable", None)?;
-        field("webrtc_server.address", None)?;
+        field(
+            "webrtc_server.address",
+            cli.webrtc_address.map(|v| v.to_string()),
+        )?;
         field("webrtc_server.port", cli.webrtc_port.map(|v| v.to_string()))?;
         field("webrtc_server.candidate_ips", cli.webrtc_candidate_ips)?;
         field("webrtc_server.announced_ips", cli.webrtc_announced_ips)?;
@@ -155,7 +160,7 @@ impl RawAppConfig {
         field("webrtc_server.ice_servers", cli.webrtc_ice_servers)?;
         field("webrtc_server.ice_timeout_ms", None)?;
         field("moq_server.enable", cli.moq_enable.map(|v| v.to_string()))?;
-        field("moq_server.address", None)?;
+        field("moq_server.address", cli.moq_address.map(|v| v.to_string()))?;
         field("moq_server.port", cli.moq_port.map(|v| v.to_string()))?;
         field("moq_server.webtransport_path", None)?;
         field(

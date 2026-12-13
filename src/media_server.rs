@@ -12,6 +12,7 @@ mod logger;
 
 fn main() {
     let config = yam_server::config::AppConfig::load(yam_server::cli::AppCli::parse())
+        .and_then(|config| config.validate().map(|()| config))
         .unwrap_or_else(|err| {
             eprintln!("invalid configuration: {err}");
             process::exit(1);

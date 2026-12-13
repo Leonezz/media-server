@@ -290,3 +290,34 @@ fn collector_urls_validate_transport_and_hide_export_query() {
         "http://host:4318/tenant/v1/traces"
     );
 }
+
+#[test]
+fn development_defaults_cover_udp_and_ignore_empty_otel_overrides() {
+    let cfg = load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_WEBRTC_ENABLE", "true"),
+            ("YAM_MOQ_ENABLE", "true"),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ],
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.webrtc().unwrap().address.is_loopback());
+    assert!(cfg.moq().unwrap().address.is_loopback());
+    assert_eq!(
+        cfg.otlp().endpoint.public_url(),
+        "http://collector:4318/v1/traces"
+    );
+    assert!(
+        load(
+            &["--moq-address", "0.0.0.0", "--moq-enable", "true"],
+            &[("YAM_ACCESS_MODE", "local-development")]
+        )
+        .unwrap()
+        .validate()
+        .is_err()
+    );
+}

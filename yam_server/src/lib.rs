@@ -92,12 +92,13 @@ async fn bind_tcp(
     Ok((Some(listener), ProtocolEndpointInfo { enabled, port }))
 }
 
-/// A service owns its prepared resources before acknowledging. No driver is
-/// polled until all required services have acknowledged and discovery is live.
+/// First take ownership of all prepared resources. Then start drivers together
+/// and wait for each to reach its event loop before publishing discovery.
 #[derive(Default)]
 struct Startup {
     open: CancellationToken,
     ready: Vec<tokio::sync::oneshot::Receiver<()>>,
+    running: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
 impl Startup {
     fn spawn<E: Error + Send + Sync + 'static>(
@@ -108,16 +109,40 @@ impl Startup {
     ) {
         let (ready, ack) = tokio::sync::oneshot::channel();
         self.ready.push(ack);
+        let (started, running) = tokio::sync::oneshot::channel();
+        self.running.push(running);
         let open = self.open.clone();
         services.spawn(async move {
             ready.send(()).map_err(|_| AppError::UnexpectedExit(name))?;
             open.cancelled().await;
-            serve.await.map_err(AppError::service(name))?;
+            tokio::pin!(serve);
+            let mut first_poll = Some(started);
+            std::future::poll_fn(|cx| {
+                let result = serve.as_mut().poll(cx);
+                if result.is_pending()
+                    && let Some(ack) = first_poll.take()
+                {
+                    let _ = ack.send(());
+                }
+                result
+            })
+            .await
+            .map_err(AppError::service(name))?;
             Ok(name)
         });
     }
     async fn release(self, app: &mut Application, info: ServerProtocolsInfo) -> AppResult<()> {
-        for ack in self.ready {
+        Self::wait_for(app, self.ready).await?;
+        self.open.cancel();
+        Self::wait_for(app, self.running).await?;
+        app.discovery.send_replace(info);
+        Ok(())
+    }
+    async fn wait_for(
+        app: &mut Application,
+        acknowledgements: Vec<tokio::sync::oneshot::Receiver<()>>,
+    ) -> AppResult<()> {
+        for ack in acknowledgements {
             tokio::select! {
                 biased;
                 Some(exit)=app.center.join_next()=>return Err(unexpected_exit(exit)),
@@ -125,8 +150,6 @@ impl Startup {
                 result=ack=>result.map_err(|_|AppError::UnexpectedExit("startup"))?,
             }
         }
-        app.discovery.send_replace(info);
-        self.open.cancel();
         Ok(())
     }
 }
@@ -346,30 +369,33 @@ impl Application {
         };
 
         self.discovery.send_modify(withdraw);
-        let drained = timeout(SHUTDOWN_TIMEOUT, async {
-            let mut first_error = None;
-            for (stop, tasks) in [
-                (&self.stop_protocols, &mut self.protocols),
-                (&self.stop_center, &mut self.center),
-            ] {
-                stop.cancel();
-                while let Some(exit) = tasks.join_next().await {
-                    if let Err(err) = exit.map_err(AppError::Task).and_then(|out| out) {
-                        tracing::error!(%err, "service failed during shutdown");
-                        first_error.get_or_insert(err);
-                    }
-                }
-            }
-            first_error.map_or(Ok(()), Err)
-        })
-        .await;
-        if drained.is_err() {
-            tracing::warn!("shutdown deadline reached, aborting remaining services");
-            self.protocols.shutdown().await;
-            self.center.shutdown().await;
-        }
-        result.and(drained.unwrap_or(Err(AppError::ShutdownTimeout)))
+        // Reserve the final second for the center even when a protocol
+        // cannot drain. Never wait unboundedly for a cancelled task to join.
+        let center_budget = SHUTDOWN_TIMEOUT / 5;
+        self.stop_protocols.cancel();
+        let protocols = drain(&mut self.protocols, SHUTDOWN_TIMEOUT - center_budget).await;
+        self.stop_center.cancel();
+        let center = drain(&mut self.center, center_budget).await;
+        result.and(protocols).and(center)
     }
+}
+
+async fn drain(tasks: &mut Services, budget: Duration) -> AppResult<()> {
+    let mut first_error = None;
+    let result = timeout(budget, async {
+        while let Some(exit) = tasks.join_next().await {
+            if let Err(err) = exit.map_err(AppError::Task).and_then(|out| out) {
+                tracing::error!(%err, "service failed during shutdown");
+                first_error.get_or_insert(err);
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        tasks.abort_all();
+        first_error.get_or_insert(AppError::ShutdownTimeout);
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 fn unexpected_exit(exit: Result<AppResult<&'static str>, tokio::task::JoinError>) -> AppError {
@@ -475,7 +501,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         startup.spawn(&mut app.protocols, "test", async move {
             let _ = tx.send(());
-            Ok::<_, io::Error>(())
+            std::future::pending::<io::Result<()>>().await
         });
         let (last, ready) = tokio::sync::oneshot::channel();
         startup.ready.push(ready);
@@ -491,6 +517,51 @@ mod tests {
         release.await.unwrap();
         rx.await.unwrap();
         assert!(read.borrow().http.enabled);
+    }
+
+    #[tokio::test]
+    async fn driver_failure_before_first_wait_never_publishes_discovery() {
+        let info = ServerProtocolsInfo::from_http_port(1234);
+        let mut initial = info.clone();
+        withdraw(&mut initial);
+        let (discovery, read) = watch::channel(initial);
+        let mut app = Application {
+            protocols: JoinSet::new(),
+            center: JoinSet::new(),
+            stop_protocols: CancellationToken::new(),
+            stop_center: CancellationToken::new(),
+            discovery,
+        };
+        let mut startup = Startup::default();
+        startup.spawn(&mut app.protocols, "failed", async {
+            Err(io::Error::other("startup failed"))
+        });
+        assert!(startup.release(&mut app, info).await.is_err());
+        assert!(!read.borrow().http.enabled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_protocol_cannot_consume_the_centers_deadline() {
+        let mut app = Application {
+            protocols: JoinSet::new(),
+            center: JoinSet::new(),
+            stop_protocols: CancellationToken::new(),
+            stop_center: CancellationToken::new(),
+            discovery: watch::channel(ServerProtocolsInfo::from_http_port(1234)).0,
+        };
+        let stop = app.stop_center.clone();
+        let (drained, done) = tokio::sync::oneshot::channel();
+        app.center.spawn(async move {
+            stop.cancelled().await;
+            drained.send(()).unwrap();
+            Ok("center")
+        });
+        app.protocols.spawn(std::future::pending());
+        assert!(matches!(
+            app.run_until(async { Ok(()) }).await,
+            Err(AppError::ShutdownTimeout)
+        ));
+        done.await.unwrap();
     }
 
     async fn request(port: u16, request_line: &str) -> String {

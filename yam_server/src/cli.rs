@@ -29,6 +29,10 @@ pub struct AppCli {
     #[arg(long, value_name = "RTSP_PORT")]
     pub rtsp_port: Option<u16>,
 
+    /// Override WebRTC listen address.
+    #[arg(long)]
+    pub webrtc_address: Option<std::net::IpAddr>,
+
     /// Override WebRTC ICE/DTLS/SRTP UDP listen port
     #[arg(long, value_name = "WEBRTC_PORT")]
     pub webrtc_port: Option<u16>,
@@ -56,6 +60,10 @@ pub struct AppCli {
     /// Enable or disable Media over QUIC (MOQT + WebTransport) server (`true` / `false`)
     #[arg(long, value_name = "BOOL")]
     pub moq_enable: Option<bool>,
+
+    /// Override MoQ listen address.
+    #[arg(long)]
+    pub moq_address: Option<std::net::IpAddr>,
 
     /// Override Media over QUIC UDP listen port (serves both WebTransport/H3 and Native QUIC)
     #[arg(long, value_name = "MOQ_PORT")]
