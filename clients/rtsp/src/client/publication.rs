@@ -4,7 +4,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use client_utils::tap::WireTap;
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, OpusConfig},
     video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
@@ -12,9 +11,8 @@ use codec_common::{
 use media_core::MediaFrame;
 use tokio::{sync::mpsc, time::timeout};
 
-use super::session::Media;
+use super::session::{Media, MediaProgress};
 use crate::{
-    engine::RtspClientEngine,
     errors::{RtspClientError, RtspClientResult},
     sdp::RtspPublishTracks,
 };
@@ -30,20 +28,14 @@ impl Media for Publication<'_> {
         Some(&self.tracks)
     }
 
-    fn start_recording<T: WireTap>(
-        &mut self,
-        engine: &mut RtspClientEngine,
-        tap: &mut T,
-    ) -> RtspClientResult<()> {
-        let now = Instant::now();
-        for frame in self.staged.drain(..) {
-            engine.push_media_frame(now, frame, tap)?;
-        }
-        Ok(())
-    }
-
-    async fn next_frame(&mut self) -> Option<MediaFrame> {
-        self.input.recv().await
+    async fn progress(&mut self) -> RtspClientResult<MediaProgress> {
+        let next = match self.staged.pop_front() {
+            Some(frame) => Some(frame),
+            None => self.input.recv().await,
+        };
+        Ok(next.map_or(MediaProgress::End, |frame| {
+            MediaProgress::Frame(Box::new(frame))
+        }))
     }
 }
 
@@ -67,28 +59,25 @@ impl<'a> Publication<'a> {
         let mut tracks = RtspPublishTracks::default();
         let mut expected_video: Option<bool> = None;
         let mut expected_audio: Option<bool> = None;
-        let mut probe_deadline: Option<Instant> = None;
-
+        let total = Instant::now() + Duration::from_secs(5);
+        let mut deadline = total;
+        let mut staged_bytes = 0usize;
         loop {
-            let recv_fut = async {
-                match probe_deadline {
-                    Some(dl) => timeout(
-                        dl.saturating_duration_since(Instant::now()),
-                        frames_rx.recv(),
-                    )
-                    .await
-                    .ok(),
-                    None => Some(frames_rx.recv().await),
-                }
-            };
-
-            let Some(maybe_frame) = recv_fut.await else {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Ok(Some(frame)) = timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                frames_rx.recv(),
+            )
+            .await
+            else {
                 break;
             };
-            let Some(frame) = maybe_frame else {
-                break;
-            };
-
+            staged_bytes = staged_bytes.saturating_add(frame.retained_bytes());
+            if staged_bytes > 8 * 1024 * 1024 || staged.len() >= 256 {
+                return Err(RtspClientError::NoSupportedMediaTracks);
+            }
             match &frame {
                 MediaFrame::Metadata { metadata, .. } => {
                     expected_video = Some(metadata.video_codec.is_some());
@@ -136,11 +125,11 @@ impl<'a> Publication<'a> {
             if video_satisfied && audio_satisfied && !tracks.is_empty() {
                 break;
             }
-            if !tracks.is_empty() && probe_deadline.is_none() {
+            if !tracks.is_empty() && deadline == total {
                 if probe_timeout.is_zero() {
                     break;
                 }
-                probe_deadline = Some(Instant::now() + probe_timeout);
+                deadline = total.min(Instant::now() + probe_timeout);
             }
         }
 
@@ -153,5 +142,52 @@ impl<'a> Publication<'a> {
             staged,
             input: frames_rx,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::RtspClient;
+    use client_utils::{errors::ClientUtilsError, sink::ClientControl};
+
+    #[tokio::test]
+    async fn stop_interrupts_an_empty_publication_probe() {
+        let (_frames, mut rx) = mpsc::channel(1);
+        let (tx, mut control) = mpsc::channel(1);
+        tx.send(ClientControl::Stop).await.unwrap();
+        let result = timeout(
+            Duration::from_millis(200),
+            RtspClient::default().push("rtsp://127.0.0.1/live/empty", &mut rx, Some(&mut control)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(RtspClientError::ClientUtils(ClientUtilsError::Cancelled))
+        ));
+    }
+
+    #[tokio::test]
+    async fn continuous_invalid_frames_are_bounded_before_connection() {
+        let (tx, mut rx) = mpsc::channel(300);
+        let frame = MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Default::default(),
+        };
+        for _ in 0..300 {
+            tx.try_send(frame.clone()).unwrap();
+        }
+        let result = timeout(
+            Duration::from_secs(1),
+            Publication::probe(&mut rx, Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(RtspClientError::NoSupportedMediaTracks)
+        ));
+        assert!(!rx.is_empty());
     }
 }

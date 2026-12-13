@@ -67,6 +67,16 @@ impl Layers {
         self.0.get_mut(rid).unwrap()
     }
 
+    pub(super) fn caches_mut(&mut self) -> impl Iterator<Item = &mut GopQueue> {
+        self.0.values_mut().map(|layer| &mut layer.cache)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.0
+            .values()
+            .map(|layer| layer.cache.retained_bytes())
+            .sum()
+    }
     pub(super) fn id(&self, rid: &str) -> Option<&str> {
         self.0.get_key_value(rid).map(|(key, _)| key.as_str())
     }
@@ -81,6 +91,9 @@ impl Layers {
         frame: &MediaFrame,
         now: Instant,
     ) -> Option<CacheUpdate> {
+        if rid.is_empty() || rid.len() > 256 || (self.0.len() >= 32 && !self.0.contains_key(rid)) {
+            return None;
+        }
         let layer = self.get_or_insert(rid);
         if let MediaFrame::VideoConfig { config, .. } = frame {
             layer.pixel_area = config
@@ -91,7 +104,7 @@ impl Layers {
         layer.video.observe(frame, update, now).then_some(update)
     }
 
-    fn ordered(&self) -> Vec<String> {
+    pub(super) fn ordered(&self) -> Vec<String> {
         let mut ids: Vec<_> = self.0.keys().cloned().collect();
         ids.sort_by_key(|rid| self.0[rid].rank());
         ids
@@ -161,7 +174,8 @@ impl SubscribeHandler {
         now: Instant,
         requests: &mut Vec<String>,
     ) -> bool {
-        if (!self.options.tracks().video() && frame.is_video())
+        if ((!self.options.tracks().video() || !self.data_sender.expects_video())
+            && frame.is_video())
             || (!self.options.tracks().audio() && frame.is_audio())
         {
             return true;
@@ -246,18 +260,24 @@ impl SubscribeHandler {
         else {
             return true;
         };
-        if self.data_sender.capacity() < 2 {
-            StreamSourceObs::on_subscriber_send_fail();
-            return false;
-        }
         let header = MediaFrame::VideoConfig {
             timestamp_nano: frame.get_presentation_timestamp_ns(),
             config: Box::new(config.clone()),
             layer_id: Some(rid.to_owned()),
         };
-        if !self.deliver(stream, &header, now) || !self.deliver(stream, frame, now) {
-            return false;
+        match self
+            .data_sender
+            .offer(self.sequence, &[&header, frame], now)
+        {
+            Ok(media_core::delivery::Offer::WaitingForKeyframe) => return true,
+            Ok(_) => {}
+            Err(_) => {
+                StreamSourceObs::on_subscriber_send_fail();
+                return false;
+            }
         }
+        self.record(stream, &header, now, false);
+        self.record(stream, frame, now, false);
         let state = &mut self.layer_state;
         if state
             .active_layer

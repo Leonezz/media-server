@@ -2,11 +2,10 @@
 //! `serverCertificateHashes` spec) and lock-free hot-reloading `ResolvesServerCert` manager.
 
 use std::{
-    fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use arc_swap::ArcSwap;
@@ -24,20 +23,39 @@ use rcgen::{
 use rustls::{
     ServerConfig as RustlsServerConfig,
     crypto::CryptoProvider,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
+use x509_cert::{Certificate, der::Decode};
 
 use crate::{
-    config::MoqServerConfig,
+    config::{CertificateSource, MoqServerConfig},
     errors::{MoqServerError, MoqServerResult},
 };
 
 /// W3C WebTransport `serverCertificateHashes` mandates leaf validity `<= 14 days`.
 const EPHEMERAL_CERT_VALIDITY_DAYS: i64 = 13;
-/// Rotate ephemeral self-signed certificate every 7 days cleanly before expiry.
-pub const EPHEMERAL_CERT_ROTATION_INTERVAL: Duration = Duration::from_secs(7 * 24 * 3600);
+const ROTATE_BEFORE_EXPIRY: Duration = Duration::from_secs(6 * 24 * 3600);
+const HASH_PROPAGATION: Duration = Duration::from_secs(300);
+const MAX_RECHECK: Duration = Duration::from_secs(3600);
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
+
+async fn read_pem(path: &Path) -> MoqServerResult<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| MoqServerError::Tls("cannot open PEM".into()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| MoqServerError::Tls("cannot read PEM".into()))?;
+    if bytes.len() as u64 > MAX_PEM_BYTES {
+        return Err(MoqServerError::Tls("PEM exceeds size limit".into()));
+    }
+    Ok(bytes)
+}
 
 struct PureRustP256Key {
     signing_key: P256SigningKey,
@@ -89,7 +107,8 @@ impl SigningKey for PureRustP256Key {
 #[derive(Debug)]
 struct ActiveCertBundle {
     certified_key: Arc<CertifiedKey>,
-    cert_der: Vec<u8>,
+    valid_from: SystemTime,
+    expires: SystemTime,
     /// Lowercase hex-encoded raw SHA-256 digest of `cert_der` (64 hex chars) for WebTransport `serverCertificateHashes`.
     sha256_hex: String,
 }
@@ -98,7 +117,7 @@ struct ActiveCertBundle {
 /// fetch the active WebTransport `serverCertificateHashes` digest.
 #[derive(Debug, Clone)]
 pub struct MoqCertHashesHandle {
-    inner: Option<Arc<ArcSwap<ActiveCertBundle>>>,
+    inner: Option<Arc<ArcSwap<Vec<String>>>>,
 }
 
 impl Default for MoqCertHashesHandle {
@@ -114,19 +133,93 @@ impl MoqCertHashesHandle {
 
     pub fn current_sha256_hashes(&self) -> Vec<String> {
         match &self.inner {
-            Some(swap) => vec![swap.load().sha256_hex.clone()],
+            Some(swap) => swap.load().as_ref().clone(),
             None => Vec::new(),
         }
     }
+}
 
-    pub fn current_cert_der(&self) -> Option<Vec<u8>> {
-        self.inner.as_ref().map(|s| s.load().cert_der.clone())
+impl ActiveCertBundle {
+    fn checked(key: Arc<CertifiedKey>, der: &[u8], sha256_hex: String) -> MoqServerResult<Self> {
+        key.keys_match()
+            .map_err(|_| MoqServerError::Tls("certificate does not match private key".into()))?;
+        let cert = Certificate::from_der(der)
+            .map_err(|_| MoqServerError::Tls("invalid X.509 certificate".into()))?;
+        let validity = cert.tbs_certificate().validity();
+        let bundle = Self {
+            certified_key: key,
+            sha256_hex,
+            valid_from: UNIX_EPOCH + validity.not_before.to_unix_duration(),
+            expires: UNIX_EPOCH + validity.not_after.to_unix_duration(),
+        };
+        bundle.remaining(SystemTime::now())?;
+        Ok(bundle)
+    }
+    fn remaining(&self, now: SystemTime) -> MoqServerResult<Duration> {
+        if now < self.valid_from || now >= self.expires {
+            return Err(MoqServerError::Tls(
+                "MoQ certificate outside validity period".into(),
+            ));
+        }
+        self.expires
+            .duration_since(now)
+            .map_err(|_| MoqServerError::Tls("expired MoQ certificate".into()))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Rotation {
+    pending: Option<ActiveCertBundle>,
+    failures: u32,
+}
+
+impl Rotation {
+    /// Single writer. A failed preparation cannot change the resolver or published pins.
+    pub(crate) fn maintain(
+        &mut self,
+        resolver: &DynamicMoqCertResolver,
+        now: SystemTime,
+    ) -> MoqServerResult<Duration> {
+        if let Some(candidate) = self.pending.take() {
+            candidate.remaining(now)?;
+            let current = candidate.sha256_hex.clone();
+            resolver.active.store(Arc::new(candidate));
+            resolver.hashes.store(Arc::new(vec![current]));
+        }
+        let active = resolver.active.load();
+        let remaining = active.remaining(now)?;
+        if !resolver.is_ephemeral {
+            return Ok(remaining.min(MAX_RECHECK));
+        }
+        if remaining > ROTATE_BEFORE_EXPIRY {
+            return Ok((remaining - ROTATE_BEFORE_EXPIRY).min(MAX_RECHECK));
+        }
+        match build_ephemeral_bundle(&resolver.provider) {
+            Ok(next) => {
+                self.failures = 0;
+                resolver.hashes.store(Arc::new(vec![
+                    active.sha256_hex.clone(),
+                    next.sha256_hex.clone(),
+                ]));
+                self.pending = Some(next);
+                // Leave headroom for wakeup and scheduling delays even when
+                // recovery begins less than one propagation window from expiry.
+                Ok(HASH_PROPAGATION.min(remaining / 2))
+            }
+            Err(error) => {
+                self.failures = self.failures.saturating_add(1);
+                let retry = Duration::from_secs(30 << self.failures.min(6));
+                tracing::warn!(%error,?retry,"MoQ certificate preparation failed");
+                Ok(retry.min(remaining / 2))
+            }
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct DynamicMoqCertResolver {
-    active: Arc<ArcSwap<ActiveCertBundle>>,
+    active: ArcSwap<ActiveCertBundle>,
+    hashes: Arc<ArcSwap<Vec<String>>>,
     is_ephemeral: bool,
     provider: Arc<CryptoProvider>,
 }
@@ -135,55 +228,40 @@ impl DynamicMoqCertResolver {
     pub fn generate_ephemeral(provider: Arc<CryptoProvider>) -> MoqServerResult<Arc<Self>> {
         let bundle = build_ephemeral_bundle(&provider)?;
         Ok(Arc::new(Self {
-            active: Arc::new(ArcSwap::from_pointee(bundle)),
+            hashes: Arc::new(ArcSwap::from_pointee(vec![bundle.sha256_hex.clone()])),
+            active: ArcSwap::from_pointee(bundle),
             is_ephemeral: true,
             provider,
         }))
     }
 
-    pub fn from_pem_files(
+    async fn from_pem_files(
         cert_path: &Path,
         key_path: &Path,
         provider: Arc<CryptoProvider>,
     ) -> MoqServerResult<Arc<Self>> {
-        let cert_pem = fs::read_to_string(cert_path).map_err(|e| {
-            MoqServerError::Tls(format!("failed to read cert_path {:?}: {e}", cert_path))
-        })?;
-        let key_pem = fs::read_to_string(key_path).map_err(|e| {
-            MoqServerError::Tls(format!("failed to read key_path {:?}: {e}", key_path))
-        })?;
+        let (cert_pem, key_pem) = tokio::try_join!(read_pem(cert_path), read_pem(key_path))?;
 
-        let certs = parse_pem_blocks(&cert_pem, "CERTIFICATE")
-            .into_iter()
-            .map(CertificateDer::from)
-            .collect::<Vec<_>>();
-        if certs.is_empty() {
-            return Err(MoqServerError::Tls(
-                "no PEM CERTIFICATE block found".to_owned(),
-            ));
-        }
-
-        let key_der = parse_pem_blocks(&key_pem, "PRIVATE KEY")
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                MoqServerError::Tls("no PKCS#8 PRIVATE KEY block found in key_path".to_owned())
-            })?;
-
-        let leaf_der = certs[0].as_ref().to_vec();
-        let sha256_hex = sha256_lower_hex(&leaf_der);
+        let certs = CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| MoqServerError::Tls("invalid PEM certificate chain".into()))?;
+        let leaf_der = certs
+            .first()
+            .ok_or_else(|| MoqServerError::Tls("empty PEM certificate chain".into()))?
+            .as_ref()
+            .to_vec();
+        let key_der = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
+            .map_err(|_| MoqServerError::Tls("expected a PKCS#8 PEM private key".into()))?;
         let signing_key = provider
             .key_provider
-            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
-            .map_err(|e| MoqServerError::Tls(format!("load private key failed: {e}")))?;
-
+            .load_private_key(PrivateKeyDer::Pkcs8(key_der))
+            .map_err(|_| MoqServerError::Tls("invalid PKCS#8 private key".into()))?;
+        let sha256_hex = sha256_lower_hex(&leaf_der);
         let certified_key = Arc::new(CertifiedKey::new(certs, signing_key));
+        let bundle = ActiveCertBundle::checked(certified_key, &leaf_der, sha256_hex)?;
         Ok(Arc::new(Self {
-            active: Arc::new(ArcSwap::from_pointee(ActiveCertBundle {
-                certified_key,
-                cert_der: leaf_der,
-                sha256_hex,
-            })),
+            active: ArcSwap::from_pointee(bundle),
+            hashes: Arc::new(ArcSwap::from_pointee(Vec::new())),
             is_ephemeral: false,
             provider,
         }))
@@ -192,7 +270,7 @@ impl DynamicMoqCertResolver {
     pub fn hashes_handle(&self) -> MoqCertHashesHandle {
         if self.is_ephemeral {
             MoqCertHashesHandle {
-                inner: Some(self.active.clone()),
+                inner: Some(self.hashes.clone()),
             }
         } else {
             MoqCertHashesHandle::empty()
@@ -202,21 +280,13 @@ impl DynamicMoqCertResolver {
     pub fn is_ephemeral(&self) -> bool {
         self.is_ephemeral
     }
-
-    pub fn rotate_ephemeral(&self) -> MoqServerResult<String> {
-        if !self.is_ephemeral {
-            return Ok(self.active.load().sha256_hex.clone());
-        }
-        let next = build_ephemeral_bundle(&self.provider)?;
-        let hex = next.sha256_hex.clone();
-        self.active.store(Arc::new(next));
-        Ok(hex)
-    }
 }
 
 impl ResolvesServerCert for DynamicMoqCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.active.load().certified_key.clone())
+        let active = self.active.load();
+        active.remaining(SystemTime::now()).ok()?;
+        Some(active.certified_key.clone())
     }
 }
 
@@ -263,22 +333,22 @@ fn build_ephemeral_bundle(provider: &CryptoProvider) -> MoqServerResult<ActiveCe
         signing_key,
     ));
 
-    Ok(ActiveCertBundle {
-        certified_key,
-        cert_der,
-        sha256_hex,
-    })
+    ActiveCertBundle::checked(certified_key, &cert_der, sha256_hex)
 }
 
 #[allow(deprecated)]
-pub fn build_quic_server_config(
+pub async fn build_quic_server_config(
     cfg: &MoqServerConfig,
 ) -> MoqServerResult<(quinn_proto::ServerConfig, Arc<DynamicMoqCertResolver>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let resolver = if let (Some(cert_p), Some(key_p)) = (&cfg.cert_path, &cfg.key_path) {
-        DynamicMoqCertResolver::from_pem_files(cert_p, key_p, provider.clone())?
-    } else {
-        DynamicMoqCertResolver::generate_ephemeral(provider.clone())?
+    let resolver = match &cfg.certificate {
+        CertificateSource::Pem(paths) => {
+            DynamicMoqCertResolver::from_pem_files(&paths.cert, &paths.key, provider.clone())
+                .await?
+        }
+        CertificateSource::Ephemeral => {
+            DynamicMoqCertResolver::generate_ephemeral(provider.clone())?
+        }
     };
 
     let mut tls_cfg = RustlsServerConfig::builder_with_provider(provider)
@@ -306,9 +376,7 @@ pub fn build_quic_server_config(
     transport.stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
     transport.datagram_receive_buffer_size(Some(1_048_576));
     transport.datagram_send_buffer_size(1_048_576);
-    if let Ok(idle) = Duration::from_millis(cfg.idle_timeout_ms).try_into() {
-        transport.max_idle_timeout(Some(idle));
-    }
+    transport.max_idle_timeout(Some(cfg.idle_timeout));
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     server_cfg.transport = Arc::new(transport);
 
@@ -325,27 +393,39 @@ fn sha256_lower_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn parse_pem_blocks(pem: &str, label_suffix: &str) -> Vec<Vec<u8>> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let mut out = Vec::new();
-    let mut in_block = false;
-    let mut b64 = String::new();
-    for line in pem.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("-----BEGIN ") && trimmed.ends_with(&format!("{label_suffix}-----"))
-        {
-            in_block = true;
-            b64.clear();
-        } else if trimmed.starts_with("-----END ")
-            && trimmed.ends_with(&format!("{label_suffix}-----"))
-        {
-            in_block = false;
-            if let Ok(der) = STANDARD.decode(&b64) {
-                out.push(der);
-            }
-        } else if in_block {
-            b64.push_str(trimmed);
-        }
-    }
-    out
+#[test]
+#[allow(deprecated)]
+fn rotation_publishes_before_switch_and_expires_closed() {
+    let resolver = DynamicMoqCertResolver::generate_ephemeral(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .unwrap();
+    let pins = resolver.hashes_handle();
+    let original = resolver.active.load_full();
+    let now = SystemTime::now();
+    let expires = now + HASH_PROPAGATION + Duration::from_secs(1);
+    resolver.active.store(Arc::new(ActiveCertBundle {
+        certified_key: original.certified_key.clone(),
+        valid_from: original.valid_from,
+        expires,
+        sha256_hex: original.sha256_hex.clone(),
+    }));
+    let mut rotation = Rotation::default();
+    let delay = rotation.maintain(&resolver, now).unwrap();
+    assert_eq!(delay, (HASH_PROPAGATION + Duration::from_secs(1)) / 2);
+    assert!(now + delay < expires);
+    let both = pins.current_sha256_hashes();
+    assert_eq!(both.len(), 2);
+    assert_ne!(both[0], both[1]);
+    let serving = resolver.active.load_full();
+    assert_eq!(serving.sha256_hex, both[0]);
+    assert!(serving.remaining(expires).is_err());
+    assert!(
+        serving
+            .remaining(serving.valid_from - Duration::from_secs(1))
+            .is_err()
+    );
+    rotation.maintain(&resolver, now + delay).unwrap();
+    assert_eq!(resolver.active.load().sha256_hex, both[1]);
+    assert_eq!(pins.current_sha256_hashes(), [both[1].clone()]);
 }

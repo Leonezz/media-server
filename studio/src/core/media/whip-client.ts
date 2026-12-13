@@ -97,7 +97,7 @@ export async function startWhipPublish(opts: {
       pc.localDescription?.sdp ?? tunedOfferSdp ?? offer.sdp ?? '',
       audioMode,
     );
-  });
+  }, 'whip');
 
   const applyVideoMaxBitrate = async (kbps: number) => {
     configuredMaxKbps = kbps;

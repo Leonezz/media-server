@@ -6,12 +6,17 @@ use std::{
 use clap::Parser;
 use observability::ObservabilityHub;
 
-use crate::logger::{LoggerConfig, setup_logger_with_observability};
+use crate::logger::setup_logger_with_observability;
 
-mod errors;
 mod logger;
 
 fn main() {
+    let config = yam_server::config::AppConfig::load(yam_server::cli::AppCli::parse())
+        .and_then(|config| config.validate().map(|()| config))
+        .unwrap_or_else(|err| {
+            eprintln!("invalid configuration: {err}");
+            process::exit(1);
+        });
     let worker_idx = AtomicUsize::new(0);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -22,54 +27,26 @@ fn main() {
         .build()
         .expect("failed to build tokio multi-thread runtime");
 
-    runtime.block_on(async_main());
+    runtime.block_on(async_main(config));
 }
 
-async fn async_main() {
-    let cli = yam_server::cli::AppCli::parse();
-    let config_path = cli.config.clone().map(|v| v.to_string_lossy().to_string());
-    let config = yam_server::config::AppConfig::new(config_path);
+async fn async_main(config: yam_server::config::AppConfig) {
+    let obs_hub = ObservabilityHub::with_defaults();
 
-    if let Err(err) = config {
-        eprintln!("app config is not valid: {err}");
+    let otlp = observability::OtlpRuntime::start(config.otlp().clone())
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!("telemetry initialization failed: {error}");
+            process::exit(1);
+        });
+    if let Err(err) = setup_logger_with_observability(config.logger(), &otlp) {
+        eprintln!("logger initialization failed: {err}");
         process::exit(1);
     }
 
-    let mut config = config.unwrap();
-    if let Err(err) = config.apply(cli) {
-        eprintln!("failed to apply CLI / environment overrides: {err}");
-        process::exit(1);
-    }
-    if let Err(err) = config.validate() {
-        eprintln!("config is not valid: {err}");
-        process::exit(1);
-    }
-
-    let logger_config = LoggerConfig {
-        level: config.logger.level.clone(),
-        dir: config.logger.dir.clone(),
-    };
-
-    let (obs_hub, event_layer) = ObservabilityHub::with_defaults();
-    if let Err(err) = obs_hub.install_prometheus_recorder() {
-        eprintln!("warning: failed to install prometheus recorder: {err}");
-    }
-
-    let otlp_cfg = observability::OtlpConfig::new(
-        config.observability.otlp_enable,
-        &config.observability.otlp_endpoint,
-        &config.observability.service_name,
-    );
-    let otlp_layer = observability::OtlpTraceLayer::new(otlp_cfg);
-
-    setup_logger_with_observability(
-        format!("{},hyper=off", logger_config.level),
-        logger_config,
-        event_layer,
-        otlp_layer,
-    );
-
-    if let Err(err) = yam_server::app_run_with_observability(config, obs_hub).await {
+    let outcome = yam_server::app_run_with_observability(config, obs_hub).await;
+    otlp.shutdown().await;
+    if let Err(err) = outcome {
         eprintln!("media server failed: {err}");
         process::exit(1);
     }

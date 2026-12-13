@@ -20,10 +20,26 @@ pub enum ClientUtilsError {
     RedirectLimitExceeded(usize),
     #[error("auth challenge error: {0}")]
     AuthChallenge(String),
+    #[cfg(feature = "media-sink")]
+    #[error("media delivery failed: {0}")]
+    Delivery(#[from] media_core::delivery::DeliveryError),
+    #[cfg(feature = "media-sink")]
+    #[error("invalid media budget: {0}")]
+    Limits(#[from] media_core::delivery::InvalidLimits),
+    #[error("client session cancelled")]
+    Cancelled,
+    #[error("media sink stalled")]
+    DeliveryTimeout,
     #[error("media sink closed")]
     SinkClosed,
-    #[error("operation timed out")]
-    Timeout,
+    #[error("dial timed out during {0:?}")]
+    DialTimeout(crate::dial::DialStage),
+    #[error("dial failed during {stage:?}: {source}")]
+    Dial {
+        stage: crate::dial::DialStage,
+        #[source]
+        source: Box<Self>,
+    },
 }
 
 pub type ClientUtilsResult<T> = Result<T, ClientUtilsError>;

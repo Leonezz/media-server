@@ -6,7 +6,7 @@ use codec_common::{
     video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
 };
 use rtmp_formats::{
-    chunk::{RtmpChunkMessageBody, errors::ChunkMessageError, reader::Reader, writer::Writer},
+    chunk::{RtmpChunkMessageBody, reader::Reader, writer::Writer},
     commands::{
         ConnectCommandRequest, ConnectCommandRequestObject, CreateStreamCommandRequest,
         OnStatusCommand, PlayCommand, PublishCommand, RtmpS2CCommands,
@@ -17,7 +17,8 @@ use rtmp_formats::{
     user_control::UserControlEvent,
 };
 use server_utils::auth::{
-    Action, AuthCredential, AuthFuture, AuthMiddleware, AuthProtocol, AuthRequest, Grant,
+    AccessPolicy, Action, Approval, AuthCredential, AuthFuture, AuthProtocol, AuthRequest,
+    Authenticator, Decision, Identity, PolicyInput,
 };
 use stream_center::{gop::MediaFrame, stream_center::StreamCenter};
 use stream_types::{PublicAttributes, ReplayPolicy, StreamIdentifier};
@@ -33,8 +34,11 @@ use crate::consts::response_code;
 
 fn read_status(reader: &mut Reader, bytes: &mut BytesMut) -> Option<OnStatusCommand> {
     loop {
-        match reader.read(bytes, false) {
-            Ok(Some(msg)) => match msg.chunk_message_body {
+        match reader.read_chunk(bytes, false) {
+            Ok(Some(rtmp_formats::chunk::reader::InboundChunkStep {
+                completed: Some((msg, _)),
+                ..
+            })) => match msg.chunk_message_body {
                 RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(
                     SetChunkSize { chunk_size },
                 )) => {
@@ -49,7 +53,9 @@ fn read_status(reader: &mut Reader, bytes: &mut BytesMut) -> Option<OnStatusComm
                 _ => {}
             },
             Ok(None) => return None,
-            Err(ChunkMessageError::IncompleteChunk) => continue,
+            Ok(Some(rtmp_formats::chunk::reader::InboundChunkStep {
+                completed: None, ..
+            })) => continue,
             Err(err) => panic!("could not decode onStatus: {err:?}"),
         }
     }
@@ -161,29 +167,16 @@ async fn tcp_loopback_publish_and_full_duplex_play_with_live_ping() {
 #[derive(Debug)]
 struct LoopbackPolicy;
 
-impl AuthMiddleware for LoopbackPolicy {
+impl Authenticator for LoopbackPolicy {
     fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
             assert_eq!(request.meta.protocol, AuthProtocol::Rtmp);
             assert!(request.meta.peer_addr.unwrap().ip().is_loopback());
-            let (stream, role) = match request.action {
-                Action::Publish(intent) => (&intent.stream, "publisher"),
-                Action::Play(intent) => {
-                    assert_eq!(intent.options.replay(), ReplayPolicy::LiveOnly);
-                    (&intent.stream, "player")
-                }
-                _ => panic!("unexpected RTMP action"),
+            let AuthCredential::QueryToken(value) = request.credential else {
+                panic!("missing query token")
             };
-            assert_eq!(stream.to_string(), "live/test_stream");
-            assert_eq!(
-                request.credential,
-                &AuthCredential::QueryToken(format!("PRIVATE-{role}"))
-            );
-            Ok(Grant {
-                subject: Some("PRIVATE-subject".into()),
-                attributes: PublicAttributes::new(role.into()).unwrap(),
-                ..Default::default()
-            })
+            let role = value.strip_prefix("PRIVATE-").unwrap().to_owned();
+            Ok(Identity::authenticated("test", role))
         })
     }
 }
@@ -212,8 +205,11 @@ async fn tcp_loopback_inner() {
                         write_timeout_ms: 5_000,
                         read_timeout_ms: 5_000,
                     },
-                )
-                .with_auth(Arc::new(LoopbackPolicy));
+                    server_utils::auth::AdmissionService::new(
+                        Arc::new(LoopbackPolicy),
+                        Arc::new(LoopbackPolicy),
+                    ),
+                );
                 let _ = sess.run().await;
                 let _ = sess.clean_up().await;
             });
@@ -360,8 +356,11 @@ async fn tcp_loopback_inner() {
     let mut got_pong = false;
     while !(got_video && got_pong) {
         loop {
-            match play_reader.read(&mut play_rx, false) {
-                Ok(Some(msg)) => match msg.chunk_message_body {
+            match play_reader.read_chunk(&mut play_rx, false) {
+                Ok(Some(rtmp_formats::chunk::reader::InboundChunkStep {
+                    completed: Some((msg, _)),
+                    ..
+                })) => match msg.chunk_message_body {
                     RtmpChunkMessageBody::RtmpUserMessage(body) => {
                         if let RtmpUserMessageBody::Video { payload } = *body {
                             assert_eq!(payload, expected_vp8_payload);
@@ -376,7 +375,9 @@ async fn tcp_loopback_inner() {
                     _ => {}
                 },
                 Ok(None) => break,
-                Err(ChunkMessageError::IncompleteChunk) => continue,
+                Ok(Some(rtmp_formats::chunk::reader::InboundChunkStep {
+                    completed: None, ..
+                })) => continue,
                 Err(e) => panic!("play media decode error: {e:?}"),
             }
         }
@@ -389,4 +390,69 @@ async fn tcp_loopback_inner() {
     drop(pub_sock);
     let _ = accept_task.await;
     center_task.abort();
+}
+
+impl AccessPolicy for LoopbackPolicy {
+    fn evaluate(
+        &self,
+        request: PolicyInput<'_>,
+    ) -> Result<Decision, server_utils::auth::AuthError> {
+        let (stream, role) = match request.action {
+            Action::Publish(intent) => (&intent.stream, "publisher"),
+            Action::Play(intent) => {
+                assert_eq!(intent.options.replay(), ReplayPolicy::LiveOnly);
+                (&intent.stream, "player")
+            }
+            _ => panic!("unexpected RTMP action"),
+        };
+        assert_eq!(stream.to_string(), "live/test_stream");
+        assert_eq!(
+            request.subject,
+            &server_utils::auth::Subject::Authenticated {
+                issuer: "test".into(),
+                id: role.into()
+            }
+        );
+        Ok(Decision::Allow(Approval {
+            attributes: PublicAttributes::new(role.into()).unwrap(),
+            ..Default::default()
+        }))
+    }
+}
+
+#[tokio::test]
+async fn repeated_publish_authorization_can_only_shorten_the_active_grant() {
+    use server_utils::auth::{PublishIntent, RequestMeta, Subject, authorize};
+    let service = AdmissionService::new(Arc::new(LoopbackPolicy), Arc::new(LoopbackPolicy));
+    let request = authorize(
+        &service,
+        RequestMeta::new(
+            AuthProtocol::Rtmp,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            None,
+        ),
+        PublishIntent {
+            stream: StreamIdentifier::new("live".into(), "test_stream".into()).unwrap(),
+        },
+        &AuthCredential::QueryToken("PRIVATE-publisher".into()),
+    )
+    .await
+    .unwrap();
+    let mut active = request.grant().clone();
+    let expiry = tokio::time::Instant::now() + Duration::from_secs(60);
+    active.expires_at = Some(expiry);
+    let mut next = active.clone();
+    next.expires_at = Some(expiry + Duration::from_millis(1));
+    assert!(binding::confirm_publish_grant(&mut active, &next));
+    assert_eq!(active.expires_at, Some(expiry));
+    next.expires_at = Some(expiry - Duration::from_secs(1));
+    assert!(binding::confirm_publish_grant(&mut active, &next));
+    assert_eq!(active.expires_at, next.expires_at);
+    next.attributes = PublicAttributes::default();
+    assert!(!binding::confirm_publish_grant(&mut active, &next));
+    active.subject = Subject::Anonymous;
+    assert!(!binding::confirm_publish_grant(
+        &mut active.clone(),
+        &active
+    ));
 }

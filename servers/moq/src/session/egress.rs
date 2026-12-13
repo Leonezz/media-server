@@ -1,12 +1,12 @@
 //! One StreamCenter subscription feeds the cache and every active track alias.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use moq_adapter::egress::{
-    MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject,
+    MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
 };
 use moq_formats::{
-    primitives::{Location, RequestId, TrackAlias},
+    primitives::{FullTrackName, Location, RequestId, TrackAlias, TrackNamespace},
     transport::{
         messages::{FetchMode, FetchRequest, SubscribeRequest},
         params::{GroupOrder, SubscriptionFilter},
@@ -25,6 +25,7 @@ use crate::obs::{MoqSessionObs, MoqTrackSnapshot};
 struct SubscriberTrack {
     request_id: RequestId,
     kind: MoqStandardTrackKind,
+    range: SubscriptionRange,
     alias: TrackAlias,
     order: GroupOrder,
     groups: u64,
@@ -33,11 +34,14 @@ struct SubscriberTrack {
 }
 
 impl SubscriberTrack {
-    fn send(&mut self, moqt: &mut MoqtSessionEngine, obj: &PackagedMoqObject) {
+    fn send(&mut self, moqt: &mut MoqtSessionEngine, obj: &PackagedMoqObject) -> bool {
+        if !self.range.includes(obj) || !moqt.send_subgroup_object(self.alias, obj, self.order) {
+            return false;
+        }
         self.groups += u64::from(obj.object_id.0 == 0);
         self.objects += 1;
         self.bytes += obj.payload.len() as u64;
-        moqt.send_subgroup_object(self.alias, obj, self.order);
+        true
     }
 }
 
@@ -49,7 +53,7 @@ pub(super) struct Egress {
 }
 
 impl Egress {
-    pub(super) async fn new(
+    pub(super) fn new(
         subscription: Subscription,
         moqt: &mut MoqtSessionEngine,
         grant: Grant,
@@ -61,22 +65,8 @@ impl Egress {
             tracks: Vec::new(),
         };
         out.dispatch_pending(moqt, None)?;
-        // A new publication may have announced its tracks before sending its first frame.
-        if out
-            .packager
-            .largest_location(MoqStandardTrackKind::Video)
-            .is_none()
-            && out
-                .packager
-                .largest_location(MoqStandardTrackKind::Audio)
-                .is_none()
-            && let Ok(first) =
-                tokio::time::timeout(Duration::from_millis(60), out.subscription.recv()).await
-            && let Some(first) = first?
-        {
-            out.dispatch_frame(moqt, None, first);
-            out.dispatch_pending(moqt, None)?;
-        }
+        // An empty snapshot is valid. The session loop will receive the first
+        // frame without delaying QUIC timers or unrelated request streams.
         Ok(out)
     }
 
@@ -94,15 +84,14 @@ impl Egress {
         let mut track = SubscriberTrack {
             request_id: request.request_id,
             kind,
+            range: SubscriptionRange::new(request.filter(), self.packager.largest_location(kind)),
             alias,
             order: request.group_order(),
             groups: 0,
             objects: 0,
             bytes: 0,
         };
-        if kind == MoqStandardTrackKind::Catalog
-            || request.filter() != SubscriptionFilter::NextGroupStart
-        {
+        if request.filter() != SubscriptionFilter::NextGroupStart {
             for object in self.packager.latest_cached_group(kind) {
                 track.send(moqt, &object);
             }
@@ -122,6 +111,14 @@ impl Egress {
         if let Err(error) = self.subscription.request_keyframe() {
             tracing::debug!(%error, "MoQ keyframe request was not delivered");
         }
+    }
+
+    pub(super) fn permits_join(&self, id: RequestId, first: Location, last: Location) -> bool {
+        !self.grant.is_expired()
+            && self
+                .tracks
+                .iter()
+                .any(|t| t.request_id == id && t.range.permits(first, last))
     }
 
     pub(super) fn joining_range(
@@ -172,7 +169,7 @@ impl Egress {
         moqt: &mut MoqtSessionEngine,
         obs: Option<&MoqSessionObs>,
     ) -> StreamCenterResult<()> {
-        for _ in 0..self.subscription.len() {
+        for _ in 0..self.subscription.len().min(64) {
             let Some(frame) = self.next_pending()? else {
                 break;
             };
@@ -187,37 +184,13 @@ impl Egress {
         obs: Option<&MoqSessionObs>,
         first: MediaFrame,
     ) -> StreamCenterResult<()> {
-        const MAX_NORMAL_BATCH: usize = 32;
-        const LAG_FAST_FORWARD_THRESHOLD: usize = 180;
-
-        let mut batch = Vec::with_capacity(MAX_NORMAL_BATCH);
-        batch.push(first);
-        let pending = self.subscription.len();
-        let drain_limit = if pending > LAG_FAST_FORWARD_THRESHOLD {
-            pending.min(2048)
-        } else {
-            pending.min(MAX_NORMAL_BATCH - 1)
-        };
-        for _ in 0..drain_limit {
+        self.dispatch_frame(moqt, obs, first);
+        // Signaling gets a turn after every bounded batch. The shared
+        // packager also feeds independent audio aliases and historical FETCH.
+        for _ in 0..self.subscription.len().min(31) {
             let Some(frame) = self.next_pending()? else {
                 break;
             };
-            batch.push(frame);
-        }
-        if pending > LAG_FAST_FORWARD_THRESHOLD {
-            if let Some(last_keyframe) = batch.iter().rposition(MediaFrame::is_video_key_frame) {
-                let mut index = 0;
-                batch.retain(|frame| {
-                    let keep =
-                        index >= last_keyframe || frame.is_sequence_header() || frame.is_metadata();
-                    index += 1;
-                    keep
-                });
-            } else if pending > LAG_FAST_FORWARD_THRESHOLD * 2 {
-                self.request_keyframe();
-            }
-        }
-        for frame in batch {
             self.dispatch_frame(moqt, obs, frame);
         }
         Ok(())
@@ -239,24 +212,25 @@ impl Egress {
         for event in events {
             match event {
                 MoqEgressEvent::GroupEnded { track, group_id } => {
-                    for sub in &self.tracks {
-                        if sub.kind == track {
-                            moqt.finish_subgroup(sub.alias, group_id);
-                        }
-                    }
+                    let stream = &self.subscription.publication().stream_id;
+                    let namespace =
+                        TrackNamespace::from_yams_stream(stream.app(), stream.stream_name());
+                    moqt.finish_track_group(
+                        &FullTrackName::new(namespace, track.track_name()),
+                        group_id,
+                    );
                 }
                 MoqEgressEvent::Object(obj) => {
                     let mut bytes = 0;
                     for sub in &mut self.tracks {
-                        if sub.kind == obj.track {
-                            sub.send(moqt, &obj);
+                        if sub.kind == obj.track && sub.send(moqt, &obj) {
                             bytes += obj.payload.len();
                         }
                     }
                     if bytes > 0
                         && let Some(obs) = obs
                     {
-                        obs.on_media_bytes(Instant::now(), bytes, frame.ingested_at());
+                        obs.on_media_sent(Instant::now(), bytes, frame.ingested_at());
                     }
                 }
             }

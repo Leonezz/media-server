@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use client_utils::{
-    sink::FuturesMpscMediaSink,
+    sink::frame_channel,
     tap::{
         MemoryTap, RtpWireTransport, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent,
         TapSignalingEvent, TapTransportKind,
@@ -26,7 +26,7 @@ use super::{
 async fn missing_stream_returns_not_found_on_describe() {
     let env = TestRtspEnv::start().await;
     let missing_url = format!("rtsp://{}/live/missing_stream", env.addr);
-    let (mut sink, _rx) = FuturesMpscMediaSink::channel(4);
+    let (mut sink, _rx) = frame_channel(4);
     let err = RtspClient::default()
         .pull_into_sink(&missing_url, &mut sink)
         .await
@@ -227,4 +227,60 @@ async fn test_rtsp_udp_unicast_multicodec_e2e() {
             "missing Udp RtpWireTransport tap for {codec:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a_large_frame() {
+    use client_utils::tap::WireTap;
+    use codec_common::video::VideoFrameUnit;
+    use media_core::MediaFrame;
+    use tokio_util::sync::CancellationToken;
+
+    struct StopOnRtp(CancellationToken);
+    impl WireTap for StopOnRtp {
+        const ENABLED: bool = true;
+
+        fn on_event(&mut self, _: std::time::Instant, event: TapEvent) {
+            if matches!(
+                event,
+                TapEvent::TransportUnit {
+                    direction: TapDir::Tx,
+                    kind: TapTransportKind::Rtp { .. },
+                    ..
+                }
+            ) {
+                self.0.cancel();
+            }
+        }
+    }
+
+    let env = TestRtspEnv::start().await;
+    let url = format!("rtsp://{}/live/cancel-batch", env.addr);
+    let config = RtspClientConfig::default();
+    let stop = StopOnRtp(config.session.cancellation.clone());
+    let (tx, task) = start_publisher(&url, RtspClient::new(config).with_tap(stop), None);
+    let mut seq = build_codec_opus_sequence(VideoCodecCommon::VP8);
+    let MediaFrame::Video {
+        payload: VideoFrameUnit::Vp8 { frame },
+        ..
+    } = &mut seq[2]
+    else {
+        panic!()
+    };
+    let mut large = frame.to_vec();
+    large.resize(512 * 1024, 0x77);
+    *frame = large.into();
+    send_frames(&tx, seq.clone()).await;
+    let report = finish(task).await;
+    assert_eq!(report.rtp_packets_sent, 32);
+    assert_eq!(report.frames_published, 0);
+
+    // A normal source EOF, by contrast, must wait for all remaining batches.
+    let url = format!("rtsp://{}/live/drain-batches", env.addr);
+    let (tx, task) = start_publisher(&url, RtspClient::default(), None);
+    send_frames(&tx, seq).await;
+    drop(tx);
+    let complete = finish(task).await;
+    assert!(complete.rtp_packets_sent > 32);
+    assert_eq!(complete.frames_published, 4);
 }

@@ -1,12 +1,13 @@
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Instant,
 };
 
 use client_utils::tap::{TapUnitId, WireTap};
 use codec_common::video::VideoCodecCommon;
 use media_core::{MediaFrame, StreamMetadata};
-use moq_adapter::codec_bridge::{decode_audio_config_from_track, decode_video_config_from_track};
+use moq_adapter::ingest::MoqIngestEngine;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfCatalog, MsfTrack, MsfTrackRole},
@@ -15,31 +16,14 @@ use moq_formats::{
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 
-use super::{MoqClientEngine, MoqSessionMode};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VideoTrackConfigKey {
-    track_name: String,
-    codec: Option<String>,
-    init_data: Option<String>,
-    width: Option<u32>,
-    height: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AudioTrackConfigKey {
-    codec: Option<String>,
-    init_data: Option<String>,
-    samplerate: Option<u32>,
-}
+use super::{MoqClientEngine, MoqClientEngineEvent, MoqSessionMode};
 
 #[derive(Default)]
 pub(super) struct CatalogSelection {
     request_id: Option<RequestId>,
     preferred_video: Option<String>,
     subscriptions: HashMap<String, (RequestId, bool)>,
-    last_emitted_video_cfg_key: Option<VideoTrackConfigKey>,
-    last_emitted_audio_cfg_keys: HashMap<String, AudioTrackConfigKey>,
+    emitted: HashMap<String, Arc<MediaFrame>>,
 }
 
 impl CatalogSelection {
@@ -115,77 +99,64 @@ impl CatalogSelection {
         }
     }
 
-    fn config_changes(&mut self, mode: &MoqSessionMode, cat: &MsfCatalog) -> Vec<MediaFrame> {
+    pub(super) fn selected(&self, mode: &MoqSessionMode, name: &str) -> bool {
+        match mode {
+            MoqSessionMode::PullFetch { track_name, .. } => track_name == name,
+            MoqSessionMode::PullSubscribe { .. } => self.subscriptions.contains_key(name),
+            MoqSessionMode::Push { .. } => false,
+        }
+    }
+
+    fn config_changes(
+        &mut self,
+        mode: &MoqSessionMode,
+        cat: &MsfCatalog,
+        ingest: &MoqIngestEngine,
+    ) -> Vec<MediaFrame> {
         let mut meta = StreamMetadata::default();
 
         let mut cfg_frames = Vec::new();
 
+        let mut active = HashMap::new();
         for track in &cat.tracks {
-            let selected = match mode {
-                MoqSessionMode::PullFetch { track_name, .. } => track_name == &track.name,
-                MoqSessionMode::PullSubscribe { .. } => {
-                    self.subscriptions.contains_key(&track.name)
-                }
-                MoqSessionMode::Push { .. } => false,
-            };
-            if !selected {
+            if !self.selected(mode, &track.name) {
                 continue;
             }
-            let role = classify_msf_track_role(track);
-            let codec_str = track.codec.as_ref().map(ToString::to_string);
-            match role {
-                MsfTrackRole::Video => {
-                    let key = VideoTrackConfigKey {
-                        track_name: track.name.clone(),
-                        codec: codec_str,
-                        init_data: track.init_data.clone(),
-                        width: track.width,
-                        height: track.height,
-                    };
-                    if self.last_emitted_video_cfg_key.as_ref() != Some(&key)
-                        && let Ok(Some(vcfg)) = decode_video_config_from_track(track)
-                    {
-                        self.last_emitted_video_cfg_key = Some(key);
-                        meta.video_codec = Some(VideoCodecCommon::from(&vcfg));
-                        meta.width = track.width;
-                        meta.height = track.height;
-                        meta.frame_rate = track.framerate;
-                        meta.video_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
-
-                        cfg_frames.push(MediaFrame::VideoConfig {
-                            timestamp_nano: 0,
-                            config: Box::new(vcfg),
-                            layer_id: None,
-                        });
-                    }
-                }
-                MsfTrackRole::Audio => {
-                    let key = AudioTrackConfigKey {
-                        codec: codec_str,
-                        init_data: track.init_data.clone(),
-                        samplerate: track.samplerate,
-                    };
-                    if self.last_emitted_audio_cfg_keys.get(&track.name) != Some(&key)
-                        && let Ok(Some((afmt, acfg))) = decode_audio_config_from_track(track)
-                    {
-                        self.last_emitted_audio_cfg_keys
-                            .insert(track.name.clone(), key);
-                        meta.audio_codec = Some((&acfg).into());
-                        meta.audio_sample_rate = Some(afmt.sample_rate.as_hz());
-                        meta.audio_sample_size = Some(afmt.sample_format.bit_depth());
-                        meta.audio_channels = Some(afmt.channels.count());
-                        meta.audio_data_rate = track.bitrate.map(|b| (b as f64) / 1000.0);
-
-                        cfg_frames.push(MediaFrame::AudioConfig {
-                            timestamp_nano: 0,
-                            audio_format: afmt,
-                            config: Box::new(acfg),
-                        });
-                    }
-                }
-                _ => {}
+            let Some(config) = ingest.track_config(&track.name) else {
+                continue;
+            };
+            active.insert(track.name.clone(), config.clone());
+            if self
+                .emitted
+                .get(&track.name)
+                .is_some_and(|previous| Arc::ptr_eq(previous, config))
+            {
+                continue;
             }
+            match config.as_ref() {
+                MediaFrame::VideoConfig { config, .. } => {
+                    meta.video_codec = Some(VideoCodecCommon::from(config.as_ref()));
+                    meta.width = track.width;
+                    meta.height = track.height;
+                    meta.frame_rate = track.framerate;
+                    meta.video_data_rate = track.bitrate.map(|b| b as f64 / 1000.0);
+                }
+                MediaFrame::AudioConfig {
+                    audio_format,
+                    config,
+                    ..
+                } => {
+                    meta.audio_codec = Some(config.as_ref().into());
+                    meta.audio_sample_rate = Some(audio_format.sample_rate.as_hz());
+                    meta.audio_sample_size = Some(audio_format.sample_format.bit_depth());
+                    meta.audio_channels = Some(audio_format.channels.count());
+                    meta.audio_data_rate = track.bitrate.map(|b| b as f64 / 1000.0);
+                }
+                _ => continue,
+            }
+            cfg_frames.push(config.as_ref().clone());
         }
+        self.emitted = active;
 
         if !cfg_frames.is_empty() {
             cfg_frames.insert(
@@ -243,11 +214,16 @@ impl<T: WireTap> MoqClientEngine<T> {
             return;
         };
         let auth = self.auth_params();
+        let video = self.video_subscribe_request_id();
         if let Some(moqt) = self.driver.moqt_mut() {
             self.catalog
                 .reconcile(&self.mode, &self.namespace, cat, auth, moqt);
         }
-        for frame in self.catalog.config_changes(&self.mode, cat) {
+        if video.is_some() && video != self.video_subscribe_request_id() {
+            self.pending_events
+                .push(MoqClientEngineEvent::VideoTrack { active: false });
+        }
+        for frame in self.catalog.config_changes(&self.mode, cat, &self.ingest) {
             self.emit_pull_frame(now, frame, unit_id);
         }
     }

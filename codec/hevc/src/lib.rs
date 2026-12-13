@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(hvcc.length_size, HevcNaluLengthSize::FourBytes);
         let hvcc_bytes = hvcc.encode_to_bytes().unwrap();
         assert_eq!(hvcc_bytes.len(), hvcc.encoded_len());
-        let decoded_hvcc = HevcDecoderConfigurationRecord::decode_from_bytes(hvcc_bytes).unwrap();
+        let decoded_hvcc = HevcDecoderConfigurationRecord::decode_exact(hvcc_bytes).unwrap();
         assert_eq!(decoded_hvcc, hvcc);
         assert_eq!(
             HevcSps::try_from(

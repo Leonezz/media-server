@@ -6,6 +6,8 @@ use thiserror::Error;
 pub enum TurnClientError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    #[error("TURN encoding failed: {0}")]
+    Encoding(#[from] turn_formats::errors::TurnMessageError),
     #[error("turn allocation failed: {0}")]
     AllocationFailed(String),
     #[error("turn session closed")]

@@ -112,7 +112,7 @@ fn decode_config(
             (fmt, AudioConfig::from(asc))
         }
         AudioCodecCommon::OPUS => {
-            let head = OpusHead::decode_from_bytes(body)?;
+            let head = OpusHead::decode_exact(body)?;
             let cfg = AudioConfig::Opus(OpusConfig::from_opus_head(&head));
             let fmt = cfg.audio_format()?;
             (fmt, cfg)

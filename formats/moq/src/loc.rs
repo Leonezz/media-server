@@ -75,7 +75,7 @@ impl VideoFrameMarking {
 
     #[inline]
     pub fn from_bytes(raw: &[u8]) -> MoqFormatResult<Self> {
-        Self::decode_from_slice(raw)
+        Self::decode_exact(raw)
     }
 }
 
@@ -372,6 +372,6 @@ impl LocHeaderView {
             .or(track_default_timescale)
             .map_or(LOC_MICROSECOND_TIMESCALE, NonZeroU64::get);
         let ns = (u128::from(ticks) * 1_000_000_000u128) / u128::from(scale);
-        Some(ns as u64)
+        u64::try_from(ns).ok()
     }
 }

@@ -14,6 +14,61 @@ mod tests {
         },
     };
 
+    #[test]
+    fn blank_name_roundtrips_and_inspection_resolves_late_rtpmap() {
+        use crate::{attributes::extension::SdpExtensionInspector, builder::SdpBuilder};
+        use wire_codec::{InspectTextReader, TextInspectWith};
+        struct Inspector(std::cell::Cell<bool>);
+        impl SdpExtensionInspector for Inspector {
+            fn inspect_fmtp_params<'a>(
+                &self,
+                pt: u8,
+                name: Option<&str>,
+                _: &'a str,
+                _: &mut InspectTextReader<'a>,
+            ) {
+                assert_eq!((pt, name), (97, Some("H264")));
+                self.0.set(true);
+            }
+        }
+        let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns= \r\nt=0 0\r\nm=video 5000 RTP/AVP 97\r\na=fmtp:97 packetization-mode=1\r\na=rtpmap:97 H264/90000\r\n";
+        let mut parsed = Sdp::parse(sdp).unwrap();
+        assert_eq!(parsed.session_name, " ");
+        assert!(
+            SdpBuilder::new(
+                parsed.origin,
+                parsed.session_name,
+                parsed.time_information.remove(0)
+            )
+            .build()
+            .unwrap()
+            .to_string()
+            .contains("s= \r\n")
+        );
+        let inspector = Inspector(std::cell::Cell::new(false));
+        let _ = Sdp::inspect_text_with(sdp, &inspector);
+        assert!(inspector.0.get());
+    }
+
+    #[test]
+    fn payload_selection_uses_m_line_order_and_matching_attributes() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\nm=video 5000 RTP/AVP 97 96\r\nc=IN IP4 127.0.0.1\r\na=rtpmap:96 VP8/90000\r\na=fmtp:98 packetization-mode=0\r\na=fmtp:97 packetization-mode=1\r\na=rtpmap:97 H264/90000\r\n";
+        let parsed = Sdp::parse(sdp).unwrap();
+        let selected = parsed.media_description[0].rtp_payloads().unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].map.payload_type, 97);
+        assert_eq!(selected[0].fmtp.unwrap().fmt, 97);
+        assert_eq!(selected[1].map.payload_type, 96);
+        assert!(selected[1].fmtp.is_none());
+        for conflict in [
+            "a=rtpmap:97 VP9/90000\r\n",
+            "a=fmtp:97 packetization-mode=2\r\n",
+        ] {
+            let parsed = Sdp::parse(&format!("{sdp}{conflict}")).unwrap();
+            assert!(parsed.media_description[0].rtp_payloads().is_err());
+        }
+    }
+
     const CANONICAL_MARSHAL_SDP: &str = "v=0\r\n\
   o=jdoe 2890844526 2890842807 IN IP4 10.47.16.5\r\n\
   s=SDP Seminar\r\n\
@@ -602,5 +657,122 @@ a=rtpmap:99 h263-1998/90000\r\n";
         let actual = format!("{}", sdp);
         assert_eq!(actual.as_str(), TIME_ZONES_SDPEXPECTED);
         Ok(())
+    }
+}
+
+mod builder_tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use crate::{
+        builder::{SdpBuilder, SdpMediaBuilder},
+        errors::SDPResult,
+        session::{
+            SDPConnectionInformation, SDPMediaProtocol, SDPMediaType, SDPOrigin,
+            SDPTimeInformation, Sdp,
+        },
+    };
+
+    fn origin() -> SDPOrigin {
+        SDPOrigin {
+            user_name: "-".into(),
+            session_id: 123,
+            session_version: 4,
+            unicast_address: "127.0.0.1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn session() -> SdpBuilder {
+        SdpBuilder::new(origin(), "直播".into(), SDPTimeInformation::permanent())
+    }
+
+    fn media(format: &str) -> SdpMediaBuilder {
+        SdpMediaBuilder::new(
+            SDPMediaType::Video,
+            0.into(),
+            SDPMediaProtocol::RtpAvp,
+            format.into(),
+        )
+    }
+
+    #[test]
+    fn session_or_media_connection_and_rejected_ports_round_trip() -> SDPResult<()> {
+        let session_connection = SDPConnectionInformation::unicast(Ipv4Addr::UNSPECIFIED.into());
+        let media_connection = SDPConnectionInformation::unicast(Ipv6Addr::LOCALHOST.into());
+
+        let shared = session()
+            .connection_info(session_connection)
+            .time_info(SDPTimeInformation {
+                start_time: 100,
+                stop_time: 200,
+                repeat_times: Vec::new(),
+            })
+            .media_description(media("96").media_format("97".into()))
+            .media_description(media("98").connection(media_connection.clone()))
+            .build()?;
+        let wire = shared.to_string();
+        let parsed = Sdp::parse(&wire)?;
+        assert_eq!(parsed.session_name, "直播");
+        assert_eq!(parsed.time_information.len(), 2);
+        assert_eq!(parsed.media_description[0].media_line.port.port, 0);
+        assert_eq!(parsed.media_description[0].media_line.format, ["96", "97"]);
+        assert_eq!(parsed.to_string(), wire);
+
+        let per_media = session()
+            .media_description(media("96").connection(media_connection.clone()))
+            .build()?;
+        assert_eq!(
+            Sdp::parse(&per_media.to_string())?.to_string(),
+            per_media.to_string()
+        );
+        assert!(
+            session()
+                .media_description(media("96").connection(media_connection))
+                .media_description(media("98"))
+                .build()
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_required_fields_and_injected_lines() {
+        let connection = SDPConnectionInformation::unicast(Ipv4Addr::LOCALHOST.into());
+        let complete = || session().connection_info(connection.clone());
+        let mut invalid = origin();
+        invalid.user_name = "two words".into();
+        assert!(
+            SdpBuilder::new(invalid, "-".into(), SDPTimeInformation::permanent())
+                .build()
+                .is_err()
+        );
+        for name in ["", "  ", "test\r\na=inactive"] {
+            assert!(
+                SdpBuilder::new(origin(), name.into(), SDPTimeInformation::permanent())
+                    .build()
+                    .is_err()
+            );
+        }
+        for format in ["", "96 97", "96\nm=video"] {
+            assert!(complete().media_description(media(format)).build().is_err());
+            assert!(
+                complete()
+                    .media_description(media("96").media_format(format.into()))
+                    .build()
+                    .is_err()
+            );
+        }
+        for (name, value) in [("control", "track1\r\na=inactive"), ("rtpmap", "bad")] {
+            assert!(
+                complete()
+                    .trivial_attribute(name.into(), Some(value.into()))
+                    .build()
+                    .is_err()
+            );
+        }
+
+        let mut invalid = connection;
+        invalid.connection_address.ttl = Some(256);
+        assert!(session().connection_info(invalid).build().is_err());
     }
 }

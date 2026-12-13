@@ -3,28 +3,25 @@
 use std::{
     collections::HashMap,
     future::pending,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Instant,
+};
+use webrtc_signaling::{
+    WebRtcPatchPayload, WebRtcPatchSessionResponse, WebRtcSelectLayerResponse, WebRtcSignalingError,
 };
 
 use dimpl::DtlsCertificate;
 use rtp_session::clock::ClockAnchor;
-use server_utils::contracts::webrtc::{
-    WebRtcPatchPayload, WebRtcPatchSessionResponse, WebRtcSelectLayerResponse, WebRtcSignalingError,
-};
+use server_utils::auth::{AuthError, AuthorizedRequest, ResourceIntent};
 use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
-    events::{Publication, PublishError, Subscription, TryRecvError},
+    events::{Publication, PublishError, Subscription},
     gop::MediaFrame,
 };
-use tokio::{
-    net::UdpSocket,
-    sync::{mpsc, oneshot},
-    time,
-};
+use tokio::{net::UdpSocket, sync::mpsc, time};
 use tokio_util::bytes::Bytes;
 
 use crate::{
@@ -55,15 +52,31 @@ pub struct IncomingPacket {
 pub enum SessionCommand {
     Packet(IncomingPacket),
     Patch {
+        authorization: Box<AuthorizedRequest<ResourceIntent>>,
         if_match: Option<String>,
         payload: WebRtcPatchPayload,
-        responder: oneshot::Sender<Result<WebRtcPatchSessionResponse, WebRtcSignalingError>>,
+        responder: webrtc_signaling::server::Responder<WebRtcPatchSessionResponse>,
     },
     SelectLayer {
         encoding_id: Option<String>,
-        responder: oneshot::Sender<Result<WebRtcSelectLayerResponse, WebRtcSignalingError>>,
+        responder: webrtc_signaling::server::Responder<WebRtcSelectLayerResponse>,
     },
     Close,
+}
+
+impl SessionCommand {
+    fn reject_closed(self) {
+        let error = WebRtcSignalingError::NotFound("session closed".into());
+        match self {
+            Self::Patch { responder, .. } => {
+                let _ = responder.send(Err(error));
+            }
+            Self::SelectLayer { responder, .. } => {
+                let _ = responder.send(Err(error));
+            }
+            Self::Packet(_) | Self::Close => {}
+        }
+    }
 }
 
 // Command data can include a client-supplied If-Match value or a full packet.
@@ -93,12 +106,6 @@ pub enum SessionNotify {
         session_id: String,
         old_ufrag: String,
     },
-    Closed {
-        session_id: String,
-        session_tag: u32,
-        ufrags: Vec<String>,
-        peer_addr: Option<SocketAddr>,
-    },
 }
 
 pub enum StreamHandle {
@@ -107,14 +114,16 @@ pub enum StreamHandle {
 }
 
 pub struct WebRtcSession {
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
     session_id: String,
     engine: WebRtcPeerEngine,
     udp_sockets: BoundUdpSockets,
     /// Dedicated per-session ephemeral UDP socket used only for `Client <-> TURN Server` legs
     /// in `IceMode::Full`, avoiding `437 Allocation Mismatch` across concurrent sessions.
     turn_udp_v4: Option<Arc<UdpSocket>>,
+    turn_udp_v6: Option<Arc<UdpSocket>>,
     tcp_senders: HashMap<u64, mpsc::Sender<Bytes>>,
-    notify_tx: mpsc::UnboundedSender<SessionNotify>,
+    notify_tx: mpsc::Sender<SessionNotify>,
     cmd_rx: mpsc::Receiver<SessionCommand>,
     stream_handle: StreamHandle,
 }
@@ -127,7 +136,7 @@ impl WebRtcSession {
         cert: DtlsCertificate,
         negotiated: NegotiatedSession,
         udp_sockets: BoundUdpSockets,
-        notify_tx: mpsc::UnboundedSender<SessionNotify>,
+        notify_tx: mpsc::Sender<SessionNotify>,
         cmd_rx: mpsc::Receiver<SessionCommand>,
         stream_handle: StreamHandle,
         obs: WebRtcSessionObs,
@@ -139,6 +148,18 @@ impl WebRtcSession {
             ),
             StreamHandle::Publish(_) => (Vec::new(), None),
         };
+        let mut turn_udp_v4 = None;
+        let mut turn_udp_v6 = None;
+        for addr in ice.turn_server_addresses() {
+            let socket = if addr.is_ipv4() {
+                &mut turn_udp_v4
+            } else {
+                &mut turn_udp_v6
+            };
+            if socket.is_none() {
+                *socket = Some(Arc::new(bind_ephemeral_turn_udp(addr.is_ipv6())?));
+            }
+        }
         let mut engine = WebRtcPeerEngine::new(
             session_id.clone(),
             ClockAnchor::now(),
@@ -148,12 +169,6 @@ impl WebRtcSession {
             whep_initial_layers,
             obs,
         )?;
-        let turn_udp_v4 = if engine.has_turn_servers() {
-            bind_ephemeral_turn_udp_v4().ok().map(Arc::new)
-        } else {
-            None
-        };
-
         // Drain any initial Opus `AudioConfig` queued at construction time.
         while let Some(ev) = engine.pop_event() {
             if let WebRtcPeerEvent::IngressMediaFrame(frame) = ev
@@ -161,16 +176,19 @@ impl WebRtcSession {
             {
                 publication.try_send(frame).map_err(|error| match error {
                     PublishError::Full(_) => StreamCenterError::Busy,
+                    PublishError::FrameTooLarge(_) => StreamCenterError::RequestTooLarge,
                     PublishError::Closed(_) => StreamCenterError::Closed,
                 })?;
             }
         }
 
         Ok(Self {
+            cancel: tokio_util::sync::CancellationToken::new(),
             session_id,
             engine,
             udp_sockets,
             turn_udp_v4,
+            turn_udp_v6,
             tcp_senders: HashMap::new(),
             notify_tx,
             cmd_rx,
@@ -178,7 +196,30 @@ impl WebRtcSession {
         })
     }
 
-    pub async fn run(mut self) {
+    pub(crate) fn lifetime(&self) -> stream_center::events::ResourceLifetime {
+        match &self.stream_handle {
+            StreamHandle::Publish(p) => p.lifetime(),
+            StreamHandle::Subscribe(s) => s.lifetime(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run(self) {
+        self.run_until(tokio_util::sync::CancellationToken::new(), None)
+            .await;
+    }
+    pub(crate) async fn run_until(
+        mut self,
+        shutdown: tokio_util::sync::CancellationToken,
+        expiry: Option<tokio::time::Instant>,
+    ) {
+        let expired = async move {
+            match expiry {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(expired);
         let mut selections = LayerSelections::default();
         let mut answer = None;
         let mut outbound = WriteQueue::default();
@@ -187,13 +228,19 @@ impl WebRtcSession {
             tracing::warn!(session_id = %self.session_id, "engine start error: {}", err);
         }
 
-        let mut turn_buf = if self.turn_udp_v4.is_some() {
+        let mut turn_buf = if self.turn_udp_v4.is_some() || self.turn_udp_v6.is_some() {
             vec![0u8; 65536]
         } else {
             Vec::new()
         };
 
         let close_override = loop {
+            if expiry.is_some_and(|d| d <= tokio::time::Instant::now()) {
+                break Some("grant_expired");
+            }
+            if self.cancel.is_cancelled() {
+                break Some("client_delete");
+            }
             if let Err(reason) = self.drain_engine(&mut outbound) {
                 tracing::warn!(session_id = %self.session_id, reason, "session transport failed");
                 break Some(reason);
@@ -202,21 +249,38 @@ impl WebRtcSession {
                 break None;
             }
             let next_deadline = self.engine.poll_timeout();
-            let turn_sock = self.turn_udp_v4.clone();
+            let turn_v4 = self.turn_udp_v4.clone();
+            let turn_v6 = self.turn_udp_v6.clone();
 
+            let continuing = self.engine.has_pending_egress();
+            let writable = outbound.can_queue_media();
+            let receive_stream =
+                matches!(self.stream_handle, StreamHandle::Publish(_)) || (!continuing && writable);
             // A continuously ready packet channel must not starve media or timers.
             tokio::select! {
-                reply = selections.next() => selections.complete(&mut self, reply),
+                _=self.cancel.cancelled()=>break Some("client_delete"),
+                _=shutdown.cancelled()=>break Some("server_shutdown"),
+                _=&mut expired=>break Some("grant_expired"),
+                reply = selections.next() => {
+                    if selections.complete(&mut self, reply).is_err() {
+                        break Some("layer_selection_timeout");
+                    }
+                },
                 result = PendingAnswer::wait(&mut answer) => {
-                    answer.take().expect("validation has a pending answer").complete(&mut self.engine, result);
+                    answer.take().expect("validation has a pending answer").complete(&mut self, result);
                 }
                 result = outbound.flush_one() => {
+                    if let Some(packet) = outbound.take_sent_rtp() { self.engine.record_sent_rtp(&packet, Instant::now()); }
                     if let Err(reason) = self.check_write(&mut outbound, result) {
                         tracing::warn!(session_id = %self.session_id, reason, "session transport failed");
                         break Some(reason);
                     }
                 }
                 cmd = self.cmd_rx.recv() => {
+                    if self.cancel.is_cancelled() {
+                        if let Some(cmd) = cmd { cmd.reject_closed(); }
+                        break Some("client_delete");
+                    }
                     match cmd {
                         Some(SessionCommand::Packet(pkt)) => {
                             if let (TransportId::Tcp(conn_id), Some(tx)) = (pkt.transport_id, pkt.tcp_tx) {
@@ -232,15 +296,10 @@ impl WebRtcSession {
                                 tracing::warn!(session_id = %self.session_id, "packet handling error: {}", err);
                             }
                         }
-                        Some(SessionCommand::Patch { if_match, payload, responder }) => match payload {
-                            WebRtcPatchPayload::AnswerSdp(sdp) => {
-                                PendingAnswer::start(&mut answer, &self, if_match.as_deref(), &sdp, responder);
-                            }
-                            WebRtcPatchPayload::TrickleIceSdpFrag(body) => {
-                                let res = self.engine.handle_trickle(Instant::now(), if_match.as_deref(), &body);
-                                let _ = responder.send(res);
-                            }
-                        },
+                        Some(SessionCommand::Patch { if_match, payload, responder, authorization }) => {
+                            self.patch(&mut answer, &authorization, if_match.as_deref(), payload, responder);
+                        }
+                        Some(SessionCommand::SelectLayer { ref responder, .. }) if responder.is_closed() => continue,
                         Some(SessionCommand::SelectLayer { encoding_id, responder }) => {
                             selections.enqueue(&self, encoding_id, responder);
                         }
@@ -252,11 +311,11 @@ impl WebRtcSession {
                         }
                     }
                 }
-                turn_recv = recv_optional_udp(turn_sock.as_deref(), &mut turn_buf) => {
-                    if let Ok((n, src_addr)) = turn_recv
+                turn_recv = recv_turn(turn_v4.as_deref(), turn_v6.as_deref(), &mut turn_buf) => {
+                    if let Ok((n, src_addr)) = turn_recv && self.engine.is_turn_server(src_addr)
                         && let Err(err) = self.engine.handle_packet(
                             Instant::now(),
-                            TransportId::UdpV4,
+                            if src_addr.is_ipv4() { TransportId::UdpV4 } else { TransportId::UdpV6 },
                             src_addr,
                             &turn_buf[..n],
                         )
@@ -269,7 +328,15 @@ impl WebRtcSession {
                         tracing::debug!(session_id = %self.session_id, "timeout error: {}", err);
                     }
                 }
-                stream_ev = recv_stream_event(&mut self.stream_handle) => {
+                // Never prefetch another sample over an unfinished frame. A ready
+                // continuation competes fairly with inbound packets and control.
+                () = std::future::ready(()), if continuing && writable => {
+                    if let Err(err) = self.engine.advance_egress(Instant::now()) {
+                        tracing::debug!(session_id = %self.session_id, %err, "WHEP batch failed");
+                    }
+                    tokio::task::yield_now().await;
+                }
+                stream_ev = recv_stream_event(&mut self.stream_handle), if receive_stream => {
                     match stream_ev {
                         StreamLoopEvent::PublishControl(Some(StreamControl::RequestKeyFrame)) => {
                             if let Err(err) = self.engine.request_publisher_keyframe(Instant::now(), None) {
@@ -282,11 +349,9 @@ impl WebRtcSession {
                             }
                         }
                         StreamLoopEvent::PublishControl(None) => break Some("publication_closed"),
-                        StreamLoopEvent::PublishControl(Some(_)) => {}
                         StreamLoopEvent::SubscribeFrame(Ok(Some(media_frame))) => {
-                            if let Err(err) = self.handle_whep_egress_batch(media_frame) {
-                                tracing::warn!(session_id = %self.session_id, %err, "WHEP subscription failed");
-                                break Some("stream_error");
+                            if let Err(err) = self.engine.push_egress_frame(Instant::now(), media_frame) {
+                                tracing::debug!(session_id = %self.session_id, %err, "WHEP frame failed");
                             }
                         }
                         StreamLoopEvent::SubscribeFrame(Err(err)) => {
@@ -302,12 +367,61 @@ impl WebRtcSession {
             }
         };
 
+        self.cmd_rx.close();
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            cmd.reject_closed();
+        }
         let closed = WebRtcSignalingError::NotFound("session closed".into());
         selections.fail_all(closed.clone());
         if let Some(answer) = answer {
-            answer.complete(&mut self.engine, Err(closed));
+            answer.complete(&mut self, Err(closed));
         }
         self.cleanup(close_override).await;
+    }
+
+    fn patch(
+        &mut self,
+        answer: &mut Option<PendingAnswer>,
+        authorization: &AuthorizedRequest<ResourceIntent>,
+        if_match: Option<&str>,
+        payload: WebRtcPatchPayload,
+        responder: webrtc_signaling::server::Responder<WebRtcPatchSessionResponse>,
+    ) {
+        if responder.is_closed() {
+            return;
+        }
+        if authorization.grant().is_expired() {
+            let _ = responder.send(Err(WebRtcSignalingError::Forbidden));
+            return;
+        }
+        match payload {
+            WebRtcPatchPayload::AnswerSdp(sdp) => {
+                PendingAnswer::start(
+                    answer,
+                    self,
+                    if_match,
+                    &sdp,
+                    authorization.grant().expires_at,
+                    responder,
+                );
+            }
+            WebRtcPatchPayload::TrickleIceSdpFrag(body) => {
+                if !responder.begin_mutation() {
+                    return;
+                }
+                let result = self
+                    .engine
+                    .handle_trickle(Instant::now(), if_match, &body, || {
+                        authorization
+                            .authorize_restart()
+                            .map_err(|error| match error {
+                                AuthError::Unavailable => WebRtcSignalingError::Unavailable,
+                                _ => WebRtcSignalingError::Forbidden,
+                            })
+                    });
+                let _ = responder.send(result);
+            }
+        }
     }
 
     fn drain_engine(&mut self, outbound: &mut WriteQueue) -> Result<(), &'static str> {
@@ -321,6 +435,9 @@ impl WebRtcSession {
                                 tracing::debug!(session_id = %self.session_id, "WHIP publisher queue full, frame dropped");
                             }
                             Err(PublishError::Full(_)) => return Err("publication_config_full"),
+                            Err(PublishError::FrameTooLarge(_)) => {
+                                return Err("publication_frame_too_large");
+                            }
                             Err(PublishError::Closed(_)) => return Err("publication_closed"),
                         }
                     }
@@ -332,27 +449,34 @@ impl WebRtcSession {
                 }
                 WebRtcPeerEvent::PeerAddrBound(peer_addr) => {
                     if self.udp_sockets.socket_for(peer_addr).is_some() {
-                        let _ = self.notify_tx.send(SessionNotify::PeerAddrBound {
-                            session_id: self.session_id.clone(),
-                            peer_addr,
-                        });
+                        self.notify_tx
+                            .try_send(SessionNotify::PeerAddrBound {
+                                session_id: self.session_id.clone(),
+                                peer_addr,
+                            })
+                            .map_err(|_| "routing_overload")?;
                     }
                 }
                 WebRtcPeerEvent::UfragRotated(new_ufrag) => {
-                    let _ = self.notify_tx.send(SessionNotify::UfragRotated {
-                        session_id: self.session_id.clone(),
-                        new_ufrag,
-                    });
+                    self.notify_tx
+                        .try_send(SessionNotify::UfragRotated {
+                            session_id: self.session_id.clone(),
+                            new_ufrag,
+                        })
+                        .map_err(|_| "routing_overload")?;
                 }
                 WebRtcPeerEvent::UfragRetired(old_ufrag) => {
-                    let _ = self.notify_tx.send(SessionNotify::UfragRetired {
-                        session_id: self.session_id.clone(),
-                        old_ufrag,
-                    });
+                    self.notify_tx
+                        .try_send(SessionNotify::UfragRetired {
+                            session_id: self.session_id.clone(),
+                            old_ufrag,
+                        })
+                        .map_err(|_| "routing_overload")?;
                 }
                 WebRtcPeerEvent::Closed(_) => {}
             }
         }
+        outbound.select(self.engine.selected_transport());
         while let Some(tx) = self.engine.pop_transmit() {
             match tx.transport_id {
                 TransportId::Tcp(id) => {
@@ -360,21 +484,30 @@ impl WebRtcSession {
                         .tcp_senders
                         .get(&id)
                         .ok_or(WriteError::Closed)
-                        .and_then(|sender| outbound.send_tcp(sender, tx.bytes, tx.is_media));
+                        .and_then(|sender| outbound.send_tcp(id, sender, tx.bytes, tx.is_media));
                     match sent {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            if let Some(packet) = tx.history {
+                                self.engine.record_sent_rtp(&packet, Instant::now());
+                            }
+                        }
                         Ok(false) => self.engine.on_tcp_media_dropped(),
                         Err(error) => self.check_write(outbound, Err(error))?,
                     }
                 }
                 TransportId::UdpV4 | TransportId::UdpV6 | TransportId::TurnRelay(_) => {
-                    if let Some(socket) = self
-                        .turn_socket_for(tx.dst)
-                        .or_else(|| self.udp_sockets.socket_for(tx.dst))
-                    {
+                    let socket = if self.engine.is_turn_server(tx.dst) {
+                        Some(self.turn_socket_for(tx.dst).ok_or("turn_socket_missing")?)
+                    } else {
+                        self.udp_sockets.socket_for(tx.dst)
+                    };
+                    if let Some(socket) = socket {
                         outbound
-                            .send_udp(socket, tx.dst, tx.bytes, tx.is_media)
+                            .send_udp(socket, tx.dst, tx.bytes, tx.is_media, tx.history)
                             .map_err(|e| e.reason())?;
+                        if let Some(packet) = outbound.take_sent_rtp() {
+                            self.engine.record_sent_rtp(&packet, Instant::now());
+                        }
                     }
                 }
             }
@@ -401,63 +534,15 @@ impl WebRtcSession {
     }
 
     fn turn_socket_for(&self, dst: SocketAddr) -> Option<&Arc<UdpSocket>> {
-        if dst.is_ipv4() && self.engine.is_turn_server(dst) {
+        if dst.is_ipv4() {
             self.turn_udp_v4.as_ref()
         } else {
-            None
+            self.turn_udp_v6.as_ref()
         }
-    }
-
-    fn handle_whep_egress_batch(&mut self, first_frame: MediaFrame) -> StreamCenterResult<()> {
-        const MAX_NORMAL_BATCH: usize = 16;
-        const LAG_FAST_FORWARD_THRESHOLD: usize = 180;
-
-        let mut frames = Vec::with_capacity(MAX_NORMAL_BATCH);
-        frames.push(first_frame);
-
-        if let StreamHandle::Subscribe(sub) = &mut self.stream_handle {
-            let pending = sub.len();
-            // Skipping ahead to a video keyframe would also discard audio from
-            // an audio-only answer if the subscription still carries both tracks.
-            let fast_forward = self.engine.has_whep_video() && pending > LAG_FAST_FORWARD_THRESHOLD;
-            let drain_limit = if fast_forward {
-                pending.min(2048)
-            } else {
-                pending.min(MAX_NORMAL_BATCH - 1)
-            };
-            for _ in 0..drain_limit {
-                match sub.try_recv() {
-                    Ok(Some(f)) => frames.push(f),
-                    Ok(None) | Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Failed(err)) => return Err(err),
-                }
-            }
-            if fast_forward {
-                if let Some(last_kf_idx) = frames.iter().rposition(MediaFrame::is_video_key_frame) {
-                    let mut compacted = Vec::with_capacity(frames.len() - last_kf_idx + 4);
-                    for (idx, f) in frames.into_iter().enumerate() {
-                        if idx >= last_kf_idx || f.is_sequence_header() || f.is_metadata() {
-                            compacted.push(f);
-                        }
-                    }
-                    frames = compacted;
-                } else if pending > LAG_FAST_FORWARD_THRESHOLD * 2 {
-                    let _ = sub.request_keyframe();
-                }
-            }
-        }
-
-        let now = Instant::now();
-        for media_frame in frames {
-            if let Err(err) = self.engine.push_egress_frame(now, media_frame) {
-                tracing::debug!(session_id = %self.session_id, "push_egress_frame error: {}", err);
-            }
-        }
-        Ok(())
     }
 
     async fn cleanup(mut self, reason_override: Option<&'static str>) {
-        let summary = self.engine.finish(Instant::now(), reason_override);
+        self.engine.finish(Instant::now(), reason_override);
 
         // Do not advertise a closed session while the source still owns its subscription.
         let result = match self.stream_handle {
@@ -467,32 +552,41 @@ impl WebRtcSession {
         if let Err(error) = result {
             tracing::warn!(session_id = %self.session_id, %error, "failed to release WebRTC stream");
         }
-        let _ = self.notify_tx.send(SessionNotify::Closed {
-            session_id: self.session_id.clone(),
-            session_tag: summary.session_tag,
-            ufrags: summary.ufrags,
-            peer_addr: summary.bound_udp_peer,
-        });
     }
 }
 
-fn bind_ephemeral_turn_udp_v4() -> std::io::Result<UdpSocket> {
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+fn bind_ephemeral_turn_udp(ipv6: bool) -> std::io::Result<UdpSocket> {
+    let addr = if ipv6 {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
     sock.set_nonblocking(true)?;
-    sock.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).into())?;
+    if ipv6 {
+        sock.set_only_v6(true)?;
+    }
+    sock.bind(&addr.into())?;
     UdpSocket::from_std(sock.into())
 }
 
-async fn recv_optional_udp(
-    sock: Option<&UdpSocket>,
+async fn recv_turn(
+    v4: Option<&UdpSocket>,
+    v6: Option<&UdpSocket>,
     buf: &mut [u8],
 ) -> std::io::Result<(usize, SocketAddr)> {
-    match sock {
-        Some(s) => s.recv_from(buf).await,
-        None => pending().await,
+    // Wait for either socket without duplicating the 64 KiB receive buffer.
+    async fn ready(socket: Option<&UdpSocket>) -> std::io::Result<&UdpSocket> {
+        let Some(socket) = socket else {
+            return pending().await;
+        };
+        socket.readable().await?;
+        Ok(socket)
     }
+    let socket = tokio::select! { s = ready(v4) => s?, s = ready(v6) => s? };
+    socket.try_recv_from(buf)
 }
 
 enum StreamLoopEvent {

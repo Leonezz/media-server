@@ -179,7 +179,10 @@ impl<T: WireTap> StunClient<T> {
             tcp_socket.bind(self.local_addr)?;
         }
         let connect_t0 = Instant::now();
-        let stream = tcp_socket.connect(server_addr).await?;
+        let deadline = tokio::time::Instant::now() + self.tx_config.reliable_timeout;
+        let stream = tokio::time::timeout_at(deadline, tcp_socket.connect(server_addr))
+            .await
+            .map_err(|_| StunClientError::Timeout)??;
         let _ = stream.set_nodelay(true);
         if T::ENABLED {
             let local_addr = stream.local_addr()?;
@@ -200,7 +203,9 @@ impl<T: WireTap> StunClient<T> {
         let mut pool = StunTransactionPool::new(self.tx_config);
         let t_send = Instant::now();
         let initial = pool.start_request(t_send, tx_id, server_addr, raw, true, ());
-        framed.send(request).await?;
+        tokio::time::timeout_at(deadline, framed.send(request))
+            .await
+            .map_err(|_| StunClientError::Timeout)??;
         self.emit_handshake_tap(
             t_send,
             TapHandshakeEvent::StunTransaction {
@@ -212,10 +217,6 @@ impl<T: WireTap> StunClient<T> {
                 raw: initial.bytes,
             },
         );
-
-        let deadline = pool
-            .next_timeout()
-            .unwrap_or_else(|| Instant::now() + self.tx_config.reliable_timeout);
 
         loop {
             tokio::select! {
@@ -249,7 +250,7 @@ impl<T: WireTap> StunClient<T> {
                         None => return Err(StunClientError::Timeout),
                     }
                 }
-                _ = tokio::time::sleep_until(deadline.into()) => {
+                _ = tokio::time::sleep_until(deadline) => {
                     return Err(StunClientError::Timeout);
                 }
             }
@@ -262,7 +263,8 @@ mod tests {
     use super::*;
     use client_utils::tap::MemoryTap;
     use stun_formats::{
-        attributes::rfc8489::XorMappedAddress, builder::MessageBuilder, header::TransactionId,
+        attributes::rfc8489::XorMappedAddress, builder::Signing, header::TransactionId,
+        methods::StunMethod,
     };
 
     #[tokio::test]
@@ -276,14 +278,10 @@ mod tests {
             let (_n1, _peer1) = server_sock.recv_from(&mut buf).await.unwrap();
             let (n2, peer2) = server_sock.recv_from(&mut buf).await.unwrap();
             let req = Message::decode(&buf[..n2]).unwrap();
-            let resp = MessageBuilder::new()
-                .binding()
-                .success()
-                .transaction_id(*req.transaction_id())
+            let resp = Message::success_response(&req)
                 .attr(&XorMappedAddress(peer2))
                 .unwrap()
-                .with_fingerprint()
-                .build()
+                .finish(Signing::fingerprint())
                 .unwrap()
                 .encode()
                 .unwrap();
@@ -300,12 +298,8 @@ mod tests {
             })
             .with_tap(tap.clone());
 
-        let req = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(TransactionId::new_random())
-            .with_fingerprint()
-            .build()
+        let req = Message::request(StunMethod::BINDING, TransactionId::new_random())
+            .finish(Signing::fingerprint())
             .unwrap();
         let done = client.request(server_addr, req).await.unwrap();
         // Karn's algorithm: 2 transmissions -> rtt is None

@@ -19,23 +19,24 @@ otlp = ["observability/otlp", "http-server/otlp"]
 tokio = { workspace = true, features = ["net", "rt", "signal", "sync", "time", "macros"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
-clap = { workspace = true, features = ["derive", "env"] }
-serde = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 config = { workspace = true }
 
-observability = { workspace = true }
+observability = { workspace = true, features = ["otlp-config"] }
 rtmp-server = { workspace = true }
 http-server = { workspace = true }
 moq-server = { workspace = true }
 rtsp-server = { workspace = true }
 webrtc-server = { workspace = true }
+ice-formats = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true }
 
-[dev-dependencies]
 stream-types = { workspace = true }
-client-utils = { workspace = true }
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+client-utils = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }

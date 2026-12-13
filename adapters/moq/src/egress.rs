@@ -12,7 +12,7 @@ use moq_formats::{
     loc::{LOC_MICROSECOND_TIMESCALE, LocProperty, VideoFrameMarking},
     msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument},
     primitives::{FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId},
-    transport::messages::FetchMode,
+    transport::{messages::FetchMode, params::SubscriptionFilter},
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{NaluPackaging, WireEncodeWith};
@@ -21,6 +21,44 @@ use crate::{
     codec_bridge::{build_audio_msf_track, build_video_msf_track},
     errors::MoqAdapterResult,
 };
+
+/// Resolve relative boundaries once, at subscription time. The same window
+/// governs cached objects, live delivery, and any dependent Joining FETCH.
+#[derive(Debug, Clone, Copy)]
+pub struct SubscriptionRange {
+    start: Location,
+    end_group: Option<GroupId>,
+}
+
+impl SubscriptionRange {
+    pub fn new(filter: SubscriptionFilter, latest: Option<Location>) -> Self {
+        let (start, end_group) = match filter {
+            SubscriptionFilter::NextGroupStart => (
+                latest.map_or(Location::ZERO, |last| Location {
+                    group: last.group.next(),
+                    object: ObjectId(0),
+                }),
+                None,
+            ),
+            SubscriptionFilter::LatestObject => (Location::ZERO, None),
+            SubscriptionFilter::AbsoluteStart { start } => (start, None),
+            SubscriptionFilter::AbsoluteRange { start, end_group } => (start, Some(end_group)),
+        };
+        Self { start, end_group }
+    }
+
+    pub fn permits(&self, first: Location, last: Location) -> bool {
+        self.start <= first && first <= last && self.end_group.is_none_or(|end| last.group <= end)
+    }
+
+    pub fn includes(&self, object: &PackagedMoqObject) -> bool {
+        let location = Location {
+            group: object.group_id,
+            object: object.object_id,
+        };
+        self.permits(location, location)
+    }
+}
 
 /// Logical track classification inside a single YAMS broadcast.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -85,16 +123,20 @@ struct CachedGroup {
     objects: Vec<PackagedMoqObject>,
 }
 
+#[derive(Debug, Default, Clone)]
+struct CatalogConfig {
+    video_config: Option<VideoConfig>,
+    video_extradata: Option<Bytes>,
+    audio_config: Option<AudioConfig>,
+    metadata: Option<StreamMetadata>,
+}
+
 /// Pure synchronous Sans-I/O egress packager converting [`MediaFrame`]s into MSF Catalog + LOC Objects,
 /// with bounded recent-group caching to serve standalone and joining `FETCH` requests deterministically.
 #[derive(Debug)]
 pub struct MoqEgressEngine {
     max_cached_groups: usize,
-    video_config: Option<VideoConfig>,
-    video_extradata: Option<Bytes>,
-    audio_config: Option<AudioConfig>,
-    metadata: Option<StreamMetadata>,
-
+    config: CatalogConfig,
     catalog_group: Option<GroupId>,
     latest_catalog_object: Option<PackagedMoqObject>,
 
@@ -122,10 +164,7 @@ impl MoqEgressEngine {
     pub fn new(max_cached_groups: usize) -> Self {
         Self {
             max_cached_groups: max_cached_groups.max(1),
-            video_config: None,
-            video_extradata: None,
-            audio_config: None,
-            metadata: None,
+            config: CatalogConfig::default(),
             catalog_group: None,
             latest_catalog_object: None,
             video_group: None,
@@ -234,7 +273,7 @@ impl MoqEgressEngine {
         }
     }
 
-    /// Retrieve the latest cached GOP snapshot for fast-start subscriber bootstrap.
+    /// Bootstrap a subscriber from the current group. Closed groups remain available to FETCH.
     pub fn latest_cached_group(&self, track: MoqStandardTrackKind) -> Vec<PackagedMoqObject> {
         match track {
             MoqStandardTrackKind::Catalog => self.latest_catalog_object.iter().cloned().collect(),
@@ -245,6 +284,8 @@ impl MoqEgressEngine {
             MoqStandardTrackKind::Audio => self
                 .audio_cache
                 .back()
+                // A video keyframe can end an audio group before the next audio frame arrives.
+                .filter(|g| Some(g.group_id) == self.audio_group)
                 .map_or_else(Vec::new, |g| g.objects.clone()),
         }
     }
@@ -255,33 +296,20 @@ impl MoqEgressEngine {
 
         match frame {
             MediaFrame::Metadata { metadata, .. } => {
-                self.metadata = Some((**metadata).clone());
-                if (self.video_config.is_some() || self.audio_config.is_some())
-                    && let Some(cat_ev) = self.rebuild_catalog()?
-                {
-                    out.extend(cat_ev);
-                }
+                out.extend(self.update_catalog(|c| c.metadata = Some((**metadata).clone()))?);
             }
             MediaFrame::VideoConfig { config, .. } => {
-                self.video_config = Some((**config).clone());
-                if let Some(cat_evs) = self.rebuild_catalog()? {
-                    out.extend(cat_evs);
-                }
-                if let Some(extradata) = &self.video_extradata {
-                    self.pending_inline_video_config = Some(extradata.clone());
-                }
+                out.extend(self.update_catalog(|c| c.video_config = Some((**config).clone()))?);
+                self.pending_inline_video_config = self.config.video_extradata.clone();
             }
             MediaFrame::AudioConfig { config, .. } => {
-                self.audio_config = Some((**config).clone());
-                if let Some(cat_evs) = self.rebuild_catalog()? {
-                    out.extend(cat_evs);
-                }
+                out.extend(self.update_catalog(|c| c.audio_config = Some((**config).clone()))?);
             }
             MediaFrame::Video {
                 frame_info,
                 payload,
             } => {
-                if self.video_config.is_none() {
+                if self.config.video_config.is_none() {
                     match payload {
                         VideoFrameUnit::Vp8 { frame: vp8_raw } => {
                             let cfg = Vp8FrameHeader::inspect(vp8_raw)
@@ -290,10 +318,9 @@ impl MoqEgressEngine {
                                     h.keyframe().map(Vp8VideoConfig::from_keyframe_header)
                                 })
                                 .unwrap_or_default();
-                            self.video_config = Some(VideoConfig::Vp8(cfg));
-                            if let Some(cat_evs) = self.rebuild_catalog()? {
-                                out.extend(cat_evs);
-                            }
+                            out.extend(self.update_catalog(|c| {
+                                c.video_config = Some(VideoConfig::Vp8(cfg))
+                            })?);
                         }
                         VideoFrameUnit::Vp9 { frame: vp9_raw } => {
                             let cfg = inspect_vp9_sample(vp9_raw)
@@ -303,10 +330,9 @@ impl MoqEgressEngine {
                                         .map(|i| Vp9VideoConfig::from_intra_info(h.profile, i))
                                 })
                                 .unwrap_or_default();
-                            self.video_config = Some(VideoConfig::Vp9(cfg));
-                            if let Some(cat_evs) = self.rebuild_catalog()? {
-                                out.extend(cat_evs);
-                            }
+                            out.extend(self.update_catalog(|c| {
+                                c.video_config = Some(VideoConfig::Vp9(cfg))
+                            })?);
                         }
                         VideoFrameUnit::Av1 { frame: av1_raw } => {
                             let cfg = inspect_av1_sample(av1_raw.clone())
@@ -318,16 +344,44 @@ impl MoqEgressEngine {
                                     Some(Av1VideoConfig::from_sequence_header(&seq, obus))
                                 })
                                 .unwrap_or_default();
-                            self.video_config = Some(VideoConfig::from(cfg));
-                            if let Some(cat_evs) = self.rebuild_catalog()? {
-                                out.extend(cat_evs);
-                            }
+                            out.extend(self.update_catalog(|c| {
+                                c.video_config = Some(VideoConfig::from(cfg))
+                            })?);
                         }
                         VideoFrameUnit::H264 { .. } | VideoFrameUnit::Hevc { .. } => {}
                     }
                 }
 
+                if self
+                    .config
+                    .video_config
+                    .as_ref()
+                    .map(codec_common::video::VideoCodecCommon::from)
+                    != Some(frame_info.codec_id)
+                {
+                    return Err(crate::errors::MoqAdapterError::UnsupportedCodec(
+                        "missing matching video configuration".into(),
+                    ));
+                }
+                // Prepare all fallible bytes before allocating a location or ending a group.
+                let avcc_bytes = payload.encode_with_to_bytes(NaluPackaging::LengthPrefixed {
+                    len_bytes: crate::codec_bridge::MOQ_NAL_WIDTH,
+                })?;
                 let is_key = frame.is_video_key_frame();
+                // Align audio group boundary with new video GOP
+                if is_key
+                    && let Some(prev_a) = self.audio_group
+                    && self.audio_frames_in_group > 0
+                {
+                    out.push(MoqEgressEvent::GroupEnded {
+                        track: MoqStandardTrackKind::Audio,
+                        group_id: prev_a,
+                    });
+                    let next_a = prev_a.next();
+                    self.audio_group = Some(next_a);
+                    self.audio_next_obj = ObjectId(0);
+                    self.audio_frames_in_group = 0;
+                }
                 let group_id = match (self.video_group, is_key) {
                     (None, _) => {
                         let g = GroupId(0);
@@ -340,17 +394,6 @@ impl MoqEgressEngine {
                             track: MoqStandardTrackKind::Video,
                             group_id: prev,
                         });
-                        // Align audio group boundary with new video GOP
-                        if let Some(prev_a) = self.audio_group {
-                            out.push(MoqEgressEvent::GroupEnded {
-                                track: MoqStandardTrackKind::Audio,
-                                group_id: prev_a,
-                            });
-                            let next_a = prev.next();
-                            self.audio_group = Some(next_a);
-                            self.audio_next_obj = ObjectId(0);
-                            self.audio_frames_in_group = 0;
-                        }
                         let next_g = prev.next();
                         self.video_group = Some(next_g);
                         self.video_next_obj = ObjectId(0);
@@ -361,9 +404,6 @@ impl MoqEgressEngine {
 
                 let obj_id = self.video_next_obj;
                 self.video_next_obj = obj_id.next();
-
-                let avcc_bytes =
-                    payload.encode_with_to_bytes(NaluPackaging::LengthPrefixed { len_bytes: 4 })?;
 
                 let pts_us = frame_info.timestamp.pts() / 1_000;
                 let mut props = Vec::with_capacity(4);
@@ -406,17 +446,16 @@ impl MoqEgressEngine {
                 payload,
             } => {
                 // Synthesize default Opus catalog automatically if publisher sent raw Opus without AudioConfig
-                if self.audio_config.is_none()
+                if self.config.audio_config.is_none()
                     && frame_info.codec_id == codec_common::audio::AudioCodecCommon::OPUS
                 {
-                    self.audio_config = Some(AudioConfig::Opus(codec_common::audio::OpusConfig {
-                        sample_rate: frame_info.format.sample_rate,
-                        channels: frame_info.format.channels,
-                        ..Default::default()
-                    }));
-                    if let Some(cat_evs) = self.rebuild_catalog()? {
-                        out.extend(cat_evs);
-                    }
+                    out.extend(self.update_catalog(|c| {
+                        c.audio_config = Some(AudioConfig::Opus(codec_common::audio::OpusConfig {
+                            sample_rate: frame_info.format.sample_rate,
+                            channels: frame_info.format.channels,
+                            ..Default::default()
+                        }))
+                    })?);
                 }
 
                 let group_id = match self.audio_group {
@@ -474,23 +513,28 @@ impl MoqEgressEngine {
         Ok(out)
     }
 
-    fn rebuild_catalog(&mut self) -> MoqAdapterResult<Option<Vec<MoqEgressEvent>>> {
+    fn update_catalog(
+        &mut self,
+        change: impl FnOnce(&mut CatalogConfig),
+    ) -> MoqAdapterResult<Vec<MoqEgressEvent>> {
+        let mut staged = self.config.clone();
+        change(&mut staged);
         let mut tracks = Vec::with_capacity(2);
-        if let Some(vcfg) = &self.video_config {
-            let w = self.metadata.as_ref().and_then(|m| m.width);
-            let h = self.metadata.as_ref().and_then(|m| m.height);
-            let fps = self.metadata.as_ref().and_then(|m| m.frame_rate);
-            let br = self
+        if let Some(vcfg) = &staged.video_config {
+            let w = staged.metadata.as_ref().and_then(|m| m.width);
+            let h = staged.metadata.as_ref().and_then(|m| m.height);
+            let fps = staged.metadata.as_ref().and_then(|m| m.frame_rate);
+            let br = staged
                 .metadata
                 .as_ref()
                 .and_then(|m| m.video_data_rate)
                 .map(|kbps| (kbps * 1000.0) as u64);
             let (vtrack, extradata) = build_video_msf_track(vcfg, w, h, fps, br)?;
-            self.video_extradata = extradata;
+            staged.video_extradata = extradata;
             tracks.push(vtrack);
         }
-        if let Some(acfg) = &self.audio_config {
-            let br = self
+        if let Some(acfg) = &staged.audio_config {
+            let br = staged
                 .metadata
                 .as_ref()
                 .and_then(|m| m.audio_data_rate)
@@ -500,7 +544,8 @@ impl MoqEgressEngine {
         }
 
         if tracks.is_empty() {
-            return Ok(None);
+            self.config = staged;
+            return Ok(Vec::new());
         }
 
         let snap = MsfCatalog {
@@ -512,11 +557,12 @@ impl MoqEgressEngine {
         let payload_vec = MsfCatalogDocument::Snapshot(snap).to_json_vec()?;
         let payload = Bytes::from(payload_vec);
 
+        self.config = staged;
         // Deduplicate identical catalog snapshots
         if let Some(prev) = &self.latest_catalog_object
             && prev.payload == payload
         {
-            return Ok(None);
+            return Ok(Vec::new());
         }
 
         let mut events = Vec::with_capacity(2);
@@ -548,7 +594,7 @@ impl MoqEgressEngine {
         };
         self.latest_catalog_object = Some(obj.clone());
         events.push(MoqEgressEvent::Object(obj));
-        Ok(Some(events))
+        Ok(events)
     }
 }
 
@@ -600,6 +646,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_group_closed_by_video_keyframe_is_fetchable_but_not_live() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+            video::{VideoCodecCommon, VideoFrameInfo},
+        };
+        let mut egress = MoqEgressEngine::default();
+        let kind = MoqStandardTrackKind::Audio;
+        let audio = |ns| MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ns,
+            ),
+            payload: Bytes::from_static(b"audio"),
+        };
+        egress.push_frame(&audio(0)).unwrap();
+        let first = egress.latest_cached_group(kind);
+        assert_eq!(first.len(), 1);
+        let events = egress
+            .push_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(10),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: Bytes::from_static(b"video"),
+                },
+            })
+            .unwrap();
+        assert!(events.contains(&MoqEgressEvent::GroupEnded {
+            track: kind,
+            group_id: GroupId(0)
+        }));
+        assert!(egress.latest_cached_group(kind).is_empty());
+        assert_eq!(
+            egress.fetch_range(kind, Location::ZERO, Location::ZERO),
+            first
+        );
+        egress.push_frame(&audio(20_000_000)).unwrap();
+        assert_eq!(egress.latest_cached_group(kind)[0].group_id, GroupId(1));
+    }
+
+    #[test]
     fn joining_fetch_uses_the_active_subscription_and_latest_group() {
         let mut egress = MoqEgressEngine::default();
         let kind = MoqStandardTrackKind::Video;
@@ -641,4 +735,28 @@ mod tests {
             assert_eq!(egress.joining_range(&mode, video), Some((kind, start, end)));
         }
     }
+}
+
+#[test]
+fn next_group_excludes_live_tail_and_history_from_joins() {
+    let current = Location {
+        group: GroupId(7),
+        object: ObjectId(6),
+    };
+    let tail = Location {
+        group: GroupId(7),
+        object: ObjectId(7),
+    };
+    let next = Location {
+        group: GroupId(8),
+        object: ObjectId(0),
+    };
+    let range = SubscriptionRange::new(SubscriptionFilter::NextGroupStart, Some(current));
+    assert!(!range.permits(tail, tail));
+    assert!(!range.permits(current, next));
+    assert!(range.permits(next, next));
+    assert!(
+        SubscriptionRange::new(SubscriptionFilter::NextGroupStart, None)
+            .permits(Location::ZERO, Location::ZERO)
+    );
 }

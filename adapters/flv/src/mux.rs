@@ -1,7 +1,7 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioConfig, AudioFrameInfo},
-    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
 use flv_formats::tag::{
     FLVTag,
@@ -12,7 +12,9 @@ use flv_formats::tag::{
     },
     flv_tag_body::{FLVTagBody, FLVTagBodyWithFilter},
     flv_tag_header::{FLVTagHeader, FLVTagType},
-    video_tag_header::{FrameTypeFLV, VideoTagHeader},
+    video_tag_header::{
+        AVCPacketType, CodecID, FrameTypeFLV, LegacyVideoTagHeader, VideoTagHeader,
+    },
 };
 use media_core::MediaFrame;
 use tracing::debug_span;
@@ -22,6 +24,49 @@ use crate::{
     errors::{FlvAdapterError, FlvAdapterResult},
     metadata,
 };
+
+/// One output stream has a single active video sequence header. A failed
+/// reconfiguration preserves the last committed plan but fences subsequent
+/// samples until the publisher identifies their configuration again.
+#[derive(Debug, Default, Clone)]
+pub struct FlvMuxState {
+    video: Option<(VideoCodecCommon, Option<u8>)>,
+    awaiting_config: bool,
+}
+
+impl FlvMuxState {
+    pub fn mux(&mut self, frame: &MediaFrame, emit_mod_ex: bool) -> FlvAdapterResult<FLVTag> {
+        let width = match frame {
+            MediaFrame::VideoConfig { config, .. } => {
+                self.awaiting_config = true;
+                let (tag, width) = encode_frame(frame, 4, emit_mod_ex)?;
+                self.video = Some((config.as_ref().into(), width));
+                self.awaiting_config = false;
+                return Ok(tag);
+            }
+            MediaFrame::Video { frame_info, .. } => {
+                let codec = frame_info.codec_id;
+                if self.awaiting_config || self.video.is_some_and(|(active, _)| active != codec) {
+                    return Err(FlvAdapterError::RemuxFailed(
+                        "missing matching FLV video sequence header".into(),
+                    ));
+                }
+                match codec {
+                    VideoCodecCommon::AVC | VideoCodecCommon::HEVC => {
+                        self.video.and_then(|(_, width)| width).ok_or_else(|| {
+                            FlvAdapterError::RemuxFailed(
+                                "missing FLV NAL length declaration".into(),
+                            )
+                        })?
+                    }
+                    _ => 4,
+                }
+            }
+            _ => 4,
+        };
+        media_frame_to_flv_tag_with_options(frame, width, emit_mod_ex)
+    }
+}
 
 pub fn media_frame_to_flv_tag(
     frame: &MediaFrame,
@@ -35,7 +80,20 @@ pub fn media_frame_to_flv_tag_with_options(
     nalu_size_length: u8,
     emit_mod_ex: bool,
 ) -> FlvAdapterResult<FLVTag> {
-    assert!(matches!(nalu_size_length, 1 | 2 | 4));
+    encode_frame(frame, nalu_size_length, emit_mod_ex).map(|(tag, _)| tag)
+}
+
+// The new width is returned by the exact record serialized into the tag.
+fn encode_frame(
+    frame: &MediaFrame,
+    nalu_size_length: u8,
+    emit_mod_ex: bool,
+) -> FlvAdapterResult<(FLVTag, Option<u8>)> {
+    if !matches!(nalu_size_length, 1 | 2 | 4) {
+        return Err(FlvAdapterError::RemuxFailed(format!(
+            "invalid FLV NAL width: {nalu_size_length}"
+        )));
+    }
     let dts_ns = frame.get_decode_timestamp_ns();
     let timestamp = u32::try_from(dts_ns / 1_000_000).map_err(|_| {
         FlvAdapterError::RemuxFailed(format!("FLV timestamp out of range: {dts_ns} ns"))
@@ -43,6 +101,7 @@ pub fn media_frame_to_flv_tag_with_options(
     let fraction = (dts_ns % 1_000_000) as u32;
     let mod_ex = (emit_mod_ex && fraction > 0).then_some(fraction);
 
+    let mut declared_width = None;
     let body = match frame {
         MediaFrame::Audio {
             frame_info,
@@ -77,6 +136,24 @@ pub fn media_frame_to_flv_tag_with_options(
             frame_info,
             payload,
         } => {
+            let codec = match payload {
+                VideoFrameUnit::H264 { .. } => VideoCodecCommon::AVC,
+                VideoFrameUnit::Hevc { .. } => VideoCodecCommon::HEVC,
+                VideoFrameUnit::Av1 { .. } => VideoCodecCommon::AV1,
+                VideoFrameUnit::Vp8 { .. } => VideoCodecCommon::VP8,
+                VideoFrameUnit::Vp9 { .. } => VideoCodecCommon::VP9,
+            };
+            if codec != frame_info.codec_id {
+                return Err(FlvAdapterError::RemuxFailed(
+                    "video payload does not match FLV codec".into(),
+                ));
+            }
+            let header = video_header(frame_info, mod_ex)?;
+            if payload.bytes_cnt(nalu_size_length as usize) > 0xff_ffff {
+                return Err(FlvAdapterError::RemuxFailed(
+                    "video payload exceeds FLV DataSize".into(),
+                ));
+            }
             let body = payload
                 .encode_with_to_bytes(NaluPackaging::LengthPrefixed {
                     len_bytes: nalu_size_length,
@@ -86,17 +163,18 @@ pub fn media_frame_to_flv_tag_with_options(
                         "remux from video frame to flv video tag failed: {err}"
                     ))
                 })?;
-            FLVTagBody::Video {
-                header: video_header(frame_info, mod_ex)?,
-                body,
-            }
+            FLVTagBody::Video { header, body }
         }
-        MediaFrame::VideoConfig { config, .. } => video_config(config, dts_ns, mod_ex)?,
+        MediaFrame::VideoConfig { config, .. } => {
+            let (body, width) = video_config(config, dts_ns, mod_ex)?;
+            declared_width = width;
+            body
+        }
         MediaFrame::Metadata { metadata, .. } => FLVTagBody::Script {
             value: metadata::encode_script(metadata),
         },
     };
-    build_tag(timestamp, body)
+    Ok((build_tag(timestamp, body)?, declared_width))
 }
 
 fn audio_header(info: &AudioFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<AudioTagHeader> {
@@ -111,14 +189,27 @@ fn audio_header(info: &AudioFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<
 }
 
 fn video_header(info: &VideoFrameInfo, mod_ex: Option<u32>) -> FlvAdapterResult<VideoTagHeader> {
+    let cts_ms = i128::from(info.timestamp.pts_ms()) - i128::from(info.timestamp.dts_ms());
+    if !(-8_388_608..=8_388_607).contains(&cts_ms) {
+        return Err(FlvAdapterError::RemuxFailed(format!(
+            "FLV composition time out of range: {cts_ms} ms"
+        )));
+    }
+    let cts_ms = cts_ms as i32;
     if info.codec_id == VideoCodecCommon::AVC {
-        return Ok(VideoTagHeader::Legacy(info.try_into()?));
+        return Ok(VideoTagHeader::Legacy(LegacyVideoTagHeader {
+            codec_id: CodecID::AVC,
+            frame_type: info.frame_type.into(),
+            video_command: None,
+            avc_packet_type: Some(match info.frame_type {
+                FrameType::SequenceStart => AVCPacketType::SequenceHeader,
+                FrameType::SequenceEnd => AVCPacketType::EndOfSequence,
+                FrameType::KeyFrame | FrameType::CodedFrames => AVCPacketType::NALU,
+            }),
+            composition_time: Some(cts_ms),
+        }));
     }
     let fourcc = info.codec_id.try_into()?;
-    let cts_ms = info
-        .timestamp
-        .pts_ms()
-        .saturating_sub(info.timestamp.dts_ms()) as u32;
     let (packet_type, composition_time) = match fourcc {
         VideoFourCC::AVC | VideoFourCC::HEVC if cts_ms == 0 => {
             (VideoPacketType::CodedFramesX, None)
@@ -141,7 +232,8 @@ fn video_config(
     config: &VideoConfig,
     dts_ns: u64,
     mod_ex: Option<u32>,
-) -> FlvAdapterResult<FLVTagBody> {
+) -> FlvAdapterResult<(FLVTagBody, Option<u8>)> {
+    config.validate_parameter_sets()?;
     let frame_info = VideoFrameInfo::new(
         config.into(),
         FrameType::SequenceStart,
@@ -149,7 +241,7 @@ fn video_config(
     );
     let _span = debug_span!("video_config", ?frame_info).entered();
     let header = match config {
-        VideoConfig::H264(_) => VideoTagHeader::Legacy((&frame_info).try_into()?),
+        VideoConfig::H264(_) => video_header(&frame_info, mod_ex)?,
         _ => VideoTagHeader::Enhanced(ExVideoTagHeader::single_track(
             FrameTypeFLV::KeyFrame,
             VideoPacketType::SequenceStart,
@@ -163,21 +255,29 @@ fn video_config(
             "missing {codec} decoder configuration record for flv video config"
         ))
     };
-    let body = match config {
-        VideoConfig::H264(cfg) => cfg
-            .avc_decoder_configuration_record
-            .as_ref()
-            .ok_or_else(|| missing("avc"))?
-            .encode_to_bytes()?,
-        VideoConfig::Hevc(cfg) => cfg
-            .to_or_get_hvcc()
-            .ok_or_else(|| missing("hevc"))?
-            .encode_to_bytes()?,
-        VideoConfig::Av1(cfg) => cfg.av1c.encode_to_bytes()?,
-        VideoConfig::Vp8(cfg) => cfg.vpcc.into_full_box().encode_to_bytes()?,
-        VideoConfig::Vp9(cfg) => cfg.vpcc.into_full_box().encode_to_bytes()?,
+    let (body, width) = match config {
+        VideoConfig::H264(cfg) => {
+            let record = cfg
+                .avc_decoder_configuration_record
+                .as_ref()
+                .ok_or_else(|| missing("avc"))?;
+            (
+                record.encode_to_bytes()?,
+                Some(record.length_size_minus_one + 1),
+            )
+        }
+        VideoConfig::Hevc(cfg) => {
+            let record = cfg.to_or_get_hvcc().ok_or_else(|| missing("hevc"))?;
+            (
+                record.encode_to_bytes()?,
+                Some(record.length_size.byte_len()),
+            )
+        }
+        VideoConfig::Av1(cfg) => (cfg.av1c.encode_to_bytes()?, None),
+        VideoConfig::Vp8(cfg) => (cfg.vpcc.into_full_box().encode_to_bytes()?, None),
+        VideoConfig::Vp9(cfg) => (cfg.vpcc.into_full_box().encode_to_bytes()?, None),
     };
-    Ok(FLVTagBody::Video { header, body })
+    Ok((FLVTagBody::Video { header, body }, width))
 }
 
 fn build_tag(timestamp: u32, body: FLVTagBody) -> FlvAdapterResult<FLVTag> {
@@ -204,8 +304,12 @@ fn build_tag(timestamp: u32, body: FLVTagBody) -> FlvAdapterResult<FLVTag> {
                 .sum(),
         ),
     };
-    let data_size = u32::try_from(size)
-        .map_err(|_| FlvAdapterError::RemuxFailed(format!("oversize FLV payload: {size}")))?;
+    if size > 0xff_ffff {
+        return Err(FlvAdapterError::RemuxFailed(format!(
+            "oversize FLV payload: {size}"
+        )));
+    }
+    let data_size = size as u32;
     Ok(FLVTag {
         tag_header: FLVTagHeader {
             tag_type,

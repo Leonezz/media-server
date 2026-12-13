@@ -2,7 +2,10 @@ use std::time::Duration;
 
 use rtmp_formats::handshake::{
     C0S0Packet, C1S1Packet, C2S2Packet, RTMP_VERSION,
-    consts::{RTMP_HANDSHAKE_SIZE, RTMP_SERVER_KEY, RTMP_SERVER_VERSION, SHA256_DIGEST_SIZE},
+    consts::{
+        RTMP_HANDSHAKE_SIZE, RTMP_SERVER_KEY, RTMP_SERVER_KEY_FIRST_HALF, RTMP_SERVER_VERSION,
+        SHA256_DIGEST_SIZE,
+    },
     digest::{make_digest, make_message, validate_c1_digest},
     errors::{DigestError, HandshakeError, HandshakeResult},
 };
@@ -160,7 +163,9 @@ impl RtmpServerHandshakeEngine {
         .encode_to_bytes()?;
         let mut s1_raw = [0u8; RTMP_HANDSHAKE_SIZE];
         s1_raw.copy_from_slice(&s1_packet);
-        let s1_signed = make_message(&RTMP_SERVER_KEY, &s1_raw)?;
+        // S1 uses the 36-byte server name. Only S2 derives its challenge
+        // key from the full key including the binary suffix.
+        let s1_signed = make_message(RTMP_SERVER_KEY_FIRST_HALF.as_bytes(), &s1_raw)?;
         out_buf.extend_from_slice(&s1_signed);
 
         let s2_packet = C2S2Packet {
@@ -323,11 +328,6 @@ mod tests {
         let mut c1_arr = [0u8; RTMP_HANDSHAKE_SIZE];
         c1_arr.copy_from_slice(&c1_unsigned);
         let c1_signed = make_message(&RTMP_CLIENT_KEY[..30], &c1_arr).unwrap();
-        // Wait: validate_c1_digest uses full RTMP_CLIENT_KEY or [..30]? Let's check:
-        // In rtmp_formats::handshake::digest::validate_c1_digest_with_schema, it uses `&RTMP_CLIENT_KEY`
-        // Wait: let's sign with `&RTMP_CLIENT_KEY` to match `rtmp_formats::handshake::digest`!
-        let _ = c1_signed;
-        let c1_signed = make_message(&RTMP_CLIENT_KEY, &c1_arr).unwrap();
         let mut c1_signed_arr = [0u8; RTMP_HANDSHAKE_SIZE];
         c1_signed_arr.copy_from_slice(&c1_signed);
         let expected_c1_digest = validate_c1_digest(&c1_signed_arr).unwrap();
@@ -339,6 +339,14 @@ mod tests {
         );
         assert_eq!(hs.mode(), Some(RtmpHandshakeMode::Complex));
         assert_eq!(out_buf.len(), RTMP_S0S1S2_LEN);
+
+        // A permissive internal reader also accepts the full server key on
+        // S1. Verify the actual bytes required by an independent FP9 reader.
+        let s1 = &out_buf[1..1 + RTMP_HANDSHAKE_SIZE];
+        let offset = 776 + s1[772..776].iter().map(|v| usize::from(*v)).sum::<usize>() % 728;
+        let signed = [&s1[..offset], &s1[offset + SHA256_DIGEST_SIZE..]].concat();
+        let digest = make_digest(&RTMP_SERVER_KEY[..36], &signed).unwrap();
+        assert_eq!(&s1[offset..offset + SHA256_DIGEST_SIZE], digest.as_slice());
 
         // Verify S2 HMAC-SHA256 signature against `HMAC(RTMP_SERVER_KEY, c1_digest)`
         let s2_slice = &out_buf[1 + RTMP_HANDSHAKE_SIZE..RTMP_S0S1S2_LEN];

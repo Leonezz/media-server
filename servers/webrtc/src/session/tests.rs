@@ -1,7 +1,7 @@
+use ice_formats::IceMode;
 use std::time::Duration;
 use stream_types::StreamIdentifier;
 
-use server_utils::contracts::webrtc::IceMode;
 use stream_center::{
     events::PublishRequest,
     stream_center::{StreamCenter, StreamCenterHandle},
@@ -12,8 +12,10 @@ use stun_formats::{
         rfc8445::{IceControlling, Priority, UseCandidate},
         rfc8489::Username,
     },
-    builder::MessageBuilder,
+    builder::Signing,
     header::TransactionId,
+    message::Message as StunMessage,
+    methods::StunMethod,
 };
 use tokio_util::task::AbortOnDropHandle;
 use webrtc_formats::sdp_extension::rfc8122::SetupRole;
@@ -33,10 +35,7 @@ fn make_stun_binding(
     local_pwd: &str,
     nominate: bool,
 ) -> Vec<u8> {
-    let request = MessageBuilder::new()
-        .binding()
-        .request()
-        .transaction_id(TransactionId::new_random())
+    let request = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!("{local_ufrag}:{remote_ufrag}")))
         .unwrap()
         .attr(&Priority(0x6e00_1eff))
@@ -49,9 +48,7 @@ fn make_stun_binding(
         request
     };
     request
-        .with_short_term_integrity(local_pwd)
-        .with_fingerprint()
-        .build()
+        .finish(Signing::fingerprint().with_short_term_integrity(local_pwd))
         .unwrap()
         .encode()
         .unwrap()
@@ -81,7 +78,7 @@ async fn build_test_session(
     String,
     String,
     mpsc::Sender<SessionCommand>,
-    mpsc::UnboundedReceiver<SessionNotify>,
+    mpsc::Receiver<SessionNotify>,
 ) {
     let peer_addr: SocketAddr = "127.0.0.1:54321".parse().unwrap();
     let mut ice = IceAgent::new(t0, IceAgentConfig::default());
@@ -108,18 +105,16 @@ async fn build_test_session(
         .publish(PublishRequest::new(PublishProtocol::WebRTC, stream_id()))
         .await
         .unwrap();
-    let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+    let (notify_tx, notify_rx) = mpsc::channel(16);
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
 
-    let (hub, _layer) =
-        observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
+    let hub = observability::ObservabilityHub::new(observability::ObservabilityConfig::default());
     let obs = WebRtcSessionObs::register(
         &hub,
         "test-session".into(),
         "live/test".into(),
         IceMode::Lite,
         IceRole::Controlled,
-        local_ufrag.clone(),
         &negotiated,
         &[],
         0,
@@ -152,10 +147,36 @@ async fn build_test_session(
     )
 }
 
+pub(super) fn patch_grant() -> Box<AuthorizedRequest<ResourceIntent>> {
+    use futures::FutureExt;
+    use server_utils::auth::{
+        AdmissionService, AuthCredential, AuthProtocol, RequestMeta, ResourceAction, authorize,
+    };
+    Box::new(
+        authorize(
+            &AdmissionService::local_development(),
+            RequestMeta::new(
+                AuthProtocol::WebRtcResource,
+                Some("127.0.0.1:9000".parse().unwrap()),
+                None,
+            ),
+            ResourceIntent {
+                session_id: "test-session".into(),
+                action: ResourceAction::Patch,
+            },
+            &AuthCredential::None,
+        )
+        .now_or_never()
+        .unwrap()
+        .unwrap(),
+    )
+}
+
 pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand>) {
-    let (responder, result) = oneshot::channel();
+    let (responder, result) = webrtc_signaling::server::test_reply();
     commands
         .try_send(SessionCommand::Patch {
+            authorization: patch_grant(),
             if_match: None,
             payload: WebRtcPatchPayload::TrickleIceSdpFrag(
                 "a=mid:0\r\na=end-of-candidates\r\n".into(),
@@ -173,8 +194,6 @@ pub(super) async fn assert_patch_responds(commands: &mpsc::Sender<SessionCommand
 
 #[tokio::test]
 async fn closing_whip_releases_only_its_own_publication() {
-    use stream_center::test_support::{StreamCenterEvent, forward};
-
     let (center, _task) = spawn_center();
     let cert = ServerCertificate::generate().unwrap();
     let (session, _, _, _, commands, _notify) =
@@ -192,19 +211,6 @@ async fn closing_whip_releases_only_its_own_publication() {
         .unwrap();
     assert_ne!(replacement.key(), &initial);
 
-    // A duplicate close delivered after the name is reused only acknowledges
-    // the old publication. The replacement must still accept frames.
-    let (result_sender, reply) = oneshot::channel();
-    forward(
-        &center,
-        StreamCenterEvent::Unpublish {
-            key: initial,
-            writer: mpsc::channel(1).0,
-            result_sender,
-        },
-    )
-    .unwrap();
-    reply.await.unwrap().unwrap();
     assert_eq!(
         center.describe(&stream_id()).await.unwrap().key(),
         *replacement.key()
@@ -333,7 +339,7 @@ async fn test_dtls_fingerprint_mismatch_aborts_session() {
 }
 
 #[tokio::test]
-async fn test_session_close_command_emits_closed_notify() {
+async fn close_command_releases_session_without_a_final_notification() {
     let (center, _task) = spawn_center();
     let t0 = Instant::now();
     let server_cert = ServerCertificate::generate().unwrap();
@@ -342,12 +348,11 @@ async fn test_session_close_command_emits_closed_notify() {
 
     let handle = tokio::spawn(session.run());
     cmd_tx.send(SessionCommand::Close).await.unwrap();
-    let notify = time::timeout(Duration::from_secs(1), notify_rx.recv())
+    time::timeout(Duration::from_secs(1), handle)
         .await
-        .expect("notify timeout")
-        .expect("notify channel closed");
-    assert!(matches!(notify, SessionNotify::Closed { .. }));
-    handle.await.unwrap();
+        .unwrap()
+        .unwrap();
+    assert!(notify_rx.recv().await.is_none());
 }
 
 #[tokio::test]
@@ -415,4 +420,58 @@ async fn test_dtls_active_role_for_passive_offer() {
     assert!(!session.engine.is_closed());
     let (km, profile) = peer_keys.expect("peer exported SRTP keys");
     let _peer_srtp = SrtpContextPair::from_dtls_keying_material(&km, profile, true).unwrap();
+}
+
+#[tokio::test]
+async fn delete_rejects_already_queued_controls_without_mutating_the_session() {
+    let (center, _task) = spawn_center();
+    let cert = ServerCertificate::generate().unwrap();
+    let (mut session, _, _, _, commands, _notify) =
+        build_test_session(&center, Instant::now(), &cert, None, SetupRole::Passive).await;
+    let now = Instant::now();
+    let ordinary = "a=ice-ufrag:remoteUfrag\r\na=ice-pwd:remotePassword1234567890\r\na=mid:0\r\n";
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, None, ordinary, || panic!(
+                "unchanged credentials do not require restart"
+            )),
+        Ok(WebRtcPatchSessionResponse::NoContent)
+    ));
+    let restart = "a=ice-ufrag:changedUfrag\r\na=ice-pwd:changedPassword1234567890\r\na=mid:0\r\n";
+    assert!(matches!(
+        session
+            .engine
+            .handle_trickle(now, None, restart, || Err(WebRtcSignalingError::Forbidden)),
+        Err(WebRtcSignalingError::Forbidden)
+    ));
+    let (responder, result) = webrtc_signaling::server::test_reply();
+    commands
+        .try_send(SessionCommand::SelectLayer {
+            encoding_id: None,
+            responder,
+        })
+        .unwrap();
+    session.cancel.cancel();
+    session.run().await;
+    assert!(matches!(
+        result.await.unwrap(),
+        Err(WebRtcSignalingError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn dedicated_turn_sockets_use_their_own_address_family() {
+    for ipv6 in [false, true] {
+        if ipv6 && UdpSocket::bind("[::1]:0").await.is_err() {
+            continue;
+        }
+        let a = bind_ephemeral_turn_udp(ipv6).unwrap();
+        let b = bind_ephemeral_turn_udp(ipv6).unwrap();
+        assert_eq!(a.local_addr().unwrap().is_ipv6(), ipv6);
+        assert_ne!(
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port()
+        );
+    }
 }

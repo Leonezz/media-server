@@ -7,7 +7,7 @@
 
 use std::{borrow::Cow, fmt};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use crate::{
     errors::{WireCodecError, WireCodecResult},

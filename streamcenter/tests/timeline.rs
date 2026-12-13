@@ -297,12 +297,12 @@ async fn cancelled_subscribe_replies_release_quiet_stream_registrations() {
         )));
         assert!(futures::poll!(&mut reply).is_pending());
         if !cancel_before_send {
-            assert_eq!(tx.describe(&id).await.unwrap().subscribers.len(), 1);
+            assert_eq!(tx.describe(&id).await.unwrap().subscriber_count, 1);
         }
         drop(reply);
         // A barrier allows either a dropped oneshot or a queued reply to release its receiver.
         let _ = tx.describe(&id).await.unwrap();
-        assert!(tx.describe(&id).await.unwrap().subscribers.is_empty());
+        assert!(tx.describe(&id).await.unwrap().subscriber_count == 0);
     }
 }
 
@@ -356,7 +356,7 @@ async fn publisher_eof_flushes_and_old_subscriber_cannot_control_a_replacement()
     sub.close().await.unwrap();
     let published = tx.describe(&id).await.unwrap();
     assert_ne!(published.snapshot.publication_id, old_id);
-    assert!(published.subscribers.is_empty());
+    assert!(published.subscriber_count == 0);
 }
 
 async fn next_video(receiver: &mut Subscription) -> MediaFrame {
@@ -718,7 +718,7 @@ async fn negotiated_subscription_checks_the_selected_rid_before_replay_or_feedba
             .await,
         Err(StreamCenterError::NegotiationStale)
     ));
-    assert!(tx.describe(&id).await.unwrap().subscribers.is_empty());
+    assert!(tx.describe(&id).await.unwrap().subscriber_count == 0);
     // If the rejected subscription requested a keyframe the low-layer request
     // would be ahead of this high-layer request in the control FIFO.
     let high_only = tx.subscribe(request(exact)).await.unwrap();
@@ -786,6 +786,386 @@ async fn negotiated_subscription_checks_the_selected_rid_before_replay_or_feedba
         .await,
         Err(StreamCenterError::PublicationChanged)
     ));
-    assert!(tx.describe(&id).await.unwrap().subscribers.is_empty());
+    assert!(tx.describe(&id).await.unwrap().subscriber_count == 0);
     replacement.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordered_overload_keeps_the_prefix_then_reports_one_error() {
+    use media_core::delivery::{DeliveryError, DeliveryPolicy, QueueLimits};
+    let (center, id) = center();
+    let publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    let request = SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default())
+        .with_delivery(DeliveryPolicy::Ordered {
+            limits: QueueLimits::new(2, 1024 * 1024, Duration::from_secs(5)).unwrap(),
+            stall_timeout: Duration::from_secs(5),
+        });
+    let mut slow = center.subscribe(request).await.unwrap();
+    let mut fast = center
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            id,
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    for i in 0..4 {
+        publisher.send(audio(i)).await.unwrap();
+    }
+    publisher.close().await.unwrap();
+    let mut batch = Vec::new();
+    assert_eq!(slow.recv_many(&mut batch, 8).await.unwrap(), 2);
+    assert_eq!(
+        batch
+            .iter()
+            .map(MediaFrame::get_decode_timestamp_ms)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert!(matches!(
+        slow.recv().await,
+        Err(stream_center::errors::StreamCenterError::Delivery(
+            DeliveryError::Overloaded
+        ))
+    ));
+    assert!(slow.recv().await.unwrap().is_none());
+    assert_eq!(fast.recv_many(&mut batch, 8).await.unwrap(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_ordered_queue_expires_without_ingress() {
+    use media_core::delivery::{DeliveryError, DeliveryPolicy, QueueLimits};
+    let (center, id) = center();
+    let publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    let mut slow = center
+        .subscribe(
+            SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default())
+                .with_delivery(DeliveryPolicy::Ordered {
+                    limits: QueueLimits::new(10, 1024 * 1024, Duration::from_secs(1)).unwrap(),
+                    stall_timeout: Duration::from_secs(5),
+                }),
+        )
+        .await
+        .unwrap();
+    publisher.send(opus(ChannelLayout::Stereo)).await.unwrap();
+    timeout(Duration::from_secs(2), slow.lifetime().released())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(center.describe(&id).await.unwrap().subscriber_count, 0);
+    assert!(slow.recv().await.unwrap().unwrap().is_sequence_header());
+    assert!(matches!(
+        slow.recv().await,
+        Err(stream_center::errors::StreamCenterError::Delivery(
+            DeliveryError::Overloaded
+        ))
+    ));
+    publisher.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_exceeds_live_capacity_and_recovery_revokes_the_unread_cursor() {
+    use media_core::delivery::{DeliveryPolicy, QueueLimits};
+    let (center, id) = center();
+    let publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    let mut witness = center
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            id.clone(),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    publisher.send(config(320)).await.unwrap();
+    for i in 0..8 {
+        publisher.send(video(i, 320, i == 0)).await.unwrap();
+    }
+    for _ in 0..8 {
+        next_video(&mut witness).await;
+    }
+    let subscribe = || {
+        SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default()).with_delivery(
+            DeliveryPolicy::Live {
+                limits: QueueLimits::new(4, 1024 * 1024, Duration::from_secs(5)).unwrap(),
+                recovery_timeout: Duration::from_secs(3),
+            },
+        )
+    };
+    let mut slow = center.subscribe(subscribe()).await.unwrap();
+    let mut fast = center.subscribe(subscribe()).await.unwrap();
+    assert!(slow.len() > 4);
+    for i in 0..8 {
+        assert_eq!(next_video(&mut fast).await.get_decode_timestamp_ms(), i);
+    }
+    for i in 7..12 {
+        publisher.send(video(i, 320, i == 10)).await.unwrap();
+    }
+    publisher.close().await.unwrap();
+    let frame = next_video(&mut slow).await;
+    assert!(frame.is_video_key_frame());
+    assert_eq!(frame.get_decode_timestamp_ms(), 10);
+    assert_eq!(next_video(&mut slow).await.get_decode_timestamp_ms(), 11);
+    assert!(slow.recv().await.unwrap().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_audio_subset_cannot_expire_waiting_for_a_rejected_video_track() {
+    let (center, id) = center();
+    let publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    let mut sub = center
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    publisher.send(config(320)).await.unwrap();
+    timeout(Duration::from_secs(1), async {
+        while center.describe(&id).await.unwrap().video_config.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    sub.restrict_tracks(true, false);
+    tokio::time::advance(Duration::from_secs(15)).await;
+    publisher.send(audio(42)).await.unwrap();
+    publisher.close().await.unwrap();
+    let mut audio_count = 0;
+    while let Some(frame) = sub.recv().await.unwrap() {
+        assert!(!frame.is_video());
+        audio_count += usize::from(frame.is_audio());
+    }
+    assert_eq!(audio_count, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_timeout_terminates_only_the_undecodable_subscriber() {
+    let (center, id) = center();
+    let publisher = center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    let mut sub = center
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTMP,
+            id.clone(),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    publisher.send(config(320)).await.unwrap();
+    while !sub.recv().await.unwrap().unwrap().is_sequence_header() {}
+    let result = timeout(Duration::from_secs(10), sub.recv()).await.unwrap();
+    assert!(matches!(
+        result,
+        Err(stream_center::errors::StreamCenterError::Delivery(
+            media_core::delivery::DeliveryError::RecoveryTimeout
+        ))
+    ));
+    assert!(sub.recv().await.unwrap().is_none());
+    assert_eq!(center.describe(&id).await.unwrap().subscriber_count, 0);
+    publisher.close().await.unwrap();
+}
+
+/// Run in a separate process for RSS measurements. The payload sizes and
+/// timestamps exercise accounting and fan-out, not decoder quality.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "local mixed-load measurement, run with --ignored --nocapture"]
+async fn mixed_slow_and_fast_subscribers_remain_isolated() {
+    use media_core::delivery::{DeliveryError, DeliveryPolicy, QueueLimits};
+    const PAIRS: usize = 480;
+    let mut center = StreamCenter::new();
+    let tx = center.handle();
+    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        center
+            .run_until(async {
+                let _ = stop.await;
+            })
+            .await
+    });
+    let id = StreamIdentifier::new("live".into(), "pressure".into()).unwrap();
+    let other = StreamIdentifier::new("live".into(), "independent".into()).unwrap();
+    let publisher = tx
+        .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+        .await
+        .unwrap();
+    let control = tx
+        .publish(PublishRequest::new(PublishProtocol::RTMP, other.clone()))
+        .await
+        .unwrap();
+    let request = || SubscribeRequest::current(PlayProtocol::RTMP, id.clone(), Default::default());
+    let mut ordered = tx
+        .subscribe(request().with_delivery(DeliveryPolicy::Ordered {
+            limits: QueueLimits::new(8, 1024 * 1024, Duration::from_secs(2)).unwrap(),
+            stall_timeout: Duration::from_secs(2),
+        }))
+        .await
+        .unwrap();
+    let mut slow = Vec::new();
+    for _ in 0..8 {
+        slow.push(tx.subscribe(request()).await.unwrap());
+    }
+    let mut readers = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let mut sub = tx.subscribe(request()).await.unwrap();
+        readers.spawn(async move {
+            let mut latency = Vec::new();
+            while let Some(frame) = sub.recv().await.unwrap() {
+                if let Some(at) = frame.ingested_at() {
+                    latency.push(at.elapsed().as_micros())
+                }
+            }
+            assert_eq!(latency.len(), PAIRS * 2);
+            latency
+        });
+    }
+    let mut max_bytes = 0;
+    let mut max_age = Duration::ZERO;
+    let mut max_frames = 0;
+    let mut controls = Vec::new();
+    let mut bursts = Vec::new();
+    let mut jitter = Vec::new();
+    publisher.send(config(640)).await.unwrap();
+    publisher.send(opus(ChannelLayout::Stereo)).await.unwrap();
+    let mut interval = tokio::time::interval(Duration::from_millis(2));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let began = Instant::now();
+    for i in 0..PAIRS {
+        let scheduled = interval.tick().await;
+        jitter.push(scheduled.elapsed().as_micros());
+        let mut coded = video((i * 33) as u64, 640, i % 24 == 0);
+        if let MediaFrame::Video { payload, .. } = &mut coded {
+            *payload = VideoFrameUnit::Vp8 {
+                frame: Bytes::from(vec![
+                    (i % 251) as u8;
+                    if i % 24 == 0 { 144 * 1024 } else { 96 * 1024 }
+                ]),
+            };
+        }
+        publisher.send(coded).await.unwrap();
+        publisher.send(audio((i * 33) as u64)).await.unwrap();
+        let at = Instant::now();
+        let (active, independent) = tokio::join!(tx.describe(&id), tx.describe(&other));
+        active.unwrap();
+        independent.unwrap();
+        controls.push(at.elapsed().as_micros());
+        if i % 16 == 0 {
+            let now = Instant::now();
+            futures::future::try_join_all(
+                (0..32).map(|n| tx.describe(if n % 2 == 0 { &id } else { &other })),
+            )
+            .await
+            .unwrap();
+            bursts.push(now.elapsed().as_micros());
+        }
+        for sub in &slow {
+            let stats = sub.delivery_stats();
+            max_age = max_age.max(stats.oldest_live_age.unwrap_or_default());
+            max_frames = max_frames.max(stats.live_frames);
+            max_bytes = max_bytes.max(stats.retained_bytes);
+            assert!(stats.live_frames <= 180);
+            assert!(stats.retained_bytes <= 8 * 1024 * 1024);
+        }
+    }
+    publisher.close().await.unwrap();
+    let mut latency = Vec::new();
+    while let Some(read) = readers.join_next().await {
+        latency.extend(read.unwrap());
+    }
+    let mut prefix = Vec::new();
+    assert_eq!(ordered.recv_many(&mut prefix, 16).await.unwrap(), 8);
+    assert!(matches!(
+        ordered.recv().await,
+        Err(stream_center::errors::StreamCenterError::Delivery(
+            DeliveryError::Overloaded
+        ))
+    ));
+    let mut resume = Duration::ZERO;
+    let mut recoveries = 0;
+    for sub in &mut slow {
+        let stats = sub.delivery_stats();
+        assert!(stats.recoveries > 0);
+        recoveries += stats.recoveries;
+        let at = Instant::now();
+        let first = next_video(sub).await;
+        assert!(first.is_video_key_frame());
+        resume = resume.max(at.elapsed());
+    }
+    latency.sort_unstable();
+    controls.sort_unstable();
+    jitter.sort_unstable();
+    println!(
+        "duration_ms={} pairs={} viewers=4+8+1 samples={} fast_p99_us={} dual_describe_p99_us={} slow_peak_frames={} slow_peak_bytes={} slow_oldest_ms={} recoveries={} resume_to_keyframe_max_us={} ordered_prefix={} jitter_p99_us={} burst32_max_us={} control_bursts={}",
+        began.elapsed().as_millis(),
+        PAIRS,
+        latency.len(),
+        latency[latency.len() * 99 / 100],
+        controls[controls.len() * 99 / 100],
+        max_frames,
+        max_bytes,
+        max_age.as_millis(),
+        recoveries,
+        resume.as_micros(),
+        prefix.len(),
+        jitter[jitter.len() * 99 / 100],
+        bursts.iter().max().unwrap(),
+        bursts.len()
+    );
+    control.close().await.unwrap();
+    shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn announced_video_without_a_frame_has_a_deadline_and_audio_cannot_request_video() {
+    use stream_center::errors::StreamCenterError;
+    let (center, id) = center();
+    let mut request = PublishRequest::new(PublishProtocol::WebRTC, id.clone());
+    request.track_ids.announced_video_codec = Some(VideoCodecCommon::VP8);
+    let publisher = center.publish(request).await.unwrap();
+    let subscribe = || {
+        center.subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            Default::default(),
+        ))
+    };
+    let mut video = subscribe().await.unwrap();
+    let mut audio = subscribe().await.unwrap();
+    audio.restrict_tracks(true, false);
+    assert!(matches!(
+        audio.request_keyframe(),
+        Err(StreamCenterError::TrackUnavailable)
+    ));
+    assert!(matches!(
+        video.try_control(
+            stream_center::control::StreamControl::RequestLayerKeyFrame {
+                layer_id: "missing".into()
+            }
+        ),
+        Err(StreamCenterError::InvalidLayer(_))
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(9), video.recv()).await.unwrap(),
+        Err(StreamCenterError::Delivery(
+            media_core::delivery::DeliveryError::RecoveryTimeout
+        ))
+    ));
+    assert_eq!(center.describe(&id).await.unwrap().subscriber_count, 1);
+    publisher.close().await.unwrap();
 }

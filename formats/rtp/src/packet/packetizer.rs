@@ -1,33 +1,4 @@
-use super::RtpTrivialPacket;
-use crate::header::RtpHeader;
-use tokio_util::bytes::{Bytes, BytesMut};
-
-#[derive(Debug, Default)]
-pub struct RtpTrivialPacketBuilder {
-    header: RtpHeader,
-    payload: BytesMut,
-}
-
-impl RtpTrivialPacketBuilder {
-    pub fn header(mut self, header: RtpHeader) -> Self {
-        self.header = header;
-        self
-    }
-
-    pub fn version(mut self, version: u8) -> Self {
-        self.header.version = version;
-        self
-    }
-
-    pub fn payload(mut self, payload: &[u8]) -> Self {
-        self.payload.extend_from_slice(payload);
-        self
-    }
-
-    pub fn build(self) -> RtpTrivialPacket {
-        RtpTrivialPacket::new(self.header, self.payload.freeze())
-    }
-}
+use tokio_util::bytes::Bytes;
 
 /// Pure codec-level RTP payloadizer contract (for H.264 / HEVC / VP8 / VP9 / AV1 / Opus / AAC).
 ///
@@ -45,15 +16,40 @@ pub trait RtpPayloadizer {
     ) -> Result<(), Self::Error>;
 }
 
-pub fn wallclock_to_rtp_timestamp(
-    ts_ms: u64,
-    base_wallclock_ms: u64,
-    base_rtp_ts: u64,
-    clockrate: u64,
-) -> u64 {
-    let delta_ms = ts_ms.saturating_sub(base_wallclock_ms);
-    let delta_rtp = (u128::from(delta_ms) * u128::from(clockrate) / 1000) as u64;
-    base_rtp_ts.wrapping_add(delta_rtp)
+/// Convert relative to a fixed origin. Video may be sent out of presentation
+/// order. Round half ticks away from zero, then wrap in the RTP clock domain.
+pub fn rtp_timestamp_from_pts_ns(pts_ns: u64, origin_ns: u64, initial: u64, rate: u64) -> u32 {
+    let delta = i128::from(pts_ns) - i128::from(origin_ns);
+    let magnitude = (delta.unsigned_abs() * u128::from(rate) + 500_000_000) / 1_000_000_000;
+    if delta < 0 {
+        (initial as u32).wrapping_sub(magnitude as u32)
+    } else {
+        (initial as u32).wrapping_add(magnitude as u32)
+    }
+}
+
+#[test]
+fn rtp_clock_preserves_submillisecond_ticks_reordering_and_wrap() {
+    for (ns, ticks) in [(2_500_000, 120), (5_000_000, 240), (21_333_333, 1024)] {
+        assert_eq!(rtp_timestamp_from_pts_ns(ns, 0, 0, 48_000), ticks);
+    }
+    assert_eq!(rtp_timestamp_from_pts_ns(1, 0, 0, 500_000_000), 1);
+    assert_eq!(rtp_timestamp_from_pts_ns(0, 1, 0, 500_000_000), u32::MAX);
+    assert_eq!(
+        rtp_timestamp_from_pts_ns(10_000_000, 20_000_000, 1000, 90_000),
+        100
+    );
+    assert_eq!(
+        rtp_timestamp_from_pts_ns(1_000_000, 0, u32::MAX as u64, 90_000),
+        89
+    );
+    for i in [1u64, 1_000, 100_000, 10_000_000] {
+        let samples = i * 1024;
+        assert_eq!(
+            rtp_timestamp_from_pts_ns(samples * 1_000_000_000 / 44_100, 0, 0, 44_100),
+            samples as u32
+        );
+    }
 }
 
 #[cfg(feature = "codecs")]
@@ -125,7 +121,7 @@ mod media {
     /// Object-safe runtime RTP packetizer contract for dynamic per-track dispatch in RTSP/WebRTC.
     pub trait RtpTrivialPacketPacketizer {
         fn set_rtp_header(&mut self, header: RtpHeader);
-        fn set_frame_timestamp(&mut self, timestamp: u64);
+        fn set_frame_timestamp_ns(&mut self, timestamp: u64);
         fn get_rtp_clockrate(&self) -> u64;
         fn rtp_header(&self) -> &RtpHeader;
         fn packetize(&mut self, item: RtpPacketizerItem) -> Result<(), RtpError>;

@@ -140,7 +140,7 @@ impl FlvStreamDemuxEngine {
             if self.buf.len() < FLVHeader::LEN {
                 return Ok(());
             }
-            let header = FLVHeader::decode_from_slice(&self.buf[..FLVHeader::LEN])?;
+            let header = FLVHeader::decode_exact(&self.buf[..FLVHeader::LEN])?;
             let data_offset = header.data_offset();
             if data_offset < FLVHeader::LEN as u32
                 || data_offset > self.config.max_header_data_offset
@@ -211,7 +211,7 @@ impl FlvStreamDemuxEngine {
                 None
             };
 
-            let tag = FLVTag::decode_from_bytes(raw_tag)?;
+            let tag = FLVTag::decode_exact(raw_tag)?;
             let timestamp_ms = tag.tag_header.timestamp;
             let unit_id = self.sequencer.next_unit_id();
             self.tags_received += 1;
@@ -549,7 +549,7 @@ mod tests {
                 } => {
                     assert_eq!(id.0, i as u64);
                     // Raw payload is directly decodable by `FLVTag::decode_from_bytes`!
-                    FLVTag::decode_from_bytes(payload.clone()).unwrap();
+                    FLVTag::decode_exact(payload.clone()).unwrap();
                 }
                 other => panic!("expected FlvTag TransportUnit, got {other:?}"),
             }
@@ -574,17 +574,16 @@ mod tests {
 
         // Build a `ManyTracksManyCodecs` SequenceStart tag carrying track 0 (AVC) and track 1 (VP8),
         // followed by a `ManyTracksManyCodecs` CodedFrames KeyFrame tag carrying both tracks!
-        let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(&[
+        let sps_nalu = NalUnit::decode_exact(Bytes::from_static(&[
             0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00,
             0x10, 0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
         ]))
         .unwrap();
         let pps_nalu =
-            NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20]))
-                .unwrap();
+            NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
         let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-        let mut avcc = AvcDecoderConfigurationRecord::from((&sps, &pps));
+        let mut avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
         avcc.length_size_minus_one = 1; // 2-byte NALU length prefix on track 0!
         let avcc_bytes = avcc.encode_to_bytes().unwrap();
         let vpcc_bytes = VpCodecConfigurationRecord::vp8_default()

@@ -1,5 +1,7 @@
 //! Protocol-neutral encoded media. Shared payloads can be cloned without copying their bytes.
 
+pub mod delivery;
+
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -35,7 +37,126 @@ pub enum MediaFrame {
     },
 }
 
+impl AsRef<MediaFrame> for MediaFrame {
+    fn as_ref(&self) -> &MediaFrame {
+        self
+    }
+}
+
+fn sps_heap(sps: &codec_h264::sps::Sps) -> usize {
+    let offsets = sps.pic_order_cnt_type_1.as_ref().map_or(0, |order| {
+        size_of_val(order.offset_for_ref_frame.as_slice())
+    });
+    offsets
+        + sps.vui_parameters.as_ref().map_or(0, |vui| {
+            [
+                vui.nal_hrd_parameters.as_ref(),
+                vui.vcl_hrd_parameters.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|hrd| size_of_val(hrd.sched_sels.as_slice()))
+            .sum::<usize>()
+        })
+}
+
+fn pps_heap(pps: &codec_h264::pps::Pps) -> usize {
+    use codec_h264::pps::SliceGroupMapTypeRelated::*;
+    pps.num_slice_groups_minus1_positive
+        .as_ref()
+        .map_or(0, |groups| match &groups.slice_group_map_type_related {
+            Type0(map) => size_of_val(map.run_length_minus1.as_slice()),
+            Type2(map) => size_of_val(map.items.as_slice()),
+            Type345(_) => 0,
+            Type6(map) => size_of_val(map.slice_group_id.as_slice()),
+        })
+}
+
 impl MediaFrame {
+    /// Logical memory retained by one consumer. Count shared payloads once per
+    /// holder, including the descriptor storage of fragmented access units.
+    pub fn retained_bytes(&self) -> usize {
+        let heap = match self {
+            Self::VideoConfig { config, .. } => {
+                size_of::<VideoConfig>()
+                    + match config.as_ref() {
+                        VideoConfig::H264(c) => {
+                            size_of_val(c.as_ref())
+                                + c.sps.as_ref().map_or(0, sps_heap)
+                                + c.pps.as_ref().map_or(0, pps_heap)
+                                + c.avc_decoder_configuration_record.as_ref().map_or(0, |r| {
+                                    size_of_val(r.sequence_parameter_sets.as_slice())
+                                        + r.sequence_parameter_sets
+                                            .iter()
+                                            .map(|s| sps_heap(&s.parameter_set))
+                                            .sum::<usize>()
+                                        + size_of_val(r.picture_parameter_sets.as_slice())
+                                        + r.picture_parameter_sets
+                                            .iter()
+                                            .map(|p| pps_heap(&p.parameter_set))
+                                            .sum::<usize>()
+                                        + r.sps_ext_related
+                                            .as_ref()
+                                            .map_or(0, |ext| size_of_val(ext.extensions()))
+                                })
+                        }
+                        VideoConfig::Hevc(c) => {
+                            size_of_val(c.as_ref())
+                                + c.hvcc.as_ref().map_or(0, |h| {
+                                    h.arrays
+                                        .iter()
+                                        .map(|a| {
+                                            size_of_val(a)
+                                                + a.nalus
+                                                    .iter()
+                                                    .map(|b| size_of_val(b) + b.len())
+                                                    .sum::<usize>()
+                                        })
+                                        .sum()
+                                })
+                        }
+                        VideoConfig::Av1(c) => size_of_val(c.as_ref()) + c.av1c.config_obus.len(),
+                        VideoConfig::Vp8(_) | VideoConfig::Vp9(_) => 0,
+                    }
+            }
+            Self::AudioConfig { config, .. } => {
+                size_of::<AudioConfig>()
+                    + match config.as_ref() {
+                        AudioConfig::AAC(c) => size_of_val(c.as_ref()),
+                        AudioConfig::Opus(c) => c.channel_mapping.as_ref().map_or(0, |mapping| {
+                            use codec_opus::head::OpusChannelMapping::*;
+                            match mapping {
+                                Family0 => 0,
+                                Family1Vorbis { mapping, .. }
+                                | Family2Ambisonics { mapping, .. }
+                                | Family255Discrete { mapping, .. } => {
+                                    size_of_val(mapping.as_slice())
+                                }
+                                Family3ProjectionAmbisonics {
+                                    demixing_matrix_q15,
+                                    ..
+                                } => size_of_val(demixing_matrix_q15.as_slice()),
+                                Unknown { raw_mapping, .. } => raw_mapping.len(),
+                            }
+                        }),
+                    }
+            }
+            Self::Metadata { metadata, .. } => size_of_val(metadata.as_ref()),
+            Self::Audio { payload, .. } => payload.len(),
+            Self::Video { payload, .. } => {
+                payload.bytes_cnt(0)
+                    + match payload {
+                        VideoFrameUnit::H264 { nal_units } => size_of_val(nal_units.as_slice()),
+                        VideoFrameUnit::Hevc { nal_units } => size_of_val(nal_units.as_slice()),
+                        _ => 0,
+                    }
+            }
+        };
+        size_of::<Self>()
+            .saturating_add(self.video_layer().map_or(0, str::len))
+            .saturating_add(heap)
+    }
+
     #[inline]
     pub fn is_video(&self) -> bool {
         matches!(self, Self::Video { .. } | Self::VideoConfig { .. })
@@ -251,4 +372,35 @@ pub struct StreamMetadata {
     pub audio_sample_size: Option<u8>,
     pub audio_channels: Option<u8>,
     pub duration: Option<f64>,
+}
+
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+    use codec_common::audio::OpusConfig;
+    use codec_opus::head::OpusChannelMapping;
+
+    #[test]
+    fn reserved_opus_mapping_is_charged_by_payload_length() {
+        let config = |len| {
+            let cfg = AudioConfig::Opus(OpusConfig {
+                channel_mapping: Some(OpusChannelMapping::Unknown {
+                    family: 42,
+                    stream_count: 1.try_into().unwrap(),
+                    coupled_count: 0,
+                    raw_mapping: vec![0; len],
+                }),
+                ..Default::default()
+            });
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: cfg.audio_format().unwrap(),
+                config: Box::new(cfg),
+            }
+        };
+        assert_eq!(
+            config(1024).retained_bytes() - config(0).retained_bytes(),
+            1024
+        );
+    }
 }

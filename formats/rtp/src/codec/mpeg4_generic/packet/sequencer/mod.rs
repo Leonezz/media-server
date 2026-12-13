@@ -34,7 +34,7 @@ impl RtpMpeg4GenericSequencer {
     pub fn new(param: RtpMpeg4Fmtp, capacity: usize, initial_buffer_size: usize) -> Self {
         let de_interleaving_buffer = RtpMpeg4GenericDeInterleavingBuffer::new(
             capacity,
-            param.max_displacement.unwrap_or(1000),
+            param.max_displacement.unwrap_or(0),
             initial_buffer_size,
         );
         let fragmentation_buffer = if param.allow_fragmentation() {
@@ -97,7 +97,7 @@ impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
         &mut self,
         packet: crate::packet::RtpTrivialPacket,
     ) -> Result<(), crate::errors::RtpError> {
-        let packet = RtpMpeg4GenericPacket::decode_with_from_bytes(
+        let packet = RtpMpeg4GenericPacket::decode_with_exact(
             packet.payload,
             (&self.params, &packet.header),
         )
@@ -105,8 +105,9 @@ impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
 
         let au_headers = packet
             .au_header_section
-            .map(|item| item.au_headers)
-            .unwrap_or(vec![]);
+            .as_ref()
+            .map(|item| item.headers())
+            .unwrap_or_default();
         if au_headers.is_empty() {
             return Err(RtpError::Mpeg4SequenceFailed(
                 "invalid mpeg4 rtp packet: no au header found".to_owned(),

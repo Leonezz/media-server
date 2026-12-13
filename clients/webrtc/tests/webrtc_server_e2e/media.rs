@@ -38,22 +38,21 @@ use wire_codec::WireDecode;
 
 fn build_h264_sps_pps_320x192() -> (NalUnit, NalUnit, AvcDecoderConfigurationRecord) {
     // Valid Baseline 320x192 SPS (`pic_width_in_mbs_minus1 = 19`, `pic_height_in_map_units_minus1 = 11`)
-    let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+    let sps = NalUnit::decode_exact(Bytes::from_static(&[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
         0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
     ]))
     .unwrap();
-    let pps =
-        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let parsed_sps = Sps::try_from(&sps).unwrap();
     let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&parsed_sps, &parsed_pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&parsed_sps, &parsed_pps)).unwrap();
     (sps, pps, avcc)
 }
 
 fn build_h264_sps_1280x720() -> NalUnit {
     // Valid Baseline 1280x720 SPS (`pic_width_in_mbs_minus1 = 79`, `pic_height_in_map_units_minus1 = 44`)
-    NalUnit::decode_from_bytes(Bytes::from_static(&[
+    NalUnit::decode_exact(Bytes::from_static(&[
         0x67, 0x42, 0xC0, 0x1F, 0xD9, 0x00, 0xA0, 0x2F, 0xF9, 0x61, 0x00, 0x00, 0x03, 0x00, 0x01,
         0x00, 0x00, 0x03, 0x00, 0x3C, 0x0F, 0x16, 0x2D, 0x96,
     ]))
@@ -92,11 +91,11 @@ pub(super) fn build_video_opus_generator(
     let (vcfg, make_kf): (VideoConfig, Box<dyn Fn(u64) -> MediaFrame + Send>) = match video_codec {
         VideoCodecCommon::AVC => {
             let (sps, pps, avcc) = build_h264_sps_pps_320x192();
-            // 6,500-byte IDR NALU (> 5 * 1200 MTU -> fragmented across >= 6 RTP FU-A packets!)
-            let mut big_idr_bytes = vec![0x65u8; 6_500];
+            // Both the WHIP and WHEP drivers must resume an unfinished 32-packet batch.
+            let mut big_idr_bytes = vec![0x65u8; 48 * 1024];
             big_idr_bytes[1] = 0x88;
             big_idr_bytes[2] = 0x84;
-            let big_idr = NalUnit::decode_from_bytes(Bytes::from(big_idr_bytes)).unwrap();
+            let big_idr = NalUnit::decode_exact(Bytes::from(big_idr_bytes)).unwrap();
             (
                 VideoConfig::from(avcc),
                 Box::new(move |ts_ms| MediaFrame::Video {
@@ -263,7 +262,7 @@ pub(super) fn simulcast_generator() -> impl Fn(&str, u64, bool, &[u8]) -> MediaF
         };
         let mut slice = vec![if is_idr { 0x65 } else { 0x41 }, 0x88, 0x84];
         slice.extend_from_slice(tag);
-        let slice_nal = NalUnit::decode_from_bytes(Bytes::from(slice)).unwrap();
+        let slice_nal = NalUnit::decode_exact(Bytes::from(slice)).unwrap();
         let nal_units = if is_idr {
             vec![sps.clone(), pps.clone(), slice_nal]
         } else {

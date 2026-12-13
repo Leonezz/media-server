@@ -1,4 +1,4 @@
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 
 use crate::errors::{WireCodecError, WireCodecResult};
 
@@ -265,15 +265,20 @@ impl<B: Buf + Clone> ByteReader<B> {
         Ok(self.buf.get_uint(n_bytes))
     }
 
-    /// Read an unsigned LEB128 integer (up to 8 encoded bytes, matching AV1 §4.10.5 `leb128()`).
+    /// Unsigned LEB128 over the complete u64 value domain.
     pub fn read_uleb128(&mut self) -> WireCodecResult<u64> {
-        let mut value: u64 = 0;
-        for i in 0..8usize {
+        self.read_uleb128_bounded(10)
+    }
+
+    pub fn read_uleb128_bounded(&mut self, max_bytes: usize) -> WireCodecResult<u64> {
+        let mut value = 0u64;
+        for i in 0..max_bytes.min(10) {
             let byte = self.read_u8()?;
-            let low = (byte & 0x7F) as u64;
-            let shift = i * 7;
-            value |= low << shift;
-            if (byte & 0x80) == 0 {
+            if i == 9 && byte > 1 {
+                break;
+            }
+            value |= u64::from(byte & 0x7f) << (i * 7);
+            if byte < 0x80 {
                 return Ok(value);
             }
         }

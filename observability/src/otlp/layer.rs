@@ -1,383 +1,291 @@
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
 };
 
-use tokio::sync::mpsc;
-use tracing::{
-    Event, Level, Subscriber,
-    span::{Attributes, Id, Record},
-};
-use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
-use url::Url;
-
-use crate::event_layer::EVENT_TARGET;
-
-use super::{
-    OtlpConfig,
-    exporter::run_otlp_flusher,
-    model::{
-        AttrVal, ExportSpan, ExportSpanEvent, FieldCollector, StreamTraceState, TrackedSpan,
-        deterministic_ids, now_unix_ns, parse_w3c_traceparent, random_span_id, random_trace_id,
+use opentelemetry::{Context, trace::TracerProvider};
+use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
+use opentelemetry_otlp::{RetryPolicy, SpanExporter, WithExportConfig, WithHttpConfig};
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
+use opentelemetry_sdk::{
+    Resource,
+    error::OTelSdkResult,
+    trace::{
+        BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider, Span, SpanData,
+        SpanExporter as Export, SpanProcessor,
     },
 };
+use prost::Message;
+use tracing_subscriber::{Layer, Registry, filter::filter_fn};
+
+use super::{OtlpConfig, TraceExportStats};
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Default)]
+struct Counts {
+    queued: AtomicUsize,
+    dropped: AtomicU64,
+    accepted: AtomicU64,
+    failed: AtomicU64,
+    timeouts: AtomicU64,
+    rejections: AtomicU64,
+    // The SDK issues at most one export at a time per processor.
+    partial_rejections: AtomicU64,
+}
+
+impl Counts {
+    fn snapshot(&self) -> TraceExportStats {
+        TraceExportStats {
+            queued: self.queued.load(Relaxed),
+            dropped: self.dropped.load(Relaxed),
+            accepted: self.accepted.load(Relaxed),
+            failed: self.failed.load(Relaxed),
+            timed_out_requests: self.timeouts.load(Relaxed),
+            rejected_requests: self.rejections.load(Relaxed),
+        }
+    }
+}
+
+// The SDK uses a non-blocking queue but exposes no per-drop callback. Reserve
+// one slot before submitting a span, release it when the SDK starts a batch.
+// The SDK queue has the exact same capacity, so there is no second backlog.
+#[derive(Debug)]
+struct BoundedProcessor {
+    inner: BatchSpanProcessor,
+    counts: Arc<Counts>,
+    capacity: usize,
+}
+
+impl SpanProcessor for BoundedProcessor {
+    fn on_start(&self, span: &mut Span, cx: &Context) {
+        self.inner.on_start(span, cx)
+    }
+    fn on_end(&self, span: SpanData) {
+        if self
+            .counts
+            .queued
+            .try_update(Relaxed, Relaxed, |n| (n < self.capacity).then_some(n + 1))
+            .is_err()
+        {
+            self.counts.dropped.fetch_add(1, Relaxed);
+            crate::counter!("yams_trace_spans_dropped_total","reason"=>"queue_full").increment(1);
+            return;
+        }
+        self.inner.on_end(span);
+    }
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource)
+    }
+}
 
 #[derive(Debug)]
-struct OtlpInner {
-    tx: mpsc::Sender<ExportSpan>,
-    stream_traces: Mutex<HashMap<String, StreamTraceState>>,
+struct MonitoredHttp {
+    client: reqwest::blocking::Client,
+    counts: Arc<Counts>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct OtlpTraceLayer {
-    inner: Option<Arc<OtlpInner>>,
-}
-
-impl OtlpTraceLayer {
-    pub fn new(config: OtlpConfig) -> Self {
-        if !config.enabled {
-            return Self { inner: None };
-        }
-        let Ok(parsed_url) = Url::parse(&config.endpoint) else {
-            eprintln!(
-                "warning: invalid OTLP endpoint URL '{}', OTLP disabled",
-                config.endpoint
-            );
-            return Self { inner: None };
-        };
-        if tokio::runtime::Handle::try_current().is_err() {
-            return Self { inner: None };
-        }
-
-        let (tx, rx) = mpsc::channel::<ExportSpan>(2048);
-        tokio::spawn(run_otlp_flusher(parsed_url, config.service_name, rx));
-
-        Self {
-            inner: Some(Arc::new(OtlpInner {
-                tx,
-                stream_traces: Mutex::new(HashMap::new()),
-            })),
-        }
-    }
-
-    fn resolve_stream_trace(
-        inner: &OtlpInner,
-        stream: &str,
-        is_publish_start: bool,
-        now_ns: u64,
-    ) -> (String, String) {
-        let Ok(mut map) = inner.stream_traces.lock() else {
-            return deterministic_ids(stream);
-        };
-        if map.len() > 1024 {
-            map.retain(|_, v| now_ns.saturating_sub(v.updated_ns) < 3_600_000_000_000);
-        }
-
-        if let Some(existing) = map.get_mut(stream) {
-            let age_ns = now_ns.saturating_sub(existing.updated_ns);
-            if !is_publish_start || age_ns < 2_000_000_000 {
-                existing.updated_ns = now_ns;
-                return (existing.trace_id.clone(), existing.root_span_id.clone());
+#[async_trait::async_trait]
+impl HttpClient for MonitoredHttp {
+    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        let result = self.client.send_bytes(request).await;
+        let outcome = match &result {
+            Ok(response) if !response.status().is_success() => {
+                self.counts.rejections.fetch_add(1, Relaxed);
+                "rejected"
             }
-            existing.epoch += 1;
-            let (tid, sid) = deterministic_ids(&format!("yams-stream:{stream}:{}", existing.epoch));
-            existing.trace_id = tid.clone();
-            existing.root_span_id = sid.clone();
-            existing.updated_ns = now_ns;
-            let _ = inner.tx.try_send(ExportSpan {
-                trace_id: tid.clone(),
-                span_id: sid.clone(),
-                parent_span_id: None,
-                name: format!("stream.session [{stream}]"),
-                kind: 2,
-                start_unix_ns: now_ns,
-                end_unix_ns: now_ns + 500_000,
-                is_error: false,
-                attrs: vec![("stream".to_owned(), AttrVal::Str(stream.to_owned()))],
-                events: Vec::new(),
-            });
-            return (tid, sid);
-        }
-
-        let epoch = now_ns / 1_000_000_000;
-        let (tid, sid) = deterministic_ids(&format!("yams-stream:{stream}:{epoch}"));
-        map.insert(
-            stream.to_owned(),
-            StreamTraceState {
-                epoch,
-                trace_id: tid.clone(),
-                root_span_id: sid.clone(),
-                updated_ns: now_ns,
-            },
-        );
-        let _ = inner.tx.try_send(ExportSpan {
-            trace_id: tid.clone(),
-            span_id: sid.clone(),
-            parent_span_id: None,
-            name: format!("stream.session [{stream}]"),
-            kind: 2,
-            start_unix_ns: now_ns,
-            end_unix_ns: now_ns + 500_000,
-            is_error: false,
-            attrs: vec![("stream".to_owned(), AttrVal::Str(stream.to_owned()))],
-            events: Vec::new(),
-        });
-        (tid, sid)
-    }
-}
-
-fn is_tracked_span_target(target: &str) -> bool {
-    target.starts_with("yams")
-        || target.starts_with("yam_server")
-        || target.starts_with("http_server")
-        || target.starts_with("webrtc")
-        || target.starts_with("rtmp")
-        || target.starts_with("rtsp")
-        || target.starts_with("rtp")
-        || target.starts_with("stream_center")
-        || target.starts_with("stun")
-        || target.starts_with("turn")
-        || target.starts_with("observability")
-}
-
-impl<S> Layer<S> for OtlpTraceLayer
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
-        let Some(ref inner) = self.inner else {
-            return;
-        };
-        let meta = attrs.metadata();
-        if *meta.level() > Level::INFO || !is_tracked_span_target(meta.target()) {
-            return;
-        }
-        let Some(span) = ctx.span(id) else {
-            return;
-        };
-
-        let mut collector = FieldCollector::default();
-        attrs.record(&mut collector);
-
-        let mut inherited_trace_id = None;
-        let mut parent_span_id = None;
-
-        if let Some(AttrVal::Str(tp)) = collector.attrs.get("traceparent")
-            && let Some((tid, psid)) = parse_w3c_traceparent(tp)
-        {
-            inherited_trace_id = Some(tid);
-            parent_span_id = Some(psid);
-        }
-
-        if inherited_trace_id.is_none()
-            && let Some(parent) = span.parent()
-            && let Some(p_ext) = parent.extensions().get::<TrackedSpan>()
-        {
-            inherited_trace_id = Some(p_ext.trace_id.clone());
-            parent_span_id = Some(p_ext.span_id.clone());
-        }
-
-        if inherited_trace_id.is_none()
-            && let Some(AttrVal::Str(stream_key)) = collector.attrs.get("stream")
-            && !stream_key.is_empty()
-        {
-            let (tid, rsid) = Self::resolve_stream_trace(inner, stream_key, false, now_unix_ns());
-            inherited_trace_id = Some(tid);
-            parent_span_id = Some(rsid);
-        }
-
-        let span_name = collector
-            .attrs
-            .get("otel.name")
-            .and_then(|v| match v {
-                AttrVal::Str(s) => Some(s.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| meta.name().to_owned());
-
-        collector.attrs.insert(
-            "code.namespace".to_owned(),
-            AttrVal::Str(meta.target().to_owned()),
-        );
-
-        span.extensions_mut().insert(TrackedSpan {
-            trace_id: inherited_trace_id.unwrap_or_else(random_trace_id),
-            span_id: random_span_id(),
-            parent_span_id,
-            name: span_name,
-            kind: 2,
-            start_unix_ns: now_unix_ns(),
-            is_error: *meta.level() == Level::ERROR,
-            attrs: collector.attrs,
-            events: Vec::new(),
-        });
-    }
-
-    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
-        if self.inner.is_none() {
-            return;
-        };
-        let Some(span) = ctx.span(id) else {
-            return;
-        };
-        let mut ext = span.extensions_mut();
-        let Some(tracked) = ext.get_mut::<TrackedSpan>() else {
-            return;
-        };
-        let mut collector = FieldCollector::default();
-        values.record(&mut collector);
-        if let Some(AttrVal::Int(code)) = collector.attrs.get("http.status_code")
-            && *code >= 500
-        {
-            tracked.is_error = true;
-        }
-        tracked.attrs.extend(collector.attrs);
-    }
-
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let Some(ref inner) = self.inner else {
-            return;
-        };
-        let meta = event.metadata();
-        let end_ns = now_unix_ns();
-
-        if meta.target() == EVENT_TARGET {
-            let mut collector = FieldCollector::default();
-            event.record(&mut collector);
-
-            let domain = match collector.attrs.get("domain") {
-                Some(AttrVal::Str(s)) => s.clone(),
-                _ => "yams".to_owned(),
-            };
-            let kind = match collector.attrs.get("kind") {
-                Some(AttrVal::Str(s)) => s.clone(),
-                _ => meta.name().to_owned(),
-            };
-            let stream_opt = match collector.attrs.get("stream") {
-                Some(AttrVal::Str(s)) if !s.is_empty() => Some(s.clone()),
-                _ => None,
-            };
-            let node_opt = match collector.attrs.get("node") {
-                Some(AttrVal::Str(s)) if !s.is_empty() => Some(s.clone()),
-                _ => None,
-            };
-
-            let dur_ms = [
-                "handshake_ms",
-                "bind_latency_ms",
-                "duration_ms",
-                "latency_ms",
-            ]
-            .iter()
-            .find_map(|k| match collector.attrs.get(*k) {
-                Some(AttrVal::Float(v)) if *v > 0.0 => Some(*v),
-                Some(AttrVal::Int(v)) if *v > 0 => Some(*v as f64),
-                _ => None,
-            });
-            let span_dur_ns = dur_ms
-                .map(|ms| (ms * 1_000_000.0) as u64)
-                .unwrap_or(350_000)
-                .max(200_000);
-            let start_ns = end_ns.saturating_sub(span_dur_ns);
-
-            let mut enclosing_ids = None;
-            if let Some(cur_span) = ctx.lookup_current() {
-                let mut cursor = Some(cur_span);
-                while let Some(s) = cursor {
-                    if let Some(t) = s.extensions().get::<TrackedSpan>() {
-                        enclosing_ids = Some((t.trace_id.clone(), Some(t.span_id.clone())));
-                        break;
-                    }
-                    cursor = s.parent();
+            Ok(response) => {
+                let Ok(reply) = ExportTraceServiceResponse::decode(response.body().clone()) else {
+                    crate::counter!("yams_trace_http_requests_total","outcome"=>"invalid_response")
+                        .increment(1);
+                    return Err("invalid collector reply".into());
+                };
+                if let Some(partial) = reply.partial_success
+                    && partial.rejected_spans > 0
+                {
+                    self.counts
+                        .partial_rejections
+                        .store(partial.rejected_spans as u64, Relaxed);
+                    "partial"
+                } else {
+                    "ok"
                 }
             }
-
-            let is_pub_start = kind == "stream.published" || kind == "rtmp.publish_started";
-            let (trace_id, parent_span_id) = if let Some(ids) = enclosing_ids {
-                ids
-            } else if let Some(ref st) = stream_opt {
-                let (tid, rsid) = Self::resolve_stream_trace(inner, st, is_pub_start, start_ns);
-                (tid, Some(rsid))
-            } else if let Some(ref nd) = node_opt {
-                let (tid, _) = deterministic_ids(&format!("yams-node:{nd}"));
-                (tid, None)
-            } else {
-                (random_trace_id(), None)
-            };
-
-            let span_name = if kind.contains('.') {
-                kind.clone()
-            } else {
-                format!("{domain}.{kind}")
-            };
-
-            let mut attrs_vec: Vec<(String, AttrVal)> = collector.attrs.into_iter().collect();
-            attrs_vec.push((
-                "event.severity".to_owned(),
-                AttrVal::Str(meta.level().as_str().to_ascii_lowercase()),
-            ));
-
-            let _ = inner.tx.try_send(ExportSpan {
-                trace_id,
-                span_id: random_span_id(),
-                parent_span_id,
-                name: span_name,
-                kind: 1,
-                start_unix_ns: start_ns,
-                end_unix_ns: end_ns,
-                is_error: *meta.level() == Level::ERROR,
-                attrs: attrs_vec,
-                events: Vec::new(),
-            });
-            return;
-        }
-
-        if let Some(cur_span) = ctx.lookup_current()
-            && let Some(tracked) = cur_span.extensions_mut().get_mut::<TrackedSpan>()
-            && tracked.events.len() < 32
-        {
-            let mut collector = FieldCollector::default();
-            event.record(&mut collector);
-            if *meta.level() == Level::ERROR {
-                tracked.is_error = true;
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout)
+                    || error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) =>
+            {
+                self.counts.timeouts.fetch_add(1, Relaxed);
+                "timeout"
             }
-            tracked.events.push(ExportSpanEvent {
-                time_unix_ns: end_ns,
-                name: collector
-                    .attrs
-                    .get("message")
-                    .and_then(|v| match v {
-                        AttrVal::Str(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| meta.name().to_owned()),
-                attrs: collector.attrs.into_iter().collect(),
-            });
-        }
-    }
-
-    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
-        let Some(ref inner) = self.inner else {
-            return;
+            Err(_) => "transport_error",
         };
-        let Some(span) = ctx.span(&id) else {
-            return;
-        };
-        let Some(tracked) = span.extensions_mut().remove::<TrackedSpan>() else {
-            return;
-        };
-        let end_ns = now_unix_ns();
-        let _ = inner.tx.try_send(ExportSpan {
-            trace_id: tracked.trace_id,
-            span_id: tracked.span_id,
-            parent_span_id: tracked.parent_span_id,
-            name: tracked.name,
-            kind: tracked.kind,
-            start_unix_ns: tracked.start_unix_ns,
-            end_unix_ns: end_ns.max(tracked.start_unix_ns + 1000),
-            is_error: tracked.is_error,
-            attrs: tracked.attrs.into_iter().collect(),
-            events: tracked.events,
-        });
+        crate::counter!("yams_trace_http_requests_total","outcome"=>outcome).increment(1);
+        result
     }
 }
+
+#[derive(Debug)]
+struct MonitoredExporter {
+    inner: SpanExporter,
+    counts: Arc<Counts>,
+}
+
+impl Export for MonitoredExporter {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        let size = batch.len() as u64;
+        self.counts.queued.fetch_sub(batch.len(), Relaxed);
+        let result = self.inner.export(batch).await;
+        let rejected = self.counts.partial_rejections.swap(0, Relaxed).min(size);
+        let failed = if result.is_err() { size } else { rejected };
+        self.counts.failed.fetch_add(failed, Relaxed);
+        self.counts.accepted.fetch_add(size - failed, Relaxed);
+        if failed > 0 {
+            crate::counter!("yams_trace_spans_exported_total","outcome"=>"failed")
+                .increment(failed);
+        }
+        if size > failed {
+            crate::counter!("yams_trace_spans_exported_total","outcome"=>"ok")
+                .increment(size - failed);
+        }
+        result
+    }
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+/// No global provider is installed. The host attaches this layer to its subscriber.
+pub struct OtlpRuntime(Option<(SdkTracerProvider, Arc<Counts>)>);
+
+impl OtlpRuntime {
+    pub async fn start(config: OtlpConfig) -> Result<Self, &'static str> {
+        Self::start_with_limits(config, 2048, 128, Duration::from_secs(3)).await
+    }
+
+    async fn start_with_limits(
+        config: OtlpConfig,
+        capacity: usize,
+        batch_size: usize,
+        timeout: Duration,
+    ) -> Result<Self, &'static str> {
+        if !config.enabled {
+            return Ok(Self(None));
+        }
+        tokio::task::spawn_blocking(move || {
+            let counts = Arc::<Counts>::default();
+            let client = reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
+                .build()
+                .map_err(|_| "OTLP HTTP client initialization failed")?;
+            let exporter = SpanExporter::builder()
+                .with_http()
+                .with_http_client(MonitoredHttp {
+                    client,
+                    counts: counts.clone(),
+                })
+                .with_endpoint(config.endpoint.0.to_string())
+                .with_timeout(timeout)
+                // One bounded attempt per batch. Backoff and retry belong at
+                // the local collector, never on the media service's queue.
+                .with_retry_policy(RetryPolicy::disabled())
+                .build()
+                .map_err(|_| "OTLP exporter initialization failed")?;
+            let batch = BatchConfigBuilder::default()
+                .with_max_queue_size(capacity)
+                .with_max_export_batch_size(batch_size)
+                .with_scheduled_delay(Duration::from_secs(1))
+                .build();
+            let processor = BatchSpanProcessor::builder(MonitoredExporter {
+                inner: exporter,
+                counts: counts.clone(),
+            })
+            .with_batch_config(batch)
+            .build();
+            let provider = SdkTracerProvider::builder()
+                .with_span_processor(BoundedProcessor {
+                    inner: processor,
+                    counts: counts.clone(),
+                    capacity,
+                })
+                .with_resource(
+                    Resource::builder_empty()
+                        .with_service_name(config.service_name)
+                        .build(),
+                )
+                .build();
+            Ok(Self(Some((provider, counts))))
+        })
+        .await
+        .map_err(|_| "OTLP startup worker failed")?
+    }
+
+    pub fn stats(&self) -> Option<TraceExportStats> {
+        self.0.as_ref().map(|(_, counts)| counts.snapshot())
+    }
+
+    /// Only explicitly approved spans can reach the collector. Diagnostic events,
+    /// including raw media captures and endpoint attributes, are never exported.
+    pub fn layer(&self) -> Option<impl Layer<Registry> + Send + Sync + 'static> {
+        self.0.as_ref().map(|(p, _)| {
+            tracing_opentelemetry::layer()
+                .with_tracer(p.tracer("yams"))
+                .with_location(false)
+                .with_filter(filter_fn(|m| m.is_span() && m.target() == "yams.span"))
+        })
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some((provider, _)) = self.0.take() {
+            let result = tokio::task::spawn_blocking(move || {
+                provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT)
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                crate::counter!("yams_trace_shutdown_failures_total").increment(1);
+                tracing::warn!("OTLP shutdown did not complete cleanly");
+            }
+        }
+    }
+}
+
+impl Drop for OtlpRuntime {
+    fn drop(&mut self) {
+        if let Some((provider, _)) = self.0.take() {
+            // SDK shutdown is synchronous, including the provider's Drop.
+            // Cancellation can drop this object on a Tokio worker or outside a runtime.
+            if let Err(error) = std::thread::Builder::new()
+                .name("yams-otlp-shutdown".into())
+                .spawn(move || {
+                    let _ = provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
+                })
+            {
+                tracing::warn!(%error, "could not start OTLP shutdown worker");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

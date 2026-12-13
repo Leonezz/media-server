@@ -9,3 +9,6 @@ authors.workspace = true
 [dependencies]
 bytes = { workspace = true }
 codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+codec-opus = { workspace = true }
+thiserror = { workspace = true }

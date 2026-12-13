@@ -1,11 +1,12 @@
 //! HTTP PATCH preconditions, ICE trickle/restart and the server-offer WHEP answer.
+use ice_formats::IceMode;
 use std::time::Instant;
+use webrtc_signaling::{WebRtcPatchSessionResponse, WebRtcSignalingError};
 
 use crate::{
     dtls::DtlsSession,
     negotiate::{NegotiatedSession, SessionRole, apply_whep_answer},
 };
-use server_utils::contracts::webrtc::{IceMode, WebRtcPatchSessionResponse, WebRtcSignalingError};
 use webrtc_formats::sdp_extension::{rfc8122::SetupRole, rfc8840::TrickleIceSdpFrag};
 
 use super::{TransportInput, WebRtcPeerEngine, WebRtcPeerEvent, tracks};
@@ -23,6 +24,7 @@ impl WebRtcPeerEngine {
         now: Instant,
         if_match: Option<&str>,
         body: &str,
+        authorize_restart: impl FnOnce() -> Result<(), WebRtcSignalingError>,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
         let normalized_if_match = normalize_etag(if_match);
         let frag = TrickleIceSdpFrag::parse(body)
@@ -47,6 +49,7 @@ impl WebRtcPeerEngine {
         }
 
         if ufrag_changed && pwd_changed {
+            authorize_restart()?;
             match normalized_if_match {
                 None => {
                     return Err(WebRtcSignalingError::PreconditionRequired(
@@ -76,9 +79,8 @@ impl WebRtcPeerEngine {
 
             self.events
                 .push_back(WebRtcPeerEvent::UfragRotated(new_creds.ufrag.clone()));
-            self.obs.on_ice_restarted(&new_creds.ufrag);
-            self.obs
-                .on_signaling_updated(&new_creds.ufrag, &self.negotiated);
+            self.obs.on_ice_restarted();
+            self.obs.on_signaling_updated(&self.negotiated);
             self.apply_remote_ice(now)?;
 
             let mid = self
@@ -147,6 +149,9 @@ impl WebRtcPeerEngine {
         let mut accepted = self.negotiated.clone();
         apply_whep_answer(&mut accepted, answer_sdp)
             .map_err(|_| WebRtcSignalingError::BadRequest("invalid SDP answer".into()))?;
+        super::validate_media(&accepted).map_err(|_| {
+            WebRtcSignalingError::BadRequest("invalid RTP format parameters".into())
+        })?;
         Ok(accepted)
     }
 
@@ -155,6 +160,8 @@ impl WebRtcPeerEngine {
         now: Instant,
         accepted: NegotiatedSession,
     ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
+        let outbound_rtx = tracks::outbound_rtx(&accepted)
+            .map_err(|_| WebRtcSignalingError::BadRequest("invalid RTX payload type".into()))?;
         let replacement = if accepted.dtls_setup == SetupRole::Active && self.is_dtls_server() {
             Some(
                 DtlsSession::new_client(self.cert_for_reinit.clone(), now)
@@ -167,10 +174,9 @@ impl WebRtcPeerEngine {
             .set_answer(accepted.remote_fingerprint.clone(), replacement)
             .map_err(|e| WebRtcSignalingError::Internal(e.to_string()))?;
         self.negotiated = accepted;
-        tracks::register_local_tracks(&mut self.mux_engine, &self.negotiated);
+        tracks::register_local_tracks(&mut self.mux_engine, &self.negotiated, outbound_rtx);
         self.egress.retain_accepted(&self.negotiated, &self.obs);
-        self.obs
-            .on_signaling_updated(self.transport.ice().local_ufrag(), &self.negotiated);
+        self.obs.on_signaling_updated(&self.negotiated);
         self.apply_remote_ice(now)?;
         Ok(WebRtcPatchSessionResponse::NoContent)
     }

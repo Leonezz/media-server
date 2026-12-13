@@ -1,17 +1,11 @@
+use observability::ObservabilityHub;
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::SystemTime,
+    sync::Arc,
 };
-use stream_types::{EndpointInfo, StreamIdentifier};
-
-use codec_common::{audio::AudioConfig, video::VideoConfig};
-use observability::ObservabilityHub;
+use stream_types::StreamIdentifier;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     task::{Id, JoinError, JoinSet},
 };
 
@@ -19,57 +13,46 @@ pub(crate) mod handle;
 mod requests;
 
 pub use handle::StreamCenterHandle;
-pub(crate) use handle::{StreamCenterEvent, request};
+pub(crate) use handle::{Dispatch, StreamCenterEvent, request};
+pub use requests::CenterLimits;
+use requests::{CenterCommand, CommandQuota, acquire};
+pub(crate) use requests::{Cleanup, CleanupTicket, NewSubscription, SourceCommand};
 
 use crate::{
-    control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        Publication, PublicationId, PublicationKey, PublishRequest, StreamTrackIds, SubscriberInfo,
-        SubscriptionId, TrackSnapshot,
+        IngressSender, Publication, PublicationId, PublicationKey, PublishRequest, ResourceLifetime,
     },
     obs::StreamCenterObs,
-    signal::StreamSignal,
-    stream_source::{PublishProtocol, StreamSource},
+    stream_source::StreamSource,
 };
 
 #[derive(Debug)]
-pub(crate) struct StreamSourceDynamicInfo {
-    pub snapshot: TrackSnapshot,
-    pub selected_layer: Option<String>,
-    pub subscribers: HashMap<SubscriptionId, SubscriberInfo>,
-    pub video_config: Option<VideoConfig>,
-    pub audio_config: Option<AudioConfig>,
-}
-
-type CloseReply = oneshot::Sender<StreamCenterResult<()>>;
-
-#[derive(Debug)]
 struct StreamSourceHandles {
-    signal_sender: mpsc::Sender<StreamSignal>,
-    removals: requests::Removals,
-    subscriber_control_sender: mpsc::Sender<StreamControl>,
+    signal_sender: mpsc::Sender<SourceCommand>,
+    ordinary: Arc<Semaphore>,
+    subscriptions: Arc<Semaphore>,
     task_id: Id,
-    clean_exit: Arc<AtomicBool>,
-    closing: Vec<CloseReply>,
+    closing: bool,
     publication_id: PublicationId,
-    publish_protocol: PublishProtocol,
-    publisher_endpoint: EndpointInfo,
-    publisher_attributes: stream_types::PublicAttributes,
-    track_ids: StreamTrackIds,
-    publish_start_time: SystemTime,
+    lifetime: ResourceLifetime,
+    ticket: Arc<CleanupTicket>,
     obs: StreamCenterObs,
 }
 
 #[derive(Debug)]
 pub struct StreamCenter {
     streams: HashMap<StreamIdentifier, StreamSourceHandles>,
-    event_receiver: mpsc::UnboundedReceiver<StreamCenterEvent>,
-    event_sender: mpsc::UnboundedSender<StreamCenterEvent>,
+    event_receiver: mpsc::Receiver<CenterCommand>,
+    event_sender: Arc<Dispatch>,
+    limits: CenterLimits,
+    subscriptions: Arc<Semaphore>,
+    publications: Arc<Semaphore>,
+    media: crate::delivery::MediaPools,
+    reply_bytes: Arc<Semaphore>,
     obs_hub: ObservabilityHub,
-    replies: JoinSet<()>,
     sources: JoinSet<StreamCenterResult<()>>,
-    /// Keep the key outside the task so a panic or abort can be reaped too.
+    /// A panic or abort must be attributable even when the task returns nothing.
     source_keys: HashMap<Id, PublicationKey>,
 }
 
@@ -77,62 +60,95 @@ impl StreamCenter {
     pub fn new() -> Self {
         Self::with_observability(ObservabilityHub::noop())
     }
-
     pub fn with_observability(obs_hub: ObservabilityHub) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        Self {
+        Self::with_limits(obs_hub, CenterLimits::default()).expect("valid default limits")
+    }
+    pub fn with_limits(
+        obs_hub: ObservabilityHub,
+        limits: CenterLimits,
+    ) -> StreamCenterResult<Self> {
+        limits.validate()?;
+        let (tx, event_receiver) =
+            mpsc::channel(limits.center_requests + limits.subscriptions + limits.publications);
+        let reply_bytes = Arc::new(Semaphore::new(limits.reply_bytes));
+        Ok(Self {
             streams: HashMap::new(),
-            event_receiver: rx,
-            event_sender: tx,
+            event_receiver,
+            event_sender: Arc::new(Dispatch::Registry {
+                tx,
+                ordinary: Arc::new(Semaphore::new(limits.center_requests)),
+                replies: Arc::new(Semaphore::new(limits.outstanding_replies)),
+                command_bytes: Arc::new(Semaphore::new(limits.command_bytes)),
+                reply_bytes: reply_bytes.clone(),
+            }),
+            limits,
+            reply_bytes,
+            subscriptions: Arc::new(Semaphore::new(limits.subscriptions)),
+            publications: Arc::new(Semaphore::new(limits.publications)),
+            media: crate::delivery::MediaPools::new(1024 * 1024 * 1024),
             obs_hub,
-            replies: JoinSet::new(),
             sources: JoinSet::new(),
             source_keys: HashMap::new(),
-        }
+        })
     }
-
     pub fn handle(&self) -> StreamCenterHandle {
         StreamCenterHandle(self.event_sender.clone())
     }
-
     pub async fn run(&mut self) -> StreamCenterResult<()> {
         self.run_until(std::future::pending()).await
     }
-
     pub async fn run_until(&mut self, stop: impl Future<Output = ()>) -> StreamCenterResult<()> {
         tokio::pin!(stop);
         loop {
             tokio::select! {
                 biased;
-                _ = &mut stop => break,
-                Some(result) = self.sources.join_next_with_id(), if !self.sources.is_empty() => {
-                    self.finish_source(result, false);
-                }
-                Some(result) = self.replies.join_next(), if !self.replies.is_empty() => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "stream reply task failed");
-                    }
-                }
-                event = self.event_receiver.recv() => match event {
-                    None => break,
-                    Some(event) => self.process_event(event),
+                _=&mut stop=>break,
+                Some(result)=self.sources.join_next_with_id(),if !self.sources.is_empty()=>{self.finish_source(result,false);}
+                event=self.event_receiver.recv()=>match event{
+                    None=>break,
+                    Some(event)=>self.process_event(event),
                 },
             }
         }
-        self.shutdown().await;
-        Ok(())
+        self.shutdown().await
     }
 
-    /// Stop accepting work, flush already accepted input and join every source.
-    pub async fn shutdown(&mut self) {
+    /// Close admission before draining accepted cleanups. All sources share one
+    /// absolute deadline, even when an outstanding ingress permit stalls a drain.
+    pub async fn shutdown(&mut self) -> StreamCenterResult<()> {
+        let deadline = tokio::time::Instant::now() + self.limits.shutdown_timeout;
         self.event_receiver.close();
-        while self.event_receiver.try_recv().is_ok() {}
-        self.replies.shutdown().await;
-        for handles in self.streams.values() {
-            let _ = handles.signal_sender.send(StreamSignal::Stop).await;
+        while let Some(command) = self.event_receiver.recv().await {
+            match command {
+                CenterCommand::Request(command, _) => command.reject(StreamCenterError::Closed),
+                cleanup => self.process_event(cleanup),
+            }
         }
-        while let Some(result) = self.sources.join_next_with_id().await {
-            self.finish_source(result, true);
+        for stream in self.streams.values_mut() {
+            stream.stop(None);
+        }
+        let mut success = true;
+        while !self.sources.is_empty() {
+            match tokio::time::timeout_at(deadline, self.sources.join_next_with_id()).await {
+                Ok(Some(result)) => success &= self.finish_source(result, true),
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::error!(
+                        remaining = self.sources.len(),
+                        "source drain deadline exceeded"
+                    );
+                    self.sources.abort_all();
+                    success = false;
+                    while let Some(result) = self.sources.join_next_with_id().await {
+                        self.finish_source(result, true);
+                    }
+                }
+            }
+        }
+        if success {
+            Ok(())
+        } else {
+            Err(StreamCenterError::SourceFailed)
         }
     }
 
@@ -140,205 +156,257 @@ impl StreamCenter {
         &mut self,
         result: Result<(Id, StreamCenterResult<()>), JoinError>,
         shutdown: bool,
-    ) {
+    ) -> bool {
         let (id, success) = match result {
             Ok((id, Ok(()))) => (id, true),
             Ok((id, Err(error))) => {
-                tracing::error!(%error, "stream source failed");
+                tracing::error!(%error,"stream source failed");
                 (id, false)
             }
             Err(error) => {
-                tracing::error!(%error, "stream source task failed");
+                tracing::error!(%error,"stream source task failed");
                 (error.id(), false)
             }
         };
         let Some(key) = self.source_keys.remove(&id) else {
-            return;
+            return success;
         };
         let Entry::Occupied(entry) = self.streams.entry(key.stream_id) else {
-            return;
+            return success;
         };
         if entry.get().publication_id != key.id || entry.get().task_id != id {
-            return;
+            return success;
         }
         let handles = entry.remove();
         let reason = if !success {
             "source_failed"
-        } else if !handles.closing.is_empty() {
-            "unpublished"
         } else if shutdown {
             "shutdown"
+        } else if handles.closing {
+            "unpublished"
         } else {
             "source_ended"
         };
         handles.obs.close(reason);
-        for reply in handles.closing {
-            let _ = reply.send(if success {
-                Ok(())
-            } else {
-                Err(StreamCenterError::SourceFailed)
-            });
+        drop(handles.ticket);
+        handles.lifetime.finish(success);
+        success
+    }
+
+    fn process_event(&mut self, command: CenterCommand) {
+        match command {
+            CenterCommand::Cleanup(cleanup, ticket) => {
+                let key = match &cleanup {
+                    Cleanup::Stop(key, _) | Cleanup::Unsubscribe(key, _) => key,
+                };
+                let Some(stream) = self
+                    .streams
+                    .get_mut(&key.stream_id)
+                    .filter(|s| s.publication_id == key.id && !s.closing)
+                else {
+                    return;
+                };
+                match cleanup {
+                    Cleanup::Stop(_, writer) => stream.stop(Some(writer)),
+                    Cleanup::Unsubscribe(_, id) => stream.cleanup(SourceCommand::Unsubscribe {
+                        id,
+                        _ticket: ticket,
+                    }),
+                }
+            }
+            CenterCommand::Request(event, quota) => self.route(*event, quota.bytes),
         }
     }
 
-    fn process_event(&mut self, event: StreamCenterEvent) {
-        match event {
-            StreamCenterEvent::Publish {
-                request,
-                result_sender,
-            } => {
-                self.process_publish_event(request, result_sender);
+    fn route(&mut self, event: StreamCenterEvent, bytes: tokio::sync::OwnedSemaphorePermit) {
+        let (id, expected) = match &event {
+            StreamCenterEvent::Publish { .. } => {
+                let StreamCenterEvent::Publish {
+                    trace,
+                    request,
+                    result_sender,
+                } = event
+                else {
+                    unreachable!()
+                };
+                self.process_publish_event(request, trace, result_sender);
+                return;
             }
-            StreamCenterEvent::Unpublish {
-                key,
-                writer,
-                result_sender,
-            } => {
-                // Register the close before releasing the only writer. EOF can
-                // then drain accepted frames without racing the close reason.
-                if let Some(stream) = self.streams.get_mut(&key.stream_id)
-                    && stream.publication_id == key.id
-                {
-                    stream.closing.push(result_sender);
-                } else {
-                    let _ = result_sender.send(Ok(()));
-                }
-                drop(writer);
+            StreamCenterEvent::Describe { stream_id, .. } => (stream_id, None),
+            StreamCenterEvent::Subscribe { request, .. } => (request.stream_id(), None),
+            StreamCenterEvent::SelectLayer { key, .. }
+            | StreamCenterEvent::Validate { key, .. } => (&key.stream_id, Some(key.id)),
+        };
+        let Some(stream) = self.streams.get(id) else {
+            let error = StreamCenterError::StreamNotFound(id.clone());
+            event.reject(error);
+            return;
+        };
+        if expected.is_some_and(|id| id != stream.publication_id) {
+            event.reject(StreamCenterError::PublicationChanged);
+            return;
+        }
+        let (slot, _slot) = match stream.reserve(id) {
+            Ok(slot) => slot,
+            Err(error) => {
+                event.reject(error);
+                return;
             }
+        };
+        let _permit = CommandQuota { _slot, bytes };
+        let command = match event {
             StreamCenterEvent::Subscribe {
                 request,
                 result_sender,
             } => {
-                self.process_subscribe_event(request, result_sender);
-            }
-            StreamCenterEvent::Unsubscribe { key, id } => {
-                self.process_unsubscribe_event(id, key);
+                if result_sender.is_closed() {
+                    return;
+                }
+                let ticket = (|| {
+                    Ok(CleanupTicket {
+                        _global: acquire(&self.subscriptions)?,
+                        _local: Some(acquire(&stream.subscriptions)?),
+                        abort: stream.ticket.abort.clone(),
+                    })
+                })();
+                let ticket = match ticket {
+                    Ok(ticket) => Arc::new(ticket),
+                    Err(error) => {
+                        let _ = result_sender.send(Err(error));
+                        return;
+                    }
+                };
+                SourceCommand::Subscribe {
+                    pending: Box::new(NewSubscription {
+                        request,
+                        center: Arc::downgrade(&self.event_sender),
+                        ticket,
+                        responder: result_sender,
+                    }),
+                    _permit,
+                }
             }
             StreamCenterEvent::Describe {
-                stream_id,
                 preferred_layer,
                 result_sender,
-            } => {
-                self.process_describe_event(stream_id, preferred_layer, result_sender);
-            }
+                ..
+            } => SourceCommand::Describe {
+                preferred_layer,
+                responder: result_sender,
+                _permit,
+            },
             StreamCenterEvent::SelectLayer {
-                key,
                 subscribe_id,
                 target_layer,
                 result_sender,
-            } => {
-                self.route_control(key, result_sender, |responder| StreamSignal::SelectLayer {
-                    subscribe_id,
-                    target_layer,
-                    responder,
-                });
-            }
+                ..
+            } => SourceCommand::SelectLayer {
+                subscribe_id,
+                target_layer,
+                responder: result_sender,
+                _permit,
+            },
             StreamCenterEvent::Validate {
-                key,
                 subscribe_id,
                 audio,
                 video,
                 result_sender,
-            } => {
-                self.route_control(key, result_sender, |responder| StreamSignal::Validate {
-                    subscribe_id,
-                    audio,
-                    video,
-                    responder,
-                });
-            }
-        }
+                ..
+            } => SourceCommand::Validate {
+                subscribe_id,
+                audio,
+                video,
+                responder: result_sender,
+                _permit,
+            },
+            StreamCenterEvent::Publish { .. } => unreachable!(),
+        };
+        slot.send(command);
     }
 
     fn process_publish_event(
         &mut self,
         request: PublishRequest,
+        trace: observability::PublicationTrace,
         result_sender: oneshot::Sender<StreamCenterResult<Publication>>,
     ) {
         if result_sender.is_closed() {
             return;
         }
-        let PublishRequest {
-            protocol,
-            stream_id,
-            endpoint,
-            track_ids,
-            attributes,
-        } = request;
+        let stream_id = request.stream_id.clone();
         if self.streams.contains_key(&stream_id) {
             let _ = result_sender.send(Err(StreamCenterError::DuplicateStream(stream_id)));
             return;
         }
-        let (frames, frame_receiver) = mpsc::channel(256);
-        let (signal_sender, signal_receiver) = mpsc::channel(64);
-        let (subscriber_control_sender, subscriber_control_receiver) = mpsc::channel(64);
-        let (publisher_control_sender, control) = mpsc::channel(64);
-        let snapshot = TrackSnapshot::published(&track_ids);
-        let key = PublicationKey {
-            stream_id: stream_id.clone(),
-            id: snapshot.publication_id,
+        let Ok(quota) = acquire(&self.publications) else {
+            let _ = result_sender.send(Err(StreamCenterError::Busy));
+            return;
         };
-        let (obs, source_obs) =
-            StreamCenterObs::register(&self.obs_hub, &stream_id, &protocol, &endpoint);
-
+        let (frames, frame_receiver) = IngressSender::channel();
+        let (signal_sender, signal_receiver) =
+            mpsc::channel(self.limits.source_requests + self.limits.subscriptions_per_source + 1);
+        let (publisher_control_sender, control) = mpsc::channel(64);
+        let (obs, mut source_obs) = StreamCenterObs::register(
+            &self.obs_hub,
+            &stream_id,
+            &request.protocol,
+            &request.endpoint,
+        );
+        source_obs.publication_trace = trace;
         let mut source = StreamSource::new(
-            stream_id.clone(),
+            request,
             frame_receiver,
             signal_receiver,
-            subscriber_control_receiver,
             publisher_control_sender,
-            snapshot,
             source_obs,
-        )
-        .with_simulcast_rids(track_ids.simulcast_rids.clone());
-
-        let publish_start_time = source.publish_start_time;
-        let clean_exit = Arc::new(AtomicBool::new(false));
-        let completed = clean_exit.clone();
-        let task_id = self
-            .sources
-            .spawn(async move {
-                let result = source.run().await;
-                // Publish terminal status before dropping the subscriber senders.
-                completed.store(result.is_ok(), Ordering::Release);
-                result
-            })
-            .id();
+            self.media.clone(),
+            self.reply_bytes.clone(),
+        );
+        let key = source.key();
+        obs.on_published(key.id);
+        let abort = self.sources.spawn(async move { source.run().await });
+        let task_id = abort.id();
+        let ticket = Arc::new(CleanupTicket {
+            _global: quota,
+            _local: None,
+            abort,
+        });
+        let lifetime = ResourceLifetime::default();
         self.source_keys.insert(task_id, key.clone());
         self.streams.insert(
             stream_id,
             StreamSourceHandles {
                 signal_sender,
-                removals: Default::default(),
-                subscriber_control_sender,
+                subscriptions: Arc::new(Semaphore::new(self.limits.subscriptions_per_source)),
+                ordinary: Arc::new(Semaphore::new(self.limits.source_requests)),
                 task_id,
-                clean_exit: clean_exit.clone(),
-                closing: Vec::new(),
+                closing: false,
                 publication_id: key.id,
-                publish_protocol: protocol,
-                publisher_endpoint: endpoint,
-                publisher_attributes: attributes,
-                track_ids,
-                publish_start_time,
+                ticket: ticket.clone(),
+                lifetime: lifetime.clone(),
                 obs,
             },
         );
-
-        // A failed send and an unread response both drop the unique ingress
-        // sender. The same join path releases the name in either case.
         let _ = result_sender.send(Ok(Publication {
             key,
-            center: self.event_sender.downgrade(),
+            center: Arc::downgrade(&self.event_sender),
             frames,
             control,
-            clean_exit,
+            lifetime,
+            ticket: Arc::downgrade(&ticket),
         }));
     }
 }
-
 impl Default for StreamCenter {
     fn default() -> Self {
         Self::new()
+    }
+}
+impl Drop for StreamCenter {
+    fn drop(&mut self) {
+        for stream in self.streams.values() {
+            stream.lifetime.finish(false);
+        }
     }
 }
 

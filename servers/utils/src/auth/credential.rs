@@ -2,7 +2,7 @@ use std::{collections::HashSet, fmt};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub enum AuthCredential {
     #[default]
     None,

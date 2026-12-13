@@ -29,7 +29,9 @@ impl WebRtcPeerEngine {
 
     pub(super) fn send_initial_remb(&mut self, now: Instant, local_v_ssrc: u32) {
         if let Some(feedback) = self.remb_feedback(local_v_ssrc)
-            && let Ok(compound) = RtcpCompoundPacket::builder().packet(feedback).build()
+            && let Ok(compound) = RtcpCompoundPacket::builder()
+                .packet(feedback)
+                .build_reduced()
         {
             self.mux_engine
                 .record_remb_sent(local_v_ssrc, DEFAULT_WHIP_REMB_BITRATE_BPS);
@@ -59,7 +61,7 @@ impl WebRtcPeerEngine {
             let pli = RtpMuxedEngine::build_pli(sender_ssrc, media_ssrc);
             let compound = RtcpCompoundPacket::builder()
                 .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
-                .build()?;
+                .build_reduced()?;
             self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())
@@ -99,7 +101,7 @@ impl WebRtcPeerEngine {
                 .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(
                     twcc,
                 )))
-                .build()?;
+                .build_reduced()?;
             self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())
@@ -143,7 +145,7 @@ impl WebRtcPeerEngine {
                 .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
                     nack,
                 )))
-                .build()?;
+                .build_reduced()?;
             self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())
@@ -208,7 +210,7 @@ impl WebRtcPeerEngine {
                 }
                 let wall_now = self.clock_anchor.wall_at(now);
                 for mut pkt in retransmit_packets {
-                    self.attach_rtp_header_extensions(&mut pkt, wall_now);
+                    self.attach_rtp_header_extensions(&mut pkt, wall_now)?;
                     if is_rtx {
                         self.mux_engine.on_outgoing_rtx(media_ssrc, &pkt, now);
                         self.obs.on_rtx_tx(1);

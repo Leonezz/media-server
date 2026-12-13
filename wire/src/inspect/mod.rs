@@ -15,7 +15,7 @@ pub mod tree;
 
 use std::fmt;
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 pub use bit_cursor::{
     BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
@@ -39,14 +39,27 @@ pub trait WireInspect: Sized {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error>;
 
-    /// Inspect `bytes` into an [`InspectReport`] (preserving all prefix nodes & pinpointing failure span on `Err`).
-    fn inspect_bytes(bytes: Bytes) -> InspectReport<Self, Self::Error> {
+    /// Inspect one structure while leaving the unconsumed suffix to its caller.
+    fn inspect_prefix(bytes: Bytes) -> (InspectReport<Self, Self::Error>, Bytes) {
         let mut cursor = InspectByteReader::new_root(Self::SCHEMA.root, bytes);
         let parsed = Self::decode_wire(&mut cursor);
-        cursor.finish(parsed)
+        cursor.finish_prefix(parsed)
     }
 
-    fn inspect_slice(slice: &[u8]) -> InspectReport<Self, Self::Error> {
+    /// Inspect exactly one complete binary record, rejecting trailing bytes.
+    fn inspect_bytes(bytes: Bytes) -> InspectReport<Self, Self::Error>
+    where
+        Self::Error: From<crate::WireCodecError>,
+    {
+        let mut cursor = InspectByteReader::new_root(Self::SCHEMA.root, bytes);
+        let parsed = Self::decode_wire(&mut cursor);
+        cursor.finish_exact(parsed)
+    }
+
+    fn inspect_slice(slice: &[u8]) -> InspectReport<Self, Self::Error>
+    where
+        Self::Error: From<crate::WireCodecError>,
+    {
         Self::inspect_bytes(Bytes::copy_from_slice(slice))
     }
 }
@@ -59,13 +72,25 @@ pub trait WireInspectWith<Ctx>: Sized {
 
     fn decode_wire_with<C: ByteCursor>(cursor: &mut C, ctx: Ctx) -> Result<Self, Self::Error>;
 
-    fn inspect_bytes_with(bytes: Bytes, ctx: Ctx) -> InspectReport<Self, Self::Error> {
+    fn inspect_prefix_with(bytes: Bytes, ctx: Ctx) -> (InspectReport<Self, Self::Error>, Bytes) {
         let mut cursor = InspectByteReader::new_root(Self::SCHEMA.root, bytes);
         let parsed = Self::decode_wire_with(&mut cursor, ctx);
-        cursor.finish(parsed)
+        cursor.finish_prefix(parsed)
     }
 
-    fn inspect_slice_with(slice: &[u8], ctx: Ctx) -> InspectReport<Self, Self::Error> {
+    fn inspect_bytes_with(bytes: Bytes, ctx: Ctx) -> InspectReport<Self, Self::Error>
+    where
+        Self::Error: From<crate::WireCodecError>,
+    {
+        let mut cursor = InspectByteReader::new_root(Self::SCHEMA.root, bytes);
+        let parsed = Self::decode_wire_with(&mut cursor, ctx);
+        cursor.finish_exact(parsed)
+    }
+
+    fn inspect_slice_with(slice: &[u8], ctx: Ctx) -> InspectReport<Self, Self::Error>
+    where
+        Self::Error: From<crate::WireCodecError>,
+    {
         Self::inspect_bytes_with(Bytes::copy_from_slice(slice), ctx)
     }
 }
@@ -136,7 +161,7 @@ pub trait TextInspectWith<Ctx>: Sized {
 mod tests {
     use std::{borrow::Cow, cell::Cell};
 
-    use tokio_util::bytes::{Buf, Bytes};
+    use bytes::{Buf, Bytes};
 
     use super::*;
     use crate::{
@@ -196,6 +221,28 @@ mod tests {
     }
 
     #[test]
+    fn exact_inspection_rejects_trailing_bytes_and_prefix_preserves_uncommitted_bytes() {
+        let raw = Bytes::from_static(&[0xaa, 1, 0, 4, 9]);
+        assert!(matches!(
+            DummyPacket::inspect_bytes(raw.clone()).parsed,
+            Err(WireCodecError::TrailingBytes(1))
+        ));
+        let (report, suffix) = DummyPacket::inspect_prefix(raw.clone());
+        assert!(report.is_ok());
+        assert_eq!(&suffix[..], &[9]);
+        let (partial, suffix) = DummyPacket::inspect_prefix(raw.slice(..3));
+        assert!(matches!(
+            partial.parsed,
+            Err(WireCodecError::UnexpectedEof { .. })
+        ));
+        assert_eq!(&suffix[..], &[0]);
+        assert_eq!(
+            partial.tree.find_by_path("len").unwrap().span.byte_range(),
+            2..3
+        );
+    }
+
+    #[test]
     fn test_wire_schema_macro_roles_hints_docs_and_hot_path_elision() {
         COMPUTED_EVAL_COUNT.with(|cnt| cnt.set(0));
         let raw = [0xAA, 0x02, 0x01, 0x00];
@@ -203,7 +250,7 @@ mod tests {
         assert_eq!(DummyPacket::SCHEMA.name(), "dummy_packet");
         assert_eq!(DummyPacket::SCHEMA.items.len(), 4);
 
-        let pkt = DummyPacket::decode_from_slice(&raw).unwrap();
+        let pkt = DummyPacket::decode_exact(&raw[..]).unwrap();
         assert_eq!(
             pkt,
             DummyPacket {

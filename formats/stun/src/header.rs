@@ -98,7 +98,7 @@ impl From<u16> for MessageType {
         let m4_6 = (value >> 5) & 0b111;
         let m7_11 = (value >> 9) & 0b11111;
         Self {
-            method: StunMethod(m0_3 | (m4_6 << 4) | (m7_11 << 7)),
+            method: StunMethod::from_wire(m0_3 | (m4_6 << 4) | (m7_11 << 7)),
             message_class: MessageClass::new(c1, c0),
         }
     }

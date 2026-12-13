@@ -1,7 +1,7 @@
 //! Shared loopback services and session setup for the WebRTC integration suite.
 
+use ice_formats::{IceMode, IceServerConfig};
 use std::{
-    net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -9,21 +9,16 @@ use std::{
 use client_utils::{http::HttpClientBackend, sink::ClientControl, tap::WireTap};
 use codec_common::video::VideoCodecCommon;
 use futures::future::BoxFuture;
-use http_server::{config::HttpServerConfig, server::HttpServer};
+use http_server::server::HttpServer;
 use media_core::MediaFrame;
 use observability::ObservabilityHub;
-use server_utils::{
-    auth::SharedAuthMiddleware,
-    contracts::webrtc::{IceMode, IceServerConfig},
-    service_bus::ServiceBus,
-};
+use server_utils::auth::AdmissionService;
 use stream_center::{
     errors::StreamCenterError,
     stream_center::{StreamCenter, StreamCenterHandle},
 };
 use stream_types::StreamIdentifier;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::sleep};
-use tokio_util::sync::CancellationToken;
 use webrtc_client::{
     client::WebRtcClient,
     errors::{WebRtcClientError, WebRtcClientResult},
@@ -32,7 +27,12 @@ use webrtc_server::{config::WebRtcServerConfig, server::WebRtcServer};
 
 use super::media::{build_video_opus_generator, make_opus_frame};
 
+#[path = "../../../../servers/utils/tests/support/services.rs"]
+mod services_owner;
+use services_owner::ServiceTasks;
+
 pub(super) struct TestWebRtcEnv {
+    pub(super) tasks: ServiceTasks,
     pub(super) http_port: u16,
     center: StreamCenterHandle,
 }
@@ -42,59 +42,53 @@ impl TestWebRtcEnv {
         ice_mode: IceMode,
         enable_tcp: bool,
         ice_servers: Vec<IceServerConfig>,
-        auth: Option<SharedAuthMiddleware>,
+        auth: Option<AdmissionService>,
     ) -> Self {
         let hub = ObservabilityHub::noop();
-        let mut stream_center = StreamCenter::with_observability(hub.clone());
+        let stream_center = StreamCenter::with_observability(hub.clone());
         let sc_tx = stream_center.handle();
-        tokio::spawn(async move {
-            let _ = stream_center.run().await;
-        });
+        let mut tasks = ServiceTasks::new(stream_center);
 
-        let service_bus = ServiceBus::new();
         let webrtc_server = WebRtcServer::new(
             WebRtcServerConfig {
-                enable: true,
-                address: "127.0.0.1".to_owned(),
+                address: "127.0.0.1".parse().unwrap(),
                 port: 0,
-                candidate_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                candidate_ips: "127.0.0.1".parse().unwrap(),
                 ice_mode,
-                enable_tcp,
-                ice_servers: ice_servers.clone(),
+                ice_tcp: if enable_tcp {
+                    webrtc_server::config::IceTcp::BestEffort
+                } else {
+                    webrtc_server::config::IceTcp::Disabled
+                },
+                ice_servers: ice_servers.clone().try_into().unwrap(),
                 ice_timeout_ms: 15_000,
                 ..Default::default()
             },
             sc_tx.clone(),
-            service_bus.clone(),
         )
-        .unwrap()
         .with_observability(hub.clone())
         .prepare()
         .await
         .unwrap();
-        tokio::spawn(webrtc_server.run_until(CancellationToken::new()));
+        let bus = webrtc_server.signaling();
+        tasks.start(|stop| webrtc_server.run_until(stop));
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let http_port = listener.local_addr().unwrap().port();
-        let mut http_server = HttpServer::new(
-            HttpServerConfig {
-                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: http_port,
-                workers: 2,
-            },
+        let http_server = HttpServer::try_new(
+            listener,
             sc_tx.clone(),
-            service_bus,
+            Some(bus),
+            auth.unwrap_or_else(AdmissionService::local_development),
         )
+        .unwrap()
         .with_observability(hub)
-        .with_ice_servers(ice_servers);
-        if let Some(auth_mw) = auth {
-            http_server = http_server.with_auth(auth_mw);
-        }
-        tokio::spawn(async move {
-            let _ = http_server.serve_with_listener(listener).await;
-        });
+        .with_client_ice_servers(ice_servers);
+
+        tasks.start(|stop| http_server.run_until(stop));
 
         Self {
+            tasks,
             http_port,
             center: sc_tx,
         }

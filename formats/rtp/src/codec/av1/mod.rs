@@ -17,14 +17,17 @@ use wire_codec::{ByteReader, ByteWriter, WireDecode};
 
 use crate::{
     errors::RtpError,
-    header::{RtpHeader, RtpHeaderBuilder},
+    header::{PayloadType, RtpHeader, RtpHeaderBuilder},
     packet::{
         RtpTrivialPacket,
         packetizer::{
             RtpPacketizerItem, RtpPacketizerVideoItem, RtpPayloadizer, RtpTrivialPacketPacketizer,
-            wallclock_to_rtp_timestamp,
+            rtp_timestamp_from_pts_ns,
         },
-        sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{
+            RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer,
+            drain_ordered,
+        },
     },
     payload_types::rtp_payload_type::AV1_VIDEO,
 };
@@ -32,7 +35,6 @@ use crate::{
 pub use parameters::RtpAv1Fmtp;
 
 pub const AV1_RTP_CLOCK_RATE: u64 = 90_000;
-const RTP_FIXED_HEADER_LEN: usize = 12;
 
 /// Closed 2-bit non-zero `W` field in [`Av1AggregationHeader`] (`1..=3` explicit OBU elements).
 #[repr(u8)]
@@ -279,16 +281,14 @@ pub struct RtpAv1Packetizer {
     mtu: usize,
     cached_seq_obu: Option<Av1Obu>,
     pending_obus: Vec<Av1Obu>,
-    base_wallclock_ms: Option<u64>,
+    origin_ns: Option<u64>,
     base_rtp_ts: u32,
-    frame_timestamp_ms: u64,
+    frame_timestamp_ns: u64,
 }
 
 impl RtpAv1Packetizer {
-    pub fn new(mtu: usize, ssrc: u32, payload_type: u8) -> Self {
-        let header = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(payload_type)
+    pub fn new(mtu: usize, ssrc: u32, payload_type: PayloadType) -> Self {
+        let header = RtpHeaderBuilder::new(payload_type)
             .sequence_number(random_u16())
             .timestamp(random_u32())
             .ssrc(ssrc)
@@ -299,14 +299,18 @@ impl RtpAv1Packetizer {
             mtu,
             cached_seq_obu: None,
             pending_obus: Vec::new(),
-            base_wallclock_ms: None,
+            origin_ns: None,
             base_rtp_ts,
-            frame_timestamp_ms: 0,
+            frame_timestamp_ns: 0,
         }
     }
 
     pub fn with_mtu_and_ssrc(mtu: usize, ssrc: u32) -> Self {
-        Self::new(mtu, ssrc, AV1_VIDEO)
+        Self::new(
+            mtu,
+            ssrc,
+            AV1_VIDEO.try_into().expect("static RTP payload type"),
+        )
     }
 
     fn packed_elements_wire_len(elements: &[Bytes]) -> usize {
@@ -443,11 +447,11 @@ impl RtpTrivialPacketPacketizer for RtpAv1Packetizer {
         self.header = header;
     }
 
-    fn set_frame_timestamp(&mut self, timestamp: u64) {
-        if self.base_wallclock_ms.is_none() {
-            self.base_wallclock_ms = Some(timestamp);
+    fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
+        if self.origin_ns.is_none() {
+            self.origin_ns = Some(timestamp);
         }
-        self.frame_timestamp_ms = timestamp;
+        self.frame_timestamp_ns = timestamp;
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -501,7 +505,8 @@ impl RtpTrivialPacketPacketizer for RtpAv1Packetizer {
         if self.pending_obus.is_empty() {
             return Ok(Vec::new());
         }
-        if self.mtu <= RTP_FIXED_HEADER_LEN + 12 {
+        let capacity = (self.mtu & !3).saturating_sub(self.header.encoded_len());
+        if capacity <= 12 {
             return Err(RtpError::MTUTooSmall(self.mtu));
         }
 
@@ -517,15 +522,15 @@ impl RtpTrivialPacketPacketizer for RtpAv1Packetizer {
         frame_obus.extend(obus_in);
 
         let mut payloads = Vec::new();
-        self.payloadize(frame_obus, self.mtu - RTP_FIXED_HEADER_LEN, &mut payloads)?;
+        self.payloadize(frame_obus, capacity, &mut payloads)?;
 
-        let base_wc = self.base_wallclock_ms.unwrap_or(self.frame_timestamp_ms);
-        let rtp_ts = wallclock_to_rtp_timestamp(
-            self.frame_timestamp_ms,
+        let base_wc = self.origin_ns.unwrap_or(self.frame_timestamp_ns);
+        let rtp_ts = rtp_timestamp_from_pts_ns(
+            self.frame_timestamp_ns,
             base_wc,
             u64::from(self.base_rtp_ts),
             AV1_RTP_CLOCK_RATE,
-        ) as u32;
+        );
 
         let mut packets = Vec::with_capacity(payloads.len());
         for (marker, payload) in payloads {
@@ -541,6 +546,7 @@ impl RtpTrivialPacketPacketizer for RtpAv1Packetizer {
 
 #[derive(Debug)]
 struct InProgressAv1Fragment {
+    ssrc: u32,
     rtp_timestamp: u32,
     last_seq: u16,
     buf: BytesMut,
@@ -560,6 +566,7 @@ pub struct RtpAv1Sequencer {
     current_frag: Option<InProgressAv1Fragment>,
     current_tu: Option<InProgressAv1TemporalUnit>,
     cached_seq: Option<(Av1SequenceHeader, Av1Obu)>,
+    budget: crate::packet::sequencer::ReassemblyBudget,
     ready: Vec<RtpBufferItem>,
 }
 
@@ -570,6 +577,7 @@ impl RtpAv1Sequencer {
             current_frag: None,
             current_tu: None,
             cached_seq: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -580,6 +588,7 @@ impl RtpAv1Sequencer {
             current_frag: None,
             current_tu: None,
             cached_seq: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -590,6 +599,7 @@ impl RtpAv1Sequencer {
             current_frag: None,
             current_tu: None,
             cached_seq: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -603,7 +613,7 @@ impl RtpAv1Sequencer {
         if raw.is_empty() {
             return Ok(());
         }
-        let obu = Av1Obu::decode_from_bytes(raw)
+        let obu = Av1Obu::decode_exact(raw)
             .map_err(|e| RtpError::Av1SequenceFailed(format!("invalid AV1 OBU in RTP: {e}")))?;
         if obu.header.obu_type == Av1ObuType::SequenceHeader
             && let Ok(parsed) = Av1SequenceHeader::try_from(&obu)
@@ -652,11 +662,13 @@ impl RtpAv1Sequencer {
     }
 
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
-        if let Some(ref tu) = self.current_tu
-            && tu.first_header.timestamp != pkt.header.timestamp
-        {
+        self.budget.admit(&pkt)?;
+        if self.current_tu.as_ref().is_some_and(|unit| {
+            unit.first_header.ssrc != pkt.header.ssrc
+                || unit.first_header.timestamp != pkt.header.timestamp
+        }) {
+            self.current_tu = None;
             self.current_frag = None;
-            self.flush_current_tu();
         }
 
         let (agg, elements) = parse_av1_rtp_payload(pkt.payload)?;
@@ -669,7 +681,8 @@ impl RtpAv1Sequencer {
             if is_first && agg.first_is_continuation {
                 if let Some(mut frag) = self.current_frag.take() {
                     let contiguous = pkt.header.sequence_number == frag.last_seq.wrapping_add(1)
-                        && pkt.header.timestamp == frag.rtp_timestamp;
+                        && pkt.header.timestamp == frag.rtp_timestamp
+                        && pkt.header.ssrc == frag.ssrc;
                     if contiguous {
                         frag.buf.extend_from_slice(&elem);
                         frag.last_seq = pkt.header.sequence_number;
@@ -700,6 +713,7 @@ impl RtpAv1Sequencer {
                 let mut buf = BytesMut::with_capacity(elem.len() * 2);
                 buf.extend_from_slice(&elem);
                 self.current_frag = Some(InProgressAv1Fragment {
+                    ssrc: pkt.header.ssrc,
                     rtp_timestamp: pkt.header.timestamp,
                     last_seq: pkt.header.sequence_number,
                     buf,
@@ -719,19 +733,17 @@ impl RtpAv1Sequencer {
 
 impl RtpBufferedSequencer for RtpAv1Sequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
-        self.seq.enqueue(packet)?;
-        for ordered in self.seq.try_dump() {
-            self.process_ordered_packet(ordered)?;
-        }
-        Ok(())
+        let queued = self.seq.enqueue(packet);
+        let drained = drain_ordered(self.seq.try_dump(), |pkt| {
+            self.process_ordered_packet(pkt).inspect_err(|_| {
+                self.current_tu = None;
+                self.current_frag = None;
+            })
+        });
+        queued.and(drained)
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        for ordered in self.seq.try_dump() {
-            if let Err(err) = self.process_ordered_packet(ordered) {
-                tracing::debug!("dropping malformed AV1 RTP packet: {}", err);
-            }
-        }
         std::mem::take(&mut self.ready)
     }
 }
@@ -777,7 +789,7 @@ mod tests {
         let seq_obu = Av1Obu::try_from(&seq).unwrap();
 
         let mut packetizer = RtpAv1Packetizer::with_mtu_and_ssrc(350, 0xABCD_5678);
-        packetizer.set_frame_timestamp(500);
+        packetizer.set_frame_timestamp_ns(500);
 
         // 1. Feed config OBU first (like MediaFrame::VideoConfig)
         packetizer
@@ -816,7 +828,14 @@ mod tests {
         assert_eq!(first_elems.len(), 2); // SequenceHeader + Metadata aggregated into packet 0!
         assert!(packets.last().unwrap().header.marker);
 
+        // A marker-less prefix from the preceding timestamp must not be
+        // emitted when the next complete frame arrives.
+        let mut prefix = packets[0].clone();
+        prefix.header.timestamp = prefix.header.timestamp.wrapping_sub(1);
+        prefix.header.sequence_number = prefix.header.sequence_number.wrapping_sub(1);
+        prefix.header.marker = false;
         let mut sequencer = RtpAv1Sequencer::new_realtime(64);
+        sequencer.enqueue(prefix).unwrap();
         for pkt in packets {
             sequencer.enqueue(pkt).unwrap();
         }

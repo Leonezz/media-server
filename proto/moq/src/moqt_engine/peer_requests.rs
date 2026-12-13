@@ -154,6 +154,42 @@ impl MoqtSessionEngine {
         end_location: Location,
         objects: &[PackagedMoqObject],
     ) {
+        if !self.peer_request_active(request_id) {
+            return;
+        }
+        let mut data_buf = BytesMut::with_capacity(256);
+        {
+            let mut writer = ByteWriter::new(&mut data_buf);
+            if (FetchHeader { request_id }).encode(&mut writer).is_err() {
+                return self.reject_request(
+                    request_id,
+                    RequestErrorCode::InternalError,
+                    "invalid FETCH header",
+                );
+            }
+            for obj in objects {
+                let rec = FetchObjectRecord {
+                    group_id: obj.group_id,
+                    subgroup_id: SubgroupId(0),
+                    object_id: obj.object_id,
+                    publisher_priority: obj.publisher_priority,
+                    properties: obj.properties.clone(),
+                    status: ObjectStatus::Normal,
+                    payload: obj.payload.clone(),
+                };
+                if writer.len().saturating_add(rec.payload.len()) > super::MAX_QUEUED_STREAM_BYTES
+                    || rec.encode(&mut writer).is_err()
+                    || writer.len() > super::MAX_QUEUED_STREAM_BYTES
+                {
+                    return self.reject_request(
+                        request_id,
+                        RequestErrorCode::InternalError,
+                        "FETCH exceeds send budget",
+                    );
+                }
+            }
+        }
+
         let Some(req_stream) = self.peer_req_id_to_stream.remove(&request_id) else {
             return;
         };
@@ -171,24 +207,6 @@ impl MoqtSessionEngine {
                 bytes,
                 fin: true,
             });
-        }
-
-        let mut data_buf = BytesMut::with_capacity(256);
-        {
-            let mut writer = ByteWriter::new(&mut data_buf);
-            let _ = FetchHeader { request_id }.encode(&mut writer);
-            for obj in objects {
-                let rec = FetchObjectRecord {
-                    group_id: obj.group_id,
-                    subgroup_id: SubgroupId(0),
-                    object_id: obj.object_id,
-                    publisher_priority: obj.publisher_priority,
-                    properties: obj.properties.clone(),
-                    status: ObjectStatus::Normal,
-                    payload: obj.payload.clone(),
-                };
-                let _ = rec.encode(&mut writer);
-            }
         }
 
         self.pending_actions
@@ -352,8 +370,13 @@ impl MoqtSessionEngine {
             }
         }
 
-        if fin
-            && let Some((Some(req_id), _)) = self.peer_req_streams.remove(&stream_id)
+        if fin {
+            self.cancel_peer_stream(stream_id);
+        }
+    }
+
+    pub(super) fn cancel_peer_stream(&mut self, stream_id: StreamId) {
+        if let Some((Some(req_id), _)) = self.peer_req_streams.remove(&stream_id)
             && self.peer_req_id_to_stream.remove(&req_id).is_some()
         {
             self.pending_actions.push(MoqtTransportAction::WriteStream {

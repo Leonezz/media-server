@@ -1,11 +1,11 @@
 //! Serialize layer changes without suspending the session's transport loop.
 
 use std::{collections::VecDeque, future::pending, time::Duration};
+use webrtc_signaling::{WebRtcSelectLayerResponse, WebRtcSignalingError};
 
 use futures::future::BoxFuture;
-use server_utils::contracts::webrtc::{WebRtcSelectLayerResponse, WebRtcSignalingError};
 use stream_center::{errors::StreamCenterResult, events::LayerSelectionResult};
-use tokio::{sync::oneshot, time};
+use tokio::time;
 
 use super::{StreamHandle, WebRtcSession};
 use crate::errors::signaling_error;
@@ -16,7 +16,7 @@ mod tests;
 const MAX_WAITING: usize = 8;
 const SELECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
-type Responder = oneshot::Sender<Result<WebRtcSelectLayerResponse, WebRtcSignalingError>>;
+type Responder = webrtc_signaling::server::Responder<WebRtcSelectLayerResponse>;
 type SelectionResult = Result<LayerSelectionResult, WebRtcSignalingError>;
 
 struct Request {
@@ -67,15 +67,15 @@ impl LayerSelections {
         if self.waiting.len() >= MAX_WAITING
             || self.active.as_ref().is_some_and(|a| a.responder.is_none())
         {
-            let _ = responder.send(Err(WebRtcSignalingError::Internal(
-                "layer selection is busy".into(),
-            )));
+            let _ = responder.send(Err(WebRtcSignalingError::Unavailable));
             return;
         }
         self.waiting.push_back(Request {
             target,
+            deadline: responder
+                .deadline()
+                .min(time::Instant::now() + SELECTION_TIMEOUT),
             responder,
-            deadline: time::Instant::now() + SELECTION_TIMEOUT,
         });
         self.start_next(session);
     }
@@ -87,6 +87,10 @@ impl LayerSelections {
         if self.active.is_some() {
             return;
         }
+        if session.cancel.is_cancelled() {
+            self.fail_all(WebRtcSignalingError::NotFound("session closed".into()));
+            return;
+        }
         while let Some(request) = self.waiting.pop_front() {
             if request.responder.is_closed() {
                 continue;
@@ -96,7 +100,12 @@ impl LayerSelections {
                 continue;
             }
             if time::Instant::now() >= request.deadline {
-                let _ = request.responder.send(Err(timed_out()));
+                let _ = request
+                    .responder
+                    .send(Err(WebRtcSignalingError::Unavailable));
+                continue;
+            }
+            if !request.responder.begin_mutation() {
                 continue;
             }
             let result = match sub.begin_select_layer(request.target) {
@@ -126,17 +135,36 @@ impl LayerSelections {
                 .await
                 .ok()?
         } else {
-            (&mut active.result).await
+            time::timeout_at(active.deadline + SELECTION_TIMEOUT, &mut active.result)
+                .await
+                .ok()?
         };
         Some(reply.map_err(signaling_error))
     }
 
-    pub(super) fn complete(&mut self, session: &mut WebRtcSession, reply: Option<SelectionResult>) {
+    pub(super) fn complete(
+        &mut self,
+        session: &mut WebRtcSession,
+        reply: Option<SelectionResult>,
+    ) -> Result<(), ()> {
+        if session.cancel.is_cancelled() {
+            self.fail_all(WebRtcSignalingError::NotFound("session closed".into()));
+            return Ok(());
+        }
         let Some(reply) = reply else {
             // StreamCenter may still apply a timed-out change. Keep just its future
             // so we can reconcile a late reply without piling up more events.
-            self.fail_all(timed_out());
-            return;
+            if self.active.as_ref().is_some_and(|a| a.responder.is_none()) {
+                // A second deadline elapsed without confirmation. This session
+                // can no longer reconcile its selected layer with the source.
+                self.active = None;
+                return Err(());
+            }
+            if let Some(responder) = self.active.as_mut().and_then(|a| a.responder.take()) {
+                let _ = responder.send(Err(timed_out()));
+            }
+            self.fail_all(WebRtcSignalingError::Unavailable);
+            return Ok(());
         };
         let active = self
             .active
@@ -152,6 +180,7 @@ impl LayerSelections {
             let _ = responder.send(response);
         }
         self.start_next(session);
+        Ok(())
     }
 
     pub(super) fn fail_all(&mut self, error: WebRtcSignalingError) {
@@ -169,5 +198,5 @@ fn no_video() -> WebRtcSignalingError {
 }
 
 fn timed_out() -> WebRtcSignalingError {
-    WebRtcSignalingError::Internal("layer selection timed out".into())
+    WebRtcSignalingError::OutcomeUnknown
 }

@@ -283,16 +283,13 @@ impl<Tag> StunTransactionPool<Tag> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stun_formats::builder::MessageBuilder;
+    use stun_formats::{builder::Signing, methods::StunMethod};
 
     #[test]
     fn test_tagged_transaction_id_roundtrip() {
         let tx_id = encode_tagged_transaction_id(0xDEAD_BEEF, [1, 2, 3, 4, 5, 6, 7, 8]);
-        let msg = MessageBuilder::new()
-            .binding()
-            .request()
-            .transaction_id(tx_id)
-            .build()
+        let msg = Message::request(StunMethod::BINDING, tx_id)
+            .finish(Signing::default())
             .unwrap()
             .encode()
             .unwrap();
@@ -311,12 +308,12 @@ mod tests {
         let dst: SocketAddr = "192.0.2.1:3478".parse().unwrap();
 
         let id1 = TransactionId::new_random();
-        pool.start_request(t0, id1, dst, vec![0u8; 20], false, "first");
-        let resp1 = MessageBuilder::new()
-            .binding()
-            .success()
-            .transaction_id(id1)
-            .build()
+        let request = Message::request(StunMethod::BINDING, id1)
+            .finish(Signing::default())
+            .unwrap();
+        pool.start_request(t0, id1, dst, request.encode().unwrap(), false, "first");
+        let resp1 = Message::success_response(&request)
+            .finish(Signing::default())
             .unwrap();
         let done1 = pool
             .on_response(t0 + Duration::from_millis(42), dst, resp1)

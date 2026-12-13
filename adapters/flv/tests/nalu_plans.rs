@@ -1,0 +1,449 @@
+//! Cross-format assertions use the announced record to split each sample.
+//! Checking only a matching mux/demux pair would miss a shared width bug.
+use std::num::NonZeroU32;
+
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    nalu::NalUnit,
+    pps::Pps,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
+use codec_hevc::{
+    hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize},
+    nalu::{HevcNalUnit, HevcNaluHeader, HevcNaluType},
+    params::{HevcPps, HevcSps, HevcSpsId, HevcVps},
+};
+use flv_adapter::{FlvDemuxState, FlvMuxState, flv_tag_to_media_frames};
+use flv_formats::tag::{
+    FLVTag,
+    enhanced::{AvMultiTrackType, ex_video::ex_video_header::VideoTrackInfo},
+    flv_tag_body::FLVTagBody,
+    flv_tag_header::FLVTagType,
+    video_tag_header::VideoTagHeader,
+};
+use media_core::MediaFrame;
+use moq_adapter::{
+    egress::{MoqEgressEngine, MoqEgressEvent},
+    ingest::MoqIngestEngine,
+};
+use moq_formats::{loc::LocProperty, msf::MsfCatalogDocument};
+use tokio_util::bytes::Bytes;
+use wire_codec::{ByteReader, WireDecode, WireEncode, nalu::split_length_prefixed_nalus};
+
+const CODECS: [VideoCodecCommon; 2] = [VideoCodecCommon::AVC, VideoCodecCommon::HEVC];
+
+fn avcc(width: u8) -> AvcDecoderConfigurationRecord {
+    let sps = NalUnit::decode_exact(
+        &[
+            0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3,
+            3, 0xc0, 0xf1, 0x42, 0x99, 0x60,
+        ][..],
+    )
+    .unwrap();
+    let pps = NalUnit::decode_exact(&[0x68, 0xcb, 0x83, 0xcb, 0x20][..]).unwrap();
+    let sps = Sps::try_from(&sps).unwrap();
+    let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+    let mut record = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
+    record.length_size_minus_one = width - 1;
+    // The PPS references the second SPS, not the first one in wire order.
+    let mut other = record.sequence_parameter_sets[0].clone();
+    other.parameter_set.seq_parameter_set_id = 1;
+    other.parameter_set.pic_width_in_mbs_minus1 += 1;
+    record.sequence_parameter_sets.insert(0, other);
+    record.num_of_sequence_parameter_sets = 2;
+    record
+}
+fn hvcc(width: u8) -> HevcDecoderConfigurationRecord {
+    let sps = HevcSps::minimal_main(
+        NonZeroU32::new(1920).unwrap(),
+        NonZeroU32::new(1080).unwrap(),
+        Default::default(),
+    );
+    let mut other = sps;
+    other.sps_id = HevcSpsId::try_new(1).unwrap();
+    other.pic_width_in_luma_samples = NonZeroU32::new(640).unwrap();
+    let mut record = HevcDecoderConfigurationRecord::from_parameter_sets(
+        vec![
+            HevcNalUnit::from(&HevcVps::default())
+                .encode_to_bytes()
+                .unwrap(),
+        ],
+        vec![
+            HevcNalUnit::from(&other).encode_to_bytes().unwrap(),
+            HevcNalUnit::from(&sps).encode_to_bytes().unwrap(),
+        ],
+        vec![
+            HevcNalUnit::from(&HevcPps::default())
+                .encode_to_bytes()
+                .unwrap(),
+        ],
+        &sps,
+    );
+    record.length_size = HevcNaluLengthSize::try_from_minus_one(width - 1).unwrap();
+    record
+}
+fn config(codec: VideoCodecCommon, width: u8) -> MediaFrame {
+    let config = match codec {
+        VideoCodecCommon::AVC => VideoConfig::from(avcc(width)),
+        VideoCodecCommon::HEVC => VideoConfig::from(hvcc(width)),
+        _ => unreachable!(),
+    };
+    MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        layer_id: None,
+        config: Box::new(config),
+    }
+}
+
+fn sample(codec: VideoCodecCommon, offset: i64) -> MediaFrame {
+    let payload = match codec {
+        VideoCodecCommon::AVC => VideoFrameUnit::H264 {
+            nal_units: vec![
+                NalUnit::decode_exact(&[0x65, 0x88, 0x84, 0, 0x10][..]).unwrap(),
+                NalUnit::decode_exact(&[0x41, 0x9a, 0x24, 0x6c][..]).unwrap(),
+            ],
+        },
+        VideoCodecCommon::HEVC => VideoFrameUnit::Hevc {
+            nal_units: vec![
+                HevcNalUnit::new(
+                    HevcNaluHeader::new(HevcNaluType::IdrWRadl),
+                    Bytes::from_static(b"one"),
+                ),
+                HevcNalUnit::new(
+                    HevcNaluHeader::new(HevcNaluType::TrailR),
+                    Bytes::from_static(b"second"),
+                ),
+            ],
+        },
+        _ => unreachable!(),
+    };
+    let ts = MediaFrameTimestamp::new((9_000_000 + offset) as u64 * 1_000_000, 9_000_000_000_000);
+    MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(codec, FrameType::KeyFrame, ts),
+        payload,
+    }
+}
+fn bytes(frame: &MediaFrame) -> Vec<Bytes> {
+    let MediaFrame::Video { payload, .. } = frame else {
+        panic!("expected sample")
+    };
+    match payload {
+        VideoFrameUnit::H264 { nal_units } => nal_units
+            .iter()
+            .map(|n| n.encode_to_bytes().unwrap())
+            .collect(),
+        VideoFrameUnit::Hevc { nal_units } => nal_units
+            .iter()
+            .map(|n| n.encode_to_bytes().unwrap())
+            .collect(),
+        _ => unreachable!(),
+    }
+}
+fn wire(tag: FLVTag, state: &mut FlvDemuxState) -> MediaFrame {
+    let data = tag.encode_to_bytes().unwrap();
+    assert_eq!(data.len(), tag.tag_header.data_size as usize + 11);
+    flv_tag_to_media_frames(FLVTag::decode_exact(data).unwrap(), state)
+        .unwrap()
+        .pop()
+        .unwrap()
+}
+fn split(payload: Bytes, width: u8) -> Vec<Bytes> {
+    let mut reader = ByteReader::from_bytes(payload);
+    let units = split_length_prefixed_nalus(&mut reader, width).unwrap();
+    assert!(reader.is_empty());
+    units
+}
+
+#[test]
+fn flv_to_moq_catalog_and_inline_cover_both_codecs_and_every_source_width() {
+    for codec in CODECS {
+        let mut mux = FlvMuxState::default();
+        let mut demux = FlvDemuxState::default();
+        for width in [1, 2, 4, 1] {
+            let config = wire(mux.mux(&config(codec, width), true).unwrap(), &mut demux);
+            let MediaFrame::VideoConfig { config: source, .. } = &config else {
+                panic!()
+            };
+            assert_eq!(source.nalu_length_size(), Some(width));
+            assert_eq!(demux.video_nalu_length_for(0), width);
+            let original = match source.as_ref() {
+                VideoConfig::H264(c) => {
+                    assert_eq!(c.sps.as_ref().unwrap().seq_parameter_set_id, 0);
+                    c.avc_decoder_configuration_record
+                        .as_ref()
+                        .unwrap()
+                        .encode_to_bytes()
+                        .unwrap()
+                }
+                VideoConfig::Hevc(c) => {
+                    assert_eq!(source.dimensions(), Some((1920, 1080)));
+                    c.hvcc.as_ref().unwrap().encode_to_bytes().unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let frame = sample(codec, 0);
+            let expected = bytes(&frame);
+            let tag = mux.mux(&frame, true).unwrap();
+            let FLVTagBody::Video { body, .. } = &tag.body_with_filter.body else {
+                panic!()
+            };
+            assert_eq!(split(body.clone(), width), expected);
+            let decoded = wire(tag, &mut demux);
+            assert_eq!(bytes(&decoded), expected);
+            let mut sender = MoqEgressEngine::default();
+            sender.push_frame(&config).unwrap();
+            let catalog = sender.latest_catalog_object().unwrap().payload.clone();
+            let MsfCatalogDocument::Snapshot(snapshot) =
+                MsfCatalogDocument::from_json_slice(&catalog).unwrap()
+            else {
+                panic!()
+            };
+            let declaration = Bytes::from(snapshot.tracks[0].decoded_init_data().unwrap().unwrap());
+            let events = sender.push_frame(&decoded).unwrap();
+            let Some(MoqEgressEvent::Object(obj)) = events.last() else {
+                panic!()
+            };
+            let inline = obj
+                .properties
+                .iter()
+                .find_map(|p| {
+                    if let LocProperty::VideoConfig(data) = p {
+                        Some(data)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert_eq!(&declaration, inline);
+            let index = if codec == VideoCodecCommon::AVC {
+                4
+            } else {
+                21
+            };
+            let mut target = original.to_vec();
+            target[index] |= 3;
+            assert_eq!(declaration.as_ref(), target);
+            for record in [&declaration, inline] {
+                let declared = match codec {
+                    VideoCodecCommon::AVC => {
+                        AvcDecoderConfigurationRecord::decode_exact(record.clone())
+                            .unwrap()
+                            .length_size_minus_one
+                            + 1
+                    }
+                    VideoCodecCommon::HEVC => {
+                        HevcDecoderConfigurationRecord::decode_exact(record.clone())
+                            .unwrap()
+                            .length_size
+                            .byte_len()
+                    }
+                    _ => unreachable!(),
+                };
+                assert_eq!(declared, 4);
+                assert_eq!(split(obj.payload.clone(), declared), expected);
+            }
+            assert_eq!(source.nalu_length_size(), Some(width));
+            let mut receiver = MoqIngestEngine::default();
+            receiver.on_catalog_object(&catalog).unwrap();
+            // A damaged inline declaration must fail without replacing the
+            // catalog's framing. Retry the same object using only the catalog.
+            target[index] = (target[index] & !3) | 1;
+            let mut properties = obj.properties.clone();
+            properties.retain(|p| !matches!(p, LocProperty::VideoConfig(_)));
+            properties.push(LocProperty::VideoConfig(Bytes::from(target)));
+            assert!(matches!(
+                receiver.on_media_object(
+                    obj.track.track_name(),
+                    obj.group_id,
+                    obj.object_id,
+                    &properties,
+                    obj.payload.clone()
+                ),
+                Err(moq_adapter::errors::MoqAdapterError::Wire(
+                    wire_codec::WireCodecError::InvalidData("zero-length NAL unit")
+                ))
+            ));
+            properties.pop();
+            let items = receiver
+                .on_media_object(
+                    obj.track.track_name(),
+                    obj.group_id,
+                    obj.object_id,
+                    &properties,
+                    obj.payload.clone(),
+                )
+                .unwrap();
+            assert_eq!(bytes(&items.last().unwrap().frame), expected);
+        }
+    }
+}
+
+#[test]
+fn signed_composition_limits_and_oversized_second_nal_preserve_the_active_plan() {
+    use tokio_util::bytes::BytesMut;
+    use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
+
+    for codec in CODECS {
+        let mut mux = FlvMuxState::default();
+        let mut demux = FlvDemuxState::default();
+        let frame = sample(codec, 0);
+        assert!(mux.mux(&frame, true).is_err());
+        wire(mux.mux(&config(codec, 1), true).unwrap(), &mut demux);
+        for offset in [-8_388_609, -8_388_608, -20, 0, 20, 8_388_607, 8_388_608] {
+            let frame = sample(codec, offset);
+            let result = mux.mux(&frame, true);
+            if !(-8_388_608..=8_388_607).contains(&offset) {
+                assert!(result.is_err());
+                continue;
+            }
+            let decoded = wire(result.unwrap(), &mut demux);
+            assert_eq!(
+                decoded.get_presentation_timestamp_ns(),
+                frame.get_presentation_timestamp_ns()
+            );
+            assert_eq!(
+                decoded.get_decode_timestamp_ns(),
+                frame.get_decode_timestamp_ns()
+            );
+        }
+        let mut large = frame.clone();
+        let MediaFrame::Video { payload, .. } = &mut large else {
+            panic!()
+        };
+        match payload {
+            VideoFrameUnit::H264 { nal_units } => nal_units[1].body = Bytes::from(vec![1; 255]),
+            VideoFrameUnit::Hevc { nal_units } => nal_units[1].payload = Bytes::from(vec![1; 254]),
+            _ => unreachable!(),
+        }
+        let mut out = BytesMut::from(&b"already committed"[..]);
+        assert!(
+            payload
+                .encode_with(
+                    &mut ByteWriter::new(&mut out),
+                    NaluPackaging::LengthPrefixed { len_bytes: 1 }
+                )
+                .is_err()
+        );
+        assert_eq!(&out[..], b"already committed");
+        assert!(mux.mux(&large, true).is_err());
+        assert_eq!(
+            bytes(&wire(mux.mux(&frame, true).unwrap(), &mut demux)),
+            bytes(&frame)
+        );
+        wire(mux.mux(&config(codec, 2), true).unwrap(), &mut demux);
+        assert_eq!(
+            bytes(&wire(mux.mux(&large, true).unwrap(), &mut demux)),
+            bytes(&large)
+        );
+    }
+}
+
+#[test]
+fn conflicting_parameters_fail_before_commit_and_require_a_valid_replacement() {
+    for codec in CODECS {
+        let mut mux = FlvMuxState::default();
+        let mut demux = FlvDemuxState::default();
+        let active = config(codec, 1);
+        wire(mux.mux(&active, true).unwrap(), &mut demux);
+        let mut candidate = config(codec, 2);
+        let MediaFrame::VideoConfig {
+            config: invalid, ..
+        } = &mut candidate
+        else {
+            panic!()
+        };
+        match invalid.as_mut() {
+            VideoConfig::H264(c) => c.sps.as_mut().unwrap().pic_width_in_mbs_minus1 += 2,
+            VideoConfig::Hevc(c) => {
+                c.sps.as_mut().unwrap().pic_width_in_luma_samples = NonZeroU32::new(720).unwrap()
+            }
+            _ => unreachable!(),
+        }
+        assert!(mux.mux(&candidate, true).is_err());
+        assert!(mux.mux(&sample(codec, 0), true).is_err());
+        // Introduce a second, conflicting SPS with the same ID on the wire.
+        let mut malformed = mux.mux(&config(codec, 2), true).unwrap();
+        let FLVTagBody::Video { body, .. } = &mut malformed.body_with_filter.body else {
+            panic!()
+        };
+        *body = match codec {
+            VideoCodecCommon::AVC => {
+                let mut c = avcc(2);
+                c.sequence_parameter_sets[0]
+                    .parameter_set
+                    .seq_parameter_set_id = 0;
+                c.encode_to_bytes().unwrap()
+            }
+            VideoCodecCommon::HEVC => {
+                let mut c = hvcc(2);
+                let sets = &mut c.arrays[1].nalus;
+                let mut second =
+                    HevcSps::try_from(HevcNalUnit::decode_exact(sets[0].clone()).unwrap()).unwrap();
+                second.sps_id = HevcSpsId::ZERO;
+                sets[0] = HevcNalUnit::from(&second).encode_to_bytes().unwrap();
+                c.encode_to_bytes().unwrap()
+            }
+            _ => unreachable!(),
+        };
+        let tag = FLVTag::decode_exact(malformed.encode_to_bytes().unwrap()).unwrap();
+        assert!(flv_tag_to_media_frames(tag, &mut demux).is_err());
+        assert_eq!(demux.video_nalu_length_for(0), 1);
+        assert!(
+            flv_tag_to_media_frames(mux.mux(&sample(codec, 0), true).unwrap(), &mut demux).is_err()
+        );
+        wire(mux.mux(&active, true).unwrap(), &mut demux);
+        assert_eq!(
+            bytes(&wire(mux.mux(&sample(codec, 0), true).unwrap(), &mut demux)),
+            bytes(&sample(codec, 0))
+        );
+    }
+}
+
+#[test]
+fn bad_track_neither_claims_single_track_nor_commits_a_multitrack_prefix() {
+    let mut single = FlvDemuxState::single_video_track();
+    assert!(
+        single
+            .demux_body(
+                FLVTagType::Video,
+                0,
+                Bytes::from_static(b"\x96\x00avc1\x07\x01")
+            )
+            .is_err()
+    );
+    single
+        .demux_body(
+            FLVTagType::Video,
+            0,
+            Bytes::from_static(b"\x96\x00avc1\x09\x01\x42\x00\x1e\xfd\xe0\x00"),
+        )
+        .unwrap();
+    let mut mux = FlvMuxState::default();
+    let mut demux = FlvDemuxState::default();
+    let mut candidate = mux.mux(&config(VideoCodecCommon::HEVC, 1), true).unwrap();
+    let FLVTagBody::Video {
+        header: VideoTagHeader::Enhanced(h),
+        body,
+    } = &mut candidate.body_with_filter.body
+    else {
+        panic!()
+    };
+    let codec = h.tracks[&0].codec;
+    h.track_type = Some(AvMultiTrackType::ManyTracks);
+    h.tracks.get_mut(&0).unwrap().payload = Some(std::mem::take(body));
+    h.tracks.insert(
+        1,
+        VideoTrackInfo {
+            codec,
+            composition_time: None,
+            payload: Some(Bytes::from_static(b"invalid")),
+        },
+    );
+    assert!(flv_tag_to_media_frames(candidate, &mut demux).is_err());
+    assert_eq!(demux.video_nalu_length_for(0), 4);
+    assert_eq!(demux.video_nalu_length_for(1), 4);
+}

@@ -9,7 +9,12 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+default = []
+framed = ["dep:tokio-util"]
+
 [dependencies]
+bytes = { workspace = true }
 thiserror = { workspace = true }
-tokio-util = { workspace = true, features = ["codec"] }
+tokio-util = { workspace = true, features = ["codec"], optional = true }
 wire-macros = { workspace = true }

@@ -88,6 +88,14 @@ impl TrackLineageRing {
     }
 }
 
+/// The packetizer owns the remaining payload. Keep just the frame metadata
+/// here so a multi-batch sample produces a single lineage event.
+pub(super) struct PendingSample {
+    track: usize,
+    is_keyframe: bool,
+    units: SmallVec<[TapUnitId; 4]>,
+}
+
 pub(super) struct ClientTrackState {
     descriptor: RtspTrackDescriptor,
     transport: RtspNegotiatedTransport,
@@ -237,8 +245,9 @@ impl RtspClientEngine {
         Ok(())
     }
 
-    /// Packetize and queue an outbound [`MediaFrame`] in `Recording` mode, recording multi-packet
-    /// [`TapQosEvent::FrameLineage`] when `T::ENABLED`.
+    /// Accept one frame and hand off at most one RTP batch. While
+    /// [`Self::has_pending_sample`] is true, drain the transport and call
+    /// [`Self::resume_egress`] before submitting the next frame.
     pub fn push_media_frame<T: WireTap>(
         &mut self,
         now: Instant,
@@ -252,6 +261,9 @@ impl RtspClientEngine {
             )));
         }
 
+        if self.has_pending_sample() {
+            return Err(rtp_adapter::errors::RtpAdapterError::PendingSample.into());
+        }
         let is_video = frame.is_video();
         let is_audio = frame.is_audio();
         if !is_video && !is_audio {
@@ -267,41 +279,81 @@ impl RtspClientEngine {
         };
 
         let is_keyframe = frame.is_video_key_frame();
-        let is_coded = matches!(&frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
-        let packets = match self.tracks[track_idx].pipeline {
-            ClientTrackPipeline::Egress(ref mut egress) => egress.packetize_frame(frame)?,
-            ClientTrackPipeline::Ingest(_) => return Ok(()),
+        let ClientTrackPipeline::Egress(egress) = &mut self.tracks[track_idx].pipeline else {
+            unreachable!("only egress tracks match a publication");
         };
-        if packets.is_empty() {
+        egress.begin_frame(frame)?;
+        if egress.has_pending() {
+            self.pending_sample = Some(PendingSample {
+                track: track_idx,
+                is_keyframe,
+                units: SmallVec::new(),
+            });
+            self.resume_egress(now, tap)?;
+        }
+        Ok(())
+    }
+
+    /// A configuration-only frame leaves no RTP packet or continuation.
+    pub fn has_pending_sample(&self) -> bool {
+        self.pending_sample.is_some()
+    }
+
+    /// Do not append another burst behind a partial TCP write or an unsent
+    /// datagram. RTSP control messages and RTCP can still be queued.
+    pub fn can_resume_egress(&self) -> bool {
+        self.is_recording()
+            && self.has_pending_sample()
+            && !self.has_pending_outbound()
+            && !self.has_pending_udp()
+    }
+
+    pub(super) fn cancel_pending_sample(&mut self) {
+        if let Some(sample) = self.pending_sample.take()
+            && let ClientTrackPipeline::Egress(egress) = &mut self.tracks[sample.track].pipeline
+        {
+            egress.cancel_pending();
+        }
+    }
+
+    /// Continue a partially submitted access unit without re-packetizing it.
+    pub fn resume_egress<T: WireTap>(&mut self, now: Instant, tap: &mut T) -> RtspClientResult<()> {
+        if !self.can_resume_egress() {
             return Ok(());
         }
-
-        let mut frame_units: SmallVec<[TapUnitId; 4]> = SmallVec::new();
+        let mut sample = self.pending_sample.take().expect("pending publication");
+        let track_idx = sample.track;
+        let ClientTrackPipeline::Egress(egress) = &mut self.tracks[track_idx].pipeline else {
+            unreachable!("only egress tracks own a pending sample");
+        };
+        let packets = egress.take_transport_batch()?;
+        let more = egress.has_pending();
         for pkt in packets {
-            self.tracks[track_idx].rtp_engine.on_outbound_rtp(now, &pkt);
             let raw = pkt.encode_to_bytes()?;
             let unit_id =
                 self.enqueue_track_packet(now, track_idx, false, Some(&pkt.header), raw, tap)?;
+            self.tracks[track_idx].rtp_engine.on_outbound_rtp(now, &pkt);
             if T::ENABLED
                 && let Some(id) = unit_id
             {
-                frame_units.push(id);
+                sample.units.push(id);
             }
             self.rtp_packets_sent = self.rtp_packets_sent.saturating_add(1);
         }
-
-        if is_coded {
-            self.frames_published = self.frames_published.saturating_add(1);
+        if more {
+            self.pending_sample = Some(sample);
+            return Ok(());
         }
-        if T::ENABLED && !frame_units.is_empty() {
+        self.frames_published = self.frames_published.saturating_add(1);
+        if T::ENABLED && !sample.units.is_empty() {
             let frame_seq = self.tap_seq.next_frame_seq();
             tap.on_event(
                 now,
                 TapEvent::Qos(TapQosEvent::FrameLineage {
                     frame_seq,
-                    units: frame_units,
+                    units: sample.units,
                     missing_fragments: 0,
-                    is_keyframe,
+                    is_keyframe: sample.is_keyframe,
                 }),
             );
         }
@@ -575,7 +627,7 @@ impl RtspClientEngine {
                     kind: TapTransportKind::Rtp {
                         transport: wire_transport,
                         ssrc: pkt.header.ssrc,
-                        payload_type: pkt.header.payload_type,
+                        payload_type: pkt.header.payload_type(),
                         seq,
                         timestamp: pkt.header.timestamp,
                         marker: pkt.header.marker,
@@ -605,9 +657,9 @@ impl RtspClientEngine {
         out: RtpIngestOutput,
         tap: &mut T,
     ) {
-        let mut ts_iter = out.frame_rtp_timestamps.into_iter();
-        for frame in out.frames {
-            let maybe_rtp_ts = ts_iter.next().flatten();
+        for item in out.frames {
+            let frame = item.frame;
+            let maybe_rtp_ts = item.rtp_timestamp;
             let frame_seq = self.tap_seq.next_frame_seq();
             let is_keyframe = frame.is_video_key_frame();
             if T::ENABLED {
@@ -654,7 +706,7 @@ impl RtspClientEngine {
                 (false, Some(hdr)) => TapTransportKind::Rtp {
                     transport: wire_transport,
                     ssrc: hdr.ssrc,
-                    payload_type: hdr.payload_type,
+                    payload_type: hdr.payload_type(),
                     seq: hdr.sequence_number,
                     timestamp: hdr.timestamp,
                     marker: hdr.marker,
@@ -686,10 +738,7 @@ impl RtspClientEngine {
                 let channel_id = if is_rtcp { rtcp_channel } else { rtp_channel };
                 let was_empty = self.out_buf.is_empty();
                 self.codec.encode(
-                    RtspMessage::Interleaved(RtspInterleavedPacket {
-                        channel_id,
-                        payload,
-                    }),
+                    RtspMessage::Interleaved(RtspInterleavedPacket::try_new(channel_id, payload)?),
                     &mut self.out_buf,
                 )?;
                 if was_empty && !self.out_buf.is_empty() {

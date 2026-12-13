@@ -120,7 +120,14 @@ class FixedRingSeries implements EntityTimeSeries {
 
 export class RingSeriesRegistry {
   private entities = new Map<string, FixedRingSeries>();
+  private instances = new Map<string, string>();
   private versionCounter = 0;
+
+  bindInstance(entityKey: string, instanceId: string): void {
+    if (this.instances.get(entityKey) === instanceId) return;
+    this.entities.delete(entityKey);
+    this.instances.set(entityKey, instanceId);
+  }
   private listeners = new Set<() => void>();
 
   record(
@@ -151,6 +158,7 @@ export class RingSeriesRegistry {
 
   clear(): void {
     this.entities.clear();
+    this.instances.clear();
     this.notifyTick();
   }
 

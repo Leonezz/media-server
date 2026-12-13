@@ -16,7 +16,7 @@ pub struct AccessUnit {
     pub body: Bytes,
 
     #[wire(skip)]
-    pub presentation_timestamp_ms: u32,
+    pub rtp_timestamp: u32,
 }
 
 impl fmt::Debug for AccessUnit {
@@ -26,7 +26,7 @@ impl fmt::Debug for AccessUnit {
             "au_header: {:?}, body len: {}, timestamp: {}",
             self.header,
             self.body.len(),
-            self.presentation_timestamp_ms
+            self.rtp_timestamp
         )
     }
 }
@@ -47,7 +47,7 @@ impl AccessUnitFragment {
             header: self.header,
             body: self.body.freeze(),
 
-            presentation_timestamp_ms: self.timestamp,
+            rtp_timestamp: self.timestamp,
         }
     }
 }

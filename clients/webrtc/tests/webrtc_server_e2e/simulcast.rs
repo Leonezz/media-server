@@ -1,15 +1,15 @@
 //! RID switching at keyframes and continued media after UDP rebinding.
+use ice_formats::IceMode;
 use std::time::Duration;
 
 use client_utils::{
-    sink::{ClientControl, FuturesMpscMediaSink},
+    sink::{ClientControl, frame_channel},
     tap::{MemoryTap, TapDir, TapEvent, TapSignalingEvent},
 };
 use codec_common::video::VideoFrameUnit;
 use futures::StreamExt;
 use media_core::MediaFrame;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
-use server_utils::contracts::webrtc::IceMode;
 use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
@@ -68,7 +68,7 @@ pub(super) async fn layer_switch_and_udp_restart() {
             .await
     });
 
-    let (play_sink, mut play_rx) = FuturesMpscMediaSink::channel(128);
+    let (play_sink, mut play_rx) = frame_channel(128);
     let player = Player::start(
         play_client,
         whep_url,
@@ -279,4 +279,5 @@ pub(super) async fn layer_switch_and_udp_restart() {
             ..
         })
     )));
+    env.tasks.shutdown().await;
 }

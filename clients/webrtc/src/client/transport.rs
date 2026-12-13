@@ -53,6 +53,10 @@ impl Transport {
         Ok(&self.current.insert(udp).sockets)
     }
 
+    pub(super) fn can_queue_media(&self) -> bool {
+        self.outbound.can_queue_media()
+    }
+
     pub(super) fn sockets(&self) -> Option<&BoundUdpSockets> {
         self.current.as_ref().map(|u| &u.sockets)
     }
@@ -81,7 +85,10 @@ impl Transport {
                 result?;
                 return self.check_tcp(selected_path(engine));
             }
-            result = self.outbound.flush_one() => return self.check_write(result, selected_path(engine)),
+            result = self.outbound.flush_one() => {
+                if let Some(packet) = self.outbound.take_sent_rtp() { engine.record_sent_rtp(&packet, Instant::now()); }
+                return self.check_write(result, selected_path(engine));
+            },
         };
         engine.handle_packet(Instant::now(), transport, peer, data)
     }
@@ -90,8 +97,11 @@ impl Transport {
         &mut self,
         engine: &mut WebRtcClientEngine<T>,
     ) -> WebRtcClientResult<()> {
+        self.outbound.select(selected_path(engine));
         while let Some(packet) = engine.pop_transmit() {
-            self.send(packet, selected_path(engine))?;
+            if let Some(sent) = self.send(packet, selected_path(engine))? {
+                engine.record_sent_rtp(&sent, Instant::now());
+            }
         }
         Ok(())
     }
@@ -100,11 +110,12 @@ impl Transport {
         &mut self,
         packet: ClientTransmit,
         selected: Option<TransportId>,
-    ) -> WebRtcClientResult<()> {
+    ) -> WebRtcClientResult<Option<Box<rtp_formats::packet::RtpTrivialPacket>>> {
         let ClientTransmit {
             transport_id,
             dst,
             is_media,
+            history,
             bytes,
         } = packet;
         match transport_id {
@@ -115,8 +126,9 @@ impl Transport {
                     .and_then(|u| u.sockets.socket_for(dst))
                 {
                     self.outbound
-                        .send_udp(sock, dst, bytes, is_media)
+                        .send_udp(sock, dst, bytes, is_media, history)
                         .map_err(write_error)?;
+                    return Ok(self.outbound.take_sent_rtp());
                 }
             }
             TransportId::Tcp(conn_id) => {
@@ -124,12 +136,15 @@ impl Transport {
                     .tcp
                     .sender(conn_id)
                     .ok_or(WriteError::Closed)
-                    .and_then(|sender| self.outbound.send_tcp(sender, bytes, is_media))
-                    .map(|_| ());
-                self.check_write(result, selected)?;
+                    .and_then(|sender| self.outbound.send_tcp(conn_id, sender, bytes, is_media));
+                match result {
+                    Ok(true) => return Ok(history),
+                    Ok(false) => tracing::debug!("TCP media packet dropped under backpressure"),
+                    Err(error) => self.check_write(Err(error), selected)?,
+                }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn check_write(
@@ -149,18 +164,32 @@ impl Transport {
             .map_err(write_error)
     }
 
-    pub(super) async fn finish(&mut self, selected: Option<TransportId>) -> WebRtcClientResult<()> {
+    pub(super) async fn finish(
+        &mut self,
+        route: Option<(TransportId, SocketAddr)>,
+    ) -> WebRtcClientResult<()> {
         self.tcp.stop_reading();
-        while !self.outbound.is_empty() {
-            let result = self.outbound.flush_one().await;
-            self.check_write(result, selected)?;
-        }
-        self.tcp.finish(selected).await.map_err(write_error)
+        self.outbound.finish(route).await.map_err(write_error)?;
+        self.tcp
+            .finish(route.map(|(id, _)| id))
+            .await
+            .map_err(write_error)
     }
 }
 
-pub(super) fn selected_path<T: WireTap>(engine: &WebRtcClientEngine<T>) -> Option<TransportId> {
+fn selected_path<T: WireTap>(engine: &WebRtcClientEngine<T>) -> Option<TransportId> {
     engine.ice().selected_pair().map(|pair| pair.transport_id)
+}
+
+pub(super) fn selected_route<T: WireTap>(
+    engine: &WebRtcClientEngine<T>,
+) -> Option<(TransportId, SocketAddr)> {
+    let pair = engine.ice().selected_pair()?;
+    match pair.transport_id {
+        // Queued datagrams have already been wrapped for the TURN server.
+        TransportId::TurnRelay(index) => engine.ice().turn_relay_endpoint(index),
+        id => Some((id, pair.peer_addr)),
+    }
 }
 
 fn write_error(error: WriteError) -> WebRtcClientError {
@@ -175,7 +204,7 @@ struct Udp {
 
 impl Udp {
     fn bind(config: &WebRtcClientConfig) -> std::io::Result<Self> {
-        let sockets = bind_dual_stack_udp(&config.bind_address, 0)?;
+        let sockets = bind_dual_stack_udp(config.bind_address, 0)?;
         Ok(Self {
             v4: if sockets.v4.is_some() {
                 vec![0; 65536]
@@ -317,13 +346,14 @@ mod tests {
             transport_id: TransportId::Tcp(7),
             dst: "127.0.0.1:8000".parse().unwrap(),
             is_media: false,
+            history: None,
             bytes: Bytes::from_static(b"check"),
         };
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(Bytes::new()).unwrap();
         transport
             .outbound
-            .send_tcp(&tx, check().bytes, false)
+            .send_tcp(7, &tx, check().bytes, false)
             .unwrap();
         drop(rx);
         assert!(!transport.outbound.is_empty());
@@ -336,8 +366,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn publication_drain_skips_closed_candidates_and_flushes_remaining_writes() {
+    #[tokio::test(start_paused = true)]
+    async fn publication_drain_skips_closed_and_blocked_tcp_probes_when_udp_is_selected() {
         let mut transport = Transport::bind(&WebRtcClientConfig::default()).unwrap();
         let (old, closed) = mpsc::channel(1);
         let (live, mut rx) = mpsc::channel(1);
@@ -345,13 +375,26 @@ mod tests {
             sender.try_send(Bytes::new()).unwrap();
             transport
                 .outbound
-                .send_tcp(sender, Bytes::from_static(b"tail"), false)
+                .send_tcp(
+                    if sender.same_channel(&old) { 1 } else { 2 },
+                    sender,
+                    Bytes::from_static(b"tail"),
+                    false,
+                )
                 .unwrap();
         }
         drop(closed);
-        rx.recv().await.unwrap();
-        transport.finish(Some(TransportId::UdpV4)).await.unwrap();
-        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"tail"));
+        let start = tokio::time::Instant::now();
+        transport
+            .finish(Some((
+                TransportId::UdpV4,
+                "127.0.0.1:8000".parse().unwrap(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::new());
+        assert!(rx.try_recv().is_err());
         assert!(transport.outbound.is_empty());
     }
 

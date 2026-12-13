@@ -139,7 +139,11 @@ impl From<usize> for ReplayPolicy {
 pub struct LayerId(String);
 impl LayerId {
     pub fn new(id: String) -> Result<Self, InvalidStreamValue> {
-        if id.is_empty() || id.contains(char::is_whitespace) || id.contains(char::is_control) {
+        if id.is_empty()
+            || id.len() > 256
+            || id.contains(char::is_whitespace)
+            || id.contains(char::is_control)
+        {
             return Err(InvalidStreamValue::Layer);
         }
         Ok(Self(id))

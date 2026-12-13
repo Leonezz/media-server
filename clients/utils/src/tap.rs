@@ -2,7 +2,7 @@
 //!
 //! Normal origin-pull / relay sessions instantiate clients with [`NoopTap`] (`ENABLED = false`),
 //! compiling away all event allocations and copies via dead-code elimination. Diagnostic consumers
-//! (`analyzer/*`) attach [`MemoryTap`], [`FuturesChannelTap`], or custom implementations.
+//! (`analyzer/*`) attach [`BoundedTap`], or custom implementations.
 
 use std::{
     net::SocketAddr,
@@ -322,12 +322,14 @@ impl<T: WireTap> WireTap for Arc<Mutex<T>> {
 }
 
 /// Shared in-memory event collector for unit and integration tests.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default, Clone)]
 pub struct MemoryTap {
     events: Arc<Mutex<Vec<(Instant, TapEvent)>>>,
     export_keylog: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MemoryTap {
     pub fn new() -> Self {
         Self::default()
@@ -354,6 +356,7 @@ impl MemoryTap {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl WireTap for MemoryTap {
     const ENABLED: bool = true;
 
@@ -370,33 +373,182 @@ impl WireTap for MemoryTap {
     }
 }
 
-/// Runtime-agnostic tap streaming events over `futures::channel::mpsc` (e.g. into `analyzer-gpui`).
-#[derive(Debug, Clone)]
-pub struct FuturesChannelTap {
-    tx: futures_mpsc::UnboundedSender<(Instant, TapEvent)>,
-    export_keylog: bool,
+/// A single producer is deliberate. Extra senders would each reserve an extra
+/// slot in futures mpsc, breaking the advertised count bound.
+pub struct BoundedTap {
+    tx: futures_mpsc::Sender<(Instant, TapEvent)>,
+    remaining: usize,
+    truncated: Arc<std::sync::atomic::AtomicBool>,
+    keylog: bool,
 }
 
-impl FuturesChannelTap {
-    pub fn unbounded(
-        export_keylog: bool,
-    ) -> (Self, futures_mpsc::UnboundedReceiver<(Instant, TapEvent)>) {
-        let (tx, rx) = futures_mpsc::unbounded();
-        (Self { tx, export_keylog }, rx)
+pub struct TapReceiver {
+    rx: futures_mpsc::Receiver<(Instant, TapEvent)>,
+    truncated: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TapReceiver {
+    pub async fn recv(&mut self) -> Option<(Instant, TapEvent)> {
+        use futures::StreamExt;
+        self.rx.next().await
+    }
+    /// After EOF this identifies a prefix that stopped at the first rejected unit.
+    pub fn truncated(&self) -> bool {
+        self.truncated.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
-impl WireTap for FuturesChannelTap {
+impl BoundedTap {
+    pub fn capture(events: std::num::NonZeroUsize, byte_budget: usize) -> (Self, TapReceiver) {
+        let (tx, rx) = futures_mpsc::channel(events.get() - 1);
+        let truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (
+            Self {
+                tx,
+                remaining: byte_budget,
+                truncated: truncated.clone(),
+                keylog: false,
+            },
+            TapReceiver { rx, truncated },
+        )
+    }
+    pub fn with_keylog(mut self) -> Self {
+        self.keylog = true;
+        self
+    }
+}
+
+impl TapEvent {
+    fn retained_size(&self) -> usize {
+        use TapHandshakeEvent as H;
+        use TapSignalingEvent as S;
+        use TapTransportKind as K;
+        let dynamic = match self {
+            Self::TransportUnit { payload, kind, .. } => {
+                payload.len()
+                    + match kind {
+                        K::RtmpChunk { raw_header, .. } => raw_header.len(),
+                        K::MoqObject { loc_header, .. } => loc_header.len(),
+                        _ => 0,
+                    }
+            }
+            Self::Handshake(h) => match h {
+                H::TcpConnected { .. } => 0,
+                H::TlsEstablished {
+                    alpn,
+                    peer_certs_der,
+                    ..
+                } => {
+                    alpn.as_ref().map_or(0, Vec::len)
+                        + peer_certs_der
+                            .iter()
+                            .map(|c| c.len() + size_of::<Bytes>())
+                            .sum::<usize>()
+                }
+                H::StunTransaction { raw, .. } | H::RtmpHandshake { raw, .. } => raw.len(),
+                H::TurnLifecycle { detail, .. } => detail.len(),
+                H::IcePairCheck {
+                    local_cand,
+                    remote_cand,
+                    ..
+                } => local_cand.len() + remote_cand.len(),
+                H::DtlsEstablished {
+                    srtp_profile,
+                    peer_fingerprint,
+                    srtp_keying_material,
+                } => {
+                    srtp_profile.len()
+                        + peer_fingerprint.len()
+                        + srtp_keying_material.as_ref().map_or(0, Vec::len)
+                }
+                H::QuicEstablished { alpn, .. } => alpn.len(),
+            },
+            Self::Signaling(sig) => match sig {
+                S::HttpRawHead { raw_head, .. } => raw_head.len(),
+                S::Sdp { sdp_text, .. } => sdp_text.len(),
+                S::RtspControl {
+                    summary, raw_bytes, ..
+                } => summary.len() + raw_bytes.len(),
+                S::RtmpAmfCommand {
+                    name, raw_payload, ..
+                } => name.len() + raw_payload.len(),
+                S::MoqtControl { raw_bytes, .. } => raw_bytes.len(),
+                S::MsfCatalog {
+                    namespace,
+                    raw_json,
+                } => namespace.len() + raw_json.len(),
+            },
+            Self::Qos(q) => match q {
+                TapQosEvent::FrameLineage { units, .. } => units.len() * size_of::<TapUnitId>(),
+                TapQosEvent::Feedback { detail, .. } => detail.len(),
+                _ => 0,
+            },
+        };
+        dynamic.saturating_add(size_of::<(Instant, TapEvent)>())
+    }
+}
+
+impl WireTap for BoundedTap {
     const ENABLED: bool = true;
-
-    #[inline]
     fn wants_keylog(&self) -> bool {
-        self.export_keylog
+        self.keylog
     }
+    fn on_event(&mut self, now: Instant, mut event: TapEvent) {
+        if self.truncated.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if !self.keylog
+            && let TapEvent::Handshake(TapHandshakeEvent::DtlsEstablished {
+                srtp_keying_material,
+                ..
+            }) = &mut event
+        {
+            *srtp_keying_material = None;
+        }
+        let cost = event.retained_size();
+        if cost > self.remaining || self.tx.try_send((now, event)).is_err() {
+            self.truncated
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.tx.close_channel();
+        } else {
+            self.remaining -= cost;
+        }
+    }
+}
 
-    fn on_event(&mut self, now: Instant, event: TapEvent) {
-        let _ = self.tx.unbounded_send((now, event));
+#[cfg(test)]
+#[test]
+fn bounded_capture_preserves_prefix_and_gates_key_material() {
+    let event = TapEvent::Handshake(TapHandshakeEvent::DtlsEstablished {
+        srtp_profile: "profile".into(),
+        peer_fingerprint: "peer".into(),
+        srtp_keying_material: Some(vec![1, 2, 3]),
+    });
+    let (mut tap, mut rx) =
+        BoundedTap::capture(std::num::NonZeroUsize::new(1).unwrap(), usize::MAX);
+    assert!(!tap.wants_keylog());
+    for _ in 0..3 {
+        tap.on_event(Instant::now(), event.clone());
     }
+    assert!(rx.truncated());
+    let (.., captured) = futures::executor::block_on(rx.recv()).unwrap();
+    assert!(matches!(
+        captured,
+        TapEvent::Handshake(TapHandshakeEvent::DtlsEstablished {
+            srtp_keying_material: None,
+            ..
+        })
+    ));
+    assert!(futures::executor::block_on(rx.recv()).is_none());
+    let (tap, mut rx) = BoundedTap::capture(
+        std::num::NonZeroUsize::new(4).unwrap(),
+        event.retained_size(),
+    );
+    let mut tap = tap.with_keylog();
+    tap.on_event(Instant::now(), event.clone());
+    assert_eq!(futures::executor::block_on(rx.recv()).unwrap().1, event);
+    tap.on_event(Instant::now(), event);
+    assert!(rx.truncated());
 }
 
 pub(crate) const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;

@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use client_utils::{
-    sink::{ClientControl, FuturesMpscMediaSink},
+    sink::{ClientControl, frame_channel},
     tap::{MemoryTap, TapEvent, TapHandshakeEvent, WireTap},
 };
 use futures::{
@@ -115,6 +115,7 @@ pub(super) enum Output {
 }
 
 pub(super) struct Loopback {
+    services: services::Services,
     pub http_port: u16,
     publisher: Peer,
     player: Peer,
@@ -146,12 +147,13 @@ impl Loopback {
     }
 
     pub(super) async fn connect(
-        http_port: u16,
+        services: services::Services,
         stream: &str,
         publisher_config: WebRtcClientConfig,
         player_config: WebRtcClientConfig,
         output: Output,
     ) -> Self {
+        let http_port = services.port;
         let url = |role| format!("http://127.0.0.1:{http_port}/webrtc/v1/{role}/live/{stream}");
         let whip = url("whip");
         let (input, frames) = mpsc::channel(64);
@@ -169,7 +171,7 @@ impl Loopback {
         let client = WebRtcClient::new(player_config);
         let (player, output) = match output {
             Output::FuturesSink => {
-                let (mut sink, frames) = FuturesMpscMediaSink::channel(64);
+                let (mut sink, frames) = frame_channel(64);
                 let player = Peer::connect("WHEP", |tap, rx| async move {
                     client
                         .with_tap(tap)
@@ -192,6 +194,7 @@ impl Loopback {
             }
         };
         Self {
+            services,
             http_port,
             publisher,
             player,
@@ -234,5 +237,6 @@ impl Loopback {
     pub async fn stop(self) {
         self.player.stop().await;
         self.publisher.stop().await;
+        self.services.tasks.shutdown().await;
     }
 }

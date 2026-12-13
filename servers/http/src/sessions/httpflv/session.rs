@@ -89,6 +89,7 @@ impl HttpFlvSession {
         }
         let mut pending = VecDeque::new();
         if self.config.mode == FlvMode::Standard {
+            let mut pending_bytes = 0;
             // Standard FLV cannot mux enhanced codecs. Resolve unknown codecs
             // before writing its immutable header, preserving every read frame.
             let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
@@ -105,6 +106,10 @@ impl HttpFlvSession {
                     MediaFrame::VideoConfig { config, .. } => video = Some(config.as_ref().into()),
                     MediaFrame::Video { frame_info, .. } => video = Some(frame_info.codec_id),
                     MediaFrame::Metadata { .. } => {}
+                }
+                pending_bytes += frame.retained_bytes();
+                if pending_bytes > 8 * 1024 * 1024 {
+                    return Err(stream_center::errors::StreamCenterError::RequestTooLarge.into());
                 }
                 pending.push_back(frame);
             }
@@ -133,6 +138,7 @@ impl HttpFlvSession {
         );
 
         Ok(HttpFlvBodyStream {
+            flush_due: None,
             engine,
             pending,
             subscription: Some(subscription),
@@ -143,6 +149,7 @@ impl HttpFlvSession {
 }
 
 pub struct HttpFlvBodyStream {
+    flush_due: Option<Pin<Box<tokio::time::Sleep>>>,
     engine: FlvStreamMuxEngine,
     subscription: Option<Subscription>,
     pending: VecDeque<MediaFrame>,
@@ -167,7 +174,15 @@ impl Stream for HttpFlvBodyStream {
             return Poll::Ready(None);
         };
 
-        loop {
+        for _ in 0..32 {
+            if let Some(timer) = &mut this.flush_due
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                this.flush_due = None;
+                if let Some(bytes) = this.engine.flush_trailing(&this.obs, Instant::now()) {
+                    return Poll::Ready(Some(Ok(bytes)));
+                }
+            }
             let next = match this.pending.pop_front() {
                 Some(frame) => Poll::Ready(Ok(Some(frame))),
                 None => subscription.poll_recv(cx),
@@ -176,8 +191,17 @@ impl Stream for HttpFlvBodyStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(frame))) => {
                     match this.engine.push_frame(frame, &this.obs, Instant::now()) {
-                        Ok(Some(chunk)) => return Poll::Ready(Some(Ok(chunk))),
-                        Ok(None) => continue,
+                        Ok(Some(chunk)) => {
+                            this.flush_due = None;
+                            return Poll::Ready(Some(Ok(chunk)));
+                        }
+                        Ok(None) => {
+                            if this.flush_due.is_none() && this.engine.pending_len() > 0 {
+                                this.flush_due =
+                                    Some(Box::pin(tokio::time::sleep(Duration::from_millis(50))));
+                            }
+                            continue;
+                        }
                         Err(err) => {
                             tracing::error!(
                                 stream = %this.stream_key,
@@ -203,6 +227,8 @@ impl Stream for HttpFlvBodyStream {
                 }
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -229,7 +255,7 @@ mod tests {
     };
     use futures::{FutureExt, StreamExt};
     use server_utils::{
-        auth::{AuthCredential, RequestMeta, authorize, noop_auth_middleware},
+        auth::{AuthCredential, RequestMeta, authorize},
         params::parse_flv,
     };
     use stream_center::control::StreamControl;
@@ -247,8 +273,12 @@ mod tests {
     ) -> HttpFlvSession {
         let (options, mode) = parse_flv(option).unwrap();
         let request = authorize(
-            &noop_auth_middleware(),
-            RequestMeta::new(AuthProtocol::HttpFlv, None, None),
+            &server_utils::auth::AdmissionService::local_development(),
+            RequestMeta::new(
+                AuthProtocol::HttpFlv,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+            ),
             PlayIntent {
                 stream: id.clone(),
                 options,
@@ -272,8 +302,12 @@ mod tests {
     async fn whep_admission_does_not_grant_flv_access() {
         let center = StreamCenter::new();
         let request = authorize(
-            &noop_auth_middleware(),
-            RequestMeta::new(AuthProtocol::Whep, None, None),
+            &server_utils::auth::AdmissionService::local_development(),
+            RequestMeta::new(
+                AuthProtocol::Whep,
+                Some("127.0.0.1:1234".parse().unwrap()),
+                None,
+            ),
             PlayIntent {
                 stream: StreamIdentifier::new("live".into(), "cam".into()).unwrap(),
                 options: Default::default(),
@@ -341,6 +375,40 @@ mod tests {
             }
         }
         assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
+        publisher.close().await.unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn quiet_audio_configuration_flushes_without_another_frame() {
+        let mut center = StreamCenter::new();
+        let handle = center.handle();
+        let task = tokio::spawn(async move { center.run().await });
+        let id = StreamIdentifier::new("live".into(), "sparse".into()).unwrap();
+        let publisher = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
+            .await
+            .unwrap();
+        let mut body = session(&handle, &id, Some("tracks=audio"))
+            .into_body_stream()
+            .await
+            .unwrap();
+        let config = AudioConfig::Opus(OpusConfig::default());
+        publisher
+            .send(MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: config.audio_format().unwrap(),
+                config: Box::new(config),
+            })
+            .await
+            .unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&chunk[..3], b"FLV");
+        assert!(chunk.len() > 13);
         publisher.close().await.unwrap();
         task.abort();
     }
@@ -437,7 +505,7 @@ mod tests {
                 }
                 for mut body in [early.unwrap(), late.unwrap()] {
                     let data = body.next().await.unwrap().unwrap();
-                    let header = FLVHeader::decode_from_slice(&data[..FLVHeader::LEN]).unwrap();
+                    let header = FLVHeader::decode_exact(&data[..FLVHeader::LEN]).unwrap();
                     let expected_audio = !video_only && (!standard || aac);
                     let expected_video = !audio_only && !standard;
                     assert_eq!(header.has_audio(), expected_audio);
@@ -448,7 +516,7 @@ mod tests {
                     let mut meta = None;
                     while !tags.is_empty() {
                         let len = FLVTag::peek_frame_len(&tags).unwrap().unwrap();
-                        let tag = FLVTag::decode_from_bytes(tags.split_to(len)).unwrap();
+                        let tag = FLVTag::decode_exact(tags.split_to(len)).unwrap();
                         assert_eq!(tags.split_to(4).as_ref(), &(len as u32).to_be_bytes());
                         match tag.tag_header.tag_type {
                             FLVTagType::Audio => audio_count += 1,

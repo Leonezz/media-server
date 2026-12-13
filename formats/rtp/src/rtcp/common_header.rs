@@ -4,11 +4,14 @@ use wire_codec::{
     WireInspect, WireSchema,
 };
 
-use crate::errors::RtpError;
+use crate::{
+    errors::{RtpError, RtpResult},
+    util::padding::rtp_get_padding_size,
+};
 
 use super::payload_types::RtcpPayloadType;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtcp_common_header")]
 #[wire_scope(flags)]
 pub struct RtcpCommonHeader {
@@ -24,6 +27,40 @@ pub struct RtcpCommonHeader {
 
 impl RtcpCommonHeader {
     pub const LEN: usize = 4;
+
+    pub(super) fn checked_length(raw: usize) -> RtpResult<u16> {
+        raw.checked_add(rtp_get_padding_size(raw))
+            .and_then(|len| (len / 4).checked_sub(1))
+            .and_then(|words| u16::try_from(words).ok())
+            .ok_or(RtpError::RtcpPacketTooLong)
+    }
+
+    pub(super) fn report(
+        payload_type: RtcpPayloadType,
+        count: usize,
+        raw: usize,
+    ) -> RtpResult<Self> {
+        if count > 31 {
+            return Err(RtpError::TooManyReportBlocks);
+        }
+        Ok(Self {
+            version: 2,
+            padding: !raw.is_multiple_of(4),
+            count: u8::try_from(count).map_err(|_| RtpError::TooManyReportBlocks)?,
+            payload_type,
+            length: Self::checked_length(raw)?,
+        })
+    }
+
+    pub(super) fn validate(&self) -> RtpResult<()> {
+        if self.version != 2 {
+            return Err(RtpError::InvalidVersion(self.version));
+        }
+        if self.count > 31 {
+            return Err(RtpError::InvalidRtcpCount(usize::from(self.count)));
+        }
+        Ok(())
+    }
 }
 
 impl WireInspect for RtcpCommonHeader {
@@ -41,13 +78,15 @@ impl WireInspect for RtcpCommonHeader {
         })?;
         let payload_type = c.try_map_u8(f.payload_type, RtcpPayloadType::try_from)?;
         let length = c.u16_be(f.length)?;
-        Ok(Self {
+        let header = Self {
             version,
             padding,
             count,
             payload_type,
             length,
-        })
+        };
+        header.validate()?;
+        Ok(header)
     }
 }
 
@@ -64,6 +103,7 @@ impl WireEncode for RtcpCommonHeader {
     type Error = RtpError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.validate()?;
         let word = ((self.version as u32) << 30)
             | ((self.padding as u32) << 29)
             | ((self.count as u32) << 24)

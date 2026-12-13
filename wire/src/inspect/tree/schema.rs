@@ -5,7 +5,7 @@ use std::{
     num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64},
 };
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 /// Role of a syntax tree node on the wire relative to the decoded Rust domain `struct`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

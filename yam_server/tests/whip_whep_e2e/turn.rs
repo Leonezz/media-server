@@ -1,4 +1,5 @@
 //! Full ICE with real local TURN allocations on both ends.
+use ice_formats::{IceMode, IceServerConfig};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use super::{
@@ -11,22 +12,18 @@ use webrtc_client::client::{IceTransportPolicy, WebRtcClientConfig};
 use webrtc_server::config::WebRtcServerConfig;
 
 pub(super) async fn relay_only() {
-    use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
     use observability::ObservabilityHub;
-    use server_utils::{
-        auth::{AuthMiddleware, StunAuthError, StunCredential},
-        contracts::webrtc::{IceMode, IceServerConfig},
-    };
+    use server_utils::auth::{StunAuthError, StunCredential, StunCredentialProvider};
     use turn_server::server::TurnServer;
 
-    let (hub, _layer) = ObservabilityHub::with_defaults();
+    let hub = ObservabilityHub::with_defaults();
 
-    // 1. Start in-process TurnServer on loopback UDP with generic `AuthMiddleware`!
+    // 1. Start in-process TurnServer on loopback UDP with generic `StunCredentialProvider`!
     #[derive(Debug)]
     struct TurnLongTermAuth;
 
-    impl AuthMiddleware for TurnLongTermAuth {
-        fn authenticate_stun<'a>(
+    impl StunCredentialProvider for TurnLongTermAuth {
+        fn lookup<'a>(
             &'a self,
             request: &'a server_utils::auth::StunAuthRequest,
         ) -> server_utils::auth::StunAuthFuture<'a> {
@@ -34,7 +31,7 @@ pub(super) async fn relay_only() {
                 match &request.credential {
                     StunCredential {
                         username: Some(u), ..
-                    } if u == "alice" => Ok(Some(
+                    } if u == "alice" => Ok(server_utils::auth::StunDecision::Verify(
                         server_utils::auth::StunSecret::long_term_from_password(
                             "alice",
                             "yams.local",
@@ -51,30 +48,30 @@ pub(super) async fn relay_only() {
     let turn_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let turn_addr = turn_sock.local_addr().unwrap();
     let turn_srv = TurnServer::new(
-        UDP::PROTOCOL,
-        turn_addr,
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        std::sync::Arc::new(TurnLongTermAuth),
     )
-    .unwrap()
-    .with_auth(std::sync::Arc::new(TurnLongTermAuth))
     .with_observability(hub.clone());
-    tokio::spawn(async move {
-        let _ = turn_srv.serve_udp_with_socket(turn_sock).await;
-    });
 
     // 2. Start WebRtcServer in `IceMode::Full` configured to gather `relay` from `turn_srv`!
     let turn_cfg = IceServerConfig::turn(format!("turn:{turn_addr}"), "alice", "secret");
 
     let config = WebRtcServerConfig {
         ice_mode: IceMode::Full,
-        enable_tcp: false,
-        ice_servers: vec![turn_cfg.clone()],
+        ice_tcp: webrtc_server::config::IceTcp::Disabled,
+        ice_servers: vec![turn_cfg.clone()].try_into().unwrap(),
         ..services::config()
     };
-    let http_port =
-        services::start_with(hub, config, |http| http.with_ice_servers(vec![turn_cfg])).await;
+    let mut services = services::start_with(hub, config, |http| {
+        http.with_client_ice_servers(vec![turn_cfg])
+    })
+    .await;
+    let http_port = services.port;
 
+    services
+        .tasks
+        .start(|stop| turn_srv.from_udp(turn_sock).serve(stop));
     // 3. Drive Full-ICE WHIP -> WHEP via `WebRtcClient` (`RelayOnly` + `OPTIONS` `Link` TURN discovery)!
     let relay_cfg = WebRtcClientConfig {
         transport_policy: IceTransportPolicy::RelayOnly,
@@ -83,7 +80,7 @@ pub(super) async fn relay_only() {
     };
 
     let mut live = Loopback::connect(
-        http_port,
+        services,
         "full_turn",
         relay_cfg.clone(),
         relay_cfg,

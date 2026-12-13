@@ -17,6 +17,26 @@ impl WireEncode for ExVideoTagHeader {
     type Error = FLVError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.transaction(|writer| self.encode_fields(writer))
+    }
+
+    fn encoded_size_hint(&self) -> usize {
+        self.encoded_len().unwrap_or(8)
+    }
+}
+
+impl ExVideoTagHeader {
+    fn encode_fields(&self, writer: &mut ByteWriter<'_>) -> Result<(), FLVError> {
+        if self.packet_type == VideoPacketType::CodedFramesX
+            && self
+                .tracks
+                .values()
+                .any(|t| t.composition_time.unwrap_or(0) != 0)
+        {
+            return Err(FLVError::InconsistentHeader(
+                "CodedFramesX implies zero composition time".to_owned(),
+            ));
+        }
         let base_packet_type = if self.track_type.is_some() {
             VideoPacketType::Multitrack
         } else {
@@ -63,7 +83,7 @@ impl WireEncode for ExVideoTagHeader {
                 if self.packet_type == VideoPacketType::CodedFrames
                     && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC)
                 {
-                    writer.write_u24_be(track.composition_time.unwrap_or(0))?;
+                    writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                 }
             }
             Some(AvMultiTrackType::OneTrack) => {
@@ -81,7 +101,7 @@ impl WireEncode for ExVideoTagHeader {
                 if self.packet_type == VideoPacketType::CodedFrames
                     && matches!(track.codec, VideoFourCC::AVC | VideoFourCC::HEVC)
                 {
-                    writer.write_u24_be(track.composition_time.unwrap_or(0))?;
+                    writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                 }
             }
             Some(AvMultiTrackType::ManyTracks) => {
@@ -116,7 +136,7 @@ impl WireEncode for ExVideoTagHeader {
                     writer.write_u8(track_id);
                     writer.write_u24_be(track_size)?;
                     if has_cts {
-                        writer.write_u24_be(track.composition_time.unwrap_or(0))?;
+                        writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                     }
                     writer.write_slice(payload);
                 }
@@ -148,7 +168,7 @@ impl WireEncode for ExVideoTagHeader {
                     writer.write_u8(track_id);
                     writer.write_u24_be(track_size)?;
                     if has_cts {
-                        writer.write_u24_be(track.composition_time.unwrap_or(0))?;
+                        writer.write_i24_be(track.composition_time.unwrap_or(0))?;
                     }
                     writer.write_slice(payload);
                 }
@@ -156,8 +176,22 @@ impl WireEncode for ExVideoTagHeader {
         }
         Ok(())
     }
+}
 
-    fn encoded_size_hint(&self) -> usize {
-        self.encoded_len().unwrap_or(8)
-    }
+#[test]
+fn enhanced_video_errors_roll_back_the_entire_header() {
+    use tokio_util::bytes::BytesMut;
+    let mut bytes = BytesMut::from(&b"prefix"[..]);
+    let mut header = ExVideoTagHeader::single_track(
+        FrameTypeFLV::KeyFrame,
+        VideoPacketType::CodedFrames,
+        VideoFourCC::HEVC,
+        Some(1 << 23),
+        Some(1),
+    );
+    assert!(header.encode(&mut ByteWriter::new(&mut bytes)).is_err());
+    assert_eq!(bytes.as_ref(), b"prefix");
+    header.packet_type = VideoPacketType::CodedFramesX;
+    assert!(header.encode(&mut ByteWriter::new(&mut bytes)).is_err());
+    assert_eq!(bytes.as_ref(), b"prefix");
 }

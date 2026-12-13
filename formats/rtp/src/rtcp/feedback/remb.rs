@@ -63,6 +63,11 @@ impl RtcpRembPacket {
         })
     }
 
+    pub(super) fn ssrc_count(&self) -> Result<u8, RtpError> {
+        u8::try_from(self.ssrcs.len())
+            .map_err(|_| RtpError::InvalidRtcpFeedback("REMB exceeds 255 SSRCs".into()))
+    }
+
     fn encode_bitrate(bitrate_bps: u64) -> (u8, u32) {
         let mut exp: u8 = 0;
         let mut mantissa = bitrate_bps;
@@ -94,10 +99,11 @@ impl WireEncode for RtcpRembPacket {
     type Error = RtpError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let count = self.ssrc_count()?;
         write_prefix(writer, self.get_header(), self.sender_ssrc, self.media_ssrc)?;
         writer.write_slice(REMB_UNIQUE_ID);
         let (exp, mantissa) = Self::encode_bitrate(self.bitrate_bps);
-        writer.write_u8(self.ssrcs.len() as u8);
+        writer.write_u8(count);
         writer.write_u8((exp << 2) | ((mantissa >> 16) as u8 & 0x03));
         writer.write_u8(((mantissa >> 8) & 0xFF) as u8);
         writer.write_u8((mantissa & 0xFF) as u8);

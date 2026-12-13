@@ -4,61 +4,44 @@ use std::{
     collections::HashMap,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use futures::{SinkExt, StreamExt};
 use iana_formats::protocol_numbers::ProtocolNumberStatic;
 use observability::ObservabilityHub;
-use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
+use server_utils::auth::SharedStunProvider;
+use tokio::task::{Id, JoinSet};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     sync::mpsc,
 };
 use tokio_util::codec::Framed;
+use tokio_util::sync::CancellationToken;
 use turn_formats::message::{Message, MessageFramed};
 
 use crate::{
-    errors::{TurnSessionError, TurnSessionResult},
+    errors::TurnSessionResult,
+    five_tuple::FiveTuple,
+    pending::{RelayAddresses, Reservations},
     session::Session,
 };
 
 pub struct TurnServer {
-    protocol: iana_formats::protocol_numbers::Protocol,
-    address: SocketAddr,
-    ipv4_address: SocketAddrV4,
-    ipv6_address: SocketAddrV6,
-    auth: SharedAuthMiddleware,
+    relays: RelayAddresses,
+    reservations: Reservations,
+    auth: SharedStunProvider,
     obs_hub: ObservabilityHub,
 }
 
 impl TurnServer {
-    pub fn new(
-        protocol: iana_formats::protocol_numbers::Protocol,
-        address: SocketAddr,
-        ipv4_address: SocketAddrV4,
-        ipv6_address: SocketAddrV6,
-    ) -> TurnSessionResult<Self> {
-        if ![
-            iana_formats::protocol_numbers::UDP::PROTOCOL,
-            iana_formats::protocol_numbers::TCP::PROTOCOL,
-        ]
-        .contains(&protocol)
-        {
-            return Err(TurnSessionError::UnsupportedProtocol(protocol));
-        }
-        Ok(Self {
-            protocol,
-            address,
-            ipv4_address,
-            ipv6_address,
-            auth: noop_auth_middleware(),
+    pub fn new(ipv4: SocketAddrV4, ipv6: SocketAddrV6, auth: SharedStunProvider) -> Self {
+        Self {
+            relays: RelayAddresses { ipv4, ipv6 },
+            reservations: Reservations::default(),
+            auth,
             obs_hub: ObservabilityHub::noop(),
-        })
-    }
-
-    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
-        self.auth = auth;
-        self
+        }
     }
 
     pub fn with_observability(mut self, obs_hub: ObservabilityHub) -> Self {
@@ -66,169 +49,209 @@ impl TurnServer {
         self
     }
 
-    pub async fn run(self) -> TurnSessionResult<()> {
-        if self.protocol == iana_formats::protocol_numbers::UDP::PROTOCOL {
-            self.run_udp().await
-        } else {
-            self.run_tcp().await
+    pub async fn bind_udp(self, address: SocketAddr) -> TurnSessionResult<BoundTurnServer> {
+        Ok(self.from_udp(UdpSocket::bind(address).await?))
+    }
+    pub async fn bind_tcp(self, address: SocketAddr) -> TurnSessionResult<BoundTurnServer> {
+        Ok(self.from_tcp(TcpListener::bind(address).await?))
+    }
+    pub fn from_udp(self, socket: UdpSocket) -> BoundTurnServer {
+        BoundTurnServer {
+            config: self,
+            listener: Listener::Udp(socket),
         }
     }
-
-    async fn run_udp(self) -> TurnSessionResult<()> {
-        let socket = UdpSocket::bind(self.address).await?;
-        self.serve_udp_with_socket(socket).await
+    pub fn from_tcp(self, listener: TcpListener) -> BoundTurnServer {
+        BoundTurnServer {
+            config: self,
+            listener: Listener::Tcp(listener),
+        }
     }
-
-    pub async fn serve_udp_with_socket(self, socket: UdpSocket) -> TurnSessionResult<()> {
+    async fn serve_udp(
+        self,
+        socket: UdpSocket,
+        shutdown: CancellationToken,
+    ) -> TurnSessionResult<()> {
         let socket = Arc::new(socket);
         let local_addr = socket.local_addr()?;
-        tracing::info!("TURN server listening on udp://{}", local_addr);
-
-        let mut sessions: HashMap<SocketAddr, mpsc::Sender<Message>> = HashMap::new();
-        let (closed_tx, mut closed_rx) = mpsc::unbounded_channel::<SocketAddr>();
+        let mut sessions = HashMap::new();
+        let mut tasks = JoinSet::new();
+        let mut generation = HashMap::<SocketAddr, Id>::new();
+        let mut peers = HashMap::<Id, SocketAddr>::new();
         let mut recv_buf = vec![0u8; 65536];
-
-        loop {
+        let mut cleanup = tokio::time::interval(Duration::from_secs(1));
+        let result = loop {
             tokio::select! {
-                recv = socket.recv_from(&mut recv_buf) => {
-                    let (n, remote_addr) = recv?;
-                    let Ok(msg) = Message::decode(&recv_buf[..n]) else {
-                        continue;
-                    };
-
-                    match try_dispatch_existing(&mut sessions, remote_addr, &msg) {
-                        UdpDispatchDecision::Delivered => continue,
-                        UdpDispatchDecision::DroppedFull => {
-                            tracing::warn!(
-                                remote = %remote_addr,
-                                "TURN UDP session ingress queue full; dropping datagram"
-                            );
-                            continue;
-                        }
-                        UdpDispatchDecision::RemovedClosed => {
-                            tracing::debug!(
-                                remote = %remote_addr,
-                                "TURN UDP session channel closed; removing stale entry"
-                            );
-                            continue;
-                        }
-                        UdpDispatchDecision::NeedsNewSession => {}
+                biased;
+                _=shutdown.cancelled()=>break Ok(()),
+                Some(done)=tasks.join_next_with_id()=>{
+                    let id=match done{Ok((id,()))=>id,Err(err)=>err.id()};
+                    if let Some(peer)=peers.remove(&id) && generation.get(&peer)==Some(&id){
+                        generation.remove(&peer);
+                        sessions.remove(&peer);
                     }
-
-                    let (in_tx, in_rx) = mpsc::channel(256);
-                    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
-                    let _ = in_tx.try_send(msg);
-                    sessions.insert(remote_addr, in_tx);
-
-                    let sock_out = Arc::clone(&socket);
-                    tokio::spawn(async move {
-                        while let Some(out_msg) = out_rx.recv().await {
-                            if let Ok(bytes) = out_msg.encode() {
-                                let _ = sock_out.send_to(&bytes, remote_addr).await;
-                            }
-                        }
-                    });
-
-                    let session = Session::new(
-                        self.protocol,
-                        local_addr,
-                        remote_addr,
-                        self.ipv4_address,
-                        self.ipv6_address,
-                        out_tx,
-                        in_rx,
-                    )
-                    .with_auth(Arc::clone(&self.auth))
-                    .with_observability(self.obs_hub.clone());
-
-                    let closed_tx = closed_tx.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = session.run().await {
-                            tracing::debug!(remote = %remote_addr, "TURN UDP session ended: {}", err);
-                        }
-                        let _ = closed_tx.send(remote_addr);
-                    });
                 }
-                Some(dead_peer) = closed_rx.recv() => {
-                    sessions.remove(&dead_peer);
+                _=cleanup.tick()=>self.reservations.expire(Instant::now()),
+                received=socket.recv_from(&mut recv_buf)=>{
+                    let (n,peer)=match received{Ok(pair)=>pair,Err(err)=>break Err(err.into())};
+                    let Ok(msg)=Message::decode(&recv_buf[..n]) else{continue};
+                    match try_dispatch_existing(&mut sessions,peer,&msg){
+                        UdpDispatchDecision::Delivered=>continue,
+                        UdpDispatchDecision::DroppedFull=>{
+                            observability::counter!("yams_turn_dropped_total","reason"=>"queue_full").increment(1);
+                            continue
+                        }
+                        UdpDispatchDecision::RemovedClosed|UdpDispatchDecision::NeedsNewSession=>{}
+                    }
+                    if tasks.len()>=256 || peers.values().filter(|p|p.ip()==peer.ip()).count()>=16 {continue;}
+                    let Message::Stun(ref request)=msg else{continue};
+                    if request.message_class()!=stun_formats::header::MessageClass::Request {continue;}
+                    let tuple=FiveTuple::new(iana_formats::protocol_numbers::UDP::PROTOCOL,local_addr,peer);
+                    let (in_tx,in_rx)=mpsc::channel(32);
+                    let (out_tx,mut out_rx)=mpsc::channel(32);
+                    let mut session=Session::new(tuple,self.auth.clone(),self.relays,self.reservations.clone(),out_tx,in_rx)
+                        .with_observability(self.obs_hub.clone());
+                    let socket=socket.clone();
+                    if request.message_method()==stun_formats::methods::StunMethod::BINDING{
+                        // A standalone Binding transaction never reserves a persistent route.
+                        let Message::Stun(request)=msg else{unreachable!()};
+                        let task=tasks.spawn(async move{
+                            if let Ok(Some(response))=session.process_message(&request).await && let Ok(bytes)=response.encode(){
+                                let _=socket.send_to(&bytes,peer).await;
+                            }
+                        });
+                        peers.insert(task.id(),peer);
+                        continue;
+                    }
+                    if request.message_method()!=turn_formats::methods::ALLOCATE{continue;}
+                    let Message::Stun(request) = msg else { unreachable!() };
+                    let task=tasks.spawn(async move{
+                        // A challenge or rejected UDP request owns no state. Release
+                        // its route as soon as the transaction has replied.
+                        let Ok(Some(reply))=session.process_message(&request).await else{return};
+                        let Ok(bytes)=reply.encode() else{return};
+                        if socket.send_to(&bytes,peer).await.is_err() || !session.has_allocations() {return;}
+                        let writer=async {
+                            while let Some(message)=out_rx.recv().await{
+                                if let Ok(bytes)=message.encode(){
+                                    let _=socket.send_to(&bytes,peer).await;
+                                }
+                            }
+                        };
+                        let (outcome,())=tokio::join!(session.run(),writer);
+                        if let Err(error)=outcome{tracing::debug!(%error,%peer,"TURN UDP session ended");}
+                    });
+                    generation.insert(peer,task.id());
+                    peers.insert(task.id(),peer);
+                    sessions.insert(peer,in_tx);
                 }
             }
-        }
+        };
+        tasks.shutdown().await;
+        result
     }
-
-    async fn run_tcp(self) -> TurnSessionResult<()> {
-        let listener = TcpListener::bind(self.address).await?;
+    async fn serve_tcp(
+        self,
+        listener: TcpListener,
+        stop: CancellationToken,
+    ) -> TurnSessionResult<()> {
         let local_addr = listener.local_addr()?;
-        tracing::info!("TURN server listening on tcp://{}", local_addr);
-
-        loop {
-            let (stream, remote_addr) = listener.accept().await?;
-            let _ = stream.set_nodelay(true);
-            let auth = Arc::clone(&self.auth);
-            let obs_hub = self.obs_hub.clone();
-            let protocol = self.protocol;
-            let ipv4 = self.ipv4_address;
-            let ipv6 = self.ipv6_address;
-            tokio::spawn(async move {
-                handle_tcp_session(
-                    stream,
-                    protocol,
-                    local_addr,
-                    remote_addr,
-                    ipv4,
-                    ipv6,
-                    auth,
-                    obs_hub,
-                )
-                .await;
+        let capacity = Arc::new(tokio::sync::Semaphore::new(256));
+        let reservations = self.reservations.clone();
+        let sessions =
+            server_utils::tcp::serve_tcp(listener, stop, move |socket, peer, shutdown| {
+                let permit = capacity.clone().try_acquire_owned();
+                let session = handle_tcp_session(
+                    socket,
+                    FiveTuple::new(
+                        iana_formats::protocol_numbers::TCP::PROTOCOL,
+                        local_addr,
+                        peer,
+                    ),
+                    self.relays,
+                    self.reservations.clone(),
+                    self.auth.clone(),
+                    self.obs_hub.clone(),
+                );
+                async move {
+                    let Ok(_permit) = permit else { return };
+                    tokio::select! {_=shutdown.cancelled()=>{},_=session=>{}}
+                }
             });
+        tokio::pin!(sessions);
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {result=&mut sessions=>return Ok(result?),_=tick.tick()=>reservations.expire(Instant::now())}
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+enum Listener {
+    Tcp(TcpListener),
+    Udp(UdpSocket),
+}
+pub struct BoundTurnServer {
+    config: TurnServer,
+    listener: Listener,
+}
+impl BoundTurnServer {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        match &self.listener {
+            Listener::Udp(socket) => socket.local_addr(),
+            Listener::Tcp(listener) => listener.local_addr(),
+        }
+    }
+    pub async fn serve(self, shutdown: CancellationToken) -> TurnSessionResult<()> {
+        match self.listener {
+            Listener::Udp(socket) => self.config.serve_udp(socket, shutdown).await,
+            Listener::Tcp(listener) => self.config.serve_tcp(listener, shutdown).await,
+        }
+    }
+}
+
 async fn handle_tcp_session(
     stream: TcpStream,
-    protocol: iana_formats::protocol_numbers::Protocol,
-    local_addr: SocketAddr,
-    remote_addr: SocketAddr,
-    ipv4: SocketAddrV4,
-    ipv6: SocketAddrV6,
-    auth: SharedAuthMiddleware,
+    tuple: FiveTuple,
+    addresses: RelayAddresses,
+    reservations: Reservations,
+    auth: SharedStunProvider,
     obs_hub: ObservabilityHub,
 ) {
-    let (in_tx, in_rx) = mpsc::channel(256);
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
-
-    let session = Session::new(protocol, local_addr, remote_addr, ipv4, ipv6, out_tx, in_rx)
-        .with_auth(auth)
+    let (in_tx, in_rx) = mpsc::channel(32);
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(32);
+    let session = Session::new(tuple, auth, addresses, reservations, out_tx, in_rx)
         .with_observability(obs_hub);
-
-    tokio::spawn(async move {
-        let _ = session.run().await;
-    });
-
-    let mut framed = Framed::new(stream, MessageFramed);
-    loop {
-        tokio::select! {
-            frame = framed.next() => {
-                match frame {
-                    Some(Ok(msg)) => {
-                        if in_tx.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
+    let (mut sink, mut source) = Framed::new(stream, MessageFramed).split();
+    let reader = async move {
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_secs(120), source.next()).await
+        {
+            if in_tx.send(message).await.is_err() {
+                break;
             }
-            out = out_rx.recv() => {
-                let Some(msg) = out else {
-                    break;
-                };
-                if framed.send(msg).await.is_err() {
-                    break;
-                }
+        }
+    };
+    let writer = async move {
+        while let Some(message) = out_rx.recv().await {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), sink.send(message)).await,
+                Ok(Ok(()))
+            ) {
+                break;
             }
+        }
+    };
+    // A deallocation or TCP half-close can end the session while its last
+    // success response is queued. Retain the writer until this queue drains.
+    let run = session.run();
+    tokio::pin!(run, writer);
+    tokio::select! {
+        _=reader=>{
+            let _ = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, writer) }).await;
+        }
+        _=&mut writer=>{}
+        _=&mut run=>{
+            let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
         }
     }
 }

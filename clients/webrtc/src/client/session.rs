@@ -20,7 +20,7 @@ use webrtc_proto::{
     cert::WebRtcCertificate,
     ice::{IceAgent, IceRole},
     negotiate::{
-        ClientNegotiatedSession, WhepClientAnswerParams, WhepClientOfferParams,
+        ClientNegotiatedSession, SessionRole, WhepClientAnswerParams, WhepClientOfferParams,
         WhipClientOfferParams, apply_client_offer_answer, build_whep_client_offer,
         build_whip_client_offer, negotiate_whep_server_offer_as_client,
     },
@@ -30,7 +30,7 @@ use super::{
     WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
     control::{ControlQueue, Inbox, Request},
     signaling::{Created, MAX_SIGNALING_BODY_BYTES, Resource},
-    transport::{Transport, selected_path},
+    transport::{Transport, selected_route},
 };
 use crate::{
     engine::{WebRtcClientEngine, WebRtcClientEvent},
@@ -38,6 +38,8 @@ use crate::{
 };
 
 pub(super) enum MediaAction {
+    Frame(Box<MediaFrame>),
+    End,
     Continue,
     RequestKeyFrame,
 }
@@ -56,9 +58,13 @@ pub(super) trait Media: Send {
 
     /// Feed a publisher or advance queued sink writes. The driver may drop
     /// this future on any I/O event, so the endpoint owns any pending write.
-    fn drive_media(&mut self) -> impl Future<Output = Option<MediaFrame>> + Send;
+    fn drive_media(&mut self) -> impl Future<Output = WebRtcClientResult<MediaAction>> + Send;
 
-    fn on_event(&mut self, event: WebRtcClientEvent) -> MediaAction;
+    fn on_event(&mut self, event: WebRtcClientEvent) -> WebRtcClientResult<()>;
+    fn on_media_established(&mut self, _session: &ClientNegotiatedSession) {}
+    fn finish(&mut self) -> impl Future<Output = WebRtcClientResult<()>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 
 struct Session<T: WireTap, M, C> {
@@ -123,8 +129,10 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let target = Url::parse(url)?;
         let http = Arc::new(HttpClient::<B>::new(self.config.http.clone(), &target)?);
         let mut controls = Inbox::new(controls);
-        let Some(options_servers) = controls
-            .during_setup(self.discover_ice_servers(&http, &target))
+        let Some(options_servers) = self
+            .config
+            .session
+            .until_cancelled(controls.during_setup(self.discover_ice_servers(&http, &target)))
             .await?
         else {
             return Ok(());
@@ -144,12 +152,14 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             mut resource,
             ice_servers,
             mut response,
-        }) = controls
-            .during_setup(self.post_sdp_offer(
+        }) = self
+            .config
+            .session
+            .until_cancelled(controls.during_setup(self.post_sdp_offer(
                 http,
                 &target,
-                offer.as_ref().map(|s| s.local_sdp.as_str()),
-            ))
+                offer.as_ref().map(|s| (s.role, s.local_sdp.as_str())),
+            )))
             .await?
         else {
             return Ok(());
@@ -157,13 +167,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 
         // All fallible work after POST shares one teardown path, including
         // response decoding, server-offer PATCH, transport setup and media I/O.
-        let publishing = media.spec().is_some();
         let negotiation = async {
             let body = response.collect_body(MAX_SIGNALING_BODY_BYTES).await?;
             drop(response);
             let remote_sdp = String::from_utf8_lossy(&body);
             let negotiated = if let Some(mut offer) = offer {
-                let kind = if publishing {
+                let kind = if offer.role == SessionRole::WhipPublish {
                     "whip-answer"
                 } else {
                     "whep-answer"
@@ -210,7 +219,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 self.tap.clone(),
             )
         };
-        let result = match controls.during_setup(negotiation).await {
+        let result = match self
+            .config
+            .session
+            .until_cancelled(controls.during_setup(negotiation))
+            .await
+        {
             Ok(Some(engine)) => {
                 Session {
                     transport,
@@ -224,7 +238,11 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
-        resource.close().await;
+        // Dropping close still schedules the single bounded DELETE in Resource.
+        tokio::select! {
+            _ = self.config.session.cancellation.cancelled() => {}
+            _ = resource.close() => {}
+        }
         result
     }
 }
@@ -253,25 +271,37 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                                 queue.trickle(candidate);
                             }
                         }
-                        WebRtcClientEvent::Closed(_) => return Ok(()),
-                        event => {
-                            if let MediaAction::RequestKeyFrame = self.media.on_event(event) {
-                                self.engine.request_keyframe(Instant::now())?;
-                            }
+                        WebRtcClientEvent::MediaEstablished => {
+                            self.media.on_media_established(self.engine.negotiated());
                         }
+                        WebRtcClientEvent::Closed(_) => {
+                            return client
+                                .config
+                                .session
+                                .until_cancelled(self.media.finish())
+                                .await;
+                        }
+                        event => self.media.on_event(event)?,
                     }
                 }
                 self.transport.flush(&mut self.engine)?;
                 if self.engine.is_closed() {
-                    return Ok(());
+                    return client
+                        .config
+                        .session
+                        .until_cancelled(self.media.finish())
+                        .await;
                 }
                 if idle && !queue.is_empty() {
                     break;
                 }
                 let deadline = self.engine.poll_timeout();
                 let playback = self.media.spec().is_none();
-                let ready = playback || self.engine.can_send_media();
+                let continuing = self.engine.has_pending_media();
+                let writable = self.transport.can_queue_media();
+                let ready = playback || (!continuing && writable && self.engine.can_send_media());
                 tokio::select! {
+                    _=client.config.session.cancellation.cancelled()=>return Ok(()),
                     command = self.controls.next() => match command {
                         WebRtcControl::Client(ClientControl::Stop) => return Ok(()),
                         WebRtcControl::Client(ClientControl::RequestKeyFrame) => {
@@ -304,18 +334,17 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         break;
                     }
                     result = self.transport.receive(&mut self.engine) => result?,
-                    frame = self.media.drive_media(), if ready => {
-                        let Some(frame) = frame else {
-                            if playback {
-                                return Ok(());
-                            }
-                            return finish_publication(
-                                &mut self.controls,
-                                self.transport.finish(selected_path(&self.engine)),
-                            ).await;
-                        };
-                        self.engine.push_media_frame(Instant::now(), frame)?;
+                    () = std::future::ready(()), if continuing && writable => {
+                        self.engine.advance_media(Instant::now())?;
+                        tokio::task::yield_now().await;
                     }
+                    result=self.media.drive_media(),if ready=>match result? {
+                        MediaAction::Continue=>{},
+                        MediaAction::RequestKeyFrame=>self.engine.request_keyframe(Instant::now())?,
+                        MediaAction::Frame(frame)=>self.engine.push_media_frame(Instant::now(),*frame)?,
+                        MediaAction::End if playback=>return Ok(()),
+                        MediaAction::End=>return client.config.session.until_cancelled(finish_publication(&mut self.controls,self.transport.finish(selected_route(&self.engine)))).await,
+                    },
                     () = sleep_until_opt(deadline) => self.engine.handle_timeout(Instant::now())?,
                 }
             }

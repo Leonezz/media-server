@@ -2,6 +2,10 @@ use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
+use webrtc_signaling::{
+    WebRtcSignaling, WebRtcSignalingError, WhepPlayResponse,
+    server::{Command, channel},
+};
 
 use axum::{
     Router,
@@ -11,15 +15,10 @@ use axum::{
 };
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::ObservabilityHub;
-use server_utils::{
-    auth::{
-        Action, AuthCredential, AuthError, AuthFuture, AuthMiddleware, AuthProtocol, AuthRequest,
-        Grant, PlayIntent, ResourceAction, SharedAuthMiddleware, noop_auth_middleware,
-    },
-    contracts::webrtc::{
-        WebRtcSelectLayerRequest, WebRtcSignalingError, WhepPlayRequest, WhepPlayResponse,
-    },
-    service_bus::ServiceBus,
+use server_utils::auth::{
+    AccessPolicy, Action, AdmissionService, Approval, AuthCredential, AuthError, AuthFuture,
+    AuthProtocol, AuthRequest, Authenticator, Decision, Identity, PlayIntent, PolicyInput,
+    ResourceAction,
 };
 use stream_center::{
     events::PublishRequest, stream_center::StreamCenter, stream_source::PublishProtocol,
@@ -31,30 +30,26 @@ use tokio::sync::watch;
 use tower::ServiceExt;
 
 use crate::{
-    config::{HttpServerConfig, ServerProtocolsInfo},
+    config::ServerProtocolsInfo,
     server::{HttpServer, HttpServerContext},
 };
 
-fn router(auth: SharedAuthMiddleware, bus: ServiceBus, center: &StreamCenter) -> Router {
+fn router(auth: AdmissionService, bus: WebRtcSignaling, center: &StreamCenter) -> Router {
     HttpServer::build_router(HttpServerContext {
-        config: HttpServerConfig {
-            address: "127.0.0.1".parse().unwrap(),
-            port: 0,
-            workers: 1,
-        },
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
         stream_center: center.handle(),
-        service_bus: bus,
+        signaling: Some(bus),
         observability: ObservabilityHub::noop(),
         auth,
-        ice_servers: Vec::new(),
+        client_ice_servers: Vec::new(),
     })
 }
 
 fn request(method: Method, uri: &str, body: Body) -> Request {
     Request::builder()
         .method(method)
+        .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
         .uri(uri)
         .body(body)
         .unwrap()
@@ -66,25 +61,14 @@ struct Policy {
     controls: Mutex<Vec<ResourceAction>>,
 }
 
-impl AuthMiddleware for Policy {
+impl Authenticator for Policy {
     fn authenticate<'a>(&'a self, req: &'a AuthRequest<'_>) -> AuthFuture<'a> {
         Box::pin(async move {
-            match req.action {
-                Action::Play(play) => self
-                    .plays
-                    .lock()
-                    .unwrap()
-                    .push((req.meta.protocol, play.clone())),
-                Action::Resource(resource) => self.controls.lock().unwrap().push(resource.action),
-                _ => {}
-            }
             match req.credential {
                 AuthCredential::None => Err(AuthError::unauthorized("private-policy-reason")),
-                AuthCredential::Bearer(v) if v == "approved" => Ok(Grant {
-                    subject: Some("viewer".into()),
-                    attributes: PublicAttributes::new("retained".into()).unwrap(),
-                    ..Grant::default()
-                }),
+                AuthCredential::Bearer(v) if v == "approved" => {
+                    Ok(Identity::authenticated("test", "viewer"))
+                }
                 _ => Err(AuthError::forbidden("private-policy-reason")),
             }
         })
@@ -94,8 +78,8 @@ impl AuthMiddleware for Policy {
 #[tokio::test]
 async fn paths_and_parameters_have_one_unambiguous_representation() {
     let app = router(
-        noop_auth_middleware(),
-        ServiceBus::new(),
+        server_utils::auth::AdmissionService::local_development(),
+        channel().0,
         &StreamCenter::new(),
     );
     for (method, path, status) in [
@@ -156,7 +140,11 @@ async fn paths_and_parameters_have_one_unambiguous_representation() {
 #[tokio::test]
 async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization() {
     let policy = Arc::new(Policy::default());
-    let app = router(policy.clone(), ServiceBus::new(), &StreamCenter::new());
+    let app = router(
+        AdmissionService::new(policy.clone(), policy.clone()),
+        channel().0,
+        &StreamCenter::new(),
+    );
     for (method, uri) in [
         (Method::POST, "/webrtc/v1/whip/a/b"),
         (Method::POST, "/webrtc/v1/whep/a/b"),
@@ -178,14 +166,9 @@ async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization()
         assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         assert!(to_bytes(resp.into_body(), 1024).await.unwrap().is_empty());
     }
-    assert_eq!(
-        *policy.controls.lock().unwrap(),
-        [
-            ResourceAction::Patch,
-            ResourceAction::Delete,
-            ResourceAction::SelectLayer,
-            ResourceAction::ResetLayer
-        ]
+    assert!(
+        policy.controls.lock().unwrap().is_empty(),
+        "denied identities must never reach policy"
     );
     let mut req = request(Method::GET, "/live_stream/v1/live/x.flv", Body::empty());
     req.headers_mut()
@@ -198,10 +181,13 @@ async fn denial_precedes_body_reads_and_each_control_needs_fresh_authorization()
 #[tokio::test]
 async fn flv_and_whep_share_the_authorized_target_options_and_trusted_peer() {
     let policy = Arc::new(Policy::default());
-    let bus = ServiceBus::new();
-    let mut whep = bus.register::<WhepPlayRequest>().await.unwrap();
+    let (bus, mut whep) = channel();
     let mut center = StreamCenter::new();
-    let app = router(policy.clone(), bus, &center);
+    let app = router(
+        AdmissionService::new(policy.clone(), policy.clone()),
+        bus,
+        &center,
+    );
     let handle = center.handle();
     let task = tokio::spawn(async move { center.run().await.unwrap() });
     let peer: SocketAddr = "127.0.0.1:4567".parse().unwrap();
@@ -239,20 +225,30 @@ async fn flv_and_whep_share_the_authorized_target_options_and_trusted_peer() {
         "/webrtc/v1/whep/app/cam%252F.flv?tracks=video&replayGops=0",
     );
     let handler = async {
-        let call = whep.recv().await.unwrap();
+        let Command::Play(call) = whep.recv().await.unwrap() else {
+            panic!()
+        };
         let auth = &call.request.authorization;
         assert_eq!(auth.meta().peer_addr, Some(peer));
         assert_eq!(auth.payload().stream, stream);
         assert_eq!(auth.payload().options, sub.options);
         assert_eq!(auth.grant().attributes, sub.attributes);
         assert!(call.request.offer_sdp.is_none());
-        call.respond(Ok(WhepPlayResponse {
-            session_id: "session".into(),
-            sdp: "sdp".into(),
-            etag: "etag".into(),
-            has_simulcast: true,
-        }))
-        .unwrap();
+        assert!(
+            call.responder
+                .offer(
+                    WhepPlayResponse {
+                        session_id: "session".into(),
+                        sdp: "sdp".into(),
+                        etag: "etag".into(),
+                        has_simulcast: true,
+                    },
+                    3,
+                    || true,
+                    std::future::pending()
+                )
+                .await
+        );
     };
     let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         tokio::join!(app.oneshot(req), handler)
@@ -275,15 +271,19 @@ async fn flv_and_whep_share_the_authorized_target_options_and_trusted_peer() {
 
 #[tokio::test]
 async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
-    let bus = ServiceBus::new();
-    let mut layers = bus.register::<WebRtcSelectLayerRequest>().await.unwrap();
-    let app = router(noop_auth_middleware(), bus, &StreamCenter::new());
+    let (bus, mut layers) = channel();
+    let app = router(
+        server_utils::auth::AdmissionService::local_development(),
+        bus,
+        &StreamCenter::new(),
+    );
     let layer = "/webrtc/v1/resource/session/layer";
     let json = |body| {
         Request::builder()
             .method(Method::PATCH)
             .uri(layer)
             .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
             .body(Body::from(body))
             .unwrap()
     };
@@ -313,13 +313,16 @@ async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
         ),
     ] {
         let handler = async {
-            let call = layers.recv().await.unwrap();
+            let Command::SelectLayer(call) = layers.recv().await.unwrap() else {
+                panic!()
+            };
             assert_eq!(call.request.layer, expected);
             assert_eq!(call.request.authorization.payload().action, action);
-            call.respond(Err(WebRtcSignalingError::BadRequest(
-                "private-service-diagnostic".into(),
-            )))
-            .unwrap();
+            call.responder
+                .send(Err(WebRtcSignalingError::BadRequest(
+                    "private-service-diagnostic".into(),
+                )))
+                .unwrap();
         };
         let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             tokio::join!(app.clone().oneshot(req), handler)
@@ -352,7 +355,11 @@ async fn authorized_bodies_are_bounded_and_layer_reset_has_its_own_verb() {
 #[tokio::test]
 async fn flv_rejects_incompatible_output_before_response_headers() {
     let mut center = StreamCenter::new();
-    let app = router(noop_auth_middleware(), ServiceBus::new(), &center);
+    let app = router(
+        server_utils::auth::AdmissionService::local_development(),
+        channel().0,
+        &center,
+    );
     let handle = center.handle();
     let task = tokio::spawn(async move { center.run().await.unwrap() });
     let id = StreamIdentifier::new("live".into(), "quiet".into()).unwrap();
@@ -377,4 +384,123 @@ async fn flv_rejects_incompatible_output_before_response_headers() {
         assert!(handle.describe(&id).await.unwrap().subscribers.is_empty());
     }
     task.abort();
+}
+
+impl AccessPolicy for Policy {
+    fn evaluate(&self, req: PolicyInput<'_>) -> Result<Decision, AuthError> {
+        match req.action {
+            Action::Play(play) => self
+                .plays
+                .lock()
+                .unwrap()
+                .push((req.meta.protocol, play.clone())),
+            Action::Resource(resource) => self.controls.lock().unwrap().push(resource.action),
+            _ => {}
+        }
+        Ok(Decision::Allow(Approval {
+            attributes: PublicAttributes::new("retained".into()).unwrap(),
+            ..Default::default()
+        }))
+    }
+}
+
+#[tokio::test]
+async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_effects() {
+    let policy = Arc::new(Policy::default());
+    let app = router(
+        AdmissionService::new(policy.clone(), policy),
+        channel().0,
+        &StreamCenter::new(),
+    );
+    for (method, path, status) in [
+        (
+            Method::GET,
+            "/rest/v1/server-info",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Method::OPTIONS,
+            "/rest/v1/events/stream",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            Method::HEAD,
+            "/rest/v1/events/stream",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::HEAD,
+            "/debug/pprof/profile",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(method, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+                .to_str()
+                .unwrap()
+                .contains("Last-Event-ID")
+        );
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "WWW-Authenticate"
+        );
+    }
+}
+
+#[tokio::test]
+async fn public_discovery_exposes_only_the_active_moq_endpoint() {
+    let auth = AdmissionService::public_playback(vec![PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "x".into()).unwrap(),
+        options: Default::default(),
+    }])
+    .unwrap();
+    let mut info = ServerProtocolsInfo::from_http_port(8080);
+    info.moq = crate::config::MoqEndpointInfo {
+        enabled: true,
+        port: 4443,
+        webtransport_path: "/moq".into(),
+        cert_sha256_hashes: vec!["old".into()],
+    };
+    let (tx, protocols_info) = watch::channel(info);
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info,
+        moq_cert_hashes_getter: Some(Arc::new(|| vec!["ab".repeat(32)])),
+        stream_center: StreamCenter::new().handle(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth,
+        client_ice_servers: Vec::new(),
+    });
+    let fetch = |path| {
+        app.clone()
+            .oneshot(request(Method::GET, path, Body::empty()))
+    };
+    for path in [
+        "/rest/v1/server-info",
+        "/rest/v1/overview",
+        "/rest/v1/streams",
+    ] {
+        assert_eq!(fetch(path).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    for enabled in [true, false] {
+        tx.send_modify(|info| info.moq.enabled = enabled);
+        let res = fetch("/rest/v1/moq-endpoint").await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        let json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
+        let expected = if enabled {
+            serde_json::json!({"enabled": true, "port": 4443, "webtransport_path": "/moq", "cert_sha256_hashes": ["ab".repeat(32)]})
+        } else {
+            serde_json::json!({"enabled": false, "port": 0, "webtransport_path": "", "cert_sha256_hashes": []})
+        };
+        assert_eq!(json, expected);
+    }
 }

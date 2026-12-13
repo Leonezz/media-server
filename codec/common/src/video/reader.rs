@@ -13,7 +13,7 @@ pub fn parse_to_avc_nal_units(
 ) -> CodecCommonResult<Vec<codec_h264::nalu::NalUnit>> {
     let mut nal_units = Vec::with_capacity(bytes.len());
     for nalu_bytes in bytes {
-        nal_units.push(codec_h264::nalu::NalUnit::decode_from_bytes(nalu_bytes)?);
+        nal_units.push(codec_h264::nalu::NalUnit::decode_exact(nalu_bytes)?);
     }
     Ok(nal_units)
 }
@@ -23,9 +23,7 @@ pub fn parse_to_hevc_nal_units(
 ) -> CodecCommonResult<Vec<codec_hevc::nalu::HevcNalUnit>> {
     let mut nal_units = Vec::with_capacity(bytes.len());
     for nalu_bytes in bytes {
-        nal_units.push(codec_hevc::nalu::HevcNalUnit::decode_from_bytes(
-            nalu_bytes,
-        )?);
+        nal_units.push(codec_hevc::nalu::HevcNalUnit::decode_exact(nalu_bytes)?);
     }
     Ok(nal_units)
 }

@@ -137,3 +137,34 @@ fn aggregate_frames_retain_their_shared_chunk_lineage_and_relative_time() {
         );
     }
 }
+
+#[test]
+fn tcp_eof_is_not_a_clean_end_in_a_partial_rtmp_message() {
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/test").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    engine.phase = RtmpClientPhase::Playing { stream_id: 1 };
+    engine.finish_play_input().unwrap();
+    engine.feed_inbound(now, &[3, 0]);
+    assert!(matches!(
+        engine.finish_play_input(),
+        Err(RtmpClientError::UnexpectedEof(_))
+    ));
+    // Complete first chunk of a message whose last chunk has not arrived.
+    engine.in_buf.clear();
+    engine.feed_inbound(now, &[3, 0, 0, 0, 0, 0, 130, 9, 1, 0, 0, 0]);
+    engine.feed_inbound(now, &[0; 128]);
+    engine
+        .chunk_reader
+        .read_s2c_step(&mut engine.in_buf, &engine.pending_txs, false)
+        .unwrap();
+    assert!(engine.in_buf.is_empty());
+    assert!(matches!(
+        engine.finish_play_input(),
+        Err(RtmpClientError::UnexpectedEof(_))
+    ));
+}

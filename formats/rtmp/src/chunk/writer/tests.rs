@@ -60,8 +60,11 @@ fn writer_header_compression_and_non_monotonic_rollback_roundtrip() {
 
     let mut decoded_ts = Vec::new();
     loop {
-        match reader.read(&mut wire, false) {
-            Ok(Some(msg)) => match msg.chunk_message_body {
+        match reader.read_chunk(&mut wire, false) {
+            Ok(Some(crate::chunk::reader::InboundChunkStep {
+                completed: Some((msg, _)),
+                ..
+            })) => match msg.chunk_message_body {
                 RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(s)) => {
                     reader.set_chunk_size(s.chunk_size as usize);
                 }
@@ -71,7 +74,9 @@ fn writer_header_compression_and_non_monotonic_rollback_roundtrip() {
                 _ => {}
             },
             Ok(None) => break,
-            Err(ChunkMessageError::IncompleteChunk) => {}
+            Ok(Some(crate::chunk::reader::InboundChunkStep {
+                completed: None, ..
+            })) => {}
             Err(e) => panic!("unexpected decode error: {e:?}"),
         }
     }
@@ -85,7 +90,7 @@ fn continuations_use_the_timestamp_field_of_their_message_header() {
     let mut reader = Reader::new();
     writer.write_set_chunk_size(4).unwrap();
     let mut wire = writer.take_bytes();
-    assert!(reader.read(&mut wire, false).unwrap().is_some());
+    assert!(reader.read_chunk(&mut wire, false).unwrap().is_some());
     reader.set_chunk_size(4);
 
     // Absolute, repeated absolute, short delta above the 24-bit limit, long delta.
@@ -143,9 +148,14 @@ fn chunk_size_changes_take_effect_after_the_control_message() {
         writer.write_set_chunk_size(size).unwrap();
         let mut wire = writer.take_bytes();
         loop {
-            match reader.read(&mut wire, false) {
-                Err(ChunkMessageError::IncompleteChunk) => continue,
-                Ok(Some(msg)) => {
+            match reader.read_chunk(&mut wire, false) {
+                Ok(Some(crate::chunk::reader::InboundChunkStep {
+                    completed: None, ..
+                })) => continue,
+                Ok(Some(crate::chunk::reader::InboundChunkStep {
+                    completed: Some((msg, _)),
+                    ..
+                })) => {
                     assert!(
                         matches!(msg.chunk_message_body, RtmpChunkMessageBody::ProtocolControl(ProtocolControlMessage::SetChunkSize(value)) if value.chunk_size == size)
                     );
@@ -193,10 +203,19 @@ fn observed_wire_matches_reader_at_chunk_stream_id_boundaries() {
         assert_eq!(captured, writer.take_bytes());
         let mut reader = Reader::new();
         assert!(matches!(
-            reader.read(&mut captured, false),
-            Err(ChunkMessageError::IncompleteChunk)
+            reader.read_chunk(&mut captured, false),
+            Ok(Some(crate::chunk::reader::InboundChunkStep {
+                completed: None,
+                ..
+            }))
         ));
-        let decoded = reader.read(&mut captured, false).unwrap().unwrap();
+        let decoded = reader
+            .read_chunk(&mut captured, false)
+            .unwrap()
+            .unwrap()
+            .completed
+            .unwrap()
+            .0;
         assert_eq!(decoded.header.basic_header.chunk_stream_id(), csid);
         assert_eq!(decoded.header.message_length, 130);
         assert!(captured.is_empty());

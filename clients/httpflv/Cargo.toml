@@ -27,6 +27,7 @@ flv-formats = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+client-utils = { workspace = true, default-features = false, features = ["test-support"] }
 stream-types = { workspace = true }
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }

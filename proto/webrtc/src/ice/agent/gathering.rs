@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use stun_formats::builder::MessageBuilder;
+use stun_formats::{builder::Signing, message::Message as StunMessage, methods::StunMethod};
 use stun_proto::tx_pool::StunTxConfig;
 use tokio_util::bytes::Bytes;
 use turn_client::engine::{TurnClientConfig, TurnClientEngine, TurnClientEvent};
@@ -67,8 +67,15 @@ impl IceAgent {
             .unwrap_or_default()
     }
 
+    pub fn turn_server_addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.ice_servers
+            .iter()
+            .filter(|s| self.mode == IceMode::Full && s.config.is_turn())
+            .map(|s| s.addr)
+    }
+
     pub fn has_turn_servers(&self) -> bool {
-        self.mode == IceMode::Full && self.ice_servers.iter().any(|s| s.config.is_turn())
+        self.turn_server_addresses().next().is_some()
     }
 
     pub(super) fn turn_index(&self, addr: SocketAddr) -> Option<usize> {
@@ -102,7 +109,7 @@ impl IceAgent {
         &mut self,
         candidate_ips: &[IpAddr],
         udp_port: u16,
-        tcp_port: Option<u16>,
+        tcp_port: Option<crate::transport::TcpPorts>,
     ) {
         for (idx, &ip) in candidate_ips.iter().enumerate() {
             let tid = if ip.is_ipv4() {
@@ -122,7 +129,7 @@ impl IceAgent {
                 base_addr: addr,
                 pinned_remote_addr: None,
             });
-            if let Some(tp) = tcp_port {
+            if let Some(tp) = tcp_port.and_then(|ports| ports.for_ip(ip)) {
                 let tcp_cand = Candidate::tcp_passive_host(idx, ip, tp);
                 self.local_candidates.push(LocalIceCandidate {
                     candidate: tcp_cand,
@@ -249,7 +256,9 @@ impl IceAgent {
                     tx_config: StunTxConfig::default(),
                 };
                 let mut turn_cli = TurnClientEngine::new(cfg);
-                let alloc_bytes = turn_cli.start_allocate(now);
+                let Ok(alloc_bytes) = turn_cli.start_allocate(now) else {
+                    continue;
+                };
                 full.turn_clients.push(TurnClientSlot {
                     base_transport: base_tid,
                     base_addr,
@@ -262,15 +271,12 @@ impl IceAgent {
                 });
             } else if !self.relay_only && server.is_stun() {
                 let tx_id = new_tagged_tx_id(self.session_tag);
-                let req = MessageBuilder::new()
-                    .binding()
-                    .request()
-                    .transaction_id(tx_id)
-                    .with_fingerprint()
-                    .build()
-                    .expect("build STUN gather")
-                    .encode()
-                    .expect("encode STUN gather");
+                let Ok(req) = StunMessage::request(StunMethod::BINDING, tx_id)
+                    .finish(Signing::fingerprint())
+                    .and_then(|msg| msg.encode())
+                else {
+                    continue;
+                };
                 let transmit = full.tx_pool.start_request(
                     now,
                     tx_id,
@@ -328,7 +334,7 @@ impl IceAgent {
         poll
     }
 
-    fn start_checks(&mut self, now: Instant, poll: &mut IcePoll) {
+    pub(super) fn start_checks(&mut self, now: Instant, poll: &mut IcePoll) {
         if self.remote_creds.is_none() {
             return;
         }
@@ -353,7 +359,7 @@ impl IceAgent {
     ) -> Option<(TransportId, SocketAddr, Vec<Bytes>)> {
         let full = self.full.as_mut()?;
         let slot = full.turn_clients.get_mut(relay_index)?;
-        let pkts = slot.engine.send_to_peer(now, peer_addr, payload);
+        let pkts = slot.engine.send_to_peer(now, peer_addr, payload).ok()?;
         Some((slot.base_transport, slot.engine.server_addr(), pkts))
     }
 

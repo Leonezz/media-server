@@ -20,7 +20,6 @@ pub mod bye;
 pub mod common_header;
 pub mod compound_packet;
 pub mod feedback;
-pub mod framed;
 pub mod payload_types;
 pub mod receiver_report;
 pub mod report_block;
@@ -45,7 +44,7 @@ pub trait RtcpPacketTrait {
     fn csrc_list(&self) -> Vec<u32>;
     fn payload_type(&self) -> RtcpPayloadType;
     fn sender_info(&self) -> Option<SenderInfo>;
-    fn report_blocks(&self) -> Option<Vec<ReportBlock>>;
+    fn report_blocks(&self) -> Option<&[ReportBlock]>;
     fn sde_chunks(&self) -> Option<Vec<sdes::SDESChunk>>;
 }
 
@@ -53,7 +52,8 @@ pub trait RtcpPacketTrait {
 #[wire(name = "rtcp_packet")]
 #[wire_scope(common_header)]
 #[wire_scope(body)]
-#[wire_transient(raw_payload)]
+#[wire_scope(unpadded)]
+#[wire_transient(padding)]
 pub enum RtcpPacket {
     SenderReport(RtcpSenderReport),
     ReceiverReport(RtcpReceiverReport),
@@ -124,14 +124,18 @@ impl RtcpPacketTrait for RtcpPacket {
 
     fn csrc_list(&self) -> Vec<u32> {
         match self {
-            RtcpPacket::ReceiverReport(packet) => {
-                packet.report_blocks.iter().map(|item| item.ssrc).collect()
-            }
-            RtcpPacket::SenderReport(packet) => {
-                packet.report_blocks.iter().map(|item| item.ssrc).collect()
-            }
+            RtcpPacket::ReceiverReport(packet) => packet
+                .report_blocks()
+                .iter()
+                .map(|item| item.ssrc)
+                .collect(),
+            RtcpPacket::SenderReport(packet) => packet
+                .report_blocks()
+                .iter()
+                .map(|item| item.ssrc)
+                .collect(),
             RtcpPacket::SourceDescription(packet) => {
-                packet.chunks.iter().map(|item| item.ssrc).collect()
+                packet.chunks().iter().map(|item| item.ssrc).collect()
             }
             RtcpPacket::Bye(packet) => packet.ssrc_list.clone(),
             RtcpPacket::App(_) => vec![],
@@ -141,10 +145,10 @@ impl RtcpPacketTrait for RtcpPacket {
         }
     }
 
-    fn report_blocks(&self) -> Option<Vec<ReportBlock>> {
+    fn report_blocks(&self) -> Option<&[ReportBlock]> {
         match self {
-            RtcpPacket::ReceiverReport(packet) => Some(packet.report_blocks.clone()),
-            RtcpPacket::SenderReport(packet) => Some(packet.report_blocks.clone()),
+            RtcpPacket::ReceiverReport(packet) => Some(packet.report_blocks()),
+            RtcpPacket::SenderReport(packet) => Some(packet.report_blocks()),
             _ => None,
         }
     }
@@ -158,7 +162,7 @@ impl RtcpPacketTrait for RtcpPacket {
 
     fn sde_chunks(&self) -> Option<Vec<sdes::SDESChunk>> {
         match self {
-            RtcpPacket::SourceDescription(packet) => Some(packet.chunks.clone()),
+            RtcpPacket::SourceDescription(packet) => Some(packet.chunks().to_vec()),
             _ => None,
         }
     }
@@ -203,14 +207,24 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpPacket {
         let f = &Self::F;
         let bytes_remaining = (header.length as usize) * 4;
         cursor.sub_bytes(f.body, bytes_remaining, |sub| {
-            if header.padding && sub.has_remaining() {
-                let raw = sub.remaining_bytes(f.raw_payload);
-                let padding_bytes = *raw.last().unwrap() as usize;
-                if padding_bytes == 0 || padding_bytes > raw.len() {
-                    return Err(RtpError::BadPaddingSize(padding_bytes));
+            if header.padding {
+                let mut tail = [0];
+                sub.peek_tail(&mut tail);
+                let padding = usize::from(tail[0]);
+                if padding == 0 || padding > sub.remaining() {
+                    return Err(RtpError::BadPaddingSize(padding));
                 }
-                let unpadded = raw.slice(..raw.len() - padding_bytes);
-                return Self::decode_unpadded_cursor(&mut ByteReader::from_bytes(unpadded), header);
+                let len = sub.remaining() - padding;
+                let normalized = RtcpCommonHeader {
+                    padding: false,
+                    length: RtcpCommonHeader::checked_length(RtcpCommonHeader::LEN + len)?,
+                    ..header
+                };
+                let packet = sub.sub_bytes(f.unpadded, len, |body| {
+                    Self::decode_unpadded_cursor(body, normalized)
+                })?;
+                sub.advance(f.padding, padding)?;
+                return Ok(packet);
             }
 
             Self::decode_unpadded_cursor(sub, header)

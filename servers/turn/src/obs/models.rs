@@ -16,7 +16,6 @@ pub struct TurnSubTablesSnapshot {
 pub struct TurnAllocationSnapshot {
     pub five_tuple: String,
     pub relayed_addr: String,
-    pub username: String,
     pub expiry_epoch_ms: u64,
     pub lifetime_remaining_s: f64,
     pub sub_tables: TurnSubTablesSnapshot,

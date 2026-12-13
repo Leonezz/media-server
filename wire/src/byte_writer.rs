@@ -1,21 +1,9 @@
-use tokio_util::bytes::{BufMut, BytesMut};
+use bytes::{BufMut, BytesMut};
 
 use crate::{
     byte_reader::QUIC_VARINT_MAX,
     errors::{WireCodecError, WireCodecResult},
 };
-
-#[derive(Debug, Clone, Copy)]
-pub struct U8Slot(usize);
-
-#[derive(Debug, Clone, Copy)]
-pub struct U16BeSlot(usize);
-
-#[derive(Debug, Clone, Copy)]
-pub struct U24BeSlot(usize);
-
-#[derive(Debug, Clone, Copy)]
-pub struct U32BeSlot(usize);
 
 /// Single-pass binary writer backed by [`BytesMut`] with O(1) in-place length backpatching.
 #[derive(Debug)]
@@ -37,11 +25,6 @@ impl<'a> ByteWriter<'a> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
-    }
-
-    #[inline]
-    pub fn inner_mut(&mut self) -> &mut BytesMut {
-        self.buf
     }
 
     #[inline]
@@ -271,173 +254,106 @@ impl<'a> ByteWriter<'a> {
         }
     }
 
-    // --- O(1) Single-Pass Backpatching Slots ---
-
-    #[inline]
-    pub fn reserve_u8(&mut self) -> U8Slot {
-        let pos = self.buf.len();
-        self.buf.put_u8(0);
-        U8Slot(pos)
-    }
-
-    #[inline]
-    pub fn patch_u8(&mut self, slot: U8Slot, val: u8) {
-        self.buf[slot.0] = val;
-    }
-
-    #[inline]
-    pub fn finish_u8(&mut self, slot: U8Slot) -> WireCodecResult<usize> {
-        let payload_len = self.buf.len() - slot.0 - 1;
-        let len_u8 = u8::try_from(payload_len).map_err(|_| WireCodecError::LengthOverflow {
-            value: payload_len,
-            max: u8::MAX as usize,
-        })?;
-        self.buf[slot.0] = len_u8;
-        Ok(payload_len)
-    }
-
-    #[inline]
-    pub fn reserve_u16_be(&mut self) -> U16BeSlot {
-        let pos = self.buf.len();
-        self.buf.put_u16(0);
-        U16BeSlot(pos)
-    }
-
-    #[inline]
-    pub fn patch_u16_be(&mut self, slot: U16BeSlot, val: u16) {
-        self.buf[slot.0..slot.0 + 2].copy_from_slice(&val.to_be_bytes());
-    }
-
-    #[inline]
-    pub fn finish_u16_be(&mut self, slot: U16BeSlot) -> WireCodecResult<usize> {
-        let payload_len = self.buf.len() - slot.0 - 2;
-        let len_u16 = u16::try_from(payload_len).map_err(|_| WireCodecError::LengthOverflow {
-            value: payload_len,
-            max: u16::MAX as usize,
-        })?;
-        self.patch_u16_be(slot, len_u16);
-        Ok(payload_len)
-    }
-
-    #[inline]
-    pub fn reserve_u24_be(&mut self) -> U24BeSlot {
-        let pos = self.buf.len();
-        self.buf.put_slice(&[0, 0, 0]);
-        U24BeSlot(pos)
-    }
-
-    #[inline]
-    pub fn patch_u24_be(&mut self, slot: U24BeSlot, val: u32) -> WireCodecResult<()> {
-        if val > 0x00FF_FFFF {
-            return Err(WireCodecError::LengthOverflow {
-                value: val as usize,
-                max: 0x00FF_FFFF,
-            });
+    /// Append one record, rolling back on a payload or finalization error.
+    pub fn transaction<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut ByteWriter<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let start = self.buf.len();
+        let result = f(&mut ByteWriter::new(self.buf));
+        if result.is_err() {
+            self.buf.truncate(start);
         }
-        self.buf[slot.0..slot.0 + 3].copy_from_slice(&[
-            ((val >> 16) & 0xFF) as u8,
-            ((val >> 8) & 0xFF) as u8,
-            (val & 0xFF) as u8,
-        ]);
+        result
+    }
+
+    fn try_with_length<E: From<WireCodecError>>(
+        &mut self,
+        width: usize,
+        excluded: usize,
+        f: impl FnOnce(&mut ByteWriter<'_>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.transaction(|writer| {
+            let slot = writer.len();
+            writer.buf.put_bytes(0, width);
+            f(writer)?;
+            let length = (writer.len() - slot - width).checked_sub(excluded).ok_or(
+                WireCodecError::InvalidData("incomplete length-prefixed header"),
+            )?;
+            let max = u32::MAX as usize >> (32 - width * 8);
+            if length > max {
+                return Err(WireCodecError::LengthOverflow { value: length, max }.into());
+            }
+            writer.buf[slot..slot + width]
+                .copy_from_slice(&(length as u32).to_be_bytes()[4 - width..]);
+            Ok(length)
+        })
+    }
+
+    /// Exclude the fixed header between the length and its payload from the byte count.
+    pub fn try_with_u24_be_len_excluding<E: From<WireCodecError>>(
+        &mut self,
+        header_len: usize,
+        f: impl FnOnce(&mut ByteWriter<'_>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.try_with_length(3, header_len, f)
+    }
+
+    pub fn with_u16_be_len(
+        &mut self,
+        f: impl FnOnce(&mut ByteWriter<'_>),
+    ) -> WireCodecResult<usize> {
+        self.try_with_u16_be_len(|writer| {
+            f(writer);
+            Ok(())
+        })
+    }
+
+    pub fn try_with_u16_be_len<E: From<WireCodecError>>(
+        &mut self,
+        f: impl FnOnce(&mut ByteWriter<'_>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.try_with_length(2, 0, f)
+    }
+
+    pub fn with_u24_be_len(
+        &mut self,
+        f: impl FnOnce(&mut ByteWriter<'_>),
+    ) -> WireCodecResult<usize> {
+        self.try_with_u24_be_len(|writer| {
+            f(writer);
+            Ok(())
+        })
+    }
+
+    pub fn try_with_u24_be_len<E: From<WireCodecError>>(
+        &mut self,
+        f: impl FnOnce(&mut ByteWriter<'_>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.try_with_length(3, 0, f)
+    }
+
+    pub fn with_u32_be_len(
+        &mut self,
+        f: impl FnOnce(&mut ByteWriter<'_>),
+    ) -> WireCodecResult<usize> {
+        self.try_with_u32_be_len(|writer| {
+            f(writer);
+            Ok(())
+        })
+    }
+
+    pub fn try_with_u32_be_len<E: From<WireCodecError>>(
+        &mut self,
+        f: impl FnOnce(&mut ByteWriter<'_>) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        self.try_with_length(4, 0, f)
+    }
+}
+
+impl std::fmt::Write for ByteWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.write_slice(s.as_bytes());
         Ok(())
-    }
-
-    #[inline]
-    pub fn finish_u24_be(&mut self, slot: U24BeSlot) -> WireCodecResult<usize> {
-        let payload_len = self.buf.len() - slot.0 - 3;
-        if payload_len > 0x00FF_FFFF {
-            return Err(WireCodecError::LengthOverflow {
-                value: payload_len,
-                max: 0x00FF_FFFF,
-            });
-        }
-        self.patch_u24_be(slot, payload_len as u32)?;
-        Ok(payload_len)
-    }
-
-    #[inline]
-    pub fn reserve_u32_be(&mut self) -> U32BeSlot {
-        let pos = self.buf.len();
-        self.buf.put_u32(0);
-        U32BeSlot(pos)
-    }
-
-    #[inline]
-    pub fn patch_u32_be(&mut self, slot: U32BeSlot, val: u32) {
-        self.buf[slot.0..slot.0 + 4].copy_from_slice(&val.to_be_bytes());
-    }
-
-    #[inline]
-    pub fn finish_u32_be(&mut self, slot: U32BeSlot) -> WireCodecResult<usize> {
-        let payload_len = self.buf.len() - slot.0 - 4;
-        let len_u32 = u32::try_from(payload_len).map_err(|_| WireCodecError::LengthOverflow {
-            value: payload_len,
-            max: u32::MAX as usize,
-        })?;
-        self.patch_u32_be(slot, len_u32);
-        Ok(payload_len)
-    }
-
-    /// Encode an infallible nested body prefixed by its 16-bit big-endian byte length in one pass.
-    pub fn with_u16_be_len<F>(&mut self, f: F) -> WireCodecResult<usize>
-    where
-        F: FnOnce(&mut Self),
-    {
-        let slot = self.reserve_u16_be();
-        f(self);
-        self.finish_u16_be(slot)
-    }
-
-    /// Encode a fallible nested body prefixed by its 16-bit big-endian byte length in one pass.
-    pub fn try_with_u16_be_len<E, F>(&mut self, f: F) -> Result<usize, E>
-    where
-        E: From<WireCodecError>,
-        F: FnOnce(&mut Self) -> Result<(), E>,
-    {
-        let slot = self.reserve_u16_be();
-        f(self)?;
-        Ok(self.finish_u16_be(slot)?)
-    }
-
-    /// Encode an infallible nested body prefixed by its 24-bit big-endian byte length in one pass.
-    pub fn with_u24_be_len<F>(&mut self, f: F) -> WireCodecResult<usize>
-    where
-        F: FnOnce(&mut Self),
-    {
-        let slot = self.reserve_u24_be();
-        f(self);
-        self.finish_u24_be(slot)
-    }
-
-    /// Encode a fallible nested body prefixed by its 24-bit big-endian byte length in one pass.
-    pub fn try_with_u24_be_len<E, F>(&mut self, f: F) -> Result<usize, E>
-    where
-        E: From<WireCodecError>,
-        F: FnOnce(&mut Self) -> Result<(), E>,
-    {
-        let slot = self.reserve_u24_be();
-        f(self)?;
-        Ok(self.finish_u24_be(slot)?)
-    }
-
-    /// Encode an infallible nested body prefixed by its 32-bit big-endian byte length in one pass.
-    pub fn with_u32_be_len<F>(&mut self, f: F) -> WireCodecResult<usize>
-    where
-        F: FnOnce(&mut Self),
-    {
-        let slot = self.reserve_u32_be();
-        f(self);
-        self.finish_u32_be(slot)
-    }
-
-    /// Encode a fallible nested body prefixed by its 32-bit big-endian byte length in one pass.
-    pub fn try_with_u32_be_len<E, F>(&mut self, f: F) -> Result<usize, E>
-    where
-        E: From<WireCodecError>,
-        F: FnOnce(&mut Self) -> Result<(), E>,
-    {
-        let slot = self.reserve_u32_be();
-        f(self)?;
-        Ok(self.finish_u32_be(slot)?)
     }
 }

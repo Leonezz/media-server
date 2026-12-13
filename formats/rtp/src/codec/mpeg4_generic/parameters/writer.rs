@@ -6,7 +6,10 @@ impl From<&RtpMpeg4Fmtp> for String {
         let mut params = Vec::new();
 
         params.push(format!("profile-level-id={}", value.profile_level_id));
-        params.push(format!("config={}", String::from_utf8_lossy(&value.config)));
+        params.push(format!(
+            "config={}",
+            utils::bytes::bytes_to_hex(&value.config)
+        ));
         params.push(format!("mode={}", <&str>::from(&value.mode)));
 
         if let Some(object_type) = value.object_type {
@@ -67,4 +70,15 @@ impl fmt::Display for RtpMpeg4Fmtp {
         let str: String = self.into();
         write!(f, "{str}")
     }
+}
+
+#[test]
+fn config_round_trip_keeps_binary_octets() {
+    let params = RtpMpeg4Fmtp {
+        config: vec![0x12, 0x10, 0xff].into(),
+        ..Default::default()
+    };
+    let text = params.to_string();
+    assert!(text.to_ascii_lowercase().contains("config=1210ff"));
+    assert_eq!(text.parse::<RtpMpeg4Fmtp>().unwrap().config, params.config);
 }

@@ -30,7 +30,6 @@ mod tests {
         let node = TurnAllocationNode::new(
             "local(127.0.0.1:3478) <--UDP--> remote(127.0.0.1:50000)".to_owned(),
             "127.0.0.1:49152".to_owned(),
-            "alice".to_owned(),
             expiry,
         );
         node.client_to_peer_send_bytes.add_at(1500, now);
@@ -53,7 +52,6 @@ mod tests {
         node.sync_sub_tables(&perms, &chans);
 
         let snap = node.inspect(now + Duration::from_secs(1));
-        assert_eq!(snap.username, "alice");
         assert!(snap.lifetime_remaining_s > 590.0 && snap.lifetime_remaining_s <= 600.0);
         assert_eq!(snap.client_to_peer_total_bytes, 4000);
         assert_eq!(snap.peer_to_client_total_bytes, 3000);

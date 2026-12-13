@@ -43,7 +43,7 @@ impl WireInspect for VideoTagHeader {
         let (avc_packet_type, composition_time) =
             if codec_id == CodecID::AVC || codec_id == CodecID::HEVC || codec_id == CodecID::AV1 {
                 let pt = c.try_map_u8(lf.avc_packet_type, AVCPacketType::try_from)?;
-                let time = c.u24_be(lf.composition_time)?;
+                let time = c.i24_be(lf.composition_time)?;
                 (Some(pt), Some(time))
             } else {
                 (None, None)

@@ -22,7 +22,7 @@ use crate::{
 
 use super::{FLVTagBody, FLVTagBodyWithFilter, Filter};
 
-fn inspect_script_data<C: ByteCursor>(cursor: &mut C) -> AmfResult<Vec<Value>> {
+fn decode_script_data<C: ByteCursor>(cursor: &mut C) -> AmfResult<Vec<Value>> {
     let f = &FLVTagBodyWithFilter::F;
     let mut ctx = Amf0DecodeContext::default();
     let mut values = Vec::new();
@@ -30,10 +30,17 @@ fn inspect_script_data<C: ByteCursor>(cursor: &mut C) -> AmfResult<Vec<Value>> {
         let value = cursor.scope_indexed(f.value, values.len() as u32, |c| {
             Value::decode_wire_with(c, &mut ctx)
         });
-        if value.is_err() && cursor.has_remaining() {
-            cursor.remaining_bytes(f.unparsed);
+        // Script metadata is optional. Both playback and inspection retain
+        // the complete AMF prefix and consume the rest of the bounded tag.
+        match value {
+            Ok(value) => values.push(value),
+            Err(_) => {
+                if cursor.has_remaining() {
+                    cursor.remaining_bytes(f.unparsed);
+                }
+                break;
+            }
         }
-        values.push(value?);
     }
     Ok(values)
 }
@@ -117,14 +124,7 @@ impl WireInspectWith<&FLVTagHeader> for FLVTagBodyWithFilter {
                     })
                 }
                 FLVTagType::Script => {
-                    let value = if C::TRACING {
-                        // Stay in the bounded tag cursor: spans include the header and any filter.
-                        sub.scope(f.script_data, inspect_script_data)?
-                    } else {
-                        // Playback accepts a valid prefix even when trailing metadata is malformed.
-                        let mut r = ByteReader::new(sub.remaining_bytes(f.payload));
-                        Value::read_all(&mut r)?
-                    };
+                    let value = sub.scope(f.script_data, decode_script_data)?;
                     Ok(FLVTagBodyWithFilter {
                         filter,
                         body: FLVTagBody::Script { value },
@@ -213,10 +213,8 @@ mod tests {
             panic!()
         };
         assert_eq!(value[1], value[2]);
-        let FLVTagBody::Script { value: plain } = FLVTag::decode_from_bytes(tag)
-            .unwrap()
-            .body_with_filter
-            .body
+        let FLVTagBody::Script { value: plain } =
+            FLVTag::decode_exact(tag).unwrap().body_with_filter.body
         else {
             panic!()
         };
@@ -227,24 +225,27 @@ mod tests {
     fn script_errors_keep_inspection_prefix_and_tolerant_playback() {
         let tag = script_tag(b"\x02\0\x01x\x03\0\x01n\0\x40\x01");
         let report = FLVTag::inspect_bytes(tag.clone());
-        assert!(report.parsed.is_err());
+        let FLVTagBody::Script { value: inspected } = report.parsed.unwrap().body_with_filter.body
+        else {
+            panic!()
+        };
+        assert_eq!(inspected, vec![Value::String("x".to_owned())]);
         let number = report
             .tree
             .find_by_path("value[1].property[0].number")
             .unwrap();
         assert_eq!(number.status, NodeStatus::Truncated);
         assert_eq!(number.span.byte_range(), tag.len() - 2..tag.len());
-        let FLVTagBody::Script { value } = FLVTag::decode_from_bytes(tag)
-            .unwrap()
-            .body_with_filter
-            .body
+        let FLVTagBody::Script { value } = FLVTag::decode_exact(tag).unwrap().body_with_filter.body
         else {
             panic!()
         };
         assert_eq!(value, vec![Value::String("x".to_owned())]);
 
         let unknown = FLVTag::inspect_bytes(script_tag(b"\xfftail"));
-        assert!(unknown.parsed.is_err());
+        assert!(
+            matches!(unknown.parsed.unwrap().body_with_filter.body, FLVTagBody::Script { value } if value.is_empty())
+        );
         assert_eq!(
             unknown
                 .tree

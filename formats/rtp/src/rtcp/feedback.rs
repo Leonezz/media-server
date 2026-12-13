@@ -42,11 +42,10 @@ impl FeedbackFormat {
         }
     }
 
-    // Fixed-width feedback preserves the original version and padding flags.
+    // Padding belongs to the encoded body, not to the source packet.
     fn update(self, original: RtcpCommonHeader, raw_len: usize) -> RtcpCommonHeader {
         RtcpCommonHeader {
             version: original.version,
-            padding: original.padding,
             ..self.header(raw_len)
         }
     }
@@ -96,6 +95,14 @@ pub enum RtcpFeedbackPacket {
 }
 
 impl RtcpFeedbackPacket {
+    pub(super) fn validate(&self) -> Result<(), RtpError> {
+        match self {
+            Self::Remb(packet) => packet.ssrc_count().map(|_| ()),
+            Self::Twcc(packet) => packet.checked_status_count().map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
     pub fn sender_ssrc(&self) -> u32 {
         match self {
             Self::Nack(p) => p.sender_ssrc,
@@ -221,7 +228,10 @@ impl WireEncode for RtcpFeedbackPacket {
                 fci,
             } => {
                 let raw = self.raw_encoded_len();
-                write_prefix(writer, *header, *sender_ssrc, *media_ssrc)?;
+                let mut header = *header;
+                header.length = RtcpCommonHeader::checked_length(raw)?;
+                header.padding = rtp_need_padding(raw);
+                write_prefix(writer, header, *sender_ssrc, *media_ssrc)?;
                 writer.write_slice(fci);
                 rtp_write_padding(writer, raw);
                 Ok(())

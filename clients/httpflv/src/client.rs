@@ -16,7 +16,7 @@ use client_utils::{
         DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
         HttpMethod, HttpResponseHead,
     },
-    sink::{ClientControl, MediaSink},
+    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink},
     tap::{NoopTap, WireTap},
 };
 use flv_formats::header::FLVHeader;
@@ -31,6 +31,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct HttpFlvClientConfig {
+    pub session: client_utils::sink::SessionOptions,
     pub http: HttpClientConfig,
     pub read_idle_timeout: Duration,
     pub extra_headers: Vec<(String, String)>,
@@ -50,6 +51,7 @@ impl fmt::Debug for HttpFlvClientConfig {
 impl Default for HttpFlvClientConfig {
     fn default() -> Self {
         Self {
+            session: Default::default(),
             http: HttpClientConfig::default(),
             read_idle_timeout: Duration::from_secs(15),
             extra_headers: Vec::new(),
@@ -116,7 +118,7 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
     }
 
     /// Pull an HTTP/HTTPS-FLV live stream into `sink` without a control channel.
-    pub async fn pull_into_sink<S: MediaSink>(
+    pub async fn pull_into_sink<S: FrameSink>(
         self,
         url: &Url,
         sink: &mut S,
@@ -126,7 +128,7 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
 
     /// Pull an HTTP/HTTPS-FLV live stream into `sink`, driving HTTP body I/O, Sans-I/O FLV tag
     /// demuxing, [`WireTap`] emission, and optional [`ClientControl`] commands in a single loop.
-    pub async fn pull<S: MediaSink>(
+    pub async fn pull<S: FrameSink>(
         self,
         url: &Url,
         sink: &mut S,
@@ -138,13 +140,17 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
 
         let http_client = HttpClient::<B>::new(self.config.http.clone(), url)?;
         let mut shared_tap = Arc::new(Mutex::new(self.tap));
-        let (final_url, response_head, mut conn) = http_client
-            .execute_with_tap(
-                url,
-                HttpMethod::Get,
-                headers,
-                Bytes::new(),
-                shared_tap.clone(),
+        let session = &self.config.session;
+        let (final_url, response_head, mut conn) = session
+            .setup(
+                &mut control_rx,
+                http_client.execute_with_tap(
+                    url,
+                    HttpMethod::Get,
+                    headers,
+                    Bytes::new(),
+                    shared_tap.clone(),
+                ),
             )
             .await?;
 
@@ -158,35 +164,51 @@ impl<B: HttpClientBackend, T: WireTap> HttpFlvClient<B, T> {
         let mut batch = Vec::with_capacity(8);
         let idle_timeout = self.config.read_idle_timeout;
 
-        loop {
-            tokio::select! {
-                biased;
-                maybe_ctrl = recv_control(&mut control_rx) => {
-                    match maybe_ctrl {
-                        Some(ClientControl::Stop) => {
-                            tracing::debug!(target: "httpflv_client", "stopping HTTP-FLV pull on ClientControl::Stop");
-                            break;
-                        }
-                        Some(_) => {
-                            tracing::debug!(target: "httpflv_client", "ignoring unsupported ClientControl on unidirectional HTTP-FLV stream");
-                        }
-                        None => {}
+        let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
+        'body: loop {
+            // Keep one body read alive across media wakeups. Its idle deadline
+            // must never restart merely because the consumer made progress.
+            let read = timeout(idle_timeout, conn.next_body_chunk());
+            tokio::pin!(read);
+            let chunk = loop {
+                tokio::select! {
+                    _=session.cancellation.cancelled()=>break 'body,
+                    command=recv_control(&mut control_rx)=>{
+                        if command==Some(ClientControl::Stop){break 'body}
+                    }
+                    result=delivery.progress()=>{
+                        if result?==DeliveryProgress::ConsumerClosed{break 'body}
+                    }
+                    result=&mut read=>break result.map_err(|_| HttpFlvClientError::ReadIdleTimeout(idle_timeout))??,
+                }
+            };
+            let Some(chunk) = chunk else {
+                demux.finish_eof()?;
+                let drain = delivery.drain(false);
+                tokio::pin!(drain);
+                loop {
+                    tokio::select! {
+                        _=session.cancellation.cancelled()=>break 'body,
+                        command=recv_control(&mut control_rx)=>if command==Some(ClientControl::Stop){break 'body},
+                        result=&mut drain=>{result?;break 'body}
                     }
                 }
-                chunk_res = timeout(idle_timeout, conn.next_body_chunk()) => {
-                    let maybe_chunk = chunk_res
-                        .map_err(|_| HttpFlvClientError::ReadIdleTimeout(idle_timeout))??;
-                    let Some(chunk) = maybe_chunk else {
-                        demux.finish_eof()?;
-                        break;
-                    };
-
-                    batch.clear();
-                    demux.push_bytes(&chunk, Instant::now(), &mut shared_tap, &mut batch)?;
-                    for item in batch.drain(..) {
-                        sink.send_frame(item).await?;
+            };
+            batch.clear();
+            let awaiting_header = demux.flv_header().is_none();
+            demux.push_bytes(&chunk, Instant::now(), &mut shared_tap, &mut batch)?;
+            if awaiting_header && demux.flv_header().is_some_and(|h| h.has_video()) {
+                delivery.set_video_track(true);
+            }
+            for item in batch.drain(..) {
+                while !delivery.can_accept(&item) {
+                    tokio::select! {
+                        _=session.cancellation.cancelled()=>break 'body,
+                        command=recv_control(&mut control_rx)=>if command==Some(ClientControl::Stop){break 'body},
+                        result=delivery.progress()=>if result?==DeliveryProgress::ConsumerClosed{break 'body},
                     }
                 }
+                delivery.offer(item)?;
             }
         }
 

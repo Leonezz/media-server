@@ -1,9 +1,8 @@
 use std::marker::PhantomData;
 
-use tokio_util::{
-    bytes::{Buf, Bytes, BytesMut},
-    codec::{Decoder, Encoder},
-};
+use bytes::{Buf, Bytes, BytesMut};
+#[cfg(feature = "framed")]
+use tokio_util::codec::{Decoder, Encoder};
 
 use crate::{
     bit_reader::BitRead, bit_writer::BitWrite, byte_reader::ByteReader, byte_writer::ByteWriter,
@@ -19,14 +18,23 @@ pub trait WireDecode: Sized {
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error>;
 
-    #[inline]
-    fn decode_from_bytes(bytes: Bytes) -> Result<Self, Self::Error> {
-        Self::decode(&mut ByteReader::from_bytes(bytes))
+    /// Consume one value and return the unconsumed suffix.
+    fn decode_prefix<B: Buf + Clone>(input: B) -> Result<(Self, B), Self::Error> {
+        let mut reader = ByteReader::new(input);
+        let value = Self::decode(&mut reader)?;
+        Ok((value, reader.into_inner()))
     }
 
-    #[inline]
-    fn decode_from_slice(slice: &[u8]) -> Result<Self, Self::Error> {
-        Self::decode(&mut ByteReader::from_slice(slice))
+    /// Decode exactly one value within an established record boundary.
+    fn decode_exact<B: Buf + Clone>(input: B) -> Result<Self, Self::Error>
+    where
+        Self::Error: From<WireCodecError>,
+    {
+        let (value, suffix) = Self::decode_prefix(input)?;
+        if suffix.has_remaining() {
+            return Err(WireCodecError::TrailingBytes(suffix.remaining()).into());
+        }
+        Ok(value)
     }
 }
 
@@ -39,14 +47,23 @@ pub trait WireDecodeWith<Ctx>: Sized {
         ctx: Ctx,
     ) -> Result<Self, Self::Error>;
 
-    #[inline]
-    fn decode_with_from_bytes(bytes: Bytes, ctx: Ctx) -> Result<Self, Self::Error> {
-        Self::decode_with(&mut ByteReader::from_bytes(bytes), ctx)
+    /// Consume one value and return the unconsumed suffix.
+    fn decode_with_prefix<B: Buf + Clone>(input: B, ctx: Ctx) -> Result<(Self, B), Self::Error> {
+        let mut reader = ByteReader::new(input);
+        let value = Self::decode_with(&mut reader, ctx)?;
+        Ok((value, reader.into_inner()))
     }
 
-    #[inline]
-    fn decode_with_from_slice(slice: &[u8], ctx: Ctx) -> Result<Self, Self::Error> {
-        Self::decode_with(&mut ByteReader::from_slice(slice), ctx)
+    /// Decode exactly one value within an established record boundary.
+    fn decode_with_exact<B: Buf + Clone>(input: B, ctx: Ctx) -> Result<Self, Self::Error>
+    where
+        Self::Error: From<WireCodecError>,
+    {
+        let (value, suffix) = Self::decode_with_prefix(input, ctx)?;
+        if suffix.has_remaining() {
+            return Err(WireCodecError::TrailingBytes(suffix.remaining()).into());
+        }
+        Ok(value)
     }
 }
 
@@ -63,7 +80,8 @@ pub trait WireEncode {
     }
 
     fn encode_to_bytes(&self) -> Result<Bytes, Self::Error> {
-        let mut buf = BytesMut::with_capacity(self.encoded_size_hint());
+        let mut buf =
+            BytesMut::with_capacity(self.encoded_size_hint().min(DEFAULT_MAX_WIRE_FRAME_LEN));
         self.encode(&mut ByteWriter::new(&mut buf))?;
         Ok(buf.freeze())
     }
@@ -85,7 +103,10 @@ pub trait WireEncodeWith<Ctx> {
     }
 
     fn encode_with_to_bytes(&self, ctx: Ctx) -> Result<Bytes, Self::Error> {
-        let mut buf = BytesMut::with_capacity(self.encoded_size_hint_with(&ctx));
+        let mut buf = BytesMut::with_capacity(
+            self.encoded_size_hint_with(&ctx)
+                .min(DEFAULT_MAX_WIRE_FRAME_LEN),
+        );
         self.encode_with(&mut ByteWriter::new(&mut buf), ctx)?;
         Ok(buf.freeze())
     }
@@ -145,6 +166,7 @@ impl<T> FramedWireCodec<T> {
     }
 }
 
+#[cfg(feature = "framed")]
 impl<T> Decoder for FramedWireCodec<T>
 where
     T: WireFrame,
@@ -158,6 +180,13 @@ where
             return Ok(None);
         }
         let Some(frame_len) = T::peek_frame_len(&src[..])? else {
+            if src.len() >= self.max_frame_len {
+                return Err(WireCodecError::LengthOverflow {
+                    value: src.len(),
+                    max: self.max_frame_len,
+                }
+                .into());
+            }
             return Ok(None);
         };
         if frame_len == 0 || frame_len > self.max_frame_len {
@@ -172,39 +201,46 @@ where
             return Ok(None);
         }
         let frame_bytes = src.split_to(frame_len).freeze();
-        T::decode_from_bytes(frame_bytes).map(Some)
+        T::decode_exact(frame_bytes).map(Some)
     }
 }
 
+#[cfg(feature = "framed")]
 impl<T> Encoder<T> for FramedWireCodec<T>
 where
     T: WireEncode,
-    T::Error: From<std::io::Error>,
+    T::Error: From<std::io::Error> + From<WireCodecError>,
 {
     type Error = T::Error;
 
     fn encode(&mut self, item: T, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        let hint = item.encoded_size_hint();
-        if hint > 0 {
-            dst.reserve(hint);
-        }
-        item.encode(&mut ByteWriter::new(dst))
+        self.encode(&item, dst)
     }
 }
 
+#[cfg(feature = "framed")]
 impl<'a, T> Encoder<&'a T> for FramedWireCodec<T>
 where
     T: WireEncode,
-    T::Error: From<std::io::Error>,
+    T::Error: From<std::io::Error> + From<WireCodecError>,
 {
     type Error = T::Error;
 
     fn encode(&mut self, item: &'a T, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        let hint = item.encoded_size_hint();
-        if hint > 0 {
-            dst.reserve(hint);
-        }
-        item.encode(&mut ByteWriter::new(dst))
+        dst.reserve(item.encoded_size_hint().min(self.max_frame_len));
+        ByteWriter::new(dst).transaction(|writer| {
+            let start = writer.len();
+            item.encode(writer)?;
+            let value = writer.len() - start;
+            if value == 0 || value > self.max_frame_len {
+                return Err(WireCodecError::LengthOverflow {
+                    value,
+                    max: self.max_frame_len,
+                }
+                .into());
+            }
+            Ok(())
+        })
     }
 }
 

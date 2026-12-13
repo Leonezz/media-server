@@ -5,24 +5,26 @@ use crate::{
     header::RtpHeader,
 };
 use codec_h264::nalu::NalUnit;
-use std::collections::HashMap;
 use tokio_util::bytes::{BufMut, BytesMut};
 use utils::traits::buffer::GenericFragmentComposer;
 use wire_codec::WireDecode;
 
 pub struct FragmentItem {
     fragment: BytesMut,
+    timestamp: u32,
+    ssrc: u32,
+    next_seq: u16,
     don: Option<u16>,
 }
 pub struct RtpH264FragmentsBuffer {
-    nal_fragments: HashMap<u32, FragmentItem>,
+    current: Option<FragmentItem>,
     fragment_buffer_capacity: usize,
 }
 
 impl RtpH264FragmentsBuffer {
     pub fn new(capacity: usize) -> Self {
         Self {
-            nal_fragments: HashMap::new(),
+            current: None,
             fragment_buffer_capacity: capacity,
         }
     }
@@ -49,87 +51,54 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
                 packet.payload,
             ),
         };
-        if fu_header.start_bit {
-            // first fragment
-            if let Some(fragmentation_buffer) =
-                self.nal_fragments.get_mut(&item.rtp_header.timestamp)
-            {
-                // already has a fragment with the same timestamp, might be a duplicate
-                fragmentation_buffer.fragment = BytesMut::new();
-                tracing::warn!(
-                    "got a FU start packet while fragment buffer is not None, dropping previous buffer, length: {}, don: {:?}, fu_header: {:?}",
-                    fragmentation_buffer.fragment.len(),
-                    fragmentation_buffer.don,
-                    fu_header,
-                );
-
-                fragmentation_buffer
-                    .fragment
-                    .put_u8((indicator.nal_ref_idc << 5) | (fu_header.nalu_type)); // F and NRI from indicator, and NaluType from fu_header
-                fragmentation_buffer.fragment.extend_from_slice(&payload);
-                fragmentation_buffer.don = don;
-            } else {
-                // happy path, insert new fragment item
-                let mut buffer = BytesMut::new();
-                buffer.put_u8((indicator.nal_ref_idc << 5) | (fu_header.nalu_type)); // F and NRI from indicator, and NaluType from fu_header
-                buffer.extend_from_slice(&payload);
-                let fragment = FragmentItem {
-                    fragment: buffer,
-                    don,
-                };
-                self.nal_fragments
-                    .insert(item.rtp_header.timestamp, fragment);
-            }
-        } else if let Some(fragmentation_buffer) =
-            self.nal_fragments.get_mut(&item.rtp_header.timestamp)
-        {
-            // happy path, not first fragment, and already have fragment with the same timestamp
-            if fragmentation_buffer.fragment.len() >= self.fragment_buffer_capacity
-                && !fu_header.end_bit
-            {
-                // not going to end, but exceeds the fragment buffer
-                let dropped_length = fragmentation_buffer.fragment.len() + payload.len();
-                let dropped_don = fragmentation_buffer.don;
-                self.nal_fragments.remove(&item.rtp_header.timestamp);
-                return Err(RtpH264Error::SequenceFUPacketsFailed(format!(
-                    "fragment buffer exceeds capacity: {}, dropping all data, buffer length: {}, don: {:?}, fu_header: {:?}",
-                    self.fragment_buffer_capacity, dropped_length, dropped_don, fu_header
-                )));
-            } else {
-                // happy path, just extend fragmentation
-                fragmentation_buffer.fragment.extend_from_slice(&payload);
-                if don.is_some() {
-                    fragmentation_buffer.don = don;
-                }
+        // RFC 6184 requires consecutive FU packets. Multiple unfinished timestamps
+        // cannot be valid and must not retain a map of stale allocations.
+        let header = item.rtp_header;
+        let nal_header = (indicator.nal_ref_idc << 5) | fu_header.nalu_type;
+        let previous = self.current.take();
+        let mut state = if fu_header.start_bit {
+            let mut fragment = BytesMut::new();
+            fragment.put_u8(nal_header);
+            FragmentItem {
+                fragment,
+                don,
+                timestamp: header.timestamp,
+                ssrc: header.ssrc,
+                next_seq: header.sequence_number,
             }
         } else {
-            // not the first fragment coming, but the first one might be missing
-            return Err(RtpH264Error::SequenceFUPacketsFailed(format!(
-                "got a FU packet without start bit, but fragment buffer is None, rtp_header: {:?}, fu_header: {:?}",
-                item.rtp_header, fu_header
+            previous
+                .filter(|old| {
+                    old.timestamp == header.timestamp
+                        && old.ssrc == header.ssrc
+                        && old.next_seq == header.sequence_number
+                        && old.fragment[0] == nal_header
+                })
+                .ok_or_else(|| {
+                    RtpH264Error::SequenceFUPacketsFailed(
+                        "missing or discontinuous H.264 FU".into(),
+                    )
+                })?
+        };
+        if state.fragment.len().saturating_add(payload.len()) > self.fragment_buffer_capacity {
+            return Err(RtpH264Error::SequenceFUPacketsFailed(
+                "H.264 FU exceeds reassembly capacity".into(),
+            ));
+        }
+        state.fragment.extend_from_slice(&payload);
+        state.next_seq = header.sequence_number.wrapping_add(1);
+        if fu_header.end_bit {
+            let nalu = NalUnit::decode_exact(state.fragment.freeze())?;
+            return Ok(Some(RtpH264BufferItem::new(
+                vec![nalu],
+                header,
+                state.don,
+                None,
+                None,
+                None,
             )));
         }
-
-        if fu_header.end_bit {
-            // fragment of this timestamp should be complete
-            if let Some(fragmentation_buffer) =
-                self.nal_fragments.remove(&item.rtp_header.timestamp)
-            {
-                // happy path, gather fragmentation and try to parse as nalu
-                let nalu = NalUnit::decode_from_bytes(fragmentation_buffer.fragment.freeze())?;
-                let don = fragmentation_buffer.don;
-                let item =
-                    RtpH264BufferItem::new(vec![nalu], item.rtp_header, don, None, None, None);
-
-                return Ok(Some(item));
-            } else {
-                // end-bit, but no previously cached fragments
-                return Err(RtpH264Error::SequenceFUPacketsFailed(format!(
-                    "got a FU packet with end bit, but fragment buffer is None, rtp_header: {:?}, fu_header: {:?}",
-                    item.rtp_header, fu_header
-                )));
-            }
-        }
+        self.current = Some(state);
         Ok(None)
     }
 }

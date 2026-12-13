@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [features]
+test-support = []
 default = ["hyper-client", "media-sink"]
 media-sink = ["dep:media-core"]
 hyper-client = [
@@ -42,5 +43,6 @@ url = { workspace = true }
 media-core = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 p256 = { workspace = true }
 rcgen = { workspace = true }

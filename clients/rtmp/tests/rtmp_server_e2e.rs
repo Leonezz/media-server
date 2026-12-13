@@ -9,15 +9,10 @@
 //!    `RtmpChunk`, `FrameLineage`), `ClientControl::Stop`, and `NetStream.Play.StreamNotFound` rejection.
 //! 4. `rtmps://` TLS 1.3 publish & play over `RustlsClientStream`.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, num::NonZeroU32, sync::Arc, time::Duration};
 
 use client_utils::{
-    sink::{ClientControl, FuturesMpscMediaSink, SequencedMediaFrame},
+    sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
         MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
         TapTransportKind,
@@ -61,7 +56,7 @@ use rtmp_client::{
     errors::RtmpClientError,
     handshake::RtmpNegotiatedHandshakeMode,
 };
-use rtmp_server::{config::RtmpServerConfig, server::RtmpServer};
+use rtmp_server::{config::RtmpSessionConfig, server::RtmpServer};
 use stream_center::{gop::MediaFrame, metadata::StreamMetadata, stream_center::StreamCenter};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -86,17 +81,17 @@ impl TestRtmpEnv {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = RtmpServer::new(
-            RtmpServerConfig {
-                address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: addr.port(),
+            listener,
+            RtmpSessionConfig {
                 chunk_size: 4096,
                 write_timeout_ms: 10_000,
                 read_timeout_ms: 10_000,
             },
             sc_tx,
+            server_utils::auth::AdmissionService::local_development(),
         );
         tokio::spawn(async move {
-            let _ = srv.serve_with_listener(listener).await;
+            let _ = srv.run_until(Default::default()).await;
         });
 
         Self { addr }
@@ -161,24 +156,24 @@ fn is_live_enhanced_keyframe(frame: &MediaFrame) -> bool {
 }
 
 fn build_h264_aac_multichunk_sequence() -> Vec<MediaFrame> {
-    let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(&[
+    let sps_nalu = NalUnit::decode_exact(Bytes::from_static(&[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
         0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
     ]))
     .unwrap();
     let pps_nalu =
-        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+        NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let sps = Sps::try_from(&sps_nalu).unwrap();
     let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&sps, &pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
     let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
 
     // Build a 9,000-byte IDR NALU (> 2 * 4096 chunk_size -> spans 3 RTMP chunks!)
     let mut big_idr_bytes = vec![0x65u8; 9_000];
     big_idr_bytes[1] = 0x88;
     big_idr_bytes[2] = 0x84;
-    let big_idr = NalUnit::decode_from_bytes(Bytes::from(big_idr_bytes)).unwrap();
-    let pframe = NalUnit::decode_from_bytes(Bytes::from_static(&[0x41, 0x9A, 0x24, 0x6C])).unwrap();
+    let big_idr = NalUnit::decode_exact(Bytes::from(big_idr_bytes)).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(&[0x41, 0x9A, 0x24, 0x6C])).unwrap();
 
     vec![
         MediaFrame::Metadata {
@@ -423,7 +418,7 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
     // 1. Non-existent stream play rejection
     {
         let missing_url = format!("rtmp://{}/live/does_not_exist", env.addr);
-        let (mut sink, _rx) = FuturesMpscMediaSink::channel(4);
+        let (mut sink, _rx) = frame_channel(4);
         let err = RtmpClient::default()
             .pull_into_sink(&missing_url, &mut sink)
             .await
@@ -456,7 +451,7 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
 
         let trailing = prime_publication(&pub_tx, build_h264_aac_multichunk_sequence(), 5).await;
 
-        let (mut play_sink, mut play_rx) = FuturesMpscMediaSink::channel(32);
+        let (mut play_sink, mut play_rx) = frame_channel(32);
         let play_url = url.clone();
         let play_tap_clone = play_tap.clone();
         let play_handle = tokio::spawn(async move {
@@ -577,7 +572,7 @@ async fn test_rtmp_client_push_and_pull_multicodec_and_multichunk_wiretap_lineag
 
         let trailing = prime_publication(&pub_tx, build_enhanced_sequence(codec), 4).await;
 
-        let (mut play_sink, mut play_rx) = FuturesMpscMediaSink::channel(32);
+        let (mut play_sink, mut play_rx) = frame_channel(32);
         let play_url = url.clone();
         let play_handle = tokio::spawn(async move {
             RtmpClient::default()
@@ -768,7 +763,7 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
     let trailing =
         prime_publication(&pub_tx, build_enhanced_sequence(VideoCodecCommon::VP8), 4).await;
 
-    let (mut play_sink, mut play_rx) = FuturesMpscMediaSink::channel(16);
+    let (mut play_sink, mut play_rx) = frame_channel(16);
     let (play_ctrl_tx, mut play_ctrl_rx) = mpsc::channel(4);
     let play_url = rtmps_url.clone();
     let play_task = tokio::spawn(async move {
@@ -802,4 +797,45 @@ async fn test_rtmps_tls13_push_and_pull_with_client_control_stop() {
             ..
         })
     )));
+}
+
+#[path = "../../utils/tests/support/blocked.rs"]
+mod blocked;
+
+#[tokio::test]
+async fn stop_interrupts_a_blocked_rtmp_sink() {
+    let env = TestRtmpEnv::start().await;
+    let url = format!("rtmp://{}/live/blocked", env.addr);
+    let (tx, mut rx) = mpsc::channel(32);
+    let publish_url = url.clone();
+    let publisher = tokio::spawn(async move {
+        RtmpClient::default()
+            .push(&publish_url, &mut rx, None)
+            .await
+    });
+    let tail = prime_publication(&tx, build_enhanced_sequence(VideoCodecCommon::VP8), 4).await;
+    let (mut sink, started) = blocked::blocked_sink();
+    let (stop, mut commands) = mpsc::channel(1);
+    let player = tokio::spawn(async move {
+        RtmpClient::default()
+            .pull(&url, &mut sink, Some(&mut commands))
+            .await
+    });
+    send_batch(&tx, tail).await;
+    tokio::time::timeout(Duration::from_secs(4), started)
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(ClientControl::Stop).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), player)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(3), publisher)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

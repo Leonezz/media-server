@@ -172,14 +172,24 @@ export async function openWebRtcResource(
   pc: RTCPeerConnection,
   endpoint: string,
   prepareOffer: () => Promise<string>,
+  role: 'whep' | 'whip',
 ) {
   const initial = new URL(endpoint);
   let resource: URL | undefined;
+  let proof: string | null = null;
+  // Keep the proof private to these two validated URLs. It is not a target
+  // credential and must never be shared with the session inspector.
+  const control = (url: URL, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    if (proof) headers.set('Authorization', 'Bearer ' + proof);
+    return signalingRequest(url, { ...init, headers });
+  };
   const close = async () => {
     const url = resource;
     resource = undefined;
     pc.close();
-    if (url) await signalingRequest(url, { method: 'DELETE' }).catch(() => {});
+    if (url) await control(url, { method: 'DELETE' }).catch(() => {});
+    proof = null;
   };
 
   try {
@@ -197,12 +207,23 @@ export async function openWebRtcResource(
       throw new SignalingError('WebRTC 会话 ID 无效');
     }
     resource = candidate;
+    if (role === 'whep') {
+      const value = response.headers.get('WHEP-Resource-Token');
+      if (value !== null && !/^[A-Za-z0-9_-]{43}$/.test(value)) {
+        throw new SignalingError('WHEP 会话凭证无效');
+      }
+      proof = value;
+    }
     const layerUrl = layerLink(response.headers, base, initial.origin);
     const sdp = await response.text();
     await pc.setRemoteDescription({ type: 'answer', sdp });
     const transportCc = sdp.includes('transport-cc')
       || sdp.includes('draft-holmer-rmcat-transport-wide-cc-extensions-01');
-    return { sessionId, layerUrl, close, transportCc };
+    const requestLayer = async (init: RequestInit) => {
+      if (!resource || !layerUrl) throw new SignalingError('WHEP 会话不可切层');
+      return control(layerUrl, init);
+    };
+    return { sessionId, layerUrl: layerUrl && new URL(layerUrl.href), close, requestLayer, transportCc };
   } catch (error) {
     await close();
     // Browser SDP errors may quote an entire SDP line, including ICE credentials.

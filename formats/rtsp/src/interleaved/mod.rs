@@ -1,7 +1,6 @@
 use tokio_util::bytes::Bytes;
 use wire_codec::WireSchema;
 
-pub mod builder;
 pub mod framed;
 pub mod reader;
 pub mod writer;
@@ -22,12 +21,28 @@ pub(crate) const DOLLAR_SIGN: u8 = 0x24;
 #[wire_transient(length, unit = "bytes")]
 pub struct RtspInterleavedPacket {
     pub channel_id: u8,
-    pub payload: Bytes,
+    payload: Bytes,
 }
 
 impl RtspInterleavedPacket {
-    pub fn builder() -> builder::RtspInterleavedPacketBuilder {
-        builder::RtspInterleavedPacketBuilder::new()
+    pub fn try_new(channel_id: u8, payload: Bytes) -> crate::errors::RtspMessageResult<Self> {
+        if payload.len() > usize::from(u16::MAX) {
+            return Err(
+                crate::errors::RtspMessageError::InvalidInterleavedDataLength(payload.len()),
+            );
+        }
+        Ok(Self {
+            channel_id,
+            payload,
+        })
+    }
+
+    pub fn payload(&self) -> &Bytes {
+        &self.payload
+    }
+
+    pub fn into_payload(self) -> Bytes {
+        self.payload
     }
 
     #[inline]

@@ -65,6 +65,30 @@ impl Timeline {
         }
     }
 
+    /// History is optional. Evict whole dependent groups across all RIDs,
+    /// keeping decoder state and headers for as long as the budget permits.
+    pub(super) fn fit_cache(&mut self, account: &mut crate::delivery::Account) {
+        while account
+            .set(self.shared.retained_bytes() + self.layers.retained_bytes())
+            .is_err()
+        {
+            let oldest = std::iter::once(&mut self.shared)
+                .chain(self.layers.caches_mut())
+                .filter_map(|cache| Some((cache.oldest_dts()?, cache)))
+                .min_by_key(|(dts, _)| *dts);
+            if let Some((_, cache)) = oldest {
+                cache.evict_oldest();
+            } else {
+                // Even the cached headers do not fit. Never retain stale
+                // config or charge the producer for another source's backlog.
+                let evicted = std::iter::once(&mut self.shared)
+                    .chain(self.layers.caches_mut())
+                    .any(GopQueue::evict_header);
+                debug_assert!(evicted, "a nonempty cache must own a header or GOP");
+            }
+        }
+    }
+
     pub(super) fn changes_decoder(&self, frame: &MediaFrame) -> bool {
         match frame.video_layer() {
             Some(rid) => self
@@ -148,13 +172,54 @@ impl Timeline {
             audio_channels: Some(format.channels.count()),
             ..Default::default()
         };
-        let frame = self.shared.metadata_frame.insert(MediaFrame::Metadata {
+        self.shared.append_frame(MediaFrame::Metadata {
             timestamp_nano: 0,
             metadata: Box::new(metadata),
         });
-        match frame {
+        match self.shared.metadata_frame.as_ref()? {
             MediaFrame::Metadata { metadata, .. } => Some(metadata),
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delivery::{MediaBudget, MediaPools};
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoFrameInfo, VideoFrameUnit},
+    };
+    use tokio_util::bytes::Bytes;
+
+    #[test]
+    fn delivery_and_cache_pressure_cannot_break_decoder_continuity() {
+        let frame = |kind| MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                kind,
+                MediaFrameTimestamp::with_timestamp_ms(0),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(b"frame"),
+            },
+        };
+        let key = frame(FrameType::KeyFrame);
+        let bytes = key.retained_bytes();
+        let pools = MediaPools::new(bytes);
+        let mut delivery = MediaBudget::new(pools.delivery).account();
+        delivery.set(bytes).unwrap();
+        let mut cache = MediaBudget::new(pools.cache).account();
+        let mut timeline = Timeline::new(Default::default());
+        let now = Instant::now();
+        assert!(timeline.record(&key, now).is_some());
+        timeline.fit_cache(&mut cache);
+        assert_eq!(timeline.shared.get_video_frame_cnt(), 1);
+        let delta = frame(FrameType::CodedFrames);
+        assert!(timeline.record(&delta, now).is_some());
+        timeline.fit_cache(&mut cache);
+        assert_eq!(timeline.shared.get_video_frame_cnt(), 0);
+        assert!(timeline.record(&delta, now).is_some());
     }
 }

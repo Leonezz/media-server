@@ -14,7 +14,7 @@ use std::{
 
 use observability::ObservabilityHub;
 use quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEvent, Transmit};
-use server_utils::auth::SharedAuthMiddleware;
+use server_utils::auth::AdmissionService;
 use stream_center::{
     control::StreamControl, errors::StreamCenterResult, gop::MediaFrame,
     stream_center::StreamCenterHandle,
@@ -29,11 +29,11 @@ use crate::{
 
 pub enum SessionInput {
     ConnectionEvent(Box<ConnectionEvent>),
-    Shutdown,
 }
 
 pub struct EndpointFeedback {
     pub handle: ConnectionHandle,
+    pub generation: tokio::task::Id,
     pub event: EndpointEvent,
 }
 
@@ -43,9 +43,11 @@ pub struct MoqSessionTask {
     udp_v6: Option<Arc<UdpSocket>>,
     driver: QuicMoqConnectionDriver,
     rx: mpsc::Receiver<SessionInput>,
-    ep_tx: mpsc::UnboundedSender<EndpointFeedback>,
+    control: mpsc::Receiver<ConnectionEvent>,
+    ep_tx: mpsc::Sender<EndpointFeedback>,
     obs_hub: ObservabilityHub,
     bindings: SessionBindings,
+    admissions: binding::Admissions,
 }
 
 impl MoqSessionTask {
@@ -59,9 +61,10 @@ impl MoqSessionTask {
         udp_v4: Option<Arc<UdpSocket>>,
         udp_v6: Option<Arc<UdpSocket>>,
         rx: mpsc::Receiver<SessionInput>,
-        ep_tx: mpsc::UnboundedSender<EndpointFeedback>,
+        control: mpsc::Receiver<ConnectionEvent>,
+        ep_tx: mpsc::Sender<EndpointFeedback>,
         center: StreamCenterHandle,
-        auth: SharedAuthMiddleware,
+        auth: AdmissionService,
         obs_hub: ObservabilityHub,
     ) -> Self {
         Self {
@@ -70,9 +73,11 @@ impl MoqSessionTask {
             udp_v6,
             driver: QuicMoqConnectionDriver::new(conn, wt_path_prefix, moqt_cfg),
             rx,
+            control,
             ep_tx,
             obs_hub,
             bindings: SessionBindings::new(peer_addr, center, auth),
+            admissions: binding::Admissions::default(),
         }
     }
 
@@ -91,6 +96,11 @@ impl MoqSessionTask {
         }
 
         loop {
+            let expiry = self.bindings.expires_at();
+            if expiry.is_some_and(|deadline| time::Instant::now() >= deadline) {
+                close_reason = "grant_expired";
+                break;
+            }
             let sleep_fut = async {
                 match next_deadline {
                     Some(dl) => time::sleep_until(time::Instant::from_std(dl)).await,
@@ -100,14 +110,28 @@ impl MoqSessionTask {
 
             let (ingest, egress) = self.bindings.receivers();
             tokio::select! {
-                biased;
-
+                _ = async { time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => {
+                    close_reason = "grant_expired";
+                    break;
+                }
+                event = self.control.recv() => {
+                    let Some(event) = event else {
+                        close_reason = "server_shutdown";
+                        break;
+                    };
+                    self.driver.handle_connection_event(event);
+                }
+                result = self.admissions.next() => {
+                    if let Some(moqt)=self.driver.moqt_mut(){
+                        self.admissions.complete(&mut self.bindings,moqt,result);
+                    }
+                }
                 maybe_in = self.rx.recv() => {
                     match maybe_in {
                         Some(SessionInput::ConnectionEvent(ev)) => {
                             self.driver.handle_connection_event(*ev);
                         }
-                        Some(SessionInput::Shutdown) | None => {
+                        None => {
                             close_reason = "server_shutdown";
                             break;
                         }
@@ -159,17 +183,20 @@ impl MoqSessionTask {
             }
         }
 
+        // Local lifecycle exits (grant expiry, publication end, server shutdown)
+        // must emit CONNECTION_CLOSE before dropping the endpoint's session.
+        let now = Instant::now();
+        self.driver.close(now, 0, close_reason);
+        self.flush_udp_transmits(now, &mut tx_buf).await;
         self.cleanup(close_reason).await;
     }
 
     /// Drive Sans-I/O engines, process high-level MOQT events, and transmit outgoing UDP datagrams.
     /// Returns `(terminated, next_timeout)`.
     async fn step_and_flush(&mut self, tx_buf: &mut Vec<u8>) -> (bool, Option<Instant>) {
-        let mut last_deadline;
-        loop {
+        for _ in 0..16 {
             let now = Instant::now();
             let poll = self.driver.drive(now);
-            last_deadline = poll.next_timeout;
 
             // Register observability node as soon as TLS ALPN negotiation completes
             if self.bindings.obs.is_none()
@@ -191,11 +218,15 @@ impl MoqSessionTask {
 
             for ep_ev in poll.endpoint_events {
                 let is_drained = ep_ev.is_drained();
-                let _ = self.ep_tx.send(EndpointFeedback {
-                    handle: self.handle,
-                    event: ep_ev,
-                });
-                if is_drained {
+                let sent = self
+                    .ep_tx
+                    .send(EndpointFeedback {
+                        handle: self.handle,
+                        generation: tokio::task::id(),
+                        event: ep_ev,
+                    })
+                    .await;
+                if is_drained || sent.is_err() {
                     return (true, None);
                 }
             }
@@ -203,31 +234,38 @@ impl MoqSessionTask {
             let had_moqt_events = !poll.moqt_events.is_empty();
             if let Some(moqt) = self.driver.moqt_mut() {
                 for event in poll.moqt_events {
-                    self.bindings.handle_event(moqt, now, event).await;
+                    self.admissions
+                        .dispatch(&mut self.bindings, moqt, now, event);
                 }
             }
             if had_moqt_events {
-                self.sample_telemetry(now, true);
+                self.sample_telemetry(now, false);
             }
 
-            self.flush_udp_transmits(Instant::now(), tx_buf).await;
+            let budget_exhausted = self.flush_udp_transmits(Instant::now(), tx_buf).await;
 
             if poll.is_closed {
                 return (true, None);
             }
 
+            if budget_exhausted {
+                return (false, Some(Instant::now()));
+            }
             if !had_moqt_events {
-                break;
+                return (false, self.driver.next_timeout());
             }
         }
-
-        (false, last_deadline)
+        (false, Some(Instant::now()))
     }
 
-    async fn flush_udp_transmits(&mut self, now: Instant, tx_buf: &mut Vec<u8>) {
-        while let Some(transmit) = self.driver.poll_transmit(now, 1, tx_buf) {
+    async fn flush_udp_transmits(&mut self, now: Instant, tx_buf: &mut Vec<u8>) -> bool {
+        for _ in 0..64 {
+            let Some(transmit) = self.driver.poll_transmit(now, 1, tx_buf) else {
+                return false;
+            };
             self.send_udp_transmit(&transmit, tx_buf).await;
         }
+        true
     }
 
     async fn send_udp_transmit(&self, transmit: &Transmit, buf: &[u8]) {
@@ -249,7 +287,12 @@ impl MoqSessionTask {
     }
 
     fn sample_telemetry(&mut self, now: Instant, force: bool) {
-        if self.bindings.obs.is_none() {
+        if !self
+            .bindings
+            .obs
+            .as_ref()
+            .is_some_and(|obs| obs.should_sample(now, force))
+        {
             return;
         }
         let rtt = self.driver.rtt();
@@ -277,7 +320,6 @@ impl MoqSessionTask {
         };
         obs.sample_quic_and_tracks(
             now,
-            force,
             rtt,
             &stats,
             req_rx,
@@ -293,6 +335,7 @@ impl MoqSessionTask {
     async fn cleanup(mut self, reason: &str) {
         self.sample_telemetry(Instant::now(), true);
         let obs = self.bindings.obs.take();
+        self.admissions.tasks.shutdown().await;
         self.bindings.close().await;
         if let Some(obs) = obs {
             obs.close(reason);

@@ -12,19 +12,17 @@ crate-type = ["lib"]
 [dependencies]
 stream-types = { workspace = true }
 arc-swap = { workspace = true }
-base64 = { workspace = true }
-metrics = { workspace = true }
 p256 = { workspace = true }
 quinn-proto = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
+x509-cert = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
@@ -39,3 +37,6 @@ server-utils = { workspace = true }
 stream-center = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }
+
+[dev-dependencies]
+stream-center = { workspace = true, features = ["test-support"] }

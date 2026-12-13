@@ -183,7 +183,7 @@ pub struct VideoModEx {
 #[derive(Debug, Clone)]
 pub struct VideoTrackInfo {
     pub codec: VideoFourCC,
-    pub composition_time: Option<u32>,
+    pub composition_time: Option<i32>,
     /// Per-track payload slice when `track_type` is `ManyTracks` or `ManyTracksManyCodecs`.
     /// `None` in non-multitrack and `OneTrack` modes where the payload resides in `FLVTagBody::Video.body`.
     pub payload: Option<Bytes>,
@@ -222,7 +222,7 @@ impl ExVideoTagHeader {
         frame_type: FrameTypeFLV,
         packet_type: VideoPacketType,
         codec: VideoFourCC,
-        composition_time: Option<u32>,
+        composition_time: Option<i32>,
         timestamp_nano: Option<u32>,
     ) -> Self {
         let mut tracks = HashMap::with_capacity(1);

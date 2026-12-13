@@ -40,13 +40,29 @@ pub enum RtpError {
     BadFirstPacketInRtcpCompound,
     #[error("invalid compound packet: missing cname")]
     MissingCnameInRtcpCompound,
-    #[error("invalid compound packet: cmake should be at front")]
-    BadCnamePositionInRtcpCompound,
+    #[error("reduced-size feedback requires feedback packets, optionally preceded by reports")]
+    InvalidReducedFeedback,
+    #[error("RTCP count exceeds five bits: {0}")]
+    InvalidRtcpCount(usize),
+    #[error("RTCP packet length exceeds 65536 words")]
+    RtcpPacketTooLong,
+    #[error("RTCP loss report exceeds its wire range")]
+    InvalidLossReport,
+    #[error("only the last RTCP packet may be padded")]
+    UnexpectedRtcpPadding,
+    #[error("RTP reorder buffer exceeds its byte limit")]
+    ReorderCapacity,
+    #[error("RTP access unit exceeds the reassembly limit or contains a sequence gap")]
+    IncompleteAccessUnit,
     #[error("rtp payload is empty")]
     EmptyPayload,
     #[error("Bad padding size: {0}")]
     BadPaddingSize(usize),
-    #[error("too many csrc for a rtp header, exceeds 31")]
+    #[error("unsupported RTP version {0}, expected 2")]
+    InvalidVersion(u8),
+    #[error("invalid RTP payload type {0}, expected 0..=127")]
+    InvalidPayloadType(u8),
+    #[error("too many CSRCs for an RTP header, exceeds 15")]
     TooManyCSRC,
     #[error("too many report blocks in a report packet, exceeds 31")]
     TooManyReportBlocks,

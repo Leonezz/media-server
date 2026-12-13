@@ -1,72 +1,35 @@
+use std::net::IpAddr;
+
 use crate::{
     attributes::{
         SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension,
         fmtp::FormatParameters, rtpmap::RtpMap,
     },
+    errors::{SDPError, SDPResult},
     session::{
-        SDPAddrType, SDPAddress, SDPAttrManager, SDPBandWidthInformation, SDPConnectionInformation,
-        SDPEmail, SDPEncryptionKeys, SDPMediaDescription, SDPMediaProtocol, SDPMediaType,
-        SDPNetType, SDPPhoneNumber, SDPRangedPort, SDPRepeatTime, SDPSessionInformation,
-        SDPSessionName, SDPTimeInformation, SDPUri, SDPVersion, Sdp,
+        SDPAddrType, SDPAttrManager, SDPBandWidthInformation, SDPConnectionInformation, SDPEmail,
+        SDPEncryptionKeys, SDPMediaDescription, SDPMediaLine, SDPMediaProtocol, SDPMediaType,
+        SDPOrigin, SDPPhoneNumber, SDPRangedPort, SDPSessionInformation, SDPSessionName,
+        SDPTimeInformation, SDPUri, Sdp,
     },
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SdpBuilder {
     session_description: Sdp,
 }
 
-impl From<Sdp> for SdpBuilder {
-    fn from(value: Sdp) -> Self {
-        Self {
-            session_description: value,
-        }
-    }
-}
-
 impl SdpBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn version(mut self, version: SDPVersion) -> Self {
-        self.session_description.version = version;
-        self
-    }
-
-    pub fn origin_user_name(mut self, user_name: String) -> Self {
-        self.session_description.origin.user_name = user_name;
-        self
-    }
-
-    pub fn origin_session_id(mut self, session_id: u64) -> Self {
-        self.session_description.origin.session_id = session_id;
-        self
-    }
-
-    pub fn origin_session_version(mut self, session_version: u64) -> Self {
-        self.session_description.origin.session_version = session_version;
-        self
-    }
-
-    pub fn origin_net_type(mut self, net_type: SDPNetType) -> Self {
-        self.session_description.origin.net_type = net_type;
-        self
-    }
-
-    pub fn origin_addr_type(mut self, addr_type: SDPAddrType) -> Self {
-        self.session_description.origin.addr_type = addr_type;
-        self
-    }
-
-    pub fn origin_unicast_address(mut self, unicast_address: String) -> Self {
-        self.session_description.origin.unicast_address = unicast_address;
-        self
-    }
-
-    pub fn session_name(mut self, session_name: SDPSessionName) -> Self {
-        self.session_description.session_name = session_name;
-        self
+    pub fn new(origin: SDPOrigin, session_name: SDPSessionName, time: SDPTimeInformation) -> Self {
+        Self {
+            session_description: Sdp {
+                version: 0,
+                origin,
+                session_name,
+                time_information: vec![time],
+                ..Sdp::default()
+            },
+        }
     }
 
     pub fn session_info(mut self, session_info: SDPSessionInformation) -> Self {
@@ -89,23 +52,8 @@ impl SdpBuilder {
         self
     }
 
-    pub fn connection_info(
-        mut self,
-        net_type: SDPNetType,
-        addr_type: SDPAddrType,
-        connection_address: String,
-        ttl: Option<u64>,
-        range: Option<u64>,
-    ) -> Self {
-        self.session_description.connection_information = Some(SDPConnectionInformation {
-            net_type,
-            addr_type,
-            connection_address: SDPAddress {
-                address: connection_address,
-                ttl,
-                range,
-            },
-        });
+    pub fn connection_info(mut self, connection: SDPConnectionInformation) -> Self {
+        self.session_description.connection_information = Some(connection);
         self
     }
 
@@ -120,19 +68,8 @@ impl SdpBuilder {
         self
     }
 
-    pub fn time_info(
-        mut self,
-        start_time: u64,
-        stop_time: u64,
-        repeat_times: Vec<SDPRepeatTime>,
-    ) -> Self {
-        self.session_description
-            .time_information
-            .push(SDPTimeInformation {
-                start_time,
-                stop_time,
-                repeat_times,
-            });
+    pub fn time_info(mut self, time: SDPTimeInformation) -> Self {
+        self.session_description.time_information.push(time);
         self
     }
 
@@ -155,43 +92,84 @@ impl SdpBuilder {
         self
     }
 
-    pub fn media_description(mut self, media: SDPMediaDescription) -> Self {
-        self.session_description.media_description.push(media);
+    pub fn media_description(mut self, media: SdpMediaBuilder) -> Self {
+        self.session_description.media_description.push(media.media);
         self
     }
 
-    pub fn build(self) -> Sdp {
-        self.session_description
+    pub fn build(self) -> SDPResult<Sdp> {
+        let sdp = self.session_description;
+        let origin = &sdp.origin;
+        token("origin username", &origin.user_name)?;
+        token("origin network type", &origin.net_type.to_string())?;
+        token("origin address type", &origin.addr_type.to_string())?;
+        token("origin address", &origin.unicast_address)?;
+        if sdp.session_name != " " {
+            text("session name", &sdp.session_name)?;
+        }
+        for value in sdp.email_address.iter().chain(&sdp.phone_number) {
+            text("contact", value)?;
+        }
+        validate_fields(
+            sdp.session_information.as_deref(),
+            sdp.connection_information.as_slice(),
+            &sdp.bandwidth_information,
+            sdp.encryption_keys.as_ref(),
+            &sdp.attributes,
+        )?;
+        for media in &sdp.media_description {
+            let line = &media.media_line;
+            token("media type", &line.media_type.to_string())?;
+            token("media protocol", &line.protocol.to_string())?;
+            for format in &line.format {
+                token("media format", format)?;
+            }
+            if line.port.range == Some(0) {
+                return Err(SDPError::SyntaxError("empty media port range".into()));
+            }
+            // RFC 8866 §5.7: a session-level c= can cover any number of media.
+            if sdp.connection_information.is_none() && media.connection_information.is_empty() {
+                return Err(SDPError::SyntaxError(
+                    "media has no connection information".into(),
+                ));
+            }
+            validate_fields(
+                media.media_title.as_deref(),
+                &media.connection_information,
+                &media.bandwidth,
+                media.encryption_key.as_ref(),
+                &media.attributes,
+            )?;
+        }
+        Ok(sdp)
     }
 }
 
-#[derive(Debug, Default)]
+/// Only the enclosing session can finalize a media section: its connection
+/// information may be inherited from the session.
+#[derive(Debug)]
 pub struct SdpMediaBuilder {
     media: SDPMediaDescription,
 }
 
 impl SdpMediaBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn build(self) -> SDPMediaDescription {
-        self.media
-    }
-
-    pub fn media_type(mut self, media_type: SDPMediaType) -> Self {
-        self.media.media_line.media_type = media_type;
-        self
-    }
-
-    pub fn port(mut self, port: SDPRangedPort) -> Self {
-        self.media.media_line.port = port;
-        self
-    }
-
-    pub fn protocol(mut self, proto: SDPMediaProtocol) -> Self {
-        self.media.media_line.protocol = proto;
-        self
+    pub fn new(
+        media_type: SDPMediaType,
+        port: SDPRangedPort,
+        protocol: SDPMediaProtocol,
+        first_format: String,
+    ) -> Self {
+        Self {
+            media: SDPMediaDescription {
+                media_line: SDPMediaLine {
+                    media_type,
+                    port,
+                    protocol,
+                    format: vec![first_format],
+                },
+                ..SDPMediaDescription::default()
+            },
+        }
     }
 
     pub fn media_format(mut self, format: String) -> Self {
@@ -240,8 +218,86 @@ impl SdpMediaBuilder {
     pub fn fmtp(self, fmtp: FormatParameters) -> Self {
         self.attribute(SDPAttribute::Fmtp(fmtp))
     }
+}
 
-    pub fn control(self, control: String) -> Self {
-        self.trivial_attribute("control".to_owned(), Some(control))
+fn text(field: &str, value: &str) -> SDPResult<()> {
+    if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) {
+        return Err(SDPError::SyntaxError(format!("invalid {field}")));
     }
+    Ok(())
+}
+
+fn token(field: &str, value: &str) -> SDPResult<()> {
+    text(field, value)?;
+    if value.contains(char::is_whitespace) {
+        return Err(SDPError::SyntaxError(format!("whitespace in {field}")));
+    }
+    Ok(())
+}
+
+fn validate_fields(
+    title: Option<&str>,
+    connections: &[SDPConnectionInformation],
+    bandwidth: &[SDPBandWidthInformation],
+    key: Option<&SDPEncryptionKeys>,
+    attributes: &[SDPAttribute],
+) -> SDPResult<()> {
+    if let Some(title) = title {
+        text("description", title)?;
+    }
+    for connection in connections {
+        token("connection network type", &connection.net_type.to_string())?;
+        token("connection address type", &connection.addr_type.to_string())?;
+        let addr = &connection.connection_address;
+        token("connection address", &addr.address)?;
+        let valid = match addr.address.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => {
+                !matches!(connection.addr_type, SDPAddrType::IP6)
+                    && addr.ttl.is_none_or(|n| u8::try_from(n).is_ok())
+                    && (addr.range.is_none() || addr.ttl.is_some())
+            }
+            Ok(IpAddr::V6(_)) => {
+                !matches!(connection.addr_type, SDPAddrType::IP4) && addr.ttl.is_none()
+            }
+            Err(_) => !addr.address.contains('/') && addr.ttl.is_none() && addr.range.is_none(),
+        };
+        if !valid || addr.range == Some(0) {
+            return Err(SDPError::SyntaxError(
+                "invalid connection address or range".into(),
+            ));
+        }
+    }
+    for entry in bandwidth {
+        let kind = entry.bw_type.to_string();
+        token("bandwidth type", &kind)?;
+        if kind.contains(':') {
+            return Err(SDPError::SyntaxError("invalid bandwidth type".into()));
+        }
+    }
+    if let Some(key) = key {
+        token("key method", &key.method)?;
+        if let Some(value) = &key.key {
+            text("key", value)?;
+        }
+        if key.method.contains(':') || key.key.as_deref().is_some_and(|value| value.contains(':')) {
+            return Err(SDPError::SyntaxError("invalid key delimiter".into()));
+        }
+    }
+    for attr in attributes {
+        token("attribute name", attr.name())?;
+        if attr.name().contains(':') {
+            return Err(SDPError::SyntaxError("invalid attribute name".into()));
+        }
+        let line = attr.to_string();
+        text("attribute", &line)?;
+        // Extension attributes may use names with built-in syntax, e.g. fmtp.
+        // Validate those through the same grammar as the reader.
+        if matches!(
+            attr,
+            SDPAttribute::Trivial(_) | SDPAttribute::RtpMap(_) | SDPAttribute::Fmtp(_)
+        ) {
+            line.trim_end().parse::<SDPAttribute>()?;
+        }
+    }
+    Ok(())
 }

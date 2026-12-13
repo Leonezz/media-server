@@ -109,6 +109,10 @@ pub enum MoqClientEngineEvent {
         underlay: MoqUnderlayKind,
         version: MoqtVersion,
     },
+    /// The selected video subscription was accepted or withdrawn.
+    VideoTrack {
+        active: bool,
+    },
     Frame(SequencedMediaFrame),
     FetchCompleted(MoqFetchBatch),
     PublishReady,
@@ -302,6 +306,14 @@ impl<T: WireTap> MoqClientEngine<T> {
             destination, size, ..
         } = self.driver.poll_transmit(now, 1, buf)?;
         Some((destination, size))
+    }
+
+    pub fn next_timeout(&mut self) -> Option<Instant> {
+        if self.pending_events.is_empty() {
+            self.driver.next_timeout()
+        } else {
+            Some(Instant::now())
+        }
     }
 
     /// Drain all queued high-level client events.
@@ -498,8 +510,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 self.pending_events
                     .push(MoqClientEngineEvent::Goaway { timeout });
             }
-            MoqtSessionEvent::ServerSubscribeAccepted { .. }
-            | MoqtSessionEvent::FetchAccepted { .. }
+            MoqtSessionEvent::ServerSubscribeAccepted { request_id, .. } => {
+                if self.video_subscribe_request_id() == Some(request_id) {
+                    self.pending_events
+                        .push(MoqClientEngineEvent::VideoTrack { active: true });
+                }
+            }
+            MoqtSessionEvent::FetchAccepted { .. }
             | MoqtSessionEvent::PublishNamespaceRequested { .. }
             | MoqtSessionEvent::PublishRequested { .. } => {}
         }
@@ -577,21 +594,29 @@ impl<T: WireTap> MoqClientEngine<T> {
                 if is_catalog {
                     self.catalog_updated(now, unit_id);
                 }
-                for frame in frames {
-                    // The adapter returns configs for every rendition. The catalog
-                    // selection already emitted just the subscribed ones above.
-                    if !is_catalog
-                        || matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. })
+                for item in frames {
+                    if is_catalog
+                        && !matches!(
+                            item.frame,
+                            MediaFrame::Video { .. } | MediaFrame::Audio { .. }
+                        )
                     {
-                        self.emit_pull_frame(now, frame, unit_id);
+                        continue;
                     }
+                    if let Some(name) = item.track_name.as_deref()
+                        && self.ingest.catalog().is_some()
+                        && !self.catalog.selected(&self.mode, name)
+                    {
+                        continue;
+                    }
+                    self.emit_pull_frame(now, item.frame, unit_id);
                 }
                 if is_catalog {
                     self.advance_fetch(now);
                 }
             }
-            Err(_) => {
-                tracing::warn!("failed to depackage inbound MoQ object");
+            Err(error) => {
+                tracing::warn!(%error, "failed to depackage inbound MoQ object");
             }
         }
     }

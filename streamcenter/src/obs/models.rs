@@ -474,6 +474,7 @@ pub struct GopSyncSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamSnapshot {
+    pub publication_id: Option<String>,
     pub app: String,
     pub stream_name: String,
     pub video_fps: f64,

@@ -35,15 +35,13 @@ impl Offer {
         &self,
         local: &LocalDescription<'_>,
         direction: MediaDirection,
-    ) -> (String, MsidSemantic) {
+    ) -> WebRtcProtoResult<(String, MsidSemantic)> {
         let mut sections = Vec::new();
         let mut mids = Vec::new();
         if let Some(video) = &self.video {
             mids.push(video.mid.clone());
             let section = if matches!(direction, MediaDirection::RecvOnly) {
-                let mut codecs = VIDEO_CODECS;
-                codecs.sort_by_key(|codec| *codec != video.codec);
-                local.video_offer(&video.mid, &self.extensions, &codecs)
+                local.video_offer(&video.mid, &self.extensions, video.codec)
             } else {
                 local.media(video, direction, &self.extensions, true)
             };
@@ -54,7 +52,7 @@ impl Offer {
             sections.push(local.media(audio, direction, &self.extensions, sections.is_empty()));
         }
         let semantic = collect_tracks_msid_semantic(self.video.as_ref(), self.audio.as_ref());
-        (local.session(mids, sections, &semantic), semantic)
+        Ok((local.session(mids, sections, &semantic)?, semantic))
     }
 
     fn client(
@@ -65,7 +63,7 @@ impl Offer {
         fingerprint: &str,
         candidates: &[Candidate],
         trickle: bool,
-    ) -> ClientNegotiatedSession {
+    ) -> WebRtcProtoResult<ClientNegotiatedSession> {
         let local = LocalDescription {
             ufrag,
             pwd,
@@ -80,8 +78,8 @@ impl Offer {
             SessionRole::WhipPublish => MediaDirection::SendOnly,
             SessionRole::WhepPlay => MediaDirection::RecvOnly,
         };
-        let (local_sdp, msid_semantic) = self.render(&local, direction);
-        ClientNegotiatedSession {
+        let (local_sdp, msid_semantic) = self.render(&local, direction)?;
+        Ok(ClientNegotiatedSession {
             role,
             local_sdp,
             remote_ufrag: String::new(),
@@ -95,7 +93,7 @@ impl Offer {
             msid_semantic,
             video: self.video,
             audio: self.audio,
-        }
+        })
     }
 }
 
@@ -264,7 +262,7 @@ pub fn build_whip_client_offer(
         extensions.rtp_stream_id = Some(10);
         extensions.repaired_rtp_stream_id = params.enable_video_rtx.then_some(11);
     }
-    Ok(Offer {
+    Offer {
         video,
         audio,
         extensions,
@@ -276,7 +274,7 @@ pub fn build_whip_client_offer(
         params.cert_fingerprint,
         params.local_candidates,
         params.enable_trickle,
-    ))
+    )
 }
 
 /// Construct a client WHEP Offer SDP (`a=recvonly`) advertising all 5 supported video codecs
@@ -299,7 +297,7 @@ pub fn build_whep_client_offer(
     let audio = params
         .want_audio
         .then(|| audio_track(params.want_video, RtpAudioCodec::Opus, Vec::new()));
-    Ok(Offer {
+    Offer {
         video,
         audio,
         extensions: NegotiatedExtMap::offer(),
@@ -311,7 +309,7 @@ pub fn build_whep_client_offer(
         params.cert_fingerprint,
         params.local_candidates,
         params.enable_trickle,
-    ))
+    )
 }
 
 /// Generate a server-initiated WHEP Offer SDP for empty-`POST` requests (`draft-ietf-wish-whep` §4.1).
@@ -368,7 +366,7 @@ pub fn generate_whep_offer(params: WhepOfferParams<'_>) -> WebRtcProtoResult<Neg
         audio,
         extensions: NegotiatedExtMap::offer(),
     };
-    let (answer_sdp, msid_semantic) = offer.render(&local, MediaDirection::SendOnly);
+    let (answer_sdp, msid_semantic) = offer.render(&local, MediaDirection::SendOnly)?;
     Ok(NegotiatedSession {
         role: SessionRole::WhepPlay,
         remote_ufrag: String::new(),

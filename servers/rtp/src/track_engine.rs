@@ -35,7 +35,7 @@ const MAX_NACK_COOLDOWN: Duration = Duration::from_millis(250);
 #[derive(Debug, Clone)]
 struct OutboundRtxConfig {
     rtx_ssrc: u32,
-    rtx_payload_type: u8,
+    rtx_payload_type: rtp_formats::header::PayloadType,
     next_seq: u16,
     packets_tx: u64,
     bytes_tx: u64,
@@ -143,7 +143,11 @@ impl RtpTrackEngine {
         self.codec = Some(codec.into());
     }
 
-    pub fn configure_outbound_rtx(&mut self, rtx_ssrc: u32, rtx_payload_type: u8) {
+    pub fn configure_outbound_rtx(
+        &mut self,
+        rtx_ssrc: u32,
+        rtx_payload_type: rtp_formats::header::PayloadType,
+    ) {
         self.outbound_rtx = Some(OutboundRtxConfig {
             rtx_ssrc,
             rtx_payload_type,
@@ -155,6 +159,19 @@ impl RtpTrackEngine {
 
     pub(crate) fn clear_outbound_rtx(&mut self) -> Option<u32> {
         self.outbound_rtx.take().map(|state| state.rtx_ssrc)
+    }
+
+    pub fn confirm_retransmission(&mut self, now: Instant, packet: &RtpTrivialPacket) {
+        self.record_retransmitted(1);
+        if self
+            .outbound_rtx
+            .as_ref()
+            .is_some_and(|rtx| rtx.rtx_ssrc == packet.header.ssrc)
+        {
+            self.record_outbound_rtx(packet.encoded_len() as u64, now);
+        } else {
+            self.record_sent_packet(packet, now);
+        }
     }
 
     pub(crate) fn record_retransmitted(&mut self, count: u64) {
@@ -199,7 +216,7 @@ impl RtpTrackEngine {
         let bytes = packet.encoded_len() as u64;
         self.rx_bytes.add_at(bytes, now);
         let state = self.inbound_rtx.get_or_insert_with(|| InboundRtxState {
-            rtx_payload_type: packet.header.payload_type,
+            rtx_payload_type: packet.header.payload_type(),
             ..Default::default()
         });
         state.remote_rtx_ssrc = Some(packet.header.ssrc);
@@ -237,6 +254,32 @@ impl RtpTrackEngine {
         self.rtcp_context.poll_timeout()
     }
 
+    pub fn prepare_report(
+        &mut self,
+        now: Instant,
+        jitter: f64,
+        extra: Vec<RtcpPacket>,
+    ) -> RtpSessionResult<crate::rtcp_context::PreparedReport> {
+        self.rtcp_context.prepare_report(now, jitter, extra)
+    }
+    pub fn finish_report(
+        &mut self,
+        report: crate::rtcp_context::PreparedReport,
+        now: Instant,
+        sent: bool,
+    ) {
+        if sent
+            && report
+                .packet
+                .packets()
+                .iter()
+                .any(|p| matches!(p, RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(_))))
+        {
+            self.record_pli();
+        }
+        self.rtcp_context.finish_report(report, now, sent);
+    }
+
     /// Poll for a due periodic RTCP compound packet (`SR` if this track has sent RTP, otherwise `RR`).
     ///
     /// Note that this fires deterministically based on [`Self::poll_timeout`] even if the remote
@@ -255,7 +298,7 @@ impl RtpTrackEngine {
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<RtpTrivialPacket> {
-        let packet = RtpTrivialPacket::decode_from_slice(data)?;
+        let packet = RtpTrivialPacket::decode_exact(data)?;
         self.on_inbound_rtp_packet(now, &packet);
         Ok(packet)
     }
@@ -271,7 +314,7 @@ impl RtpTrackEngine {
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<(RtcpCompoundPacket, Vec<RtpFeedbackEvent>)> {
-        let compound = RtcpCompoundPacket::decode_from_slice(data)?;
+        let compound = RtcpCompoundPacket::decode_exact(data)?;
         let events = self.on_inbound_rtcp_compound(now, &compound);
         Ok((compound, events))
     }
@@ -445,7 +488,7 @@ impl RtpTrackEngine {
             codec: self.codec.clone(),
             clock_rate: self.rtcp_context.clockrate(),
             packets_tx: self_p.map_or(0, |p| p.rtp_packets_sent()),
-            bytes_tx: self_p.map_or(rate.total, |p| p.rtp_bytes_sent()),
+            bytes_tx: rate.total,
             bitrate_kbps: rate.kbps(),
             history_buffered_pkts: self.history.buffered_count(),
             sr_tx_count: self.rtcp_context.sr_tx_count,
@@ -458,7 +501,7 @@ impl RtpTrackEngine {
             pli_rx_count: self.pli_rx_count,
             fir_rx_count: self.fir_rx_count,
             rtx_ssrc: rtx.map(|r| r.rtx_ssrc),
-            rtx_payload_type: rtx.map(|r| r.rtx_payload_type),
+            rtx_payload_type: rtx.map(|r| r.rtx_payload_type.into()),
             rtx_packets_tx: rtx.map_or(0, |r| r.packets_tx),
             rtx_bytes_tx: rtx.map_or(0, |r| r.bytes_tx),
         }

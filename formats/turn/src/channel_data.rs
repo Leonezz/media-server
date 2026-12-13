@@ -26,6 +26,7 @@ pub const TURN_CHANNEL_DATA_HEADER_LEN: usize = 4;
 // +-------------------------------+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "turn_channel_data")]
+#[wire_transient(padding)]
 pub struct ChannelData {
     #[wire(hex)]
     pub channel_number: u16,
@@ -55,7 +56,7 @@ impl ChannelData {
     }
 
     pub fn decode(raw: &[u8]) -> TurnMessageResult<Self> {
-        Self::decode_from_slice(raw)
+        Self::decode_exact(raw)
     }
 
     pub fn encode(&self) -> TurnMessageResult<tokio_util::bytes::Bytes> {
@@ -87,6 +88,10 @@ impl WireInspect for ChannelData {
         })?;
         let length = c.u16_be(f.length)?;
         let application_data = c.bytes(f.application_data, length as usize)?.to_vec();
+        let pad = (4 - usize::from(length) % 4) % 4;
+        if pad != 0 && c.remaining() >= pad {
+            c.advance(f.padding, pad)?;
+        }
         Ok(Self {
             channel_number,
             length,
@@ -128,6 +133,18 @@ impl WireEncode for ChannelData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_tcp_prefix_leaves_the_next_message_intact() {
+        let bytes = [0x40, 1, 0, 1, 42, 0, 0, 0, 0x40, 2, 0, 0];
+        let (first, rest) = ChannelData::decode_prefix(&bytes[..]).unwrap();
+        assert_eq!(first.application_data, [42]);
+        assert_eq!(
+            ChannelData::decode_exact(rest).unwrap().channel_number,
+            0x4002
+        );
+        assert_eq!(ChannelData::decode(&bytes[..5]).unwrap(), first);
+    }
 
     #[test]
     fn non_channel_data_returns_not_channel_data_without_advancing() {

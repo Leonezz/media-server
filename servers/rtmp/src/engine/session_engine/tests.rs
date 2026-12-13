@@ -79,8 +79,11 @@ fn drive_simple_handshake(engine: &mut RtmpSessionEngine, now: Instant) -> Bytes
 fn decode_all_s2c(reader: &mut Reader, mut bytes: BytesMut) -> Vec<ChunkMessage> {
     let mut msgs = Vec::new();
     while !bytes.is_empty() {
-        match reader.read(&mut bytes, false) {
-            Ok(Some(msg)) => {
+        match reader.read_chunk(&mut bytes, false) {
+            Ok(Some(rtmp_formats::chunk::reader::InboundChunkStep {
+                completed: Some((msg, _)),
+                ..
+            })) => {
                 if let RtmpChunkMessageBody::ProtocolControl(
                     ProtocolControlMessage::SetChunkSize(SetChunkSize { chunk_size }),
                 ) = &msg.chunk_message_body
@@ -90,7 +93,9 @@ fn decode_all_s2c(reader: &mut Reader, mut bytes: BytesMut) -> Vec<ChunkMessage>
                 msgs.push(msg);
             }
             Ok(None) => break,
-            Err(ChunkMessageError::IncompleteChunk) => continue,
+            Ok(Some(rtmp_formats::chunk::reader::InboundChunkStep {
+                completed: None, ..
+            })) => continue,
             Err(e) => panic!("unexpected s2c decode error: {e:?}"),
         }
     }
@@ -349,7 +354,7 @@ fn sans_io_publish_pipeline_and_aggregate_over_4_3_seconds_no_panic() {
         .step(t0, 200, &[0; 1528], &[0; 1528])
         .unwrap()
         .unwrap();
-    assert!(matches!(ev1, RtmpEngineEvent::Connected(_)));
+    assert!(matches!(ev1, RtmpEngineEvent::Connected(..)));
 
     // 2. PublishRequested event (with parsed query param `token=secret123`!)
     // Notice Aggregate behind `publish` is preserved in `in_buf` while `PendingPublish`!
@@ -414,7 +419,7 @@ fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
     engine.feed_inbound(t0, &c2s.take_bytes());
     assert!(matches!(
         engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap(),
-        Some(RtmpEngineEvent::Connected(_))
+        Some(RtmpEngineEvent::Connected(..))
     ));
     assert!(matches!(
         engine.step(t0, 0, &[0; 1528], &[0; 1528]).unwrap(),
@@ -523,10 +528,14 @@ fn connect_and_target_credentials_are_scoped_and_never_projected() {
         .unwrap();
     let connected = engine.events.pop_front().unwrap();
     assert!(!format!("{connected:?}").contains("PRIVATE"));
-    let RtmpEngineEvent::Connected(info) = connected else {
+    let RtmpEngineEvent::Connected(info, connect_credential) = connected else {
         panic!()
     };
     assert_eq!(info.app, "live");
+    assert_eq!(
+        connect_credential,
+        AuthCredential::QueryToken("PRIVATE-connect".into())
+    );
     assert_eq!(info.four_cc_list, ["av01", "hev1", "Opus"]);
 
     for raw in [
@@ -571,10 +580,7 @@ fn connect_and_target_credentials_are_scoped_and_never_projected() {
     else {
         panic!()
     };
-    assert_eq!(
-        credential,
-        AuthCredential::QueryToken("PRIVATE-connect".into())
-    );
+    assert_eq!(credential, AuthCredential::None);
 }
 
 #[test]
@@ -585,7 +591,10 @@ fn tc_url_is_never_a_credential_source() {
     engine
         .handle_c2s_command(RtmpC2SCommands::Connect(connect), &header)
         .unwrap();
-    assert_eq!(engine.connection_credential, AuthCredential::None);
+    assert!(matches!(
+        engine.events.pop_front(),
+        Some(RtmpEngineEvent::Connected(_, AuthCredential::None))
+    ));
     for app in [
         "live?tracks=audio",
         "live?token=",
@@ -618,7 +627,7 @@ fn fc_unpublish_must_match_the_current_authorization_after_same_name_republish()
         .unwrap();
     assert!(matches!(
         engine.events.pop_front(),
-        Some(RtmpEngineEvent::Connected(_))
+        Some(RtmpEngineEvent::Connected(..))
     ));
     for target in ["one?token=first", "one?token=second"] {
         let publish = RtmpC2SCommands::Publish(PublishCommand::new(target, "live"));
@@ -666,7 +675,7 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
         .unwrap();
     assert!(matches!(
         engine.events.pop_front(),
-        Some(RtmpEngineEvent::Connected(_))
+        Some(RtmpEngineEvent::Connected(..))
     ));
     let publish = |name: &str| RtmpC2SCommands::Publish(PublishCommand::new(name, "live"));
     engine
@@ -679,8 +688,11 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
     engine
         .handle_c2s_command(publish("one?token=first"), &test_media_header(0))
         .unwrap();
+    let Some(RtmpEngineEvent::PublishRequested { reply, .. }) = engine.events.pop_front() else {
+        panic!("repeats require authorization")
+    };
+    engine.confirm_publish(Instant::now(), &reply).unwrap();
     assert!(engine.is_publishing());
-    assert!(engine.events.is_empty());
 
     // Confirmation is idempotent only within the same authorization scope.
     engine
@@ -706,7 +718,7 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
         panic!("the host must authorize a different target");
     };
     assert_eq!(intent.stream.stream_name(), "two");
-    assert_eq!(credential, AuthCredential::QueryToken("connection".into()));
+    assert_eq!(credential, AuthCredential::None);
 
     engine
         .accept_publish(

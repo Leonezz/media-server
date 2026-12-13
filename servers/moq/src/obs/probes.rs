@@ -56,15 +56,15 @@ impl MoqSessionObs {
             ),
         );
 
-        metrics::gauge!("yams_moq_active_sessions").increment(1.0);
         observability::obs_event!(
-            info,
-            node = %session_id,
-            domain = "moq",
-            kind = "session.accepted",
-            underlay = %underlay.as_str(),
-            alpn = %alpn,
-            peer = %peer_str,
+            guard.events(),
+            Info,
+            "moq",
+            "session.accepted",
+            node = (session_id).to_string(),
+            underlay = (underlay.as_str()).to_string(),
+            alpn = (alpn).to_string(),
+            peer = (peer_str).to_string(),
         );
 
         Self {
@@ -86,14 +86,17 @@ impl MoqSessionObs {
             .round()
             / 10.0;
         self.negotiated_version = version;
+        self.guard
+            .activate("moq", "session", "session.closed", None);
         self.setup_ms = Some(elapsed_ms);
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "moq",
-            kind = "session.setup_ok",
+            self.guard.events(),
+            Info,
+            "moq",
+            "session.setup_ok",
+            node = (self.session_id).to_string(),
             setup_ms = elapsed_ms,
-            version = %self.negotiated_version,
+            version = (self.negotiated_version).to_string(),
         );
     }
 
@@ -110,31 +113,42 @@ impl MoqSessionObs {
         self.guard.stream_id.set(stream_key.to_owned());
 
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %stream_key,
-            domain = "moq",
-            kind = "session.stream_bound",
-            role = %merged.as_str(),
+            self.guard.events(),
+            Info,
+            "moq",
+            "session.stream_bound",
+            node = (self.session_id).to_string(),
+            stream = (stream_key).to_string(),
+            role = (merged.as_str()).to_string(),
         );
     }
 
-    pub fn on_media_bytes(&self, now: Instant, bytes: usize, ingested_at: Option<Instant>) {
-        self.guard.bytes_rate.add_at(bytes as u64, now);
+    pub fn on_media_received(&self, now: Instant, bytes: usize) {
+        self.guard.rx_rate.add_at(bytes as u64, now);
+        observability::counter!("yams_moq_media_bytes_total","direction"=>"rx")
+            .increment(bytes as u64);
+    }
+    pub fn on_media_sent(&self, now: Instant, bytes: usize, ingested_at: Option<Instant>) {
+        self.guard.tx_rate.add_at(bytes as u64, now);
         self.guard.delivery_stall.beat_at(now, STALL_THRESHOLD_MS);
         if let Some(ing) = ingested_at {
             self.guard
                 .pipeline_latency
                 .record(now.saturating_duration_since(ing));
         }
-        metrics::counter!("yams_moq_media_bytes_total").increment(bytes as u64);
+        observability::counter!("yams_moq_media_bytes_total","direction"=>"tx")
+            .increment(bytes as u64);
+    }
+
+    pub fn should_sample(&self, now: Instant, force: bool) -> bool {
+        self.guard.events().enabled()
+            && (force || now.saturating_duration_since(self.last_stats_sample) >= STATS_THROTTLE)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn sample_quic_and_tracks(
         &mut self,
         now: Instant,
-        force: bool,
         rtt: Duration,
         stats: &ConnectionStats,
         requests_rx: u64,
@@ -145,9 +159,6 @@ impl MoqSessionObs {
         groups_reset_dropped: u64,
         tracks: &[MoqTrackSnapshot],
     ) {
-        if !force && now.saturating_duration_since(self.last_stats_sample) < STATS_THROTTLE {
-            return;
-        }
         self.last_stats_sample = now;
 
         self.guard.transport.set(MoqTransportSnapshot {
@@ -175,25 +186,10 @@ impl MoqSessionObs {
             groups_reset_dropped,
         });
 
-        let throttle = if force {
-            Duration::ZERO
-        } else {
-            STATS_THROTTLE
-        };
-        self.guard
-            .tracks
-            .sample_at(now, throttle, || tracks.to_vec());
+        self.guard.tracks.set(tracks.to_vec());
     }
 
     pub fn close(self, reason: &str) {
-        metrics::gauge!("yams_moq_active_sessions").decrement(1.0);
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "moq",
-            kind = "session.closed",
-            reason = %reason,
-        );
         self.guard.close_with(reason);
     }
 }

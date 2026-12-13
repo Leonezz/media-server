@@ -1,14 +1,16 @@
+import { applyPage } from './event-feed.ts';
 import { create } from 'zustand';
-import { validHttpBase, type PlayRequest } from './media/media-request';
+import { validHttpBase, type PlayRequest } from './media/media-request.ts';
 import type {
   EventRecord,
+  EventPage,
   NodeReport,
   OverviewReport,
   ServerProtocolsInfo,
   StreamSnapshot,
 } from '@/types/observability';
 import type { ServerTarget } from './api-client';
-import { ringSeriesStore } from './ring-series';
+import { ringSeriesStore } from './ring-series.ts';
 
 const STORAGE_KEY = 'yams_studio_targets_v1';
 
@@ -67,7 +69,14 @@ export interface StudioState {
   streams: NodeReport<StreamSnapshot>[];
   sessions: NodeReport[];
   events: EventRecord[];
-  lastEventSeq: number;
+  eventCursor: string | null;
+  generation: number;
+  discoveryRevision: number;
+  accessDenied: boolean;
+  eventGap: boolean;
+  managementToken: string;
+  setManagementToken: (token: string) => void;
+  revokeAccess: (generation: number, status: 401 | 403) => void;
 
   // Active stream page focus (for faster polling & timeline)
   focusedStreamKey: string | null;
@@ -82,15 +91,15 @@ export interface StudioState {
   setActiveTarget: (id: string) => void;
   upsertTarget: (target: ServerTarget) => void;
   removeTarget: (id: string) => void;
-  setServerInfo: (info: ServerProtocolsInfo | null, reachable: boolean, err?: string | null) => void;
+  setServerInfo: (info: ServerProtocolsInfo | null) => void;
+  setSnapshotError: (error: string) => void;
   setSseStatus: (status: SseStatus) => void;
   ingestSnapshotBatch: (payload: {
-    overview: OverviewReport;
+    overview: OverviewReport | null;
     streams: NodeReport<StreamSnapshot>[];
     sessions: NodeReport[];
   }) => void;
-  setInitialEvents: (events: EventRecord[]) => void;
-  pushLiveEvent: (evt: EventRecord) => void;
+  applyEventPage: (generation: number, expected: string | null, page: EventPage) => void;
   setFocusedStreamKey: (key: string | null) => void;
   setSelectedNodeKey: (key: string | null) => void;
   setCommandOpen: (open: boolean) => void;
@@ -100,6 +109,16 @@ export interface StudioState {
 }
 
 const initialTargets = loadSavedTargets();
+
+function resetView(current: StudioState) {
+  ringSeriesStore.clear();
+  return {
+    generation: current.generation + 1, accessDenied: false, eventGap: false, managementToken: '', eventCursor: null,
+    serverInfo: null, serverReachable: false, sseStatus: 'connecting' as const,
+    streams: [], sessions: [], overview: null, events: [], lastError: null,
+    selectedNodeKey: null,
+  };
+}
 
 export const useStudioStore = create<StudioState>((set, get) => ({
   targets: initialTargets.targets,
@@ -113,7 +132,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   streams: [],
   sessions: [],
   events: [],
-  lastEventSeq: 0,
+  eventCursor: null,
+  generation: 0,
+  discoveryRevision: 0,
+  accessDenied: false,
+  eventGap: false,
+  managementToken: '',
 
   focusedStreamKey: null,
   selectedNodeKey: null,
@@ -130,20 +154,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   setActiveTarget: (id) => {
     const { targets } = get();
     if (!targets.some((t) => t.id === id)) return;
-    ringSeriesStore.clear();
     saveTargets(targets, id);
-    set({
-      activeTargetId: id,
-      serverInfo: null,
-      serverReachable: false,
-      sseStatus: 'connecting',
-      overview: null,
-      streams: [],
-      sessions: [],
-      events: [],
-      lastEventSeq: 0,
-      lastError: null,
-    });
+    set({ ...resetView(get()), activeTargetId: id });
+  },
+
+  setManagementToken: (token) => set({ ...resetView(get()), managementToken: token.trim() }),
+
+  revokeAccess: (generation, status) => {
+    if (generation !== get().generation) return;
+    set({ ...resetView(get()), accessDenied: true, sseStatus: 'disconnected',
+      lastError: status === 401 ? '凭据已过期或未登录' : '没有观测权限' });
   },
 
   upsertTarget: (target) => {
@@ -151,8 +171,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const exists = cur.some((t) => t.id === target.id);
     const next = exists ? cur.map((t) => (t.id === target.id ? target : t)) : [...cur, target];
     saveTargets(next, target.id);
-    ringSeriesStore.clear();
-    set({ targets: next, activeTargetId: target.id });
+    set({ ...resetView(get()), targets: next, activeTargetId: target.id });
   },
 
   removeTarget: (id) => {
@@ -160,11 +179,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     const next = cur.length > 0 ? cur : [DEFAULT_TARGET];
     const nextActive = get().activeTargetId === id ? next[0].id : get().activeTargetId;
     saveTargets(next, nextActive);
-    set({ targets: next, activeTargetId: nextActive });
+    set({ ...resetView(get()), targets: next, activeTargetId: nextActive });
   },
 
-  setServerInfo: (info, reachable, err = null) =>
-    set({ serverInfo: info, serverReachable: reachable, lastError: err }),
+  setServerInfo: (serverInfo) => set({ serverInfo }),
+  setSnapshotError: (lastError) => set({ serverReachable: false, lastError }),
 
   setSseStatus: (sseStatus) => set({ sseStatus }),
 
@@ -177,21 +196,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       lastError: null,
     }),
 
-  setInitialEvents: (events) => {
-    const maxSeq = events.reduce((acc, e) => Math.max(acc, e.seq), get().lastEventSeq);
-    set({ events: events.slice(0, 300), lastEventSeq: maxSeq });
-  },
-
-  pushLiveEvent: (evt) =>
+  applyEventPage: (generation, expected, page) =>
     set((state) => {
-      if (evt.seq <= state.lastEventSeq && state.events.some((e) => e.seq === evt.seq)) {
-        return state;
+      const next = applyPage(state, generation, expected, page);
+      if (next === state) return state;
+      if (page.status === 'reset') {
+        return { ...next, serverInfo: null, discoveryRevision: state.discoveryRevision + 1, streams: [], sessions: [], overview: null, selectedNodeKey: null, eventGap: false };
       }
-      const nextEvents = [evt, ...state.events].slice(0, 300);
-      return {
-        events: nextEvents,
-        lastEventSeq: Math.max(state.lastEventSeq, evt.seq),
-      };
+      return { ...next, eventGap: state.eventGap || page.status === 'gap' };
     }),
 
   setFocusedStreamKey: (focusedStreamKey) => set({ focusedStreamKey }),

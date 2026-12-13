@@ -1,14 +1,32 @@
 //! Authentication is scoped to the same typed intent that the adapter consumes.
-use std::{fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::SystemTime};
+use std::{fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 use stream_types::{PlaybackOptions, PublicAttributes, StreamIdentifier};
+use tokio::time::Instant;
 use uuid::Uuid;
+mod admission;
 mod credential;
+mod policy;
+#[cfg(test)]
+mod tests;
+pub use admission::{AdmissionService, VerifiedConnection, authorize, authorize_rtsp};
+pub use policy::{
+    AccessPolicy, Approval, Decision, PolicyInput, PublicPlayback, RequireIdentity, Rules,
+};
+
 mod stun;
 
 pub use credential::{AuthCredential, InvalidCredential};
 pub use stun::{
-    StunAction, StunAuthError, StunAuthFuture, StunAuthRequest, StunCredential, StunSecret,
+    OpenBinding, SharedStunProvider, StunAction, StunAuthError, StunAuthFuture, StunAuthRequest,
+    StunCredential, StunCredentialProvider, StunDecision, StunSecret,
 };
+
+/// Opaque per-policy identity used to partition management cursors.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AccessScope {
+    pub partition: u64,
+    pub instance_id: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthProtocol {
@@ -21,14 +39,45 @@ pub enum AuthProtocol {
     Moq,
     Stun,
     Turn,
+    Management,
+}
+
+/// Native MoQ operation accompanying a stream intent. Locations are inclusive
+/// (group, object) pairs in the selected track's publication generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoqOperation {
+    PublishNamespace,
+    Publish {
+        track: String,
+    },
+    Subscribe {
+        track: String,
+        start: Option<(u64, u64)>,
+        end_group: Option<u64>,
+        next_group: bool,
+    },
+    Fetch {
+        track: String,
+        start: (u64, u64),
+        end: (u64, u64),
+        parent: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoqTarget {
+    pub namespace: Vec<String>,
+    pub operation: MoqOperation,
 }
 
 #[derive(Debug, Clone)]
 pub struct RequestMeta {
+    pub received_at: Instant,
     pub request_id: Uuid,
     pub protocol: AuthProtocol,
     pub peer_addr: Option<SocketAddr>,
     pub session_id: Option<String>,
+    pub moq: Option<MoqTarget>,
 }
 impl RequestMeta {
     pub fn new(
@@ -37,10 +86,12 @@ impl RequestMeta {
         session_id: Option<String>,
     ) -> Self {
         Self {
+            received_at: Instant::now(),
             request_id: Uuid::now_v7(),
             protocol,
             peer_addr,
             session_id,
+            moq: None,
         }
     }
 }
@@ -62,6 +113,7 @@ pub struct DescribeIntent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceAction {
     Patch,
+    RestartIce,
     Delete,
     SelectLayer,
     ResetLayer,
@@ -72,12 +124,34 @@ pub struct ResourceIntent {
     pub action: ResourceAction,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagementAction {
+    ServerInfo,
+    MoqEndpoint,
+    Overview,
+    SystemCpu,
+    ListStreams,
+    ReadStream(StreamIdentifier),
+    ListSessions,
+    ReadSession(String),
+    EventHistory,
+    LiveEvents,
+    Metrics,
+    CpuProfile,
+}
+#[derive(Debug, Clone)]
+pub struct DiscoverIce {
+    pub stream: StreamIdentifier,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Action<'a> {
     Publish(&'a PublishIntent),
     Play(&'a PlayIntent),
     Describe(&'a DescribeIntent),
     Resource(&'a ResourceIntent),
+    DiscoverIce(&'a DiscoverIce),
+    Management(&'a ManagementAction),
 }
 mod sealed {
     pub trait Sealed {}
@@ -99,29 +173,82 @@ intent!(PublishIntent, Publish);
 intent!(PlayIntent, Play);
 intent!(DescribeIntent, Describe);
 intent!(ResourceIntent, Resource);
+intent!(DiscoverIce, DiscoverIce);
+intent!(ManagementAction, Management);
 
-/// Scope and intent are bound together in AuthorizedRequest.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Subject {
+    Anonymous,
+    /// Digest of a random per-session proof. Only a matching live WHEP
+    /// resource can recognize this subject as its owner.
+    WhepResource([u8; 32]),
+    Authenticated {
+        issuer: Arc<str>,
+        id: Arc<str>,
+    },
+    Internal(Arc<str>),
+}
+impl fmt::Debug for Subject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Anonymous => "Anonymous",
+            Self::WhepResource(_) => "WhepResource(..)",
+            Self::Authenticated { .. } => "Authenticated(..)",
+            Self::Internal(_) => "Internal(..)",
+        })
+    }
+}
+impl Subject {
+    pub fn same_owner(&self, other: &Self) -> bool {
+        !matches!(self, Self::Anonymous) && self == other
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub subject: Subject,
+    pub expires_at: Option<Instant>,
+}
+impl Identity {
+    pub fn authenticated(issuer: impl Into<Arc<str>>, id: impl Into<Arc<str>>) -> Self {
+        Self {
+            subject: Subject::Authenticated {
+                issuer: issuer.into(),
+                id: id.into(),
+            },
+            expires_at: None,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Grant {
-    pub subject: Option<String>,
-    pub expires_at: Option<SystemTime>,
+    pub subject: Subject,
+    pub expires_at: Option<Instant>,
     pub attributes: PublicAttributes,
+    instance_id: Option<String>,
 }
 impl Grant {
     pub fn is_expired(&self) -> bool {
-        self.expires_at
-            .is_some_and(|expiry| expiry <= SystemTime::now())
+        self.expires_at.is_some_and(|d| d <= Instant::now())
+    }
+    pub fn access_scope(&self) -> AccessScope {
+        use std::{
+            hash::{BuildHasher, RandomState},
+            sync::LazyLock,
+        };
+        static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        AccessScope {
+            partition: HASH.hash_one((&self.subject, &self.instance_id, self.attributes.label())),
+            instance_id: self.instance_id.clone(),
+        }
+    }
+    pub async fn expired(&self) {
+        match self.expires_at {
+            Some(d) => tokio::time::sleep_until(d).await,
+            None => std::future::pending().await,
+        }
     }
 }
-impl fmt::Debug for Grant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Grant")
-            .field("has_subject", &self.subject.is_some())
-            .field("expires_at", &self.expires_at)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Borrowed only while checking the current request. The target may contain
 /// sensitive data and is never stored in RequestMeta or AuthorizedRequest.
 #[derive(Clone, Copy)]
@@ -132,16 +259,24 @@ pub struct RtspRequestLine<'a> {
 
 pub struct AuthRequest<'a> {
     pub meta: &'a RequestMeta,
-    pub action: Action<'a>,
     pub credential: &'a AuthCredential,
     pub rtsp: Option<RtspRequestLine<'a>>,
 }
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthorizedRequest<T> {
     meta: RequestMeta,
     payload: T,
     grant: Grant,
+    policy: Arc<dyn AccessPolicy>,
+}
+impl<T: fmt::Debug> fmt::Debug for AuthorizedRequest<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizedRequest")
+            .field("meta", &self.meta)
+            .field("payload", &self.payload)
+            .field("grant", &self.grant)
+            .finish_non_exhaustive()
+    }
 }
 impl<T> AuthorizedRequest<T> {
     pub fn meta(&self) -> &RequestMeta {
@@ -163,10 +298,12 @@ pub enum AuthError {
     #[error("authentication required")]
     Unauthorized {
         reason: String,
-        challenge: Option<String>,
+        challenge: Challenge,
     },
     #[error("forbidden")]
     Forbidden { reason: String },
+    #[error("authorization temporarily unavailable")]
+    Unavailable,
 }
 impl fmt::Debug for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -177,7 +314,7 @@ impl AuthError {
     pub fn unauthorized(reason: impl Into<String>) -> Self {
         Self::Unauthorized {
             reason: reason.into(),
-            challenge: Some("Bearer".into()),
+            challenge: Challenge::Bearer,
         }
     }
     pub fn forbidden(reason: impl Into<String>) -> Self {
@@ -187,176 +324,29 @@ impl AuthError {
     }
 }
 
-pub type AuthFuture<'a> = Pin<Box<dyn Future<Output = Result<Grant, AuthError>> + Send + 'a>>;
-pub type SharedAuthMiddleware = Arc<dyn AuthMiddleware>;
-pub trait AuthMiddleware: Send + Sync + fmt::Debug {
-    fn authenticate<'a>(&'a self, _request: &'a AuthRequest<'_>) -> AuthFuture<'a> {
-        Box::pin(async { Err(AuthError::forbidden("no media policy")) })
-    }
-    fn authenticate_stun<'a>(&'a self, _request: &'a StunAuthRequest) -> StunAuthFuture<'a> {
-        Box::pin(async { Err(StunAuthError::Forbidden) })
-    }
+#[derive(Clone, PartialEq, Eq)]
+pub enum Challenge {
+    Bearer,
+    DigestSha256 { realm: String, nonce: String },
 }
-
-pub async fn authorize<T: Intent>(
-    auth: &SharedAuthMiddleware,
-    meta: RequestMeta,
-    payload: T,
-    credential: &AuthCredential,
-) -> Result<AuthorizedRequest<T>, AuthError> {
-    authorize_request(auth, meta, payload, credential, None).await
-}
-
-pub async fn authorize_rtsp<T: Intent>(
-    auth: &SharedAuthMiddleware,
-    meta: RequestMeta,
-    payload: T,
-    credential: &AuthCredential,
-    line: RtspRequestLine<'_>,
-) -> Result<AuthorizedRequest<T>, AuthError> {
-    authorize_request(auth, meta, payload, credential, Some(line)).await
-}
-
-async fn authorize_request<T: Intent>(
-    auth: &SharedAuthMiddleware,
-    meta: RequestMeta,
-    payload: T,
-    credential: &AuthCredential,
-    rtsp: Option<RtspRequestLine<'_>>,
-) -> Result<AuthorizedRequest<T>, AuthError> {
-    if rtsp.is_some() != (meta.protocol == AuthProtocol::Rtsp) {
-        return Err(AuthError::forbidden(
-            "missing or unexpected RTSP request line",
-        ));
-    }
-    let action = payload.action();
-    let allowed = match action {
-        Action::Publish(_) => matches!(
-            meta.protocol,
-            AuthProtocol::Whip | AuthProtocol::Rtsp | AuthProtocol::Rtmp | AuthProtocol::Moq
-        ),
-        Action::Play(_) => matches!(
-            meta.protocol,
-            AuthProtocol::Whep
-                | AuthProtocol::HttpFlv
-                | AuthProtocol::Rtsp
-                | AuthProtocol::Rtmp
-                | AuthProtocol::Moq
-        ),
-        Action::Describe(_) => meta.protocol == AuthProtocol::Rtsp,
-        Action::Resource(_) => meta.protocol == AuthProtocol::WebRtcResource,
-    };
-    if !allowed {
-        return Err(AuthError::forbidden("action outside protocol scope"));
-    }
-    let request = AuthRequest {
-        meta: &meta,
-        action,
-        credential,
-        rtsp,
-    };
-    let grant = auth.authenticate(&request).await?;
-    if grant.is_expired() {
-        return Err(AuthError::forbidden("expired grant"));
-    }
-    Ok(AuthorizedRequest {
-        meta,
-        payload,
-        grant,
-    })
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoopAuthMiddleware;
-impl AuthMiddleware for NoopAuthMiddleware {
-    fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
-        Box::pin(async { Ok(Grant::default()) })
-    }
-    fn authenticate_stun<'a>(&'a self, _: &'a StunAuthRequest) -> StunAuthFuture<'a> {
-        Box::pin(async { Ok(None) })
-    }
-}
-pub fn noop_auth_middleware() -> SharedAuthMiddleware {
-    Arc::new(NoopAuthMiddleware)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[derive(Debug)]
-    struct Policy;
-    impl AuthMiddleware for Policy {
-        fn authenticate<'a>(&'a self, req: &'a AuthRequest<'_>) -> AuthFuture<'a> {
-            Box::pin(async move {
-                let Action::Play(play) = req.action else {
-                    return Err(AuthError::forbidden("action"));
-                };
-                if play.stream.stream_name() != "allowed" {
-                    return Err(AuthError::forbidden("target"));
-                }
-                if !matches!(req.credential,AuthCredential::Bearer(t) if t=="NEVER_LOG") {
-                    return Err(AuthError::unauthorized("challenge"));
-                }
-                Ok(Grant {
-                    attributes: PublicAttributes::new("premium".into()).unwrap(),
-                    ..Default::default()
-                })
-            })
-        }
-    }
-    #[tokio::test]
-    async fn granted_intent_preserves_scope_and_never_keeps_credentials() {
-        let auth: SharedAuthMiddleware = Arc::new(Policy);
-        let meta = RequestMeta::new(AuthProtocol::Whep, None, None);
-        let intent = |name: &str| PlayIntent {
-            stream: StreamIdentifier::new("live".into(), name.into()).unwrap(),
-            options: Default::default(),
-        };
-        let cred = AuthCredential::from_authorization_header("Bearer NEVER_LOG").unwrap();
-        assert!(!format!("{cred:?}").contains("NEVER_LOG"));
-        let granted = authorize(&auth, meta.clone(), intent("allowed"), &cred)
-            .await
-            .unwrap();
-        assert_eq!(granted.grant().attributes.label(), Some("premium"));
-        assert!(!format!("{granted:?}").contains("NEVER_LOG"));
-        assert!(matches!(
-            authorize(&auth, meta.clone(), intent("other"), &cred).await,
-            Err(AuthError::Forbidden { .. })
-        ));
-        assert!(matches!(
-            authorize(&auth, meta, intent("allowed"), &AuthCredential::None).await,
-            Err(AuthError::Unauthorized { .. })
-        ));
-    }
-    #[tokio::test]
-    async fn invalid_scope_and_expired_grants_cannot_enter_the_service() {
-        #[derive(Debug)]
-        struct Expired;
-        impl AuthMiddleware for Expired {
-            fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
-                Box::pin(async {
-                    Ok(Grant {
-                        expires_at: Some(SystemTime::UNIX_EPOCH),
-                        ..Default::default()
-                    })
-                })
+impl fmt::Display for Challenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bearer => f.write_str("Bearer"),
+            Self::DigestSha256 { realm, nonce } => {
+                let quote = |s: &str| s.replace(['"', char::from(92)], "_");
+                write!(
+                    f,
+                    r#"Digest realm="{}", nonce="{}", algorithm=SHA-256, qop="auth""#,
+                    quote(realm),
+                    quote(nonce)
+                )
             }
         }
-        let expired: SharedAuthMiddleware = Arc::new(Expired);
-        let play = PlayIntent {
-            stream: StreamIdentifier::new("live".into(), "test".into()).unwrap(),
-            options: Default::default(),
-        };
-        for (policy, protocol) in [
-            (noop_auth_middleware(), AuthProtocol::Whip),
-            (noop_auth_middleware(), AuthProtocol::Stun),
-            (expired, AuthProtocol::Whep),
-        ] {
-            let meta = RequestMeta::new(protocol, None, None);
-            assert!(matches!(
-                authorize(&policy, meta, play.clone(), &AuthCredential::None).await,
-                Err(AuthError::Forbidden { .. })
-            ));
-        }
     }
+}
+
+pub type AuthFuture<'a> = Pin<Box<dyn Future<Output = Result<Identity, AuthError>> + Send + 'a>>;
+pub trait Authenticator: Send + Sync + fmt::Debug {
+    fn authenticate<'a>(&'a self, request: &'a AuthRequest<'_>) -> AuthFuture<'a>;
 }

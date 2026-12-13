@@ -13,12 +13,13 @@ use stun_formats::{
             XorMappedAddress,
         },
     },
-    builder::MessageBuilder,
+    builder::Signing,
     error_codes::{
         ERROR_CODE_BAD_REQUEST, ERROR_CODE_STALE_NONCE, ERROR_CODE_UNAUTHENTICATED,
         ERROR_CODE_UNKNOWN_ATTRIBUTE,
     },
-    header::{MessageClass, TransactionId},
+    errors::StunMessageResult,
+    header::MessageClass,
     message::Message,
     methods::StunMethod,
 };
@@ -38,7 +39,7 @@ pub const BASE_KNOWN_REQUIRED_ATTRS: &[u16] = &[
 ];
 
 /// Wire-level RFC 8489 §10 `MESSAGE-INTEGRITY` verification parameters for a single STUN/TURN request.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub enum StunIntegrityParams {
     /// Unauthenticated public RFC 8489 Binding request.
     #[default]
@@ -88,11 +89,29 @@ pub enum StunValidationError {
 }
 
 /// Validated STUN request together with any signing key needed to sign responses.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ValidatedStunRequest {
     pub message: Message,
     pub signing_key: Option<Vec<u8>>,
     pub username: Option<String>,
+}
+
+impl std::fmt::Debug for StunIntegrityParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "None",
+            Self::ShortTerm { .. } => "ShortTerm(..)",
+            Self::LongTerm { .. } => "LongTerm(..)",
+        })
+    }
+}
+
+impl std::fmt::Debug for ValidatedStunRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedStunRequest")
+            .field("message", &self.message)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,9 +150,6 @@ pub fn validate_stun_request(
         ));
     }
 
-    let tx_id = *msg.transaction_id();
-    let method = msg.message_method();
-
     // Step 1: Credential authentication (RFC 8489 §10.1.2 / §10.2.2)
     let (signing_key, parsed_user) = match integrity {
         StunIntegrityParams::None => {
@@ -161,8 +177,7 @@ pub fn validate_stun_request(
             // RFC 8489 §10.1.2: missing MESSAGE-INTEGRITY or missing USERNAME -> 400 Bad Request
             if !has_mi || user_attr.is_none() {
                 return Err(build_stun_error_rejection(
-                    method,
-                    tx_id,
+                    &msg,
                     ERROR_CODE_BAD_REQUEST,
                     StunErrorKind::BadRequest400,
                     None,
@@ -186,8 +201,7 @@ pub fn validate_stun_request(
             let integrity_ok = Message::verify_integrity(raw, password);
             if !username_ok || !integrity_ok {
                 return Err(build_stun_error_rejection(
-                    method,
-                    tx_id,
+                    &msg,
                     ERROR_CODE_UNAUTHENTICATED,
                     StunErrorKind::Unauthenticated401,
                     None,
@@ -206,8 +220,7 @@ pub fn validate_stun_request(
             let has_mi = msg.has_attr::<MessageIntegrity>();
             if !has_mi {
                 return Err(build_stun_error_rejection(
-                    method,
-                    tx_id,
+                    &msg,
                     ERROR_CODE_UNAUTHENTICATED,
                     StunErrorKind::Unauthenticated401,
                     None,
@@ -222,8 +235,7 @@ pub fn validate_stun_request(
 
             let (Some(u), Some(_r), Some(n)) = (uname, req_realm, req_nonce) else {
                 return Err(build_stun_error_rejection(
-                    method,
-                    tx_id,
+                    &msg,
                     ERROR_CODE_BAD_REQUEST,
                     StunErrorKind::BadRequest400,
                     None,
@@ -234,8 +246,7 @@ pub fn validate_stun_request(
 
             if n.0 != *nonce {
                 return Err(build_stun_error_rejection(
-                    method,
-                    tx_id,
+                    &msg,
                     ERROR_CODE_STALE_NONCE,
                     StunErrorKind::StaleNonce438,
                     None,
@@ -248,8 +259,7 @@ pub fn validate_stun_request(
                 && &u.0 != expected
             {
                 return Err(build_stun_error_rejection(
-                    method,
-                    tx_id,
+                    &msg,
                     ERROR_CODE_UNAUTHENTICATED,
                     StunErrorKind::Unauthenticated401,
                     None,
@@ -260,8 +270,7 @@ pub fn validate_stun_request(
 
             if !Message::verify_integrity(raw, integrity_key) {
                 return Err(build_stun_error_rejection(
-                    method,
-                    tx_id,
+                    &msg,
                     ERROR_CODE_UNAUTHENTICATED,
                     StunErrorKind::Unauthenticated401,
                     None,
@@ -287,8 +296,7 @@ pub fn validate_stun_request(
 
     if !unknown.is_empty() {
         return Err(build_stun_error_rejection(
-            method,
-            tx_id,
+            &msg,
             ERROR_CODE_UNKNOWN_ATTRIBUTE,
             StunErrorKind::UnknownAttribute420,
             signing_key.as_deref(),
@@ -330,8 +338,7 @@ pub fn handle_stun_binding_datagram(
     let msg = &validated.message;
     if msg.message_method() != StunMethod::BINDING {
         let err = build_stun_error_rejection(
-            msg.message_method(),
-            *msg.transaction_id(),
+            msg,
             ERROR_CODE_BAD_REQUEST,
             StunErrorKind::BadRequest400,
             validated.signing_key.as_deref(),
@@ -351,68 +358,59 @@ pub fn handle_stun_binding_datagram(
         return StunDatagramAction::Discard(StunDiscardReason::Malformed);
     }
 
-    let mut builder = MessageBuilder::new()
-        .binding()
-        .success()
-        .transaction_id(*msg.transaction_id())
-        .attr(&XorMappedAddress(src_addr))
-        .expect("encode XorMappedAddress");
-    if let Some(ref key) = validated.signing_key {
-        builder = builder.with_integrity_key(key.clone());
+    match encode_binding_success(msg, src_addr, validated.signing_key.as_deref()) {
+        Ok(bytes) => StunDatagramAction::Reply { bytes, error: None },
+        Err(_) => StunDatagramAction::Discard(StunDiscardReason::Malformed),
     }
-    let bytes = builder
-        .with_fingerprint()
-        .build()
-        .expect("build STUN Binding Success")
-        .encode()
-        .expect("encode STUN Binding Success");
-
-    StunDatagramAction::Reply { bytes, error: None }
 }
 
-pub fn build_stun_error_rejection(
-    method: StunMethod,
-    tx_id: TransactionId,
+/// Encode a Binding response to an authenticated or public Binding request.
+pub fn encode_binding_success(
+    request: &Message,
+    src_addr: SocketAddr,
+    signing_key: Option<&[u8]>,
+) -> StunMessageResult<Vec<u8>> {
+    Message::success_response(request)
+        .attr(&XorMappedAddress(src_addr))?
+        .finish(Signing::fingerprint().with_optional_integrity_key(signing_key))?
+        .encode()
+}
+
+fn build_stun_error_rejection(
+    request: &Message,
     code: u16,
     kind: StunErrorKind,
     signing_key: Option<&[u8]>,
     realm_nonce: Option<(&str, &str)>,
     unknown_attrs: Option<Vec<u16>>,
 ) -> StunValidationError {
-    let mut builder = MessageBuilder::new()
-        .method(method)
-        .error()
-        .transaction_id(tx_id)
-        .attr(&ErrorCode::new(code))
-        .expect("encode ErrorCode");
+    match encode_stun_error(request, code, signing_key, realm_nonce, unknown_attrs) {
+        Ok(response_bytes) => StunValidationError::ErrorResponse {
+            kind,
+            response_bytes,
+        },
+        Err(_) => StunValidationError::SilentDiscard(StunDiscardReason::Malformed),
+    }
+}
 
+/// Encode a challenge or protocol error with the request's method and transaction ID.
+pub fn encode_stun_error(
+    request: &Message,
+    code: u16,
+    signing_key: Option<&[u8]>,
+    realm_nonce: Option<(&str, &str)>,
+    unknown_attrs: Option<Vec<u16>>,
+) -> StunMessageResult<Vec<u8>> {
+    let mut builder = Message::error_response(request).attr(&ErrorCode::new(code))?;
     if let Some((realm, nonce)) = realm_nonce {
         builder = builder
-            .attr(&Realm(realm.to_owned()))
-            .expect("encode Realm")
-            .attr(&Nonce(nonce.to_owned()))
-            .expect("encode Nonce");
+            .attr(&Realm(realm.to_owned()))?
+            .attr(&Nonce(nonce.to_owned()))?;
     }
-
     if let Some(unknown) = unknown_attrs {
-        builder = builder
-            .attr(&UnknownAttributes(unknown))
-            .expect("encode UnknownAttributes");
+        builder = builder.attr(&UnknownAttributes(unknown))?;
     }
-
-    if let Some(key) = signing_key {
-        builder = builder.with_integrity_key(key.to_vec());
-    }
-
-    let response_bytes = builder
-        .with_fingerprint()
-        .build()
-        .expect("build STUN Error Response")
+    builder
+        .finish(Signing::fingerprint().with_optional_integrity_key(signing_key))?
         .encode()
-        .expect("encode STUN Error Response");
-
-    StunValidationError::ErrorResponse {
-        kind,
-        response_bytes,
-    }
 }

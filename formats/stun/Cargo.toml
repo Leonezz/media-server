@@ -13,4 +13,4 @@ crate-type = ["lib"]
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
 utils = { workspace = true }
-wire-codec = { workspace = true }
+wire-codec = { workspace = true, features = ["framed"] }

@@ -1,5 +1,7 @@
+use super::requests::{CenterCommand, Cleanup, CleanupTicket, CommandQuota, acquire};
+use std::sync::Arc;
 use stream_types::StreamIdentifier;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::{
     errors::{StreamCenterError, StreamCenterResult},
@@ -14,26 +16,18 @@ type Reply<T> = oneshot::Sender<StreamCenterResult<T>>;
 #[derive(Debug)]
 pub enum StreamCenterEvent {
     Publish {
+        trace: observability::PublicationTrace,
         request: PublishRequest,
         result_sender: Reply<Publication>,
-    },
-    Unpublish {
-        key: PublicationKey,
-        writer: mpsc::Sender<crate::gop::MediaFrame>,
-        result_sender: Reply<()>,
     },
     Subscribe {
         request: SubscribeRequest,
         result_sender: Reply<Subscription>,
     },
-    Unsubscribe {
-        key: PublicationKey,
-        id: SubscriptionId,
-    },
     Describe {
         stream_id: StreamIdentifier,
         preferred_layer: Option<String>,
-        result_sender: Reply<StreamDescription>,
+        result_sender: Reply<(StreamDescription, OwnedSemaphorePermit)>,
     },
     SelectLayer {
         key: PublicationKey,
@@ -50,37 +44,225 @@ pub enum StreamCenterEvent {
     },
 }
 
+impl StreamCenterEvent {
+    pub(super) fn reject(self, error: StreamCenterError) {
+        match self {
+            Self::Publish { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Subscribe { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Describe { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::SelectLayer { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+            Self::Validate { result_sender, .. } => {
+                let _ = result_sender.send(Err(error));
+            }
+        }
+    }
+
+    // Conservative size classes after the field bounds below. A Publish
+    // carries up to 64 msid pairs and 32 RIDs. A negotiated Subscribe may
+    // retain the snapshot of all 32 layers. Cleanup never takes this quota.
+    fn command_bytes(&self) -> u32 {
+        match self {
+            Self::Publish { .. } => 64 * 1024,
+            Self::Subscribe { request, .. }
+                if matches!(
+                    request.condition,
+                    crate::events::SubscribeCondition::Negotiated(..)
+                ) =>
+            {
+                24 * 1024
+            }
+            _ => 4 * 1024,
+        }
+    }
+
+    fn reply_bytes(&self) -> u32 {
+        match self {
+            // The source charges the extra description bytes before cloning.
+            Self::Subscribe { .. } | Self::SelectLayer { .. } => 24 * 1024,
+            _ => 4 * 1024,
+        }
+    }
+
+    fn bounded(&self) -> bool {
+        let valid_id =
+            |id: &StreamIdentifier| id.app().len() <= 1024 && id.stream_name().len() <= 1024;
+        let valid_text = |id: &Option<String>| id.as_ref().is_none_or(|s| s.len() <= 256);
+        match self {
+            Self::Publish { request, .. } => {
+                let ids = &request.track_ids;
+                valid_id(&request.stream_id)
+                    && valid_text(&request.endpoint.session_id)
+                    && !matches!(&request.protocol,crate::stream_source::PublishProtocol::Custom(name) if name.len()>256)
+                    && ids.simulcast_rids.len() <= 32
+                    && ids
+                        .simulcast_rids
+                        .iter()
+                        .all(|s| !s.is_empty() && s.len() <= 256)
+                    && ids.video_msids.len() <= 32
+                    && ids.audio_msids.len() <= 32
+                    && ids
+                        .video_msids
+                        .iter()
+                        .chain(&ids.audio_msids)
+                        .all(|(id, track)| id.len() <= 256 && valid_text(track))
+            }
+            Self::Subscribe { request, .. } => {
+                valid_id(request.stream_id())
+                    && match &request.condition {
+                        crate::events::SubscribeCondition::Negotiated(plan, _) => plan.bounded(),
+                        _ => true,
+                    }
+                    && valid_text(&request.endpoint.session_id)
+                    && !matches!(&request.protocol,crate::stream_source::PlayProtocol::Custom(name) if name.len()>256)
+            }
+            Self::Describe {
+                stream_id,
+                preferred_layer,
+                ..
+            } => valid_id(stream_id) && valid_text(preferred_layer),
+            Self::SelectLayer {
+                key, target_layer, ..
+            } => valid_id(&key.stream_id) && valid_text(target_layer),
+            Self::Validate { key, .. } => valid_id(&key.stream_id),
+        }
+    }
+}
+#[derive(Debug)]
+pub(crate) enum Dispatch {
+    Registry {
+        tx: mpsc::Sender<CenterCommand>,
+        ordinary: Arc<Semaphore>,
+        replies: Arc<Semaphore>,
+        command_bytes: Arc<Semaphore>,
+        reply_bytes: Arc<Semaphore>,
+    },
+    #[cfg(feature = "test-support")]
+    Proxy(mpsc::Sender<StreamCenterEvent>),
+}
+
+impl Dispatch {
+    fn submit(&self, event: StreamCenterEvent) -> StreamCenterResult<()> {
+        if !event.bounded() {
+            return Err(StreamCenterError::RequestTooLarge);
+        }
+        match self {
+            Self::Registry {
+                tx,
+                ordinary,
+                command_bytes,
+                ..
+            } => {
+                let quota = CommandQuota {
+                    _slot: acquire(ordinary)?,
+                    bytes: command_bytes
+                        .clone()
+                        .try_acquire_many_owned(event.command_bytes())
+                        .map_err(|_| StreamCenterError::Busy)?,
+                };
+                tx.try_send(CenterCommand::Request(Box::new(event), quota))
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => StreamCenterError::Busy,
+                        mpsc::error::TrySendError::Closed(_) => StreamCenterError::Closed,
+                    })
+            }
+            #[cfg(feature = "test-support")]
+            Self::Proxy(tx) => tx.try_send(event).map_err(|_| StreamCenterError::Closed),
+        }
+    }
+    pub(crate) fn cleanup(&self, cleanup: Cleanup, ticket: Arc<CleanupTicket>) {
+        match self {
+            Self::Registry { tx, .. } => {
+                if let Err(mpsc::error::TrySendError::Full(CenterCommand::Cleanup(_, ticket))) =
+                    tx.try_send(CenterCommand::Cleanup(cleanup, ticket))
+                {
+                    ticket.invariant_failed();
+                }
+            }
+            #[cfg(feature = "test-support")]
+            Self::Proxy(_) => unreachable!("test proxies only intercept ordinary requests"),
+        }
+    }
+}
+
 pub(crate) fn request<T: Send + 'static, F: FnOnce(Reply<T>) -> StreamCenterEvent>(
-    tx: &mpsc::UnboundedSender<StreamCenterEvent>,
+    tx: &Dispatch,
     command: F,
 ) -> StreamCenterResult<impl Future<Output = StreamCenterResult<T>> + Send + 'static + use<T, F>> {
     let (result_sender, rx) = oneshot::channel();
-    tx.send(command(result_sender))
-        .map_err(|_| StreamCenterError::Closed)?;
-    Ok(async move { rx.await.map_err(|_| StreamCenterError::Closed)? })
+    let event = command(result_sender);
+    let reply_quota = match tx {
+        Dispatch::Registry {
+            replies,
+            reply_bytes,
+            ..
+        } => Some((
+            acquire(replies)?,
+            reply_bytes
+                .clone()
+                .try_acquire_many_owned(event.reply_bytes())
+                .map_err(|_| StreamCenterError::Busy)?,
+        )),
+        #[cfg(feature = "test-support")]
+        Dispatch::Proxy(_) => None,
+    };
+    tx.submit(event)?;
+    Ok(async move {
+        let _quota = reply_quota;
+        rx.await.map_err(|_| StreamCenterError::Closed)?
+    })
 }
 
 #[derive(Debug, Clone)]
-pub struct StreamCenterHandle(pub(super) mpsc::UnboundedSender<StreamCenterEvent>);
+pub struct StreamCenterHandle(pub(super) Arc<Dispatch>);
 
 impl StreamCenterHandle {
+    #[tracing::instrument(
+        target = "yams.span",
+        name = "stream.publish",
+        skip_all,
+        fields(publication_id)
+    )]
     pub async fn publish(&self, request_data: PublishRequest) -> StreamCenterResult<Publication> {
-        request(&self.0, |result_sender| StreamCenterEvent::Publish {
+        let publication = request(&self.0, |result_sender| StreamCenterEvent::Publish {
+            trace: observability::PublicationTrace::capture(),
             request: request_data,
             result_sender,
         })?
-        .await
+        .await?;
+        tracing::Span::current()
+            .record("publication_id", tracing::field::display(publication.id()));
+        Ok(publication)
     }
 
+    #[tracing::instrument(
+        target = "yams.span",
+        name = "stream.subscribe",
+        skip_all,
+        fields(publication_id)
+    )]
     pub async fn subscribe(
         &self,
         request_data: SubscribeRequest,
     ) -> StreamCenterResult<Subscription> {
-        request(&self.0, |result_sender| StreamCenterEvent::Subscribe {
+        let subscription = request(&self.0, |result_sender| StreamCenterEvent::Subscribe {
             request: request_data,
             result_sender,
         })?
-        .await
+        .await?;
+        tracing::Span::current().record(
+            "publication_id",
+            tracing::field::display(subscription.publication().id),
+        );
+        subscription.publication_trace.link_current();
+        Ok(subscription)
     }
 
     pub async fn describe(
@@ -102,6 +284,7 @@ impl StreamCenterHandle {
             result_sender,
         })?
         .await
+        .map(|(description, _bytes)| description)
     }
 }
 
@@ -110,24 +293,24 @@ impl StreamCenterHandle {
 #[cfg(feature = "test-support")]
 pub mod test_support {
     pub use super::StreamCenterEvent;
-    use super::{StreamCenterError, StreamCenterHandle, StreamCenterResult, Subscription, mpsc};
+    use super::{StreamCenterHandle, StreamCenterResult, Subscription, mpsc};
 
-    pub fn channel() -> (
-        StreamCenterHandle,
-        mpsc::UnboundedReceiver<StreamCenterEvent>,
-    ) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (StreamCenterHandle(tx), rx)
+    pub fn channel() -> (StreamCenterHandle, mpsc::Receiver<StreamCenterEvent>) {
+        let (tx, rx) = mpsc::channel(128);
+        (
+            StreamCenterHandle(std::sync::Arc::new(super::Dispatch::Proxy(tx))),
+            rx,
+        )
     }
 
     pub fn forward(
         handle: &StreamCenterHandle,
         event: StreamCenterEvent,
     ) -> StreamCenterResult<()> {
-        handle.0.send(event).map_err(|_| StreamCenterError::Closed)
+        handle.0.submit(event)
     }
 
     pub fn override_center(sub: &mut Subscription, handle: &StreamCenterHandle) {
-        sub.registration.center = handle.0.downgrade();
+        sub.registration.center = std::sync::Arc::downgrade(&handle.0);
     }
 }

@@ -26,7 +26,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
-        HttpResponseHead, message::response_header_value, transport::MaybeTlsStream,
+        HttpResponseHead, message::response_header_value,
     },
     tap::{TapHttpHeadIo, WireTap},
     tls::ClientTlsConfig,
@@ -98,7 +98,10 @@ impl HttpClientBackend for HyperHttpBackend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Connection<T>> {
-        let stream = MaybeTlsStream::dial(endpoint, tls_cfg, connect_timeout, &tap).await?;
+        let stream = crate::dial::Dialer::new(connect_timeout, endpoint.is_tls.then_some(tls_cfg))
+            .connect(&endpoint.host, endpoint.port, &mut tap.clone())
+            .await?
+            .stream;
         let sniffer_reset = Arc::new(AtomicBool::new(false));
         let tap_io = ResettableTapIo {
             inner: TapHttpHeadIo::new(stream, tap),

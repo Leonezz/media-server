@@ -8,15 +8,13 @@ impl WireEncode for SpsExtRelated {
     type Error = H264CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let count = self.extension_count()?;
         writer.write_u8(u8::from(self.chroma_format_idc) | 0b1111_1100);
-        writer.write_u8((self.bit_depth_luma_minus8 & 0b111) | 0b1111_1000);
-        writer.write_u8((self.bit_depth_chroma_minus8 & 0b111) | 0b1111_1000);
-        let ext_cnt = u8::try_from(self.sequence_parameter_set_ext.len()).map_err(|_| {
-            H264CodecError::SyntaxError("too many sequence_parameter_set_ext".into())
-        })?;
-        writer.write_u8(ext_cnt);
-        for item in &self.sequence_parameter_set_ext {
-            let nalu = NalUnit::from(&item.parameter_set);
+        writer.write_u8(self.bit_depth_luma_minus8 | 0b1111_1000);
+        writer.write_u8(self.bit_depth_chroma_minus8 | 0b1111_1000);
+        writer.write_u8(count);
+        for item in self.extensions() {
+            let nalu = NalUnit::from(item);
             writer.try_with_u16_be_len(|w| nalu.encode(w))?;
         }
         Ok(())
@@ -27,11 +25,21 @@ impl WireEncode for AvcDecoderConfigurationRecord {
     type Error = H264CodecError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.configuration_version != 1 {
+            return Err(H264CodecError::UnknownAvcDecoderConfigurationVersion(
+                self.configuration_version,
+            ));
+        }
+        if !matches!(self.length_size_minus_one, 0 | 1 | 3) {
+            return Err(H264CodecError::InvalidLengthSizeMinusOne(
+                self.length_size_minus_one,
+            ));
+        }
         writer.write_u8(self.configuration_version);
         writer.write_u8(self.avc_profile_indication);
         writer.write_u8(self.profile_compatibility);
         writer.write_u8(self.avc_level_indication);
-        writer.write_u8((self.length_size_minus_one & 0b11) | (0b111_111 << 2));
+        writer.write_u8(self.length_size_minus_one | (0b111_111 << 2));
         let sps_cnt = u8::try_from(self.sequence_parameter_sets.len())
             .ok()
             .filter(|&c| c <= 31)

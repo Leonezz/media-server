@@ -27,6 +27,8 @@ pub enum AmfError {
     NestingTooDeep,
     #[error("AMF inspection value limit exceeded")]
     InspectionLimit,
+    #[error("AMF expanded value budget exceeded")]
+    ExpansionLimit,
     #[error("unexpected timezone in amf0: offset: {offset}")]
     UnexpectedTimeZone { offset: i16 },
     #[error("invalid value for a unix date: {milliseconds}")]

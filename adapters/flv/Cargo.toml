@@ -28,3 +28,7 @@ codec-av1 = { workspace = true }
 flv-formats = { workspace = true }
 media-core = { workspace = true }
 wire-codec = { workspace = true }
+
+[dev-dependencies]
+moq-adapter = { workspace = true }
+moq-formats = { workspace = true }

@@ -98,6 +98,7 @@ impl Answer {
             Some(track)
         });
 
+        super::validate_bundle(video.as_ref(), audio.as_ref())?;
         if video.is_none() && audio.is_none() {
             return Err(WebRtcProtoError::Negotiation(
                 "peer rejected all offered video and audio media tracks".into(),

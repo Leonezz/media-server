@@ -62,7 +62,7 @@ fn packet(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Packet>
         .source
         .slice_bytes(frame.payload_range.clone())
         .map_err(failed)?;
-    let parsed = OpusPacket::decode_from_bytes(bytes.clone()).map_err(failed)?;
+    let parsed = OpusPacket::decode_exact(bytes.clone()).map_err(failed)?;
     if parsed.frames.iter().any(|f| f.len() > MAX_CODED_FRAME_LEN) {
         return Err(failed("coded frame exceeds the Opus size limit"));
     }
@@ -99,7 +99,7 @@ fn layout(session: &AnalysisSession, frame: &MediaFrame, packet: &Packet) -> Dec
         .source
         .slice_bytes(header.payload_range.clone())
         .map_err(failed)?;
-    let head = OpusHead::decode_from_bytes(bytes).map_err(failed)?;
+    let head = OpusHead::decode_exact(bytes).map_err(failed)?;
     if !matches!(head.channel_mapping, OpusChannelMapping::Family0) {
         return Err(DecodeError::UnsupportedTrack(
             "Only mono and stereo Opus streams are supported".into(),

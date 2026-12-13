@@ -22,7 +22,7 @@ fn unknown_application_feedback_keeps_the_complete_fci() {
             2,
         ];
         raw.extend_from_slice(fci);
-        let packet = RtcpPacket::decode_from_slice(&raw).unwrap();
+        let packet = RtcpPacket::decode_exact(&raw[..]).unwrap();
         assert!(matches!(
             &packet,
             RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Unknown {
@@ -52,7 +52,9 @@ fn incomplete_fci_entries_retain_format_specific_errors() {
         let header = RtcpCommonHeader {
             payload_type,
             count,
-            ..Default::default()
+            version: 2,
+            padding: false,
+            length: 3,
         };
         let mut reader = ByteReader::from_slice(&[0; 11]);
         let err = RtcpFeedbackPacket::decode_with(&mut reader, header).unwrap_err();
@@ -77,7 +79,7 @@ fn twcc_header_and_padding_follow_the_current_status_list() {
     assert_eq!(&wire[..4], &[0xaf, 205, 0, 5]);
     assert_eq!(&wire[20..], &[0xa0, 0, 9, 1]);
     assert_eq!(
-        RtcpCommonHeader::decode_from_slice(&wire).unwrap(),
+        RtcpCommonHeader::decode_prefix(&wire[..]).unwrap().0,
         packet.get_header()
     );
 }
@@ -105,7 +107,7 @@ fn test_nack_pli_fir_roundtrip() {
         NackEntry::from_sequence_numbers(&[500, 502, 505]),
     )));
     let buf = nack.encode_to_bytes().unwrap();
-    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    let decoded = RtcpPacket::decode_exact(buf).unwrap();
     match decoded {
         RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(p)) => {
             assert_eq!(p.sender_ssrc, 0x1111_2222);
@@ -120,7 +122,7 @@ fn test_nack_pli_fir_roundtrip() {
         0xCCCC_DDDD,
     )));
     let buf = pli.encode_to_bytes().unwrap();
-    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    let decoded = RtcpPacket::decode_exact(buf).unwrap();
     match decoded {
         RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(p)) => {
             assert_eq!(p.sender_ssrc, 0xAAAA_BBBB);
@@ -138,7 +140,7 @@ fn test_nack_pli_fir_roundtrip() {
         }],
     )));
     let buf = fir.encode_to_bytes().unwrap();
-    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    let decoded = RtcpPacket::decode_exact(buf).unwrap();
     match decoded {
         RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Fir(p)) => {
             assert_eq!(p.entries.len(), 1);
@@ -153,7 +155,7 @@ fn test_nack_pli_fir_roundtrip() {
         vec![0xABCD_EF01],
     )));
     let buf = remb.encode_to_bytes().unwrap();
-    let decoded = RtcpPacket::decode_from_bytes(buf).unwrap();
+    let decoded = RtcpPacket::decode_exact(buf).unwrap();
     match decoded {
         RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(p)) => {
             assert_eq!(p.sender_ssrc, 0x1234_5678);
@@ -203,4 +205,55 @@ fn test_twcc_feedback_roundtrip_all_chunk_types_and_padding() {
         }
         other => panic!("expected TWCC, got {:?}", other),
     }
+}
+
+#[test]
+fn oversized_feedback_counts_and_invalid_time_leave_output_untouched() {
+    use crate::rtcp::compound_packet::RtcpCompoundPacket;
+    use tokio_util::bytes::BytesMut;
+
+    let mut twcc = RtcpTwccPacket::new(1, 2, 3, 4, 5, Vec::new());
+    twcc.statuses = vec![TwccPacketStatus::NotReceived; usize::from(u16::MAX) + 1];
+    for packet in [
+        RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(twcc)),
+        RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(RtcpTwccPacket::new(
+            1,
+            2,
+            3,
+            8_388_608,
+            5,
+            vec![],
+        ))),
+        RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Remb(RtcpRembPacket::new(
+            1,
+            2000,
+            vec![2; 256],
+        ))),
+    ] {
+        let mut output = BytesMut::from(&b"prefix"[..]);
+        assert!(packet.encode(&mut ByteWriter::new(&mut output)).is_err());
+        assert_eq!(&output[..], b"prefix");
+        assert!(
+            RtcpCompoundPacket::builder()
+                .packet(packet)
+                .build_reduced()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn padded_pli_reencodes_with_current_length_and_retains_inspection_fields() {
+    use wire_codec::WireInspect;
+    let wire = [0xa1, 206, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 4];
+    let report = RtcpPacket::inspect_slice(&wire);
+    assert!(
+        report
+            .tree
+            .find_by_path("body.unpadded.sender_ssrc")
+            .is_some()
+    );
+    let canonical = report.parsed.unwrap().encode_to_bytes().unwrap();
+    assert_eq!(&canonical[..4], &[0x81, 206, 0, 2]);
+    assert!(RtcpPacket::decode_exact(canonical).is_ok());
 }

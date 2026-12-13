@@ -1,0 +1,231 @@
+//! Source selection only. Parse domain values after choosing the winning source.
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use config::{File, FileFormat, Source};
+
+use crate::{
+    cli::AppCli,
+    errors::{AppError, AppResult},
+};
+
+pub(super) struct RawAppConfig {
+    fields: BTreeMap<&'static str, Input>,
+    pub(super) otlp_base: bool,
+}
+
+struct Input {
+    origin: &'static str,
+    value: String,
+}
+
+fn invalid(field: &str, origin: &'static str, reason: &'static str) -> AppError {
+    AppError::InvalidConfig {
+        field: field.into(),
+        origin,
+        reason,
+    }
+}
+
+type Sections = BTreeMap<String, config::Map<String, config::Value>>;
+
+fn read_file(path: &Path, origin: &'static str) -> AppResult<Sections> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|_| invalid("config", origin, "cannot read configuration file"))?;
+    let format = match path.extension().and_then(|v| v.to_str()) {
+        Some("ini") => FileFormat::Ini,
+        Some("toml") => FileFormat::Toml,
+        _ => return Err(invalid("config", origin, "expected an INI or TOML file")),
+    };
+    // Parser errors can include whole lines containing TURN credentials.
+    let sections = File::from_str(&contents, format)
+        .collect()
+        .map_err(|_| invalid("config", "file", "invalid file syntax"))?;
+    sections
+        .into_iter()
+        .map(|(section, value)| {
+            let table = value
+                .into_table()
+                .map_err(|_| invalid(&section, "file", "expected a configuration section"))?;
+            Ok((section, table))
+        })
+        .collect()
+}
+
+fn environment_key(section: &str, name: &str) -> String {
+    match (section, name) {
+        ("logger", _) => format!("YAM_LOG_{name}"),
+        ("observability", "service_name") => "OTEL_SERVICE_NAME".to_owned(),
+        ("observability", _) => format!("YAM_{name}"),
+        _ => format!("YAM_{}_{name}", section.trim_end_matches("_server")),
+    }
+    .to_ascii_uppercase()
+}
+
+impl RawAppConfig {
+    pub(super) fn load(cli: AppCli, env: impl Fn(&str) -> Option<String>) -> AppResult<Self> {
+        let env = |name: &str| {
+            env(name).filter(|value| !name.starts_with("OTEL_") || !value.trim().is_empty())
+        };
+        let mut file = if let Some(path) = cli.config {
+            read_file(&path, "CLI")?
+        } else if let Some(path) = env("YAM_CONFIG") {
+            read_file(Path::new(&path), "environment")?
+        } else {
+            BTreeMap::new()
+        };
+        let traces = env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
+        let base = env("OTEL_EXPORTER_OTLP_ENDPOINT");
+        let otlp_base = cli.otlp_endpoint.is_none()
+            && (cli.otlp_base_endpoint.is_some() || (traces.is_none() && base.is_some()));
+        let disabled = env("OTEL_SDK_DISABLED")
+            .filter(|_| cli.otlp_sdk_disabled.is_none())
+            .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some("false".to_owned()),
+                "false" | "0" => None,
+                _ => Some(raw),
+            });
+
+        let mut fields = BTreeMap::new();
+        let mut field = |key: &'static str, arg: Option<String>| -> AppResult<()> {
+            let (section, name) = key.split_once('.').expect("static section.field key");
+            let from_file = file.get_mut(section).and_then(|table| table.remove(name));
+            if file.get(section).is_some_and(|table| table.is_empty()) {
+                file.remove(section);
+            }
+            let environment = || match key {
+                "observability.otlp_endpoint" => traces.clone().or_else(|| base.clone()),
+                "observability.otlp_enable" => env("YAM_OTLP_ENABLE").or_else(|| disabled.clone()),
+                _ => env(&environment_key(section, name)),
+            };
+            let input = if let Some(value) = arg {
+                Input {
+                    origin: "CLI",
+                    value,
+                }
+            } else if let Some(value) = environment() {
+                Input {
+                    origin: "environment",
+                    value,
+                }
+            } else if let Some(value) = from_file {
+                Input {
+                    origin: "file",
+                    value: value
+                        .into_string()
+                        .map_err(|_| invalid(key, "file", "expected a scalar"))?,
+                }
+            } else {
+                return Ok(());
+            };
+            fields.insert(key, input);
+            Ok(())
+        };
+        let path = |value: PathBuf| {
+            value
+                .into_os_string()
+                .into_string()
+                .map_err(|_| invalid("path", "CLI", "expected a UTF-8 path"))
+        };
+        field("access.mode", None)?;
+        field("access.streams", None)?;
+        field("logger.level", cli.log_level)?;
+        field("logger.dir", cli.log_dir.map(path).transpose()?)?;
+        field("rtmp_server.enable", None)?;
+        field("rtmp_server.address", None)?;
+        field("rtmp_server.port", cli.rtmp_port.map(|v| v.to_string()))?;
+        field("rtmp_server.chunk_size", None)?;
+        field("rtmp_server.write_timeout_ms", None)?;
+        field("rtmp_server.read_timeout_ms", None)?;
+        field("rtsp_server.enable", None)?;
+        field("rtsp_server.address", None)?;
+        field("rtsp_server.port", cli.rtsp_port.map(|v| v.to_string()))?;
+        field("http_server.enable", None)?;
+        field("http_server.address", None)?;
+        field("http_server.port", cli.http_port.map(|v| v.to_string()))?;
+        field("webrtc_server.enable", None)?;
+        field(
+            "webrtc_server.address",
+            cli.webrtc_address.map(|v| v.to_string()),
+        )?;
+        field("webrtc_server.port", cli.webrtc_port.map(|v| v.to_string()))?;
+        field("webrtc_server.candidate_ips", cli.webrtc_candidate_ips)?;
+        field("webrtc_server.announced_ips", cli.webrtc_announced_ips)?;
+        field("webrtc_server.ice_mode", cli.webrtc_ice_mode)?;
+        field("webrtc_server.ice_tcp", cli.webrtc_ice_tcp)?;
+        field("webrtc_server.allow_tcp_fallback", None)?;
+        field("webrtc_server.require_dual_stack", None)?;
+        field("webrtc_server.ice_servers", cli.webrtc_ice_servers)?;
+        field("webrtc_server.ice_timeout_ms", None)?;
+        field("moq_server.enable", cli.moq_enable.map(|v| v.to_string()))?;
+        field("moq_server.address", cli.moq_address.map(|v| v.to_string()))?;
+        field("moq_server.port", cli.moq_port.map(|v| v.to_string()))?;
+        field("moq_server.webtransport_path", None)?;
+        field(
+            "moq_server.cert_path",
+            cli.moq_cert_path.map(path).transpose()?,
+        )?;
+        field(
+            "moq_server.key_path",
+            cli.moq_key_path.map(path).transpose()?,
+        )?;
+        field(
+            "moq_server.max_concurrent_sessions",
+            cli.moq_max_concurrent_sessions.map(|v| v.to_string()),
+        )?;
+        field(
+            "moq_server.max_pending_video_groups",
+            cli.moq_max_pending_video_groups.map(|v| v.to_string()),
+        )?;
+        field("moq_server.setup_timeout_ms", None)?;
+        field("moq_server.idle_timeout_ms", None)?;
+        field(
+            "observability.otlp_enable",
+            cli.otlp_enable
+                .or_else(|| cli.otlp_sdk_disabled.filter(|v| *v).map(|_| false))
+                .map(|v| v.to_string()),
+        )?;
+        field(
+            "observability.otlp_endpoint",
+            cli.otlp_endpoint.or(cli.otlp_base_endpoint),
+        )?;
+        field("observability.service_name", cli.otlp_service_name)?;
+        field("observability.prometheus_url", cli.prometheus_url)?;
+        field("observability.grafana_url", cli.grafana_url)?;
+        field("observability.grafana_embed_url", cli.grafana_embed_url)?;
+        field("observability.jaeger_url", cli.jaeger_url)?;
+        if let Some((section, table)) = file.into_iter().next() {
+            let key = table
+                .keys()
+                .min()
+                .map(|key| format!("{section}.{key}"))
+                .unwrap_or(section);
+            return Err(invalid(&key, "file", "unknown field or section"));
+        }
+        Ok(Self { fields, otlp_base })
+    }
+
+    pub(super) fn error(&self, key: &str, reason: &'static str) -> AppError {
+        invalid(
+            key,
+            self.fields.get(key).map_or("default", |v| v.origin),
+            reason,
+        )
+    }
+
+    pub(super) fn value(&self, key: &str) -> Option<&str> {
+        self.fields.get(key).map(|v| v.value.trim())
+    }
+
+    pub(super) fn get<T: FromStr>(&self, key: &str, default: T) -> AppResult<T> {
+        match self.value(key) {
+            None => Ok(default),
+            Some(raw) => raw
+                .parse()
+                .map_err(|_| self.error(key, "invalid value or out of range")),
+        }
+    }
+}

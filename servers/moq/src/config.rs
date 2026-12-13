@@ -1,39 +1,69 @@
 use std::{
     net::{IpAddr, Ipv4Addr},
+    num::NonZeroUsize,
     path::PathBuf,
+    time::Duration,
 };
 
-use serde::{Deserialize, Serialize};
+use moq_proto::moqt_engine::DEFAULT_PENDING_VIDEO_GROUPS;
+use quinn_proto::{IdleTimeout, VarInt};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Default)]
+pub enum CertificateSource {
+    #[default]
+    Ephemeral,
+    Pem(PemFiles),
+}
+
+#[derive(Clone)]
+pub struct PemFiles {
+    pub(crate) cert: PathBuf,
+    pub(crate) key: PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("certificate and private key paths must be specified together and nonempty")]
+pub struct InvalidCertificatePair;
+
+impl TryFrom<(Option<PathBuf>, Option<PathBuf>)> for CertificateSource {
+    type Error = InvalidCertificatePair;
+
+    fn try_from(paths: (Option<PathBuf>, Option<PathBuf>)) -> Result<Self, Self::Error> {
+        match paths {
+            (None, None) => Ok(Self::Ephemeral),
+            (Some(cert), Some(key))
+                if !cert.as_os_str().is_empty() && !key.as_os_str().is_empty() =>
+            {
+                Ok(Self::Pem(PemFiles { cert, key }))
+            }
+            _ => Err(InvalidCertificatePair),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct MoqServerConfig {
-    pub enable: bool,
     pub address: IpAddr,
     pub port: u16,
     pub webtransport_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert_path: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_path: Option<PathBuf>,
-    pub max_concurrent_sessions: usize,
-    pub max_pending_video_groups: usize,
-    pub setup_timeout_ms: u64,
-    pub idle_timeout_ms: u64,
+    pub certificate: CertificateSource,
+    pub max_concurrent_sessions: NonZeroUsize,
+    pub max_pending_video_groups: NonZeroUsize,
+    pub setup_timeout: Duration,
+    pub idle_timeout: IdleTimeout,
 }
 
 impl Default for MoqServerConfig {
     fn default() -> Self {
         Self {
-            enable: false,
             address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 4443,
             webtransport_path: "/moq".to_owned(),
-            cert_path: None,
-            key_path: None,
-            max_concurrent_sessions: 2048,
-            max_pending_video_groups: 2,
-            setup_timeout_ms: 5_000,
-            idle_timeout_ms: 30_000,
+            certificate: CertificateSource::Ephemeral,
+            max_concurrent_sessions: NonZeroUsize::new(2048).unwrap(),
+            max_pending_video_groups: DEFAULT_PENDING_VIDEO_GROUPS,
+            setup_timeout: Duration::from_secs(5),
+            idle_timeout: VarInt::from_u32(30_000).into(),
         }
     }
 }

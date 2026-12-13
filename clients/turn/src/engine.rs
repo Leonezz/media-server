@@ -17,8 +17,9 @@ use tokio_util::bytes::Bytes;
 use iana_formats::protocol_numbers::{ProtocolNumberStatic, UDP};
 use stun_formats::{
     attributes::rfc8489::{ErrorCode, Nonce, Realm, Username, XorMappedAddress},
-    builder::MessageBuilder,
+    builder::{MessageBuilder, Signing},
     error_codes::{ERROR_CODE_STALE_NONCE, ERROR_CODE_UNAUTHENTICATED},
+    errors::StunMessageError,
     header::{MessageClass, TransactionId},
     message::Message as StunMessage,
 };
@@ -33,6 +34,7 @@ use turn_formats::{
     channel_data::{
         ChannelData, TURN_CHANNEL_DATA_FIRST_BYTE_MAX, TURN_CHANNEL_DATA_FIRST_BYTE_MIN,
     },
+    errors::TurnMessageResult,
     message::Message as TurnMessage,
     methods,
 };
@@ -228,58 +230,51 @@ impl TurnClientEngine {
         }
     }
 
-    fn apply_auth(&self, mut builder: MessageBuilder) -> MessageBuilder {
+    fn finish_request(&self, mut builder: MessageBuilder) -> TurnMessageResult<Bytes> {
+        let mut signing = Signing::fingerprint();
         if let (Some(realm), Some(nonce)) = (&self.realm, &self.nonce)
             && !self.config.username.is_empty()
         {
             builder = builder
-                .attr(&Username(self.config.username.clone()))
-                .expect("encode Username")
-                .attr(&Realm(realm.clone()))
-                .expect("encode Realm")
-                .attr(&Nonce(nonce.clone()))
-                .expect("encode Nonce")
-                .with_long_term_integrity(&self.config.username, realm, &self.config.password);
+                .attr(&Username(self.config.username.clone()))?
+                .attr(&Realm(realm.clone()))?
+                .attr(&Nonce(nonce.clone()))?;
+            signing = signing.with_long_term_integrity(
+                &self.config.username,
+                realm,
+                &self.config.password,
+            );
         }
-        builder.with_fingerprint()
+        Ok(Bytes::from(builder.finish(signing)?.encode()?))
     }
 
-    fn build_allocate_bytes(&self, tx_id: TransactionId) -> Bytes {
-        let builder = MessageBuilder::new()
-            .method(methods::ALLOCATE)
-            .request()
-            .transaction_id(tx_id)
-            .attr(&RequestedTransport::new(UDP::PROTOCOL))
-            .expect("encode RequestedTransport")
-            .attr(&Lifetime::new(self.config.requested_lifetime_secs))
-            .expect("encode Lifetime");
-        let msg = self.apply_auth(builder).build().expect("build ALLOCATE");
-        Bytes::from(msg.encode().expect("encode ALLOCATE"))
+    fn build_allocate_bytes(&self, tx_id: TransactionId) -> TurnMessageResult<Bytes> {
+        self.finish_request(
+            StunMessage::request(methods::ALLOCATE, tx_id)
+                .attr(&RequestedTransport::new(UDP::PROTOCOL))?
+                .attr(&Lifetime::new(self.config.requested_lifetime_secs))?,
+        )
     }
 
-    fn build_refresh_bytes(&self, tx_id: TransactionId, lifetime_secs: u32) -> Bytes {
-        let builder = MessageBuilder::new()
-            .method(methods::REFRESH)
-            .request()
-            .transaction_id(tx_id)
-            .attr(&Lifetime::new(lifetime_secs))
-            .expect("encode Lifetime");
-        let msg = self.apply_auth(builder).build().expect("build REFRESH");
-        Bytes::from(msg.encode().expect("encode REFRESH"))
+    fn build_refresh_bytes(
+        &self,
+        tx_id: TransactionId,
+        lifetime_secs: u32,
+    ) -> TurnMessageResult<Bytes> {
+        self.finish_request(
+            StunMessage::request(methods::REFRESH, tx_id).attr(&Lifetime::new(lifetime_secs))?,
+        )
     }
 
-    fn build_permission_bytes(&self, tx_id: TransactionId, peer_ip: IpAddr) -> Bytes {
-        let builder = MessageBuilder::new()
-            .method(methods::CREATE_PERMISSION)
-            .request()
-            .transaction_id(tx_id)
-            .attr(&XorPeerAddress::new(SocketAddr::new(peer_ip, 0)))
-            .expect("encode XorPeerAddress");
-        let msg = self
-            .apply_auth(builder)
-            .build()
-            .expect("build CREATE-PERMISSION");
-        Bytes::from(msg.encode().expect("encode CREATE-PERMISSION"))
+    fn build_permission_bytes(
+        &self,
+        tx_id: TransactionId,
+        peer_ip: IpAddr,
+    ) -> TurnMessageResult<Bytes> {
+        self.finish_request(
+            StunMessage::request(methods::CREATE_PERMISSION, tx_id)
+                .attr(&XorPeerAddress::new(SocketAddr::new(peer_ip, 0)))?,
+        )
     }
 
     fn build_channel_bind_bytes(
@@ -287,28 +282,22 @@ impl TurnClientEngine {
         tx_id: TransactionId,
         channel: u16,
         peer_addr: SocketAddr,
-    ) -> Bytes {
-        let ch = ChannelNumber::new(channel).expect("valid channel number");
-        let builder = MessageBuilder::new()
-            .method(methods::CHANNEL_BIND)
-            .request()
-            .transaction_id(tx_id)
-            .attr(&ch)
-            .expect("encode ChannelNumber")
-            .attr(&XorPeerAddress::new(peer_addr))
-            .expect("encode XorPeerAddress");
-        let msg = self
-            .apply_auth(builder)
-            .build()
-            .expect("build CHANNEL-BIND");
-        Bytes::from(msg.encode().expect("encode CHANNEL-BIND"))
+    ) -> TurnMessageResult<Bytes> {
+        let ch = ChannelNumber::new(channel).ok_or_else(|| {
+            StunMessageError::InvalidAttribute("invalid TURN channel number".into())
+        })?;
+        self.finish_request(
+            StunMessage::request(methods::CHANNEL_BIND, tx_id)
+                .attr(&ch)?
+                .attr(&XorPeerAddress::new(peer_addr))?,
+        )
     }
 
     /// Initiate TURN `ALLOCATE` transaction.
-    pub fn start_allocate(&mut self, now: Instant) -> Bytes {
-        self.state = TurnClientState::Allocating;
+    pub fn start_allocate(&mut self, now: Instant) -> TurnMessageResult<Bytes> {
         let tx_id = self.new_tx_id();
-        let bytes = self.build_allocate_bytes(tx_id);
+        let bytes = self.build_allocate_bytes(tx_id)?;
+        self.state = TurnClientState::Allocating;
         let transmit = self.tx_pool.start_request(
             now,
             tx_id,
@@ -319,21 +308,21 @@ impl TurnClientEngine {
                 auth_retried: false,
             },
         );
-        transmit.bytes
+        Ok(transmit.bytes)
     }
 
     /// Gracefully deallocate (`REFRESH` with `LIFETIME = 0`).
-    pub fn start_deallocate(&mut self, now: Instant) -> Option<Bytes> {
+    pub fn start_deallocate(&mut self, now: Instant) -> TurnMessageResult<Option<Bytes>> {
         if !matches!(
             self.state,
             TurnClientState::Active | TurnClientState::Refreshing
         ) {
             self.state = TurnClientState::Closed;
-            return None;
+            return Ok(None);
         }
-        self.state = TurnClientState::Deallocating;
         let tx_id = self.new_tx_id();
-        let bytes = self.build_refresh_bytes(tx_id, 0);
+        let bytes = self.build_refresh_bytes(tx_id, 0)?;
+        self.state = TurnClientState::Deallocating;
         let transmit = self.tx_pool.start_request(
             now,
             tx_id,
@@ -345,23 +334,27 @@ impl TurnClientEngine {
                 auth_retried: false,
             },
         );
-        Some(transmit.bytes)
+        Ok(Some(transmit.bytes))
     }
 
     /// Ensure an IP permission exists on the TURN server for `peer_ip`.
-    pub fn ensure_permission(&mut self, now: Instant, peer_ip: IpAddr) -> Option<Bytes> {
+    pub fn ensure_permission(
+        &mut self,
+        now: Instant,
+        peer_ip: IpAddr,
+    ) -> TurnMessageResult<Option<Bytes>> {
         if self.state != TurnClientState::Active && self.state != TurnClientState::Refreshing {
-            return None;
+            return Ok(None);
         }
         if let Some(&renew_at) = self.permitted_ips.get(&peer_ip)
             && now < renew_at
         {
-            return None;
+            return Ok(None);
         }
+        let tx_id = self.new_tx_id();
+        let bytes = self.build_permission_bytes(tx_id, peer_ip)?;
         self.permitted_ips
             .insert(peer_ip, now + PERMISSION_RENEW_INTERVAL);
-        let tx_id = self.new_tx_id();
-        let bytes = self.build_permission_bytes(tx_id, peer_ip);
         let transmit = self.tx_pool.start_request(
             now,
             tx_id,
@@ -373,45 +366,49 @@ impl TurnClientEngine {
                 auth_retried: false,
             },
         );
-        Some(transmit.bytes)
+        Ok(Some(transmit.bytes))
     }
 
     /// Ensure a `ChannelBind` (`0x4000..=0x4FFF`) is established for `peer_addr`.
-    pub fn ensure_channel(&mut self, now: Instant, peer_addr: SocketAddr) -> Option<Bytes> {
+    pub fn ensure_channel(
+        &mut self,
+        now: Instant,
+        peer_addr: SocketAddr,
+    ) -> TurnMessageResult<Option<Bytes>> {
         if self.state != TurnClientState::Active && self.state != TurnClientState::Refreshing {
-            return None;
+            return Ok(None);
         }
         let channel = if let Some(existing) = self.peer_channels.get(&peer_addr) {
             if now < existing.renew_at {
-                return None;
+                return Ok(None);
             }
             existing.channel_number
         } else {
             if self.next_channel_number > ChannelNumber::MAX {
                 return self.ensure_permission(now, peer_addr.ip());
             }
-            let ch = self.next_channel_number;
+            self.next_channel_number
+        };
+
+        let tx_id = self.new_tx_id();
+        let bytes = self.build_channel_bind_bytes(tx_id, channel, peer_addr)?;
+        if let Some(entry) = self.peer_channels.get_mut(&peer_addr) {
+            entry.renew_at = now + CHANNEL_RENEW_INTERVAL;
+        } else {
             self.next_channel_number += 1;
             self.peer_channels.insert(
                 peer_addr,
                 BoundPeerChannel {
-                    channel_number: ch,
+                    channel_number: channel,
                     confirmed: false,
                     renew_at: now + CHANNEL_RENEW_INTERVAL,
                 },
             );
-            self.channel_to_peer.insert(ch, peer_addr);
-            ch
-        };
-
-        if let Some(entry) = self.peer_channels.get_mut(&peer_addr) {
-            entry.renew_at = now + CHANNEL_RENEW_INTERVAL;
+            self.channel_to_peer.insert(channel, peer_addr);
         }
         self.permitted_ips
             .insert(peer_addr.ip(), now + PERMISSION_RENEW_INTERVAL);
 
-        let tx_id = self.new_tx_id();
-        let bytes = self.build_channel_bind_bytes(tx_id, channel, peer_addr);
         let transmit = self.tx_pool.start_request(
             now,
             tx_id,
@@ -424,7 +421,7 @@ impl TurnClientEngine {
                 auth_retried: false,
             },
         );
-        Some(transmit.bytes)
+        Ok(Some(transmit.bytes))
     }
 
     /// Wrap an application/ICE/DTLS/SRTP packet destined for `peer_addr` via the TURN server.
@@ -436,32 +433,33 @@ impl TurnClientEngine {
         now: Instant,
         peer_addr: SocketAddr,
         payload: &[u8],
-    ) -> Vec<Bytes> {
-        let mut out = Vec::new();
+    ) -> TurnMessageResult<Vec<Bytes>> {
+        if payload.len() > usize::from(u16::MAX) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "TURN payload exceeds 65535 bytes",
+            )
+            .into());
+        }
         if let Some(ch) = self.peer_channels.get(&peer_addr)
             && ch.confirmed
         {
             let cd = ChannelData::new(ch.channel_number, payload.to_vec());
-            out.push(cd.encode().expect("encode ChannelData"));
-            return out;
+            return Ok(vec![cd.encode()?]);
         }
 
-        if let Some(bind_pkt) = self.ensure_channel(now, peer_addr) {
+        // Validate the indication before scheduling a bind or reserving a channel.
+        let ind = StunMessage::indication(methods::SEND, self.new_tx_id())
+            .attr(&XorPeerAddress::new(peer_addr))?
+            .attr(&Data::new(payload.to_vec()))?
+            .finish(Signing::default())?
+            .encode()?;
+        let mut out = Vec::new();
+        if let Some(bind_pkt) = self.ensure_channel(now, peer_addr)? {
             out.push(bind_pkt);
         }
-
-        let ind = MessageBuilder::new()
-            .method(methods::SEND)
-            .indication()
-            .transaction_id(self.new_tx_id())
-            .attr(&XorPeerAddress::new(peer_addr))
-            .expect("encode XorPeerAddress")
-            .attr(&Data::new(payload.to_vec()))
-            .expect("encode Data")
-            .build()
-            .expect("build SEND Indication");
-        out.push(Bytes::from(ind.encode().expect("encode SEND Indication")));
-        out
+        out.push(Bytes::from(ind));
+        Ok(out)
     }
 
     /// Process an inbound packet received from the TURN server.
@@ -616,12 +614,15 @@ impl TurnClientEngine {
             let new_realm = resp.get_attr::<Realm>().and_then(Result::ok).map(|r| r.0);
             let new_nonce = resp.get_attr::<Nonce>().and_then(Result::ok).map(|n| n.0);
             if let (Some(r), Some(n)) = (new_realm, new_nonce) {
-                self.realm = Some(r);
-                self.nonce = Some(n);
+                let previous_realm = self.realm.replace(r);
+                let previous_nonce = self.nonce.replace(n);
                 if let Some(retry) = self.retry_with_updated_auth(now, &tag) {
                     poll.transmits.push(retry.bytes);
                     return;
                 }
+                // Failed construction must not replace usable credentials.
+                self.realm = previous_realm;
+                self.nonce = previous_nonce;
             }
         }
 
@@ -638,14 +639,14 @@ impl TurnClientEngine {
             TurnTxTag::Allocate {
                 auth_retried: false,
             } => (
-                self.build_allocate_bytes(tx_id),
+                self.build_allocate_bytes(tx_id).ok()?,
                 TurnTxTag::Allocate { auth_retried: true },
             ),
             TurnTxTag::Refresh {
                 lifetime_secs,
                 auth_retried: false,
             } => (
-                self.build_refresh_bytes(tx_id, lifetime_secs),
+                self.build_refresh_bytes(tx_id, lifetime_secs).ok()?,
                 TurnTxTag::Refresh {
                     lifetime_secs,
                     auth_retried: true,
@@ -655,7 +656,7 @@ impl TurnClientEngine {
                 peer_ip,
                 auth_retried: false,
             } => (
-                self.build_permission_bytes(tx_id, peer_ip),
+                self.build_permission_bytes(tx_id, peer_ip).ok()?,
                 TurnTxTag::CreatePermission {
                     peer_ip,
                     auth_retried: true,
@@ -666,7 +667,8 @@ impl TurnClientEngine {
                 peer_addr,
                 auth_retried: false,
             } => (
-                self.build_channel_bind_bytes(tx_id, channel, peer_addr),
+                self.build_channel_bind_bytes(tx_id, channel, peer_addr)
+                    .ok()?,
                 TurnTxTag::ChannelBind {
                     channel,
                     peer_addr,
@@ -745,7 +747,13 @@ impl TurnClientEngine {
             self.refresh_at = None;
             let tx_id = self.new_tx_id();
             let secs = self.config.requested_lifetime_secs;
-            let bytes = self.build_refresh_bytes(tx_id, secs);
+            let Ok(bytes) = self.build_refresh_bytes(tx_id, secs) else {
+                self.state = TurnClientState::Failed;
+                poll.events.push(TurnClientEvent::Failed {
+                    reason: "could not encode TURN refresh".into(),
+                });
+                return poll;
+            };
             let transmit = self.tx_pool.start_request(
                 now,
                 tx_id,
@@ -771,8 +779,16 @@ impl TurnClientEngine {
                 .map(|(&peer, _)| peer)
                 .collect();
             for peer in due_peers {
-                if let Some(pkt) = self.ensure_channel(now, peer) {
-                    poll.transmits.push(pkt);
+                match self.ensure_channel(now, peer) {
+                    Ok(Some(pkt)) => poll.transmits.push(pkt),
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.state = TurnClientState::Failed;
+                        poll.events.push(TurnClientEvent::Failed {
+                            reason: "could not encode TURN channel renewal".into(),
+                        });
+                        return poll;
+                    }
                 }
             }
         }
@@ -786,6 +802,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_challenge_does_not_install_credentials_or_start_a_retry() {
+        let now = Instant::now();
+        let server = "203.0.113.1:3478".parse().unwrap();
+        let mut client = TurnClientEngine::new(TurnClientConfig::new(server, "alice", "secret"));
+        let request = StunMessage::decode(&client.start_allocate(now).unwrap()).unwrap();
+        let challenge = StunMessage::error_response(&request)
+            .attr(&ErrorCode::new(ERROR_CODE_UNAUTHENTICATED))
+            .unwrap()
+            .attr(&Realm("x".repeat(65480)))
+            .unwrap()
+            .attr(&Nonce("nonce".into()))
+            .unwrap()
+            .finish(Signing::fingerprint())
+            .unwrap()
+            .encode()
+            .unwrap();
+        let poll = client.handle_packet(now, server, &challenge);
+        assert!(poll.transmits.is_empty());
+        assert!(matches!(
+            poll.events.as_slice(),
+            [TurnClientEvent::Failed { .. }]
+        ));
+        assert_eq!(client.state(), TurnClientState::Failed);
+        assert!(client.realm.is_none() && client.nonce.is_none());
+        assert!(client.next_timeout().is_none());
+    }
+
+    #[test]
+    fn rejected_indication_does_not_reserve_a_channel() {
+        let server = "203.0.113.1:3478".parse().unwrap();
+        let peer = "198.51.100.99:9000".parse().unwrap();
+        let mut client = TurnClientEngine::new(TurnClientConfig::new(server, "alice", "secret"));
+        client.state = TurnClientState::Active;
+        for size in [65528, 65536] {
+            assert!(
+                client
+                    .send_to_peer(Instant::now(), peer, &vec![0; size])
+                    .is_err()
+            );
+        }
+        assert!(client.peer_channels.is_empty());
+        assert!(client.permitted_ips.is_empty());
+        assert!(client.next_timeout().is_none());
+    }
+
+    #[test]
     fn test_turn_client_401_challenge_allocate_channel_bind_and_relay_data() {
         let t0 = Instant::now();
         let server: SocketAddr = "203.0.113.1:3478".parse().unwrap();
@@ -795,22 +857,18 @@ mod tests {
 
         let mut client = TurnClientEngine::new(TurnClientConfig::new(server, "alice", "secret"));
 
-        let alloc1 = client.start_allocate(t0);
+        let alloc1 = client.start_allocate(t0).unwrap();
         let msg1 = StunMessage::decode(&alloc1).unwrap();
         assert!(!msg1.has_authentication());
 
-        let challenge = MessageBuilder::new()
-            .method(methods::ALLOCATE)
-            .error()
-            .transaction_id(*msg1.transaction_id())
+        let challenge = StunMessage::error_response(&msg1)
             .attr(&ErrorCode::new(ERROR_CODE_UNAUTHENTICATED))
             .unwrap()
             .attr(&Realm("yams.turn".into()))
             .unwrap()
             .attr(&Nonce("nonce-1".into()))
             .unwrap()
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint())
             .unwrap()
             .encode()
             .unwrap();
@@ -821,19 +879,14 @@ mod tests {
         let key = utils::crypto::hash::md5_hash(b"alice:yams.turn:secret");
         assert!(StunMessage::verify_integrity(&poll1.transmits[0], &key));
 
-        let alloc_ok = MessageBuilder::new()
-            .method(methods::ALLOCATE)
-            .success()
-            .transaction_id(*msg2.transaction_id())
+        let alloc_ok = StunMessage::success_response(&msg2)
             .attr(&XorRelayedAddress::new(relay))
             .unwrap()
             .attr(&XorMappedAddress(mapped))
             .unwrap()
             .attr(&Lifetime::new(600))
             .unwrap()
-            .with_integrity_key(key.to_vec())
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_integrity_key(&key))
             .unwrap()
             .encode()
             .unwrap();
@@ -846,24 +899,23 @@ mod tests {
             [TurnClientEvent::Allocated { rtt: Some(_), .. }]
         ));
 
-        let pkts = client.send_to_peer(t0 + Duration::from_millis(30), peer, b"hello");
+        let pkts = client
+            .send_to_peer(t0 + Duration::from_millis(30), peer, b"hello")
+            .unwrap();
         assert_eq!(pkts.len(), 2);
         let ch_req = StunMessage::decode(&pkts[0]).unwrap();
         assert_eq!(ch_req.message_method(), methods::CHANNEL_BIND);
 
-        let ch_ok = MessageBuilder::new()
-            .method(methods::CHANNEL_BIND)
-            .success()
-            .transaction_id(*ch_req.transaction_id())
-            .with_integrity_key(key.to_vec())
-            .with_fingerprint()
-            .build()
+        let ch_ok = StunMessage::success_response(&ch_req)
+            .finish(Signing::fingerprint().with_integrity_key(&key))
             .unwrap()
             .encode()
             .unwrap();
         client.handle_packet(t0 + Duration::from_millis(40), server, &ch_ok);
 
-        let cd_pkts = client.send_to_peer(t0 + Duration::from_millis(45), peer, b"world");
+        let cd_pkts = client
+            .send_to_peer(t0 + Duration::from_millis(45), peer, b"world")
+            .unwrap();
         assert_eq!(cd_pkts.len(), 1);
         assert_eq!(&cd_pkts[0][..4], &[0x40, 0x00, 0x00, 0x05]);
 

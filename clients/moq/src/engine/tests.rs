@@ -32,11 +32,12 @@ fn make_synthetic_vp8_keyframe() -> Bytes {
     Bytes::from(raw)
 }
 
-#[test]
-fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
+#[tokio::test]
+async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
     for alpn in [ALPN_MOQT, ALPN_H3] {
         let srv_cfg_raw = MoqServerConfig::default();
-        let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).unwrap();
+        let (quic_server_cfg, cert_resolver) =
+            build_quic_server_config(&srv_cfg_raw).await.unwrap();
         let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
 
         let quic_client_cfg = build_quic_client_config(
@@ -128,13 +129,14 @@ fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                     ChannelLayout::Stereo,
                     20_000_000,
                 ),
-                payload: Bytes::from_static(b"opus-sans-io"),
+                payload: Bytes::from_static(b"\x84\xff\xfe"),
             })
             .unwrap();
 
         let mut tx_buf = Vec::with_capacity(65536);
         let mut srv_resp_buf = Vec::with_capacity(4096);
         let mut received_frames = Vec::new();
+        let mut video_tracks = Vec::new();
 
         for _ in 0..40 {
             let mut progressed = false;
@@ -201,8 +203,10 @@ fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
             }
 
             for ev in cli.poll_events() {
-                if let MoqClientEngineEvent::Frame(f) = ev {
-                    received_frames.push(f);
+                match ev {
+                    MoqClientEngineEvent::Frame(f) => received_frames.push(f),
+                    MoqClientEngineEvent::VideoTrack { active } => video_tracks.push(active),
+                    _ => {}
                 }
             }
 
@@ -211,6 +215,7 @@ fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
             }
         }
 
+        assert_eq!(video_tracks, [true]);
         assert!(
             received_frames
                 .iter()
@@ -299,8 +304,8 @@ fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
     }
 }
 
-#[test]
-fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
+#[tokio::test]
+async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
     use codec_h264::{
         avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
         nalu::NalUnit,
@@ -311,16 +316,15 @@ fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
     use wire_codec::{WireDecode as _, WireEncode as _};
 
     // Baseline 320x192 H.264 SPS & PPS
-    let sps = NalUnit::decode_from_bytes(Bytes::from_static(&[
+    let sps = NalUnit::decode_exact(Bytes::from_static(&[
         0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x41, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
         0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
     ]))
     .unwrap();
-    let pps =
-        NalUnit::decode_from_bytes(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xCB, 0x83, 0xCB, 0x20])).unwrap();
     let parsed_sps = Sps::try_from(&sps).unwrap();
     let parsed_pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::from((&parsed_sps, &parsed_pps));
+    let avcc = AvcDecoderConfigurationRecord::try_from((&parsed_sps, &parsed_pps)).unwrap();
     let avcc_bytes = avcc.encode_to_bytes().unwrap();
 
     let catalog = MsfCatalog {
@@ -378,7 +382,7 @@ fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
     let cat_json = Bytes::from(MsfCatalogDocument::Snapshot(catalog).to_json_vec().unwrap());
 
     let srv_cfg_raw = MoqServerConfig::default();
-    let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).unwrap();
+    let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).await.unwrap();
     let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
     let quic_client_cfg = build_quic_client_config(
         &[ALPN_MOQT.to_vec()],
@@ -557,9 +561,18 @@ fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
     // Switching to `video_high` must cancel `video_low`, subscribe `video_high`, and immediately emit VP9 config!
     let mut switch_frames = Vec::new();
     cli.select_video_track(now, "video_high");
+    let mut withdrawn = false;
     for ev in cli.poll_events() {
-        if let MoqClientEngineEvent::Frame(sf) = ev {
-            switch_frames.push(sf.frame);
+        match ev {
+            MoqClientEngineEvent::VideoTrack { active: false } => withdrawn = true,
+            MoqClientEngineEvent::Frame(sf) => {
+                assert!(
+                    withdrawn,
+                    "retire the previous video before delivering new config"
+                );
+                switch_frames.push(sf.frame);
+            }
+            _ => {}
         }
     }
     assert!(switch_frames.iter().any(|f| matches!(
@@ -567,4 +580,32 @@ fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switch() {
         MediaFrame::VideoConfig { config, .. }
             if matches!(config.as_ref(), VideoConfig::Vp9(c) if c.width == Some(1280) && c.height == Some(720))
     )));
+}
+
+#[test]
+fn invalid_quic_idle_timeout_is_not_silently_ignored() {
+    assert!(matches!(
+        build_quic_client_config(
+            &[ALPN_MOQT.to_vec()],
+            MoqCertVerification::SkipVerification,
+            Duration::MAX,
+            None
+        ),
+        Err(moq_proto::errors::MoqProtoError::TimeoutOverflow("idle"))
+    ));
+}
+
+#[test]
+fn invalid_quic_keep_alive_is_rejected_before_connect() {
+    assert!(matches!(
+        build_quic_client_config(
+            &[ALPN_MOQT.to_vec()],
+            MoqCertVerification::SkipVerification,
+            Duration::from_secs(30),
+            Some(Duration::MAX)
+        ),
+        Err(moq_proto::errors::MoqProtoError::TimeoutOverflow(
+            "keep-alive"
+        ))
+    ));
 }

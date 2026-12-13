@@ -1,8 +1,8 @@
 use std::time::Instant;
-use stream_types::{EndpointInfo, PlaybackOptions, PublicAttributes, StreamIdentifier};
+use stream_types::{EndpointInfo, PlaybackOptions, StreamIdentifier};
 
+use crate::delivery::MediaSender;
 use codec_common::video::VideoCodecCommon;
-use tokio::sync::mpsc;
 
 use crate::{
     events::SubscriptionId,
@@ -64,15 +64,18 @@ pub struct SubscriberLayerState {
 
 #[derive(Debug)]
 pub(crate) struct SubscribeHandler {
+    pub(crate) events: observability::EventSink,
     // Source-side removal is the acknowledgement, including source shutdown
     // before a queued unsubscribe signal could be handled.
-    pub(crate) _on_remove: tokio_util::sync::DropGuard,
+    pub(crate) owner: crate::events::ResourceOwner,
+    pub(crate) sequence: u64,
     pub(crate) negotiation: Option<crate::events::NegotiationSnapshot>,
     pub id: SubscriptionId,
     pub endpoint: EndpointInfo,
-    pub attributes: PublicAttributes,
+    #[cfg(any(test, feature = "test-support"))]
+    pub attributes: stream_types::PublicAttributes,
     pub options: PlaybackOptions,
-    pub data_sender: mpsc::Sender<MediaFrame>,
+    pub data_sender: MediaSender,
     pub stat: PlayStat,
     pub play_protocol: PlayProtocol,
     pub layer_state: SubscriberLayerState,
@@ -93,7 +96,20 @@ impl SubscribeHandler {
         {
             return true;
         }
-        let fail = self.data_sender.try_send(frame.clone()).is_err();
+        let result = self.data_sender.offer(self.sequence, &[frame], now);
+        if matches!(result, Ok(media_core::delivery::Offer::WaitingForKeyframe)) {
+            return true;
+        }
+        self.record(stream_key, frame, now, result.is_err())
+    }
+
+    pub(super) fn record(
+        &mut self,
+        stream_key: &StreamIdentifier,
+        frame: &MediaFrame,
+        now: Instant,
+        fail: bool,
+    ) -> bool {
         if !fail {
             self.stat.first_key_frame_sent |= frame.is_video_key_frame();
             self.stat.video_sh_sent |= frame.is_video() && frame.is_sequence_header();
@@ -116,13 +132,14 @@ impl SubscribeHandler {
                 stat.first_video_ms = Some(ms);
                 if let Some(ref sid) = ep.session_id {
                     observability::obs_event!(
-                        info,
-                        node = %sid,
-                        stream = %stream_key,
-                        domain = "media",
-                        kind = "session.first_video_frame",
+                        self.events,
+                        Info,
+                        "media",
+                        "session.first_video_frame",
+                        session_id = (sid).to_string(),
+                        stream = (stream_key).to_string(),
                         role = "play",
-                        protocol = %play_protocol_label(proto),
+                        protocol = (play_protocol_label(proto)).to_string(),
                         elapsed_ms = ms,
                         keyframe = frame.is_video_key_frame(),
                     );
@@ -139,13 +156,14 @@ impl SubscribeHandler {
                 stat.first_audio_ms = Some(ms);
                 if let Some(ref sid) = ep.session_id {
                     observability::obs_event!(
-                        info,
-                        node = %sid,
-                        stream = %stream_key,
-                        domain = "media",
-                        kind = "session.first_audio_frame",
+                        self.events,
+                        Info,
+                        "media",
+                        "session.first_audio_frame",
+                        session_id = (sid).to_string(),
+                        stream = (stream_key).to_string(),
                         role = "play",
-                        protocol = %play_protocol_label(proto),
+                        protocol = (play_protocol_label(proto)).to_string(),
                         elapsed_ms = ms,
                     );
                 }

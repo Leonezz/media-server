@@ -4,7 +4,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
+use server_utils::auth::AdmissionService;
 use stream_center::stream_center::StreamCenterHandle;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -25,7 +25,7 @@ use binding::ActiveStreamRole;
 
 const READ_SCRATCH_LEN: usize = 16 * 1024;
 const OUT_BUF_HIGH_WATERMARK: usize = 512 * 1024;
-const EGRESS_BATCH_CAP: usize = 64;
+const EGRESS_BATCH_CAP: usize = 1;
 
 /// Async Tokio TCP I/O & `StreamCenter` driver around the pure Sans-I/O [`RtmpSessionEngine`].
 pub struct RtmpSession {
@@ -35,11 +35,18 @@ pub struct RtmpSession {
     role: ActiveStreamRole,
     center: StreamCenterHandle,
     obs: RtmpSessionObs,
-    auth: SharedAuthMiddleware,
+    auth: AdmissionService,
+    connection: Option<server_utils::auth::VerifiedConnection>,
+    grant: Option<server_utils::auth::Grant>,
 }
 
 impl RtmpSession {
-    pub fn new(io: TcpStream, center: StreamCenterHandle, config: RtmpSessionConfig) -> Self {
+    pub fn new(
+        io: TcpStream,
+        center: StreamCenterHandle,
+        config: RtmpSessionConfig,
+        auth: AdmissionService,
+    ) -> Self {
         let peer_addr = io.peer_addr().ok();
         let _ = io.set_nodelay(true);
         Self {
@@ -49,13 +56,10 @@ impl RtmpSession {
             role: ActiveStreamRole::Idle,
             center,
             obs: RtmpSessionObs::noop(),
-            auth: noop_auth_middleware(),
+            auth,
+            connection: None,
+            grant: None,
         }
-    }
-
-    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
-        self.auth = auth;
-        self
     }
 
     pub fn with_observability(
@@ -82,12 +86,19 @@ impl RtmpSession {
         let mut egress_batch = Vec::with_capacity(EGRESS_BATCH_CAP);
 
         loop {
-            while let Some(event) = self.engine.step(
-                Instant::now(),
-                Self::now_epoch_ms(),
-                &s1_entropy,
-                &s2_entropy,
-            )? {
+            if self.grant.as_ref().is_some_and(|g| g.is_expired()) {
+                return Ok(());
+            }
+            let mut work = 0;
+            while work < 32
+                && let Some(event) = self.engine.step(
+                    Instant::now(),
+                    Self::now_epoch_ms(),
+                    &s1_entropy,
+                    &s2_entropy,
+                )?
+            {
+                work += 1;
                 if let Err(err) = self.handle_engine_event(event).await {
                     let _ = self.flush_all_outbound().await;
                     return Err(err);
@@ -116,9 +127,21 @@ impl RtmpSession {
 
             let has_outbound = self.engine.has_pending_outbound();
             let can_pull_play = self.engine.is_playing()
+                && self.obs.can_queue_egress()
                 && self.engine.pending_outbound_len() < OUT_BUF_HIGH_WATERMARK
                 && matches!(self.role, ActiveStreamRole::Playing(_));
-            let next_deadline = self.engine.poll_timeout();
+            let resume = work == 32 || self.engine.needs_step();
+            let next_deadline = self
+                .engine
+                .poll_timeout()
+                .into_iter()
+                .chain(
+                    self.grant
+                        .as_ref()
+                        .and_then(|g| g.expires_at)
+                        .map(|t| t.into_std()),
+                )
+                .min();
 
             enum LoopAction {
                 InboundRead(usize),
@@ -136,7 +159,7 @@ impl RtmpSession {
                 tokio::select! {
                     write_res = wr.write(out_slice), if has_outbound => {
                         match write_res {
-                            Ok(0) => LoopAction::PeerClosed,
+                            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
                             Ok(n) => LoopAction::OutboundWritten(n),
                             Err(err) if Self::is_transient_io(&err) => continue,
                             Err(err) if Self::is_peer_disconnect(&err) => {
@@ -146,8 +169,10 @@ impl RtmpSession {
                             Err(err) => return Err(RtmpServerError::Io(err)),
                         }
                     }
-                    read_res = rd.read(&mut read_scratch) => {
+                    _=tokio::task::yield_now(),if resume=>LoopAction::DeadlineReached,
+                    read_res = rd.read(&mut read_scratch), if !resume => {
                         match read_res {
+                            Ok(0) if self.engine.incomplete_input()=>return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
                             Ok(0) => LoopAction::PeerClosed,
                             Ok(n) => LoopAction::InboundRead(n),
                             Err(err) if Self::is_transient_io(&err) => continue,
@@ -187,7 +212,12 @@ impl RtmpSession {
                     let now = Instant::now();
                     for frame in egress_batch.drain(..) {
                         if self.engine.push_egress_frame(now, &frame)? {
-                            self.obs.on_egress_frame_sent(&frame);
+                            let end = self
+                                .engine
+                                .stats()
+                                .total_tx_bytes
+                                .saturating_add(self.engine.pending_outbound_len() as u64);
+                            self.obs.queue_egress(&frame, end);
                         }
                     }
                     self.obs.sync_engine(&self.engine.stats());
@@ -197,6 +227,59 @@ impl RtmpSession {
                     let _ = self.flush_all_outbound().await;
                     tracing::info!("rtmp connection closed cleanly by peer");
                     return Ok(());
+                }
+            }
+        }
+    }
+
+    // The command stays pinned while writes, EOF, timeouts and bounded
+    // read-ahead continue. No later command can overtake an outstanding one.
+    async fn external<T>(&mut self, operation: impl Future<Output = T>) -> RtmpServerResult<T> {
+        Self::drive_external(
+            &mut self.io,
+            &mut self.engine,
+            &mut self.obs,
+            self.grant.as_ref().and_then(|g| g.expires_at),
+            operation,
+        )
+        .await
+    }
+
+    async fn drive_external<T>(
+        io: &mut TcpStream,
+        engine: &mut RtmpSessionEngine,
+        obs: &mut RtmpSessionObs,
+        expiry: Option<tokio::time::Instant>,
+        operation: impl Future<Output = T>,
+    ) -> RtmpServerResult<T> {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut buffer = [0; 8192];
+        tokio::pin!(operation);
+        loop {
+            let deadline = engine
+                .poll_timeout()
+                .map(tokio::time::Instant::from_std)
+                .into_iter()
+                .chain(expiry)
+                .fold(until, std::cmp::min);
+            let (mut read, mut write) = io.split();
+            let available = (64 * 1024usize)
+                .saturating_sub(engine.buffered_input())
+                .min(buffer.len());
+            tokio::select! {
+                biased;
+                _=tokio::time::sleep_until(deadline)=>return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                value=&mut operation=>return Ok(value),
+                n=write.write(engine.out_buf()),if engine.has_pending_outbound()=>{
+                    let n=n?;
+                    if n==0{return Err(io::Error::from(io::ErrorKind::WriteZero).into());}
+                    engine.on_outbound_written(Instant::now(),n);
+                    obs.sync_engine(&engine.stats());
+                }
+                n=read.read(&mut buffer[..available]),if available>0=>{
+                    let n=n?;
+                    if n==0{return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());}
+                    engine.feed_inbound(Instant::now(),&buffer[..n]);
                 }
             }
         }
@@ -251,12 +334,18 @@ impl RtmpSession {
     }
 
     async fn flush_all_outbound(&mut self) -> io::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.flush_remaining())
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    }
+    async fn flush_remaining(&mut self) -> io::Result<()> {
         while self.engine.has_pending_outbound() {
             let n = self.io.write(self.engine.out_buf()).await?;
             if n == 0 {
-                break;
+                return Err(io::ErrorKind::WriteZero.into());
             }
             self.engine.on_outbound_written(Instant::now(), n);
+            self.obs.sync_engine(&self.engine.stats());
         }
         self.io.flush().await?;
         self.obs.sync_engine(&self.engine.stats());

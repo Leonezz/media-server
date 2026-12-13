@@ -1,4 +1,6 @@
-//! Ergonomic RFC 8489 STUN MessageBuilder with accurate `MESSAGE-INTEGRITY` and `FINGERPRINT` signing.
+//! STUN construction fixes the transaction context before encoding any attributes.
+
+use std::borrow::Cow;
 
 use tokio_util::bytes::BytesMut;
 use wire_codec::{ByteWriter, WireEncode};
@@ -8,151 +10,158 @@ use crate::{
         RawAttribute, StunAttributeExt,
         rfc8489::{FINGERPRINT_XOR_MASK, Fingerprint, MessageIntegrity, MessageIntegritySha256},
     },
-    errors::StunMessageResult,
+    errors::{StunMessageError, StunMessageResult},
     header::{MessageClass, MessageHeader, MessageType, TransactionId},
     message::Message,
     methods::StunMethod,
 };
 
-#[derive(Debug, Default)]
-pub struct MessageBuilder {
-    method: StunMethod,
-    message_class: MessageClass,
-    transaction_id: Option<TransactionId>,
-    attributes: Vec<RawAttribute>,
-    integrity_key: Option<Vec<u8>>,
-    integrity_sha256_key: Option<Vec<u8>>,
+/// Signing keys only live until finalization. Deliberately has no Debug implementation.
+#[derive(Default)]
+pub struct Signing<'a> {
+    sha1: Option<Cow<'a, [u8]>>,
+    sha256: Option<&'a [u8]>,
     fingerprint: bool,
 }
 
+impl<'a> Signing<'a> {
+    pub fn fingerprint() -> Self {
+        Self {
+            fingerprint: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_integrity_key(self, key: &'a [u8]) -> Self {
+        self.with_optional_integrity_key(Some(key))
+    }
+
+    pub fn with_optional_integrity_key(mut self, key: Option<&'a [u8]>) -> Self {
+        self.sha1 = key.map(Cow::Borrowed);
+        self
+    }
+
+    pub fn with_short_term_integrity(self, password: &'a str) -> Self {
+        self.with_integrity_key(password.as_bytes())
+    }
+
+    pub fn with_long_term_integrity(mut self, username: &str, realm: &str, password: &str) -> Self {
+        let input = format!("{username}:{realm}:{password}");
+        self.sha1 = Some(Cow::Owned(
+            utils::crypto::hash::md5_hash(input.as_bytes()).to_vec(),
+        ));
+        self
+    }
+
+    pub fn with_integrity_sha256(mut self, key: &'a [u8]) -> Self {
+        self.sha256 = Some(key);
+        self
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub struct MessageBuilder {
+    message: Message,
+}
+
+impl Message {
+    pub fn request(method: StunMethod, transaction_id: TransactionId) -> MessageBuilder {
+        MessageBuilder::new(method, MessageClass::Request, transaction_id)
+    }
+
+    pub fn indication(method: StunMethod, transaction_id: TransactionId) -> MessageBuilder {
+        MessageBuilder::new(method, MessageClass::Indication, transaction_id)
+    }
+
+    pub fn success_response(request: &Self) -> MessageBuilder {
+        MessageBuilder::new(
+            request.message_method(),
+            MessageClass::SuccessResponse,
+            *request.transaction_id(),
+        )
+    }
+
+    pub fn error_response(request: &Self) -> MessageBuilder {
+        MessageBuilder::new(
+            request.message_method(),
+            MessageClass::ErrorResponse,
+            *request.transaction_id(),
+        )
+    }
+}
+
 impl MessageBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn method(mut self, method: StunMethod) -> Self {
-        self.method = method;
-        self
-    }
-
-    pub fn binding(mut self) -> Self {
-        self.method = StunMethod::BINDING;
-        self
-    }
-
-    pub fn request(mut self) -> Self {
-        self.message_class = MessageClass::Request;
-        self
-    }
-
-    pub fn indication(mut self) -> Self {
-        self.message_class = MessageClass::Indication;
-        self
-    }
-
-    pub fn success(mut self) -> Self {
-        self.message_class = MessageClass::SuccessResponse;
-        self
-    }
-
-    pub fn error(mut self) -> Self {
-        self.message_class = MessageClass::ErrorResponse;
-        self
-    }
-
-    pub fn transaction_id(mut self, tx_id: TransactionId) -> Self {
-        self.transaction_id = Some(tx_id);
-        self
-    }
-
-    pub fn raw_attr(mut self, attr: RawAttribute) -> Self {
-        self.attributes.push(attr);
-        self
+    fn new(method: StunMethod, class: MessageClass, transaction_id: TransactionId) -> Self {
+        Self {
+            message: Message::empty(MessageHeader::new(
+                MessageType::new(method, class),
+                0,
+                transaction_id,
+            )),
+        }
     }
 
     pub fn attr<A: StunAttributeExt>(mut self, attr: &A) -> StunMessageResult<Self> {
-        let tx_id = *self
-            .transaction_id
-            .get_or_insert_with(TransactionId::new_random);
-        self.attributes.push(attr.to_raw_attr(&tx_id)?);
+        if matches!(
+            A::ATTR_TYPE,
+            MessageIntegrity::ATTR_TYPE
+                | MessageIntegritySha256::ATTR_TYPE
+                | Fingerprint::ATTR_TYPE
+        ) {
+            return Err(StunMessageError::ProtectedAttribute(A::ATTR_TYPE));
+        }
+        self.message.push(RawAttribute::encode_typed(
+            attr,
+            self.message.transaction_id(),
+        )?)?;
         Ok(self)
     }
 
-    /// Sign the message with RFC 8489 §14.5 `MESSAGE-INTEGRITY` (HMAC-SHA1) using a raw key.
-    pub fn with_integrity_key(mut self, key: Vec<u8>) -> Self {
-        self.integrity_key = Some(key);
-        self
-    }
-
-    /// Sign the message with RFC 8489 §14.5 `MESSAGE-INTEGRITY` (HMAC-SHA1) using a short-term key.
-    pub fn with_short_term_integrity(mut self, password: &str) -> Self {
-        self.integrity_key = Some(password.as_bytes().to_vec());
-        self
-    }
-
-    /// Sign the message with RFC 8489 §14.5 `MESSAGE-INTEGRITY` (HMAC-SHA1) using a long-term key
-    /// `MD5(username:realm:password)`.
-    pub fn with_long_term_integrity(mut self, username: &str, realm: &str, password: &str) -> Self {
-        let input = format!("{}:{}:{}", username, realm, password);
-        self.integrity_key = Some(utils::crypto::hash::md5_hash(input.as_bytes()).to_vec());
-        self
-    }
-
-    /// Sign the message with RFC 8489 §14.6 `MESSAGE-INTEGRITY-SHA256` using a raw key.
-    pub fn with_integrity_sha256(mut self, key: Vec<u8>) -> Self {
-        self.integrity_sha256_key = Some(key);
-        self
-    }
-
-    /// Append RFC 8489 §14.7 `FINGERPRINT` as the final attribute.
-    pub fn with_fingerprint(mut self) -> Self {
-        self.fingerprint = true;
-        self
-    }
-
-    fn serialize_prefix(
-        msg_type: MessageType,
-        tx_id: TransactionId,
-        attrs: &[RawAttribute],
-        extra_attr_wire_len: usize,
-    ) -> StunMessageResult<BytesMut> {
-        let body_len: usize = attrs.iter().map(RawAttribute::wire_len).sum();
-        let hdr = MessageHeader::new(msg_type, (body_len + extra_attr_wire_len) as u16, tx_id);
-        let mut buf = BytesMut::with_capacity(MessageHeader::LEN + body_len);
-        let mut writer = ByteWriter::new(&mut buf);
-        hdr.encode(&mut writer)?;
-        for attr in attrs {
-            attr.encode(&mut writer)?;
-        }
-        Ok(buf)
-    }
-
-    pub fn build(self) -> StunMessageResult<Message> {
-        let tx_id = self
-            .transaction_id
-            .unwrap_or_else(TransactionId::new_random);
-        let msg_type = MessageType::new(self.method, self.message_class);
-        let mut attrs = self.attributes;
-
-        if let Some(key) = self.integrity_key {
-            let signed = Self::serialize_prefix(msg_type, tx_id, &attrs, 24)?;
-            let digest = utils::crypto::hmac::sha1_hmac(&key, &signed);
-            attrs.push(MessageIntegrity(digest).to_raw_attr(&tx_id)?);
+    /// RFC 8489 §§14.5–14.7. Each integrity calculation covers the preceding
+    /// bytes with the length set to the end of the attribute being added.
+    pub fn finish(self, signing: Signing<'_>) -> StunMessageResult<Message> {
+        let mut message = self.message;
+        // Preflight the entire trailer before allocating a buffer or calculating a MAC.
+        let mut end = message.header().message_length;
+        let mut reserve = |len| -> StunMessageResult<u16> {
+            end = RawAttribute::extend_body_len(end, len)?;
+            Ok(end)
+        };
+        let sha1_end = signing.sha1.as_ref().map(|_| reserve(20)).transpose()?;
+        let sha256_end = signing.sha256.map(|_| reserve(32)).transpose()?;
+        let fingerprint_end = signing.fingerprint.then(|| reserve(4)).transpose()?;
+        if end == message.header().message_length {
+            return Ok(message);
         }
 
-        if let Some(key) = self.integrity_sha256_key {
-            let signed = Self::serialize_prefix(msg_type, tx_id, &attrs, 36)?;
-            let digest = utils::crypto::hmac::sha256_hmac(&key, &signed);
-            attrs.push(MessageIntegritySha256(digest.to_vec()).to_raw_attr(&tx_id)?);
+        let mut prefix = BytesMut::with_capacity(MessageHeader::LEN + usize::from(end));
+        WireEncode::encode(&message, &mut ByteWriter::new(&mut prefix))?;
+        if let (Some(key), Some(len)) = (signing.sha1, sha1_end) {
+            prefix[2..4].copy_from_slice(&len.to_be_bytes());
+            let mac = MessageIntegrity(utils::crypto::hmac::sha1_hmac(&key, &prefix));
+            let attr = RawAttribute::encode_typed(&mac, message.transaction_id())?;
+            attr.encode(&mut ByteWriter::new(&mut prefix))?;
+            message.push(attr)?;
         }
-
-        if self.fingerprint {
-            let buf = Self::serialize_prefix(msg_type, tx_id, &attrs, 8)?;
-            let fp = utils::crypto::crc::crc32(&buf) ^ FINGERPRINT_XOR_MASK;
-            attrs.push(Fingerprint(fp).to_raw_attr(&tx_id)?);
+        if let (Some(key), Some(len)) = (signing.sha256, sha256_end) {
+            prefix[2..4].copy_from_slice(&len.to_be_bytes());
+            let mac =
+                MessageIntegritySha256(utils::crypto::hmac::sha256_hmac(key, &prefix).to_vec());
+            let attr = RawAttribute::encode_typed(&mac, message.transaction_id())?;
+            attr.encode(&mut ByteWriter::new(&mut prefix))?;
+            message.push(attr)?;
         }
-
-        Ok(Message::new(MessageHeader::new(msg_type, 0, tx_id), attrs))
+        if let Some(len) = fingerprint_end {
+            prefix[2..4].copy_from_slice(&len.to_be_bytes());
+            let fingerprint =
+                Fingerprint(utils::crypto::crc::crc32(&prefix) ^ FINGERPRINT_XOR_MASK);
+            message.push(RawAttribute::encode_typed(
+                &fingerprint,
+                message.transaction_id(),
+            )?)?;
+        }
+        Ok(message)
     }
 }
 
@@ -175,15 +184,13 @@ mod tests {
             SocketAddr::from((Ipv4Addr::new(192, 168, 1, 42), 54321)),
             SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 12345)),
         ] {
-            let msg = Message::builder()
-                .success()
-                .binding()
-                .transaction_id(tx_id)
+            let req = Message::request(StunMethod::BINDING, tx_id)
+                .finish(Signing::default())
+                .unwrap();
+            let msg = Message::success_response(&req)
                 .attr(&XorMappedAddress(addr))
                 .unwrap()
-                .with_short_term_integrity(pwd)
-                .with_fingerprint()
-                .build()
+                .finish(Signing::fingerprint().with_short_term_integrity(pwd))
                 .unwrap();
 
             let raw = msg.encode().unwrap();
@@ -206,10 +213,7 @@ mod tests {
     #[test]
     fn test_ice_binding_request_with_ext_attrs() {
         let tx_id = TransactionId::new([0xAA; 12]);
-        let msg = Message::builder()
-            .request()
-            .binding()
-            .transaction_id(tx_id)
+        let msg = Message::request(StunMethod::BINDING, tx_id)
             .attr(&Username("local:remote".to_string()))
             .unwrap()
             .attr(&Priority(1862270975))
@@ -218,9 +222,7 @@ mod tests {
             .unwrap()
             .attr(&UseCandidate)
             .unwrap()
-            .with_short_term_integrity("pwd")
-            .with_fingerprint()
-            .build()
+            .finish(Signing::fingerprint().with_short_term_integrity("pwd"))
             .unwrap();
 
         let raw = msg.encode().unwrap();
@@ -236,5 +238,139 @@ mod tests {
         assert!(decoded.has_attr::<UseCandidate>());
         assert!(Message::verify_integrity(&raw, b"pwd"));
         assert!(Message::verify_fingerprint(&raw));
+    }
+
+    #[test]
+    fn ipv6_xor_is_reencoded_for_each_request_and_response() {
+        let addr = XorMappedAddress("[2001:db8::7]:8443".parse().unwrap());
+        let method = StunMethod::try_from(0xabc).unwrap();
+        assert!(matches!(
+            StunMethod::try_from(0x1000),
+            Err(StunMessageError::InvalidMethod(0x1000))
+        ));
+        let wire_addresses = [1, 2].map(|id| {
+            let tx = TransactionId::new([id; 12]);
+            let request = Message::request(method, tx)
+                .attr(&addr)
+                .unwrap()
+                .finish(Signing::default())
+                .unwrap();
+            for (builder, class) in [
+                (
+                    Message::success_response(&request),
+                    MessageClass::SuccessResponse,
+                ),
+                (
+                    Message::error_response(&request),
+                    MessageClass::ErrorResponse,
+                ),
+            ] {
+                let response = builder
+                    .attr(&addr)
+                    .unwrap()
+                    .finish(Signing::default())
+                    .unwrap();
+                let decoded = Message::decode(&response.encode().unwrap()).unwrap();
+                assert_eq!(decoded.message_class(), class);
+                assert_eq!(decoded.message_method(), method);
+                assert_eq!(decoded.transaction_id(), &tx);
+                assert_eq!(decoded.attributes(), request.attributes());
+                assert_eq!(
+                    decoded.get_attr::<XorMappedAddress>().unwrap().unwrap(),
+                    addr
+                );
+            }
+            request.attributes()[0].value.clone()
+        });
+        assert_ne!(wire_addresses[0], wire_addresses[1]);
+    }
+
+    struct Extension<const TYPE: u16>(Vec<u8>);
+
+    impl<const TYPE: u16> StunAttributeExt for Extension<TYPE> {
+        const ATTR_TYPE: u16 = TYPE;
+        fn decode_value(value: &[u8], _: &TransactionId) -> StunMessageResult<Self> {
+            Ok(Self(value.to_vec()))
+        }
+        fn encode_value(&self, _: &TransactionId) -> StunMessageResult<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn protected_attributes_cannot_be_added_by_type_or_extension() {
+        fn rejected<A: StunAttributeExt>(attr: A) {
+            let builder = Message::request(StunMethod::BINDING, TransactionId::new([0; 12]));
+            assert!(
+                matches!(builder.attr(&attr), Err(StunMessageError::ProtectedAttribute(code)) if code == A::ATTR_TYPE)
+            );
+        }
+        rejected(MessageIntegrity([0; 20]));
+        rejected(MessageIntegritySha256(vec![0; 32]));
+        rejected(Fingerprint(0));
+        rejected(Extension::<0x0008>(vec![]));
+        rejected(Extension::<0x001c>(vec![]));
+        rejected(Extension::<0x8028>(vec![]));
+    }
+
+    #[test]
+    fn signing_generates_one_trailer_in_protocol_order() {
+        let signing = Signing::fingerprint()
+            .with_integrity_sha256(b"second")
+            .with_integrity_key(b"old")
+            .with_integrity_key(b"first");
+        let msg = Message::request(StunMethod::BINDING, TransactionId::new([1; 12]))
+            .attr(&Username("a".into()))
+            .unwrap()
+            .finish(signing)
+            .unwrap();
+        let types: Vec<_> = msg.attributes().iter().map(|a| a.attr_type).collect();
+        assert_eq!(types, [0x0006, 0x0008, 0x001c, 0x8028]);
+        let raw = msg.encode().unwrap();
+        assert!(Message::verify_integrity(&raw, b"first"));
+        assert!(Message::verify_fingerprint(&raw));
+        // SHA-256 covers the padded USERNAME and the complete SHA-1 attribute.
+        let mut prefix = raw[..MessageHeader::LEN + 8 + 24].to_vec();
+        prefix[2..4].copy_from_slice(&(8u16 + 24 + 36).to_be_bytes());
+        assert_eq!(
+            msg.attributes()[2].value,
+            utils::crypto::hmac::sha256_hmac(b"second", &prefix)
+        );
+    }
+
+    #[test]
+    fn aligned_body_limit_includes_every_signing_attribute() {
+        let message = |len, signing| {
+            Message::indication(StunMethod::BINDING, TransactionId::new([3; 12]))
+                .attr(&Extension::<0xf001>(vec![0; len]))?
+                .finish(signing)
+        };
+        for (trailer, signing) in [
+            (0, Signing::default as fn() -> Signing<'static>),
+            (8, Signing::fingerprint),
+            (24, || Signing::default().with_integrity_key(b"key")),
+            (36, || Signing::default().with_integrity_sha256(b"key")),
+            (68, || {
+                Signing::fingerprint()
+                    .with_integrity_key(b"key")
+                    .with_integrity_sha256(b"key")
+            }),
+        ] {
+            let payload = 65_532 - trailer - 4;
+            let msg = message(payload, signing()).unwrap();
+            let encoded = msg.encode().unwrap();
+            assert_eq!(msg.header().message_length, 65_532);
+            assert_eq!(encoded.len(), MessageHeader::LEN + 65_532);
+            assert_eq!(Message::decode(&encoded).unwrap(), msg);
+            // A single extra octet rounds the body up to 65,536 bytes.
+            assert!(matches!(
+                message(payload + 1, signing()),
+                Err(StunMessageError::MessageTooLong)
+            ));
+        }
+        assert!(matches!(
+            message(65_536, Signing::default()),
+            Err(StunMessageError::MessageTooLong)
+        ));
     }
 }

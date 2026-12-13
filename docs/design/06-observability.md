@@ -1,6 +1,8 @@
 # Topic 06 · Observer、Probe 与可观测性架构
 
-**状态**　设计稿，尚未实施。现状基线为合并提交 `f6c3332`。复现结果取自与该提交源码相同的工作树。
+**状态**　在工作分支实现，待评审。观测树按实例登记和关闭，历史与实时事件共享游标。Studio 在切换服务器或访问范围时重置订阅。[OTLP](../../observability/src/otlp/mod.rs) 使用 OpenTelemetry SDK 和 HTTP Protobuf 导出，发布与订阅通过 Span Link 关联。本地收集器测试检查数据、拒绝、超时、队列饱和及关停尾批。
+
+第 1 节保留重构前基线 `f6c3332` 的问题与复现条件。后文的接口草图和验收计划用于对照实现。
 
 **决策**　Engine 和资源所有者产生事实，领域 Probe 将事实投影到指标、快照、事件与 Trace。Observer 只用于有独立消费者的局部同步通知。原始诊断保留独立 WireTap。关闭观测后，协议状态、身份、定时器、资源清理与媒体交付仍须正确。
 
@@ -61,7 +63,7 @@ flowchart TD
 
 [RtcpContext](../../servers/rtp/src/rtcp_context.rs) 和 [RtpParticipant](../../servers/rtp/src/participant.rs) 用 Observer 方法参与成员管理与收发统计。RTCP 报告依赖的状态直接由协议方法更新，明确本地收发方向与对端视角。用固定 RTP 序列验证生成的报告，不用可选观测是否安装决定协议行为。
 
-外部观察只接收已完成的结果。当前工作区未找到 `with_observer` 的实际注册调用。迁移时检查 [SimpleStatistics](../../servers/rtp/src/simple_statistics.rs) 的有效统计能否归入领域 Probe，随后删除无消费者的动态列表和空钩子。将来有多个独立观察者时，按具体领域引入小接口，避免一个跨协议的巨型 trait。
+外部观察只接收已完成的结果。当前工作区未找到 `with_observer` 的实际注册调用。迁移时检查 [SimpleStatistics](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtp/src/simple_statistics.rs) 的有效统计能否归入领域 Probe，随后删除无消费者的动态列表和空钩子。将来有多个独立观察者时，按具体领域引入小接口，避免一个跨协议的巨型 trait。
 
 [RTSP pre_response](../../servers/rtsp/src/obs/probes.rs) 按方法和响应状态推断会话状态，还可返回另一份响应。改为 Engine 提交后报告状态变化，最终响应生成后报告状态码。重复 SETUP、失败回滚、TEARDOWN 和轨道删除均读取真实状态。WebRTC 同样只报告引擎确认的 consent 时间，不能因又收到一个 ICE 报文就更新它。
 
@@ -185,7 +187,7 @@ probe.sample_if_due(now, || build_track_snapshot(&engine));
 
 ## 6. Trace、导出和原始采集
 
-[OTLP Layer](../../observability/src/otlp/layer.rs) 用流名和两秒窗口推测代次，生成固定 500 微秒的根 Span，缺少时长的事件默认 350 微秒。[Exporter](../../observability/src/otlp/exporter.rs) 手写 HTTP，未完整处理 TLS、响应状态和写入失败。替换为 `tracing`、[tracing-opentelemetry](https://docs.rs/tracing-opentelemetry/latest/tracing_opentelemetry/)、OpenTelemetry SDK 和 OTLP 导出器，保留按功能启用。
+[OTLP Layer](../../observability/src/otlp/layer.rs) 用流名和两秒窗口推测代次，生成固定 500 微秒的根 Span，缺少时长的事件默认 350 微秒。[Exporter](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/observability/src/otlp/exporter.rs) 手写 HTTP，未完整处理 TLS、响应状态和写入失败。替换为 `tracing`、[tracing-opentelemetry](https://docs.rs/tracing-opentelemetry/latest/tracing_opentelemetry/)、OpenTelemetry SDK 和 OTLP 导出器，保留按功能启用。
 
 | 场景 | 表达 |
 | --- | --- |

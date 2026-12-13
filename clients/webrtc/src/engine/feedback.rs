@@ -41,7 +41,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let pli = RtpMuxedEngine::build_pli(local_v_ssrc, media_ssrc);
         let compound = RtcpCompoundPacket::builder()
             .packet(RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)))
-            .build()?;
+            .build_reduced()?;
         self.send_rtcp_compound(now, &compound)
     }
 
@@ -78,7 +78,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 let rid = tx.rid(media_ssrc).map(str::to_owned);
                 let wall_now = self.clock_anchor.wall_at(now);
                 for mut pkt in retransmit_packets {
-                    self.attach_rtp_header_extensions(&mut pkt, wall_now, rid.as_deref(), is_rtx);
+                    self.attach_rtp_header_extensions(&mut pkt, wall_now, rid.as_deref(), is_rtx)?;
                     if is_rtx {
                         self.mux_engine.on_outgoing_rtx(media_ssrc, &pkt, now);
                     }
@@ -132,7 +132,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
 
         let (maybe_nack, abandoned) = self.mux_engine.poll_nack_at(local_v_ssrc, media_ssrc, now);
         if !abandoned.is_empty() {
-            let out = video.ingest.mark_abandoned(&abandoned)?;
+            let out = video.ingest.mark_abandoned(now, &abandoned)?;
             video.emit(now, out, &mut self.tap, &mut self.tap_seq, &mut self.events);
         }
 
@@ -154,7 +154,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(
                     nack,
                 )))
-                .build()?;
+                .build_reduced()?;
             self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())
@@ -198,7 +198,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                 .packet(RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Twcc(
                     twcc,
                 )))
-                .build()?;
+                .build_reduced()?;
             self.send_rtcp_compound(now, &compound)?;
         }
         Ok(())

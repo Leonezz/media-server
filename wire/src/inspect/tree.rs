@@ -7,7 +7,7 @@ mod tests;
 
 use std::{borrow::Cow, fmt};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 pub(crate) use builder::SyntaxTreeBuilder;
 pub use schema::{

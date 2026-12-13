@@ -1,5 +1,7 @@
 //! Assemble local SDP media sections and their shared BUNDLE transport.
 
+use std::net::Ipv4Addr;
+
 use iana_formats::media_types::SUBTYPE_RTX;
 use rand::Rng;
 use rtp_formats::{
@@ -11,10 +13,11 @@ use sdp_formats::{
         SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension,
         fmtp::FormatParameters, media_direction::MediaDirection, rtpmap::RtpMap,
     },
+    builder::{SdpBuilder, SdpMediaBuilder},
+    errors::{SDPError, SDPResult},
     session::{
-        SDPAddrType, SDPAddress, SDPConnectionInformation, SDPMediaDescription, SDPMediaLine,
-        SDPMediaProtocol, SDPMediaType, SDPNetType, SDPOrigin, SDPRangedPort, SDPTimeInformation,
-        Sdp,
+        SDPAddrType, SDPConnectionInformation, SDPMediaDescription, SDPMediaProtocol, SDPMediaType,
+        SDPNetType, SDPOrigin, SDPTimeInformation, Sdp,
     },
 };
 use webrtc_formats::sdp_extension::{
@@ -30,7 +33,7 @@ use webrtc_formats::sdp_extension::{
 
 use super::{
     NegotiatedExtMap, NegotiatedTrack,
-    codec::{OPUS_FMTP, default_video_fmtp},
+    codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp},
 };
 
 pub(super) fn is_inactive(sdp: &Sdp, media: &SDPMediaDescription) -> bool {
@@ -60,24 +63,34 @@ impl LocalDescription<'_> {
     pub fn session(
         &self,
         bundle_mids: Vec<String>,
-        sections: Vec<SDPMediaDescription>,
+        sections: Vec<SdpMediaBuilder>,
         semantic: &MsidSemantic,
-    ) -> String {
-        let mut attrs = Vec::new();
+    ) -> SDPResult<String> {
+        let mut session = SdpBuilder::new(
+            SDPOrigin {
+                user_name: "yams".to_owned(),
+                session_id: rand::rng().random_range(1_000_000..9_999_999_999),
+                session_version: 2,
+                net_type: SDPNetType::IN,
+                addr_type: SDPAddrType::IP4,
+                unicast_address: Ipv4Addr::LOCALHOST.to_string(),
+            },
+            "-".to_owned(),
+            SDPTimeInformation::permanent(),
+        );
         if self.ice_lite {
-            attrs.push(IceLite.into_attr());
+            session = session.attribute_extension(IceLite);
         }
         if self.trickle {
-            attrs.push(IceOptions::trickle().into_attr());
+            session = session.attribute_extension(IceOptions::trickle());
         }
-        attrs.push(Group::bundle(bundle_mids).into_attr());
-        attrs.push(semantic.clone().into_attr());
-        build_sdp_root(
-            rand::rng().random_range(1_000_000..9_999_999_999),
-            attrs,
-            sections,
-        )
-        .to_string()
+        session = session
+            .attribute_extension(Group::bundle(bundle_mids))
+            .attribute_extension(semantic.clone());
+        for section in sections {
+            session = session.media_description(section);
+        }
+        Ok(session.build()?.to_string())
     }
 
     fn attributes(
@@ -121,14 +134,19 @@ impl LocalDescription<'_> {
         &self,
         mid: &str,
         extensions: &NegotiatedExtMap,
-        codecs: &[RtpVideoCodec],
-    ) -> SDPMediaDescription {
+        preferred: RtpVideoCodec,
+    ) -> SdpMediaBuilder {
         let mut attrs = self.attributes(mid, extensions, MediaDirection::RecvOnly, false);
-        let mut formats = Vec::with_capacity(codecs.len() * 2);
-        for &codec in codecs {
+        let mut section = active_section(SDPMediaType::Video, preferred.default_payload_type());
+        for codec in
+            std::iter::once(preferred).chain(VIDEO_CODECS.into_iter().filter(|c| *c != preferred))
+        {
             let pt = codec.default_payload_type();
             let rtx = codec.default_rtx_payload_type();
-            formats.extend([pt.to_string(), rtx.to_string()]);
+            if codec != preferred {
+                section = section.media_format(pt.to_string());
+            }
+            section = section.media_format(rtx.to_string());
             add_video_codec(
                 &mut attrs,
                 codec,
@@ -139,7 +157,7 @@ impl LocalDescription<'_> {
             );
         }
         self.add_candidates(&mut attrs);
-        build_sdp_media_section(SDPMediaType::Video, formats, attrs)
+        attrs.into_iter().fold(section, SdpMediaBuilder::attribute)
     }
 
     pub fn media<C: Into<RtpCodec> + Copy>(
@@ -148,7 +166,7 @@ impl LocalDescription<'_> {
         direction: MediaDirection,
         extensions: &NegotiatedExtMap,
         bundle_tag: bool,
-    ) -> SDPMediaDescription {
+    ) -> SdpMediaBuilder {
         let sending = matches!(direction, MediaDirection::SendOnly);
         let codec: RtpCodec = track.codec.into();
         let include_rids =
@@ -200,12 +218,11 @@ impl LocalDescription<'_> {
             self.add_candidates(&mut attrs);
         }
 
-        let mut media_formats = vec![track.payload_type.to_string()];
+        let mut section = active_section(media_type, track.payload_type);
         if let Some(rtx) = track.rtx {
-            media_formats.push(rtx.payload_type.to_string());
+            section = section.media_format(rtx.payload_type.to_string());
         }
-
-        build_sdp_media_section(media_type, media_formats, attrs)
+        attrs.into_iter().fold(section, SdpMediaBuilder::attribute)
     }
 }
 
@@ -311,89 +328,36 @@ fn add_video_codec(
     }
 }
 
-fn build_sdp_media_section(
-    media_type: SDPMediaType,
-    media_formats: Vec<String>,
-    attributes: Vec<SDPAttribute>,
-) -> SDPMediaDescription {
-    SDPMediaDescription {
-        media_line: SDPMediaLine {
-            media_type,
-            port: SDPRangedPort {
-                port: 9,
-                range: None,
-            },
-            protocol: SDPMediaProtocol::Other("UDP/TLS/RTP/SAVPF".to_owned()),
-            format: media_formats,
-        },
-        media_title: None,
-        connection_information: vec![SDPConnectionInformation {
-            net_type: SDPNetType::IN,
-            addr_type: SDPAddrType::IP4,
-            connection_address: SDPAddress {
-                address: "0.0.0.0".to_owned(),
-                ttl: None,
-                range: None,
-            },
-        }],
-        bandwidth: Vec::new(),
-        encryption_key: None,
-        attributes,
-    }
-}
-
-fn build_sdp_root(
-    sess_id: u64,
-    attributes: Vec<SDPAttribute>,
-    media_description: Vec<SDPMediaDescription>,
-) -> Sdp {
-    Sdp {
-        version: 0,
-        origin: SDPOrigin {
-            user_name: "yams".to_owned(),
-            session_id: sess_id,
-            session_version: 2,
-            net_type: SDPNetType::IN,
-            addr_type: SDPAddrType::IP4,
-            unicast_address: "127.0.0.1".to_owned(),
-        },
-        session_name: "-".to_owned(),
-        session_information: None,
-        uri: None,
-        email_address: Vec::new(),
-        phone_number: Vec::new(),
-        connection_information: None,
-        bandwidth_information: Vec::new(),
-        time_information: vec![SDPTimeInformation {
-            start_time: 0,
-            stop_time: 0,
-            repeat_times: Vec::new(),
-        }],
-        encryption_keys: None,
-        attributes,
-        media_description,
-    }
+fn active_section(media_type: SDPMediaType, first_payload_type: u8) -> SdpMediaBuilder {
+    SdpMediaBuilder::new(
+        media_type,
+        9.into(),
+        SDPMediaProtocol::Other("UDP/TLS/RTP/SAVPF".to_owned()),
+        first_payload_type.to_string(),
+    )
+    .connection(SDPConnectionInformation::unicast(
+        Ipv4Addr::UNSPECIFIED.into(),
+    ))
 }
 
 pub(super) fn build_rejected_media(
     offer_m: &SDPMediaDescription,
     mid: &str,
-) -> SDPMediaDescription {
-    let fmt = offer_m
-        .media_line
+) -> SDPResult<SdpMediaBuilder> {
+    let line = &offer_m.media_line;
+    let format = line
         .format
         .first()
-        .cloned()
-        .unwrap_or_else(|| "0".to_owned());
-    let mut section = build_sdp_media_section(
-        offer_m.media_line.media_type.clone(),
-        vec![fmt],
-        vec![
-            Mid(mid.to_owned()).into_attr(),
-            SDPAttribute::MediaDirection(MediaDirection::Inactive),
-        ],
-    );
-    section.media_line.port.port = 0;
-    section.media_line.protocol = offer_m.media_line.protocol.clone();
-    section
+        .ok_or_else(|| SDPError::SyntaxError("missing offered media format".into()))?;
+    Ok(SdpMediaBuilder::new(
+        line.media_type.clone(),
+        0.into(),
+        line.protocol.clone(),
+        format.clone(),
+    )
+    .connection(SDPConnectionInformation::unicast(
+        Ipv4Addr::UNSPECIFIED.into(),
+    ))
+    .attribute_extension(Mid(mid.to_owned()))
+    .attribute(SDPAttribute::MediaDirection(MediaDirection::Inactive)))
 }

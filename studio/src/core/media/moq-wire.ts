@@ -4,8 +4,9 @@
  * byte-for-byte aligned with YAMS `formats/moq`.
  */
 
-import { YamsApiClient } from '../api-client';
-import { moqTransportUrl, validHttpBase } from './media-request';
+import { moqDiscovery } from '../api-client';
+import { useStudioStore } from '../store';
+import { resolveMoqEndpoint, validHttpBase } from './media-request';
 
 export const MSG_SUBSCRIBE = 0x03;
 export const MSG_SUBSCRIBE_OK = 0x04;
@@ -508,7 +509,7 @@ export function encodeUtf8(s: string): Uint8Array {
 
 /**
  * Connect to YAMS MoQ server over WebTransport (`https://<host>:<moqPort>/moq`)
- * using dynamic SHA-256 certificate hashes from `/rest/v1/server-info` and complete MOQT `SETUP`.
+ * using dynamic SHA-256 certificate hashes from `/rest/v1/moq-endpoint` and complete MOQT `SETUP`.
  */
 export async function connectMoqSession(
   httpBaseUrl: string,
@@ -523,43 +524,44 @@ export async function connectMoqSession(
   }
 
   if (!validHttpBase(httpBaseUrl)) throw new Error('HTTP 服务地址无效');
-  const info = await new YamsApiClient(httpBaseUrl).fetchServerInfo(AbortSignal.timeout(12000));
-  if (!info.moq) {
-    throw new Error(
-      `当前连接的服务端 未启用或不包含 MoQ 模块，请确认右上角服务器地址指向最新的 yam_server 端口`,
-    );
-  }
-  if (!info.moq.enabled) {
-    throw new Error('服务端未启用 moq_server（请在配置文件中设置 [moq_server] enable = true）');
-  }
-
-  const host = new URL(httpBaseUrl).hostname;
-  const moqPort = info.moq?.port || 4443;
-  // The transport path routes the connection. Tracks use their MOQT namespace.
-  const wtUrl = moqTransportUrl(host, moqPort, info.moq.webtransport_path || '/moq');
-  if (!wtUrl) throw new Error('服务端 MoQ 地址无效');
-
-  const hashes = (info.moq?.cert_sha256_hashes ?? [])
-    .filter((h) => h.length >= 64)
-    .map((h) => ({
+  const signal = AbortSignal.timeout(12000);
+  const { targets, activeTargetId, managementToken } = useStudioStore.getState();
+  const target = targets.find((entry) => entry.id === activeTargetId) ?? targets[0];
+  const { api, host } = moqDiscovery(httpBaseUrl, target, managementToken);
+  for (let attempt = 0; ; attempt++) {
+    const endpoint = resolveMoqEndpoint(host, await api.fetchMoqEndpoint(signal));
+    if (!endpoint) throw new Error('MoQ 服务不可用或端点配置无效');
+    const hashes = endpoint.hashes.map((hash) => ({
       algorithm: 'sha-256' as const,
-      value: hexToBytes(h) as BufferSource,
+      value: hexToBytes(hash) as BufferSource,
     }));
-
-  const wt = new WTCtor(wtUrl.href, hashes.length > 0 ? { serverCertificateHashes: hashes } : undefined);
-  await wt.ready;
-
-  const controlStream = await wt.createBidirectionalStream();
-  const ctrlWriter = controlStream.writable.getWriter();
-  await ctrlWriter.write(encodeSetupMessage(wtUrl.pathname));
-  ctrlWriter.releaseLock();
-
-  const controlReader = new MoqStreamReader(controlStream.readable);
-  const serverSetup = await controlReader.readControlFrame();
-  if (!serverSetup || serverSetup.msgType !== MSG_SETUP) {
-    wt.close({ closeCode: 3, reason: 'invalid server SETUP' });
-    throw new Error('MOQT SETUP 握手响应异常');
+    const wt = new WTCtor(endpoint.url.href, hashes.length ? { serverCertificateHashes: hashes } : undefined);
+    void wt.closed.catch(() => {});
+    const abort = () => wt.close({ closeCode: 1, reason: 'connection deadline' });
+    signal.addEventListener('abort', abort, { once: true });
+    let ready = false;
+    try {
+      signal.throwIfAborted();
+      await wt.ready;
+      ready = true;
+      const controlStream = await wt.createBidirectionalStream();
+      const writer = controlStream.writable.getWriter();
+      try {
+        await writer.write(encodeSetupMessage(endpoint.url.pathname));
+      } finally {
+        writer.releaseLock();
+      }
+      const controlReader = new MoqStreamReader(controlStream.readable);
+      const setup = await controlReader.readControlFrame();
+      if (setup?.msgType !== MSG_SETUP) throw new Error('MOQT SETUP 握手响应异常');
+      return { wt, controlStream, controlReader };
+    } catch (error) {
+      wt.close({ closeCode: 3, reason: 'handshake failed' });
+      // Only rediscover before sending application data. A new snapshot may
+      // contain the next pin after certificate rotation.
+      if (ready || attempt > 0 || signal.aborted) throw error;
+    } finally {
+      signal.removeEventListener('abort', abort);
+    }
   }
-
-  return { wt, controlStream, controlReader };
 }

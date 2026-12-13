@@ -3,14 +3,8 @@ use crate::codec::h264::paramters::{
     profile_level_id::RtpH264FmtpProfileLevelId,
 };
 use codec_h264::{
-    avc_decoder_configuration_record::{
-        AvcDecoderConfigurationRecord, ParameterSetInAvcDecoderConfigurationRecord, SpsExtRelated,
-    },
-    nalu::NalUnit,
-    pps::Pps,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, pps::Pps, sps::Sps,
 };
-use num::ToPrimitive;
 use sdp_formats::{attributes::extension::SdpAttributeExtension, errors::SDPError};
 use wire_codec::WireSchema;
 
@@ -55,100 +49,22 @@ pub struct RtpH264Fmtp {
 impl TryFrom<&RtpH264Fmtp> for AvcDecoderConfigurationRecord {
     type Error = H264SDPError;
     fn try_from(value: &RtpH264Fmtp) -> Result<Self, Self::Error> {
-        let sps = if let Some(params) = value.sprop_parameter_sets.as_ref()
-            && let Some(sps) = params.sps.as_ref()
-        {
-            vec![sps]
-        } else {
-            vec![]
+        let required = |field: &str, value: Option<u8>| {
+            value.ok_or_else(|| {
+                H264SDPError::FmptToAvcDecoderConfigurationRecordError(format!("missing {field}"))
+            })
         };
-        let pps = if let Some(params) = value.sprop_parameter_sets.as_ref()
-            && let Some(pps) = params.pps.as_ref()
-        {
-            vec![pps]
-        } else {
-            vec![]
-        };
-        let profile_idc = value.get_profile_idc().ok_or(
-            H264SDPError::FmptToAvcDecoderConfigurationRecordError(format!(
-                "no profile_idc found: {:?}",
-                value
-            )),
-        )?;
-        let sps_ext_related = match profile_idc {
-            100 | 110 | 122 | 144 => Some(
-                SpsExtRelated::builder()
-                    .chroma_format_idc(value.get_chroma_format_idc().ok_or(
-                        H264SDPError::FmptToAvcDecoderConfigurationRecordError(format!(
-                            "no chroma_format_idc found: {:?}",
-                            value
-                        )),
-                    )?)
-                    .bit_depth_chroma_minus8(
-                        value
-                            .get_bit_depth_chroma_minus8()
-                            .ok_or(H264SDPError::FmptToAvcDecoderConfigurationRecordError(
-                                format!("no bit_depth_chroma_minus8 found: {:?}", value),
-                            ))?
-                            .to_u8()
-                            .unwrap(),
-                    )
-                    .bit_depth_luma_minus8(
-                        value
-                            .get_bit_depth_luma_minus8()
-                            .ok_or(H264SDPError::FmptToAvcDecoderConfigurationRecordError(
-                                format!("no bit_depth_luma_minus8 found: {:?}", value),
-                            ))?
-                            .to_u8()
-                            .unwrap(),
-                    )
-                    .build(),
-            ),
-            _ => None,
-        };
-
-        Ok(Self {
-            configuration_version: 1,
-            avc_profile_indication: profile_idc,
-            avc_level_indication: value.get_level_idc().ok_or(
-                H264SDPError::FmptToAvcDecoderConfigurationRecordError(format!(
-                    "no level_idc found: {:?}",
-                    value
-                )),
-            )?,
-            profile_compatibility: value.get_profile_compatibility().ok_or(
-                H264SDPError::FmptToAvcDecoderConfigurationRecordError(format!(
-                    "no profile_compatibility found: {:?}",
-                    value
-                )),
-            )?,
-            length_size_minus_one: 3,
-            reserved_3_bits_1: 0b111,
-            reserved_6_bits_1: 0b111111,
-            num_of_sequence_parameter_sets: sps.len().to_u8().unwrap(),
-            sequence_parameter_sets: sps
-                .into_iter()
-                .map(|p| {
-                    let nalu: NalUnit = p.into();
-                    ParameterSetInAvcDecoderConfigurationRecord {
-                        sequence_parameter_set_length: nalu.encoded_len().to_u16().unwrap(),
-                        parameter_set: p.clone(),
-                    }
-                })
-                .collect(),
-            num_of_picture_parameter_sets: pps.len().to_u8().unwrap(),
-            picture_parameter_sets: pps
-                .into_iter()
-                .map(|p| {
-                    let nalu: NalUnit = p.into();
-                    ParameterSetInAvcDecoderConfigurationRecord {
-                        sequence_parameter_set_length: nalu.encoded_len().to_u16().unwrap(),
-                        parameter_set: p.clone(),
-                    }
-                })
-                .collect(),
-            sps_ext_related,
-        })
+        let params = value.sprop_parameter_sets.as_ref();
+        Self::try_from_parameter_sets(
+            [
+                required("profile_idc", value.get_profile_idc())?,
+                required("profile_compatibility", value.get_profile_compatibility())?,
+                required("level_idc", value.get_level_idc())?,
+            ],
+            params.and_then(|p| p.sps.as_ref()),
+            params.and_then(|p| p.pps.as_ref()),
+        )
+        .map_err(|e| H264SDPError::FmptToAvcDecoderConfigurationRecordError(e.to_string()))
     }
 }
 
@@ -216,32 +132,6 @@ impl RtpH264Fmtp {
             && let Some(sps) = parameters.sps.as_ref()
         {
             return Some(sps.level_idc);
-        }
-        None
-    }
-
-    pub fn get_chroma_format_idc(&self) -> Option<ChromaFormatIdc> {
-        if let Some(params) = self.sprop_parameter_sets.as_ref()
-            && let Some(sps) = params.sps.as_ref()
-        {
-            return sps.get_chroma_format_idc();
-        }
-        None
-    }
-
-    pub fn get_bit_depth_chroma_minus8(&self) -> Option<u64> {
-        if let Some(params) = self.sprop_parameter_sets.as_ref()
-            && let Some(sps) = params.sps.as_ref()
-        {
-            return sps.get_bit_depth_chroma_minus8();
-        }
-        None
-    }
-    pub fn get_bit_depth_luma_minus8(&self) -> Option<u64> {
-        if let Some(params) = self.sprop_parameter_sets.as_ref()
-            && let Some(sps) = params.sps.as_ref()
-        {
-            return sps.get_bit_depth_luma_minus8();
         }
         None
     }

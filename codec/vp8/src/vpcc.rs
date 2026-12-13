@@ -335,10 +335,10 @@ impl VpCodecConfigurationRecord {
             // byte 2 upper nibble is `bitDepth` (8, 10, or 12), whereas in a v1 FullBox
             // bytes 1..=3 are 24-bit `flags` (`0x000000`) and total length is 12 bytes.
             if raw.len() == VpcCFullBox::LEN && (raw[2] >> 4) == 0 {
-                return Ok(VpcCFullBox::decode_from_slice(raw)?.record);
+                return Ok(VpcCFullBox::decode_exact(raw)?.record);
             }
         }
-        Self::decode_from_slice(raw)
+        Self::decode_exact(raw)
     }
 }
 

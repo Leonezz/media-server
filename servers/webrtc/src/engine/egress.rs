@@ -1,32 +1,11 @@
 //! WHEP packetization, layer switching and per-packet header extensions.
 use std::time::{Instant, SystemTime};
+use webrtc_signaling::WebRtcSelectLayerResponse;
 
 use codec_common::video::VideoCodecCommon;
-use rtp_formats::{
-    codec::{
-        av1::RtpAv1Packetizer,
-        h264::{
-            packet::packetizer::RtpH264PacketPacketizer,
-            paramters::packetization_mode::PacketizationMode,
-        },
-        hevc::RtpHevcPacketizer,
-        opus::RtpOpusPacketizer,
-        vp8::RtpVp8Packetizer,
-        vp9::RtpVp9Packetizer,
-    },
-    header::{
-        RtpHeaderBuilder, RtpHeaderExtension, RtpHeaderExtensionEntry, encode_abs_send_time,
-        encode_transport_wide_cc,
-    },
-    packet::{
-        RtpTrivialPacket,
-        packetizer::{RtpPacketizerItem, RtpTrivialPacketPacketizer},
-    },
-    payload_types::RtpVideoCodec,
-};
-use server_utils::contracts::webrtc::WebRtcSelectLayerResponse;
+use rtp_adapter::{RtpEgressTrackEngine, sdp::RtpTrackSpec};
+use rtp_formats::packet::RtpTrivialPacket;
 use stream_center::{events::LayerSelectionResult, gop::MediaFrame};
-use tokio_util::bytes::Bytes;
 
 use super::WebRtcPeerEngine;
 use crate::{
@@ -35,70 +14,73 @@ use crate::{
     obs::WebRtcSessionObs,
 };
 
-const WEBRTC_MTU: usize = 1200;
-fn create_webrtc_video_packetizer(
-    codec: RtpVideoCodec,
-    ssrc: u32,
-    payload_type: u8,
-) -> Box<dyn RtpTrivialPacketPacketizer + Send + Sync> {
-    match codec {
-        RtpVideoCodec::H264 => {
-            let mut pkt =
-                RtpH264PacketPacketizer::new(WEBRTC_MTU, PacketizationMode::NonInterleaved, ssrc);
-            let mut hdr = pkt.rtp_header().clone();
-            hdr.payload_type = payload_type;
-            pkt.set_rtp_header(hdr);
-            Box::new(pkt)
-        }
-        RtpVideoCodec::H265 => Box::new(RtpHevcPacketizer::new(WEBRTC_MTU, ssrc, payload_type)),
-        RtpVideoCodec::Av1 => Box::new(RtpAv1Packetizer::new(WEBRTC_MTU, ssrc, payload_type)),
-        RtpVideoCodec::Vp8 => Box::new(RtpVp8Packetizer::new(WEBRTC_MTU, ssrc, payload_type)),
-        RtpVideoCodec::Vp9 => Box::new(RtpVp9Packetizer::new(WEBRTC_MTU, ssrc, payload_type)),
-    }
+pub(super) const WEBRTC_MTU: usize = 1200;
+struct PendingEgress {
+    ingested_at: Option<Instant>,
+    is_video: bool,
+    is_keyframe: bool,
 }
 
 #[derive(Default)]
 pub(super) struct WhepEgress {
+    pending: Option<PendingEgress>,
     outbound_twcc_seq: u16,
-    video_packetizer: Option<Box<dyn RtpTrivialPacketPacketizer + Send + Sync>>,
-    audio_packetizer: Option<RtpOpusPacketizer>,
+    video_packetizer: Option<RtpEgressTrackEngine>,
+    audio_packetizer: Option<RtpEgressTrackEngine>,
     available_layers: Vec<String>,
     active_layer: Option<String>,
     target_layer: Option<String>,
     layer_switches: u64,
-    last_video_ts_ms: Option<u64>,
 }
 
 impl WhepEgress {
+    fn track(&mut self, video: bool) -> Option<&mut RtpEgressTrackEngine> {
+        if video {
+            self.video_packetizer.as_mut()
+        } else {
+            self.audio_packetizer.as_mut()
+        }
+    }
+
     pub(super) fn new(
         negotiated: &NegotiatedSession,
         initial_layers: (Vec<String>, Option<String>),
         obs: &WebRtcSessionObs,
-    ) -> Self {
+    ) -> WebRtcServerResult<Self> {
         if negotiated.role != SessionRole::WhepPlay {
-            return Self::default();
+            return Ok(Self::default());
         }
         let mut egress = Self::default();
         if let Some(v) = &negotiated.video {
-            egress.video_packetizer = Some(create_webrtc_video_packetizer(
-                v.codec,
-                v.ssrc,
-                v.payload_type,
-            ));
+            egress.video_packetizer = Some(
+                RtpTrackSpec::negotiated(v.codec, v.payload_type, v.clock_rate, v.fmtp.as_deref())?
+                    .packetizer(
+                        v.ssrc,
+                        negotiated.extmap.packetizer_mtu(
+                            WEBRTC_MTU,
+                            &v.mid,
+                            None,
+                            v.rtx.is_some(),
+                        )?,
+                    )?,
+            );
             (egress.available_layers, egress.target_layer) = initial_layers;
             if !egress.available_layers.is_empty() {
                 egress.observe_layers(obs, false);
             }
         }
         if let Some(a) = &negotiated.audio {
-            let header = RtpHeaderBuilder::new()
-                .version(2)
-                .payload_type(a.payload_type)
-                .ssrc(a.ssrc)
-                .build();
-            egress.audio_packetizer = Some(RtpOpusPacketizer::new(header));
+            egress.audio_packetizer = Some(
+                RtpTrackSpec::negotiated(a.codec, a.payload_type, a.clock_rate, a.fmtp.as_deref())?
+                    .packetizer(
+                        a.ssrc,
+                        negotiated
+                            .extmap
+                            .packetizer_mtu(WEBRTC_MTU, &a.mid, None, false)?,
+                    )?,
+            );
         }
-        egress
+        Ok(egress)
     }
 
     /// Keep any codec configuration delivered by StreamCenter while the offer
@@ -108,13 +90,21 @@ impl WhepEgress {
         negotiated: &NegotiatedSession,
         obs: &WebRtcSessionObs,
     ) {
+        if self.pending.as_ref().is_some_and(|frame| {
+            if frame.is_video {
+                negotiated.video.is_none()
+            } else {
+                negotiated.audio.is_none()
+            }
+        }) {
+            self.pending = None;
+        }
         if negotiated.video.is_none() {
             self.video_packetizer = None;
             self.available_layers.clear();
             self.active_layer = None;
             self.target_layer = None;
             self.layer_switches = 0;
-            self.last_video_ts_ms = None;
             self.observe_layers(obs, false);
         }
         if negotiated.audio.is_none() {
@@ -176,8 +166,13 @@ impl WebRtcPeerEngine {
         }
     }
 
-    /// Packetize, header-extend, SRTP-encrypt, and queue an outbound `MediaFrame` on WHEP egress.
+    /// Start a frame and queue at most one batch of protected packets.
+    /// While `has_pending_egress` holds, resume with `advance_egress` before
+    /// accepting another frame, including sequence headers.
     pub fn push_egress_frame(&mut self, now: Instant, frame: MediaFrame) -> WebRtcServerResult<()> {
+        if self.has_pending_egress() {
+            return Err(rtp_adapter::errors::RtpAdapterError::PendingSample.into());
+        }
         // A new layer or sequence header cannot change the codec negotiated in SDP.
         if frame.is_video() {
             let Some(track) = &self.negotiated.video else {
@@ -186,10 +181,9 @@ impl WebRtcPeerEngine {
             let expected = VideoCodecCommon::from(track.codec);
             if let MediaFrame::VideoConfig { config, .. } = &frame {
                 if VideoCodecCommon::from(config.as_ref()) == expected
-                    && let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(frame)
                     && let Some(ref mut pkt) = self.egress.video_packetizer
                 {
-                    let _ = pkt.packetize(item);
+                    pkt.cache_config(frame)?;
                 }
                 return Ok(());
             }
@@ -214,66 +208,70 @@ impl WebRtcPeerEngine {
         let is_video = frame.is_video() && !frame.is_sequence_header();
         let is_keyframe = frame.is_video_key_frame();
 
-        let mut ts_ms = match &frame {
-            MediaFrame::Video { frame_info, .. } => frame_info.timestamp.pts_ms(),
-            MediaFrame::Audio { frame_info, .. } => frame_info.timestamp_nano / 1_000_000,
-            _ => return Ok(()),
-        };
-        if is_video {
-            if let Some(prev) = self.egress.last_video_ts_ms
-                && ts_ms <= prev
-            {
-                ts_ms = prev + 1;
-            }
-            self.egress.last_video_ts_ms = Some(ts_ms);
-        }
-
-        let Some(item) = rtp_adapter::media_frame_to_rtp_packetizer_item(frame) else {
+        let Some(packetizer) = self.egress.track(is_video) else {
             return Ok(());
         };
-
-        let mut packets = Vec::new();
-        match item {
-            RtpPacketizerItem::Video(_) => {
-                if let Some(ref mut pkt) = self.egress.video_packetizer {
-                    pkt.set_frame_timestamp(ts_ms);
-                    if pkt.packetize(item).is_ok()
-                        && let Ok(built) = pkt.build()
-                    {
-                        packets.extend(built);
-                    }
-                }
-            }
-            RtpPacketizerItem::Audio(_) => {
-                if let Some(ref mut pkt) = self.egress.audio_packetizer {
-                    pkt.set_frame_timestamp(ts_ms);
-                    if pkt.packetize(item).is_ok()
-                        && let Ok(built) = pkt.build()
-                    {
-                        packets.extend(built);
-                    }
-                }
-            }
-        }
-
-        if packets.is_empty() {
+        packetizer.begin_frame(frame)?;
+        if !packetizer.has_pending() {
             return Ok(());
         }
-
-        let wall_now = self.clock_anchor.wall_at(now);
-        for mut rtp in packets {
-            self.attach_rtp_header_extensions(&mut rtp, wall_now);
-            self.send_rtp_packet(now, &rtp, true)?;
-        }
-
-        self.obs.on_egress_frame_sent(
-            now,
+        self.egress.pending = Some(PendingEgress {
             ingested_at,
             is_video,
             is_keyframe,
-            &self.mux_engine,
-            &self.negotiated,
-        );
+        });
+        self.advance_egress(now)
+    }
+
+    pub fn has_pending_egress(&self) -> bool {
+        self.egress.pending.is_some()
+    }
+
+    /// Advance at most one transport batch. The session polls control, reads,
+    /// timers and cancellation before resuming the next part of a large frame.
+    pub fn advance_egress(&mut self, now: Instant) -> WebRtcServerResult<()> {
+        let Some(frame) = self.egress.pending.take() else {
+            return Ok(());
+        };
+        let Some(track) = self.egress.track(frame.is_video) else {
+            return Ok(());
+        };
+        if !self.transport.can_send_media() {
+            track.cancel_pending();
+            return Ok(());
+        }
+        let packets = match track.take_transport_batch() {
+            Ok(packets) => packets,
+            Err(error) => {
+                track.cancel_pending();
+                return Err(error.into());
+            }
+        };
+        let more = track.has_pending();
+        let wall_now = self.clock_anchor.wall_at(now);
+        for mut rtp in packets {
+            if let Err(err) = self
+                .attach_rtp_header_extensions(&mut rtp, wall_now)
+                .and_then(|()| self.send_rtp_packet(now, &rtp, true))
+            {
+                if let Some(track) = self.egress.track(frame.is_video) {
+                    track.cancel_pending();
+                }
+                return Err(err);
+            }
+        }
+        if more {
+            self.egress.pending = Some(frame);
+        } else {
+            self.obs.on_egress_frame_sent(
+                now,
+                frame.ingested_at,
+                frame.is_video,
+                frame.is_keyframe,
+                &self.mux_engine,
+                &self.negotiated,
+            );
+        }
         Ok(())
     }
 
@@ -281,54 +279,38 @@ impl WebRtcPeerEngine {
         &mut self,
         pkt: &mut RtpTrivialPacket,
         wall_now: SystemTime,
-    ) {
+    ) -> WebRtcServerResult<()> {
         if self.negotiated.extmap.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut entries = Vec::with_capacity(3);
-        if let Some(mid_id) = self.negotiated.extmap.mid {
-            let mid = self
-                .negotiated
-                .video
-                .as_ref()
-                .filter(|v| {
-                    v.ssrc == pkt.header.ssrc || v.rtx.is_some_and(|r| r.ssrc == pkt.header.ssrc)
-                })
-                .map(|v| v.mid.as_str())
-                .or_else(|| {
-                    self.negotiated
-                        .audio
-                        .as_ref()
-                        .filter(|a| a.ssrc == pkt.header.ssrc)
-                        .map(|a| a.mid.as_str())
-                });
-            if let Some(mid) = mid
-                && !mid.is_empty()
-            {
-                entries.push(RtpHeaderExtensionEntry {
-                    id: mid_id,
-                    payload: Bytes::copy_from_slice(mid.as_bytes()),
-                });
-            }
-        }
-        if let Some(ast_id) = self.negotiated.extmap.abs_send_time {
-            entries.push(RtpHeaderExtensionEntry {
-                id: ast_id,
-                payload: Bytes::copy_from_slice(&encode_abs_send_time(wall_now)),
+        let mid = self
+            .negotiated
+            .video
+            .as_ref()
+            .filter(|v| {
+                v.ssrc == pkt.header.ssrc || v.rtx.is_some_and(|r| r.ssrc == pkt.header.ssrc)
+            })
+            .map(|v| v.mid.as_str())
+            .or_else(|| {
+                self.negotiated
+                    .audio
+                    .as_ref()
+                    .filter(|a| a.ssrc == pkt.header.ssrc)
+                    .map(|a| a.mid.as_str())
             });
-        }
-        if let Some(twcc_id) = self.negotiated.extmap.transport_wide_cc {
-            let seq = self.egress.outbound_twcc_seq;
-            self.egress.outbound_twcc_seq = seq.wrapping_add(1);
-            entries.push(RtpHeaderExtensionEntry {
-                id: twcc_id,
-                payload: Bytes::copy_from_slice(&encode_transport_wide_cc(seq)),
-            });
-        }
-        if !entries.is_empty()
-            && let Ok(ext) = RtpHeaderExtension::from_entries(&entries)
+        let seq = &mut self.egress.outbound_twcc_seq;
+        if let Some(extension) = self
+            .negotiated
+            .extmap
+            .outbound_extension(mid, None, false, wall_now, *seq)?
         {
-            pkt.header.set_extension(ext);
+            pkt.header.set_extension(extension);
+            if self.negotiated.extmap.transport_wide_cc.is_some() {
+                *seq = seq.wrapping_add(1);
+            }
+        } else {
+            pkt.header.clear_extension();
         }
+        Ok(())
     }
 }

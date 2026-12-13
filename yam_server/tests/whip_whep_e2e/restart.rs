@@ -40,11 +40,14 @@ pub(super) async fn migrate_publisher() {
             rfc8445::{IceControlling, UseCandidate},
             rfc8489::Username,
         },
-        builder::MessageBuilder,
+        builder::Signing,
         header::TransactionId,
+        message::Message as StunMessage,
+        methods::StunMethod,
     };
 
-    let http_port = services::start().await;
+    let services = services::start().await;
+    let http_port = services.port;
 
     // 1. Establish WHIP publisher
     let whip_cert = webrtc_server::cert::ServerCertificate::generate().unwrap();
@@ -116,6 +119,8 @@ pub(super) async fn migrate_publisher() {
         webrtc_formats::sdp_extension::rfc8840::TrickleIceSdpFrag::parse(&restart_body).unwrap();
     let new_srv_ufrag = parsed_frag.ice_ufrag.unwrap();
     let new_srv_pwd = parsed_frag.ice_pwd.unwrap();
+    assert_ne!(new_srv_ufrag, whip_ufrag);
+    assert_ne!(new_srv_pwd, whip_pwd);
 
     // 4. Migrate WHIP publisher onto a brand-new UDP socket WITHOUT re-running DTLS!
     let whip_sock_2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -123,19 +128,14 @@ pub(super) async fn migrate_publisher() {
         .connect(format!("127.0.0.1:{udp_port}"))
         .await
         .unwrap();
-    let bind_new = MessageBuilder::new()
-        .binding()
-        .request()
-        .transaction_id(TransactionId::new_random())
+    let bind_new = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!("{new_srv_ufrag}:restartedClientUfrag")))
         .unwrap()
         .attr(&IceControlling(777))
         .unwrap()
         .attr(&UseCandidate)
         .unwrap()
-        .with_short_term_integrity(&new_srv_pwd)
-        .with_fingerprint()
-        .build()
+        .finish(Signing::fingerprint().with_short_term_integrity(&new_srv_pwd))
         .unwrap()
         .encode()
         .unwrap();
@@ -195,6 +195,9 @@ pub(super) async fn migrate_publisher() {
         }
     }
     sender.abort();
+    if let Err(error) = sender.await {
+        assert!(error.is_cancelled());
+    }
     assert!(
         got_post_restart,
         "WHEP must receive SRTP sent from migrated WHIP socket"
@@ -212,5 +215,8 @@ pub(super) async fn migrate_publisher() {
     assert_eq!(code, 200);
     let snap: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
     assert_eq!(snap["snapshot"]["ice"]["restart_count"], 1);
-    assert_eq!(snap["snapshot"]["ice"]["local_ufrag"], new_srv_ufrag);
+    assert!(snap["snapshot"]["ice"].get("local_ufrag").is_none());
+    assert!(!snap_body.contains(&new_srv_ufrag));
+    assert!(!snap_body.contains(&new_srv_pwd));
+    services.tasks.shutdown().await;
 }

@@ -6,7 +6,7 @@ impl RtpMpeg4GenericPacket {
     pub fn payload_encoded_len(&self, param: &RtpMpeg4Fmtp) -> usize {
         self.au_header_section
             .as_ref()
-            .map_or(0, |h| h.encoded_len(param))
+            .map_or(0, |h| h.encoded_len())
             + self
                 .auxiliary_data_section
                 .as_ref()
@@ -15,6 +15,7 @@ impl RtpMpeg4GenericPacket {
     }
 
     pub fn encoded_len(&self, param: &RtpMpeg4Fmtp) -> usize {
-        self.header.encoded_len() + self.payload_encoded_len(param)
+        let size = self.header.encoded_len() + self.payload_encoded_len(param);
+        size + crate::util::padding::rtp_get_padding_size(size)
     }
 }

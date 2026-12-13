@@ -38,7 +38,7 @@ impl Rfc4571Framed {
         let len = ByteReader::from_slice(src)
             .read_u16_be()
             .expect("2 bytes checked") as usize;
-        if len == 0 || len > self.max_frame_len {
+        if len > self.max_frame_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid RFC 4571 frame length: {}", len),
@@ -77,6 +77,12 @@ impl Encoder<&[u8]> for Rfc4571Framed {
     type Error = io::Error;
 
     fn encode(&mut self, item: &[u8], dst: &mut BytesMut) -> Result<(), Self::Error> {
+        if item.len() > self.max_frame_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RFC 4571 frame exceeds configured limit",
+            ));
+        }
         let len = u16::try_from(item.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "RFC 4571 frame exceeds 65535")
         })?;

@@ -66,7 +66,7 @@ impl RtmpSessionEngine {
         let app = decode_segment(raw_app)?;
         stream_types::validate_segment(&app).map_err(|_| ParamError::Target)?;
         let (_, credential) = parse_rtmp(query, false)?;
-        self.connection_credential = credential.unwrap_or_default();
+
         self.connect_info = RtmpConnectInfo {
             app,
             object_encoding: command.object_encoding,
@@ -90,8 +90,10 @@ impl RtmpSessionEngine {
             self.connect_info.object_encoding,
         )?;
 
-        self.events
-            .push_back(RtmpEngineEvent::Connected(self.connect_info.clone()));
+        self.events.push_back(RtmpEngineEvent::Connected(
+            self.connect_info.clone(),
+            credential.unwrap_or_default(),
+        ));
         Ok(())
     }
 
@@ -129,8 +131,11 @@ impl RtmpSessionEngine {
                     .write_call_response(true, request.transaction_id, None, None)?;
                 // A delayed cancellation may name a previous authorization of the same stream.
                 let matches_active = raw_stream.is_some_and(|raw| {
-                    self.publish_target(&raw)
-                        .is_ok_and(|scope| self.publish_scope.as_ref() == Some(&scope))
+                    self.publish_target(&raw).is_ok_and(|(intent, credential)| {
+                        use std::hash::BuildHasher;
+                        self.publish_scope.as_ref()
+                            == Some(&(intent, self.scope_hash.hash_one(&credential)))
+                    })
                 });
                 if self.is_publishing() && matches_active {
                     self.publish_scope = None;
@@ -161,7 +166,7 @@ impl RtmpSessionEngine {
         let stream = StreamIdentifier::new(self.connect_info.app.clone(), decode_segment(name)?)
             .map_err(|_| ParamError::Target)?;
         let (options, token) = parse_rtmp(query, play)?;
-        let credential = token.unwrap_or_else(|| self.connection_credential.clone());
+        let credential = token.unwrap_or_default();
         Ok((stream, options, credential))
     }
 

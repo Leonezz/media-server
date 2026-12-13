@@ -63,63 +63,27 @@ macro_rules! histogram {
 }
 
 // ============================================================================
-// Facet 2: Structured signaling & protocol events (`target = "yams.event"`)
-// ============================================================================
-
-#[cfg(feature = "enabled")]
+// Facet 2: submit explicit domain facts directly to their owning application.
 #[macro_export]
 macro_rules! obs_event {
-    (info, $($fields:tt)+) => {
-        $crate::__private::tracing::event!(
-            target: $crate::EVENT_TARGET,
-            $crate::__private::tracing::Level::INFO,
-            $($fields)+
-        )
-    };
-    (warn, $($fields:tt)+) => {
-        $crate::__private::tracing::event!(
-            target: $crate::EVENT_TARGET,
-            $crate::__private::tracing::Level::WARN,
-            $($fields)+
-        )
-    };
-    (error, $($fields:tt)+) => {
-        $crate::__private::tracing::event!(
-            target: $crate::EVENT_TARGET,
-            $crate::__private::tracing::Level::ERROR,
-            $($fields)+
-        )
-    };
+    ($sink:expr, $level:ident, $domain:literal, $kind:literal $(, $name:ident = $value:expr)* $(,)?) => {{
+        let sink = &$sink;
+        if sink.enabled() {
+            sink.emit($crate::EventLevel::$level,$domain,$kind,
+                $crate::__private::serde_json::json!({$((stringify!($name)): $value),*}));
+        }
+    }};
 }
 
-#[cfg(not(feature = "enabled"))]
+/// Register terminal fields when a resource becomes externally visible.
+/// The guard owns final delivery even if its task is aborted.
 #[macro_export]
-macro_rules! obs_event {
-    (info, $($fields:tt)+) => {
-        if false {
-            $crate::__private::tracing::event!(
-                target: $crate::EVENT_TARGET,
-                $crate::__private::tracing::Level::INFO,
-                $($fields)+
-            );
+macro_rules! obs_on_close {
+    ($guard:expr, $domain:literal, $kind:literal $(, $name:ident = $value:expr)* $(,)?) => {{
+        let guard = &$guard;
+        if guard.events().enabled() {
+            guard.on_close($domain,$kind,
+                $crate::__private::serde_json::json!({$((stringify!($name)): $value),*}));
         }
-    };
-    (warn, $($fields:tt)+) => {
-        if false {
-            $crate::__private::tracing::event!(
-                target: $crate::EVENT_TARGET,
-                $crate::__private::tracing::Level::WARN,
-                $($fields)+
-            );
-        }
-    };
-    (error, $($fields:tt)+) => {
-        if false {
-            $crate::__private::tracing::event!(
-                target: $crate::EVENT_TARGET,
-                $crate::__private::tracing::Level::ERROR,
-                $($fields)+
-            );
-        }
-    };
+    }};
 }

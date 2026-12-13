@@ -36,11 +36,11 @@ m=audio 0 RTP/AVP 111\r\n\
 a=rtpmap:111 opus/48000/2\r\n\
 a=control:streamid=1\r\n";
 
-async fn serve_mixed_tracks(listener: TcpListener) {
+async fn serve_mixed_tracks(listener: TcpListener, send_frames: bool) {
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let udp_port = udp.local_addr().unwrap().port();
     let (tcp, _) = listener.accept().await.unwrap();
-    let mut dialog = Framed::new(tcp, RtspMessageFramed);
+    let mut dialog = Framed::new(tcp, RtspMessageFramed::default());
     let mut video_port = None;
     let mut audio_channel = None;
     let mut rejected_udp = false;
@@ -52,57 +52,62 @@ async fn serve_mixed_tracks(listener: TcpListener) {
             RtspMessage::Interleaved(_) => continue,
             RtspMessage::Response(_) => panic!("unexpected client response"),
         };
-        let response = RtspResponse::builder()
-            .version(RtspVersion::V1)
-            .header(RtspHeader::CSeq, req.headers().cseq().unwrap().to_string())
-            .ok();
-        let response = match req.method() {
-            RtspMethod::Options => {
-                response.header(RtspHeader::Public, "DESCRIBE, SETUP, PLAY, TEARDOWN")
-            }
-            RtspMethod::Describe => response
-                .content_type("application/sdp".into())
-                .body(MIXED_SDP.into()),
-            RtspMethod::Setup if req.uri().path().ends_with("streamid=0") => {
-                let (rtp, rtcp) = req.headers().transport().unwrap().client_port.unwrap();
-                assert!(
-                    video_port.replace(rtp).is_none(),
-                    "video track was renegotiated"
-                );
-                response.header(RtspHeader::Session, "SESS42").header(
+        let response = |status| {
+            RtspResponse::builder(status)
+                .version(RtspVersion::V1)
+                .header(RtspHeader::CSeq, req.headers().cseq().unwrap().to_string())
+                .unwrap()
+        };
+        let ok = response(RtspStatus::OK);
+        let response =
+            match req.method() {
+                RtspMethod::Options => ok
+                    .header(RtspHeader::Public, "DESCRIBE, SETUP, PLAY, TEARDOWN")
+                    .unwrap(),
+                RtspMethod::Describe => ok.body(rtsp_formats::header::ContentType::Sdp, MIXED_SDP),
+                RtspMethod::Setup if req.uri().unwrap().path().ends_with("streamid=0") => {
+                    let (rtp, rtcp) = req.headers().transport().unwrap().client_port.unwrap();
+                    assert!(
+                        video_port.replace(rtp).is_none(),
+                        "video track was renegotiated"
+                    );
+                    ok.header(RtspHeader::Session, "SESS42").unwrap().header(
                     RtspHeader::Transport,
                     format!(
                         "RTP/AVP;unicast;client_port={rtp}-{rtcp};server_port={udp_port}-{}",
                         udp_port + 1
                     ),
-                )
-            }
-            RtspMethod::Setup if req.uri().path().ends_with("streamid=1") => {
-                let transport = req.headers().transport().unwrap();
-                if let Some((rtp, rtcp)) = transport.interleaved {
-                    assert!(rejected_udp, "expected UDP before TCP fallback");
-                    audio_channel = Some(rtp);
-                    response.header(RtspHeader::Session, "SESS42").header(
-                        RtspHeader::Transport,
-                        format!("RTP/AVP/TCP;unicast;interleaved={rtp}-{rtcp}"),
-                    )
-                } else {
-                    assert!(video_port.is_some() && transport.client_port.is_some());
-                    rejected_udp = true;
-                    response.status(RtspStatus::UnsupportedTransport)
+                ).unwrap()
                 }
-            }
-            RtspMethod::Play | RtspMethod::TearDown => {
-                response.header(RtspHeader::Session, "SESS42")
-            }
-            other => panic!("unexpected {other} {}", req.uri()),
-        };
+                RtspMethod::Setup if req.uri().unwrap().path().ends_with("streamid=1") => {
+                    let transport = req.headers().transport().unwrap();
+                    if let Some((rtp, rtcp)) = transport.interleaved {
+                        assert!(rejected_udp, "expected UDP before TCP fallback");
+                        audio_channel = Some(rtp);
+                        ok.header(RtspHeader::Session, "SESS42")
+                            .unwrap()
+                            .header(
+                                RtspHeader::Transport,
+                                format!("RTP/AVP/TCP;unicast;interleaved={rtp}-{rtcp}"),
+                            )
+                            .unwrap()
+                    } else {
+                        assert!(video_port.is_some() && transport.client_port.is_some());
+                        rejected_udp = true;
+                        response(RtspStatus::UnsupportedTransport)
+                    }
+                }
+                RtspMethod::Play | RtspMethod::TearDown => {
+                    ok.header(RtspHeader::Session, "SESS42").unwrap()
+                }
+                other => panic!("unexpected {other} {}", req.uri().unwrap()),
+            };
         dialog
             .send(RtspMessage::Response(response.build().unwrap()))
             .await
             .unwrap();
         match req.method() {
-            RtspMethod::Play => {
+            RtspMethod::Play if send_frames => {
                 send_media(
                     &mut dialog,
                     &udp,
@@ -143,10 +148,9 @@ async fn send_media(
     ];
     opus_rtp.extend_from_slice(b"opus-tcp");
     dialog
-        .send(RtspMessage::Interleaved(RtspInterleavedPacket {
-            channel_id: audio_channel,
-            payload: opus_rtp.into(),
-        }))
+        .send(RtspMessage::Interleaved(
+            RtspInterleavedPacket::try_new(audio_channel, opus_rtp.into()).unwrap(),
+        ))
         .await
         .unwrap();
 }
@@ -155,7 +159,7 @@ async fn send_media(
 async fn test_rtsp_single_track_tcp_fallback_preserves_earlier_udp_track() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("rtsp://{}/live/mixed", listener.local_addr().unwrap());
-    let server_task = tokio::spawn(serve_mixed_tracks(listener));
+    let server_task = tokio::spawn(serve_mixed_tracks(listener, true));
     let cfg = RtspClientConfig {
         engine: RtspClientEngineConfig {
             transport: RtspTransportPreference::UdpWithTcpFallback,
@@ -194,4 +198,41 @@ async fn test_rtsp_single_track_tcp_fallback_preserves_earlier_udp_track() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn silent_negotiated_video_times_out_and_tears_down_the_dialog() {
+    use client_utils::errors::ClientUtilsError;
+    use media_core::delivery::{DeliveryError, DeliveryPolicy};
+    use rtsp_client::errors::RtspClientError;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("rtsp://{}/live/silent", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_mixed_tracks(listener, false));
+    let mut cfg = RtspClientConfig {
+        engine: RtspClientEngineConfig {
+            transport: RtspTransportPreference::UdpWithTcpFallback,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let DeliveryPolicy::Live {
+        recovery_timeout, ..
+    } = &mut cfg.session.delivery
+    else {
+        panic!("expected live playback");
+    };
+    *recovery_timeout = Duration::from_millis(50);
+    let (_rx, player) = start_player(&url, RtspClient::new(cfg), None);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert!(matches!(
+            player.await.unwrap(),
+            Err(RtspClientError::ClientUtils(ClientUtilsError::Delivery(
+                DeliveryError::RecoveryTimeout
+            )))
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 }

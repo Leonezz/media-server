@@ -3,7 +3,7 @@ use tokio_util::bytes::{Bytes, BytesMut};
 
 use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
 use moq_formats::{
-    primitives::{GroupId, ObjectId, SubgroupId, TrackAlias},
+    primitives::{FullTrackName, GroupId, ObjectId, SubgroupId, TrackAlias},
     transport::{
         data_streams::{
             FetchObjectRecord, ObjectDatagram, ObjectStatus, SubgroupHeader, SubgroupIdMode,
@@ -21,6 +21,65 @@ use super::{
 };
 
 impl MoqtSessionEngine {
+    pub(crate) fn pending_subgroup_bytes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.outbound_subgroups
+            .values()
+            .filter(|sub| sub.stream_id.is_none())
+            .map(|sub| sub.pending_buf.len())
+    }
+
+    pub(crate) fn handle_stream_reset(&mut self, id: StreamId) {
+        if self.control_stream == Some(id) {
+            self.fail_session(
+                SessionErrorCode::ProtocolViolation,
+                "MOQT control stream reset",
+            );
+        } else if id.dir() == quinn_proto::Dir::Bi {
+            self.cancel_peer_stream(id);
+            self.reset_local_stream(id);
+        } else if let Some(state) = self.inbound_uni.remove(&id)
+            && let Some(UniStreamHeader::Fetch(header)) = state.header
+            && self.inbound_fetches.contains_key(&header.request_id)
+        {
+            self.reject_reset_request(header.request_id);
+        }
+    }
+
+    pub(crate) fn notify_stream_stopped(&mut self, id: StreamId) {
+        if self.control_stream == Some(id) {
+            self.fail_session(
+                SessionErrorCode::ProtocolViolation,
+                "MOQT control stream stopped",
+            );
+            return;
+        }
+        let Some(key) = self.uni_stream_to_subgroup.get(&id).copied() else {
+            return;
+        };
+        // Release all payloads immediately. A peer that stopped a subgroup
+        // must never see another stream for later objects in the same group.
+        let unfinished = self
+            .outbound_subgroups
+            .get(&key)
+            .is_some_and(|sub| !sub.finished);
+        self.remove_outbound_subgroup(&key);
+        self.pending_actions.retain(|action| {
+            !matches!(action,
+                MoqtTransportAction::WriteStream {stream_id, ..} if *stream_id == id
+            )
+        });
+        if unfinished {
+            if self.stopped_subgroups.len() >= super::MAX_PENDING_STREAMS {
+                self.fail_session(
+                    SessionErrorCode::InternalError,
+                    "too many stopped subgroups",
+                );
+                return;
+            }
+            self.stopped_subgroups.insert(key);
+        }
+    }
+
     /// Bind a newly allocated QUIC unidirectional stream requested via `OpenUniDataStream`.
     pub fn register_opened_uni_stream(
         &mut self,
@@ -141,6 +200,11 @@ impl MoqtSessionEngine {
                     } else if state.buf.len() <= 256 * 1024 {
                         // Hold out-of-order subgroup data until SUBSCRIBE_OK / PUBLISH registers `track_alias`.
                         waiting_for_alias = true;
+                    } else {
+                        protocol_err = Some((
+                            SessionErrorCode::ProtocolViolation,
+                            "unresolved track alias buffer full".into(),
+                        ));
                     }
                 }
                 UniStreamHeader::Fetch(fetch_hdr)
@@ -202,7 +266,7 @@ impl MoqtSessionEngine {
         if self.closed || !self.setup_completed {
             return;
         }
-        match ObjectDatagram::decode_from_bytes(data) {
+        match ObjectDatagram::decode_exact(data) {
             Ok(dgram) => {
                 if let Some(track) = self.inbound_alias_to_track.get(&dgram.track_alias).cloned() {
                     self.pending_events.push(MoqtSessionEvent::InboundObject {
@@ -245,25 +309,30 @@ impl MoqtSessionEngine {
 
     /// Enqueue a media or catalog object on its `(TrackAlias, GroupId, SubgroupId(0))` subgroup stream,
     /// automatically resetting stale unfinished video GOPs when `max_pending_video_groups` is exceeded.
+    /// Returns whether the object was accepted for transmission.
     pub fn send_subgroup_object(
         &mut self,
         track_alias: TrackAlias,
         obj: &PackagedMoqObject,
         group_order: GroupOrder,
-    ) {
+    ) -> bool {
         if self.closed {
-            return;
+            return false;
         }
         let key = OutboundSubgroupKey {
             track_alias,
             group_id: obj.group_id,
             subgroup_id: SubgroupId(0),
         };
+        if self.stopped_subgroups.contains(&key) {
+            return false;
+        }
 
         if !self.outbound_subgroups.contains_key(&key) {
             // Congestion protection: drop oldest unfinished video group before opening a new one
             if obj.track == MoqStandardTrackKind::Video {
-                while self.active_video_group_order.len() >= self.cfg.max_pending_video_groups {
+                while self.active_video_group_order.len() >= self.cfg.max_pending_video_groups.get()
+                {
                     if let Some(oldest_key) = self.active_video_group_order.pop_front()
                         && let Some(stale) = self.outbound_subgroups.remove(&oldest_key)
                     {
@@ -334,11 +403,15 @@ impl MoqtSessionEngine {
                     initial_bytes: init_buf.freeze(),
                     fin: fin_immediately,
                 });
-            return;
+            return true;
         }
 
-        let Some(sub) = self.outbound_subgroups.get_mut(&key) else {
-            return;
+        let Some(sub) = self
+            .outbound_subgroups
+            .get_mut(&key)
+            .filter(|s| !s.finished)
+        else {
+            return false;
         };
         let delta = obj.object_id.0.saturating_sub(sub.next_expected_obj_id.0);
         sub.next_expected_obj_id = obj.object_id.next();
@@ -358,8 +431,22 @@ impl MoqtSessionEngine {
                 bytes: obj_buf.freeze(),
                 fin: false,
             });
+        } else if sub.pending_buf.len().saturating_add(obj_buf.len())
+            > super::MAX_QUEUED_STREAM_BYTES
+        {
+            self.fail_session(SessionErrorCode::InternalError, "subgroup queue full");
+            return false;
         } else {
             sub.pending_buf.extend_from_slice(&obj_buf);
+        }
+        true
+    }
+
+    /// A SUBSCRIBE alias outlives individual requests. Finish its group even
+    /// when the last subscriber cancelled after STOP_SENDING.
+    pub fn finish_track_group(&mut self, track: &FullTrackName, group_id: GroupId) {
+        if let Some(&alias) = self.egress_track_aliases.get(track) {
+            self.finish_subgroup(alias, group_id);
         }
     }
 
@@ -370,6 +457,9 @@ impl MoqtSessionEngine {
             group_id,
             subgroup_id: SubgroupId(0),
         };
+        if self.stopped_subgroups.remove(&key) {
+            return;
+        }
         let Some(sub) = self.outbound_subgroups.get_mut(&key) else {
             return;
         };
@@ -403,6 +493,7 @@ impl MoqtSessionEngine {
 
     /// Gracefully finish all open subgroup streams (`FIN` with `END_OF_GROUP` flag set).
     pub fn finish_all_subgroups(&mut self) {
+        self.stopped_subgroups.clear();
         let keys: Vec<(TrackAlias, GroupId)> = self
             .outbound_subgroups
             .keys()
@@ -414,7 +505,7 @@ impl MoqtSessionEngine {
     }
 
     /// Called by the QUIC transport driver once all queued bytes + `FIN` for `stream_id` have been
-    /// flushed into `quinn_proto::SendStream` (or the stream was closed/stopped by peer).
+    /// flushed into `quinn_proto::SendStream`.
     pub fn notify_uni_stream_flushed(&mut self, stream_id: StreamId) {
         if let Some(&key) = self.uni_stream_to_subgroup.get(&stream_id)
             && self

@@ -13,14 +13,17 @@ use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
 
 use crate::{
     errors::RtpError,
-    header::{RtpHeader, RtpHeaderBuilder},
+    header::{PayloadType, RtpHeader, RtpHeaderBuilder},
     packet::{
         RtpTrivialPacket,
         packetizer::{
             RtpPacketizerItem, RtpPacketizerVideoItem, RtpTrivialPacketPacketizer,
-            wallclock_to_rtp_timestamp,
+            rtp_timestamp_from_pts_ns,
         },
-        sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{
+            RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer,
+            drain_ordered,
+        },
     },
     payload_types::rtp_payload_type::VP9_VIDEO,
 };
@@ -32,7 +35,7 @@ pub use descriptor::{
 pub use parameters::RtpVp9Fmtp;
 
 pub const VP9_RTP_CLOCK_RATE: u64 = 90_000;
-const MIN_RTP_HEADER_AND_DESC_OVERHEAD: usize = 12 + 4;
+const MAX_DESCRIPTOR_LENGTH: usize = 4;
 
 /// Reassembled VP9 frame output by [`RtpVp9Sequencer`].
 #[derive(Debug, Clone)]
@@ -51,17 +54,15 @@ pub struct RtpVp9Packetizer {
     header: RtpHeader,
     mtu: usize,
     next_picture_id: u16,
-    base_wallclock_ms: Option<u64>,
+    origin_ns: Option<u64>,
     base_rtp_ts: u32,
-    frame_timestamp_ms: u64,
+    frame_timestamp_ns: u64,
     pending_packets: Vec<RtpTrivialPacket>,
 }
 
 impl RtpVp9Packetizer {
-    pub fn new(mtu: usize, ssrc: u32, payload_type: u8) -> Self {
-        let header = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(payload_type)
+    pub fn new(mtu: usize, ssrc: u32, payload_type: PayloadType) -> Self {
+        let header = RtpHeaderBuilder::new(payload_type)
             .sequence_number(random_u16())
             .timestamp(random_u32())
             .ssrc(ssrc)
@@ -71,15 +72,19 @@ impl RtpVp9Packetizer {
             header,
             mtu,
             next_picture_id: random_u16() & 0x7FFF,
-            base_wallclock_ms: None,
+            origin_ns: None,
             base_rtp_ts,
-            frame_timestamp_ms: 0,
+            frame_timestamp_ns: 0,
             pending_packets: Vec::new(),
         }
     }
 
     pub fn with_mtu_and_ssrc(mtu: usize, ssrc: u32) -> Self {
-        Self::new(mtu, ssrc, VP9_VIDEO)
+        Self::new(
+            mtu,
+            ssrc,
+            VP9_VIDEO.try_into().expect("static RTP payload type"),
+        )
     }
 }
 
@@ -89,11 +94,11 @@ impl RtpTrivialPacketPacketizer for RtpVp9Packetizer {
         self.header = header;
     }
 
-    fn set_frame_timestamp(&mut self, timestamp: u64) {
-        if self.base_wallclock_ms.is_none() {
-            self.base_wallclock_ms = Some(timestamp);
+    fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
+        if self.origin_ns.is_none() {
+            self.origin_ns = Some(timestamp);
         }
-        self.frame_timestamp_ms = timestamp;
+        self.frame_timestamp_ns = timestamp;
     }
 
     fn get_rtp_clockrate(&self) -> u64 {
@@ -115,19 +120,19 @@ impl RtpTrivialPacketPacketizer for RtpVp9Packetizer {
             }
         };
 
-        if self.mtu <= MIN_RTP_HEADER_AND_DESC_OVERHEAD + 8 {
+        let max_slice_len =
+            (self.mtu & !3).saturating_sub(self.header.encoded_len() + MAX_DESCRIPTOR_LENGTH);
+        if max_slice_len == 0 {
             return Err(RtpError::MTUTooSmall(self.mtu));
         }
 
-        let base_wc = self.base_wallclock_ms.unwrap_or(self.frame_timestamp_ms);
-        let rtp_ts = wallclock_to_rtp_timestamp(
-            self.frame_timestamp_ms,
+        let base_wc = self.origin_ns.unwrap_or(self.frame_timestamp_ns);
+        let rtp_ts = rtp_timestamp_from_pts_ns(
+            self.frame_timestamp_ns,
             base_wc,
             u64::from(self.base_rtp_ts),
             VP9_RTP_CLOCK_RATE,
-        ) as u32;
-
-        let max_slice_len = self.mtu - MIN_RTP_HEADER_AND_DESC_OVERHEAD;
+        );
 
         for frame in frames {
             if frame.is_empty() {
@@ -195,6 +200,7 @@ struct InFlightVp9Frame {
 pub struct RtpVp9Sequencer {
     pkt_sequencer: RtpTrivialSequencer,
     in_flight: Option<InFlightVp9Frame>,
+    budget: crate::packet::sequencer::ReassemblyBudget,
     ready: Vec<RtpBufferItem>,
 }
 
@@ -203,6 +209,7 @@ impl RtpVp9Sequencer {
         Self {
             pkt_sequencer: RtpTrivialSequencer::new(capacity, initial_buffer_packets),
             in_flight: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -211,6 +218,7 @@ impl RtpVp9Sequencer {
         Self {
             pkt_sequencer: RtpTrivialSequencer::new_realtime(capacity),
             in_flight: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -219,11 +227,13 @@ impl RtpVp9Sequencer {
         Self {
             pkt_sequencer: RtpTrivialSequencer::new_passthru(),
             in_flight: None,
+            budget: Default::default(),
             ready: Vec::new(),
         }
     }
 
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
+        self.budget.admit(&pkt)?;
         if pkt.payload.is_empty() {
             return Ok(());
         }
@@ -231,15 +241,14 @@ impl RtpVp9Sequencer {
         let desc = Vp9PayloadDescriptor::decode(&mut reader)?;
         let vp9_slice = reader.read_remaining_bytes();
         if vp9_slice.is_empty() {
-            return Ok(());
+            return Err(RtpError::EmptyPayload);
         }
 
         let ends_frame = desc.end_of_frame || pkt.header.marker;
 
         if desc.start_of_frame && ends_frame {
             self.in_flight = None;
-            self.emit_complete_frame(pkt.header, desc, vp9_slice);
-            return Ok(());
+            return self.emit_complete_frame(pkt.header, desc, vp9_slice);
         }
 
         if desc.start_of_frame {
@@ -260,6 +269,7 @@ impl RtpVp9Sequencer {
 
         if pkt.header.sequence_number != state.expected_next_seq
             || pkt.header.timestamp != state.first_header.timestamp
+            || pkt.header.ssrc != state.first_header.ssrc
         {
             return Ok(());
         }
@@ -270,7 +280,7 @@ impl RtpVp9Sequencer {
         if ends_frame {
             let mut hdr = state.first_header;
             hdr.marker = pkt.header.marker;
-            self.emit_complete_frame(hdr, state.first_descriptor, state.buf.freeze());
+            self.emit_complete_frame(hdr, state.first_descriptor, state.buf.freeze())?;
         } else {
             self.in_flight = Some(state);
         }
@@ -283,11 +293,9 @@ impl RtpVp9Sequencer {
         rtp_header: RtpHeader,
         descriptor: Vp9PayloadDescriptor,
         frame: Bytes,
-    ) {
-        let Ok(parsed_hdr) = inspect_vp9_sample(&frame) else {
-            tracing::debug!("dropping malformed reassembled VP9 frame");
-            return;
-        };
+    ) -> Result<(), RtpError> {
+        let parsed_hdr = inspect_vp9_sample(&frame)
+            .map_err(|error| RtpError::Vp9SequenceFailed(error.to_string()))?;
         let is_keyframe = parsed_hdr.is_keyframe();
         let profile = parsed_hdr.profile;
         let intra_info = parsed_hdr.intra_info().copied();
@@ -302,18 +310,22 @@ impl RtpVp9Sequencer {
                     intra_info,
                 },
             )));
+        Ok(())
     }
 }
 
 impl RtpBufferedSequencer for RtpVp9Sequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
-        self.pkt_sequencer.enqueue(packet)
+        let queued = self.pkt_sequencer.enqueue(packet);
+        let drained = drain_ordered(self.pkt_sequencer.try_dump(), |pkt| {
+            self.process_ordered_packet(pkt).inspect_err(|_| {
+                self.in_flight = None;
+            })
+        });
+        queued.and(drained)
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        for pkt in self.pkt_sequencer.try_dump() {
-            let _ = self.process_ordered_packet(pkt);
-        }
         std::mem::take(&mut self.ready)
     }
 }
@@ -362,10 +374,7 @@ mod tests {
         };
         let encoded = desc.encode_to_bytes().unwrap();
         assert_eq!(encoded.len(), desc.encoded_len());
-        assert_eq!(
-            Vp9PayloadDescriptor::decode_from_bytes(encoded).unwrap(),
-            desc
-        );
+        assert_eq!(Vp9PayloadDescriptor::decode_exact(encoded).unwrap(), desc);
         for raw in 0u8..=255 {
             let lh = Vp9LayerHeader::from(raw);
             assert_eq!(u8::from(lh), raw);
@@ -397,8 +406,8 @@ mod tests {
         let tail: Vec<u8> = (0..500u16).map(|i| (i & 0xFF) as u8).collect();
         let kf_bytes = Bytes::from(kf_hdr.encode_prefix_with_tail(&tail).unwrap());
 
-        let mut packetizer = RtpVp9Packetizer::new(200, 0x9988_7766, 100);
-        packetizer.set_frame_timestamp(500);
+        let mut packetizer = RtpVp9Packetizer::new(200, 0x9988_7766, 100u8.try_into().unwrap());
+        packetizer.set_frame_timestamp_ns(500);
         packetizer
             .packetize(RtpPacketizerItem::Video(RtpPacketizerVideoItem::Vp9(
                 RtpTrivialPacketizerVp9Item {

@@ -5,18 +5,17 @@ use stun_formats::{
         rfc8445::{IceControlling, Priority, UseCandidate},
         rfc8489::Username,
     },
-    builder::MessageBuilder,
+    builder::Signing,
     header::TransactionId,
+    message::Message as StunMessage,
+    methods::StunMethod,
 };
 
 use super::*;
 use crate::{cert::WebRtcCertificate, ice::IceAgentConfig};
 
 fn nomination_request(transport: &TransportEngine) -> Vec<u8> {
-    MessageBuilder::new()
-        .binding()
-        .request()
-        .transaction_id(TransactionId::new_random())
+    StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!(
             "{}:remote",
             transport.ice().local_ufrag()
@@ -28,9 +27,7 @@ fn nomination_request(transport: &TransportEngine) -> Vec<u8> {
         .unwrap()
         .attr(&UseCandidate)
         .unwrap()
-        .with_short_term_integrity(transport.ice().local_pwd())
-        .with_fingerprint()
-        .build()
+        .finish(Signing::fingerprint().with_short_term_integrity(transport.ice().local_pwd()))
         .unwrap()
         .encode()
         .unwrap()
@@ -70,7 +67,14 @@ fn relay_only_never_accepts_a_direct_path_even_across_an_empty_rebind() {
     let now = Instant::now();
     let mut ice = IceAgent::new_relay_only(now, IceAgentConfig::default());
     let addr: SocketAddr = "127.0.0.1:5020".parse().unwrap();
-    ice.add_local_host_candidates(&[addr.ip()], addr.port(), Some(addr.port()));
+    ice.add_local_host_candidates(
+        &[addr.ip()],
+        addr.port(),
+        Some(crate::transport::TcpPorts {
+            v4: Some(addr.port()),
+            v6: Some(addr.port()),
+        }),
+    );
     assert!(ice.local_candidates().next().is_none());
     ice.set_remote_credentials("remote".into(), "password".into());
     let mut engine = TransportEngine::new(
@@ -180,7 +184,7 @@ fn early_dtls_replies_use_the_incoming_tcp_connection() {
     assert_eq!(reply.dst, src_addr);
     assert!(!reply.is_media);
     assert!(server.ice().selected_pair().is_none());
-    assert!(server.send_rtp(now, &[0; 12]).unwrap().is_none());
+    assert!(server.send_rtp(now, &[0; 12], 1200).unwrap().is_none());
 }
 
 #[test]
@@ -195,7 +199,26 @@ fn a_late_answer_starts_dtls_on_the_selected_path_and_ice_restart_keeps_it() {
         DtlsSession::new_server(client_cert.dtls_cert.clone(), now).unwrap(),
         None,
     );
+    engine.await_answer();
     let peer = "127.0.0.1:3256".parse().unwrap();
+    let early = active(now)
+        .dtls
+        .handle_timeout(now)
+        .unwrap()
+        .outgoing_packets
+        .remove(0);
+    engine
+        .drive(
+            now,
+            TransportInput::Packet {
+                transport_id: TransportId::UdpV4,
+                src_addr: peer,
+                data: &early,
+            },
+            |event| assert!(!matches!(event, TransportEvent::DtlsReceived)),
+        )
+        .unwrap();
+    assert!(engine.pop_transmit().is_none());
     nominate(&mut engine, now, peer);
     assert!(engine.pop_transmit().is_none());
     engine
@@ -248,7 +271,10 @@ fn a_late_answer_starts_dtls_on_the_selected_path_and_ice_restart_keeps_it() {
     engine.begin_restart(now, None);
     assert!(engine.is_srtp_ready());
     let rtp = [0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 42];
-    engine.send_rtp(now, &rtp).unwrap().unwrap();
+    assert!(engine.send_rtp(now, &rtp, rtp.len()).is_err());
+    assert!(engine.pop_transmit().is_none());
+    let max_len = rtp.len() + engine.srtp.as_ref().unwrap().outbound.rtp_tag_len();
+    assert_eq!(engine.send_rtp(now, &rtp, max_len).unwrap(), Some(max_len));
     assert_eq!(engine.pop_transmit().unwrap().dst, peer);
     engine
         .drive(
@@ -266,7 +292,7 @@ fn a_late_answer_starts_dtls_on_the_selected_path_and_ice_restart_keeps_it() {
     assert!(engine.pop_transmit().is_none());
     let mut next = rtp;
     next[3] += 1;
-    engine.send_rtp(now, &next).unwrap().unwrap();
+    engine.send_rtp(now, &next, 1200).unwrap().unwrap();
     assert_eq!(engine.pop_transmit().unwrap().dst, new_peer);
 }
 
@@ -296,4 +322,35 @@ fn missing_fingerprint_is_terminal_and_discards_the_flight() {
     assert!(!engine.is_srtp_ready());
     assert!(engine.pop_transmit().is_none());
     assert!(engine.next_timeout().is_none());
+}
+
+#[test]
+fn negotiated_primary_and_repair_fit_protected_mtu_with_word_padding() {
+    let map = crate::negotiate::NegotiatedExtMap {
+        mid: Some(1),
+        abs_send_time: Some(2),
+        transport_wide_cc: Some(3),
+        rtp_stream_id: Some(4),
+        repaired_rtp_stream_id: Some(24),
+    };
+    assert!(map.packetizer_mtu(32, "video", Some("hi"), true).is_err());
+    for mtu in 1197..=1201 {
+        let limit = map.packetizer_mtu(mtu, "video", Some("hi"), true).unwrap();
+        for repair in [false, true] {
+            let ext = map
+                .outbound_extension(
+                    Some("video"),
+                    Some("hi"),
+                    repair,
+                    std::time::SystemTime::UNIX_EPOCH,
+                    123,
+                )
+                .unwrap()
+                .unwrap();
+            let payload = limit - 12 + if repair { 2 } else { 0 };
+            let protected =
+                12 + ext.encoded_len() + payload.next_multiple_of(4) + crate::srtp::MAX_RTP_TAG_LEN;
+            assert!(protected <= mtu);
+        }
+    }
 }

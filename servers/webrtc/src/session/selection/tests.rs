@@ -1,11 +1,9 @@
+use ice_formats::IceMode;
 use std::time::{Duration, Instant};
 use stream_types::StreamIdentifier;
+use webrtc_signaling::{WebRtcPatchPayload, WebRtcSelectLayerResponse, WebRtcSignalingError};
 
-use server_utils::contracts::webrtc::{
-    IceMode, WebRtcPatchPayload, WebRtcSelectLayerResponse, WebRtcSignalingError,
-};
 use stream_center::{
-    control::StreamControl,
     events::{Publication, PublishRequest, SubscribeRequest},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
@@ -31,7 +29,6 @@ struct WhepFixture {
     session: WebRtcSession,
     commands: mpsc::Sender<SessionCommand>,
     publisher: Publication,
-    center: StreamCenterHandle,
     _center: tokio_util::task::AbortOnDropHandle<()>,
 }
 
@@ -49,11 +46,20 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
         .await
         .unwrap();
     let sub = tx
-        .subscribe(SubscribeRequest::current(
-            PlayProtocol::WebRTC,
-            id.clone(),
-            Default::default(),
-        ))
+        .subscribe(
+            SubscribeRequest::current(PlayProtocol::WebRTC, id.clone(), Default::default())
+                .with_delivery(media_core::delivery::DeliveryPolicy::Live {
+                    // Exercise the former protocol fast-forward threshold independently
+                    // of the source's smaller default window.
+                    limits: media_core::delivery::QueueLimits::new(
+                        512,
+                        8 * 1024 * 1024,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap(),
+                    recovery_timeout: Duration::from_secs(8),
+                }),
+        )
         .await
         .unwrap();
     let now = Instant::now();
@@ -88,7 +94,6 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
         id.to_string(),
         IceMode::Lite,
         IceRole::Controlled,
-        ice.local_ufrag().to_owned(),
         &offer,
         &[],
         8000,
@@ -104,7 +109,7 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
             v6: None,
             port: 8000,
         },
-        mpsc::unbounded_channel().0,
+        mpsc::channel(16).0,
         cmd_rx,
         StreamHandle::Subscribe(Box::new(sub)),
         obs,
@@ -115,7 +120,6 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
             session,
             commands: cmd_tx,
             publisher,
-            center: tx,
             _center: task,
         },
         answer.local_sdp,
@@ -180,27 +184,28 @@ async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_la
     .expect("waiting for audio backlog");
     let pending = sub.len();
     let first = sub.recv().await.unwrap().unwrap();
-    session.handle_whep_egress_batch(first).unwrap();
+    session
+        .engine
+        .push_egress_frame(Instant::now(), first)
+        .unwrap();
     let StreamHandle::Subscribe(sub) = &session.stream_handle else {
         unreachable!()
     };
     assert_eq!(
         sub.len(),
-        pending - 16,
+        pending - 1,
         "audio backlog was fast-forwarded as video"
     );
 
-    // A targeted request is a FIFO barrier. A spurious backlog PLI would be first.
-    sub.try_control(StreamControl::RequestLayerKeyFrame {
-        layer_id: "barrier".into(),
-    })
-    .unwrap();
-    assert!(matches!(
-        time::timeout(Duration::from_secs(1), publisher.recv_control()).await.unwrap(),
-        Some(StreamControl::RequestLayerKeyFrame { layer_id }) if layer_id == "barrier"
-    ));
+    // Audio-only subscriptions cannot request a named video layer.
+    // A spurious PLI from processing this backlog would be queued by now.
+    assert!(
+        time::timeout(Duration::from_millis(20), publisher.recv_control())
+            .await
+            .is_err()
+    );
     for layer in [None, Some("high".into())] {
-        let (responder, mut response) = oneshot::channel();
+        let (responder, mut response) = webrtc_signaling::server::test_reply();
         LayerSelections::default().enqueue(&session, layer, responder);
         assert!(matches!(
             response.try_recv().unwrap(),
@@ -211,10 +216,7 @@ async fn audio_only_whep_does_not_select_video_layers_or_request_keyframes_on_la
 
 fn intercept_control(
     session: &mut WebRtcSession,
-) -> (
-    StreamCenterHandle,
-    mpsc::UnboundedReceiver<StreamCenterEvent>,
-) {
+) -> (StreamCenterHandle, mpsc::Receiver<StreamCenterEvent>) {
     let StreamHandle::Subscribe(sub) = &mut session.stream_handle else {
         unreachable!()
     };
@@ -227,7 +229,7 @@ fn select_layer(
     commands: &mpsc::Sender<SessionCommand>,
     layer: &str,
 ) -> oneshot::Receiver<Result<WebRtcSelectLayerResponse, WebRtcSignalingError>> {
-    let (responder, result) = oneshot::channel();
+    let (responder, result) = webrtc_signaling::server::test_reply();
     commands
         .try_send(SessionCommand::SelectLayer {
             encoding_id: Some(layer.into()),
@@ -245,19 +247,17 @@ async fn pending_answer_allows_trickle_cancellation_and_close() {
                 mut session,
                 commands,
                 publisher: _publisher,
-                center,
                 _center,
             },
             answer,
         ) = pending_offer(false).await;
         let (_proxy, mut events) = intercept_control(&mut session);
-        let (notify, mut notifications) = mpsc::unbounded_channel();
-        session.notify_tx = notify;
         let run = tokio::spawn(session.run());
         let submit = || {
-            let (responder, reply) = oneshot::channel();
+            let (responder, reply) = webrtc_signaling::server::test_reply();
             commands
                 .try_send(SessionCommand::Patch {
+                    authorization: crate::session::tests::patch_grant(),
                     if_match: None,
                     payload: WebRtcPatchPayload::AnswerSdp(answer.clone()),
                     responder,
@@ -297,18 +297,7 @@ async fn pending_answer_allows_trickle_cancellation_and_close() {
             panic!("missing second validation request")
         };
         commands.try_send(SessionCommand::Close).unwrap();
-        let cleanup = events.recv().await.unwrap();
-        assert!(matches!(cleanup, StreamCenterEvent::Unsubscribe { .. }));
-        assert!(
-            notifications.is_empty(),
-            "Closed preceded unsubscribe confirmation"
-        );
-        stream_center::test_support::forward(&center, cleanup).unwrap();
         run.await.unwrap();
-        assert!(matches!(
-            notifications.try_recv(),
-            Ok(crate::session::SessionNotify::Closed { .. })
-        ));
         assert!(result_sender.is_closed());
         assert!(matches!(
             second.await.unwrap(),
@@ -325,7 +314,6 @@ async fn stalled_selection_does_not_block_patch_or_close() {
         mut session,
         commands,
         publisher: _publisher,
-        center,
         _center,
     } = whep_fixture(true).await;
     let (_proxy, mut selections) = intercept_control(&mut session);
@@ -342,11 +330,6 @@ async fn stalled_selection_does_not_block_patch_or_close() {
     assert_patch_responds(&commands).await;
     assert!(selections.is_empty());
     commands.try_send(SessionCommand::Close).unwrap();
-    let cleanup = time::timeout(Duration::from_secs(1), selections.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    stream_center::test_support::forward(&center, cleanup).unwrap();
     time::timeout(Duration::from_secs(1), run)
         .await
         .expect("close blocked")
@@ -368,7 +351,6 @@ async fn selections_are_ordered_and_skip_cancelled_waiters() {
         mut session,
         commands,
         publisher: _publisher,
-        center,
         _center,
     } = whep_fixture(true).await;
     let (_proxy, mut selections) = intercept_control(&mut session);
@@ -422,7 +404,6 @@ async fn selections_are_ordered_and_skip_cancelled_waiters() {
         Err(WebRtcSignalingError::BadRequest(_))
     ));
     commands.try_send(SessionCommand::Close).unwrap();
-    stream_center::test_support::forward(&center, selections.recv().await.unwrap()).unwrap();
     run.await.unwrap();
 }
 
@@ -437,7 +418,7 @@ async fn stalled_selection_bounds_work_until_the_late_reply_arrives() {
     let (_proxy, mut events) = intercept_control(&mut session);
     let mut selections = LayerSelections::default();
     let request = |selections: &mut LayerSelections, session: &WebRtcSession| {
-        let (responder, reply) = oneshot::channel();
+        let (responder, reply) = webrtc_signaling::server::test_reply();
         selections.enqueue(session, None, responder);
         reply
     };
@@ -449,26 +430,31 @@ async fn stalled_selection_bounds_work_until_the_late_reply_arrives() {
     };
     assert!(matches!(
         request(&mut selections, &session).try_recv().unwrap(),
-        Err(WebRtcSignalingError::Internal(_))
+        Err(WebRtcSignalingError::Unavailable)
     ));
     assert!(events.is_empty());
 
     selections.active.as_mut().unwrap().deadline = time::Instant::now();
     let expired = selections.next().await;
     assert!(expired.is_none());
-    selections.complete(&mut session, expired);
-    for mut reply in replies {
-        assert_eq!(reply.try_recv().unwrap(), Err(super::timed_out()));
+    selections.complete(&mut session, expired).unwrap();
+    for (index, mut reply) in replies.into_iter().enumerate() {
+        let error = if index == 0 {
+            super::timed_out()
+        } else {
+            WebRtcSignalingError::Unavailable
+        };
+        assert_eq!(reply.try_recv().unwrap(), Err(error));
     }
     assert!(matches!(
         request(&mut selections, &session).try_recv().unwrap(),
-        Err(WebRtcSignalingError::Internal(_))
+        Err(WebRtcSignalingError::Unavailable)
     ));
     assert!(events.is_empty());
 
     drop(result_sender);
     let late = selections.next().await;
-    selections.complete(&mut session, late);
+    selections.complete(&mut session, late).unwrap();
     let _next = request(&mut selections, &session);
     assert!(matches!(
         events.try_recv(),

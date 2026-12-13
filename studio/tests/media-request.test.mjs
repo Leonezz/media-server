@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mediaUrl, moqNamespace, moqTransportUrl, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
+import { useStudioStore } from '../src/core/store.ts';
+import { mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 
 const target = { httpBaseUrl: 'https://media.example/prefix/', app: '中文 +', stream: '%2F.flv' };
@@ -57,7 +58,7 @@ function signal(t, headers, setRemoteDescription = async () => {}) {
   });
   return {
     requests,
-    open: () => openWebRtcResource(pc, endpoint, async () => 'offer'),
+    open: () => openWebRtcResource(pc, endpoint, async () => 'offer', 'whep'),
   };
 }
 
@@ -93,3 +94,87 @@ for (const badLink of [true, false]) {
     assert.deepEqual(requests, [['POST', endpoint], ['DELETE', 'https://media.example/resource/owned']]);
   });
 }
+
+test('MoQ discovery rejects missing endpoints and malformed pins, and preserves the complete rotation set', () => {
+  const host = 'media.example';
+  const pins = ['ab'.repeat(32), '3c'.repeat(32)];
+  const info = { enabled: true, port: 9043, webtransport_path: '/stream', cert_sha256_hashes: pins };
+  assert.equal(resolveMoqEndpoint(host), null);
+  assert.equal(resolveMoqEndpoint(host, { ...info, enabled: false }), null);
+  assert.equal(resolveMoqEndpoint(host, { ...info, port: 0 }), null);
+  assert.equal(resolveMoqEndpoint(host, { ...info, cert_sha256_hashes: ['abc'] }), null);
+  assert.equal(resolveMoqEndpoint(host, { ...info, cert_sha256_hashes: undefined }), null);
+  const active = resolveMoqEndpoint(host, info);
+  assert.equal(active.url.href, 'https://media.example:9043/stream');
+  assert.deepEqual(active.hashes, pins);
+  assert.deepEqual(resolveMoqEndpoint(host, { ...info, cert_sha256_hashes: [] }).hashes, []);
+});
+
+import { moqDiscovery, resolveEndpoints, YamsApiClient } from '../src/core/api-client.ts';
+
+test('discovery never assumes published protocols and uses the configured transport host', () => {
+  const server = { ...target, hostOverride: 'edge.example' };
+  const missing = resolveEndpoints(server, null);
+  assert.deepEqual([missing.rtmpPort, missing.rtspPort, missing.webrtcUdpPort], [0, 0, 0]);
+  assert.equal(missing.rtmpEnabled || missing.rtspEnabled || missing.webrtcEnabled, false);
+  const resolved = resolveEndpoints(server, {
+    http: { enabled: true, port: 8080 }, rtmp: { enabled: false, port: 1935 },
+    rtsp: { enabled: true, port: 0 }, webrtc_udp: { enabled: false, port: 0 },
+    moq: { enabled: true, port: 4433, webtransport_path: '/moq', cert_sha256_hashes: [] },
+  });
+  assert.equal(resolved.moqWebTransportUrl, 'https://edge.example:4433/moq');
+  assert.equal(resolved.rtmpEnabled || resolved.rtspEnabled, false);
+});
+
+test('scoped overview is optional and MoQ credentials stay on the active discovery target', async (t) => {
+  const server = { ...target, hostOverride: 'edge.example' };
+  const discovery = moqDiscovery(target.httpBaseUrl, server, 'scoped');
+  assert.equal(discovery.host, 'edge.example');
+  assert.throws(() => moqDiscovery('https://different.example', server, 'private'));
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.ok([target.httpBaseUrl + 'rest/v1/moq-endpoint', target.httpBaseUrl + 'rest/v1/overview'].includes(url));
+    assert.equal(init.headers.Authorization, 'Bearer scoped');
+    return new Response('{}', { status: url.endsWith('overview') ? 403 : 200 });
+  });
+  await discovery.api.fetchMoqEndpoint();
+  assert.equal(await new YamsApiClient(target.httpBaseUrl, 'scoped').fetchOverview(), null);
+});
+
+test('discovery and snapshot errors have independent lifetimes', () => {
+  const state = useStudioStore.getState;
+  const info = { moq: { enabled: true, port: 4443 } };
+  state().setServerInfo(info);
+  state().setSnapshotError('offline');
+  assert.equal(state().serverInfo, info);
+  state().setServerInfo({ ...info });
+  assert.equal(state().lastError, 'offline');
+  assert.equal(state().serverReachable, false);
+  state().setServerInfo(null);
+  assert.equal(state().lastError, 'offline');
+  state().ingestSnapshotBatch({ overview: null, streams: [], sessions: [] });
+  assert.equal(state().lastError, null);
+  assert.equal(state().serverReachable, true);
+});
+
+test('anonymous WHEP binds the proof to the validated layer and cleanup requests', async (t) => {
+  const proof = 'A'.repeat(43);
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url.origin, new URL(endpoint).origin);
+    seen.push([url.pathname, init.method, new Headers(init.headers).get('Authorization')]);
+    return new Response('answer', { status: 201, headers: {
+      Location: '/resource/one', Link: layerLink('/resource/one/layer'), 'WHEP-Resource-Token': proof,
+    } });
+  });
+  const pc = { close() {}, async setRemoteDescription() {} };
+  const resource = await openWebRtcResource(pc, endpoint, async () => 'offer', 'whep');
+  resource.layerUrl.host = 'other.example';
+  await resource.requestLayer({ method: 'PATCH' });
+  await resource.close();
+  await assert.rejects(resource.requestLayer({ method: 'DELETE' }));
+  assert.deepEqual(seen, [
+    [new URL(endpoint).pathname, 'POST', null],
+    ['/resource/one/layer', 'PATCH', 'Bearer ' + proof],
+    ['/resource/one', 'DELETE', 'Bearer ' + proof],
+  ]);
+});

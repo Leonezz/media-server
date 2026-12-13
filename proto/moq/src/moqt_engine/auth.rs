@@ -106,6 +106,25 @@ impl MoqtSessionEngine {
         scope: TokenScope,
         params: &[MessageParameter],
     ) -> Result<Option<(u64, Bytes)>, RequestErrorCode> {
+        self.authorization(scope, params, true)
+    }
+
+    /// Inspect credentials without installing a new alias or binding an existing
+    /// one to a scope while the corresponding request can still be cancelled.
+    pub fn preview_authorization(
+        &mut self,
+        scope: TokenScope,
+        params: &[MessageParameter],
+    ) -> Result<Option<(u64, Bytes)>, RequestErrorCode> {
+        self.authorization(scope, params, false)
+    }
+
+    fn authorization(
+        &mut self,
+        scope: TokenScope,
+        params: &[MessageParameter],
+        commit: bool,
+    ) -> Result<Option<(u64, Bytes)>, RequestErrorCode> {
         if self.closed {
             return Err(RequestErrorCode::GoingAway);
         }
@@ -125,13 +144,15 @@ impl MoqtSessionEngine {
                 token_type,
                 token_value,
             } => {
-                if let Err(code) = self.tokens.register(
-                    *alias,
-                    *token_type,
-                    token_value,
-                    Some(scope),
-                    self.cfg.max_auth_token_cache_size,
-                ) {
+                if commit
+                    && let Err(code) = self.tokens.register(
+                        *alias,
+                        *token_type,
+                        token_value,
+                        Some(scope),
+                        self.cfg.max_auth_token_cache_size,
+                    )
+                {
                     if code == SessionErrorCode::MalformedAuthToken {
                         return Err(RequestErrorCode::MalformedAuthToken);
                     }
@@ -154,11 +175,16 @@ impl MoqtSessionEngine {
                     return Err(RequestErrorCode::Unauthorized);
                 }
                 if matches!(token, AuthToken::Delete { .. }) {
+                    if !commit {
+                        return Ok(None);
+                    }
                     self.tokens.size -= 16 + entry.value.len() as u64;
                     self.tokens.entries.remove(alias);
                     return Ok(None);
                 }
-                entry.scope.get_or_insert(scope);
+                if commit {
+                    entry.scope.get_or_insert(scope);
+                }
                 (entry.token_type, &entry.value)
             }
         };

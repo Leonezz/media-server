@@ -4,11 +4,11 @@ use iana_formats::address_family::AddressFamilyStatic;
 
 pub mod allocation;
 pub mod allocation_engine;
-pub mod authenticate_info;
 pub mod channel_binding;
 pub mod errors;
 pub mod five_tuple;
 pub mod obs;
+mod pending;
 pub mod permission;
 pub mod server;
 pub mod session;

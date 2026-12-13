@@ -62,14 +62,6 @@ pub enum WebRtcPeerEvent {
     Closed(&'static str),
 }
 
-/// Final routing metadata returned when [`WebRtcPeerEngine::finish`] tears down the peer.
-#[derive(Debug)]
-pub struct WebRtcCloseSummary {
-    pub session_tag: u32,
-    pub ufrags: Vec<String>,
-    pub bound_udp_peer: Option<SocketAddr>,
-}
-
 /// Pure Sans-I/O WebRTC WHIP / WHEP peer engine.
 pub struct WebRtcPeerEngine {
     session_id: String,
@@ -89,6 +81,32 @@ pub struct WebRtcPeerEngine {
     events: VecDeque<WebRtcPeerEvent>,
 }
 
+/// Reject unsupported format parameters before allocating a media resource.
+pub(crate) fn validate_media(session: &NegotiatedSession) -> WebRtcServerResult<()> {
+    use rtp_adapter::sdp::RtpTrackSpec;
+    let invalid =
+        |_| crate::errors::WebRtcServerError::Negotiation("invalid RTP format parameters".into());
+    if let Some(track) = &session.video {
+        RtpTrackSpec::negotiated(
+            track.codec,
+            track.payload_type,
+            track.clock_rate,
+            track.fmtp.as_deref(),
+        )
+        .map_err(invalid)?;
+    }
+    if let Some(track) = &session.audio {
+        RtpTrackSpec::negotiated(
+            track.codec,
+            track.payload_type,
+            track.clock_rate,
+            track.fmtp.as_deref(),
+        )
+        .map_err(invalid)?;
+    }
+    Ok(())
+}
+
 impl WebRtcPeerEngine {
     pub fn new(
         session_id: String,
@@ -105,19 +123,27 @@ impl WebRtcPeerEngine {
             _ => DtlsSession::new_server(cert.clone(), now)?,
         };
         let role = negotiated.role;
+        let mut transport = TransportEngine::new(ice, dtls, negotiated.remote_fingerprint.clone());
+        if role == SessionRole::WhepPlay && negotiated.remote_ufrag.is_empty() {
+            transport.await_answer();
+        }
 
         let mut mux_engine = RtpMuxedEngine::with_clock_anchor(clock_anchor);
 
         let mut events = VecDeque::new();
-        tracks::register_local_tracks(&mut mux_engine, &negotiated);
+        tracks::register_local_tracks(
+            &mut mux_engine,
+            &negotiated,
+            tracks::outbound_rtx(&negotiated)?,
+        );
         let ingress = WhipIngress::new(now, &negotiated, &mut mux_engine, &mut events);
-        let egress = WhepEgress::new(&negotiated, whep_initial_layers, &obs);
+        let egress = WhepEgress::new(&negotiated, whep_initial_layers, &obs)?;
 
         Ok(Self {
             session_id,
             role,
             clock_anchor,
-            transport: TransportEngine::new(ice, dtls, negotiated.remote_fingerprint.clone()),
+            transport,
             cert_for_reinit: cert,
             negotiated,
             bound_udp_peer: None,
@@ -158,11 +184,6 @@ impl WebRtcPeerEngine {
     }
 
     #[inline]
-    pub fn has_turn_servers(&self) -> bool {
-        self.transport.ice().has_turn_servers()
-    }
-
-    #[inline]
     pub fn is_turn_server(&self, addr: SocketAddr) -> bool {
         self.transport.ice().is_turn_server(addr)
     }
@@ -175,6 +196,11 @@ impl WebRtcPeerEngine {
     }
 
     #[inline]
+    /// Acknowledge an accepted transport write before recording sender statistics and RTX history.
+    pub fn record_sent_rtp(&mut self, packet: &RtpTrivialPacket, now: Instant) {
+        self.mux_engine.on_outgoing_rtp(packet, now);
+    }
+
     pub fn pop_transmit(&mut self) -> Option<PeerTransmit> {
         self.transport.pop_transmit()
     }
@@ -263,12 +289,8 @@ impl WebRtcPeerEngine {
         Ok(())
     }
 
-    /// Finalize observability metrics and extract routing keys to clean up on session exit.
-    pub fn finish(
-        &mut self,
-        now: Instant,
-        reason_override: Option<&'static str>,
-    ) -> WebRtcCloseSummary {
+    /// Finalize the peer and its observability metrics.
+    pub fn finish(&mut self, now: Instant, reason_override: Option<&'static str>) {
         if let Some(reason) = reason_override {
             self.obs.close_reason = reason;
         }
@@ -282,11 +304,6 @@ impl WebRtcPeerEngine {
             self.ingress.remote_audio_ssrc,
             &samples,
         );
-        WebRtcCloseSummary {
-            session_tag: self.transport.ice().session_tag(),
-            ufrags: self.transport.ice().active_local_ufrags(),
-            bound_udp_peer: self.bound_udp_peer,
-        }
     }
 
     fn drive_transport(
@@ -404,11 +421,13 @@ impl WebRtcPeerEngine {
         if !self.transport.can_send_media() {
             return Ok(());
         }
-        if record_history {
-            self.mux_engine.on_outgoing_rtp(pkt, now);
-        }
         let raw = pkt.encode_to_bytes()?;
-        if let Some(len) = self.transport.send_rtp(now, &raw)? {
+        if let Some(len) = self.transport.send_media_packet(
+            now,
+            &raw,
+            egress::WEBRTC_MTU,
+            record_history.then_some(pkt),
+        )? {
             self.obs.on_srtp_protect_rtp(len);
         }
         Ok(())
@@ -428,14 +447,13 @@ impl WebRtcPeerEngine {
     }
 
     fn refresh_obs_tracks(&self, now: Instant) {
-        let samples = self.ingress.simulcast_samples();
         self.obs.sample_tracks(
             now,
             &self.mux_engine,
             &self.negotiated,
             self.ingress.remote_video_ssrc,
             self.ingress.remote_audio_ssrc,
-            &samples,
+            || self.ingress.simulcast_samples(),
         );
     }
 }

@@ -37,7 +37,7 @@ impl FromStr for IceMode {
 }
 
 /// ICE server advertisement & Full-ICE gatherer entry (`stun:` or `turn:` URI).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IceServerConfig {
     pub url: String,
     #[serde(default)]
@@ -46,6 +46,12 @@ pub struct IceServerConfig {
     pub credential: Option<String>,
     #[serde(default)]
     pub credential_type: Option<String>,
+}
+
+impl std::fmt::Debug for IceServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IceServerConfig").finish_non_exhaustive()
+    }
 }
 
 impl IceServerConfig {
@@ -80,11 +86,16 @@ impl IceServerConfig {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(rest) = trimmed.strip_prefix("turn:")
+        if let Some((scheme, rest)) = trimmed.split_once(':')
+            && (scheme.eq_ignore_ascii_case("turn") || scheme.eq_ignore_ascii_case("turns"))
             && let Some((userinfo, hostpart)) = rest.rsplit_once('@')
             && let Some((user, pass)) = userinfo.split_once(':')
         {
-            return Some(Self::turn(format!("turn:{hostpart}"), user, pass));
+            return Some(Self::turn(
+                format!("{}:{hostpart}", scheme.to_ascii_lowercase()),
+                user,
+                pass,
+            ));
         }
         Some(Self::stun(trimmed))
     }
@@ -336,16 +347,13 @@ fn unquote(val: &str) -> String {
     if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
         let inner = &val[1..val.len() - 1];
         let mut out = String::with_capacity(inner.len());
-        let bytes = inner.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            out.push(if ch == '\\' {
+                chars.next().unwrap_or(ch)
             } else {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
+                ch
+            });
         }
         out
     } else {
@@ -411,5 +419,26 @@ mod tests {
             layer_uri.as_deref(),
             Some("/webrtc/v1/resource/sess-1/layer")
         );
+    }
+    #[test]
+    fn test_ice_server_link_header_and_compact_turn_parse() {
+        let stun = IceServerConfig::stun("stun:stun.example.net:3478");
+        assert_eq!(
+            stun.to_link_header_value(),
+            "<stun:stun.example.net:3478>; rel=\"ice-server\""
+        );
+
+        let tls = IceServerConfig::parse_entry("turns:用户:密🔑码@example.net:5349").unwrap();
+        assert_eq!(tls.url, "turns:example.net:5349");
+        assert_eq!(
+            IceServerConfig::parse_from_link_headers([tls.to_link_header_value().as_str()]),
+            vec![tls]
+        );
+        let turn = IceServerConfig::parse_entry("turn:alice:pass123@127.0.0.1:3478").unwrap();
+        assert!(turn.is_turn());
+        assert_eq!(turn.url, "turn:127.0.0.1:3478");
+        assert_eq!(turn.username.as_deref(), Some("alice"));
+        assert_eq!(turn.credential.as_deref(), Some("pass123"));
+        assert_eq!(turn.host_port(), Some(("127.0.0.1", 3478)));
     }
 }

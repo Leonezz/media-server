@@ -23,10 +23,26 @@ pub(crate) use entities::{get_session, get_stream, list_sessions, list_streams};
 pub(crate) use events::{list_events, stream_events};
 pub(crate) use signaling::WebRtcSignalingObs;
 pub(crate) use system::{
-    serve_cpu_profile, serve_overview, serve_prometheus, serve_server_info, serve_system_cpu,
+    serve_cpu_profile, serve_moq_endpoint, serve_overview, serve_prometheus, serve_server_info,
+    serve_system_cpu,
 };
 
-fn apply_obs_cors(headers: &mut HeaderMap) {
+// Resolve authorization and query filters before any lookup or pagination.
+// A caller-supplied ID cannot replace the registration selected by policy.
+fn narrow_instance(
+    requested: &mut Option<String>,
+    scope: &server_utils::auth::AccessScope,
+) -> bool {
+    if let Some(allowed) = &scope.instance_id {
+        if requested.as_ref().is_some_and(|id| id != allowed) {
+            return false;
+        }
+        *requested = Some(allowed.clone());
+    }
+    true
+}
+
+pub(crate) fn apply_obs_cors(headers: &mut HeaderMap) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -37,56 +53,48 @@ fn apply_obs_cors(headers: &mut HeaderMap) {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type, Authorization"),
+        HeaderValue::from_static("Content-Type, Authorization, Last-Event-ID"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("WWW-Authenticate"),
     );
 }
 
-fn json_with_cors<T: serde::Serialize>(status: StatusCode, body: T) -> Response {
-    let mut resp = (status, Json(body)).into_response();
-    apply_obs_cors(resp.headers_mut());
-    resp
+fn json_response<T: serde::Serialize>(status: StatusCode, body: T) -> Response {
+    (status, Json(body)).into_response()
 }
 
-pub(crate) async fn cors_preflight() -> Response {
-    let mut resp = StatusCode::NO_CONTENT.into_response();
-    apply_obs_cors(resp.headers_mut());
-    resp
+pub(crate) async fn cors_preflight() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
-
+    use super::narrow_instance;
     use observability::ObservabilityHub;
-    use server_utils::service_bus::ServiceBus;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpStream,
     };
-    use tracing_subscriber::layer::SubscriberExt;
 
     use crate::{
-        config::{HttpServerConfig, ProtocolEndpointInfo, ServerProtocolsInfo},
+        config::{ProtocolEndpointInfo, ServerProtocolsInfo},
         server::HttpServer,
     };
 
     #[tokio::test]
     async fn server_info_and_sse_event_stream_work() {
-        let (hub, layer) = ObservabilityHub::with_defaults();
-        let subscriber = tracing_subscriber::registry().with(layer);
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let hub = ObservabilityHub::with_defaults();
 
         let center = stream_center::stream_center::StreamCenter::new();
-        let cfg = HttpServerConfig {
-            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port: 0,
-            workers: 1,
-        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let info = ServerProtocolsInfo {
             version: "0.1.0".to_owned(),
             http: ProtocolEndpointInfo {
                 enabled: true,
-                port: 8000,
+                port: addr.port(),
             },
             rtmp: ProtocolEndpointInfo {
                 enabled: true,
@@ -103,14 +111,21 @@ mod tests {
             moq: Default::default(),
             monitoring: None,
         };
-        let server = HttpServer::new(cfg, center.handle(), ServiceBus::new())
-            .with_protocols_info(info)
-            .with_observability(hub);
+        let server = HttpServer::try_new(
+            listener,
+            center.handle(),
+            None,
+            server_utils::auth::AdmissionService::local_development(),
+        )
+        .unwrap()
+        .with_protocols_info(info)
+        .with_moq_cert_hashes_getter(std::sync::Arc::new(|| {
+            panic!("disabled MoQ must not disclose certificate hashes")
+        }))
+        .with_observability(hub.clone());
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = server.serve_with_listener(listener).await;
+            let _ = server.run_until(Default::default()).await;
         });
 
         // 1. Verify GET /rest/v1/server-info
@@ -149,16 +164,18 @@ mod tests {
         }
 
         observability::obs_event!(
-            info,
+            hub.events(),
+            Info,
+            "rtmp",
+            "rtmp.publish_started",
             stream = "live/other",
-            domain = "rtmp",
-            kind = "rtmp.publish_started",
         );
         observability::obs_event!(
-            info,
+            hub.events(),
+            Info,
+            "rtmp",
+            "rtmp.publish_started",
             stream = "live/cam1",
-            domain = "rtmp",
-            kind = "rtmp.publish_started",
         );
 
         let mut sse_chunk = String::new();
@@ -181,5 +198,19 @@ mod tests {
         assert!(sse_chunk.contains("event: yams_event"));
         assert!(sse_chunk.contains("\"stream\":\"live/cam1\""));
         assert!(!sse_chunk.contains("live/other"));
+    }
+
+    #[test]
+    fn management_filters_only_narrow_the_authorized_instance() {
+        let scope = server_utils::auth::AccessScope {
+            partition: 4,
+            instance_id: Some("one".into()),
+        };
+        let mut requested = None;
+        assert!(narrow_instance(&mut requested, &scope));
+        assert_eq!(requested.as_deref(), Some("one"));
+        assert!(narrow_instance(&mut requested, &scope));
+        requested = Some("two".into());
+        assert!(!narrow_instance(&mut requested, &scope));
     }
 }

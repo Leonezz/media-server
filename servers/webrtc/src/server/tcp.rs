@@ -2,9 +2,10 @@
 use std::{future::pending, net::SocketAddr, time::Duration};
 
 use futures::{SinkExt, StreamExt};
+use server_utils::tcp::TcpAcceptor;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::mpsc,
     time,
 };
@@ -23,7 +24,7 @@ pub(super) enum TcpMuxEvent {
 }
 
 pub(super) async fn accept_tcp_opt(
-    listener: Option<&TcpListener>,
+    listener: Option<&mut TcpAcceptor>,
 ) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
         Some(l) => l.accept().await,
@@ -37,7 +38,6 @@ pub(super) async fn ice_tcp_connection(
     peer_addr: SocketAddr,
     mux_tx: mpsc::Sender<TcpMuxEvent>,
 ) {
-    let _ = stream.set_nodelay(true);
     drive_connection(conn_id, stream, peer_addr, mux_tx, TCP_WRITE_TIMEOUT).await;
 }
 
@@ -52,9 +52,16 @@ async fn drive_connection(
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(TCP_OUTBOUND_QUEUE_CAP);
 
     // Enforce 5-second initial frame deadline to prevent unauthenticated slowloris sockets.
-    let first_frame = match time::timeout(TCP_FIRST_PACKET_TIMEOUT, framed.next()).await {
-        Ok(Some(Ok(frame))) => frame,
-        _ => return,
+    let deadline = time::Instant::now() + TCP_FIRST_PACKET_TIMEOUT;
+    let first_frame = loop {
+        match time::timeout_at(deadline, framed.next()).await {
+            Ok(Some(Ok(frame))) if frame.is_empty() => tokio::task::yield_now().await,
+            Ok(Some(Ok(frame))) => break frame,
+            _ => return,
+        }
+        if time::Instant::now() >= deadline {
+            return;
+        }
     };
 
     if mux_tx
@@ -74,6 +81,7 @@ async fn drive_connection(
         tokio::select! {
             inbound = framed.next() => {
                 match inbound {
+                    Some(Ok(frame)) if frame.is_empty() => tokio::task::yield_now().await,
                     Some(Ok(frame)) => {
                         if mux_tx
                             .send(TcpMuxEvent::Packet(IncomingPacket {

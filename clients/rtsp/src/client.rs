@@ -4,7 +4,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use client_utils::{
-    sink::{ClientControl, MediaSink},
+    sink::{ClientControl, FrameSink},
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
 };
@@ -25,6 +25,7 @@ use publication::Publication;
 
 #[derive(Debug, Clone)]
 pub struct RtspClientConfig {
+    pub session: client_utils::sink::SessionOptions,
     pub connect_timeout: Duration,
     /// When `engine.transport == UdpWithTcpFallback`, maximum wait after `PLAY` with zero inbound
     /// UDP RTP packets before reconnecting over TCP Interleaved.
@@ -39,6 +40,7 @@ pub struct RtspClientConfig {
 impl Default for RtspClientConfig {
     fn default() -> Self {
         Self {
+            session: Default::default(),
             connect_timeout: Duration::from_secs(10),
             udp_media_fallback_timeout: Duration::from_secs(3),
             publish_probe_timeout: Duration::from_millis(60),
@@ -98,7 +100,7 @@ impl<T: WireTap> RtspClient<T> {
     }
 
     /// Pull (`DESCRIBE -> SETUP -> PLAY`) a live RTSP / RTSPS stream into `sink`.
-    pub async fn pull_into_sink<S: MediaSink>(
+    pub async fn pull_into_sink<S: FrameSink>(
         self,
         raw_url: &str,
         sink: &mut S,
@@ -108,7 +110,7 @@ impl<T: WireTap> RtspClient<T> {
 
     /// Pull (`DESCRIBE -> SETUP -> PLAY`) a live RTSP / RTSPS stream into `sink` with optional
     /// runtime [`ClientControl`] (`Stop` -> `TEARDOWN`, `RequestKeyFrame` -> RTCP `PLI`).
-    pub async fn pull<S: MediaSink>(
+    pub async fn pull<S: FrameSink>(
         self,
         raw_url: &str,
         sink: &mut S,
@@ -118,13 +120,15 @@ impl<T: WireTap> RtspClient<T> {
         self.pull_target(target, sink, control_rx).await
     }
 
-    pub async fn pull_target<S: MediaSink>(
+    pub async fn pull_target<S: FrameSink>(
         self,
         target: RtspTargetUrl,
         sink: &mut S,
         control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
-        self.run_session(target, sink, control_rx).await
+        let delivery =
+            client_utils::sink::DeliveryDriver::new(sink, self.config.session.delivery, true)?;
+        self.run_session(target, delivery, control_rx).await
     }
 
     /// Push (`ANNOUNCE -> SETUP;mode=RECORD -> RECORD`) live [`MediaFrame`]s from `frames_rx`,
@@ -133,11 +137,18 @@ impl<T: WireTap> RtspClient<T> {
         self,
         raw_url: &str,
         frames_rx: &mut mpsc::Receiver<MediaFrame>,
-        control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+        mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
         let target = RtspTargetUrl::parse(raw_url)?;
 
-        let publication = Publication::probe(frames_rx, self.config.publish_probe_timeout).await?;
+        let publication = self
+            .config
+            .session
+            .setup(
+                &mut control_rx,
+                Publication::probe(frames_rx, self.config.publish_probe_timeout),
+            )
+            .await?;
         self.run_session(target, publication, control_rx).await
     }
 

@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, net::SocketAddr, sync::atomic::Ordering, time::Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::SocketAddr,
+    sync::atomic::Ordering,
+    time::Instant,
+};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub};
@@ -12,6 +17,14 @@ use super::{
     node::RtmpSessionNode,
 };
 
+#[derive(Debug)]
+struct Egress {
+    end: u64,
+    ingested_at: Option<Instant>,
+    video: bool,
+    audio: bool,
+}
+
 /// Per-session domain probe for RTMP sessions.
 #[derive(Debug)]
 pub struct RtmpSessionObs {
@@ -20,6 +33,7 @@ pub struct RtmpSessionObs {
     handshake_started_at: Option<Instant>,
     prev_read_bytes: u64,
     prev_wrote_bytes: u64,
+    pending: VecDeque<Egress>,
 }
 
 impl RtmpSessionObs {
@@ -30,6 +44,7 @@ impl RtmpSessionObs {
             handshake_started_at: None,
             prev_read_bytes: 0,
             prev_wrote_bytes: 0,
+            pending: VecDeque::new(),
         }
     }
 
@@ -54,6 +69,7 @@ impl RtmpSessionObs {
             handshake_started_at: None,
             prev_read_bytes: 0,
             prev_wrote_bytes: 0,
+            pending: VecDeque::new(),
         }
     }
 
@@ -63,12 +79,9 @@ impl RtmpSessionObs {
     }
 
     pub fn on_session_start(&mut self) {
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "rtmp",
-            "role" => "session"
-        )
-        .increment(1.0);
+        if let Some(guard) = &self.guard {
+            guard.activate("rtmp", "session", "rtmp.closed", None);
+        }
         self.handshake_started_at = Some(Instant::now());
     }
 
@@ -84,10 +97,14 @@ impl RtmpSessionObs {
             });
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "rtmp",
-            kind = "rtmp.handshake_done",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "rtmp",
+            "rtmp.handshake_done",
+            node = (self.session_id).to_string(),
             handshake_ms = hs_ms,
         );
     }
@@ -107,6 +124,19 @@ impl RtmpSessionObs {
             if tx_delta > 0 {
                 obs.io_tx.add(tx_delta);
             }
+            while let Some(frame) = self.pending.pop_front_if(|f| f.end <= cur_tx) {
+                let now = Instant::now();
+                if let Some(t0) = frame.ingested_at {
+                    obs.pipeline_latency
+                        .record(now.saturating_duration_since(t0));
+                }
+                if frame.video {
+                    obs.video_frames.add_at(1, now);
+                    obs.delivery_stall.beat_at(now, 250);
+                } else if frame.audio {
+                    obs.audio_frames.add_at(1, now);
+                }
+            }
             obs.chunk.set(RtmpChunkSnapshot {
                 in_chunk_size: stats.in_chunk_size,
                 out_chunk_size: stats.out_chunk_size,
@@ -125,11 +155,15 @@ impl RtmpSessionObs {
             });
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "rtmp",
-            kind = "rtmp.connected",
-            app = %info.app,
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "rtmp",
+            "rtmp.connected",
+            node = (self.session_id).to_string(),
+            app = (info.app).to_string(),
         );
     }
 
@@ -140,11 +174,15 @@ impl RtmpSessionObs {
             });
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %stream_key,
-            domain = "rtmp",
-            kind = "rtmp.publish_started",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "rtmp",
+            "rtmp.publish_started",
+            node = (self.session_id).to_string(),
+            stream = (stream_key).to_string(),
         );
     }
 
@@ -156,12 +194,16 @@ impl RtmpSessionObs {
             });
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            stream = %stream_key,
-            domain = "rtmp",
-            kind = "rtmp.play_started",
-            subscribe_id = %subscribe_id,
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "rtmp",
+            "rtmp.play_started",
+            node = (self.session_id).to_string(),
+            stream = (stream_key).to_string(),
+            subscribe_id = (subscribe_id).to_string(),
         );
     }
 
@@ -170,10 +212,14 @@ impl RtmpSessionObs {
             obs.mode_role.set(RtmpModeRole::Idle);
         }
         observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "rtmp",
-            kind = "rtmp.stream_deleted",
+            self.guard
+                .as_ref()
+                .map(NodeGuard::events)
+                .unwrap_or_default(),
+            Info,
+            "rtmp",
+            "rtmp.stream_deleted",
+            node = (self.session_id).to_string(),
         );
     }
 
@@ -230,42 +276,63 @@ impl RtmpSessionObs {
         }
     }
 
-    #[inline]
-    pub fn on_egress_frame_sent(&self, frame: &MediaFrame) {
+    pub(crate) fn can_queue_egress(&self) -> bool {
+        self.pending.len() < 32
+    }
+
+    // Record only a byte offset and timing metadata. A short write must not
+    // count as delivery, and the probe must not keep media buffers alive.
+    pub(crate) fn queue_egress(&mut self, frame: &MediaFrame, end: u64) {
         if let Some(ref obs) = self.guard {
             Self::record_frame_codecs(obs, frame);
-            let now = Instant::now();
-            if let Some(t0) = frame.ingested_at() {
-                obs.pipeline_latency
-                    .record(now.saturating_duration_since(t0));
-            }
-            let is_coded_video = frame.is_video() && !frame.is_sequence_header();
-            let is_coded_audio = frame.is_audio() && !frame.is_sequence_header();
-            if is_coded_video {
-                obs.video_frames.add_at(1, now);
-                obs.delivery_stall.beat_at(now, 250);
-            } else if is_coded_audio {
-                obs.audio_frames.add_at(1, now);
-            }
+            self.pending.push_back(Egress {
+                end,
+                ingested_at: frame.ingested_at(),
+                video: frame.is_video() && !frame.is_sequence_header(),
+                audio: frame.is_audio() && !frame.is_sequence_header(),
+            });
         }
     }
 
     pub fn close(&mut self, reason: &str) {
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "rtmp",
-            "role" => "session"
-        )
-        .decrement(1.0);
-        observability::obs_event!(
-            info,
-            node = %self.session_id,
-            domain = "rtmp",
-            kind = "rtmp.closed",
-            reason = reason,
-        );
         if let Some(guard) = self.guard.take() {
             guard.close_with(reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_write_only_completes_frames_at_their_final_byte() {
+        let hub = ObservabilityHub::with_defaults();
+        let mut probe = RtmpSessionObs::register(&hub, None, 4096);
+        let mut stats = RtmpEngineStats {
+            total_rx_bytes: 0,
+            total_tx_bytes: 0,
+            in_chunk_size: 128,
+            out_chunk_size: 4096,
+            window_ack_size: None,
+            peer_bandwidth: None,
+        };
+        for end in [7, 10] {
+            probe.pending.push_back(Egress {
+                end,
+                ingested_at: None,
+                video: true,
+                audio: false,
+            });
+        }
+        for (delta, delivered) in [(2, 0), (0, 0), (5, 1), (3, 2), (0, 2)] {
+            stats.total_tx_bytes += delta;
+            probe.sync_engine(&stats);
+            assert_eq!(
+                probe.guard.as_ref().unwrap().video_frames.total(),
+                delivered
+            );
+        }
+        assert!(probe.pending.is_empty());
     }
 }

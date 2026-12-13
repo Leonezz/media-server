@@ -58,7 +58,7 @@ impl RtpHevcFmtp {
         let Some(first_sps_raw) = self.sprop_sps.first() else {
             return Ok(None);
         };
-        let sps_nalu = HevcNalUnit::decode_from_bytes(first_sps_raw.clone())
+        let sps_nalu = HevcNalUnit::decode_exact(first_sps_raw.clone())
             .map_err(|e| RtpError::HevcFmtpError(format!("invalid sprop-sps nalu: {e}")))?;
         let sps = HevcSps::try_from(&sps_nalu)
             .map_err(|e| RtpError::HevcFmtpError(format!("invalid sprop-sps rbsp: {e}")))?;
@@ -66,12 +66,12 @@ impl RtpHevcFmtp {
         let vps = self
             .sprop_vps
             .first()
-            .and_then(|raw| HevcNalUnit::decode_from_bytes(raw.clone()).ok())
+            .and_then(|raw| HevcNalUnit::decode_exact(raw.clone()).ok())
             .and_then(|n| HevcVps::try_from(n).ok());
         let pps = self
             .sprop_pps
             .first()
-            .and_then(|raw| HevcNalUnit::decode_from_bytes(raw.clone()).ok())
+            .and_then(|raw| HevcNalUnit::decode_exact(raw.clone()).ok())
             .and_then(|n| HevcPps::try_from(n).ok());
 
         let hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(

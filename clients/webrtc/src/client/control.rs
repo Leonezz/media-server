@@ -17,8 +17,8 @@ use crate::{
 
 const MAX_QUEUED_CONTROLS: usize = 32;
 
-/// Retain commands received before negotiation finishes. Stop and sender
-/// shutdown must interrupt setup even if the peer never sends its SDP body.
+/// Retain feedback during negotiation. Explicit Stop interrupts setup even
+/// while a peer holds the SDP body open. Closing feedback leaves media running.
 pub(super) struct Inbox<C> {
     receiver: Option<mpsc::Receiver<C>>,
     early: VecDeque<WebRtcControl>,
@@ -36,10 +36,13 @@ impl<C: Into<WebRtcControl> + Send> Inbox<C> {
         let Some(rx) = self.receiver.as_mut() else {
             return pending().await;
         };
-        rx.recv()
-            .await
-            .map(Into::into)
-            .unwrap_or(WebRtcControl::Client(ClientControl::Stop))
+        match rx.recv().await {
+            Some(control) => control.into(),
+            None => {
+                self.receiver = None;
+                pending().await
+            }
+        }
     }
 
     pub(super) async fn next(&mut self) -> WebRtcControl {

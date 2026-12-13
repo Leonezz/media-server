@@ -8,7 +8,7 @@ use client_utils::tap::{
 };
 use media_core::MediaFrame;
 use moq_adapter::egress::{
-    MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject,
+    MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
 };
 use moq_formats::{
     primitives::{FullTrackName, Location, RequestId, TrackAlias},
@@ -41,6 +41,7 @@ enum PublishTrackState {
 #[derive(Debug, Clone, Copy)]
 struct PeerTrackSubscription {
     request_id: RequestId,
+    range: SubscriptionRange,
     track_kind: MoqStandardTrackKind,
     track_alias: TrackAlias,
     group_order: GroupOrder,
@@ -240,23 +241,27 @@ impl<T: WireTap> MoqClientEngine<T> {
                     .tracks
                     .insert(track_kind, PublishTrackState::PendingAccept { queue });
             }
-            MoqPublishMode::PublishNamespace => {
-                for index in 0..self.publisher.subscribers.len() {
-                    let sub = self.publisher.subscribers[index];
-                    let matches_track = match &ev {
-                        MoqEgressEvent::GroupEnded { track, .. } => *track == sub.track_kind,
-                        MoqEgressEvent::Object(obj) => obj.track == sub.track_kind,
-                    };
-                    if matches_track {
-                        self.transmit_egress_event_to_alias(
-                            now,
-                            sub.track_alias,
-                            sub.group_order,
-                            &ev,
-                        );
+            MoqPublishMode::PublishNamespace => match ev {
+                MoqEgressEvent::GroupEnded { track, group_id } => {
+                    if let Some(moqt) = self.driver.moqt_mut() {
+                        let name = FullTrackName::new(self.namespace.clone(), track.track_name());
+                        moqt.finish_track_group(&name, group_id);
                     }
                 }
-            }
+                MoqEgressEvent::Object(obj) => {
+                    for index in 0..self.publisher.subscribers.len() {
+                        let sub = self.publisher.subscribers[index];
+                        if obj.track == sub.track_kind && sub.range.includes(&obj) {
+                            self.transmit_packaged_object(
+                                now,
+                                sub.track_alias,
+                                sub.group_order,
+                                &obj,
+                            );
+                        }
+                    }
+                }
+            },
         }
     }
 
@@ -310,25 +315,20 @@ impl<T: WireTap> MoqClientEngine<T> {
             return;
         };
 
+        let range =
+            SubscriptionRange::new(filter, self.publisher.packager.largest_location(track_kind));
         self.publisher.subscribers.push(PeerTrackSubscription {
             request_id: req.request_id,
+            range,
             track_kind,
             track_alias: alias,
             group_order,
         });
 
-        match track_kind {
-            MoqStandardTrackKind::Catalog => {
-                if let Some(cat_obj) = self.publisher.packager.latest_catalog_object().cloned() {
-                    self.transmit_packaged_object(now, alias, group_order, &cat_obj);
-                }
-            }
-            MoqStandardTrackKind::Video | MoqStandardTrackKind::Audio => {
-                if filter != SubscriptionFilter::NextGroupStart {
-                    let bootstrap = self.publisher.packager.latest_cached_group(track_kind);
-                    for obj in &bootstrap {
-                        self.transmit_packaged_object(now, alias, group_order, obj);
-                    }
+        if filter != SubscriptionFilter::NextGroupStart {
+            for obj in self.publisher.packager.latest_cached_group(track_kind) {
+                if range.includes(&obj) {
+                    self.transmit_packaged_object(now, alias, group_order, &obj);
                 }
             }
         }
@@ -352,12 +352,14 @@ impl<T: WireTap> MoqClientEngine<T> {
                 (kind, *start, *end)
             }
             mode => {
+                let mut parent = None;
                 let Some(range) = self.publisher.packager.joining_range(mode, |id| {
-                    self.publisher
+                    parent = self
+                        .publisher
                         .subscribers
                         .iter()
-                        .find(|sub| sub.request_id == id)
-                        .map(|sub| sub.track_kind)
+                        .find(|sub| sub.request_id == id);
+                    parent.map(|sub| sub.track_kind)
                 }) else {
                     if let Some(moqt) = self.driver.moqt_mut() {
                         moqt.reject_request(
@@ -368,6 +370,16 @@ impl<T: WireTap> MoqClientEngine<T> {
                     }
                     return;
                 };
+                if !parent.is_some_and(|sub| sub.range.permits(range.1, range.2)) {
+                    if let Some(moqt) = self.driver.moqt_mut() {
+                        moqt.reject_request(
+                            req.request_id,
+                            RequestErrorCode::InvalidRange,
+                            "FETCH outside parent range",
+                        );
+                    }
+                    return;
+                }
                 range
             }
         };

@@ -1,7 +1,7 @@
 //! Bind each byte cursor operation to its wire encoding and trace value.
 use std::{borrow::Cow, fmt};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use crate::{
     errors::{WireCodecError, WireCodecResult},
@@ -245,8 +245,8 @@ impl ByteCursor for InspectByteReader {
         )
     }
 
-    fn uleb128(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
-        self.read_uleb128(field)
+    fn uleb128_bounded(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64> {
+        self.read_uleb128(field, max_bytes)
     }
 
     fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
@@ -519,18 +519,14 @@ impl ByteCursor for InspectByteReader {
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
     {
-        if let Some(node) = self.builder.last_field_mut(field) {
-            (node.value, node.meaning) = f();
-        }
+        self.builder.annotate_field(field, f);
     }
 
     fn label_scope<F>(&mut self, label: F)
     where
         F: FnOnce() -> Cow<'static, str>,
     {
-        if let Some(scope) = self.builder.current_scope_mut() {
-            scope.meaning = Some(label());
-        }
+        self.builder.label_scope(label);
     }
 
     fn computed<F>(&mut self, spec: ComputedSpec, f: F)

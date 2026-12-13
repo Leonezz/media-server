@@ -1,4 +1,9 @@
+use ice_formats::IceServerConfig;
 use std::time::Duration;
+use webrtc_signaling::{
+    WebRtcDeleteSessionRequest, WebRtcPatchPayload, WebRtcPatchSessionRequest,
+    WebRtcPatchSessionResponse, WhipPublishRequest,
+};
 
 use axum::{
     body::{Body, Bytes, to_bytes},
@@ -8,10 +13,6 @@ use axum::{
 };
 use iana_formats::media_types::{
     MIME_APPLICATION_SDP, MIME_APPLICATION_TRICKLE_ICE_SDPFRAG, mime_matches,
-};
-use server_utils::contracts::webrtc::{
-    IceServerConfig, WebRtcDeleteSessionRequest, WebRtcPatchPayload, WebRtcPatchSessionRequest,
-    WebRtcPatchSessionResponse, WhipPublishRequest,
 };
 
 use crate::{
@@ -55,6 +56,7 @@ pub(super) async fn read_offer(req: Request) -> HttpServerResult<Option<String>>
     Ok(Some(sdp))
 }
 
+#[tracing::instrument(target = "yams.span", name = "whip.offer", skip_all)]
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     Whip(authorization): Whip,
@@ -62,30 +64,48 @@ pub(crate) async fn serve(
 ) -> HttpServerResult<Response> {
     let offer_sdp = read_offer(req).await?.ok_or(StatusCode::BAD_REQUEST)?;
     let stream_key = authorization.payload().stream.to_string();
+    let disclosure = if ctx.client_ice_servers.is_empty() {
+        None
+    } else {
+        ctx.auth.ice_disclosure(&authorization).ok()
+    };
     let req = WhipPublishRequest {
         authorization,
         offer_sdp,
     };
-    let response = ctx
-        .service_bus
-        .request(req)
+    let mut handoff = ctx
+        .signaling
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .publish(req)
         .await
-        .map_err(|_| {
-            WebRtcSignalingObs::on_service_unavailable("whip");
-            StatusCode::SERVICE_UNAVAILABLE
-        })?
         .map_err(|err| {
-            let status = signaling_status(err);
-            WebRtcSignalingObs::on_offer_rejected("whip", &stream_key, status);
-            status
+            if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
+                WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "whip");
+            }
+            let status = signaling_status(&err);
+            WebRtcSignalingObs::on_offer_rejected(&ctx.observability, "whip", &stream_key, status);
+            err
         })?;
-    WebRtcSignalingObs::on_offer_accepted("whip", &stream_key, &response.session_id);
-    Ok(build_sdp_created_response(
+    let (response, lease) = handoff.take_reply()?;
+    let http = build_sdp_created_response(
         &response.session_id,
         &response.etag,
-        response.answer_sdp,
-        &ctx.ice_servers,
-    ))
+        lease.body(response.answer_sdp),
+        if disclosure.is_some_and(|grant| !grant.is_expired()) {
+            &ctx.client_ice_servers
+        } else {
+            &[]
+        },
+    )?;
+    handoff.claim()?;
+    WebRtcSignalingObs::on_offer_accepted(
+        &ctx.observability,
+        "whip",
+        &stream_key,
+        &response.session_id,
+    );
+    Ok(http)
 }
 
 pub(crate) async fn delete_resource(
@@ -94,12 +114,12 @@ pub(crate) async fn delete_resource(
 ) -> HttpServerResult<StatusCode> {
     let session_id = authorization.payload().session_id.clone();
     let response = ctx
-        .service_bus
-        .request(WebRtcDeleteSessionRequest { authorization })
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(signaling_status)?;
-    WebRtcSignalingObs::on_deleted(&session_id, response.deleted);
+        .signaling
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .delete(WebRtcDeleteSessionRequest { authorization })
+        .await?;
+    WebRtcSignalingObs::on_deleted(&ctx.observability, &session_id, response.deleted);
     Ok(if response.deleted {
         StatusCode::OK
     } else {
@@ -135,72 +155,115 @@ pub(crate) async fn patch_resource(
         payload,
     };
     let reply = ctx
-        .service_bus
-        .request(req)
+        .signaling
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .patch(req)
         .await
-        .map_err(|_| {
-            WebRtcSignalingObs::on_service_unavailable("patch");
-            StatusCode::SERVICE_UNAVAILABLE
-        })?
         .map_err(|err| {
-            let status = signaling_status(err);
-            WebRtcSignalingObs::on_patched(&session_id, status, kind);
-            status
+            if matches!(err, webrtc_signaling::WebRtcSignalingError::Unavailable) {
+                WebRtcSignalingObs::on_service_unavailable(&ctx.observability, "patch");
+            }
+            let status = signaling_status(&err);
+            WebRtcSignalingObs::on_patched(&ctx.observability, &session_id, status, kind);
+            err
         })?;
     match reply {
         WebRtcPatchSessionResponse::NoContent => {
-            WebRtcSignalingObs::on_patched(&session_id, StatusCode::NO_CONTENT, kind);
+            WebRtcSignalingObs::on_patched(
+                &ctx.observability,
+                &session_id,
+                StatusCode::NO_CONTENT,
+                kind,
+            );
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         WebRtcPatchSessionResponse::IceRestart { sdpfrag, new_etag } => {
-            WebRtcSignalingObs::on_patched(&session_id, StatusCode::OK, "ice_restart");
+            WebRtcSignalingObs::on_patched(
+                &ctx.observability,
+                &session_id,
+                StatusCode::OK,
+                "ice_restart",
+            );
             let mut response = sdpfrag.into_response();
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static(MIME_APPLICATION_TRICKLE_ICE_SDPFRAG),
             );
-            set_etag(response.headers_mut(), &new_etag);
+            set_etag(response.headers_mut(), &new_etag)?;
             Ok(response)
         }
     }
 }
 
-fn set_etag(headers: &mut HeaderMap, tag: &str) {
-    if let Ok(etag) = HeaderValue::from_str(&format!("\"{tag}\"")) {
-        headers.insert(header::ETAG, etag);
-    }
+fn set_etag(headers: &mut HeaderMap, tag: &str) -> HttpServerResult<()> {
+    let etag = HeaderValue::from_str(&format!("\"{tag}\""))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    headers.insert(header::ETAG, etag);
+    Ok(())
 }
 
-fn apply_ice_server_link_headers(headers: &mut HeaderMap, ice_servers: &[IceServerConfig]) {
+fn apply_ice_server_link_headers(
+    headers: &mut HeaderMap,
+    ice_servers: &[IceServerConfig],
+) -> HttpServerResult<()> {
     for server in ice_servers {
-        if let Ok(val) = HeaderValue::from_str(&server.to_link_header_value()) {
-            headers.append(header::LINK, val);
-        }
+        let mut val = HeaderValue::from_str(&server.to_link_header_value())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        val.set_sensitive(true);
+        headers.append(header::LINK, val);
     }
+    Ok(())
 }
 
 pub(super) fn build_sdp_created_response(
     session_id: &str,
     etag: &str,
-    sdp: String,
+    sdp: Bytes,
     ice_servers: &[IceServerConfig],
-) -> Response {
+) -> HttpServerResult<Response> {
     let mut resp = (StatusCode::CREATED, sdp).into_response();
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(MIME_APPLICATION_SDP),
     );
-    if let Ok(loc) = HeaderValue::from_str(&format!("/webrtc/v1/resource/{session_id}")) {
-        headers.insert(header::LOCATION, loc);
-    }
-    set_etag(headers, etag);
-    apply_ice_server_link_headers(headers, ice_servers);
-    resp
+    let loc = HeaderValue::from_str(&format!("/webrtc/v1/resource/{session_id}"))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    headers.insert(header::LOCATION, loc);
+    set_etag(headers, etag)?;
+    apply_ice_server_link_headers(headers, ice_servers)?;
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
 }
 
-pub(crate) async fn cors_preflight(State(ctx): State<HttpServerContext>) -> Response {
+pub(crate) async fn discover_ice(
+    State(ctx): State<HttpServerContext>,
+    req: Request,
+) -> HttpServerResult<Response> {
+    use server_utils::auth::{AuthProtocol, DiscoverIce};
+    let (parts, _) = req.into_parts();
     let mut resp = StatusCode::NO_CONTENT.into_response();
-    apply_ice_server_link_headers(resp.headers_mut(), &ctx.ice_servers);
-    resp
+    if parts
+        .headers
+        .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+    {
+        return Ok(resp);
+    }
+    let protocol = if parts.uri.path().starts_with("/webrtc/v1/whip/") {
+        AuthProtocol::Whip
+    } else {
+        AuthProtocol::Whep
+    };
+    let stream = super::media::stream_target(&parts, "")?;
+    let _access = super::media::admit(&parts, &ctx, protocol, DiscoverIce { stream }).await?;
+    apply_ice_server_link_headers(resp.headers_mut(), &ctx.client_ice_servers)?;
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    Ok(resp)
 }

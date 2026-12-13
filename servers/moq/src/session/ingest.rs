@@ -82,7 +82,7 @@ impl Ingest {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn push_object(
+    pub(super) fn push_object(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         track: FullTrackName,
@@ -109,8 +109,8 @@ impl Ingest {
             payload,
         ) {
             Ok(frames) => frames,
-            Err(_) => {
-                tracing::warn!("failed to depackage inbound MoQ object");
+            Err(error) => {
+                tracing::warn!(%error, "failed to depackage inbound MoQ object");
                 return;
             }
         };
@@ -130,8 +130,18 @@ impl Ingest {
                 self.subscribe(moqt, name, priority);
             }
         }
-        for frame in frames {
-            if self.publication.send(frame).await.is_err() {
+        for item in frames {
+            if self.grant.is_expired() {
+                moqt.close_session("publication grant expired");
+                break;
+            }
+            if let Err(error) = self.publication.try_send(item.into_stream_frame()) {
+                use stream_center::events::PublishError;
+                moqt.close_session(match error {
+                    PublishError::Full(_) => "publication congested",
+                    PublishError::Closed(_) => "publication closed",
+                    PublishError::FrameTooLarge(_) => "publication frame too large",
+                });
                 break;
             }
         }

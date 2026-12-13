@@ -11,7 +11,7 @@ fn track() -> FullTrackName {
 
 fn pair() -> (MoqtSessionEngine, MoqtSessionEngine) {
     let now = Instant::now();
-    let mut client = MoqtSessionEngine::new_client(
+    let mut client = MoqtSessionEngine::try_new_client(
         now,
         MoqUnderlayKind::RawQuic,
         MoqtVersion::V1,
@@ -20,8 +20,9 @@ fn pair() -> (MoqtSessionEngine, MoqtSessionEngine) {
         None,
         true,
         Default::default(),
-    );
-    let mut server = MoqtSessionEngine::new(now, MoqtVersion::V1, Default::default());
+    )
+    .unwrap();
+    let mut server = MoqtSessionEngine::try_new(now, MoqtVersion::V1, Default::default()).unwrap();
     let ctrl = StreamId::new(Side::Client, Dir::Bi, 0);
     let MoqtTransportAction::OpenControlBiStream { initial_bytes } =
         client.poll().actions.pop().unwrap()
@@ -314,14 +315,15 @@ fn cancelling_publish_closes_once_and_ignores_late_acceptance() {
 
 #[test]
 fn token_cache_budget_is_advertised_and_includes_each_entry_overhead() {
-    let mut server = MoqtSessionEngine::new(
+    let mut server = MoqtSessionEngine::try_new(
         Instant::now(),
         MoqtVersion::V1,
         MoqtEngineConfig {
             max_auth_token_cache_size: 17,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let register = |alias, value| AuthToken::Register {
         alias,
         token_type: 9,
@@ -419,14 +421,15 @@ fn setup_rejects_alias_references_and_duplicate_registrations() {
             SessionErrorCode::ProtocolViolation,
         ),
     ] {
-        let mut server = MoqtSessionEngine::new(
+        let mut server = MoqtSessionEngine::try_new(
             Instant::now(),
             MoqtVersion::V1,
             MoqtEngineConfig {
                 max_auth_token_cache_size: 100,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let setup = ControlStreamMessage::Setup(SetupMessage {
             options: tokens
                 .into_iter()
@@ -440,4 +443,148 @@ fn setup_rejects_alias_references_and_duplicate_registrations() {
             matches!(server.poll().actions.as_slice(), [MoqtTransportAction::CloseSession {code, ..}] if *code == expected)
         );
     }
+}
+
+#[test]
+fn setup_timeout_overflow_fails_before_initializing_the_engine() {
+    let config = MoqtEngineConfig {
+        setup_timeout: Duration::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(
+        MoqtSessionEngine::try_new(Instant::now(), MoqtVersion::V1, config),
+        Err(crate::errors::MoqProtoError::TimeoutOverflow("setup"))
+    ));
+    assert_eq!(DEFAULT_PENDING_VIDEO_GROUPS.get(), 2);
+}
+
+#[test]
+fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
+    let (mut client, mut server) = pair();
+    let id = client
+        .send_publish_namespace(track().namespace, vec![])
+        .unwrap();
+    let sid = open(&mut client, &mut server, id);
+    server.handle_stream_reset(sid);
+    server.handle_stream_reset(sid);
+    assert!(!server.peer_request_active(id));
+    assert!(
+        matches!(server.poll().events.as_slice(), [MoqtSessionEvent::RequestCancelled { request_id }] if *request_id == id)
+    );
+    let uni = StreamId::new(Side::Client, Dir::Uni, 0);
+    server.handle_uni_stream_data(uni, &[0x40], false);
+    assert!(server.inbound_uni.contains_key(&uni));
+    server.handle_stream_reset(uni);
+    assert!(!server.inbound_uni.contains_key(&uni));
+    assert!(server.poll().events.is_empty());
+}
+
+#[test]
+fn stop_drops_queued_and_future_objects_until_the_next_group() {
+    let (_, mut server) = pair();
+    let mut obj = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(1),
+        object_id: ObjectId(0),
+        publisher_priority: Default::default(),
+        properties: vec![],
+        payload: Bytes::from_static(b"sample"),
+        is_keyframe: true,
+    };
+    server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending);
+    let MoqtTransportAction::OpenUniDataStream { context, .. } =
+        server.poll().actions.pop().unwrap()
+    else {
+        panic!()
+    };
+    let sid = StreamId::new(Side::Server, Dir::Uni, 0);
+    server.register_opened_uni_stream(&context, sid);
+    obj.object_id = ObjectId(1);
+    obj.is_keyframe = false;
+    assert!(server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    server.notify_stream_stopped(sid);
+    server.notify_stream_stopped(sid);
+    assert!(server.uni_stream_to_subgroup.is_empty());
+    assert!(server.outbound_subgroups.is_empty());
+    assert!(server.active_video_group_order.is_empty());
+    obj.object_id = ObjectId(2);
+    assert!(!server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    assert!(server.poll().actions.is_empty());
+    server.finish_subgroup(TrackAlias(7), obj.group_id);
+    assert!(server.stopped_subgroups.is_empty());
+    obj.group_id = GroupId(2);
+    obj.object_id = ObjectId(0);
+    obj.is_keyframe = true;
+    assert!(server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    assert!(matches!(
+        server.poll().actions.as_slice(),
+        [MoqtTransportAction::OpenUniDataStream { .. }]
+    ));
+}
+
+#[test]
+fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
+    let (mut client, mut server) = pair();
+    let mut subscribe = |server: &mut MoqtSessionEngine, name: &FullTrackName| {
+        let id = client
+            .send_server_subscribe(name.clone(), Default::default())
+            .unwrap();
+        let sid = open(&mut client, server, id);
+        let alias = server.accept_subscribe(id, name, Default::default());
+        server.poll();
+        (sid, alias)
+    };
+    let video = track();
+    let audio = FullTrackName::new(video.namespace.clone(), "audio");
+    let other = FullTrackName::new(TrackNamespace::from_yams_stream("live", "other"), "video");
+    subscribe(&mut server, &audio);
+    subscribe(&mut server, &other);
+    let (request, alias) = subscribe(&mut server, &video);
+    let mut obj = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(4),
+        object_id: ObjectId(0),
+        publisher_priority: Default::default(),
+        properties: vec![],
+        payload: Bytes::from_static(b"sample"),
+        is_keyframe: true,
+    };
+    assert!(server.send_subgroup_object(alias, &obj, GroupOrder::Ascending));
+    let MoqtTransportAction::OpenUniDataStream { context, .. } =
+        server.poll().actions.pop().unwrap()
+    else {
+        panic!()
+    };
+    let sid = StreamId::new(Side::Server, Dir::Uni, 0);
+    server.register_opened_uni_stream(&context, sid);
+    server.notify_stream_stopped(sid);
+    server.handle_bi_stream_data(request, &[], true);
+    server.poll();
+
+    let (retry, reused) = subscribe(&mut server, &video);
+    assert_eq!(reused, alias);
+    obj.group_id = GroupId(5);
+    assert!(server.send_subgroup_object(reused, &obj, GroupOrder::Ascending));
+    server.finish_track_group(&video, obj.group_id);
+    obj.group_id = GroupId(4);
+    server.finish_track_group(&audio, obj.group_id);
+    server.finish_track_group(&other, obj.group_id);
+    assert!(!server.send_subgroup_object(reused, &obj, GroupOrder::Ascending));
+    server.handle_bi_stream_data(retry, &[], true);
+    assert_eq!(server.stopped_subgroups.len(), 1);
+    server.finish_track_group(&video, obj.group_id);
+    assert!(server.stopped_subgroups.is_empty());
+}
+
+#[test]
+fn stop_on_control_stream_is_a_protocol_violation() {
+    let (_, mut server) = pair();
+    server.notify_stream_stopped(server.control_stream.unwrap());
+    assert!(matches!(
+        server.poll().actions.as_slice(),
+        [MoqtTransportAction::CloseSession {
+            code: SessionErrorCode::ProtocolViolation,
+            ..
+        }]
+    ));
 }

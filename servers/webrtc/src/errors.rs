@@ -1,7 +1,7 @@
-use server_utils::contracts::webrtc::WebRtcSignalingError;
 use stream_center::errors::StreamCenterError;
 use thiserror::Error;
 use webrtc_proto::errors::WebRtcProtoError;
+use webrtc_signaling::WebRtcSignalingError;
 
 #[derive(Debug, Error)]
 pub enum WebRtcServerError {
@@ -13,14 +13,14 @@ pub enum WebRtcServerError {
     Sdp(#[from] sdp_formats::errors::SDPError),
     #[error("stun error: {0}")]
     Stun(#[from] stun_formats::errors::StunMessageError),
+    #[error("rtp adapter error: {0}")]
+    RtpAdapter(#[from] rtp_adapter::errors::RtpAdapterError),
     #[error("rtp format error: {0}")]
     RtpFormat(#[from] rtp_formats::errors::RtpError),
     #[error("rtp session error: {0}")]
     RtpSession(#[from] rtp_session::errors::RtpSessionError),
     #[error("stream center error: {0}")]
     StreamCenter(#[from] StreamCenterError),
-    #[error("service bus error: {0}")]
-    ServiceBus(#[from] server_utils::service_bus::errors::ServiceBusError),
     #[error("certificate generation error: {0}")]
     Cert(String),
     #[error("dtls error: {0}")]

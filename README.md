@@ -162,9 +162,9 @@
 
 | 功能模块 | 所属 Crate / 编译特性 | 核心能力描述 | 涉及标准与技术规范 |
 | :--- | :--- | :--- | :--- |
-| **统一接入鉴权中间件** | `server-utils` (`AuthMiddleware`) | • 覆盖 RTMP、RTSP、HTTP-FLV、WHIP/WHEP、MoQ 全入口的异步可插拔鉴权特征（动作区分 `Publish` / `Play` / `Describe` / `Manage`）<br>• 内置静态 Token 鉴权与带过期时间戳（`expires`）的 **HMAC-SHA256 签名 URL 鉴权**，支持 `Authorization: Bearer`、`Authorization: Basic` 与 URL Query 凭证提取及常量时间防时序侧信道比对 | • **IETF RFC 6750** (*OAuth 2.0 Bearer Token Usage*)<br>• **IETF RFC 7617** (*The 'Basic' HTTP Authentication Scheme*)<br>• **IETF RFC 2104** (*HMAC: Keyed-Hashing for Message Authentication*) |
+| **协议准入与授权** | `server-utils` | `AdmissionService` 统一验证身份与动作范围。RTMP、RTSP、HTTP-FLV、WHIP/WHEP 与 MoQ 在各自入口解析凭据，播放、发布、资源控制和管理操作独立授权。 | [准入设计](docs/design/05-admission-and-middleware.md) |
 | **Prometheus / OpenMetrics 指标导出** | `observability`<br>`http-server` (`GET /metrics`) | • 导出全量活跃流数、协议级会话计数、上下行字节/帧吞吐、重传/丢包计数、TURN 分配统计及进程级 CPU/内存指标，可直接接入 Prometheus 与 Grafana | • **CNCF OpenMetrics 1.0** / **Prometheus Text Exposition Format 0.0.4** |
-| **OpenTelemetry 分布式链路追踪** | `observability`<br>`--features otlp` | • 自定义轻量级异步批量 OTLP/HTTP JSON Exporter（零重型 gRPC 依赖），支持自动解析入站 HTTP `traceparent` 追踪上下文并将信令、流生命周期与关键协议 Span 推送至 Jaeger / Grafana Tempo / OTel Collector | • **W3C Trace Context** (`traceparent` header)<br>• **CNCF OpenTelemetry OTLP/HTTP Specification** (`/v1/traces`) |
+| **OpenTelemetry 分布式链路追踪** | `observability` · `--features otlp` | 通过 OpenTelemetry SDK 批量导出 OTLP/HTTP Protobuf。跨任务保留父 Span，订阅与发布用 Span Link 关联。导出队列有容量上限。 | [观测设计](docs/design/06-observability.md) |
 | **REST 实时内省与 SSE 事件总线** | `observability`<br>`http-server` | • 所有协议会话（WebRTC / MoQ / RTMP / RTSP / HTTP-FLV / TURN / StreamCenter）实现 `Introspectable` 特征输出强类型 JSON 诊断快照，并保留最近关闭会话环形归档<br>• `EventRingLayer` 拦截结构化告警、握手里程碑、卡顿恢复与断流事件，通过 **Server-Sent Events** 实时流式推送给前端控制台 | • **W3C Server-Sent Events (SSE)** (`text/event-stream`) |
 | **进程资源监控与按需 CPU 火焰图剖析** | `observability`<br>`--features cpu-stats`<br>`--features cpu-profiling` | • `cpu-stats`：基于 `getrusage` 后台采样进程 User/Sys CPU 使用率、物理常驻内存（RSS）与上下文切换次数<br>• `cpu-profiling`：通过 `GET /debug/pprof/profile?seconds=10&hz=99` 按需触发 `SIGPROF` 栈回溯采样（单实例互斥保护），同时返回交互式 **Flamegraph SVG**、按子系统归类的 Self/Total CPU 热点排行以及兼容 **Firefox Profiler / speedscope** 的标准 Profile JSON | • **IEEE Std 1003.1 (POSIX.1)** `getrusage(2)` / `setitimer(2)` `SIGPROF` |
 
@@ -363,7 +363,7 @@ cargo run --release --bin stun_client -- --server stun.l.google.com:19302 --prot
 # 启动独立 STUN 服务器
 cargo run --release --bin stun_server -- --protocol udp --family v4 --localaddr 0.0.0.0 --localport 3478 --loglevel info
 
-# 启动独立 TURN 中继服务器（默认监听 udp://127.0.0.1:5799）
+# 启动独立 TURN 中继服务器前，设置 YAM_TURN_USERNAME 和 YAM_TURN_PASSWORD
 cargo run --release --bin turn_server
 ```
 
@@ -371,16 +371,26 @@ cargo run --release --bin turn_server
 
 ## 6. 配置文件参考
 
-`yam_server` 支持 `.ini` 或 `.toml` 格式配置文件（参见 [config.example.ini](config/config.example.ini)），且所有关键端口与开关均可通过命令行参数或 `YAM_*` / `OTEL_*` 环境变量覆盖：
+启动前必须在配置文件的 `[access]` 段设置 `mode`，或设置环境变量 `YAM_ACCESS_MODE`。本地开发可选 `local-development`，所有监听地址都必须是回环地址。公开播放可选 `public-playback`，并用 `streams = live/demo,live/camera` 指定允许的流。公开播放不开放推流和管理接口。嵌入应用通过 `AppConfig::with_admission` 注入自己的身份和策略服务。CPU 性能剖析还需要明确授权。
+
+未指定文件时，`yam_server` 默认开启 RTMP、RTSP 和 HTTP，关闭 WebRTC 与 MoQ。通过 `--config` 或 `YAM_CONFIG` 指定的 `.ini` 或 `.toml` 文件必须可读。未知配置项和非法值会阻止启动。
+
+显式命令行参数优先于环境变量，环境变量优先于文件，缺省字段采用内置默认值。协议环境变量使用 `YAM_<协议>_<字段>`，例如 `YAM_RTMP_PORT=0` 让系统分配端口。MoQ 的会话数和待发送视频组数必须大于零。下方[示例配置](config/config.example.ini)启用了所有协议。
 
 ```ini
+[access]
+# Local development allows loopback listeners only.
+# For anonymous playback use mode = public-playback and list the allowed app/stream pairs.
+mode = local-development
+# streams = live/demo,live/camera
+
 [logger]
 level = info
 dir = ./logs/
 
 [rtmp_server]
 enable = true
-address = 0.0.0.0
+address = 127.0.0.1
 port = 1935
 chunk_size = 60000
 write_timeout_ms = 10000
@@ -388,29 +398,30 @@ read_timeout_ms = 10000
 
 [http_server]
 enable = true
-address = 0.0.0.0
+address = 127.0.0.1
 port = 8000
-workers = 16
 
 [rtsp_server]
 enable = true
-address = 0.0.0.0
+address = 127.0.0.1
 port = 8554
 
 [webrtc_server]
 enable = true
-address = 0.0.0.0
+address = 127.0.0.1
 port = 8080
-candidate_ips = auto
+candidate_ips = 127.0.0.1
 announced_ips =
 ice_mode = lite
-enable_tcp = true
+ice_tcp = best-effort
+allow_tcp_fallback = true
+require_dual_stack = false
 ice_timeout_ms = 30000
 ice_servers =
 
 [moq_server]
 enable = true
-address = 0.0.0.0
+address = 127.0.0.1
 port = 4443
 webtransport_path = /moq
 max_concurrent_sessions = 2048
@@ -419,9 +430,11 @@ setup_timeout_ms = 5000
 idle_timeout_ms = 30000
 
 [observability]
+# OTLP trace export is active when compiled with `--features otlp` or `--features full-observability`
 otlp_enable = true
 otlp_endpoint = http://127.0.0.1:4318/v1/traces
 service_name = yam_server
+# External monitoring URLs surfaced to YAMS Studio (`GET /rest/v1/server-info`)
 prometheus_url = http://127.0.0.1:9090
 grafana_url = http://127.0.0.1:3000
 grafana_embed_url = http://127.0.0.1:3000/d/yams-overview/yams-media-server?orgId=1&kiosk
@@ -438,7 +451,7 @@ jaeger_url = http://127.0.0.1:16686
 
 | 标准编号 | 标准名称 | 对应模块 |
 | :--- | :--- | :--- |
-| [RFC 2104](https://www.rfc-editor.org/rfc/rfc2104) | HMAC: Keyed-Hashing for Message Authentication | `server-utils`, `stun-formats`, `turn-formats` |
+| [RFC 2104](https://www.rfc-editor.org/rfc/rfc2104) | HMAC: Keyed-Hashing for Message Authentication | `stun-formats`, `turn-formats` |
 | [RFC 2326](https://www.rfc-editor.org/rfc/rfc2326) | Real Time Streaming Protocol (RTSP 1.0) | `rtsp-formats`, `rtsp-server` |
 | [RFC 2630](https://www.rfc-editor.org/rfc/rfc2630) | Cryptographic Message Syntax | `flv-formats` |
 | [RFC 3550](https://www.rfc-editor.org/rfc/rfc3550) | RTP: A Transport Protocol for Real-Time Applications | `rtp-formats`, `rtp-session`, `webrtc-server` |

@@ -50,7 +50,7 @@ impl AuthToken {
 
     #[inline]
     pub fn from_bytes(raw: Bytes) -> MoqFormatResult<Self> {
-        Self::decode_from_bytes(raw)
+        Self::decode_exact(raw)
     }
 }
 

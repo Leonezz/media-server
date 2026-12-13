@@ -31,9 +31,12 @@ export interface WhepPlayerHandle {
   stop: () => Promise<void>;
 }
 
-async function selectLayer(url: URL, layer: string | null): Promise<WhepLayerSelectionInfo> {
+async function selectLayer(
+  send: (init: RequestInit) => Promise<Response>,
+  layer: string | null,
+): Promise<WhepLayerSelectionInfo> {
   if (layer !== null && !validLayer(layer)) throw new Error('视频层 RID 无效');
-  const res = await signalingRequest(url, layer === null
+  const res = await send(layer === null
     ? { method: 'DELETE' }
     : {
         method: 'PATCH',
@@ -52,7 +55,8 @@ export function selectWhepSessionLayer(
 ): Promise<WhepLayerSelectionInfo> {
   if (!validHttpBase(httpBaseUrl) || !validSegment(sessionId)) throw new Error('会话地址无效');
   const base = httpBaseUrl.replace(/\/+$/, '');
-  return selectLayer(new URL(`${base}/webrtc/v1/resource/${encodeURIComponent(sessionId)}/layer`), layer);
+  const url = new URL(`${base}/webrtc/v1/resource/${encodeURIComponent(sessionId)}/layer`);
+  return selectLayer((init) => signalingRequest(url, init), layer);
 }
 
 export async function startWhepPlay(opts: StreamTarget & PlaybackOptions & {
@@ -81,14 +85,14 @@ export async function startWhepPlay(opts: StreamTarget & PlaybackOptions & {
     await pc.setLocalDescription(offer);
     await waitIceGatheringComplete(pc, 1800);
     return pc.localDescription?.sdp ?? offer.sdp ?? '';
-  });
+  }, 'whep');
   const layerUrl = tracks === 'audio' ? null : resource.layerUrl;
   return {
     pc,
     stream: remoteStream,
     sessionId: resource.sessionId,
     hasSimulcast: layerUrl !== null,
-    selectLayer: async (layer) => layerUrl ? selectLayer(layerUrl, layer) : null,
+    selectLayer: async (layer) => layerUrl ? selectLayer(resource.requestLayer, layer) : null,
     stop: resource.close,
   };
 }

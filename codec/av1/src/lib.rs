@@ -34,7 +34,7 @@ mod tests {
     #[test]
     fn test_av1_obu_framing_extension_and_forbidden_bit_validation() {
         assert!(matches!(
-            Av1ObuHeader::decode_from_slice(&[0x80]),
+            Av1ObuHeader::decode_exact(&[0x80][..]),
             Err(Av1CodecError::NonZeroObuForbiddenBit)
         ));
         assert!(Av1ObuExtensionHeader::try_from_ids(8, 0).is_err());
@@ -130,7 +130,7 @@ mod tests {
                 "av01.0.13H.10.0.112.09.16.09.0"
             ))
         );
-        let decoded_av1c = Av1CodecConfigurationRecord::decode_from_bytes(av1c_bytes).unwrap();
+        let decoded_av1c = Av1CodecConfigurationRecord::decode_exact(av1c_bytes).unwrap();
         assert_eq!(decoded_av1c, av1c);
         assert_eq!(decoded_av1c.parse_sequence_header().as_ref(), Some(&seq));
 

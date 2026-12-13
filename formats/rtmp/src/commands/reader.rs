@@ -171,7 +171,7 @@ mod tests {
             Value::write_number(pos, &mut writer, version).unwrap();
             let bytes = buf.freeze();
             assert!(matches!(
-                RtmpC2SCommands::decode_with_from_bytes(bytes.clone(), version),
+                RtmpC2SCommands::decode_with_exact(bytes.clone(), version),
                 Err(ChunkMessageError::UnexpectedAmfType { .. })
             ));
             assert!(!RtmpC2SCommands::inspect_bytes_with(bytes, version).is_ok());

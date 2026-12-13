@@ -36,7 +36,8 @@ pub(super) async fn recover_loss() {
     use tokio_util::bytes::Bytes;
     use wire_codec::{WireDecode, WireEncode};
 
-    let http_port = services::start().await;
+    let services = services::start().await;
+    let http_port = services.port;
 
     let pub_video_ssrc: u32 = 0x1111_2222;
     let pub_rtx_ssrc: u32 = 0x3333_4444;
@@ -133,14 +134,11 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
 
     // 2. Send a pure-padding BWE probe packet on `pub_rtx_ssrc` (PT=103, P=1, mid="0", twcc=1)
     {
-        let mut probe_hdr = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(103)
+        let mut probe_hdr = RtpHeaderBuilder::new(103u8.try_into().unwrap())
             .sequence_number(100)
             .timestamp(90_000)
             .ssrc(pub_rtx_ssrc)
             .build();
-        probe_hdr.padding = true;
         probe_hdr.set_extension(
             RtpHeaderExtension::from_entries(&[
                 RtpHeaderExtensionEntry {
@@ -154,11 +152,10 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             ])
             .unwrap(),
         );
-        let mut raw_probe = probe_hdr.encode_to_vec().unwrap();
-        // 16 bytes of RTP padding ending in `16` (`0x10`) -> 0 media payload bytes!
-        let mut pad = [0u8; 16];
-        pad[15] = 16;
-        raw_probe.extend_from_slice(&pad);
+        let raw_probe = RtpTrivialPacket::new(probe_hdr, Bytes::new())
+            .with_padding(16)
+            .encode_to_vec()
+            .unwrap();
         let protected = whip_srtp.outbound.protect_rtp(&raw_probe).unwrap();
         whip_sock.send(&protected).await.unwrap();
     }
@@ -166,20 +163,20 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     // 3. Packetize a multi-fragment H.264 IDR keyframe + trailing P-frame, deliberately DROP
     //    the middle FU-A fragment of the IDR frame, wait for YAMS's RTCP NACK, and repair via RTX!
     let sps =
-        NalUnit::decode_from_slice(&[0x67u8, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x47, 0xfe, 0x88])
+        NalUnit::decode_exact(&[0x67u8, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x47, 0xfe, 0x88][..])
             .unwrap();
-    let pps = NalUnit::decode_from_slice(&[0x68u8, 0xce, 0x38, 0x80]).unwrap();
+    let pps = NalUnit::decode_exact(&[0x68u8, 0xce, 0x38, 0x80][..]).unwrap();
     let mut idr_bytes = vec![0x65u8];
     idr_bytes.extend((0..2800).map(|i| ((i * 31 + 7) & 0xFF) as u8));
-    let idr = NalUnit::decode_from_slice(&idr_bytes).unwrap();
+    let idr = NalUnit::decode_exact(&idr_bytes[..]).unwrap();
 
     let mut packetizer =
         RtpH264PacketPacketizer::new(1100, PacketizationMode::NonInterleaved, pub_video_ssrc);
     let mut base_hdr = packetizer.rtp_header().clone();
-    base_hdr.payload_type = 102;
+    base_hdr.set_payload_type(102u8.try_into().unwrap());
     base_hdr.sequence_number = 10;
     packetizer.set_rtp_header(base_hdr);
-    packetizer.set_frame_timestamp(0);
+    packetizer.set_frame_timestamp_ns(0);
     packetizer
         .packetize(RtpPacketizerItem::Video(RtpPacketizerVideoItem::H264(
             RtpTrivialPacketizerH264Item {
@@ -236,7 +233,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             continue;
         }
         let plain_rtcp = whip_srtp.inbound.unprotect_rtcp(raw_rtcp).unwrap();
-        let compound = RtcpCompoundPacket::decode_from_slice(&plain_rtcp).unwrap();
+        let compound = RtcpCompoundPacket::decode_exact(&plain_rtcp[..]).unwrap();
         for rp in compound.packets() {
             if let RtcpPacket::TransportFeedback(RtcpFeedbackPacket::Nack(nack)) = rp {
                 assert_eq!(nack.media_ssrc, pub_video_ssrc);
@@ -255,7 +252,8 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     );
 
     // Retransmit `dropped_pkt` wrapped as RFC 4588 RTX (`PT=103`, `SSRC=pub_rtx_ssrc`, `rtx_seq=101`)!
-    let mut rtx_repair = wrap_rtx_packet(&dropped_pkt, 103, pub_rtx_ssrc, 101);
+    let mut rtx_repair =
+        wrap_rtx_packet(&dropped_pkt, 103u8.try_into().unwrap(), pub_rtx_ssrc, 101);
     rtx_repair.header.set_extension(
         RtpHeaderExtension::from_entries(&[
             RtpHeaderExtensionEntry {
@@ -279,8 +277,8 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     // Send subsequent P-frames (`1..=52`) so both `TimestampGrouper` and StreamCenter's
     // pure-video `MixQueue` (`pure_av_max_frame_count`) flush the RTX-recovered IDR keyframe immediately!
     for i in 1u64..=52 {
-        let p_nal = NalUnit::decode_from_slice(&[0x41u8, 0x9a, 0x24, 0x6c, 0x88]).unwrap();
-        packetizer.set_frame_timestamp(i * 20);
+        let p_nal = NalUnit::decode_exact(&[0x41u8, 0x9a, 0x24, 0x6c, 0x88][..]).unwrap();
+        packetizer.set_frame_timestamp_ns(i * 20_000_000);
         packetizer
             .packetize(RtpPacketizerItem::Video(RtpPacketizerVideoItem::H264(
                 RtpTrivialPacketizerH264Item { nalus: vec![p_nal] },
@@ -320,9 +318,9 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
-        let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
+        let pkt = RtpTrivialPacket::decode_exact(&plain[..]).unwrap();
         assert_eq!(pkt.header.ssrc, srv_video_ssrc);
-        assert_eq!(pkt.header.payload_type, 102);
+        assert_eq!(pkt.header.payload_type(), 102);
         whep_primary_pkts.push(pkt);
         if whep_primary_pkts.len() >= 3 {
             break;
@@ -350,7 +348,7 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
                 NackEntry::from_sequence_numbers(&[target_seq]),
             ),
         )))
-        .build()
+        .build_reduced()
         .unwrap();
     let raw_whep_nack = whep_nack.encode_to_bytes().unwrap();
     whep_sock
@@ -372,8 +370,8 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
-        let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
-        if pkt.header.payload_type == 103 {
+        let pkt = RtpTrivialPacket::decode_exact(&plain[..]).unwrap();
+        if pkt.header.payload_type() == 103 {
             received_rtx = Some(pkt);
             break;
         }
@@ -436,4 +434,5 @@ a=ssrc:{pub_rtx_ssrc} cname:rtx-pub\r\n"
     assert_eq!(whep_track["rtx_ssrc"], srv_rtx_ssrc);
     assert_eq!(whep_track["rtx_packets_tx"], 1);
     assert_eq!(whep_track["retransmitted_pkts"], 1);
+    services.tasks.shutdown().await;
 }

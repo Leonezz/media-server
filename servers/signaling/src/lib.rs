@@ -1,0 +1,366 @@
+//! One ordered, bounded signaling mailbox per prepared WebRTC dispatcher.
+mod handoff;
+pub mod server;
+
+pub use handoff::{OpenHandoff, ReplyBytes};
+
+use server::{Call, Command, Lease, Responder};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{Semaphore, mpsc, oneshot},
+    time::{Instant, timeout_at},
+};
+
+use stream_types::LayerSelection;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use server_utils::auth::{AuthorizedRequest, PlayIntent, PublishIntent, ResourceIntent};
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WebRtcSignalingError {
+    #[error("signaling service unavailable")]
+    Unavailable,
+    #[error("signaling deadline reached after admission")]
+    OutcomeUnknown,
+    #[error("resource access forbidden")]
+    Forbidden,
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    PreconditionFailed(String),
+    #[error("{0}")]
+    PreconditionRequired(String),
+    #[error("{0}")]
+    Internal(String),
+}
+
+#[derive(Clone)]
+pub struct WhipPublishRequest {
+    pub authorization: AuthorizedRequest<PublishIntent>,
+    pub offer_sdp: String,
+}
+
+#[derive(Clone)]
+pub struct WhipPublishResponse {
+    pub session_id: String,
+    pub answer_sdp: String,
+    pub etag: String,
+}
+
+#[derive(Clone)]
+pub struct WhepPlayRequest {
+    pub authorization: AuthorizedRequest<PlayIntent>,
+    /// `Some(offer)` for standard client-offer WHEP; `None` for empty-POST server-offer WHEP.
+    pub offer_sdp: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct WhepPlayResponse {
+    pub session_id: String,
+    /// Answer SDP (when client sent Offer) or Server Offer SDP (when client sent empty POST).
+    pub sdp: String,
+    pub etag: String,
+    /// Whether the upstream stream exposes Simulcast layers selectable via `/layer`.
+    pub has_simulcast: bool,
+}
+
+#[derive(Clone)]
+pub enum WebRtcPatchPayload {
+    /// `Content-Type: application/trickle-ice-sdpfrag` (Trickle ICE or ICE Restart).
+    TrickleIceSdpFrag(String),
+    /// `Content-Type: application/sdp` (Client Answer SDP completing empty-POST WHEP).
+    AnswerSdp(String),
+}
+
+#[derive(Clone)]
+pub struct WebRtcPatchSessionRequest {
+    pub authorization: AuthorizedRequest<ResourceIntent>,
+    pub if_match: Option<String>,
+    pub payload: WebRtcPatchPayload,
+}
+
+#[derive(Clone)]
+pub enum WebRtcPatchSessionResponse {
+    /// `204 No Content` (Trickle ICE candidates accepted or WHEP Answer SDP applied).
+    NoContent,
+    /// `200 OK` with `application/trickle-ice-sdpfrag` and updated `ETag` (ICE Restart).
+    IceRestart { sdpfrag: String, new_etag: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct WebRtcDeleteSessionRequest {
+    pub authorization: AuthorizedRequest<ResourceIntent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebRtcDeleteSessionResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebRtcSelectLayerRequest {
+    pub authorization: AuthorizedRequest<ResourceIntent>,
+    pub layer: LayerSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcSelectLayerResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_layer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<String>,
+    pub available_layers: Vec<String>,
+    pub switch_count: u64,
+}
+
+// These messages can carry SDP, ICE credentials or If-Match. A diagnostic
+// may identify a failed message, but must never render its signaling payload.
+macro_rules! opaque_signaling_debug {
+    ($($ty:ident),+ $(,)?) => {$(
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($ty)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+opaque_signaling_debug!(
+    WhipPublishRequest,
+    WhipPublishResponse,
+    WhepPlayRequest,
+    WhepPlayResponse,
+    WebRtcPatchPayload,
+    WebRtcPatchSessionRequest,
+    WebRtcPatchSessionResponse,
+);
+
+#[derive(Clone)]
+struct Lane {
+    slots: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Lane {
+    fn new(slots: usize, bytes: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(slots)),
+            bytes: Arc::new(Semaphore::new(bytes)),
+        }
+    }
+
+    fn acquire(&self, size: usize) -> Result<Lease, WebRtcSignalingError> {
+        let count = u32::try_from(size).map_err(|_| WebRtcSignalingError::Unavailable)?;
+        Ok(Lease {
+            _slot: self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| WebRtcSignalingError::Unavailable)?,
+            _bytes: self
+                .bytes
+                .clone()
+                .try_acquire_many_owned(count)
+                .map_err(|_| WebRtcSignalingError::Unavailable)?,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct WebRtcSignaling {
+    tx: mpsc::Sender<Command>,
+    open: Lane,
+    control: Lane,
+    close: Lane,
+    replies: Arc<Semaphore>,
+}
+
+fn deadline<T>(request: &AuthorizedRequest<T>) -> Instant {
+    let limit = request.meta().received_at + Duration::from_secs(10);
+    request.grant().expires_at.map_or(limit, |t| t.min(limit))
+}
+
+// Exactly one side can win the transition out of the queued state.
+fn abandon(decided: &AtomicBool) -> WebRtcSignalingError {
+    if decided.swap(true, Ordering::AcqRel) {
+        WebRtcSignalingError::OutcomeUnknown
+    } else {
+        WebRtcSignalingError::Unavailable
+    }
+}
+
+impl WebRtcSignaling {
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    async fn dispatch<R, T>(
+        &self,
+        lane: &Lane,
+        deadline: Instant,
+        request: R,
+        bytes: usize,
+        command: fn(Call<R, T>) -> Command,
+    ) -> Result<T, WebRtcSignalingError> {
+        if deadline <= Instant::now() {
+            return Err(WebRtcSignalingError::Unavailable);
+        }
+        let (tx, rx) = oneshot::channel();
+        let decided = Arc::<AtomicBool>::default();
+        let responder = Responder {
+            request_span: tracing::Span::current(),
+            tx,
+            decided: decided.clone(),
+            deadline,
+            _lease: lane.acquire(bytes)?,
+            replies: self.replies.clone(),
+        };
+        self.tx
+            .try_send(command(Call { request, responder }))
+            .map_err(|_| WebRtcSignalingError::Unavailable)?;
+        match timeout_at(deadline, rx).await {
+            Ok(Ok(reply)) => reply,
+            _ => Err(abandon(&decided)),
+        }
+    }
+
+    pub async fn publish(
+        &self,
+        req: WhipPublishRequest,
+    ) -> Result<OpenHandoff<WhipPublishResponse>, WebRtcSignalingError> {
+        let bytes = req.offer_sdp.len();
+        self.dispatch(
+            &self.open,
+            deadline(&req.authorization),
+            req,
+            bytes,
+            Command::Publish,
+        )
+        .await
+    }
+
+    pub async fn play(
+        &self,
+        req: WhepPlayRequest,
+    ) -> Result<OpenHandoff<WhepPlayResponse>, WebRtcSignalingError> {
+        let bytes = req.offer_sdp.as_ref().map_or(0, String::len);
+        self.dispatch(
+            &self.open,
+            deadline(&req.authorization),
+            req,
+            bytes,
+            Command::Play,
+        )
+        .await
+    }
+
+    pub async fn patch(
+        &self,
+        req: WebRtcPatchSessionRequest,
+    ) -> Result<WebRtcPatchSessionResponse, WebRtcSignalingError> {
+        let bytes = match &req.payload {
+            WebRtcPatchPayload::TrickleIceSdpFrag(text) | WebRtcPatchPayload::AnswerSdp(text) => {
+                text.len()
+            }
+        } + req.if_match.as_ref().map_or(0, String::len)
+            + req.authorization.payload().session_id.len();
+        self.dispatch(
+            &self.control,
+            deadline(&req.authorization),
+            req,
+            bytes,
+            Command::Patch,
+        )
+        .await
+    }
+
+    pub async fn select_layer(
+        &self,
+        req: WebRtcSelectLayerRequest,
+    ) -> Result<WebRtcSelectLayerResponse, WebRtcSignalingError> {
+        let bytes = req.authorization.payload().session_id.len()
+            + match &req.layer {
+                LayerSelection::Auto => 0,
+                LayerSelection::Fixed(id) => id.as_str().len(),
+            };
+        self.dispatch(
+            &self.control,
+            deadline(&req.authorization),
+            req,
+            bytes,
+            Command::SelectLayer,
+        )
+        .await
+    }
+
+    pub async fn delete(
+        &self,
+        req: WebRtcDeleteSessionRequest,
+    ) -> Result<WebRtcDeleteSessionResponse, WebRtcSignalingError> {
+        let bytes = req.authorization.payload().session_id.len();
+        self.dispatch(
+            &self.close,
+            deadline(&req.authorization),
+            req,
+            bytes,
+            Command::Delete,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_timeout_prevents_commit_and_committed_timeout_is_unknown() {
+        for commit_first in [false, true] {
+            let (tx, _rx) = oneshot::channel();
+            let decided = Arc::<AtomicBool>::default();
+            let responder = Responder::<()> {
+                request_span: tracing::Span::none(),
+                tx,
+                decided: decided.clone(),
+                deadline: Instant::now() + Duration::from_secs(1),
+                _lease: Lane::new(1, 1).acquire(0).unwrap(),
+                replies: Arc::new(Semaphore::new(1)),
+            };
+            if commit_first {
+                assert!(responder.begin_mutation());
+                assert_eq!(abandon(&decided), WebRtcSignalingError::OutcomeUnknown);
+            } else {
+                assert_eq!(abandon(&decided), WebRtcSignalingError::Unavailable);
+            }
+            assert!(!responder.begin_mutation());
+        }
+    }
+
+    #[test]
+    fn diagnostics_omit_sdp_and_ice_material() {
+        let marker = "private-wire-data";
+        let patch = WebRtcPatchPayload::AnswerSdp(marker.into());
+        let answer = WhipPublishResponse {
+            session_id: "session".into(),
+            answer_sdp: marker.into(),
+            etag: marker.into(),
+        };
+        let restart = WebRtcPatchSessionResponse::IceRestart {
+            sdpfrag: marker.into(),
+            new_etag: marker.into(),
+        };
+        assert!(!format!("{patch:?} {answer:?} {restart:?}").contains(marker));
+    }
+}

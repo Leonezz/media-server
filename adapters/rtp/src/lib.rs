@@ -22,10 +22,15 @@ use rtp_formats::packet::{
     },
     sequencer::{RtpBufferAudioItem, RtpBufferItem, RtpBufferVideoItem},
 };
-use wire_codec::WireEncode;
+use wire_codec::{WireDecode, WireEncode};
 
-pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacketizerItem> {
-    match frame {
+pub fn media_frame_to_rtp_packetizer_item(
+    frame: MediaFrame,
+) -> errors::RtpAdapterResult<Option<RtpPacketizerItem>> {
+    if let MediaFrame::VideoConfig { config, .. } = &frame {
+        config.validate_parameter_sets()?;
+    }
+    Ok(match frame {
         MediaFrame::Video {
             frame_info: _,
             payload,
@@ -66,7 +71,7 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
                     frames: vec![payload],
                 },
             ))),
-            _ => unimplemented!("unsupported audio format {:?}", frame_info),
+            _ => None,
         },
         MediaFrame::VideoConfig {
             timestamp_nano: _,
@@ -75,11 +80,22 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
         } => match *config {
             VideoConfig::H264(h264_cfg) => {
                 let mut nal_units = Vec::new();
-                if let Some(sps) = h264_cfg.sps {
-                    nal_units.push((&sps).into());
-                }
-                if let Some(pps) = h264_cfg.pps {
-                    nal_units.push((&pps).into());
+                if let Some(record) = h264_cfg.avc_decoder_configuration_record {
+                    nal_units.extend(
+                        record
+                            .sequence_parameter_sets
+                            .iter()
+                            .map(|s| codec_h264::nalu::NalUnit::from(&s.parameter_set)),
+                    );
+                    nal_units.extend(
+                        record
+                            .picture_parameter_sets
+                            .iter()
+                            .map(|p| codec_h264::nalu::NalUnit::from(&p.parameter_set)),
+                    );
+                } else {
+                    nal_units.extend(h264_cfg.sps.as_ref().map(codec_h264::nalu::NalUnit::from));
+                    nal_units.extend(h264_cfg.pps.as_ref().map(codec_h264::nalu::NalUnit::from));
                 }
                 Some(RtpPacketizerItem::Video(RtpPacketizerVideoItem::H264(
                     RtpTrivialPacketizerH264Item { nalus: nal_units },
@@ -88,20 +104,23 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
             VideoConfig::Hevc(hevc_cfg) => {
                 let mut nal_units = Vec::new();
                 if let Some(hvcc) = hevc_cfg.to_or_get_hvcc() {
-                    if let Some(vps) =
-                        hvcc.first_nalu_of_type(codec_hevc::nalu::HevcNaluType::VpsNut)
-                    {
-                        nal_units.push(vps);
-                    }
-                    if let Some(sps) =
-                        hvcc.first_nalu_of_type(codec_hevc::nalu::HevcNaluType::SpsNut)
-                    {
-                        nal_units.push(sps);
-                    }
-                    if let Some(pps) =
-                        hvcc.first_nalu_of_type(codec_hevc::nalu::HevcNaluType::PpsNut)
-                    {
-                        nal_units.push(pps);
+                    use codec_hevc::nalu::{HevcNalUnit, HevcNaluType};
+                    for kind in [
+                        HevcNaluType::VpsNut,
+                        HevcNaluType::SpsNut,
+                        HevcNaluType::PpsNut,
+                    ] {
+                        for array in hvcc.arrays.iter().filter(|a| a.nal_unit_type == kind) {
+                            for raw in &array.nalus {
+                                nal_units.push(HevcNalUnit::decode_exact(raw.clone()).map_err(
+                                    |e| {
+                                        errors::RtpAdapterError::InvalidMediaConfiguration(
+                                            e.to_string(),
+                                        )
+                                    },
+                                )?);
+                            }
+                        }
                     }
                 }
                 (!nal_units.is_empty()).then_some(RtpPacketizerItem::Video(
@@ -141,32 +160,72 @@ pub fn media_frame_to_rtp_packetizer_item(frame: MediaFrame) -> Option<RtpPacket
             tracing::debug!("metadata frame, ignore");
             None
         }
+    })
+}
+
+/// Extend timestamps in packet sequence order. A negative delta may be a
+/// reordered video frame. It must not introduce an extra 2^32 ticks.
+#[derive(Debug, Clone, Copy)]
+pub struct RtpMediaClock {
+    previous: u32,
+    ticks: i128,
+    origin_ns: u64,
+}
+
+impl RtpMediaClock {
+    pub fn new(timestamp: u32, origin_ns: u64) -> Self {
+        Self {
+            previous: timestamp,
+            ticks: 0,
+            origin_ns,
+        }
+    }
+
+    fn presentation_ns(&mut self, timestamp: u32, rate: u64) -> Option<u64> {
+        let delta = timestamp.wrapping_sub(self.previous) as i32;
+        let ticks = self.ticks.checked_add(i128::from(delta))?;
+        let elapsed = ticks
+            .checked_mul(1_000_000_000)?
+            .checked_div(i128::from(rate))?;
+        // Advance the extended clock even for a leading picture before the
+        // media origin. A negative delta alone is not a source discontinuity.
+        self.previous = timestamp;
+        self.ticks = ticks;
+        u64::try_from(i128::from(self.origin_ns).checked_add(elapsed)?).ok()
+    }
+
+    pub fn frame(&mut self, value: RtpBufferItem, clock_rate: u64) -> Option<MediaFrame> {
+        let pts = self.presentation_ns(value.rtp_timestamp(), clock_rate)?;
+        Some(frame_from_rtp(
+            value,
+            pts,
+            clock_rate,
+            ChannelLayout::Stereo,
+        ))
     }
 }
 
-pub fn rtp_buffer_item_to_media_frame(
-    value: RtpBufferItem,
-    timestamp_base: u32,
-    clock_rate: u64,
-) -> MediaFrame {
-    frame_from_rtp(value, timestamp_base, clock_rate, ChannelLayout::Stereo)
+#[test]
+fn extended_clock_handles_multiple_wraps_and_reordering() {
+    let mut clock = RtpMediaClock::new(u32::MAX - 89, 0);
+    assert_eq!(clock.presentation_ns(90, 90_000), Some(2_000_000));
+    assert_eq!(clock.presentation_ns(0, 90_000), Some(1_000_000));
+    assert_eq!(clock.presentation_ns(u32::MAX - 90, 90_000), None);
+    for i in 1..=8u64 {
+        let position = i << 30;
+        assert_eq!(
+            clock.presentation_ns(position as u32, 90_000),
+            Some((position + 90) * 1_000_000_000 / 90_000)
+        );
+    }
 }
 
 fn frame_from_rtp(
     value: RtpBufferItem,
-    timestamp_base: u32,
+    pts_nano: u64,
     clock_rate: u64,
     aac_channels: ChannelLayout,
 ) -> MediaFrame {
-    let pts_nano = {
-        let timestamp_diff = value
-            .get_presentation_timestamp_ms()
-            .wrapping_sub(timestamp_base) as u64;
-        // Use 128-bit arithmetic to prevent overflow
-        let nano_ticks = (timestamp_diff as u128) * 1_000_000_000u128;
-        let result = nano_ticks / (clock_rate as u128);
-        result as u64
-    };
     match value {
         RtpBufferItem::Audio(audio) => match audio {
             RtpBufferAudioItem::AAC(aac) => MediaFrame::Audio {
@@ -302,9 +361,10 @@ pub fn extract_h264_video_config(item: &RtpBufferItem) -> Option<(Vec<u8>, Vec<u
         .unwrap_or(codec_h264::sps::chroma_format_idc::ChromaFormatIdc::Chroma420);
     let pps = codec_h264::pps::Pps::try_from((chroma, pps_nalu)).ok()?;
     let avc_record =
-        codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::from((
+        codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::try_from((
             &sps, &pps,
-        ));
+        ))
+        .ok()?;
 
     let sps_bytes = sps_nalu.encode_to_vec().ok()?;
     let pps_bytes = pps_nalu.encode_to_vec().ok()?;

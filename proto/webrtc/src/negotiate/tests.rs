@@ -57,7 +57,10 @@ fn test_negotiate_whip_and_whep_answer_bundle_and_tcp_candidates() {
         cert_fingerprint: fp,
         candidate_ips: &ips,
         udp_port: 8000,
-        tcp_port: Some(8000),
+        tcp_port: Some(crate::transport::TcpPorts {
+            v4: Some(8000),
+            v6: Some(8000),
+        }),
         ice_mode: IceMode::Lite,
         has_video: true,
         has_audio: true,
@@ -146,7 +149,10 @@ fn test_whep_server_offer_and_apply_client_answer() {
         cert_fingerprint: fp,
         candidate_ips: &ips,
         udp_port: 8000,
-        tcp_port: Some(8000),
+        tcp_port: Some(crate::transport::TcpPorts {
+            v4: Some(8000),
+            v6: Some(8000),
+        }),
         ice_mode: IceMode::Lite,
         has_video: true,
         has_audio: true,
@@ -558,7 +564,10 @@ fn test_client_whip_simulcast_and_whep_offer_answer_roundtrip_with_server() {
         cert_fingerprint: srv_fp,
         candidate_ips: &ips,
         udp_port: 8000,
-        tcp_port: Some(8000),
+        tcp_port: Some(crate::transport::TcpPorts {
+            v4: Some(8000),
+            v6: Some(8000),
+        }),
         ice_mode: IceMode::Lite,
         has_video: true,
         has_audio: true,
@@ -604,7 +613,10 @@ fn test_client_whip_simulcast_and_whep_offer_answer_roundtrip_with_server() {
         cert_fingerprint: srv_fp,
         candidate_ips: &ips,
         udp_port: 8000,
-        tcp_port: Some(8000),
+        tcp_port: Some(crate::transport::TcpPorts {
+            v4: Some(8000),
+            v6: Some(8000),
+        }),
         ice_mode: IceMode::Lite,
         has_video: true,
         has_audio: true,
@@ -822,4 +834,15 @@ fn bundled_only_offer_keeps_its_zero_port_track_without_enabling_unconfirmed_twc
     assert!(answer.video.is_some());
     assert!(!answer.transport_cc);
     assert!(!answer.answer_sdp.contains(EXTMAP_URI_TRANSPORT_WIDE_CC));
+}
+
+#[test]
+fn bundle_rejects_audio_collisions_with_video_and_rtx() {
+    let (_, offer) = pending_offers();
+    let video = offer.video.unwrap();
+    let mut audio = offer.audio.unwrap();
+    for pt in [video.payload_type, video.rtx.unwrap().payload_type] {
+        audio.payload_type = pt;
+        assert!(super::validate_bundle(Some(&video), Some(&audio)).is_err());
+    }
 }

@@ -15,7 +15,6 @@ use super::models::{TurnAllocationSnapshot, TurnChannelBindingSnapshot, TurnSubT
 pub struct TurnAllocationNode {
     pub five_tuple: String,
     pub relayed_addr: String,
-    pub username: String,
     pub expiry_epoch_ms: AtomicU64,
     pub expiry_instant: StateCell<Instant>,
     pub sub_tables: ThrottledCell<TurnSubTablesSnapshot>,
@@ -38,16 +37,10 @@ fn compute_expiry_epoch_ms(expiry: Instant) -> u64 {
 }
 
 impl TurnAllocationNode {
-    pub fn new(
-        five_tuple: String,
-        relayed_addr: String,
-        username: String,
-        initial_expiry: Instant,
-    ) -> Self {
+    pub fn new(five_tuple: String, relayed_addr: String, initial_expiry: Instant) -> Self {
         Self {
             five_tuple,
             relayed_addr,
-            username,
             expiry_epoch_ms: AtomicU64::new(compute_expiry_epoch_ms(initial_expiry)),
             expiry_instant: StateCell::with_initial(initial_expiry),
             sub_tables: ThrottledCell::new(),
@@ -111,7 +104,6 @@ impl Introspectable for TurnAllocationNode {
         TurnAllocationSnapshot {
             five_tuple: self.five_tuple.clone(),
             relayed_addr: self.relayed_addr.clone(),
-            username: self.username.clone(),
             expiry_epoch_ms: self.expiry_epoch_ms.load(Ordering::Relaxed),
             lifetime_remaining_s,
             sub_tables: self.sub_tables.get_cloned().unwrap_or_default(),

@@ -82,7 +82,7 @@ pub enum RtmpEngineEvent {
     HandshakeCompleted {
         mode: RtmpHandshakeMode,
     },
-    Connected(RtmpConnectInfo),
+    Connected(RtmpConnectInfo, AuthCredential),
     PublishRequested {
         intent: PublishIntent,
         credential: AuthCredential,
@@ -109,6 +109,7 @@ pub struct RtmpSessionEngine {
     chunk_reader: chunk::reader::Reader,
     chunk_writer: chunk::writer::Writer,
     in_buf: BytesMut,
+    resume_input: bool,
     out_buf: BytesMut,
 
     flow_control: RtmpFlowControl,
@@ -118,11 +119,11 @@ pub struct RtmpSessionEngine {
 
     phase: RtmpEnginePhase,
     connect_info: RtmpConnectInfo,
-    connection_credential: AuthCredential,
+    scope_hash: std::hash::RandomState,
     // FMLE confirmations and late FCUnpublish must match the authorization scope.
-    publish_scope: Option<(PublishIntent, AuthCredential)>,
+    publish_scope: Option<(PublishIntent, u64)>,
     ingress_demux: FlvDemuxState,
-    egress_nalu_length: Option<u8>,
+    flv_mux: flv_adapter::FlvMuxState,
     client_receive_audio: bool,
     client_receive_video: bool,
     client_buffer_length_ms: Option<u32>,
@@ -150,6 +151,7 @@ impl RtmpSessionEngine {
             handshake: RtmpServerHandshakeEngine::new(false),
             chunk_reader: chunk::reader::Reader::new(),
             chunk_writer: chunk::writer::Writer::new(),
+            resume_input: false,
             in_buf: BytesMut::with_capacity(8192),
             out_buf: BytesMut::with_capacity(8192),
             flow_control: RtmpFlowControl::new(config.chunk_size),
@@ -157,10 +159,10 @@ impl RtmpSessionEngine {
             total_tx_bytes: 0,
             phase: RtmpEnginePhase::Handshaking,
             connect_info: RtmpConnectInfo::default(),
-            connection_credential: AuthCredential::None,
+            scope_hash: std::hash::RandomState::new(),
             publish_scope: None,
             ingress_demux: FlvDemuxState::single_video_track(),
-            egress_nalu_length: None,
+            flv_mux: flv_adapter::FlvMuxState::default(),
             client_receive_audio: true,
             client_receive_video: true,
             client_buffer_length_ms: None,
@@ -233,6 +235,15 @@ impl RtmpSessionEngine {
     }
 
     #[inline]
+    pub fn buffered_input(&self) -> usize {
+        self.in_buf.len()
+    }
+    pub fn needs_step(&self) -> bool {
+        self.resume_input || !self.events.is_empty()
+    }
+    pub fn incomplete_input(&self) -> bool {
+        !self.in_buf.is_empty() || self.chunk_reader.incomplete_bytes() > 0
+    }
     pub fn in_buf_is_empty(&self) -> bool {
         self.in_buf.is_empty()
     }
@@ -260,6 +271,11 @@ impl RtmpSessionEngine {
         } else {
             Some(now)
         };
+    }
+
+    pub(crate) fn discard_outbound(&mut self) {
+        self.out_buf.clear();
+        self.pending_write_since = None;
     }
 
     /// Drain and return all currently queued outbound wire bytes (convenience for in-memory tests).
@@ -375,12 +391,17 @@ impl RtmpSessionEngine {
             return Ok(None);
         }
 
-        loop {
-            let message = self.chunk_reader.read(&mut self.in_buf, true);
+        self.resume_input = false;
+        for _ in 0..32 {
+            let message = self.chunk_reader.read_chunk(&mut self.in_buf, true);
             self.flow_control
                 .maybe_queue_read_ack(&self.chunk_reader, &mut self.chunk_writer)?;
             match message {
-                Ok(Some(chunk_message)) => {
+                Ok(Some(step)) => {
+                    let Some((chunk_message, _)) = step.completed else {
+                        self.flush_writer_to_out_buf(now);
+                        continue;
+                    };
                     self.dispatch_chunk_message(chunk_message)?;
                     self.flush_writer_to_out_buf(now);
                     if let Some(ev) = self.events.pop_front() {
@@ -394,10 +415,6 @@ impl RtmpSessionEngine {
                     self.flush_writer_to_out_buf(now);
                     return Ok(None);
                 }
-                Err(ChunkMessageError::IncompleteChunk) => {
-                    self.flush_writer_to_out_buf(now);
-                    continue;
-                }
                 Err(ChunkMessageError::UnknownMessageType { type_id, .. }) => {
                     tracing::warn!(type_id, "ignoring unknown rtmp message");
                 }
@@ -406,6 +423,8 @@ impl RtmpSessionEngine {
                 }
             }
         }
+        self.resume_input = !self.in_buf.is_empty();
+        Ok(None)
     }
 
     fn flush_writer_to_out_buf(&mut self, now: Instant) {

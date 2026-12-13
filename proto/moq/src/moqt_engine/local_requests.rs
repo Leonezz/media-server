@@ -339,6 +339,21 @@ impl MoqtSessionEngine {
         }
     }
 
+    pub(super) fn reset_local_stream(&mut self, stream_id: StreamId) {
+        if let Some(&id) = self.local.by_stream.get(&stream_id) {
+            self.reject_reset_request(id);
+        }
+    }
+
+    pub(super) fn reject_reset_request(&mut self, id: RequestId) {
+        self.cancel_request(id);
+        self.pending_events.push(MoqtSessionEvent::RequestRejected {
+            request_id: id,
+            error_code: moq_formats::transport::error_codes::RequestErrorCode::InternalError,
+            reason: "peer reset stream".into(),
+        });
+    }
+
     pub(super) fn process_local_initiated_req_stream(
         &mut self,
         stream_id: StreamId,

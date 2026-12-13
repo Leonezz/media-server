@@ -2,6 +2,8 @@
 
 use std::{collections::VecDeque, future::pending, io, net::SocketAddr, sync::Arc, time::Duration};
 
+use futures::{StreamExt, stream::FuturesUnordered};
+use rtp_formats::packet::RtpTrivialPacket;
 use tokio::{net::UdpSocket, sync::mpsc, time};
 use tokio_util::bytes::Bytes;
 
@@ -15,6 +17,7 @@ pub enum WriteError {
     Closed,
     Full,
     Timeout,
+    Datagram,
 }
 
 impl WriteError {
@@ -23,6 +26,7 @@ impl WriteError {
             Self::Closed => "tcp_writer_closed",
             Self::Full => "control_queue_full",
             Self::Timeout => "transport_write_timeout",
+            Self::Datagram => "udp_write_failed",
         }
     }
 }
@@ -33,24 +37,84 @@ const MAX_PENDING: usize = 32;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum Destination {
-    Tcp(mpsc::Sender<Bytes>),
+    Tcp(u64, mpsc::Sender<Bytes>),
     Udp(Arc<UdpSocket>, SocketAddr),
+}
+
+impl Destination {
+    fn same_path(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Tcp(a, _), Self::Tcp(b, _)) => a == b,
+            (Self::Udp(a, left), Self::Udp(b, right)) => Arc::ptr_eq(a, b) && left == right,
+            _ => false,
+        }
+    }
+    fn active(&self, selected: Option<TransportId>) -> bool {
+        match (self, selected) {
+            (_, None) => true,
+            (Self::Tcp(id, _), Some(path)) => path == TransportId::Tcp(*id),
+            (Self::Udp(_, _), Some(TransportId::Tcp(_))) => false,
+            _ => true,
+        }
+    }
 }
 
 struct PendingWrite {
     destination: Destination,
     bytes: Bytes,
     deadline: time::Instant,
+    history: Option<Box<RtpTrivialPacket>>,
 }
 
 /// Session-owned fallback queue. Both endpoints first attempt a synchronous
 /// write and poll flush_one alongside network reads, timers and cancellation.
 #[derive(Default)]
-pub struct WriteQueue(VecDeque<PendingWrite>);
+pub struct WriteQueue {
+    pending: VecDeque<PendingWrite>,
+    selected: Option<TransportId>,
+    sent: Option<Box<RtpTrivialPacket>>,
+}
 
 impl WriteQueue {
+    pub fn select(&mut self, selected: Option<TransportId>) {
+        self.selected = selected;
+    }
+
+    pub fn can_queue_media(&self) -> bool {
+        !self
+            .pending
+            .iter()
+            .any(|write| write.destination.active(self.selected))
+    }
+
+    pub fn take_sent_rtp(&mut self) -> Option<Box<RtpTrivialPacket>> {
+        self.sent.take()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.pending.is_empty()
+    }
+
+    /// Drain only the selected physical route at EOF. Stale ICE checks must
+    /// not hold the session open until their individual retry deadlines.
+    pub async fn finish(
+        &mut self,
+        route: Option<(TransportId, SocketAddr)>,
+    ) -> Result<(), WriteError> {
+        self.selected = route.map(|(id, _)| id);
+        self.pending
+            .retain(|write| match (&write.destination, route) {
+                (Destination::Tcp(id, _), Some((TransportId::Tcp(selected), _))) => *id == selected,
+                (
+                    Destination::Udp(_, dst),
+                    Some((TransportId::UdpV4 | TransportId::UdpV6, peer)),
+                ) => *dst == peer,
+                _ => false,
+            });
+        while !self.pending.is_empty() {
+            self.flush_one().await?;
+        }
+        Ok(())
     }
 
     /// A connectivity check may race a socket closing or refer to a previous
@@ -60,8 +124,9 @@ impl WriteQueue {
         selected: Option<TransportId>,
         is_open: impl FnOnce(u64) -> bool,
     ) -> Result<(), WriteError> {
-        self.0
-            .retain(|write| !matches!(&write.destination, Destination::Tcp(tx) if tx.is_closed()));
+        self.pending.retain(
+            |write| !matches!(&write.destination, Destination::Tcp(_, tx) if tx.is_closed()),
+        );
         if let Some(TransportId::Tcp(id)) = selected
             && !is_open(id)
         {
@@ -73,12 +138,13 @@ impl WriteQueue {
     /// Returns false when a media packet was shed under backpressure.
     pub fn send_tcp(
         &mut self,
+        id: u64,
         sender: &mpsc::Sender<Bytes>,
         bytes: Bytes,
         is_media: bool,
     ) -> Result<bool, WriteError> {
-        let queued = self.0.iter().any(
-            |entry| matches!(&entry.destination, Destination::Tcp(s) if s.same_channel(sender)),
+        let queued = self.pending.iter().any(
+            |entry| matches!(&entry.destination, Destination::Tcp(_, s) if s.same_channel(sender)),
         );
         if !queued {
             match sender.try_reserve() {
@@ -93,7 +159,15 @@ impl WriteQueue {
         if is_media {
             return Ok(false);
         }
-        self.defer(Destination::Tcp(sender.clone()), bytes)?;
+        let target = Destination::Tcp(id, sender.clone());
+        if !target.active(self.selected) && self.pending.len() >= MAX_PENDING / 2 {
+            tracing::debug!(
+                id,
+                "dropping blocked connectivity check on a non-selected path"
+            );
+            return Ok(true);
+        }
+        self.defer(target, bytes, None)?;
         Ok(true)
     }
 
@@ -103,61 +177,102 @@ impl WriteQueue {
         dst: SocketAddr,
         bytes: Bytes,
         is_media: bool,
+        history: Option<Box<RtpTrivialPacket>>,
     ) -> Result<(), WriteError> {
-        let queued = self.0.iter().any(|entry| {
-            matches!(&entry.destination, Destination::Udp(s, addr) if Arc::ptr_eq(s, socket) && *addr == dst)
-        });
-        if !queued {
+        let target = Destination::Udp(socket.clone(), dst);
+        if !self
+            .pending
+            .iter()
+            .any(|entry| entry.destination.same_path(&target))
+        {
             match socket.try_send_to(&bytes, dst) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.sent = history;
+                    return Ok(());
+                }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) => {
-                    tracing::debug!(%dst, %err, "UDP send failed");
-                    return Ok(());
+                    tracing::warn!(%dst, %err, "UDP send failed");
+                    return Err(WriteError::Datagram);
                 }
             }
         }
-        if is_media && self.0.len() >= MAX_PENDING / 2 {
+        if is_media && self.pending.len() >= MAX_PENDING / 2 {
+            tracing::debug!(%dst, "UDP media packet dropped under backpressure");
             return Ok(());
         }
-        self.defer(Destination::Udp(socket.clone(), dst), bytes)
+        self.defer(target, bytes, history)
     }
 
-    fn defer(&mut self, destination: Destination, bytes: Bytes) -> Result<(), WriteError> {
-        if self.0.len() >= MAX_PENDING {
+    fn defer(
+        &mut self,
+        destination: Destination,
+        bytes: Bytes,
+        history: Option<Box<RtpTrivialPacket>>,
+    ) -> Result<(), WriteError> {
+        if self.pending.len() >= MAX_PENDING {
             return Err(WriteError::Full);
         }
-        self.0.push_back(PendingWrite {
+        self.pending.push_back(PendingWrite {
             destination,
             bytes,
             deadline: time::Instant::now() + WRITE_TIMEOUT,
+            history,
         });
         Ok(())
     }
 
     pub async fn flush_one(&mut self) -> Result<(), WriteError> {
-        let Some(write) = self.0.front() else {
+        if self.pending.is_empty() {
             return pending().await;
-        };
-        // Both socket writes and channel reservations are cancellation safe.
-        // Do not pop the packet until the send finishes.
-        time::timeout_at(write.deadline, async {
-            match &write.destination {
-                Destination::Tcp(sender) => {
-                    let permit = sender.reserve().await.map_err(|_| WriteError::Closed)?;
-                    permit.send(write.bytes.clone());
+        }
+        // Poll exactly the first write of each path. Losing a select race
+        // leaves all bytes and their original deadlines in the owned queue.
+        let (index, result) = {
+            let mut ready = FuturesUnordered::new();
+            for (index, write) in self.pending.iter().enumerate() {
+                if self
+                    .pending
+                    .iter()
+                    .take(index)
+                    .any(|w| w.destination.same_path(&write.destination))
+                {
+                    continue;
                 }
-                Destination::Udp(sock, dst) => {
-                    if let Err(err) = sock.send_to(&write.bytes, dst).await {
-                        tracing::debug!(%dst, %err, "UDP retry failed");
-                    }
-                }
+                ready.push(async move {
+                    let result = time::timeout_at(write.deadline, async {
+                        match &write.destination {
+                            Destination::Tcp(_, sender) => {
+                                let permit =
+                                    sender.reserve().await.map_err(|_| WriteError::Closed)?;
+                                permit.send(write.bytes.clone());
+                            }
+                            Destination::Udp(sock, dst) => {
+                                sock.send_to(&write.bytes, dst)
+                                    .await
+                                    .map_err(|_| WriteError::Datagram)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .unwrap_or(Err(WriteError::Timeout));
+                    (index, result)
+                });
             }
-            Ok::<(), WriteError>(())
-        })
-        .await
-        .map_err(|_| WriteError::Timeout)??;
-        self.0.pop_front();
+            ready.next().await.expect("nonempty queue has a path head")
+        };
+        let write = self.pending.remove(index).expect("polled entry exists");
+        if let Err(error) = result {
+            if write.destination.active(self.selected) {
+                return Err(error);
+            }
+            self.pending
+                .retain(|w| !w.destination.same_path(&write.destination));
+            tracing::debug!(%error, "retiring blocked writes for an unselected path");
+        } else {
+            self.sent = write.history;
+        }
         Ok(())
     }
 }
@@ -167,15 +282,37 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn finishing_drains_only_the_selected_tcp_writer() {
+        let (probe, _held) = mpsc::channel(1);
+        let (active, mut rx) = mpsc::channel(1);
+        let mut queue = WriteQueue::default();
+        for (id, sender) in [(1, &probe), (2, &active)] {
+            sender.try_send(Bytes::new()).unwrap();
+            queue
+                .send_tcp(id, sender, Bytes::from_static(b"tail"), false)
+                .unwrap();
+        }
+        rx.recv().await.unwrap();
+        let start = time::Instant::now();
+        queue
+            .finish(Some((TransportId::Tcp(2), "127.0.0.1:80".parse().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"tail"));
+        assert!(queue.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn blocked_control_retains_order_and_deadline_across_select_retries() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut queue = WriteQueue::default();
         let data = |n| Bytes::from(vec![n]);
-        assert!(queue.send_tcp(&tx, data(1), true).unwrap());
-        assert!(queue.send_tcp(&tx, data(2), false).unwrap());
+        assert!(queue.send_tcp(1, &tx, data(1), true).unwrap());
+        assert!(queue.send_tcp(1, &tx, data(2), false).unwrap());
         assert_eq!(rx.recv().await.unwrap(), data(1));
-        assert!(!queue.send_tcp(&tx, data(3), true).unwrap());
-        assert!(queue.send_tcp(&tx, data(4), false).unwrap());
+        assert!(!queue.send_tcp(1, &tx, data(3), true).unwrap());
+        assert!(queue.send_tcp(1, &tx, data(4), false).unwrap());
         queue.flush_one().await.unwrap();
         let start = time::Instant::now();
         for _ in 0..3 {
@@ -190,15 +327,38 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn unselected_tcp_pressure_cannot_block_or_expire_the_selected_path() {
+        let (stale, _held) = mpsc::channel(1);
+        let (active, mut rx) = mpsc::channel(1);
+        stale.try_send(Bytes::new()).unwrap();
+        active.try_send(Bytes::new()).unwrap();
+        let mut queue = WriteQueue::default();
+        queue.select(Some(TransportId::UdpV4));
+        queue.send_tcp(1, &stale, Bytes::new(), false).unwrap();
+        assert!(queue.can_queue_media());
+        queue.select(Some(TransportId::Tcp(2)));
+        queue
+            .send_tcp(2, &active, Bytes::from_static(b"live"), false)
+            .unwrap();
+        assert!(!queue.can_queue_media());
+        rx.recv().await.unwrap();
+        queue.flush_one().await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"live"));
+        assert!(queue.can_queue_media());
+        queue.flush_one().await.unwrap();
+        assert!(queue.is_empty());
+    }
+
     #[tokio::test]
     async fn control_queue_reports_pressure_and_disconnection() {
         let (tx, rx) = mpsc::channel(1);
         let mut queue = WriteQueue::default();
         for _ in 0..=MAX_PENDING {
-            assert!(queue.send_tcp(&tx, Bytes::new(), false).unwrap());
+            assert!(queue.send_tcp(1, &tx, Bytes::new(), false).unwrap());
         }
         assert_eq!(
-            queue.send_tcp(&tx, Bytes::new(), false),
+            queue.send_tcp(1, &tx, Bytes::new(), false),
             Err(WriteError::Full)
         );
         drop(rx);

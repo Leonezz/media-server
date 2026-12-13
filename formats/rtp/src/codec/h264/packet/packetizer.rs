@@ -6,7 +6,7 @@ use crate::codec::h264::paramters::packetization_mode::PacketizationMode;
 use crate::errors::RtpError;
 use crate::header::RtpHeaderBuilder;
 use crate::packet::RtpTrivialPacket;
-use crate::packet::packetizer::{RtpTrivialPacketPacketizer, wallclock_to_rtp_timestamp};
+use crate::packet::packetizer::{RtpTrivialPacketPacketizer, rtp_timestamp_from_pts_ns};
 use crate::payload_types::rtp_payload_type::{get_video_rtp_payload_type, video_get_rtp_clockrate};
 use crate::{
     codec::h264::{
@@ -32,8 +32,8 @@ pub struct RtpH264PacketPacketizer {
     header: RtpHeader,
     mtu: usize,
     nal_units: Vec<NalUnit>,
-    sps_nalu: Option<NalUnit>,
-    pps_nalu: Option<NalUnit>,
+    sps_nalus: Vec<NalUnit>,
+    pps_nalus: Vec<NalUnit>,
     first_frame_timestamp: Option<u64>,
     last_frame_timestamp: Option<u64>,
     rtp_timestamp_base: u64,
@@ -44,15 +44,18 @@ impl Default for RtpH264PacketPacketizer {
     fn default() -> Self {
         Self {
             packetization_mode: PacketizationMode::SingleNalu,
-            header: RtpHeaderBuilder::new()
-                .version(2)
-                .payload_type(get_video_rtp_payload_type(VideoCodecCommon::AVC).unwrap())
-                .sequence_number(random_u16())
-                .build(),
+            header: RtpHeaderBuilder::new(
+                get_video_rtp_payload_type(VideoCodecCommon::AVC)
+                    .unwrap()
+                    .try_into()
+                    .expect("static RTP payload type"),
+            )
+            .sequence_number(random_u16())
+            .build(),
             mtu: DEFAULT_MTU,
             nal_units: Default::default(),
-            sps_nalu: Default::default(),
-            pps_nalu: Default::default(),
+            sps_nalus: Default::default(),
+            pps_nalus: Default::default(),
             first_frame_timestamp: None,
             last_frame_timestamp: None,
             rtp_clockrate: video_get_rtp_clockrate(VideoCodecCommon::AVC).unwrap(),
@@ -93,17 +96,18 @@ impl RtpH264PacketPacketizer {
     }
 
     fn packetize_sps_pps(&self) -> RtpH264Result<Vec<RtpH264NalUnit>> {
-        let (Some(sps), Some(pps)) = (self.sps_nalu.as_ref(), self.pps_nalu.as_ref()) else {
-            return Ok(vec![]);
-        };
+        if self.sps_nalus.is_empty() || self.pps_nalus.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sets = self.sps_nalus.iter().chain(&self.pps_nalus);
         if !matches!(self.packetization_mode, PacketizationMode::SingleNalu)
-            && let Ok(res) = self.packetize_aggregated_nalu(vec![sps.clone(), pps.clone()])
+            && let Ok(res) = self.packetize_aggregated_nalu(sets.clone().cloned().collect())
         {
             return Ok(vec![res]);
         }
 
         let mut result = vec![];
-        for item in [sps.clone(), pps.clone()].into_iter() {
+        for item in sets.cloned() {
             if let Ok(res) = self.packetize_single_nalu(item.clone()) {
                 result.push(res);
             } else if matches!(self.packetization_mode, PacketizationMode::SingleNalu) {
@@ -120,7 +124,7 @@ impl RtpH264PacketPacketizer {
     }
 
     fn packetize_fragmented_nalu(&self, nalu: NalUnit) -> RtpH264Result<Vec<RtpH264NalUnit>> {
-        let max_fragment_size = self.mtu as isize - 2 - self.header.encoded_len() as isize; // indicator + fu_header
+        let max_fragment_size = (self.mtu & !3) as isize - 2 - self.header.encoded_len() as isize; // indicator + fu_header
 
         if max_fragment_size <= 0 {
             return Err(RtpH264Error::InvalidMTU(self.mtu));
@@ -165,7 +169,7 @@ impl RtpH264PacketPacketizer {
     }
 
     fn single_nalu_check_mtu_with_length(&self, nalu: &NalUnit) -> bool {
-        nalu.encoded_len() + self.header.encoded_len() <= self.mtu
+        nalu.encoded_len() + self.header.encoded_len() <= (self.mtu & !3)
     }
 
     fn aggreated_check_mtu_with_length(&self, nalu_total_size: usize, nalu_cnt: usize) -> bool {
@@ -173,7 +177,7 @@ impl RtpH264PacketPacketizer {
             + self.header.encoded_len()
             + 1 // stap-a nal hdr
             + nalu_cnt * 2
-            <= self.mtu
+            <= (self.mtu & !3)
     }
 
     fn aggreated_check_mtu(&self, nalus: &[NalUnit]) -> bool {
@@ -302,20 +306,17 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
         let packets_cnt = packets.len();
 
         let mut header = self.rtp_header().clone();
-        header.timestamp = wallclock_to_rtp_timestamp(
+        header.timestamp = rtp_timestamp_from_pts_ns(
             self.last_frame_timestamp.unwrap(),
             self.first_frame_timestamp.unwrap(),
             self.rtp_timestamp_base,
             self.rtp_clockrate,
-        ) as u32;
+        );
         let mut result = vec![];
         for (idx, item) in packets.into_iter().enumerate() {
-            let marker = idx == packets_cnt - 1;
+            header.marker = idx == packets_cnt - 1;
             let trivial_packet: RtpTrivialPacket = RtpH264Packet {
-                header: RtpHeader {
-                    marker,
-                    ..header.clone()
-                },
+                header: header.clone(),
                 payload: item,
             }
             .try_into()
@@ -340,14 +341,23 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
             crate::packet::packetizer::RtpPacketizerItem::Video(
                 crate::packet::packetizer::RtpPacketizerVideoItem::H264(h264_item),
             ) => {
+                // A configuration update replaces each supplied kind as a set.
+                let mut sps = Vec::new();
+                let mut pps = Vec::new();
                 for nalu in h264_item.nalus {
                     if matches!(nalu.header.nal_unit_type, NALUType::SPS) {
-                        self.sps_nalu = Some(nalu);
+                        sps.push(nalu);
                     } else if matches!(nalu.header.nal_unit_type, NALUType::PPS) {
-                        self.pps_nalu = Some(nalu);
+                        pps.push(nalu);
                     } else {
                         self.nal_units.push(nalu);
                     }
+                }
+                if !sps.is_empty() {
+                    self.sps_nalus = sps;
+                }
+                if !pps.is_empty() {
+                    self.pps_nalus = pps;
                 }
                 Ok(())
             }
@@ -369,7 +379,7 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
         self.rtp_clockrate
     }
 
-    fn set_frame_timestamp(&mut self, timestamp: u64) {
+    fn set_frame_timestamp_ns(&mut self, timestamp: u64) {
         self.last_frame_timestamp = Some(timestamp);
         if self.first_frame_timestamp.is_none() {
             self.first_frame_timestamp = Some(timestamp)

@@ -1,7 +1,7 @@
 //! Non-tracing path. All reads delegate directly to the underlying byte reader.
 use std::fmt;
 
-use tokio_util::bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes};
 
 use crate::{
     byte_reader::ByteReader,
@@ -153,8 +153,8 @@ impl<B: Buf + Clone> ByteCursor for ByteReader<B> {
     }
 
     #[inline(always)]
-    fn uleb128(&mut self, _field: FieldSpec) -> WireCodecResult<u64> {
-        self.read_uleb128()
+    fn uleb128_bounded(&mut self, _field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64> {
+        self.read_uleb128_bounded(max_bytes)
     }
 
     #[inline(always)]

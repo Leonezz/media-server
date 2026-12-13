@@ -1,6 +1,6 @@
 # Topic 03 · Builder、对象约束与配置校验
 
-**状态**　设计稿，尚未实施。现状基线为合并提交 `f6c3332`。文中的类型和方法表示目标接口。资源归属见 [Topic 01](01-stream-ownership.md)，请求参数与凭据见 [Topic 02](02-request-context.md)。
+**状态**　03-A 至 03-H 已在工作分支实现，待评审。第 1 节的数量来自重构前基线 `f6c3332`。资源归属见 [Topic 01](01-stream-ownership.md)，请求参数与凭据见 [Topic 02](02-request-context.md)。
 
 **决策**　一个对象交给业务代码时，类型应当保证其自身的约束。能从内容计算的值只保存一份事实来源。构造阶段只处理数据，获取系统资源放在准备阶段。直接删除被替代的接口、重复验证及兼容包装，同步迁移所有调用方、示例和测试。
 
@@ -41,17 +41,17 @@ impl TryFrom<u8> for PayloadType {
 }
 
 pub struct RtpHeader {
-    marker: bool,
+    pub marker: bool,
     payload_type: PayloadType,
-    sequence_number: u16,
-    timestamp: u32,
-    ssrc: u32,
-    csrcs: CsrcList,
-    extension: Option<RtpHeaderExtension>,
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+    csrc_list: CsrcList,
+    header_extension: Option<RtpHeaderExtension>,
 }
 ```
 
-- 当前 Builder 能加入第 16 个 CSRC，编码时 CC 却只写低四位，列表仍完整写出。依据 [RFC 3550 §5.1](https://www.rfc-editor.org/rfc/rfc3550.html#section-5.1)，`CsrcList` 最多 15 项，CC 从长度计算，X 从扩展是否存在计算。PT 超过 127 直接拒绝。
+- 第 16 个 CSRC 在加入列表时返回错误。依据 [RFC 3550 §5.1](https://www.rfc-editor.org/rfc/rfc3550.html#section-5.1)，`CsrcList` 最多 15 项，CC 从长度计算，X 从扩展是否存在计算。PT 超过 127 直接拒绝。
 - 发送端固定 RTP v2。扩展长度由实际扩展数据导出。由 [完整 Packet](../../formats/rtp/src/packet/mod.rs) 确定填充和 P 位。解码时保留校验原始标志、长度和填充的能力，诊断工具可以查看原始字段。
 - 所有写入路径遵循相同约束，包括构造函数、Builder、反序列化、批量追加和构造后的修改。只暴露只读视图和受检操作。只有默认值确实合法时才实现 `Default`。禁止可变集合引用或派生的反序列化绕开检查。
 - 写入前使用受检算术计算长度，包含对齐、前缀和尾部。缩窄用 `TryFrom`。掩码仅用于已验证字段的打包。输入不合法时返回所属模块的类型化错误，避免部分写入。
@@ -79,7 +79,7 @@ let response = RtspResponse::builder(status)
 
 ### 3.2 STUN
 
-[MessageBuilder](../../formats/stun/src/builder.rs) 在添加属性时可能生成事务 ID，之后还能更换 ID。IPv6 XOR 地址依赖该 ID，见 [RFC 8489 §14.2](https://www.rfc-editor.org/rfc/rfc8489.html#section-14.2)。生成首个属性前必须固定事务上下文。
+[MessageBuilder](../../formats/stun/src/builder.rs) 创建时固定事务 ID。IPv6 XOR 地址依赖该 ID，见 [RFC 8489 §14.2](https://www.rfc-editor.org/rfc/rfc8489.html#section-14.2)。
 
 ```rust
 let request = StunMessage::request(method, transaction_id)
@@ -91,17 +91,17 @@ let response = StunMessage::success_response(&request)
     .finish(response_signing)?;
 ```
 
-响应继承方法与事务 ID。删除事后改 ID 的 setter 和通用的 `raw_attr` 发送入口。[RawAttribute](../../formats/stun/src/attributes/mod.rs) 没有记录编码时使用的事务 ID，直接复用可能把事务 A 的 IPv6 XOR 地址写入事务 B。正常发送通过类型化属性使用当前 ID 编码，扩展属性也遵循同一契约。原始字节仅供解析、诊断和测试使用。
+响应继承方法与事务 ID。[RawAttribute](../../formats/stun/src/attributes/mod.rs) 没有记录编码时使用的事务 ID，直接复用可能把事务 A 的 IPv6 XOR 地址写入事务 B。正常发送通过类型化属性使用当前 ID 编码，扩展属性也遵循同一契约。原始字节仅供解析、诊断和测试使用。
 
 普通属性和扩展属性均不能插入完整性校验字段或 Fingerprint。由 `finish` 按协议顺序生成尾部，检查每一步所需的长度和最终带对齐的完整消息体长度。[Message 编码](../../formats/stun/src/message.rs) 复用长度计算。完成后的受保护内容不可再改，错误不包含密钥。
 
 ### 3.3 逐类清理
 
-| 当前实现 | 目标 |
+| 对象 | 构造与校验 |
 | --- | --- |
-| [RtpTrivialPacketBuilder](../../formats/rtp/src/packet/packetizer.rs) | 删除，直接用 Packet 构造函数接收 Header 与 Bytes。取消会被覆盖的 version 设置 |
-| [RtspInterleavedPacketBuilder](../../formats/rtsp/src/interleaved/builder.rs) | 删除，改用 `try_new(channel, bytes)`，拒绝超过 16 位长度的载荷 |
-| [RTCP Compound](../../formats/rtp/src/rtcp/compound_packet.rs) 及报告类 Builder | 保留重复项构造，检查计数及长度。当前比较器对两个报告可能双向返回 Less，改用稳定顺序键或按构造顺序验证。复合包和精简反馈分别验证 |
+| [RTP 包](../../formats/rtp/src/packet/mod.rs) | `RtpTrivialPacket::new(header, payload)` 固定版本，由 `with_padding` 同时控制尾部和 P 位 |
+| [RTSP 交织帧](../../formats/rtsp/src/interleaved/mod.rs) | `try_new(channel, bytes)` 拒绝超过 16 位长度的载荷 |
+| [RTCP Compound](../../formats/rtp/src/rtcp/compound_packet.rs) 及报告类 Builder | 保留重复项构造，检查计数及长度。同类报告保持输入顺序，`build` 校验首个报告和对应 CNAME，`build_reduced` 允许独立反馈 |
 | [MPEG-4 AU Header](../../formats/rtp/src/codec/mpeg4_generic/au_header/builder.rs) | 先从 FMTP 确定字段布局，显式区分首个 AU、后续 AU 与分片。sizeLength 为零不能清除独立的 auIndex |
 | [H.264 SPS 扩展](../../codec/h264/src/avc_decoder_configuration_record/mod.rs) | 从集合导出计数并拒绝溢出，检查位宽。禁止通过 `as u8` 截断扩展数量 |
 
@@ -121,12 +121,12 @@ flowchart LR
     T --> U[运行]
 ```
 
-当前 [应用入口](../../src/media_server.rs) 在创建 Runtime 后调用 `new → apply → validate`。[配置文件和环境](../../yam_server/src/config.rs)、[Clap](../../yam_server/src/cli.rs) 和[日志初始化](../../src/logger.rs) 分别解释输入。独立调用库还可能遗漏校验。
+[应用入口](../../src/media_server.rs) 在创建 Runtime 之前调用 `AppConfig::load(cli)`。[输入层](../../yam_server/src/config/input.rs) 合并配置文件、环境变量与显式参数。[领域转换](../../yam_server/src/config.rs) 生成各服务所需的类型。[日志初始化](../../src/logger.rs) 直接使用已校验的级别和目录。
 
 1. 统一优先级为 **默认值 < 配置文件 < 环境变量 < 显式 CLI**。无文件可用默认值启动，明确指定的文件不可读必须失败。路径只由加载入口解析一次。
-2. `config`、Serde 和 Clap 负责来源读取及语法。建立唯一字段映射，环境变量集中读取。CLI 只提交显式值，保留 false、0 与未提供的区别。OTEL 通用与 traces 专用端点先按来源解析，跨来源优先级先于同来源内的专用项优先级。日志初始化不得二次读取环境覆盖结果。
+2. `config`、Serde 和 Clap 负责来源读取及语法。建立唯一字段映射，环境变量集中读取。CLI 只提交显式值，保留 false、0 与未提供的区别。OTEL 通用与 traces 专用端点先按来源解析，跨来源优先级先于同来源内的专用项优先级。[OTLP 端点](../../observability/src/otlp/config.rs) 区分基础地址和 traces 地址。基础地址在已有路径后追加 `/v1/traces`。当前导出器只支持 HTTP，拒绝凭据和片段，服务发现不公开查询参数。
 3. 文件语法和未知的应用字段在读取时报告。对合并后的最终值进行类型转换和跨字段校验。私有 `RawAppConfig` 可以表示不完整输入，只有通过 `TryFrom` 的 `AppConfig` 才能交给应用。直接调用库时通过相同的领域构造函数建立约束。
-4. 使用 `thiserror` 返回字段路径、来源和原因。敏感值不进入错误、Debug、日志或快照。应用和库返回 `Result`，只有二进制入口决定退出码。删除公开的分步 `apply`、`validate` 和下游重复解析。
+4. 使用 `thiserror` 返回字段路径、来源和原因。敏感值不进入错误、Debug、日志或快照。应用和库返回 `Result`，只有二进制入口决定退出码。[配置测试](../../yam_server/src/config/tests.rs) 覆盖冲突来源、未知字段、部分证书、非法 IP 和脱敏。
 
 | 配置 | 纯校验与目标类型 | 准备阶段 |
 | --- | --- | --- |
@@ -139,7 +139,7 @@ flowchart LR
 
 ### 5.1 服务启动
 
-纯配置校验可以在创建 Tokio Runtime 前完成。服务的 `new(config, deps)` 只保存已验证的数据和依赖。将 [MoqServer](../../servers/moq/src/server.rs) 中的证书、QUIC 配置、绑定与运行拆开，参照 [PreparedWebRtcServer](../../servers/webrtc/src/server.rs)。
+[MoqServer](../../servers/moq/src/server.rs) 和 [WebRtcServer](../../servers/webrtc/src/server.rs) 在 `prepare` 阶段获取证书、套接字及协议所需的资源。只有准备好的实例提供 `run_until`。
 
 ```rust
 let server = MoqServer::new(config, deps);
@@ -148,21 +148,21 @@ let port = prepared.bound_port();
 prepared.run_until(stop).await?;
 ```
 
-准备成功后由新类型拥有必需资源，运行方法消费它，删除重复绑定分支和表示尚未准备的 Socket 选项。应用等待所有必需服务接管资源并确认就绪后，统一开放业务接入。准备失败或取消释放已取得的资源。跨服务依赖的组装由 [Topic 09](09-service-composition-and-lifecycle.md) 细化。
+[应用](../../yam_server/src/lib.rs) 为 RTMP、RTSP 和 HTTP 先绑定 TCP 监听器，再移交给服务构造函数。HTTP 直接从监听器读取实际端口。所有准备步骤成功后再启动任务。准备失败或取消时，已取得的资源随所有者释放。跨服务就绪与统一接入由 [Topic 09](09-service-composition-and-lifecycle.md) 细化。
 
 ### 5.2 TURN Allocation
 
-[会话](../../servers/turn/src/session.rs) 已取得分配计划，却又拆成 [AllocationBuilder](../../servers/turn/src/allocation.rs) 的多个可选字段。当前循环每取得一个地址族就安装任务和观测，[引擎](../../servers/turn/src/session_engine.rs) 也会在签名响应构造成功前更新状态。删除这个 Builder，按以下顺序处理一次 Allocate。
+[会话](../../servers/turn/src/session.rs) 直接执行[引擎](../../servers/turn/src/session_engine.rs) 生成的计划。[PendingAllocations](../../servers/turn/src/pending.rs) 独占尚未提交的资源。[回归测试](../../servers/turn/src/session/tests.rs) 检查响应、资源与运行状态的一致性。
 
 1. **Plan**　引擎验证请求，生成使用预留或新分配的计划。复用已有五元组。预留按服务管理，可跨五元组兑换。检查令牌时不提前永久消费。
 2. **Prepare**　分配器私有持有本次 Socket 和预留租约。以 `PendingAllocations` 的所有权保证失败或取消时释放新资源，恢复仍在有效期内的旧预留。并发兑换最多一次成功。
 3. **准备响应**　根据实际分配结果生成状态变更和已签名、可发送的响应。按 [RFC 8656 §7.2](https://www.rfc-editor.org/rfc/rfc8656.html#section-7.2)，允许的双栈部分成功必须在响应中用 ADDRESS-ERROR-CODE 描述失败的地址族。全部失败时不安装资源。
 4. **Commit**　所有可失败操作完成后，由会话同步提交，与响应一致地转移资源、更新引擎、注册观测并启动任务。提交段不等待 I/O。提交前的任何失败都不能留下可见的新分配。
-5. **发送及运行**　提交只覆盖本地状态。提交后网络发送失败由正常的重传和生命周期机制处理，不能把本地提交当作远端收到响应的证明。
+5. **发送及运行**　提交只覆盖本地状态。同一五元组的已鉴权 Allocate 重传按事务 ID 复用已签名响应，避免重复安装资源。分配结束后清除响应。
 
 ## 6. 实施顺序与验收
 
-每阶段同步改调用方，删除被替代的实现。以下是目标用例，现有测试仅覆盖部分路径。
+各阶段同步迁移调用方，删除被替代的实现。下表用于代码评审和回归检查。
 
 | 阶段 | 优先级 | 验收条件 |
 | --- | --- | --- |

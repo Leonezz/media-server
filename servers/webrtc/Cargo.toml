@@ -28,7 +28,9 @@ rtp-adapter = { workspace = true }
 rtp-formats = { workspace = true, features = ["codecs"] }
 rtp-session = { workspace = true }
 sdp-formats = { workspace = true }
-server-utils = { workspace = true }
+webrtc-signaling = { workspace = true }
+ice-formats = { workspace = true }
+server-utils = { workspace = true, features = ["tcp-server"] }
 stream-center = { workspace = true }
 stun-formats = { workspace = true }
 stun-proto = { workspace = true }
@@ -38,5 +40,7 @@ webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+media-core = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
+webrtc-signaling = { workspace=true, features=["test-support"] }

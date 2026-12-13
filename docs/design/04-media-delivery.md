@@ -1,6 +1,10 @@
 # Topic 04 · MediaSink、媒体交付、背压与取消
 
-**状态**　设计稿，尚未实施。现状基线为合并提交 `f6c3332`。发布与订阅的所有权遵循 [Topic 01](01-stream-ownership.md)，有效轨道和回放意图来自 [Topic 02](02-request-context.md)，预算按 [Topic 03](03-construction-and-validation.md) 受检构造。
+**状态**　在工作分支实现，待评审。[实时队列](../../media-core/src/delivery.rs) 按帧数、字节数与时间限制积压，在可解码边界恢复。[有序交付](../../clients/utils/src/sink/driver.rs) 保留完整前缀并显式报告过载。
+
+本机调试构建的[混合测试](../../streamcenter/tests/timeline.rs)中，4 个正常订阅收到全部 3,840 个合成样本。8 个停读订阅的积压峰值为 168 帧、8,373,641 字节、617 ms。正常读延迟 p99 为 19.8 ms，双源查询 p99 为 13.4 ms，峰值 RSS 约 40 MiB。并行编译会影响结果，生产预算需结合实际网络与码率复测。
+
+第 1 节保留重构前基线 `f6c3332` 的问题与复现条件。后文的接口草图和验收计划用于对照实现。发布与订阅的所有权遵循 [Topic 01](01-stream-ownership.md)，有效轨道和回放意图来自 [Topic 02](02-request-context.md)，预算按 [Topic 03](03-construction-and-validation.md) 受检构造。
 
 **决策**　用 Stream 和 Sink 表达消费边界，用交付策略决定等待、裁剪或终止，用状态机保证视频可以重新解码。每个队列有明确的容量、恢复责任人和退出原因。慢消费者只影响自己的订阅。替换接口时同步迁移使用者和测试，直接删除旧包装与重复算法。
 

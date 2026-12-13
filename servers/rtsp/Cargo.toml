@@ -34,6 +34,7 @@ utils = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
 futures = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }

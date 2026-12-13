@@ -35,6 +35,6 @@ impl Decoder for RtpTrivialPacketFramed {
             return Err(RtpError::EmptyPayload);
         }
         let datagram = src.split().freeze();
-        RtpTrivialPacket::decode_from_bytes(datagram).map(Some)
+        RtpTrivialPacket::decode_exact(datagram).map(Some)
     }
 }

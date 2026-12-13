@@ -47,7 +47,7 @@ impl RtcpPacketSizeTrait for RtcpAppPacket {
         RtcpCommonHeader {
             version: 2,
             padding: rtp_need_padding(raw_size),
-            count: self.header.count & 0x1F,
+            count: self.header.count,
             payload_type: RtcpPayloadType::App,
             length: (self.encoded_len() / 4 - 1) as u16,
         }
@@ -97,6 +97,7 @@ impl WireEncode for RtcpAppPacket {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         let raw_size = self.raw_encoded_len();
+        RtcpCommonHeader::checked_length(raw_size)?;
         self.get_header().encode(writer)?;
         writer.write_u32_be(self.ssrc);
         writer.write_slice(&self.name);

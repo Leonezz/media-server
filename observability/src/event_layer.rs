@@ -1,13 +1,6 @@
-//! Structured key-event capture via a `tracing_subscriber::Layer` filtering `target == "yams.event"`.
-//!
-//! Features when `enabled` is active:
-//! - Dual-path emission: a single `obs_event!` writes to normal log outputs AND into bounded in-memory rings.
-//! - Automatic 1-second burst coalescing (`occurrences` counter) on `Warn` / `Error` events matching `(node, domain, kind)`.
-//! - Per-node 1-second token-bucket safety fuse preventing memory/CPU storms under fault loops.
-
+//! One bounded append-only journal per Hub. Readers use watch for wakeups only.
 use serde::{Deserialize, Serialize};
 
-/// Reserved `tracing` target intercepted by [`EventRingLayer`].
 pub const EVENT_TARGET: &str = "yams.event";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -22,12 +15,20 @@ pub enum EventLevel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct EventRecord {
+    pub runtime_id: String,
+    #[serde(with = "sequence")]
+    #[cfg_attr(feature = "json-schema", schemars(with = "String"))]
     pub seq: u64,
+    #[serde(skip)]
+    #[cfg(feature = "enabled")]
+    pub(crate) instance_seq: u64,
     pub timestamp_unix_ms: u64,
     pub last_seen_unix_ms: u64,
     pub level: EventLevel,
     pub domain: String,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,22 +37,53 @@ pub struct EventRecord {
     pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+mod sequence {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(value: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(value)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        String::deserialize(d)?.parse().map_err(D::Error::custom)
+    }
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventQuery {
     pub domain: Option<String>,
     pub kind: Option<String>,
     pub node: Option<String>,
+    pub instance_id: Option<String>,
     pub stream: Option<String>,
     pub min_level: Option<EventLevel>,
-    pub since_seq: Option<u64>,
+    pub cursor: Option<String>,
     pub limit: Option<usize>,
+    #[serde(skip)]
+    pub access_scope: u64,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PageStatus {
+    #[default]
+    Ok,
+    Gap,
+    Reset,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EventPage {
+    pub status: PageStatus,
+    pub events: Vec<EventRecord>,
+    pub cursor: String,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct EventStoreConfig {
     pub global_capacity: usize,
-    pub per_node_capacity: usize,
+    pub byte_capacity: usize,
+    pub max_event_bytes: usize,
     pub coalesce_window_ms: u64,
     pub max_events_per_node_per_sec: u32,
 }
@@ -60,470 +92,536 @@ impl Default for EventStoreConfig {
     fn default() -> Self {
         Self {
             global_capacity: 512,
-            per_node_capacity: 64,
+            byte_capacity: 2 * 1024 * 1024,
+            max_event_bytes: 8 * 1024,
             coalesce_window_ms: 1_000,
             max_events_per_node_per_sec: 50,
         }
     }
 }
 
-// ============================================================================
-// Enabled implementation
-// ============================================================================
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct EventStats {
+    pub observed: u64,
+    pub suppressed: u64,
+    pub rejected: u64,
+    pub evicted: u64,
+    pub gaps: u64,
+}
+
 #[cfg(feature = "enabled")]
 mod imp {
     use std::{
-        collections::{HashMap, VecDeque},
-        fmt,
+        collections::{HashMap, VecDeque, hash_map::RandomState},
+        hash::BuildHasher,
         sync::{
-            Arc, Mutex,
-            atomic::{AtomicU64, Ordering},
+            Arc, Mutex, Weak,
+            atomic::{AtomicBool, Ordering},
         },
+        time::Duration,
     };
 
-    use tokio::sync::broadcast;
-    use tracing::{
-        Event, Level, Subscriber,
-        field::{Field, Visit},
+    use super::{
+        EventLevel, EventPage, EventQuery, EventRecord, EventStats, EventStoreConfig, PageStatus,
     };
-    use tracing_subscriber::{Layer, layer::Context};
-
     use crate::clock::{now_ms, unix_now_ms};
+    use tokio::sync::watch;
 
-    use super::{EVENT_TARGET, EventLevel, EventQuery, EventRecord, EventStoreConfig};
-
-    const MAX_TRACKED_NODE_RINGS: usize = 4096;
-    const GLOBAL_BUCKET_KEY: &str = "__global__";
+    const MAX_KEYS: usize = 4096;
+    const MAX_GROUPS: usize = 256;
+    const MAX_PAGE: usize = 200;
 
     #[derive(Debug, Default)]
-    struct NodeBucket {
-        ring: VecDeque<EventRecord>,
-        window_sec: u64,
-        emitted_in_sec: u32,
-        last_touch_ms: u64,
+    struct Log {
+        next: u64,
+        // Only live, registered instances have counters. Retained events
+        // carry their local number after the registration has been sealed.
+        instance_sequences: HashMap<String, u64>,
+        ring: VecDeque<(Arc<EventRecord>, usize)>,
+        bytes: usize,
+        stats: EventStats,
+        rate_second: u64,
+        rates: HashMap<String, u32>,
+        // A window never mutates its already published first record.
+        windows: VecDeque<(u64, EventRecord)>,
     }
 
     #[derive(Debug)]
-    struct EventStoreInner {
-        global_ring: VecDeque<EventRecord>,
-        node_buckets: HashMap<String, NodeBucket>,
-    }
-
-    #[derive(Debug)]
-    pub struct EventStore {
+    pub(crate) struct EventStore {
+        pub(crate) runtime_id: String,
         config: EventStoreConfig,
-        next_seq: AtomicU64,
-        inner: Mutex<EventStoreInner>,
-        broadcast_tx: broadcast::Sender<EventRecord>,
+        inner: Mutex<Log>,
+        changed: watch::Sender<u64>,
+        salt: RandomState,
     }
 
-    impl EventStore {
-        pub fn new(config: EventStoreConfig) -> Self {
-            let (broadcast_tx, _) = broadcast::channel(256);
-            Self {
-                config: EventStoreConfig {
-                    global_capacity: config.global_capacity.max(1),
-                    per_node_capacity: config.per_node_capacity.max(1),
-                    coalesce_window_ms: config.coalesce_window_ms,
-                    max_events_per_node_per_sec: config.max_events_per_node_per_sec.max(1),
-                },
-                next_seq: AtomicU64::new(1),
-                inner: Mutex::new(EventStoreInner {
-                    global_ring: VecDeque::with_capacity(config.global_capacity.min(512)),
-                    node_buckets: HashMap::new(),
-                }),
-                broadcast_tx,
+    #[derive(Clone, Debug, Default)]
+    pub struct EventSink {
+        store: Weak<EventStore>,
+        instance: Option<Arc<Instance>>,
+    }
+
+    #[derive(Debug)]
+    struct Instance {
+        id: String,
+        key: String,
+        open: AtomicBool,
+    }
+
+    impl EventSink {
+        pub fn enabled(&self) -> bool {
+            self.store.strong_count() > 0
+                && self
+                    .instance
+                    .as_ref()
+                    .is_none_or(|x| x.open.load(Ordering::Acquire))
+        }
+
+        // A terminal record bypasses the ordinary per-second rate limit. Seal
+        // under the journal lock, flushing this instance's summaries before it.
+        pub(crate) fn seal(
+            &self,
+            terminal: Option<(&'static str, &'static str, serde_json::Value)>,
+        ) {
+            let Some(instance) = &self.instance else {
+                return;
+            };
+            let Some(store) = self.store.upgrade() else {
+                return;
+            };
+            let Ok(mut log) = store.inner.lock() else {
+                return;
+            };
+            if !instance.open.swap(false, Ordering::AcqRel) {
+                return;
             }
-        }
-
-        pub fn total_emitted(&self) -> u64 {
-            self.next_seq.load(Ordering::Relaxed).saturating_sub(1)
-        }
-
-        pub fn recent_severity_counts(&self) -> (usize, usize) {
-            let Ok(guard) = self.inner.lock() else {
-                return (0, 0);
-            };
-            let mut warns = 0usize;
-            let mut errors = 0usize;
-            for rec in &guard.global_ring {
-                match rec.level {
-                    EventLevel::Warn => warns += 1,
-                    EventLevel::Error => errors += 1,
-                    EventLevel::Info => {}
+            let mut ready = Vec::new();
+            log.windows.retain_mut(|(_, summary)| {
+                if summary.instance_id.as_deref() != Some(instance.id.as_str()) {
+                    return true;
                 }
+                if summary.occurrences > 0 {
+                    ready.push(summary.clone());
+                }
+                false
+            });
+            for summary in ready {
+                store.commit(&mut log, summary);
             }
-            (warns, errors)
-        }
-
-        pub fn node_events(&self, node_key: &str) -> Vec<EventRecord> {
-            let Ok(guard) = self.inner.lock() else {
-                return Vec::new();
-            };
-            guard
-                .node_buckets
-                .get(node_key)
-                .map(|b| b.ring.iter().cloned().collect())
-                .unwrap_or_default()
-        }
-
-        /// Drain and remove a node's private ring when its `NodeGuard` closes and archives.
-        pub fn take_node_events(&self, node_key: &str) -> Vec<EventRecord> {
-            let Ok(mut guard) = self.inner.lock() else {
-                return Vec::new();
-            };
-            guard
-                .node_buckets
-                .remove(node_key)
-                .map(|b| b.ring.into_iter().collect())
-                .unwrap_or_default()
-        }
-
-        pub fn query(&self, q: &EventQuery) -> Vec<EventRecord> {
-            let Ok(guard) = self.inner.lock() else {
-                return Vec::new();
-            };
-            let limit = q.limit.unwrap_or(200).max(1);
-
-            let iter_matches = |rec: &&EventRecord| -> bool {
-                if let Some(since) = q.since_seq
-                    && rec.seq <= since
-                {
-                    return false;
-                }
-                if let Some(min_lvl) = q.min_level
-                    && rec.level < min_lvl
-                {
-                    return false;
-                }
-                if let Some(ref domain) = q.domain
-                    && &rec.domain != domain
-                {
-                    return false;
-                }
-                if let Some(ref kind) = q.kind
-                    && &rec.kind != kind
-                {
-                    return false;
-                }
-                if let Some(ref node) = q.node
-                    && rec.node.as_deref() != Some(node.as_str())
-                {
-                    return false;
-                }
-                if let Some(ref stream) = q.stream
-                    && rec.stream.as_deref() != Some(stream.as_str())
-                {
-                    return false;
-                }
-                true
-            };
-
-            if let Some(ref node_key) = q.node
-                && let Some(bucket) = guard.node_buckets.get(node_key)
+            if let Some((domain, kind, fields)) = terminal
+                && let Some(record) = self.record(&store, EventLevel::Info, domain, kind, fields)
             {
-                let matched: Vec<EventRecord> =
-                    bucket.ring.iter().filter(iter_matches).cloned().collect();
-                let skip = matched.len().saturating_sub(limit);
-                return matched.into_iter().skip(skip).collect();
-            }
-
-            let matched: Vec<EventRecord> = guard
-                .global_ring
-                .iter()
-                .filter(iter_matches)
-                .cloned()
-                .collect();
-            let skip = matched.len().saturating_sub(limit);
-            matched.into_iter().skip(skip).collect()
-        }
-
-        pub fn subscribe(&self) -> EventReceiver {
-            EventReceiver {
-                rx: self.broadcast_tx.subscribe(),
+                log.stats.observed += 1;
+                store.commit(&mut log, record);
+                log.instance_sequences.remove(&instance.id);
+                drop(log);
+                tracing::event!(target: super::EVENT_TARGET,tracing::Level::INFO,domain,kind);
+            } else {
+                log.instance_sequences.remove(&instance.id);
             }
         }
 
-        #[allow(clippy::too_many_arguments)]
-        pub fn ingest(
+        pub fn emit(
             &self,
             level: EventLevel,
-            domain: String,
-            kind: String,
-            node: Option<String>,
-            stream: Option<String>,
-            fields: serde_json::Map<String, serde_json::Value>,
-            mono_ms: u64,
-            unix_ms: u64,
+            domain: &'static str,
+            kind: &'static str,
+            fields: serde_json::Value,
         ) {
-            let Ok(mut guard) = self.inner.lock() else {
+            let Some(store) = self.store.upgrade() else {
                 return;
             };
-
-            // 1. Automatic burst coalescing for Warn/Error events within `coalesce_window_ms`
-            if level >= EventLevel::Warn
-                && self.config.coalesce_window_ms > 0
-                && Self::try_coalesce(
-                    &mut guard,
-                    level,
-                    &domain,
-                    &kind,
-                    node.as_deref(),
-                    &fields,
-                    unix_ms,
-                    self.config.coalesce_window_ms,
-                )
-                .is_some()
-            {
+            let Some(rec) = self.record(&store, level, domain, kind, fields) else {
+                return;
+            };
+            let Ok(mut log) = store.inner.lock() else {
+                return;
+            };
+            if !self.enabled() {
                 return;
             }
-
-            // 2. Per-node 1-second token-bucket rate limiter
-            let bucket_key = node.as_deref().unwrap_or(GLOBAL_BUCKET_KEY);
-            if guard.node_buckets.len() >= MAX_TRACKED_NODE_RINGS
-                && !guard.node_buckets.contains_key(bucket_key)
-            {
-                // Evict least-recently-touched non-global bucket as safety valve
-                if let Some(evict_key) = guard
-                    .node_buckets
-                    .iter()
-                    .filter(|(k, _)| k.as_str() != GLOBAL_BUCKET_KEY)
-                    .min_by_key(|(_, b)| b.last_touch_ms)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.node_buckets.remove(&evict_key);
-                }
-            }
-
-            let now_sec = mono_ms / 1000;
-            {
-                let bucket = guard.node_buckets.entry(bucket_key.to_owned()).or_default();
-                bucket.last_touch_ms = mono_ms;
-                if bucket.window_sec != now_sec {
-                    bucket.window_sec = now_sec;
-                    bucket.emitted_in_sec = 0;
-                }
-                if bucket.emitted_in_sec >= self.config.max_events_per_node_per_sec {
-                    return;
-                }
-                bucket.emitted_in_sec += 1;
-            }
-
-            // 3. Commit new EventRecord to global ring, node ring, and live subscribers
-            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-            let record = EventRecord {
-                seq,
-                timestamp_unix_ms: unix_ms,
-                last_seen_unix_ms: unix_ms,
-                level,
-                domain,
-                kind,
-                node: node.clone(),
-                stream,
-                occurrences: 1,
-                fields,
-            };
-
-            if guard.global_ring.len() >= self.config.global_capacity {
-                guard.global_ring.pop_front();
-            }
-            guard.global_ring.push_back(record.clone());
-
-            if let Some(ref node_key) = node
-                && let Some(bucket) = guard.node_buckets.get_mut(node_key)
-            {
-                if bucket.ring.len() >= self.config.per_node_capacity {
-                    bucket.ring.pop_front();
-                }
-                bucket.ring.push_back(record.clone());
-            }
-
-            let _ = self.broadcast_tx.send(record);
+            store.record(&mut log, rec, now_ms());
+            drop(log);
+            tracing::event!(target: super::EVENT_TARGET,tracing::Level::INFO,domain,kind,?level);
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn try_coalesce(
-            guard: &mut EventStoreInner,
+        fn record(
+            &self,
+            store: &EventStore,
             level: EventLevel,
-            domain: &str,
-            kind: &str,
-            node: Option<&str>,
-            fields: &serde_json::Map<String, serde_json::Value>,
-            unix_ms: u64,
-            coalesce_window_ms: u64,
-        ) -> Option<u64> {
-            let target_seq = guard.global_ring.iter_mut().rev().find_map(|rec| {
-                if unix_ms.saturating_sub(rec.last_seen_unix_ms) > coalesce_window_ms {
-                    return None;
-                }
-                if rec.level == level
-                    && rec.domain == domain
-                    && rec.kind == kind
-                    && rec.node.as_deref() == node
-                {
-                    rec.occurrences = rec.occurrences.saturating_add(1);
-                    rec.last_seen_unix_ms = unix_ms;
-                    rec.fields.clone_from(fields);
-                    Some(rec.seq)
+            domain: &'static str,
+            kind: &'static str,
+            fields: serde_json::Value,
+        ) -> Option<EventRecord> {
+            let serde_json::Value::Object(mut fields) = fields else {
+                return None;
+            };
+            let extract = |value: serde_json::Value| {
+                if let serde_json::Value::String(s) = value {
+                    Some(s)
                 } else {
                     None
                 }
-            })?;
-
-            if let Some(node_key) = node
-                && let Some(bucket) = guard.node_buckets.get_mut(node_key)
-                && let Some(node_rec) = bucket.ring.iter_mut().rev().find(|r| r.seq == target_seq)
-            {
-                node_rec.occurrences = node_rec.occurrences.saturating_add(1);
-                node_rec.last_seen_unix_ms = unix_ms;
-                node_rec.fields.clone_from(fields);
-            }
-
-            Some(target_seq)
+            };
+            let node = fields
+                .remove("node")
+                .and_then(extract)
+                .or_else(|| self.instance.as_ref().map(|x| x.key.clone()));
+            let stream = fields.remove("stream").and_then(extract);
+            let instance = self
+                .instance
+                .as_ref()
+                .filter(|x| Some(x.key.as_str()) == node.as_deref());
+            let unix = unix_now_ms();
+            Some(EventRecord {
+                runtime_id: store.runtime_id.clone(),
+                seq: 0,
+                instance_seq: 0,
+                timestamp_unix_ms: unix,
+                last_seen_unix_ms: unix,
+                level,
+                domain: domain.into(),
+                kind: kind.into(),
+                node,
+                stream,
+                instance_id: instance.map(|x| x.id.clone()),
+                occurrences: 1,
+                fields,
+            })
         }
     }
 
-    #[derive(Default)]
-    struct EventFieldVisitor {
-        domain: Option<String>,
-        kind: Option<String>,
-        node: Option<String>,
-        stream: Option<String>,
-        fields: serde_json::Map<String, serde_json::Value>,
-    }
+    impl EventStore {
+        pub(crate) fn new(config: EventStoreConfig) -> Self {
+            Self {
+                runtime_id: uuid::Uuid::new_v4().simple().to_string(),
+                config,
+                inner: Mutex::new(Log::default()),
+                changed: watch::channel(0).0,
+                salt: RandomState::new(),
+            }
+        }
 
-    impl EventFieldVisitor {
-        fn insert_reserved_or_field(&mut self, name: &str, val: String) {
-            match name {
-                "domain" => self.domain = Some(val),
-                "kind" => self.kind = Some(val),
-                "node" => self.node = Some(val),
-                "stream" => self.stream = Some(val),
-                other => {
-                    self.fields
-                        .insert(other.to_owned(), serde_json::Value::String(val));
+        pub(crate) fn sink(self: &Arc<Self>, instance: Option<(String, String)>) -> EventSink {
+            EventSink {
+                store: Arc::downgrade(self),
+                instance: instance.map(|(id, key)| {
+                    Arc::new(Instance {
+                        id,
+                        key,
+                        open: AtomicBool::new(true),
+                    })
+                }),
+            }
+        }
+
+        pub(crate) fn summary(&self) -> (u64, usize, usize, EventStats) {
+            let Ok(log) = self.inner.lock() else {
+                return Default::default();
+            };
+            let count = |level| log.ring.iter().filter(|(r, _)| r.level == level).count();
+            (
+                log.next,
+                count(EventLevel::Warn),
+                count(EventLevel::Error),
+                log.stats,
+            )
+        }
+
+        pub(crate) fn node_events(&self, instance: &str) -> Vec<EventRecord> {
+            let Ok(log) = self.inner.lock() else {
+                return Vec::new();
+            };
+            let records: Vec<_> = log
+                .ring
+                .iter()
+                .filter(|(r, _)| r.instance_id.as_deref() == Some(instance))
+                .map(|(r, _)| r.clone())
+                .collect();
+            drop(log);
+            records.into_iter().map(|r| r.as_ref().clone()).collect()
+        }
+
+        fn commit(&self, log: &mut Log, mut rec: EventRecord) {
+            rec.seq = log.next + 1;
+            let size = serde_json::to_vec(&rec).map_or(usize::MAX, |bytes| bytes.len());
+            if size > self.config.max_event_bytes
+                || size > self.config.byte_capacity
+                || self.config.global_capacity == 0
+            {
+                log.stats.rejected += 1;
+                return;
+            }
+            while log.ring.len() >= self.config.global_capacity
+                || log.bytes > self.config.byte_capacity - size
+            {
+                if let Some((_, bytes)) = log.ring.pop_front() {
+                    log.bytes -= bytes;
+                    log.stats.evicted += 1;
+                }
+            }
+            log.bytes += size;
+            log.next = rec.seq;
+            if let Some(id) = &rec.instance_id {
+                let seq = log.instance_sequences.entry(id.clone()).or_default();
+                *seq += 1;
+                rec.instance_seq = *seq;
+            }
+            log.ring.push_back((Arc::new(rec), size));
+            self.changed.send_replace(log.next);
+        }
+
+        fn flush_due(&self, log: &mut Log, now: u64) {
+            while log
+                .windows
+                .front()
+                .is_some_and(|(deadline, _)| *deadline <= now)
+            {
+                if let Some((_, summary)) = log.windows.pop_front()
+                    && summary.occurrences > 0
+                {
+                    self.commit(log, summary);
                 }
             }
         }
-    }
 
-    impl Visit for EventFieldVisitor {
-        fn record_str(&mut self, field: &Field, value: &str) {
-            self.insert_reserved_or_field(field.name(), value.to_owned());
-        }
-
-        fn record_bool(&mut self, field: &Field, value: bool) {
-            self.fields
-                .insert(field.name().to_owned(), serde_json::Value::Bool(value));
-        }
-
-        fn record_i64(&mut self, field: &Field, value: i64) {
-            self.fields.insert(
-                field.name().to_owned(),
-                serde_json::Value::Number(value.into()),
-            );
-        }
-
-        fn record_u64(&mut self, field: &Field, value: u64) {
-            self.fields.insert(
-                field.name().to_owned(),
-                serde_json::Value::Number(value.into()),
-            );
-        }
-
-        fn record_f64(&mut self, field: &Field, value: f64) {
-            if let Some(num) = serde_json::Number::from_f64(value) {
-                self.fields
-                    .insert(field.name().to_owned(), serde_json::Value::Number(num));
+        pub(crate) fn tick(&self) {
+            if let Ok(mut log) = self.inner.lock() {
+                self.flush_due(&mut log, now_ms());
             }
         }
 
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-            self.insert_reserved_or_field(field.name(), format!("{value:?}"));
-        }
-    }
-
-    /// `tracing_subscriber::Layer` capturing structured `obs_event!` records.
-    #[derive(Debug, Clone)]
-    pub struct EventRingLayer {
-        store: Arc<EventStore>,
-    }
-
-    impl EventRingLayer {
-        pub(crate) fn new(store: Arc<EventStore>) -> Self {
-            Self { store }
-        }
-    }
-
-    impl<S: Subscriber> Layer<S> for EventRingLayer {
-        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-            let meta = event.metadata();
-            if meta.target() != EVENT_TARGET {
+        fn record(&self, log: &mut Log, rec: EventRecord, now: u64) {
+            self.flush_due(log, now);
+            log.stats.observed += 1;
+            let can_group = rec.level != EventLevel::Info
+                && self.config.coalesce_window_ms > 0
+                && (rec.instance_id.is_some() || rec.stream.is_some());
+            if can_group
+                && let Some((_, pending)) = log.windows.iter_mut().find(|(_, p)| {
+                    p.level == rec.level
+                        && p.domain == rec.domain
+                        && p.kind == rec.kind
+                        && p.node == rec.node
+                        && p.instance_id == rec.instance_id
+                        && p.stream == rec.stream
+                        && p.fields == rec.fields
+                })
+            {
+                pending.occurrences += 1;
+                pending.last_seen_unix_ms = rec.timestamp_unix_ms;
+                log.stats.suppressed += 1;
                 return;
             }
-            let level = match *meta.level() {
-                Level::ERROR => EventLevel::Error,
-                Level::WARN => EventLevel::Warn,
-                _ => EventLevel::Info,
+            if log.rate_second != now / 1000 {
+                log.rate_second = now / 1000;
+                log.rates.clear();
+            }
+            let key = rec
+                .instance_id
+                .as_ref()
+                .or(rec.node.as_ref())
+                .or(rec.stream.as_ref())
+                .map(String::as_str)
+                .unwrap_or_default();
+            if key.len() > 512 || (log.rates.len() >= MAX_KEYS && !log.rates.contains_key(key)) {
+                log.stats.rejected += 1;
+                return;
+            }
+            let count = log.rates.entry(key.to_owned()).or_default();
+            if *count >= self.config.max_events_per_node_per_sec {
+                log.stats.rejected += 1;
+                return;
+            }
+            *count += 1;
+            let seq = log.next;
+            self.commit(log, rec);
+            if can_group
+                && log.next != seq
+                && log.windows.len() == MAX_GROUPS
+                && let Some(index) = log.windows.iter().position(|(_, r)| r.occurrences == 0)
+            {
+                // A one-off diagnostic must not displace an accumulated summary.
+                log.windows.remove(index);
+            }
+            if can_group
+                && log.next != seq
+                && log.windows.len() < MAX_GROUPS
+                && let Some((r, _)) = log.ring.back()
+            {
+                let mut summary = r.as_ref().clone();
+                summary.occurrences = 0;
+                log.windows
+                    .push_back((now.saturating_add(self.config.coalesce_window_ms), summary));
+            }
+        }
+
+        pub(crate) fn read(&self, q: &EventQuery) -> EventPage {
+            let scope = self.salt.hash_one((
+                &q.domain,
+                &q.kind,
+                &q.node,
+                &q.instance_id,
+                &q.stream,
+                q.min_level.map(|l| l as u8),
+                q.access_scope,
+            ));
+            let prefix = format!("{}.{scope:016x}.", self.runtime_id);
+            let Ok(mut log) = self.inner.lock() else {
+                return EventPage::default();
             };
+            self.flush_due(&mut log, now_ms());
+            let mut status = PageStatus::Ok;
+            // Only the bounded ring and its immediate predecessor are valid
+            // resume positions. Expose a scoped opaque ID, never the offset.
+            let token = |position: u64| self.salt.hash_one((scope, position));
+            let after = q.cursor.as_deref().and_then(|cursor| {
+                let Some(id) = cursor
+                    .strip_prefix(&prefix)
+                    .filter(|s| s.len() == 16)
+                    .and_then(|s| u64::from_str_radix(s, 16).ok())
+                else {
+                    status = PageStatus::Reset;
+                    return None;
+                };
+                let start = log.next - log.ring.len() as u64;
+                let position = (start..=log.next).rev().find(|&n| token(n) == id);
+                if position.is_none() {
+                    log.stats.gaps += 1;
+                    status = PageStatus::Gap;
+                }
+                position
+            });
+            let matches = |r: &EventRecord| {
+                q.min_level.is_none_or(|v| r.level >= v)
+                    && q.domain.as_ref().is_none_or(|v| v == &r.domain)
+                    && q.kind.as_ref().is_none_or(|v| v == &r.kind)
+                    && q.node.as_ref().is_none_or(|v| Some(v) == r.node.as_ref())
+                    && q.stream
+                        .as_ref()
+                        .is_none_or(|v| Some(v) == r.stream.as_ref())
+                    && q.instance_id
+                        .as_ref()
+                        .is_none_or(|v| Some(v) == r.instance_id.as_ref())
+            };
+            let limit = q.limit.unwrap_or(MAX_PAGE).clamp(1, MAX_PAGE);
+            let mut records = Vec::new();
+            let mut scanned = log.next;
+            if status == PageStatus::Ok
+                && let Some(after) = after
+            {
+                for (rec, _) in &log.ring {
+                    if rec.seq <= after || !matches(rec) {
+                        continue;
+                    }
+                    if records.len() == limit {
+                        scanned = rec.seq - 1;
+                        break;
+                    }
+                    records.push(rec.clone());
+                }
+            } else {
+                // A gap or reset carries an explicit replacement tail in the same batch.
+                records.extend(
+                    log.ring
+                        .iter()
+                        .rev()
+                        .filter(|(r, _)| matches(r))
+                        .take(limit)
+                        .map(|(r, _)| r.clone()),
+                );
+                records.reverse();
+            }
+            let has_more = scanned < log.next;
+            drop(log);
+            EventPage {
+                status,
+                events: records
+                    .into_iter()
+                    .map(|r| {
+                        let mut record = r.as_ref().clone();
+                        if q.instance_id.is_some() {
+                            record.seq = record.instance_seq;
+                        }
+                        record
+                    })
+                    .collect(),
+                cursor: format!("{prefix}{:016x}", token(scanned)),
+                has_more,
+            }
+        }
 
-            let mut visitor = EventFieldVisitor::default();
-            event.record(&mut visitor);
-
-            let domain = visitor.domain.unwrap_or_else(|| "general".to_owned());
-            let kind = visitor.kind.unwrap_or_else(|| meta.name().to_owned());
-
-            self.store.ingest(
-                level,
-                domain,
-                kind,
-                visitor.node,
-                visitor.stream,
-                visitor.fields,
-                now_ms(),
-                unix_now_ms(),
-            );
+        pub(crate) fn subscribe(self: &Arc<Self>, query: EventQuery) -> EventReceiver {
+            EventReceiver {
+                store: self.clone(),
+                changed: self.changed.subscribe(),
+                query,
+                initial: true,
+            }
         }
     }
 
-    /// Async subscription handle for streaming real-time [`EventRecord`]s (e.g., over SSE).
     pub struct EventReceiver {
-        rx: broadcast::Receiver<EventRecord>,
+        store: Arc<EventStore>,
+        changed: watch::Receiver<u64>,
+        query: EventQuery,
+        initial: bool,
     }
 
     impl EventReceiver {
-        pub async fn recv(&mut self) -> Option<EventRecord> {
+        pub async fn recv(&mut self) -> Option<EventPage> {
             loop {
-                match self.rx.recv().await {
-                    Ok(rec) => return Some(rec),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+                self.changed.borrow_and_update();
+                let page = self.store.read(&self.query);
+                self.query.cursor = Some(page.cursor.clone());
+                if self.initial || page.status != PageStatus::Ok || !page.events.is_empty() {
+                    self.initial = false;
+                    return Some(page);
                 }
+                // Advance the private scan position on unrelated writes. Only
+                // arm a timer when a real aggregation window needs flushing.
+                let due = self
+                    .store
+                    .inner
+                    .lock()
+                    .ok()?
+                    .windows
+                    .front()
+                    .map(|(at, _)| *at);
+                let changed = if let Some(due) = due {
+                    let wait = Duration::from_millis(due.saturating_sub(now_ms()));
+                    match tokio::time::timeout(wait, self.changed.changed()).await {
+                        Ok(result) => result,
+                        Err(_) => continue,
+                    }
+                } else {
+                    self.changed.changed().await
+                };
+                changed.ok()?;
             }
         }
     }
 }
 
-// ============================================================================
-// Disabled ZST implementation
-// ============================================================================
 #[cfg(not(feature = "enabled"))]
 mod imp {
-    use super::EventRecord;
-
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct EventRingLayer;
-
-    #[derive(Debug, Default)]
+    use super::{EventLevel, EventPage};
+    #[derive(Debug, Clone, Default)]
+    pub struct EventSink;
+    impl EventSink {
+        pub const fn enabled(&self) -> bool {
+            false
+        }
+        pub fn emit(&self, _: EventLevel, _: &'static str, _: &'static str, _: serde_json::Value) {}
+    }
     pub struct EventReceiver;
-
     impl EventReceiver {
-        pub async fn recv(&mut self) -> Option<EventRecord> {
+        pub async fn recv(&mut self) -> Option<EventPage> {
             None
         }
     }
 }
-
 #[cfg(feature = "enabled")]
 pub(crate) use imp::EventStore;
-pub use imp::{EventReceiver, EventRingLayer};
+pub use imp::{EventReceiver, EventSink};

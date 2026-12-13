@@ -186,8 +186,8 @@ pub fn ingest_rtsp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
 
         match msg {
             RtspMessage::Request(req) => {
-                let summary = format!("RTSP {} {}", req.method(), req.uri());
-                let body_opt = req.body().cloned();
+                let summary = format!("RTSP {} {}", req.method(), req.target());
+                let body_opt = req.body_text().ok().flatten();
                 push_rtsp_text_event(
                     &mut draft,
                     track_id,
@@ -199,12 +199,12 @@ pub fn ingest_rtsp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                     range,
                     InspectTarget::RtspRequest,
                     bytes,
-                    body_opt.as_deref(),
+                    body_opt,
                 );
             }
             RtspMessage::Response(res) => {
                 let summary = format!("RTSP {}", res.status());
-                let body_opt = res.body().clone();
+                let body_opt = res.body_text().ok().flatten();
                 push_rtsp_text_event(
                     &mut draft,
                     track_id,
@@ -216,7 +216,7 @@ pub fn ingest_rtsp(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
                     range,
                     InspectTarget::RtspResponse,
                     bytes,
-                    body_opt.as_deref(),
+                    body_opt,
                 );
             }
             RtspMessage::Interleaved(interleaved) => {

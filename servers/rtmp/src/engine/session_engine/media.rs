@@ -26,10 +26,6 @@ impl RtmpSessionEngine {
             return Ok(false);
         };
 
-        if let MediaFrame::VideoConfig { config, .. } = frame {
-            self.egress_nalu_length = config.nalu_length_size();
-        }
-
         match frame {
             MediaFrame::Video { .. } if play.paused || !play.receive_video => {
                 return Ok(false);
@@ -40,7 +36,19 @@ impl RtmpSessionEngine {
             _ => {}
         }
 
-        let tag = flv_adapter::media_frame_to_flv_tag(frame, self.egress_nalu_length.unwrap_or(4))?;
+        const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+        // Bound a single item including FLV header and worst-case RTMP continuation headers.
+        let bytes = frame.payload_bytes_len().saturating_add(1024);
+        let chunks = bytes.div_ceil((self.flow_control.out_chunk_size as usize).max(1));
+        let required = bytes.saturating_add(chunks.saturating_mul(18));
+        if required > MAX_OUTPUT.saturating_sub(self.pending_outbound_len()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "RTMP output budget exceeded",
+            )
+            .into());
+        }
+        let tag = self.flv_mux.mux(frame, true)?;
         self.write_flv_tag(tag)?;
         self.flush_writer_to_out_buf(now);
         Ok(true)

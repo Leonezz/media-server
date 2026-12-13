@@ -60,7 +60,9 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     fn make_pkt(seq: u16) -> RtpTrivialPacket {
-        let hdr = RtpHeaderBuilder::new().sequence_number(seq).build();
+        let hdr = RtpHeaderBuilder::new(Default::default())
+            .sequence_number(seq)
+            .build();
         RtpTrivialPacket::new(hdr, Bytes::from_static(&[1, 2, 3]))
     }
 

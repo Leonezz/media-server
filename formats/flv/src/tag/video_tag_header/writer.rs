@@ -46,8 +46,8 @@ impl WireEncode for LegacyVideoTagHeader {
         {
             let avc_packet_type_u8: u8 = self.avc_packet_type.expect("this cannot be none").into();
             writer.write_u8(avc_packet_type_u8);
-            let composition_time_u32 = self.composition_time.expect("this cannot be none");
-            writer.write_u24_be(composition_time_u32)?;
+            let composition_time = self.composition_time.expect("this cannot be none");
+            writer.write_i24_be(composition_time)?;
         }
 
         Ok(())

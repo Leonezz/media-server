@@ -9,7 +9,7 @@ use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use media_core::MediaFrame;
 use rtp_formats::{
     codec::{
-        av1::{RtpAv1Fmtp, RtpAv1Packetizer, RtpAv1Sequencer},
+        av1::{RtpAv1Packetizer, RtpAv1Sequencer},
         h264::{
             packet::{packetizer::RtpH264PacketPacketizer, sequencer::RtpH264Sequencer},
             paramters::rfc6184::RtpH264Fmtp,
@@ -22,15 +22,15 @@ use rtp_formats::{
             parameters::rfc3640::RtpMpeg4Fmtp,
         },
         opus::{RtpOpusFmtp, RtpOpusPacketizer, RtpOpusSequencer},
-        vp8::{RtpVp8Fmtp, RtpVp8Packetizer, RtpVp8Sequencer},
-        vp9::{RtpVp9Fmtp, RtpVp9Packetizer, RtpVp9Sequencer},
+        vp8::{RtpVp8Packetizer, RtpVp8Sequencer},
+        vp9::{RtpVp9Packetizer, RtpVp9Sequencer},
     },
     packet::{
         RtpTrivialPacket,
         packetizer::RtpTrivialPacketPacketizer,
-        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog},
     },
-    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec, rtp_payload_type::get_rtp_clockrate},
+    payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec},
 };
 use sdp_formats::{
     attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
@@ -42,63 +42,33 @@ use crate::{
     extract_inband_video_config, frame_from_rtp, media_frame_to_rtp_packetizer_item,
 };
 
-#[derive(Debug, Clone, Copy)]
-struct IngestGapWatchdog {
-    max_wait: Duration,
-    watching: Option<(u16, Instant)>,
-}
-
-impl IngestGapWatchdog {
-    fn new(max_wait: Duration) -> Self {
-        Self {
-            max_wait,
-            watching: None,
-        }
-    }
-
-    #[inline]
-    fn poll_timeout(&self) -> Option<Instant> {
-        self.watching.map(|(_, since)| since + self.max_wait)
-    }
-
-    fn observe_and_poll(
-        &mut self,
-        now: Instant,
-        sequencer: &mut RtpTrivialSequencer,
-    ) -> Vec<RtpTrivialPacket> {
-        let mut out = Vec::new();
-        loop {
-            match sequencer.pending_gap() {
-                None => {
-                    self.watching = None;
-                    break;
-                }
-                Some(gap_seq) => match self.watching {
-                    Some((watched_seq, since)) if watched_seq == gap_seq => {
-                        if now.saturating_duration_since(since) >= self.max_wait {
-                            out.extend(sequencer.skip_next_gap());
-                            self.watching = sequencer.pending_gap().map(|next| (next, now));
-                        } else {
-                            break;
-                        }
-                    }
-                    _ => {
-                        self.watching = Some((gap_seq, now));
-                        break;
-                    }
-                },
-            }
-        }
-        out
-    }
+#[derive(Debug)]
+pub struct RtpIngestFrame {
+    pub frame: MediaFrame,
+    /// None only for out-of-band SDP configuration.
+    pub rtp_timestamp: Option<u32>,
 }
 
 #[derive(Debug, Default)]
 pub struct RtpIngestOutput {
-    pub frames: Vec<MediaFrame>,
-    /// Per-frame 32-bit RTP timestamp matching `frames` 1:1 (`None` for out-of-band SDP `fmtp` config frames).
-    pub frame_rtp_timestamps: Vec<Option<u32>>,
+    pub frames: Vec<RtpIngestFrame>,
+    /// Recoverable per-packet failures, alongside other completed access units.
+    pub rejected_packets: Vec<(u16, rtp_formats::errors::RtpError)>,
     pub inband_config_updated: bool,
+}
+
+impl RtpIngestOutput {
+    pub fn into_media_frames(self) -> Vec<MediaFrame> {
+        self.frames.into_iter().map(|item| item.frame).collect()
+    }
+}
+
+struct IngestSourceConfig {
+    media_type: SDPMediaType,
+    rtpmap: RtpMap,
+    fmtp: Option<FormatParameters>,
+    reorder_capacity: usize,
+    max_gap_wait: Duration,
 }
 
 /// Pure Sans-I/O RTP -> `MediaFrame` track depacketization engine supporting all 7 codecs
@@ -106,12 +76,16 @@ pub struct RtpIngestOutput {
 /// monotonic gap-skipping watchdog, out-of-band SDP `fmtp` sequence header emission, and
 /// deduplicated in-band `VideoConfig` extraction.
 pub struct RtpIngestTrackEngine {
+    source_config: Box<IngestSourceConfig>,
+    ssrc: Option<u32>,
+    retired_source: Option<(u32, Instant)>,
+    latest_pts_ns: u64,
     pkt_sequencer: RtpTrivialSequencer,
-    gap_watchdog: IngestGapWatchdog,
+    gap_watchdog: SequencerGapWatchdog,
     depacketizer: Box<dyn RtpBufferedSequencer + Send>,
     clock_rate: u64,
     layer_id: Option<String>,
-    first_rtp_timestamp: Option<u32>,
+    clock: Option<crate::RtpMediaClock>,
     timestamp_offset_ns: u64,
     pending_initial_config: Option<MediaFrame>,
     aac_channels: ChannelLayout,
@@ -127,14 +101,10 @@ impl RtpIngestTrackEngine {
         reorder_capacity: usize,
         max_gap_wait: Duration,
     ) -> RtpAdapterResult<Self> {
-        let clock_rate = if rtpmap.clock_rate > 0 {
-            rtpmap.clock_rate
-        } else {
-            get_rtp_clockrate(&rtpmap.encoding_name).unwrap_or(90_000)
-        };
-
+        crate::sdp::RtpTrackSpec::validate(Some(&media_type), rtpmap, fmtp)?;
+        let clock_rate = rtpmap.clock_rate;
         let (depacketizer, pending_initial_config) =
-            Self::build_depacketizer_and_initial_config(media_type, rtpmap, fmtp)?;
+            Self::build_depacketizer_and_initial_config(media_type.clone(), rtpmap, fmtp)?;
 
         let aac_channels = match &pending_initial_config {
             Some(MediaFrame::AudioConfig { audio_format, .. }) => audio_format.channels,
@@ -150,12 +120,22 @@ impl RtpIngestTrackEngine {
         };
 
         Ok(Self {
+            source_config: Box::new(IngestSourceConfig {
+                media_type,
+                rtpmap: rtpmap.clone(),
+                fmtp: fmtp.cloned(),
+                reorder_capacity,
+                max_gap_wait,
+            }),
+            ssrc: None,
+            retired_source: None,
+            latest_pts_ns: 0,
             pkt_sequencer: RtpTrivialSequencer::new_realtime(reorder_capacity.max(16)),
-            gap_watchdog: IngestGapWatchdog::new(max_gap_wait),
+            gap_watchdog: SequencerGapWatchdog::new(max_gap_wait),
             depacketizer,
             clock_rate,
             layer_id: None,
-            first_rtp_timestamp: None,
+            clock: None,
             timestamp_offset_ns: 0,
             pending_initial_config,
             aac_channels,
@@ -182,11 +162,6 @@ impl RtpIngestTrackEngine {
     }
 
     #[inline]
-    pub fn first_rtp_timestamp(&self) -> Option<u32> {
-        self.first_rtp_timestamp
-    }
-
-    #[inline]
     pub fn last_dimensions(&self) -> Option<(u32, u32)> {
         self.last_dimensions
     }
@@ -194,7 +169,7 @@ impl RtpIngestTrackEngine {
     /// Return the next monotonic deadline when a head-of-line sequence gap should be skipped.
     #[inline]
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.gap_watchdog.poll_timeout()
+        self.gap_watchdog.next_timeout()
     }
 
     /// Push a newly received (or RTX-recovered) RTP packet into the reorder buffer + depacketizer.
@@ -203,7 +178,35 @@ impl RtpIngestTrackEngine {
         now: Instant,
         packet: RtpTrivialPacket,
     ) -> RtpAdapterResult<RtpIngestOutput> {
-        let _ = self.pkt_sequencer.enqueue(packet);
+        let ssrc = packet.header.ssrc;
+        if let Some(previous) = self.ssrc
+            && previous != ssrc
+        {
+            // Late packets from the old source cannot switch the reorder window
+            // back while an outstanding gap could still be repaired.
+            if self
+                .retired_source
+                .is_some_and(|(id, until)| id == ssrc && now < until)
+            {
+                return Ok(RtpIngestOutput::default());
+            }
+            let cfg = &self.source_config;
+            let mut next = Self::from_sdp(
+                cfg.media_type.clone(),
+                &cfg.rtpmap,
+                cfg.fmtp.as_ref(),
+                cfg.reorder_capacity,
+                cfg.max_gap_wait,
+            )?
+            .with_layer_id(self.layer_id.clone());
+            next.retired_source = now
+                .checked_add(cfg.max_gap_wait)
+                .map(|until| (previous, until));
+            next.timestamp_offset_ns = self.latest_pts_ns.max(self.timestamp_offset_ns);
+            *self = next;
+        }
+        self.ssrc = Some(ssrc);
+        self.pkt_sequencer.enqueue(packet)?;
         let mut ordered = self.pkt_sequencer.try_dump();
         ordered.extend(
             self.gap_watchdog
@@ -224,11 +227,19 @@ impl RtpIngestTrackEngine {
     }
 
     /// Skip sequence numbers permanently abandoned by NACK loss detection.
-    pub fn mark_abandoned(&mut self, abandoned_seqs: &[u16]) -> RtpAdapterResult<RtpIngestOutput> {
+    pub fn mark_abandoned(
+        &mut self,
+        now: Instant,
+        abandoned_seqs: &[u16],
+    ) -> RtpAdapterResult<RtpIngestOutput> {
         if abandoned_seqs.is_empty() {
             return Ok(RtpIngestOutput::default());
         }
-        let ordered = self.pkt_sequencer.mark_abandoned(abandoned_seqs);
+        let mut ordered = self.pkt_sequencer.mark_abandoned(abandoned_seqs);
+        ordered.extend(
+            self.gap_watchdog
+                .observe_and_poll(now, &mut self.pkt_sequencer),
+        );
         if ordered.is_empty() {
             return Ok(RtpIngestOutput::default());
         }
@@ -238,9 +249,10 @@ impl RtpIngestTrackEngine {
     fn feed_ordered_packets(&mut self, packets: Vec<RtpTrivialPacket>) -> RtpIngestOutput {
         let mut out = RtpIngestOutput::default();
         for pkt in packets {
-            if let Err(err) = self.depacketizer.enqueue(pkt) {
-                tracing::debug!("rtp depacketizer rejected packet: {}", err);
-                continue;
+            let sequence = pkt.header.sequence_number;
+            if let Err(error) = self.depacketizer.enqueue(pkt) {
+                tracing::debug!(sequence, %error, "rtp depacketizer rejected packet");
+                out.rejected_packets.push((sequence, error));
             }
         }
 
@@ -249,17 +261,30 @@ impl RtpIngestTrackEngine {
             return out;
         }
 
-        if self.first_rtp_timestamp.is_none() {
-            self.first_rtp_timestamp = Some(ready_items[0].get_presentation_timestamp_ms());
+        if self.clock.is_none() {
+            self.clock = Some(crate::RtpMediaClock::new(
+                ready_items[0].rtp_timestamp(),
+                self.timestamp_offset_ns,
+            ));
             if let Some(initial_cfg) = self.pending_initial_config.take() {
-                out.frames.push(initial_cfg);
-                out.frame_rtp_timestamps.push(None);
+                out.frames.push(RtpIngestFrame {
+                    frame: initial_cfg,
+                    rtp_timestamp: None,
+                });
             }
         }
-        let ts_base = self.first_rtp_timestamp.unwrap_or(0);
+        let clock = self
+            .clock
+            .as_mut()
+            .expect("clock initialized by the first access unit");
 
         for item in ready_items {
-            let item_rtp_ts = item.get_presentation_timestamp_ms();
+            let item_rtp_ts = item.rtp_timestamp();
+            let Some(pts_ns) = clock.presentation_ns(item_rtp_ts, self.clock_rate) else {
+                tracing::debug!(item_rtp_ts, "RTP presentation time outside media timeline");
+                continue;
+            };
+            self.latest_pts_ns = self.latest_pts_ns.max(pts_ns);
             if let Some((sig, config_frame)) = extract_inband_video_config(&item) {
                 if let MediaFrame::VideoConfig { ref config, .. } = config_frame
                     && let Some(dims) = config.dimensions()
@@ -273,26 +298,19 @@ impl RtpIngestTrackEngine {
                 if changed {
                     self.last_inband_config_sig = Some(sig);
                     out.inband_config_updated = true;
-                    out.frames
-                        .push(config_frame.with_video_layer(self.layer_id.clone()));
-                    out.frame_rtp_timestamps.push(Some(item_rtp_ts));
+                    out.frames.push(RtpIngestFrame {
+                        frame: config_frame.with_video_layer(self.layer_id.clone()),
+                        rtp_timestamp: Some(item_rtp_ts),
+                    });
                 }
             }
 
-            let mut frame = frame_from_rtp(item, ts_base, self.clock_rate, self.aac_channels)
+            let frame = frame_from_rtp(item, pts_ns, self.clock_rate, self.aac_channels)
                 .with_video_layer(self.layer_id.clone());
-            if self.timestamp_offset_ns > 0 {
-                let shifted_pts = frame
-                    .get_presentation_timestamp_ns()
-                    .saturating_add(self.timestamp_offset_ns);
-                let shifted_dts = frame
-                    .get_decode_timestamp_ns()
-                    .saturating_add(self.timestamp_offset_ns);
-                frame.set_presentation_timestamp_ns(shifted_pts);
-                frame.set_decode_timestamp_ns(shifted_dts);
-            }
-            out.frames.push(frame);
-            out.frame_rtp_timestamps.push(Some(item_rtp_ts));
+            out.frames.push(RtpIngestFrame {
+                frame,
+                rtp_timestamp: Some(item_rtp_ts),
+            });
         }
 
         out
@@ -370,9 +388,6 @@ impl RtpIngestTrackEngine {
                         media_type
                     )));
                 }
-                if let Some(f) = fmtp {
-                    let _parsed: RtpVp8Fmtp = f.params.parse()?;
-                }
                 Ok((Box::new(RtpVp8Sequencer::new_passthru()), None))
             }
             RtpCodec::Video(RtpVideoCodec::Vp9) => {
@@ -382,9 +397,6 @@ impl RtpIngestTrackEngine {
                         media_type
                     )));
                 }
-                if let Some(f) = fmtp {
-                    let _parsed: RtpVp9Fmtp = f.params.parse()?;
-                }
                 Ok((Box::new(RtpVp9Sequencer::new_passthru()), None))
             }
             RtpCodec::Video(RtpVideoCodec::Av1) => {
@@ -393,9 +405,6 @@ impl RtpIngestTrackEngine {
                         "got AV1 encoding on non-video media: {}",
                         media_type
                     )));
-                }
-                if let Some(f) = fmtp {
-                    let _parsed: RtpAv1Fmtp = f.params.parse()?;
                 }
                 Ok((Box::new(RtpAv1Sequencer::new_passthru()), None))
             }
@@ -407,9 +416,12 @@ impl RtpIngestTrackEngine {
                     )));
                 }
                 let (params, initial_cfg) = if let Some(f) = fmtp {
-                    let params: RtpMpeg4Fmtp = f.params.parse()?;
+                    let mut params: RtpMpeg4Fmtp = f.params.parse()?;
                     let cfg = if !params.config.is_empty() {
                         let asc = AudioSpecificConfig::try_from(&params)?;
+                        if let codec_aac::mpeg4_configuration::audio_specific_config::SpecificConfig::Ga(ga)=&asc.specific_config {
+                            params.constant_duration.get_or_insert(if ga.frame_length_flag {960} else {1024});
+                        }
                         let audio_format = AudioFormat::try_from(&asc)?;
                         Some(MediaFrame::AudioConfig {
                             timestamp_nano: 0,
@@ -462,13 +474,30 @@ impl RtpIngestTrackEngine {
     }
 }
 
+/// Maximum payload bytes for a single RTP sample, or retained bytes for its configuration.
+pub const MAX_SAMPLE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SAMPLE_PACKETS: usize = 8192;
+
+struct PendingSample {
+    packets: std::vec::IntoIter<RtpTrivialPacket>,
+    video: bool,
+    switch: Option<Option<String>>,
+    offset: u32,
+}
+
 /// Pure Sans-I/O `MediaFrame` -> RTP packetization engine supporting all 7 codecs
 /// (`H.264`, `HEVC`, `VP8`, `VP9`, `AV1`, `mpeg4-generic` AAC, `Opus`).
 pub struct RtpEgressTrackEngine {
-    packetizer: Box<dyn RtpTrivialPacketPacketizer + Send>,
+    packetizer: Box<dyn RtpTrivialPacketPacketizer + Send + Sync>,
     ssrc: u32,
     payload_type: u8,
     clock_rate: u64,
+    active_layer: Option<String>,
+    last_video_timestamp: Option<u32>,
+    layer_offset: u32,
+    mtu: usize,
+    next_sequence: u16,
+    pending: Option<Box<PendingSample>>,
 }
 
 impl RtpEgressTrackEngine {
@@ -478,19 +507,14 @@ impl RtpEgressTrackEngine {
         fmtp: Option<&FormatParameters>,
         mtu: usize,
     ) -> RtpAdapterResult<Self> {
-        let mtu = mtu.max(256);
-        let payload_type = rtpmap.payload_type;
-        let clock_rate = if rtpmap.clock_rate > 0 {
-            rtpmap.clock_rate
-        } else {
-            get_rtp_clockrate(&rtpmap.encoding_name).unwrap_or(90_000)
-        };
-
-        let codec = rtpmap
-            .encoding_name
-            .parse::<RtpCodec>()
-            .map_err(|_| RtpAdapterError::UnsupportedEncoding(rtpmap.encoding_name.clone()))?;
-        let packetizer: Box<dyn RtpTrivialPacketPacketizer + Send> = match codec {
+        if mtu < 16 {
+            return Err(rtp_formats::errors::RtpError::MTUTooSmall(mtu).into());
+        }
+        let mtu = mtu & !3; // generated RTP packets are word-aligned
+        let payload_type = rtp_formats::header::PayloadType::try_from(rtpmap.payload_type)?;
+        let clock_rate = rtpmap.clock_rate;
+        let codec = crate::sdp::RtpTrackSpec::validate(None, rtpmap, fmtp)?;
+        let packetizer: Box<dyn RtpTrivialPacketPacketizer + Send + Sync> = match codec {
             RtpCodec::Video(RtpVideoCodec::H264) => {
                 let mode = match fmtp {
                     Some(f) => RtpH264Fmtp::try_from(f)?
@@ -500,32 +524,20 @@ impl RtpEgressTrackEngine {
                 };
                 let mut p = RtpH264PacketPacketizer::new(mtu, mode, ssrc);
                 let mut hdr = p.rtp_header().clone();
-                hdr.payload_type = payload_type;
+                hdr.set_payload_type(payload_type);
                 p.set_rtp_header(hdr);
                 Box::new(p)
             }
             RtpCodec::Video(RtpVideoCodec::H265) => {
-                if let Some(f) = fmtp {
-                    let _parsed: RtpHevcFmtp = f.params.parse()?;
-                }
                 Box::new(RtpHevcPacketizer::new(mtu, ssrc, payload_type))
             }
             RtpCodec::Video(RtpVideoCodec::Vp8) => {
-                if let Some(f) = fmtp {
-                    let _parsed: RtpVp8Fmtp = f.params.parse()?;
-                }
                 Box::new(RtpVp8Packetizer::new(mtu, ssrc, payload_type))
             }
             RtpCodec::Video(RtpVideoCodec::Vp9) => {
-                if let Some(f) = fmtp {
-                    let _parsed: RtpVp9Fmtp = f.params.parse()?;
-                }
                 Box::new(RtpVp9Packetizer::new(mtu, ssrc, payload_type))
             }
             RtpCodec::Video(RtpVideoCodec::Av1) => {
-                if let Some(f) = fmtp {
-                    let _parsed: RtpAv1Fmtp = f.params.parse()?;
-                }
                 Box::new(RtpAv1Packetizer::new(mtu, ssrc, payload_type))
             }
             RtpCodec::Audio(RtpAudioCodec::Mpeg4Generic) => {
@@ -538,22 +550,22 @@ impl RtpEgressTrackEngine {
                         .with_payload_type_and_clockrate(payload_type, clock_rate),
                 )
             }
-            RtpCodec::Audio(RtpAudioCodec::Opus) => {
-                if let Some(f) = fmtp {
-                    let _parsed: RtpOpusFmtp = f.params.parse()?;
-                }
-                Box::new(RtpOpusPacketizer::with_ssrc_and_payload_type(
-                    ssrc,
-                    payload_type,
-                ))
-            }
+            RtpCodec::Audio(RtpAudioCodec::Opus) => Box::new(
+                RtpOpusPacketizer::with_ssrc_and_payload_type(ssrc, payload_type),
+            ),
         };
 
         Ok(Self {
+            mtu,
+            next_sequence: packetizer.rtp_header().sequence_number,
+            pending: None,
             packetizer,
             ssrc,
-            payload_type,
+            payload_type: payload_type.into(),
             clock_rate,
+            active_layer: None,
+            last_video_timestamp: None,
+            layer_offset: 0,
         })
     }
 
@@ -575,24 +587,172 @@ impl RtpEgressTrackEngine {
     /// Cache out-of-band `MediaFrame::VideoConfig` sequence headers (`SPS`/`PPS`/`VPS`/AV1 `SequenceHeader`)
     /// inside the underlying codec packetizer without emitting packets or advancing RTP sequence numbers.
     pub fn cache_config(&mut self, frame: MediaFrame) -> RtpAdapterResult<()> {
-        if let Some(item) = media_frame_to_rtp_packetizer_item(frame) {
+        if self.pending.is_some() {
+            return Err(RtpAdapterError::PendingSample);
+        }
+        if !frame.is_sequence_header() {
+            return Err(RtpAdapterError::InvalidMediaConfiguration(
+                "expected codec configuration".into(),
+            ));
+        }
+        if frame.retained_bytes() > MAX_SAMPLE_BYTES {
+            return Err(RtpAdapterError::SampleTooLarge);
+        }
+        if let Some(item) = media_frame_to_rtp_packetizer_item(frame)? {
             self.packetizer.packetize(item)?;
         }
         Ok(())
     }
 
-    /// Packetize a single `MediaFrame` into zero or more ready-to-send `RtpTrivialPacket`s.
-    pub fn packetize_frame(
+    /// Prepare one bounded sample. Only handing packets to the caller commits
+    /// transport sequence numbers, including when the rest of a batch is cancelled.
+    pub fn begin_frame(&mut self, frame: MediaFrame) -> RtpAdapterResult<()> {
+        if self.pending.is_some() {
+            return Err(RtpAdapterError::PendingSample);
+        }
+        if frame.is_sequence_header() {
+            return self.cache_config(frame);
+        }
+        if let MediaFrame::Audio { frame_info, .. } = &frame
+            && !matches!(
+                frame_info.codec_id,
+                codec_common::audio::AudioCodecCommon::OPUS
+                    | codec_common::audio::AudioCodecCommon::AAC
+            )
+        {
+            return Err(RtpAdapterError::UnsupportedEncoding(format!(
+                "{:?}",
+                frame_info.codec_id
+            )));
+        }
+        let bytes = frame.payload_bytes_len();
+        if bytes > MAX_SAMPLE_BYTES
+            || bytes
+                > self
+                    .mtu
+                    .saturating_sub(16)
+                    .max(1)
+                    .saturating_mul(MAX_SAMPLE_PACKETS)
+        {
+            return Err(RtpAdapterError::SampleTooLarge);
+        }
+        if matches!(&frame,MediaFrame::Audio{frame_info,..} if frame_info.codec_id==codec_common::audio::AudioCodecCommon::OPUS)
+            && bytes > self.mtu - 12
+        {
+            return Err(rtp_formats::errors::RtpError::MTUTooSmall(self.mtu).into());
+        }
+        let video = matches!(frame, MediaFrame::Video { .. });
+        let switch = (video && frame.video_layer() != self.active_layer.as_deref())
+            .then(|| frame.video_layer().map(str::to_owned));
+        let timestamp = frame.get_presentation_timestamp_ns();
+        let Some(item) = media_frame_to_rtp_packetizer_item(frame)? else {
+            return Ok(());
+        };
+        self.packetizer.set_frame_timestamp_ns(timestamp);
+        self.packetizer.packetize(item)?;
+        let packets = self.packetizer.build()?;
+        let Some(first) = packets.first() else {
+            return Ok(());
+        };
+        if packets.len() > MAX_SAMPLE_PACKETS {
+            return Err(RtpAdapterError::SampleTooLarge);
+        }
+        if packets.iter().any(|packet| packet.encoded_len() > self.mtu) {
+            return Err(rtp_formats::errors::RtpError::MTUTooSmall(self.mtu).into());
+        }
+        // Correct continuity only at layer splices. Negative PTS deltas within a layer are valid.
+        let mut offset = self.layer_offset;
+        if switch.is_some()
+            && let Some(last) = self.last_video_timestamp
+            && first
+                .header
+                .timestamp
+                .wrapping_add(offset)
+                .wrapping_sub(last) as i32
+                <= 0
+        {
+            offset = last.wrapping_add(1).wrapping_sub(first.header.timestamp);
+        }
+        self.pending = Some(Box::new(PendingSample {
+            packets: packets.into_iter(),
+            video,
+            switch,
+            offset,
+        }));
+        Ok(())
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Limit the handoff to 32 packets and 64 KiB. A single negotiated jumbo
+    /// packet must still be deliverable when the outer transport permits it.
+    pub fn take_transport_batch(&mut self) -> RtpAdapterResult<Vec<RtpTrivialPacket>> {
+        self.take_batch(32, self.mtu.max(64 * 1024))
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
+
+    /// A budget failure is retryable. The first packet and the sequence counter
+    /// are unchanged until both limits allow at least one whole packet.
+    pub fn take_batch(
         &mut self,
-        frame: MediaFrame,
+        max_packets: usize,
+        max_bytes: usize,
     ) -> RtpAdapterResult<Vec<RtpTrivialPacket>> {
-        self.packetizer
-            .set_frame_timestamp(frame.get_presentation_timestamp_ms());
-        let Some(item) = media_frame_to_rtp_packetizer_item(frame) else {
+        let Some(pending) = self.pending.as_mut() else {
             return Ok(Vec::new());
         };
-        self.packetizer.packetize(item)?;
-        Ok(self.packetizer.build()?)
+        let mut available = max_bytes;
+        let count = pending
+            .packets
+            .as_slice()
+            .iter()
+            .take(max_packets)
+            .take_while(|p| {
+                if let Some(left) = available.checked_sub(p.encoded_len()) {
+                    available = left;
+                    true
+                } else {
+                    false
+                }
+            })
+            .count();
+        if count == 0 {
+            return Err(RtpAdapterError::BatchTooSmall(
+                pending.packets.as_slice()[0].encoded_len(),
+            ));
+        }
+        let mut packets: Vec<_> = if count == pending.packets.len() {
+            std::mem::take(&mut pending.packets).collect()
+        } else {
+            pending.packets.by_ref().take(count).collect()
+        };
+        if let Some(layer) = pending.switch.take() {
+            self.active_layer = layer;
+            self.layer_offset = pending.offset;
+        }
+        for packet in &mut packets {
+            packet.header.sequence_number = self.next_sequence;
+            self.next_sequence = self.next_sequence.wrapping_add(1);
+            if pending.video {
+                packet.header.timestamp = packet.header.timestamp.wrapping_add(pending.offset);
+                self.last_video_timestamp = Some(packet.header.timestamp);
+            }
+        }
+        if pending.packets.len() == 0 {
+            self.pending = None;
+        }
+        Ok(packets)
+    }
+
+    #[cfg(test)]
+    fn packetize_frame(&mut self, frame: MediaFrame) -> RtpAdapterResult<Vec<RtpTrivialPacket>> {
+        self.begin_frame(frame)?;
+        self.take_batch(MAX_SAMPLE_PACKETS, usize::MAX)
     }
 }
 
@@ -606,6 +766,276 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+
+    fn rtp_packet(
+        ssrc: u32,
+        seq: u16,
+        ts: u32,
+        pt: u8,
+        payload: &'static [u8],
+    ) -> RtpTrivialPacket {
+        let header = rtp_formats::header::RtpHeaderBuilder::new(pt.try_into().unwrap())
+            .ssrc(ssrc)
+            .sequence_number(seq)
+            .timestamp(ts)
+            .marker(true)
+            .build();
+        RtpTrivialPacket::new(header, Bytes::from_static(payload))
+    }
+
+    #[test]
+    fn switching_ssrc_resets_pending_gaps_and_clock_without_reanchoring_same_source() {
+        let now = Instant::now();
+        let map = RtpMap {
+            payload_type: 111,
+            encoding_name: "opus".into(),
+            clock_rate: 48_000,
+            encoding_params: Some(2),
+        };
+        let mut ingress = RtpIngestTrackEngine::from_sdp(
+            SDPMediaType::Audio,
+            &map,
+            None,
+            64,
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let packet = |ssrc, seq, ts| rtp_packet(ssrc, seq, ts, 111, &[0xf8, 0, 0xfe]);
+        ingress.push_rtp(now, packet(1, 300, 1_000_000)).unwrap();
+        let first = ingress.push_rtp(now, packet(1, 301, 1_000_960)).unwrap();
+        assert_eq!(
+            first.frames[0].frame.get_presentation_timestamp_ns(),
+            20_000_000
+        );
+        ingress.push_rtp(now, packet(1, 303, 1_002_880)).unwrap();
+        assert!(ingress.poll_timeout().is_some());
+        let changed = ingress.push_rtp(now, packet(2, 9, 400)).unwrap();
+        assert_eq!(
+            changed
+                .frames
+                .last()
+                .unwrap()
+                .frame
+                .get_presentation_timestamp_ns(),
+            20_000_000
+        );
+        assert!(ingress.poll_timeout().is_none());
+        assert!(
+            ingress
+                .push_rtp(now, packet(1, 302, 1_001_920))
+                .unwrap()
+                .frames
+                .is_empty()
+        );
+        let next = ingress.push_rtp(now, packet(2, 10, 1360)).unwrap();
+        assert_eq!(
+            next.frames[0].frame.get_presentation_timestamp_ns(),
+            40_000_000
+        );
+    }
+
+    #[test]
+    fn malformed_fmtp_and_damaged_packets_are_reported() {
+        let map = RtpMap {
+            payload_type: 96,
+            encoding_name: "H264".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let bad = FormatParameters {
+            fmt: 96,
+            params: "packetization-mode=2".into(),
+        };
+        assert!(RtpEgressTrackEngine::from_sdp(5, &map, Some(&bad), 1200).is_err());
+        assert!(
+            RtpIngestTrackEngine::from_sdp(
+                SDPMediaType::Video,
+                &map,
+                Some(&bad),
+                64,
+                Duration::ZERO
+            )
+            .is_err()
+        );
+        let mut ingest =
+            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, None, 64, Duration::ZERO)
+                .unwrap();
+        let out = ingest
+            .push_rtp(Instant::now(), rtp_packet(5, 10, 9000, 96, &[0x7c]))
+            .unwrap();
+        assert!(out.frames.is_empty());
+        assert_eq!(out.rejected_packets.len(), 1);
+        assert_eq!(out.rejected_packets[0].0, 10);
+    }
+
+    #[test]
+    fn h264_incomplete_access_unit_keeps_only_complete_parameter_sets_for_next_idr() {
+        const SPS: &[u8] = &[
+            0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3,
+            3, 0xc0, 0xf1, 0x42, 0x99, 0x60,
+        ];
+        const PPS: &[u8] = &[0x68, 0xcb, 0x83, 0xcb, 0x20];
+        const IDR: &[u8] = &[0x65, 0x88, 0x84, 0, 0x10];
+        let map = RtpMap {
+            payload_type: 96,
+            encoding_name: "H264".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let mut ingest =
+            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, None, 64, Duration::ZERO)
+                .unwrap();
+        let now = Instant::now();
+        // SPS arrives on its own timestamp. The following AU has a complete
+        // PPS but loses its final slice. Neither should produce a frame.
+        for (seq, ts, bytes) in [(1, 10, SPS), (2, 20, PPS), (3, 20, &[0x65, 0xaa][..])] {
+            let mut packet = rtp_packet(5, seq, ts, 96, bytes);
+            packet.header.marker = false;
+            let out = ingest.push_rtp(now, packet).unwrap();
+            assert!(out.frames.is_empty() && out.rejected_packets.is_empty());
+        }
+        let out = ingest.push_rtp(now, rtp_packet(5, 4, 30, 96, IDR)).unwrap();
+        assert!(out.inband_config_updated);
+        assert_eq!(out.frames.len(), 2);
+        assert!(out.frames[0].frame.is_sequence_header());
+        assert_eq!(out.frames[1].rtp_timestamp, Some(30));
+        let MediaFrame::Video {
+            payload: VideoFrameUnit::H264 { nal_units },
+            ..
+        } = &out.frames[1].frame
+        else {
+            panic!("expected an intact H.264 IDR");
+        };
+        assert_eq!(nal_units.len(), 3);
+        for (nal, bytes) in nal_units.iter().zip([SPS, PPS, IDR]) {
+            assert_eq!(nal.body.as_ref(), &bytes[1..]);
+        }
+    }
+
+    #[test]
+    fn avcc_all_parameter_sets_reach_sdp_and_idr_even_without_convenience_fields() {
+        use codec_common::video::{H264VideoConfig, VideoConfig};
+        use codec_h264::{
+            nalu::NalUnit,
+            pps::Pps,
+            sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+        };
+        use wire_codec::WireDecode;
+        let sps = NalUnit::decode_exact(Bytes::from_static(&[
+            0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3,
+            3, 0xc0, 0xf1, 0x42, 0x99, 0x60,
+        ]))
+        .unwrap();
+        let pps =
+            NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xcb, 0x83, 0xcb, 0x20])).unwrap();
+        let sps = Sps::try_from(&sps).unwrap();
+        let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap();
+        let mut avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
+        pps.pic_parameter_set_id = 1;
+        let second = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
+        avcc.picture_parameter_sets
+            .extend(second.picture_parameter_sets);
+        let config = VideoConfig::from(H264VideoConfig {
+            sps: None,
+            pps: None,
+            sps_ext: None,
+            avc_decoder_configuration_record: Some(avcc),
+        });
+        let params = crate::sdp::RtpMediaParameters::from_video_config(&config).unwrap();
+        assert_eq!(params.fmtp.unwrap().params.matches(',').count(), 2);
+        let mut packetizer = RtpEgressTrackEngine::from_sdp(5, &params.rtpmap, None, 1200).unwrap();
+        packetizer
+            .cache_config(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(config.clone()),
+                layer_id: None,
+            })
+            .unwrap();
+        let packets = packetizer
+            .packetize_frame(MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(0),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![
+                        NalUnit::decode_exact(Bytes::from_static(&[0x65, 0x88, 0x84, 0, 0x10]))
+                            .unwrap(),
+                    ],
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            packets
+                .iter()
+                .map(|p| p.payload[0] & 31)
+                .collect::<Vec<_>>(),
+            [7, 8, 8, 5]
+        );
+        let VideoConfig::H264(mut bad) = config else {
+            unreachable!()
+        };
+        pps.seq_parameter_set_id = 1;
+        bad.pps = Some(pps);
+        let bad = VideoConfig::H264(bad);
+        assert!(crate::sdp::RtpMediaParameters::from_video_config(&bad).is_err());
+        assert!(
+            packetizer
+                .cache_config(MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    config: Box::new(bad),
+                    layer_id: None
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn vp8_and_vp9_report_bad_packets_without_losing_the_next_reordered_frame() {
+        for (codec, bad_frame, good_frame) in [
+            ("VP8", &[0x10, 0][..], &[0x10, 0x31, 0, 0, 0x55][..]),
+            ("VP9", &[0x0c, 0][..], &[0x0c, 0x88][..]),
+        ] {
+            let map = RtpMap {
+                payload_type: 96,
+                encoding_name: codec.into(),
+                clock_rate: 90_000,
+                encoding_params: None,
+            };
+            let mut ingest = RtpIngestTrackEngine::from_sdp(
+                SDPMediaType::Video,
+                &map,
+                None,
+                64,
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            let now = Instant::now();
+            let mut push = |seq, bytes| {
+                ingest
+                    .push_rtp(now, rtp_packet(5, seq, u32::from(seq) * 90, 96, bytes))
+                    .unwrap()
+            };
+            // Padding is valid. Queue the next complete frame behind a gap
+            // containing a truncated descriptor and an invalid frame header.
+            for (seq, bytes) in [(10, &[][..]), (13, good_frame), (12, bad_frame)] {
+                let out = push(seq, bytes);
+                assert!(out.frames.is_empty() && out.rejected_packets.is_empty());
+            }
+            let out = push(11, &[0x80]);
+            assert_eq!(
+                out.rejected_packets
+                    .iter()
+                    .map(|(seq, _)| *seq)
+                    .collect::<Vec<_>>(),
+                [11, 12],
+                "{codec}"
+            );
+            assert_eq!(out.frames.len(), 1, "{codec}");
+            assert_eq!(out.frames[0].rtp_timestamp, Some(13 * 90));
+        }
+    }
 
     #[test]
     fn vp8_egress_to_ingest_roundtrip_extracts_inband_video_config_and_reorders_packets() {
@@ -641,9 +1071,32 @@ mod tests {
             },
         };
 
+        egress.begin_frame(keyframe.clone()).unwrap();
+        assert!(matches!(
+            egress.begin_frame(keyframe.clone()),
+            Err(RtpAdapterError::PendingSample)
+        ));
+        assert!(matches!(
+            egress.take_batch(1, 1),
+            Err(RtpAdapterError::BatchTooSmall(_))
+        ));
+        let part = egress.take_batch(2, 300).unwrap();
+        assert_eq!(part.len(), 1);
+        assert!(!part[0].header.marker);
+        let second = egress.take_batch(1, 600).unwrap();
+        assert_eq!(
+            second[0].header.sequence_number,
+            part[0].header.sequence_number.wrapping_add(1)
+        );
+        assert!(egress.has_pending());
+        egress.cancel_pending();
         let pkts = egress.packetize_frame(keyframe).unwrap();
+        assert_eq!(
+            pkts[0].header.sequence_number,
+            part[0].header.sequence_number.wrapping_add(2)
+        );
         assert_eq!(pkts.len(), 3);
-        assert!(pkts.iter().all(|p| p.header.payload_type == 98));
+        assert!(pkts.iter().all(|p| p.header.payload_type() == 98));
 
         // Deliver packet 0, then packet 2 out-of-order (creating a gap at packet 1), then packet 1!
         let out0 = ingest.push_rtp(t0, pkts[0].clone()).unwrap();
@@ -662,9 +1115,12 @@ mod tests {
         assert!(out1.inband_config_updated);
         // Must emit deduplicated in-band VideoConfig(320x240) + reassembled VP8 KeyFrame!
         assert_eq!(out1.frames.len(), 2);
-        assert!(matches!(out1.frames[0], MediaFrame::VideoConfig { .. }));
+        assert!(matches!(
+            out1.frames[0].frame,
+            MediaFrame::VideoConfig { .. }
+        ));
         assert_eq!(ingest.last_dimensions(), Some((320, 240)));
-        match &out1.frames[1] {
+        match &out1.frames[1].frame {
             MediaFrame::Video {
                 frame_info,
                 payload: VideoFrameUnit::Vp8 { frame },
@@ -716,8 +1172,11 @@ mod tests {
         // First packet emits initial Opus AudioConfig + Audio frame #1
         let out0 = ingest.push_rtp(t0, p0).unwrap();
         assert_eq!(out0.frames.len(), 2);
-        assert!(matches!(out0.frames[0], MediaFrame::AudioConfig { .. }));
-        assert!(matches!(out0.frames[1], MediaFrame::Audio { .. }));
+        assert!(matches!(
+            out0.frames[0].frame,
+            MediaFrame::AudioConfig { .. }
+        ));
+        assert!(matches!(out0.frames[1].frame, MediaFrame::Audio { .. }));
 
         // p1 is permanently lost; p2 arrives at t0 + 20ms and opens a gap watchdog
         let out2_early = ingest.push_rtp(t0 + Duration::from_millis(20), p2).unwrap();
@@ -729,8 +1188,34 @@ mod tests {
         let flushed = ingest.poll_watchdog(deadline).unwrap();
         assert_eq!(flushed.frames.len(), 1);
         assert_eq!(
-            flushed.frames[0].get_presentation_timestamp_ns(),
+            flushed.frames[0].frame.get_presentation_timestamp_ns(),
             40_000_000
         );
+
+        // A second gap behind an abandoned head must get its own timer even if no more packets arrive.
+        let a = egress.packetize_frame(make_opus(60, 4)).unwrap().remove(0);
+        let b = egress.packetize_frame(make_opus(80, 5)).unwrap().remove(0);
+        let _lost = egress.packetize_frame(make_opus(100, 6)).unwrap();
+        let c = egress.packetize_frame(make_opus(120, 7)).unwrap().remove(0);
+        assert!(ingest.push_rtp(deadline, b).unwrap().frames.is_empty());
+        assert!(ingest.push_rtp(deadline, c).unwrap().frames.is_empty());
+        let now = deadline + Duration::from_millis(15);
+        let ready = ingest
+            .mark_abandoned(now, &[a.header.sequence_number])
+            .unwrap();
+        assert_eq!(
+            ready.frames[0].frame.get_presentation_timestamp_ns(),
+            80_000_000
+        );
+        let next = now + Duration::from_millis(100);
+        assert_eq!(ingest.poll_timeout(), Some(next));
+        assert!(ingest.push_rtp(now, a).unwrap().frames.is_empty());
+        assert_eq!(
+            ingest.poll_watchdog(next).unwrap().frames[0]
+                .frame
+                .get_presentation_timestamp_ns(),
+            120_000_000
+        );
+        assert_eq!(ingest.poll_timeout(), None);
     }
 }

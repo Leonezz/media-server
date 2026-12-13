@@ -1,0 +1,347 @@
+use super::*;
+use clap::Parser;
+use ice_formats::IceServerConfig;
+
+#[test]
+fn explicit_arguments_override_defaults() {
+    let cli = AppCli::try_parse_from([
+        "yam_server",
+        "--log-level",
+        "debug",
+        "--http-port",
+        "8080",
+        "--webrtc-candidate-ips",
+        "10.0.0.5",
+        "--otlp-base-endpoint",
+        "http://otel-collector:4318",
+        "--otlp-service-name",
+        "yams-edge-01",
+        "--otlp-sdk-disabled",
+        "true",
+        "--prometheus-url",
+        "http://prom.internal:9090",
+        "--grafana-url",
+        "http://grafana.internal:3000",
+        "--jaeger-url",
+        "http://jaeger.internal:16686",
+    ])
+    .unwrap();
+
+    let cfg = AppConfig::load_with_env(cli, |_| None).unwrap();
+    assert_eq!(cfg.logger.level, tracing::Level::DEBUG);
+    assert_eq!(cfg.http_server.config.port(), 8080);
+    assert_eq!(
+        cfg.webrtc_server.config.candidate_ips,
+        "10.0.0.5".parse().unwrap()
+    );
+    assert!(!cfg.otlp().enabled);
+    assert_eq!(
+        cfg.otlp().endpoint.public_url(),
+        "http://otel-collector:4318/v1/traces"
+    );
+    assert_eq!(cfg.otlp().service_name, "yams-edge-01");
+    assert_eq!(
+        cfg.observability.prometheus_url,
+        "http://prom.internal:9090"
+    );
+    assert_eq!(
+        cfg.observability.grafana_url,
+        "http://grafana.internal:3000"
+    );
+    assert_eq!(cfg.observability.jaeger_url, "http://jaeger.internal:16686");
+}
+
+fn load(args: &[&str], env: &[(&str, &str)]) -> AppResult<AppConfig> {
+    let cli =
+        AppCli::try_parse_from(std::iter::once("yam_server").chain(args.iter().copied())).unwrap();
+    AppConfig::load_with_env(cli, |name| {
+        env.iter()
+            .find(|(key, _)| name == *key)
+            .map(|(_, v)| (*v).to_owned())
+    })
+}
+
+fn rejected(result: AppResult<AppConfig>) -> AppError {
+    match result {
+        Err(error) => error,
+        Ok(_) => panic!("invalid configuration was accepted"),
+    }
+}
+
+#[test]
+fn no_file_uses_defaults_but_an_explicit_missing_path_fails() {
+    let cfg = load(&[], &[]).unwrap();
+    assert!(cfg.moq().is_none());
+    assert!(cfg.webrtc().is_none());
+    assert_eq!(cfg.rtmp_server.config.port(), 1935);
+    assert_eq!(cfg.moq_server.config.max_pending_video_groups.get(), 2);
+    for (args, env, origin) in [
+        (vec!["--config", "missing-yams-config.ini"], vec![], "CLI"),
+        (
+            vec![],
+            vec![("YAM_CONFIG", "missing-yams-config.ini")],
+            "environment",
+        ),
+    ] {
+        let err = rejected(load(&args, &env));
+        assert!(matches!(err, AppError::InvalidConfig { origin: actual, .. } if actual == origin));
+    }
+}
+
+#[test]
+fn explicit_zero_and_false_win_over_environment_and_file() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/config.example.ini");
+    let cfg = load(
+        &[
+            "--config",
+            example,
+            "--http-port",
+            "0",
+            "--moq-enable",
+            "false",
+            "--webrtc-ice-tcp",
+            "disabled",
+            "--otlp-base-endpoint",
+            "http://cli:4318",
+        ],
+        &[
+            ("YAM_CONFIG", "missing.ini"),
+            ("YAM_HTTP_PORT", "invalid"),
+            ("YAM_MOQ_ENABLE", "true"),
+            ("YAM_WEBRTC_ICE_TCP", "required"),
+            ("YAM_RTMP_PORT", "21935"),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://env/traces"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(cfg.http_server.config.port(), 0);
+    assert_eq!(cfg.rtmp_server.config.port(), 21935);
+    assert_eq!(cfg.webrtc().unwrap().port, 8080);
+    assert_eq!(
+        cfg.webrtc().unwrap().ice_tcp,
+        webrtc_server::config::IceTcp::Disabled
+    );
+    assert!(cfg.moq().is_none());
+    assert_eq!(
+        cfg.otlp().endpoint.public_url(),
+        "http://cli:4318/v1/traces"
+    );
+}
+
+#[test]
+fn same_source_traces_endpoint_precedes_base_endpoint() {
+    let cfg = load(
+        &[],
+        &[
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://otel/path"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel:4318"),
+            ("OTEL_SDK_DISABLED", "true"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(cfg.otlp().endpoint.public_url(), "http://otel/path");
+    assert!(!cfg.otlp().enabled);
+    let cfg = load(
+        &[
+            "--otlp-enable",
+            "true",
+            "--otlp-sdk-disabled",
+            "true",
+            "--otlp-base-endpoint",
+            "http://cli",
+            "--otlp-endpoint",
+            "http://cli/traces",
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(cfg.otlp().endpoint.public_url(), "http://cli/traces");
+    assert!(cfg.otlp().enabled);
+}
+
+#[test]
+fn empty_certificate_paths_use_ephemeral_but_never_mask_a_partial_pair() {
+    let path = std::env::temp_dir().join(format!("yam-empty-paths-{}.ini", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    std::io::Write::write_all(
+        &mut file,
+        b"[moq_server]\nenable = true\ncert_path =  \nkey_path = \n",
+    )
+    .unwrap();
+    let args = ["--config", path.to_str().unwrap()];
+    let empty = load(&args, &[("OTEL_SDK_DISABLED", "  ")]);
+    let partial = load(&args, &[("YAM_MOQ_CERT_PATH", "cert.pem")]);
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        empty.unwrap().moq().unwrap().certificate,
+        CertificateSource::Ephemeral
+    ));
+    assert!(
+        rejected(partial)
+            .to_string()
+            .contains("moq_server.cert_path")
+    );
+}
+
+#[test]
+fn rejects_unsafe_limits_and_partial_certificate_pairs_in_all_modes() {
+    for (flag, value, field) in [
+        (
+            "--moq-max-pending-video-groups",
+            "0",
+            "moq_server.max_pending_video_groups",
+        ),
+        (
+            "--moq-max-concurrent-sessions",
+            "0",
+            "moq_server.max_concurrent_sessions",
+        ),
+        ("--moq-cert-path", "sensitive", "moq_server.cert_path"),
+        ("--moq-key-path", "sensitive", "moq_server.key_path"),
+    ] {
+        let err = rejected(load(&[flag, value], &[]));
+        assert!(err.to_string().contains(field));
+        assert!(!format!("{err:?}").contains("sensitive"));
+    }
+    for name in [
+        "YAM_MOQ_MAX_PENDING_VIDEO_GROUPS",
+        "YAM_MOQ_MAX_CONCURRENT_SESSIONS",
+    ] {
+        assert!(load(&[], &[(name, "0")]).is_err());
+    }
+    assert!(load(&[], &[("YAM_MOQ_IDLE_TIMEOUT_MS", "18446744073709551615")]).is_err());
+    let cfg = load(
+        &[
+            "--moq-enable",
+            "true",
+            "--moq-max-pending-video-groups",
+            "1",
+            "--moq-cert-path",
+            "cert.pem",
+        ],
+        &[("YAM_MOQ_KEY_PATH", "key.pem")],
+    )
+    .unwrap();
+    assert_eq!(cfg.moq().unwrap().max_pending_video_groups.get(), 1);
+    assert!(matches!(
+        cfg.moq().unwrap().certificate,
+        CertificateSource::Pem(_)
+    ));
+}
+
+#[test]
+fn invalid_candidates_never_fall_back_to_auto_and_errors_omit_credentials() {
+    for value in [
+        "127.0.0.1,bad",
+        "unknown",
+        "",
+        "auto,::1",
+        "0.0.0.0",
+        "127.0.0.1,",
+    ] {
+        assert!(load(&["--webrtc-candidate-ips", value], &[]).is_err());
+    }
+    for (name, value) in [
+        ("YAM_WEBRTC_ANNOUNCED_IPS", "127.0.0.1,secret"),
+        ("YAM_WEBRTC_ICE_MODE", "secret"),
+        (
+            "YAM_WEBRTC_ICE_SERVERS",
+            "stun:ok,turn:user:secret@host:bad",
+        ),
+        ("YAM_WEBRTC_ADDRESS", "secret"),
+    ] {
+        let err = rejected(load(&[], &[(name, value)]));
+        assert!(format!("{err}").contains("environment"));
+        assert!(!format!("{err} {err:?}").contains("secret"));
+    }
+    let server = IceServerConfig::turn("turn:localhost", "alice", "secret");
+    assert!(!format!("{server:?}").contains("secret"));
+}
+
+#[test]
+fn toml_syntax_unknown_fields_and_overridden_values() {
+    let path = std::env::temp_dir().join(format!("yam-config-{}.toml", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    let mut read = |contents: &str| {
+        use std::io::{Seek, Write};
+        file.set_len(0).unwrap();
+        file.rewind().unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        load(
+            &["--config", path.to_str().unwrap(), "--http-port", "0"],
+            &[],
+        )
+    };
+    let unknown = rejected(read("[http_server]\nworkers=4"));
+    let syntax = rejected(read("[webrtc_server]\nice_servers=\"turn:secret"));
+    let bad_port = read("[http_server]\nport=\"ignored\"\n[rtsp_server]\nport=0");
+    let bad_limit = read("[moq_server]\nmax_pending_video_groups=0");
+    let empty_section = read("[typo]");
+    std::fs::remove_file(&path).unwrap();
+    assert!(unknown.to_string().contains("http_server.workers"));
+    assert!(!format!("{syntax} {syntax:?}").contains("secret"));
+    assert_eq!(bad_port.unwrap().rtsp_server.config.port(), 0);
+    assert!(bad_limit.is_err());
+    assert!(empty_section.is_err());
+}
+
+#[test]
+fn collector_urls_validate_transport_and_hide_export_query() {
+    let https = load(&["--otlp-endpoint", "https://collector/traces"], &[]).unwrap();
+    assert_eq!(
+        https.otlp().endpoint.public_url(),
+        "https://collector/traces"
+    );
+    for url in [
+        "ftp://secret",
+        "not-a-url-secret",
+        "https://host/#secret",
+        "http://u:secret@host",
+    ] {
+        let err = rejected(load(&["--otlp-endpoint", url], &[]));
+        assert!(!format!("{err} {err:?}").contains("secret"));
+    }
+    let cfg = load(
+        &[
+            "--otlp-base-endpoint",
+            "http://host:4318/tenant/?token=secret",
+        ],
+        &[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://other/custom")],
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.otlp().endpoint.public_url(),
+        "http://host:4318/tenant/v1/traces"
+    );
+}
+
+#[test]
+fn development_defaults_cover_udp_and_ignore_empty_otel_overrides() {
+    let cfg = load(
+        &[],
+        &[
+            ("YAM_ACCESS_MODE", "local-development"),
+            ("YAM_WEBRTC_ENABLE", "true"),
+            ("YAM_MOQ_ENABLE", "true"),
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"),
+        ],
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.webrtc().unwrap().address.is_loopback());
+    assert!(cfg.moq().unwrap().address.is_loopback());
+    assert_eq!(
+        cfg.otlp().endpoint.public_url(),
+        "http://collector:4318/v1/traces"
+    );
+    assert!(
+        load(
+            &["--moq-address", "0.0.0.0", "--moq-enable", "true"],
+            &[("YAM_ACCESS_MODE", "local-development")]
+        )
+        .unwrap()
+        .validate()
+        .is_err()
+    );
+}

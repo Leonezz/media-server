@@ -14,30 +14,47 @@ use rtp_formats::{
     },
     packet::{
         RtpTrivialPacket,
-        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog},
     },
     payload_types::RtpVideoCodec,
 };
-use rtp_session::{loss_detector::SequencerGapWatchdog, mux::RtpMuxedEngine};
+use rtp_session::mux::RtpMuxedEngine;
 
 use crate::negotiate::{NegotiatedSession, NegotiatedTrack, SessionRole};
 
+/// Validate before committing a remote answer or mutating the mux.
+pub(super) fn outbound_rtx(
+    negotiated: &NegotiatedSession,
+) -> rtp_formats::errors::RtpResult<Option<(u32, rtp_formats::header::PayloadType)>> {
+    if negotiated.role != SessionRole::WhepPlay {
+        return Ok(None);
+    }
+    negotiated
+        .video
+        .as_ref()
+        .and_then(|v| v.rtx)
+        .map(|rtx| Ok((rtx.ssrc, rtx.payload_type.try_into()?)))
+        .transpose()
+}
+
 /// A server-created WHEP offer only proposes SSRCs. Wait for the answer so a
 /// rejected track can never acquire RTCP statistics or retransmission history.
-pub(super) fn register_local_tracks(mux: &mut RtpMuxedEngine, negotiated: &NegotiatedSession) {
+pub(super) fn register_local_tracks(
+    mux: &mut RtpMuxedEngine,
+    negotiated: &NegotiatedSession,
+    outbound_rtx: Option<(u32, rtp_formats::header::PayloadType)>,
+) {
     if negotiated.role == SessionRole::WhepPlay && negotiated.remote_ufrag.is_empty() {
         return;
     }
     if let Some(v) = &negotiated.video {
         mux.add_track(v.ssrc, 90_000, 2_000_000, Some("yams-video".into()), 512);
         mux.set_track_codec(v.ssrc, v.payload_type, v.codec.as_sdp_name());
-        if negotiated.role == SessionRole::WhepPlay
-            && let Some(rtx) = v.rtx
-        {
+        if let Some((ssrc, payload_type)) = outbound_rtx {
             mux.configure_outbound_rtx(
                 v.ssrc,
-                rtx.ssrc,
-                rtx.payload_type,
+                ssrc,
+                payload_type,
                 90_000,
                 Some("yams-video".into()),
             );
@@ -82,7 +99,7 @@ pub(super) struct InboundVideoLayer {
     pkt_sequencer: RtpTrivialSequencer,
     gap_watchdog: SequencerGapWatchdog,
     pub(super) video_sequencer: Box<dyn RtpBufferedSequencer + Send + Sync>,
-    pub(super) ts_anchor: Option<(u32, u64)>,
+    pub(super) ts_anchor: Option<rtp_adapter::RtpMediaClock>,
     pub(super) last_config_sig: Option<Vec<u8>>,
     pub(super) width: Option<u32>,
     pub(super) height: Option<u32>,

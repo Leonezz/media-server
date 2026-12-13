@@ -1,0 +1,659 @@
+//! Synchronous delivery decisions for one publication and one selected video layer.
+//! All time comes from the caller, including timer ticks on a quiet source.
+use crate::MediaFrame;
+use std::{
+    collections::VecDeque,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("queue limits and deadlines must be positive and representable")]
+pub struct InvalidLimits;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueueLimits {
+    max_frames: NonZeroUsize,
+    max_bytes: NonZeroUsize,
+    max_age: Duration,
+}
+
+fn validate_time(duration: Duration) -> Result<(), InvalidLimits> {
+    if duration.is_zero() || Instant::now().checked_add(duration).is_none() {
+        return Err(InvalidLimits);
+    }
+    Ok(())
+}
+
+impl QueueLimits {
+    pub fn new(
+        max_frames: usize,
+        max_bytes: usize,
+        max_age: Duration,
+    ) -> Result<Self, InvalidLimits> {
+        validate_time(max_age)?;
+        Ok(Self {
+            max_frames: NonZeroUsize::new(max_frames).ok_or(InvalidLimits)?,
+            max_bytes: NonZeroUsize::new(max_bytes).ok_or(InvalidLimits)?,
+            max_age,
+        })
+    }
+    pub fn max_frames(self) -> usize {
+        self.max_frames.get()
+    }
+    pub fn max_bytes(self) -> usize {
+        self.max_bytes.get()
+    }
+    pub fn max_age(self) -> Duration {
+        self.max_age
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryPolicy {
+    Ordered {
+        limits: QueueLimits,
+        stall_timeout: Duration,
+    },
+    Live {
+        limits: QueueLimits,
+        recovery_timeout: Duration,
+    },
+}
+impl DeliveryPolicy {
+    pub fn limits(self) -> QueueLimits {
+        match self {
+            Self::Live { limits, .. } | Self::Ordered { limits, .. } => limits,
+        }
+    }
+    pub fn validate(self) -> Result<(), InvalidLimits> {
+        match self {
+            Self::Live {
+                recovery_timeout, ..
+            } => validate_time(recovery_timeout),
+            Self::Ordered { stall_timeout, .. } => validate_time(stall_timeout),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Accepted,
+    /// Discard any replay cursor. The new prefix is self-contained.
+    Recovered,
+    WaitingForKeyframe,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DeliveryError {
+    #[error("frame or required decoder batch exceeds the delivery budget")]
+    FrameTooLarge,
+    #[error("timed out waiting for a decodable keyframe")]
+    RecoveryTimeout,
+    #[error("ordered delivery exhausted its budget")]
+    Overloaded,
+}
+
+#[derive(Debug, Clone)]
+struct Entry<T> {
+    item: Arc<T>,
+    bytes: usize,
+    at: Instant,
+    // A video configuration change (including a RID switch) invalidates
+    // earlier keyframes even if their DTS and codec are identical.
+    generation: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveBacklog<T = MediaFrame> {
+    limits: QueueLimits,
+    recovery_timeout: Duration,
+    queue: VecDeque<Entry<T>>,
+    headers: [Option<Entry<T>>; 3],
+    bytes: usize,
+    generation: u64,
+    video: bool,
+    decodable: bool,
+    waiting_until: Option<Instant>,
+    restore_headers: bool,
+    pending_video_config: bool,
+}
+
+impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
+    pub fn new(
+        limits: QueueLimits,
+        recovery_timeout: Duration,
+        video: bool,
+    ) -> Result<Self, InvalidLimits> {
+        validate_time(recovery_timeout)?;
+        Ok(Self {
+            limits,
+            recovery_timeout,
+            queue: VecDeque::new(),
+            headers: [None, None, None],
+            bytes: 0,
+            generation: 0,
+            video,
+            decodable: false,
+            waiting_until: None,
+            restore_headers: false,
+            pending_video_config: false,
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+    pub fn retained_bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.queue
+            .front()
+            .map(|entry| entry.at + self.limits.max_age())
+            .into_iter()
+            .chain(self.waiting_until)
+            .min()
+    }
+    pub fn oldest_queued_at(&self) -> Option<Instant> {
+        self.queue.front().map(|item| item.at)
+    }
+    pub fn front(&self) -> Option<&T> {
+        self.queue.front().map(|e| e.item.as_ref())
+    }
+    pub fn waiting_for_keyframe(&self) -> bool {
+        self.waiting_until.is_some()
+    }
+    /// A server offer can be narrowed by the answer. Remove rejected tracks
+    /// from both queued media and decoder state before further recovery.
+    pub fn restrict_tracks(&mut self, audio: bool, video: bool) {
+        self.queue.retain(|entry| {
+            let frame = entry.item.as_ref().as_ref();
+            (!frame.is_audio() || audio) && (!frame.is_video() || video)
+        });
+        if !audio {
+            self.headers[1] = None;
+        }
+        if !video {
+            self.headers[2] = None;
+            self.pending_video_config = false;
+            self.video = false;
+            self.waiting_until = None;
+            self.decodable = false;
+        }
+        self.bytes = self.header_bytes()
+            + self
+                .queue
+                .iter()
+                .filter(|e| !self.is_header_ref(e))
+                .map(|e| e.bytes)
+                .sum::<usize>();
+    }
+
+    /// A negotiated video track may be silent before its first config or AU.
+    /// Withdrawing it also invalidates decoder state for a future rendition.
+    pub fn set_video_track(&mut self, active: bool, now: Instant) {
+        if active {
+            self.video = true;
+            self.wait_for_keyframe(now);
+        } else {
+            self.restrict_tracks(true, false);
+        }
+    }
+
+    pub fn wait_for_keyframe(&mut self, now: Instant) {
+        if self.video && !self.decodable {
+            self.waiting_until
+                .get_or_insert(now + self.recovery_timeout);
+        }
+    }
+
+    pub fn pop_front(&mut self) -> Option<T> {
+        let entry = self.queue.pop_front()?;
+        if !self.is_header_ref(&entry) {
+            self.bytes -= entry.bytes;
+        }
+        Some(Arc::unwrap_or_clone(entry.item))
+    }
+
+    fn is_header_ref(&self, entry: &Entry<T>) -> bool {
+        self.headers
+            .iter()
+            .flatten()
+            .any(|h| Arc::ptr_eq(&h.item, &entry.item))
+    }
+    fn header_bytes(&self) -> usize {
+        self.headers.iter().flatten().map(|h| h.bytes).sum()
+    }
+    fn observe(&mut self, item: T, at: Instant) -> Result<Entry<T>, DeliveryError> {
+        let frame = item.as_ref();
+        let bytes = frame.retained_bytes();
+        if bytes > self.limits.max_bytes() {
+            return Err(DeliveryError::FrameTooLarge);
+        }
+        let header = match frame {
+            MediaFrame::Metadata { .. } => Some(0),
+            MediaFrame::AudioConfig { .. } => Some(1),
+            MediaFrame::VideoConfig {
+                config, layer_id, ..
+            } => {
+                let changed = self.headers[2].as_ref().is_none_or(|old| {
+                    !matches!(old.item.as_ref().as_ref(),MediaFrame::VideoConfig{config: prior,layer_id:rid,..} if rid==layer_id && prior.same_decoder_config(config))
+                });
+                if changed {
+                    self.pending_video_config = self.headers[2].is_some() || self.decodable;
+                    self.generation += 1;
+                    self.decodable = false;
+                    self.wait_for_keyframe(at);
+                }
+                Some(2)
+            }
+            _ => None,
+        };
+        if frame.is_video_key_frame() {
+            self.decodable = true;
+            self.waiting_until = None;
+        }
+        let entry = Entry {
+            item: Arc::new(item),
+            bytes,
+            at,
+            generation: self.generation,
+        };
+        if let Some(slot) = header {
+            if let Some(old) = self.headers[slot].replace(entry.clone())
+                && !self.queue.iter().any(|e| Arc::ptr_eq(&old.item, &e.item))
+            {
+                self.bytes -= old.bytes;
+            }
+            self.bytes += bytes;
+            if self.header_bytes() > self.limits.max_bytes()
+                || self.headers.iter().flatten().count() > self.limits.max_frames()
+            {
+                return Err(DeliveryError::FrameTooLarge);
+            }
+        }
+        Ok(entry)
+    }
+
+    /// Register decoder state from the separately budgeted replay prefix.
+    pub fn seed(&mut self, item: T, at: Instant) -> Result<(), DeliveryError> {
+        if item.as_ref().is_video_key_frame() {
+            self.decodable = true;
+            self.waiting_until = None;
+        } else {
+            self.observe(item, at)?;
+        }
+        Ok(())
+    }
+
+    fn over(&self) -> bool {
+        self.queue.len() + usize::from(self.pending_video_config) > self.limits.max_frames()
+            || self.bytes > self.limits.max_bytes()
+    }
+
+    pub fn offer(&mut self, item: T, now: Instant) -> Result<Offer, DeliveryError> {
+        if self.waiting_until.is_some_and(|t| t <= now) {
+            return Err(DeliveryError::RecoveryTimeout);
+        }
+        let frame = item.as_ref();
+        if self.video && matches!(frame, MediaFrame::Video { .. }) {
+            if let Some(config) = &self.headers[2]
+                && (config.item.as_ref().as_ref().video_layer() != frame.video_layer()
+                    || config.item.as_ref().as_ref().get_codec_name() != frame.get_codec_name())
+            {
+                return if self.waiting_for_keyframe() {
+                    self.recover(now)
+                } else {
+                    Ok(Offer::Accepted)
+                };
+            }
+            if !frame.is_video_key_frame() && !self.decodable {
+                self.waiting_until
+                    .get_or_insert(now + self.recovery_timeout);
+                return self.recover(now);
+            }
+        }
+        // Recovery invalidates the separate replay prefix, including its
+        // audio config. Align subsequent media to the next decodable video.
+        if self.restore_headers
+            && self.waiting_for_keyframe()
+            && matches!(frame, MediaFrame::Audio { .. })
+        {
+            return Ok(Offer::WaitingForKeyframe);
+        }
+        let restore = self.restore_headers
+            && (frame.is_video_key_frame()
+                || (!self.waiting_for_keyframe() && matches!(frame, MediaFrame::Audio { .. })));
+        let keyframe = frame.is_video_key_frame();
+        let video_config = matches!(frame, MediaFrame::VideoConfig { .. });
+        let entry = self.observe(item, now)?;
+        if video_config && self.pending_video_config {
+            // Preserve already queued media of the preceding generation.
+            // The new header becomes readable atomically with its keyframe.
+            return if self.over() {
+                self.recover(now)
+            } else {
+                Ok(Offer::Accepted)
+            };
+        }
+        if keyframe
+            && std::mem::take(&mut self.pending_video_config)
+            && !restore
+            && let Some(header) = &self.headers[2]
+        {
+            self.queue.push_back(Entry {
+                at: now,
+                ..header.clone()
+            });
+        }
+        if !self.is_header_ref(&entry) {
+            if self.headers.iter().flatten().count() >= self.limits.max_frames() {
+                return Err(DeliveryError::FrameTooLarge);
+            }
+            if self.header_bytes().saturating_add(entry.bytes) > self.limits.max_bytes() {
+                return Err(DeliveryError::FrameTooLarge);
+            }
+            self.bytes += entry.bytes;
+        }
+        self.queue.push_back(entry);
+        if self.over()
+            || self
+                .queue
+                .front()
+                .is_some_and(|e| now.saturating_duration_since(e.at) >= self.limits.max_age())
+            || restore
+        {
+            return self.recover(now);
+        }
+        Ok(Offer::Accepted)
+    }
+
+    pub fn expire(&mut self, now: Instant) -> Result<Offer, DeliveryError> {
+        if self.waiting_until.is_some_and(|t| t <= now) {
+            return Err(DeliveryError::RecoveryTimeout);
+        }
+        if self.deadline().is_some_and(|t| t <= now) {
+            self.recover(now)
+        } else {
+            Ok(Offer::Accepted)
+        }
+    }
+
+    fn recover(&mut self, now: Instant) -> Result<Offer, DeliveryError> {
+        let mut queue = std::mem::take(&mut self.queue);
+        self.bytes = self.header_bytes();
+        let n_headers = self.headers.iter().flatten().count();
+        let is_recent = |e: &Entry<T>| now.saturating_duration_since(e.at) < self.limits.max_age();
+        let video = self.video
+            && (self.decodable || self.headers[2].is_some() || self.waiting_until.is_some());
+        if video {
+            let candidate = queue.iter().rposition(|e| {
+                e.generation == self.generation
+                    && is_recent(e)
+                    && e.item.as_ref().as_ref().is_video_key_frame()
+            });
+            if let Some(i) = candidate {
+                queue.drain(..i);
+                if self.bytes + queue[0].bytes > self.limits.max_bytes()
+                    || n_headers + 1 > self.limits.max_frames()
+                {
+                    return Err(DeliveryError::FrameTooLarge);
+                }
+            } else {
+                queue.clear()
+            }
+        }
+        queue.retain(|e| {
+            let frame = e.item.as_ref().as_ref();
+            is_recent(e) && !frame.is_sequence_header() && !frame.is_metadata()
+        });
+        self.bytes += queue.iter().map(|e| e.bytes).sum::<usize>();
+        while !queue.is_empty()
+            && (queue.len() + n_headers > self.limits.max_frames()
+                || self.bytes > self.limits.max_bytes())
+        {
+            if video {
+                queue.clear();
+                self.bytes = self.header_bytes();
+            } else if let Some(old) = queue.pop_front() {
+                self.bytes -= old.bytes;
+            }
+        }
+        self.restore_headers = queue.is_empty();
+        if queue.is_empty() && video {
+            self.decodable = false;
+            self.waiting_until
+                .get_or_insert(now + self.recovery_timeout);
+            return Ok(Offer::WaitingForKeyframe);
+        }
+        if !queue.is_empty() {
+            for header in self.headers.iter().flatten() {
+                self.queue.push_back(Entry {
+                    at: queue[0].at,
+                    ..header.clone()
+                });
+            }
+            self.queue.append(&mut queue);
+        }
+        Ok(Offer::Recovered)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    };
+    fn video(time: u64, key: bool, rid: &str) -> MediaFrame {
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_ms(time),
+            )
+            .with_layer(Some(rid.into())),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(b"payload"),
+            },
+        }
+    }
+    fn header(width: u32, rid: &str) -> MediaFrame {
+        MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::Vp8(Vp8VideoConfig {
+                width: Some(width),
+                height: Some(180),
+                ..Default::default()
+            })),
+            layer_id: Some(rid.into()),
+        }
+    }
+    fn audio(time: u64) -> MediaFrame {
+        MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                time * 1_000_000,
+            ),
+            payload: Bytes::from_static(b"audio"),
+        }
+    }
+    fn queue(n: usize, video: bool) -> LiveBacklog {
+        LiveBacklog::new(
+            QueueLimits::new(n, 1024 * 1024, Duration::from_secs(2)).unwrap(),
+            Duration::from_secs(3),
+            video,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn budget_includes_headers_and_non_payload_memory() {
+        let now = Instant::now();
+        let config = header(320, "low");
+        let size = config.retained_bytes();
+        assert!(size > config.payload_bytes_len());
+        assert!(QueueLimits::new(0, size, Duration::from_secs(1)).is_err());
+        assert!(QueueLimits::new(2, size, Duration::ZERO).is_err());
+        let mut q = LiveBacklog::new(
+            QueueLimits::new(2, size, Duration::from_secs(1)).unwrap(),
+            Duration::from_secs(1),
+            true,
+        )
+        .unwrap();
+        q.offer(config, now).unwrap();
+        q.pop_front();
+        assert_eq!(q.retained_bytes(), size);
+        assert_eq!(
+            q.offer(video(0, true, "low"), now),
+            Err(DeliveryError::FrameTooLarge)
+        );
+    }
+    #[test]
+    fn latest_complete_keyframe_replaces_history_at_equal_dts() {
+        let now = Instant::now();
+        let mut q = queue(4, true);
+        for frame in [
+            header(320, "low"),
+            video(0, true, "low"),
+            video(1, false, "low"),
+            video(1, true, "low"),
+        ] {
+            q.offer(frame, now).unwrap();
+        }
+        assert_eq!(q.offer(video(2, false, "low"), now), Ok(Offer::Recovered));
+        assert!(q.pop_front().unwrap().is_sequence_header());
+        let first = q.pop_front().unwrap();
+        assert!(first.is_video_key_frame());
+        assert_eq!(first.get_decode_timestamp_ms(), 1);
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 2);
+        assert!(q.is_empty());
+    }
+    #[test]
+    fn config_and_layer_changes_exclude_stale_candidates() {
+        let now = Instant::now();
+        for rid in ["high", "low"] {
+            let mut q = queue(3, true);
+            q.offer(header(320, "low"), now).unwrap();
+            q.offer(video(1, true, "low"), now).unwrap();
+            q.offer(header(640, rid), now).unwrap();
+            assert_eq!(q.offer(audio(2), now), Ok(Offer::WaitingForKeyframe));
+            assert!(q.is_empty());
+            assert_eq!(
+                q.offer(video(3, false, rid), now),
+                Ok(Offer::WaitingForKeyframe)
+            );
+            assert_eq!(q.offer(video(4, true, rid), now), Ok(Offer::Recovered));
+            assert_eq!(q.pop_front().unwrap().video_layer(), Some(rid));
+            assert!(q.pop_front().unwrap().is_video_key_frame());
+        }
+    }
+    #[test]
+    fn unread_replay_cannot_leak_audio_before_its_header_is_restored() {
+        use codec_common::audio::{AudioConfig, OpusConfig};
+        let now = Instant::now();
+        let mut q = queue(16, true);
+        let config = AudioConfig::Opus(OpusConfig::default());
+        q.seed(
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: config.audio_format().unwrap(),
+                config: Box::new(config),
+            },
+            now,
+        )
+        .unwrap();
+        q.seed(header(320, "low"), now).unwrap();
+        q.offer(video(1, true, "low"), now).unwrap();
+        let expiry = q.deadline().unwrap();
+        assert_eq!(q.expire(expiry), Ok(Offer::WaitingForKeyframe));
+        assert_eq!(q.offer(audio(2), expiry), Ok(Offer::WaitingForKeyframe));
+        assert!(q.is_empty());
+        assert_eq!(q.offer(video(3, true, "low"), expiry), Ok(Offer::Recovered));
+        assert!(matches!(
+            q.pop_front(),
+            Some(MediaFrame::AudioConfig { .. })
+        ));
+        assert!(q.pop_front().unwrap().is_sequence_header());
+        assert!(q.pop_front().unwrap().is_video_key_frame());
+    }
+
+    #[test]
+    fn changed_video_config_is_published_with_its_keyframe() {
+        let now = Instant::now();
+        let mut q = queue(16, true);
+        q.seed(header(320, "low"), now).unwrap();
+        q.seed(video(1, true, "low"), now).unwrap();
+        q.offer(header(640, "low"), now).unwrap();
+        assert!(q.waiting_for_keyframe());
+        assert!(q.is_empty());
+        q.offer(video(2, true, "low"), now).unwrap();
+        assert!(q.pop_front().unwrap().is_sequence_header());
+        assert!(q.pop_front().unwrap().is_video_key_frame());
+    }
+
+    #[test]
+    fn age_and_recovery_deadlines_fire_on_a_quiet_source() {
+        let now = Instant::now();
+        let mut q = queue(4, true);
+        q.offer(video(1, true, "low"), now).unwrap();
+        let expiry = q.deadline().unwrap();
+        assert_eq!(expiry, now + Duration::from_secs(2));
+        assert_eq!(q.expire(expiry), Ok(Offer::WaitingForKeyframe));
+        let end = q.deadline().unwrap();
+        q.offer(video(10, false, "low"), expiry + Duration::from_millis(500))
+            .unwrap();
+        assert_eq!(q.deadline(), Some(end));
+        assert_eq!(q.expire(end), Err(DeliveryError::RecoveryTimeout));
+    }
+    #[test]
+    fn negotiated_video_wait_survives_audio_and_clears_on_keyframe_or_withdrawal() {
+        let now = Instant::now();
+        let mut q = queue(10, true);
+        assert_eq!(q.deadline(), None);
+        q.set_video_track(true, now);
+        let end = q.deadline().unwrap();
+        q.offer(audio(0), now).unwrap();
+        q.pop_front().unwrap();
+        q.set_video_track(true, now + Duration::from_millis(1));
+        assert_eq!(q.deadline(), Some(end));
+        assert_eq!(q.expire(end), Err(DeliveryError::RecoveryTimeout));
+
+        let mut q = queue(10, true);
+        q.set_video_track(true, now);
+        q.set_video_track(false, now);
+        assert_eq!(q.deadline(), None);
+        q.set_video_track(true, end);
+        assert!(q.waiting_for_keyframe());
+        q.offer(video(1, true, "new"), end).unwrap();
+        assert!(q.pop_front().unwrap().is_video_key_frame());
+        assert_eq!(q.deadline(), None);
+    }
+
+    #[test]
+    fn pure_audio_rolls_without_requesting_video() {
+        let now = Instant::now();
+        let mut q = queue(3, false);
+        for i in 0..450 {
+            q.offer(audio(i), now).unwrap();
+            assert!(q.len() <= 3);
+            assert!(!q.waiting_for_keyframe());
+        }
+        assert_eq!(q.pop_front().unwrap().get_decode_timestamp_ms(), 447);
+        assert_eq!(q.expire(now + Duration::from_secs(3)), Ok(Offer::Recovered));
+        assert!(q.is_empty());
+    }
+}

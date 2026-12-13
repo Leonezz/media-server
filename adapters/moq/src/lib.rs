@@ -49,12 +49,360 @@ mod tests {
     const TEST_IDR_NALU: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
     const TEST_NON_IDR_NALU: &[u8] = &[0x41, 0x9a, 0x24, 0x6c];
 
+    /// Run with `cargo test -p moq-adapter --release moq_payload_throughput -- --ignored --nocapture`.
+    /// Count only full payload allocations, excluding the common vectors of NAL descriptors.
+    #[test]
+    #[ignore = "manual copy/throughput comparison"]
+    fn moq_payload_throughput() {
+        use std::{hint::black_box, time::Instant};
+
+        const NAL_LEN: usize = 64 * 1024;
+        const OBJECTS: usize = 4096;
+        for (codec, header) in [("AVC", &[0x41u8][..]), ("HEVC", &[0x02, 0x01][..])] {
+            let mut raw = vec![0x55; NAL_LEN + 4];
+            raw[..4].copy_from_slice(&(NAL_LEN as u32).to_be_bytes());
+            raw[4..4 + header.len()].copy_from_slice(header);
+            let input = Bytes::from(raw);
+            let expected = &input[4 + header.len()..];
+            // Keep parsing identical to isolate the former &[u8] -> Bytes copy at the adapter boundary.
+            let parse = |copy: bool| {
+                let payload = if copy {
+                    Bytes::copy_from_slice(black_box(&input))
+                } else {
+                    black_box(&input).clone()
+                };
+                match codec {
+                    "AVC" => {
+                        crate::codec_bridge::parse_h264_payload(payload, Some(4))
+                            .unwrap()
+                            .0
+                            .remove(0)
+                            .body
+                    }
+                    _ => {
+                        crate::codec_bridge::parse_hevc_payload(payload, Some(4))
+                            .unwrap()
+                            .0
+                            .remove(0)
+                            .payload
+                    }
+                }
+            };
+            for copy in [true, false] {
+                assert_eq!(parse(copy), expected);
+                let mut samples = [0u128; 5];
+                for sample in &mut samples {
+                    let mut allocated = 0;
+                    let begin = Instant::now();
+                    for _ in 0..OBJECTS {
+                        let body = black_box(parse(copy));
+                        allocated += usize::from(body.as_ptr() != expected.as_ptr());
+                    }
+                    *sample = begin.elapsed().as_nanos();
+                    assert_eq!(allocated, if copy { OBJECTS } else { 0 });
+                }
+                samples.sort_unstable();
+                let allocations = if copy { OBJECTS } else { 0 };
+                let copied = allocations * input.len();
+                let objects_per_second = OBJECTS as u128 * 1_000_000_000 / samples[2].max(1);
+                eprintln!(
+                    "{codec} copy={copy} objects={OBJECTS} allocations={allocations} copied_bytes={copied} objects_per_second={objects_per_second}"
+                );
+            }
+        }
+    }
+
     fn make_test_video_config() -> VideoConfig {
-        let sps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_SPS_NALU)).unwrap();
-        let pps_nalu = NalUnit::decode_from_bytes(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+        let sps_nalu = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+        let pps_nalu = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
         let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nalu)).unwrap();
-        VideoConfig::from(AvcDecoderConfigurationRecord::from((&sps, &pps)))
+        VideoConfig::from(AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap())
+    }
+
+    fn test_avc_keyframe() -> MediaFrame {
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![NalUnit::decode_exact(TEST_IDR_NALU).unwrap()],
+            },
+        }
+    }
+
+    #[test]
+    fn catalog_and_inline_use_the_same_four_byte_length_without_mutating_source() {
+        let mut egress = MoqEgressEngine::default();
+        for width in [1u8, 2, 4] {
+            let mut config = make_test_video_config();
+            let VideoConfig::H264(cfg) = &mut config else {
+                unreachable!()
+            };
+            cfg.avc_decoder_configuration_record
+                .as_mut()
+                .unwrap()
+                .length_size_minus_one = width - 1;
+            let frame = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                layer_id: None,
+                config: Box::new(config),
+            };
+            egress.push_frame(&frame).unwrap();
+            let cat = egress.latest_catalog_object().unwrap();
+            let MsfCatalogDocument::Snapshot(cat) =
+                MsfCatalogDocument::from_json_slice(&cat.payload).unwrap()
+            else {
+                unreachable!()
+            };
+            let raw = cat.tracks[0].decoded_init_data().unwrap().unwrap();
+            assert_eq!(raw[4] & 3, 3);
+            let events = egress.push_frame(&test_avc_keyframe()).unwrap();
+            let Some(MoqEgressEvent::Object(obj)) = events.last() else {
+                unreachable!()
+            };
+            assert!(
+                obj.properties
+                    .contains(&LocProperty::VideoConfig(Bytes::from(raw)))
+            );
+            assert_eq!(obj.payload.len(), 9);
+            assert_eq!(&obj.payload[..4], &[0, 0, 0, 5]);
+            assert_eq!(&obj.payload[4..], TEST_IDR_NALU);
+            assert!(crate::codec_bridge::parse_h264_payload(obj.payload.clone(), Some(2)).is_err());
+            let MediaFrame::VideoConfig { config, .. } = frame else {
+                unreachable!()
+            };
+            assert_eq!(config.nalu_length_size(), Some(width));
+        }
+    }
+
+    #[test]
+    fn audio_groups_are_never_reused_when_video_arrives_late() {
+        let mut egress = MoqEgressEngine::new(4);
+        let audio = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::from_static(&[0x84, 0xff, 0xfe]),
+        };
+        for _ in 0..51 {
+            egress.push_frame(&audio).unwrap();
+        }
+        egress
+            .push_frame(&MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                layer_id: None,
+                config: Box::new(make_test_video_config()),
+            })
+            .unwrap();
+        let mut endings = vec![];
+        for index in 0..3 {
+            for event in egress.push_frame(&test_avc_keyframe()).unwrap() {
+                if let MoqEgressEvent::GroupEnded {
+                    track: MoqStandardTrackKind::Audio,
+                    group_id,
+                } = event
+                {
+                    assert_eq!(index, 0);
+                    endings.push(group_id.0);
+                }
+            }
+        }
+        assert_eq!(endings, [1]);
+        egress.push_frame(&audio).unwrap();
+        let objects = egress.fetch_range(
+            MoqStandardTrackKind::Audio,
+            Location {
+                group: GroupId(0),
+                object: ObjectId(49),
+            },
+            Location {
+                group: GroupId(2),
+                object: ObjectId(0),
+            },
+        );
+        assert_eq!(
+            objects
+                .iter()
+                .map(|o| (o.group_id.0, o.object_id.0))
+                .collect::<Vec<_>>(),
+            [(0, 49), (1, 0), (2, 0)]
+        );
+    }
+
+    #[test]
+    fn conflicting_parameter_sets_do_not_install_an_unannounced_codec() {
+        let mut engine = MoqEgressEngine::default();
+        let mut bad = make_test_video_config();
+        let VideoConfig::H264(cfg) = &mut bad else {
+            unreachable!()
+        };
+        cfg.sps.as_mut().unwrap().seq_parameter_set_id += 1;
+        assert!(
+            engine
+                .push_frame(&MediaFrame::VideoConfig {
+                    timestamp_nano: 0,
+                    layer_id: None,
+                    config: Box::new(bad),
+                })
+                .is_err()
+        );
+        assert!(engine.latest_catalog_object().is_none());
+        assert!(engine.push_frame(&test_avc_keyframe()).is_err());
+    }
+
+    #[test]
+    fn early_avc1_waits_for_length_width_and_rate_updates_keep_audio() {
+        let mut ingest = MoqIngestEngine::new();
+        let (audio, _) = crate::codec_bridge::build_audio_msf_track(
+            &AudioConfig::Opus(OpusConfig::default()),
+            Some(64000),
+        )
+        .unwrap();
+        let (video, _) = crate::codec_bridge::build_video_msf_track(
+            &make_test_video_config(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut payload = (TEST_IDR_NALU.len() as u32).to_be_bytes().to_vec();
+        payload.extend_from_slice(TEST_IDR_NALU);
+        let early = ingest
+            .on_media_object(
+                "video",
+                GroupId(0),
+                ObjectId(0),
+                &[
+                    LocProperty::Timestamp(200),
+                    LocProperty::CodecString(video.codec.clone().unwrap()),
+                ],
+                Bytes::from(payload),
+            )
+            .unwrap();
+        assert!(early.is_empty());
+        assert!(ingest.declared_media_track_names().is_empty());
+        let mut snap = MsfCatalog {
+            tracks: vec![audio, video],
+            ..Default::default()
+        };
+        let changes = ingest
+            .on_catalog_object(
+                &MsfCatalogDocument::Snapshot(snap.clone())
+                    .to_json_vec()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|item| matches!(item.frame, MediaFrame::Video { .. }))
+        );
+        snap.tracks[1].bitrate = Some(2500000);
+        snap.tracks[1].framerate = Some(25.0);
+        let changed = ingest
+            .on_catalog_object(&MsfCatalogDocument::Snapshot(snap).to_json_vec().unwrap())
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        let MediaFrame::Metadata { metadata, .. } = &changed[0].frame else {
+            panic!()
+        };
+        assert_eq!(metadata.audio_codec, Some(AudioCodecCommon::OPUS));
+        assert_eq!(metadata.audio_data_rate, Some(64.0));
+        assert_eq!(metadata.video_data_rate, Some(2500.0));
+        assert_eq!(metadata.frame_rate, Some(25.0));
+    }
+
+    #[test]
+    fn catalog_changes_are_atomic_and_opus_inference_is_per_track() {
+        let mut ingest = MoqIngestEngine::new();
+        let (a, _) = crate::codec_bridge::build_audio_msf_track(
+            &AudioConfig::Opus(OpusConfig::default()),
+            None,
+        )
+        .unwrap();
+        let (v, _) = crate::codec_bridge::build_video_msf_track(
+            &make_test_video_config(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut second = v.clone();
+        second.name = "alternate".into();
+        let snap = MsfCatalog {
+            tracks: vec![a, v, second],
+            ..MsfCatalog::default()
+        };
+        let bytes = MsfCatalogDocument::Snapshot(snap.clone())
+            .to_json_vec()
+            .unwrap();
+        let changes = ingest.on_catalog_object(&bytes).unwrap();
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|x| matches!(x.frame, MediaFrame::VideoConfig { .. }))
+                .count(),
+            2
+        );
+        let layers: Vec<_> = changes
+            .into_iter()
+            .map(|item| item.into_stream_frame())
+            .filter_map(|frame| frame.video_layer().map(str::to_owned))
+            .collect();
+        assert_eq!(layers, ["video", "alternate"]);
+        assert!(ingest.on_catalog_object(&bytes).unwrap().is_empty());
+        assert!(
+            ingest
+                .on_catalog_object(
+                    br#"{"deltaUpdate":true,"removeTracks":[{"name":"audio"},{"name":"missing"}]}"#
+                )
+                .is_err()
+        );
+        assert_eq!(ingest.catalog(), Some(&snap));
+        let audio = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+        ingest
+            .on_media_object(
+                "audio",
+                GroupId(0),
+                ObjectId(0),
+                &[LocProperty::Timestamp(100_000)],
+                audio.clone(),
+            )
+            .unwrap();
+        ingest
+            .on_media_object(
+                "video",
+                GroupId(0),
+                ObjectId(0),
+                &[LocProperty::Timestamp(99_000)],
+                Bytes::from_static(&[0, 0, 0, 5, 0x65, 0x88, 0x84, 0, 0x10]),
+            )
+            .unwrap();
+        assert!(
+            ingest
+                .on_media_object("audio", GroupId(0), ObjectId(3), &[], audio.clone())
+                .is_err()
+        );
+        let next = ingest
+            .on_media_object("audio", GroupId(0), ObjectId(1), &[], audio.clone())
+            .unwrap();
+        assert!(next[0].inferred_timestamp);
+        assert_eq!(next[0].frame.get_presentation_timestamp_ns(), 102_500_000);
+        assert!(
+            ingest
+                .on_media_object("audio", GroupId(0), ObjectId(3), &[], audio)
+                .is_err()
+        );
     }
 
     #[test]
@@ -70,8 +418,8 @@ mod tests {
             channels: ChannelLayout::Stereo,
         };
 
-        let idr_nal = NalUnit::decode_from_bytes(Bytes::from_static(TEST_IDR_NALU)).unwrap();
-        let p_nal = NalUnit::decode_from_bytes(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+        let idr_nal = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+        let p_nal = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
 
         let input_frames = vec![
             MediaFrame::VideoConfig {
@@ -103,7 +451,7 @@ mod tests {
                     ChannelLayout::Stereo,
                     20_000_000,
                 ),
-                payload: Bytes::from_static(b"opus-pkt-1"),
+                payload: Bytes::from_static(b"\x84\xff\xfe"),
             },
             MediaFrame::Video {
                 frame_info: VideoFrameInfo::new(
@@ -163,7 +511,9 @@ mod tests {
                             &obj.properties,
                             obj.payload,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into_iter()
+                        .map(|item| item.frame),
                 );
             }
         }
@@ -245,7 +595,10 @@ mod tests {
                 ],
                 Bytes::from(annexb),
             )
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .map(|item| item.frame)
+            .collect::<Vec<_>>();
 
         // Should synthesize VideoConfig from in-band SPS/PPS + emit KeyFrame Video
         assert_eq!(frames.len(), 2);
@@ -338,7 +691,9 @@ mod tests {
                             &obj.properties,
                             obj.payload,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into_iter()
+                        .map(|item| item.frame),
                 );
             }
         }
@@ -415,7 +770,9 @@ mod tests {
                             &obj.properties,
                             obj.payload,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into_iter()
+                        .map(|item| item.frame),
                 );
             }
         }
@@ -494,7 +851,9 @@ mod tests {
                                 &obj.properties,
                                 obj.payload,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into_iter()
+                            .map(|item| item.frame),
                     );
                 }
             }
@@ -573,7 +932,9 @@ mod tests {
                                 &obj.properties,
                                 obj.payload,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into_iter()
+                            .map(|item| item.frame),
                     );
                 }
             }

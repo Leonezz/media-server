@@ -182,9 +182,10 @@ impl Answerer<'_> {
                 sections.push(local.media(&track, direction, &caps, bundle_mids.is_empty()));
                 bundle_mids.push(mid);
             } else {
-                sections.push(build_rejected_media(media, &mid));
+                sections.push(build_rejected_media(media, &mid)?);
             }
         }
+        super::validate_bundle(video.as_ref(), audio.as_ref())?;
         if video.is_none() && audio.is_none() {
             return Err(WebRtcProtoError::Negotiation(
                 "no compatible video (H.264/H.265/AV1/VP9/VP8) or audio (Opus) codec found in offer".into(),
@@ -201,7 +202,7 @@ impl Answerer<'_> {
             ),
         };
         Ok(Response {
-            sdp: local.session(bundle_mids, sections, &local_semantic),
+            sdp: local.session(bundle_mids, sections, &local_semantic)?,
             extensions,
             video,
             audio,

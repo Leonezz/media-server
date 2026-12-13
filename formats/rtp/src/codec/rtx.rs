@@ -5,7 +5,7 @@ use std::{fmt, str::FromStr};
 use tokio_util::bytes::BytesMut;
 use wire_codec::{ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::{header::RtpHeader, packet::RtpTrivialPacket};
+use crate::{header::PayloadType, packet::RtpTrivialPacket};
 
 /// Parsed RFC 4588 §8.1 `a=fmtp:<rtx-pt> apt=<associated-pt>[;rtx-time=<ms>]` parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -111,7 +111,7 @@ pub enum RtxUnwrapOutcome {
 /// the caller can attach fresh transport-layer extensions (`mid`, `abs-send-time`, `transport-wide-cc`).
 pub fn wrap_rtx_packet(
     orig: &RtpTrivialPacket,
-    rtx_payload_type: u8,
+    rtx_payload_type: PayloadType,
     rtx_ssrc: u32,
     rtx_seq: u16,
 ) -> RtpTrivialPacket {
@@ -120,20 +120,11 @@ pub fn wrap_rtx_packet(
     writer.write_u16_be(orig.header.sequence_number);
     writer.write_slice(&orig.payload);
 
-    let header = RtpHeader {
-        version: 2,
-        padding: false,
-        extension: false,
-        csrc_count: orig.header.csrc_list.len() as u8,
-        marker: orig.header.marker,
-        payload_type: rtx_payload_type,
-        sequence_number: rtx_seq,
-        timestamp: orig.header.timestamp,
-        ssrc: rtx_ssrc,
-        csrc_list: orig.header.csrc_list.clone(),
-        header_extension: None,
-    };
-
+    let mut header = orig.header.clone();
+    header.clear_extension();
+    header.set_payload_type(rtx_payload_type);
+    header.ssrc = rtx_ssrc;
+    header.sequence_number = rtx_seq;
     RtpTrivialPacket::new(header, rtx_payload.freeze())
 }
 
@@ -151,10 +142,15 @@ pub fn unwrap_rtx_packet(
         return RtxUnwrapOutcome::Malformed;
     };
     let orig_payload = reader.read_remaining_bytes();
+    if orig_payload.is_empty() {
+        return RtxUnwrapOutcome::PaddingProbe;
+    }
 
     let mut header = rtx_pkt.header.clone();
-    header.padding = false;
-    header.payload_type = media_payload_type;
+    let Ok(payload_type) = PayloadType::try_from(media_payload_type) else {
+        return RtxUnwrapOutcome::Malformed;
+    };
+    header.set_payload_type(payload_type);
     header.sequence_number = original_seq;
     header.ssrc = media_ssrc;
 
@@ -185,8 +181,7 @@ mod tests {
 
     #[test]
     fn test_rtx_wrap_unwrap_and_padding_probe() {
-        let orig_hdr = RtpHeaderBuilder::new()
-            .payload_type(96)
+        let orig_hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .sequence_number(0xBEEF)
             .timestamp(180_000)
             .ssrc(0x1122_3344)
@@ -194,8 +189,8 @@ mod tests {
             .build();
         let orig_pkt = RtpTrivialPacket::new(orig_hdr, Bytes::from_static(b"H264_IDR_SLICE"));
 
-        let rtx_pkt = wrap_rtx_packet(&orig_pkt, 97, 0x9988_7766, 42);
-        assert_eq!(rtx_pkt.header.payload_type, 97);
+        let rtx_pkt = wrap_rtx_packet(&orig_pkt, 97u8.try_into().unwrap(), 0x9988_7766, 42);
+        assert_eq!(rtx_pkt.header.payload_type(), 97);
         assert_eq!(rtx_pkt.header.ssrc, 0x9988_7766);
         assert_eq!(rtx_pkt.header.sequence_number, 42);
         assert_eq!(rtx_pkt.header.timestamp, 180_000);
@@ -208,7 +203,7 @@ mod tests {
                 packet,
             } => {
                 assert_eq!(original_seq, 0xBEEF);
-                assert_eq!(packet.header.payload_type, 96);
+                assert_eq!(packet.header.payload_type(), 96);
                 assert_eq!(packet.header.ssrc, 0x1122_3344);
                 assert_eq!(packet.header.sequence_number, 0xBEEF);
                 assert_eq!(packet.header.timestamp, 180_000);
@@ -219,25 +214,23 @@ mod tests {
         }
 
         // Empty payload after stripping RTP padding -> PaddingProbe
-        let probe_hdr = RtpHeaderBuilder::new()
-            .payload_type(97)
+        let probe_hdr = RtpHeaderBuilder::new(97u8.try_into().unwrap())
             .sequence_number(43)
             .ssrc(0x9988_7766)
             .build();
-        let probe_pkt = RtpTrivialPacket {
-            header: probe_hdr.clone(),
-            payload: Bytes::new(),
-        };
+        let probe_pkt = RtpTrivialPacket::new(probe_hdr.clone(), Bytes::new());
         assert!(matches!(
             unwrap_rtx_packet(&probe_pkt, 96, 0x1122_3344),
             RtxUnwrapOutcome::PaddingProbe
         ));
 
         // 1-byte truncated payload -> Malformed
-        let bad_pkt = RtpTrivialPacket {
-            header: probe_hdr,
-            payload: Bytes::from_static(&[0xFF]),
-        };
+        let probe = RtpTrivialPacket::new(probe_hdr.clone(), Bytes::from_static(&[0, 42]));
+        assert!(matches!(
+            unwrap_rtx_packet(&probe, 96, 1),
+            RtxUnwrapOutcome::PaddingProbe
+        ));
+        let bad_pkt = RtpTrivialPacket::new(probe_hdr, Bytes::from_static(&[0xFF]));
         assert!(matches!(
             unwrap_rtx_packet(&bad_pkt, 96, 0x1122_3344),
             RtxUnwrapOutcome::Malformed

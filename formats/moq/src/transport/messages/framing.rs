@@ -17,14 +17,18 @@ pub fn encode_framed_message<F>(
 where
     F: FnOnce(&mut ByteWriter<'_>) -> MoqFormatResult<()>,
 {
-    write_varint_u64(writer, msg_type)?;
-    let slot = writer.reserve_u16_be();
-    write_body(writer)?;
-    writer.finish_u16_be(slot).map_err(|e| match e {
-        WireCodecError::LengthOverflow { value, .. } => MoqFormatError::MessageTooLarge(value),
-        other => MoqFormatError::Wire(other),
-    })?;
-    Ok(())
+    writer.transaction(|writer| {
+        write_varint_u64(writer, msg_type)?;
+        writer
+            .try_with_u16_be_len(write_body)
+            .map_err(|err| match err {
+                MoqFormatError::Wire(WireCodecError::LengthOverflow { value, .. }) => {
+                    MoqFormatError::MessageTooLarge(value)
+                }
+                other => other,
+            })?;
+        Ok(())
+    })
 }
 
 struct FrameHeader {

@@ -76,6 +76,8 @@ export function CliCommandsTab({
     cliKind === 'rtsp_play' || cliKind === 'rtmp_play' || cliKind === 'httpflv_play';
 
   const cliText = useMemo(() => {
+    if ((cliKind.startsWith('rtmp') || cliKind === 'obs') && !endpoints.rtmpPort) return 'RTMP 服务不可用';
+    if (cliKind.startsWith('rtsp') && !endpoints.rtspPort) return 'RTSP 服务不可用';
     const target = { httpBaseUrl: endpoints.httpBaseUrl, app, stream };
     const path = streamPath(app, stream);
     const gopFrames = cliFps * cliGopSec;

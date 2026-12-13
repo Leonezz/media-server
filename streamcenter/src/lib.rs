@@ -1,11 +1,11 @@
 pub mod control;
+mod delivery;
 pub mod errors;
 pub mod events;
 pub mod gop;
 pub mod metadata;
 pub mod mix_queue;
 pub mod obs;
-mod signal;
 pub mod stream_center;
 pub mod stream_source;
 

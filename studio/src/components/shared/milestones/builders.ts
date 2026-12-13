@@ -31,6 +31,11 @@ export interface FirstFrameTiming {
   atUnixMs?: number;
 }
 
+function eventOrder(a: EventRecord, b: EventRecord) {
+  return a.timestamp_unix_ms - b.timestamp_unix_ms ||
+    (a.runtime_id === b.runtime_id ? a.seq.length - b.seq.length || a.seq.localeCompare(b.seq) : 0);
+}
+
 export function findFirstEvent(
   events: EventRecord[],
   predicate: (e: EventRecord) => boolean,
@@ -38,7 +43,7 @@ export function findFirstEvent(
   let best: EventRecord | undefined;
   for (const ev of events) {
     if (!predicate(ev)) continue;
-    if (!best || ev.timestamp_unix_ms < best.timestamp_unix_ms) {
+    if (!best || eventOrder(ev, best) < 0) {
       best = ev;
     }
   }
@@ -57,30 +62,18 @@ export function mergeEntityEvents(
   globalEvents: EventRecord[],
   parentStream?: NodeReport<StreamSnapshot> | null,
 ): EventRecord[] {
-  const bySeq = new Map<number, EventRecord>();
-  for (const ev of report.recent_events) {
-    bySeq.set(ev.seq, ev);
+  const bySeq = new Map<string, EventRecord>();
+  const instance = report.meta.instance_id;
+  for (const ev of [...report.recent_events, ...globalEvents, ...(parentStream?.recent_events ?? [])]) {
+    const direct = ev.instance_id === instance;
+    const linked = ev.fields.session_id === report.meta.key &&
+      ev.instance_id !== undefined && ev.instance_id === parentStream?.meta.instance_id;
+    // HTTP signaling can precede registration. Its session key is a business UUID.
+    const signaling = ev.kind.startsWith('signaling.') && ev.node === report.meta.key &&
+      instance.startsWith(ev.runtime_id + '.');
+    if (direct || linked || signaling) bySeq.set(ev.runtime_id + '.' + ev.seq, ev);
   }
-  for (const ev of globalEvents) {
-    if (
-      ev.node === report.meta.key ||
-      (report.meta.kind === 'stream' && ev.stream === report.meta.key)
-    ) {
-      bySeq.set(ev.seq, ev);
-    }
-  }
-  if (parentStream) {
-    for (const ev of parentStream.recent_events) {
-      if (
-        ev.kind.startsWith('stream.') &&
-        (report.meta.kind === 'stream' ||
-          String(ev.fields.session_id ?? '').includes(report.meta.key))
-      ) {
-        bySeq.set(ev.seq, ev);
-      }
-    }
-  }
-  return Array.from(bySeq.values()).sort((a, b) => a.timestamp_unix_ms - b.timestamp_unix_ms);
+  return Array.from(bySeq.values()).sort(eventOrder);
 }
 
 export function buildMilestoneSteps(params: {
@@ -273,7 +266,7 @@ export function buildMilestoneSteps(params: {
         {
           id: 'alloc',
           title: 'TURN Allocate 分配中继地址',
-          detail: `${s.five_tuple} ──▶ Relay ${s.relayed_addr} (用户 ${s.username || '-'})`,
+          detail: `${s.five_tuple} ──▶ Relay ${s.relayed_addr}`,
           status: 'done',
           atUnixMs: t0,
           relMs: 0,
@@ -302,7 +295,7 @@ export function buildMilestoneSteps(params: {
         {
           id: 'alloc-req',
           title: '发起 TURN Allocate 请求与长期凭据鉴权',
-          detail: `Server ${s.server_addr} · 用户 ${s.username || '-'} · 当前状态 ${s.state}`,
+          detail: `Server ${s.server_addr} · 当前状态 ${s.state}`,
           status: s.state === 'failed' ? 'error' : 'done',
           atUnixMs: t0,
           relMs: 0,

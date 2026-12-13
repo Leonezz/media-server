@@ -16,8 +16,8 @@ default = ["enabled", "prometheus"]
 # compile down to zero-sized no-ops so business crates need zero #[cfg] attributes.
 enabled = [
     "dep:arc-swap",
+    "dep:uuid",
     "dep:metrics",
-    "dep:tracing-subscriber",
     "dep:tokio",
 ]
 
@@ -36,17 +36,23 @@ cpu-stats = ["enabled", "dep:libc"]
 # Optional on-demand SIGPROF CPU stack sampling & Flamegraph generation
 cpu-profiling = ["cpu-stats", "dep:pprof", "dep:fxprof-processed-profile", "tokio/time", "tokio/rt"]
 
+# Parse endpoints in the application even when export is disabled.
+otlp-config = ["dep:url"]
+
 # Optional OpenTelemetry OTLP/HTTP v1 trace exporter (Jaeger / Grafana Tempo / Collector)
 otlp = [
     "enabled",
-    "dep:url",
-    "dep:sha2",
-    "dep:rand",
-    "tokio/macros",
-    "tokio/net",
-    "tokio/io-util",
-    "tokio/time",
-    "tokio/rt",
+    "otlp-config",
+    "dep:async-trait",
+    "dep:opentelemetry-http",
+    "dep:opentelemetry-proto",
+    "dep:prost",
+    "dep:reqwest",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:tracing-opentelemetry",
+    "dep:tracing-subscriber",
 ]
 
 [dependencies]
@@ -58,7 +64,8 @@ serde_json = { workspace = true }
 arc-swap = { workspace = true, optional = true }
 metrics = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["registry", "std"], optional = true }
-tokio = { workspace = true, features = ["sync"], optional = true }
+tokio = { workspace = true, features = ["sync", "rt", "time"], optional = true }
+uuid = { workspace = true, features = ["v4"], optional = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 hdrhistogram = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
@@ -66,5 +73,12 @@ libc = { workspace = true, optional = true }
 pprof = { workspace = true, optional = true }
 fxprof-processed-profile = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
-rand = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+opentelemetry-http = { workspace = true, optional = true }
+opentelemetry-proto = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }

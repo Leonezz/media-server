@@ -15,6 +15,7 @@ use super::node::TurnAllocationNode;
 /// Cloneable runtime probe attached to [`crate::allocation::Allocation`] and its relay tasks.
 #[derive(Debug, Clone, Default)]
 pub struct TurnAllocationObs {
+    events: observability::EventSink,
     obs_id: Option<String>,
     node: Option<Arc<TurnAllocationNode>>,
 }
@@ -22,35 +23,20 @@ pub struct TurnAllocationObs {
 /// Lifecycle RAII guard held by the spawned TURN allocation runner task.
 #[derive(Debug)]
 pub struct TurnAllocationGuard {
-    obs_id: String,
-    relay_addr: SocketAddr,
     guard: NodeGuard<TurnAllocationNode>,
 }
 
 impl TurnAllocationGuard {
     pub fn close(self, reason: &str) {
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "turn",
-            "role" => "allocation"
-        )
-        .decrement(1.0);
-        observability::obs_event!(
-            info,
-            node = %self.obs_id,
-            domain = "turn",
-            kind = "turn.closed",
-            relayed_addr = %self.relay_addr,
-            reason = %reason,
-        );
         self.guard.close_with(reason);
     }
 }
 
 impl TurnAllocationObs {
-    pub const fn noop() -> Self {
+    pub fn noop() -> Self {
         Self {
             obs_id: None,
+            events: Default::default(),
             node: None,
         }
     }
@@ -60,7 +46,6 @@ impl TurnAllocationObs {
         remote_addr: SocketAddr,
         relay_addr: SocketAddr,
         five_tuple: &FiveTuple,
-        username: &str,
         initial_expiry: Instant,
     ) -> (Self, TurnAllocationGuard) {
         let obs_id = Uuid::now_v7().to_string();
@@ -73,36 +58,28 @@ impl TurnAllocationObs {
             TurnAllocationNode::new(
                 format!("{:?}", five_tuple),
                 relay_addr.to_string(),
-                username.to_owned(),
                 initial_expiry,
             ),
         );
         let node = guard.arc();
 
-        observability::gauge!(
-            "yams.sessions.active",
-            "protocol" => "turn",
-            "role" => "allocation"
-        )
-        .increment(1.0);
+        guard.activate("turn", "allocation", "turn.closed", None);
         observability::obs_event!(
-            info,
-            node = %obs_id,
-            domain = "turn",
-            kind = "turn.allocated",
-            relayed_addr = %relay_addr,
-            peer = %remote_addr,
+            guard.events(),
+            Info,
+            "turn",
+            "turn.allocated",
+            node = (obs_id).to_string(),
+            relayed_addr = (relay_addr).to_string(),
+            peer = (remote_addr).to_string(),
         );
 
         let probe = Self {
-            obs_id: Some(obs_id.clone()),
+            events: guard.events(),
+            obs_id: Some(obs_id),
             node: Some(node),
         };
-        let lifecycle = TurnAllocationGuard {
-            obs_id,
-            relay_addr,
-            guard,
-        };
+        let lifecycle = TurnAllocationGuard { guard };
         (probe, lifecycle)
     }
 
@@ -112,11 +89,12 @@ impl TurnAllocationObs {
         }
         if let Some(ref node_key) = self.obs_id {
             observability::obs_event!(
-                warn,
-                node = %node_key,
-                domain = "turn",
-                kind = "turn.unauthorized_peer_dropped",
-                peer = %peer,
+                self.events,
+                Warn,
+                "turn",
+                "turn.unauthorized_peer_dropped",
+                node = (node_key).to_string(),
+                peer = (peer).to_string(),
             );
         }
     }
@@ -148,10 +126,11 @@ impl TurnAllocationObs {
         }
         if let Some(ref node_key) = self.obs_id {
             observability::obs_event!(
-                info,
-                node = %node_key,
-                domain = "turn",
-                kind = "turn.refreshed",
+                self.events,
+                Info,
+                "turn",
+                "turn.refreshed",
+                node = (node_key).to_string(),
                 lifetime_s = lifetime.as_secs(),
             );
         }
@@ -169,12 +148,13 @@ impl TurnAllocationObs {
         }
         if let Some(ref node_key) = self.obs_id {
             observability::obs_event!(
-                info,
-                node = %node_key,
-                domain = "turn",
-                kind = "turn.channel_bound",
+                self.events,
+                Info,
+                "turn",
+                "turn.channel_bound",
+                node = (node_key).to_string(),
                 channel_number = channel_number as u64,
-                peer = %peer_addr,
+                peer = (peer_addr).to_string(),
             );
         }
     }
@@ -190,11 +170,12 @@ impl TurnAllocationObs {
         }
         if let Some(ref node_key) = self.obs_id {
             observability::obs_event!(
-                info,
-                node = %node_key,
-                domain = "turn",
-                kind = "turn.permission_created",
-                peers = %peer_ips_csv,
+                self.events,
+                Info,
+                "turn",
+                "turn.permission_created",
+                node = (node_key).to_string(),
+                peers = (peer_ips_csv).to_string(),
             );
         }
     }

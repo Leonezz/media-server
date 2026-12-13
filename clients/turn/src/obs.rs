@@ -21,7 +21,6 @@ pub struct TurnChannelBindingSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnClientSnapshot {
     pub server_addr: String,
-    pub username: String,
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relayed_addr: Option<String>,
@@ -39,7 +38,6 @@ pub struct TurnClientSnapshot {
 #[derive(Debug)]
 pub struct TurnClientNode {
     pub server_addr: String,
-    pub username: String,
     pub state: StateCell<String>,
     pub relayed_addr: StateCell<String>,
     pub mapped_addr: StateCell<String>,
@@ -51,10 +49,9 @@ pub struct TurnClientNode {
 }
 
 impl TurnClientNode {
-    pub fn new(server_addr: String, username: String) -> Self {
+    pub fn new(server_addr: String) -> Self {
         Self {
             server_addr,
-            username,
             state: StateCell::with_initial("idle".to_owned()),
             relayed_addr: StateCell::new(),
             mapped_addr: StateCell::new(),
@@ -82,7 +79,6 @@ impl Introspectable for TurnClientNode {
 
         TurnClientSnapshot {
             server_addr: self.server_addr.clone(),
-            username: self.username.clone(),
             state: self.state.get_cloned().unwrap_or_else(|| "idle".to_owned()),
             relayed_addr: self.relayed_addr.get_cloned(),
             mapped_addr: self.mapped_addr.get_cloned(),
@@ -112,16 +108,15 @@ impl TurnClientObs {
         }
     }
 
-    pub fn register(hub: &ObservabilityHub, server_addr: SocketAddr, username: &str) -> Self {
+    pub fn register(hub: &ObservabilityHub, server_addr: SocketAddr) -> Self {
         let obs_id = Uuid::now_v7().to_string();
         let mut labels = BTreeMap::new();
         labels.insert("server".to_owned(), server_addr.to_string());
         let guard = hub.register(
             &obs_id,
             labels,
-            TurnClientNode::new(server_addr.to_string(), username.to_owned()),
+            TurnClientNode::new(server_addr.to_string()),
         );
-        observability::gauge!("yams.turn.client_allocations_active").increment(1.0);
         Self {
             obs_id: Some(obs_id),
             guard: Some(guard),
@@ -167,6 +162,7 @@ impl TurnClientObs {
                 rtt,
                 ..
             } => {
+                g.activate("turn", "client", "turn.client_closed", None);
                 g.relayed_addr.set(relayed_addr.to_string());
                 if let Some(m) = mapped_addr {
                     g.mapped_addr.set(m.to_string());
@@ -176,11 +172,12 @@ impl TurnClientObs {
                 }
                 if let Some(ref id) = self.obs_id {
                     observability::obs_event!(
-                        info,
-                        node = %id,
-                        domain = "turn",
-                        kind = "turn.client_allocated",
-                        relayed_addr = %relayed_addr,
+                        g.events(),
+                        Info,
+                        "turn",
+                        "turn.client_allocated",
+                        node = (id).to_string(),
+                        relayed_addr = (relayed_addr).to_string(),
                     );
                 }
             }
@@ -202,11 +199,12 @@ impl TurnClientObs {
             TurnClientEvent::Failed { reason } => {
                 if let Some(ref id) = self.obs_id {
                     observability::obs_event!(
-                        warn,
-                        node = %id,
-                        domain = "turn",
-                        kind = "turn.client_failed",
-                        reason = %reason,
+                        g.events(),
+                        Warn,
+                        "turn",
+                        "turn.client_failed",
+                        node = (id).to_string(),
+                        reason = (reason).to_string(),
                     );
                 }
             }
@@ -216,7 +214,6 @@ impl TurnClientObs {
 
     pub fn close(&mut self, reason: &str) {
         if let Some(guard) = self.guard.take() {
-            observability::gauge!("yams.turn.client_allocations_active").decrement(1.0);
             guard.close_with(reason);
         }
     }

@@ -1,18 +1,8 @@
-use std::{net::IpAddr, sync::Arc};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 pub type DynamicCertHashesGetter = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct HttpServerConfig {
-    // ip address to serve on
-    pub address: IpAddr,
-    // port to serve on
-    pub port: u16,
-    // number of threads to use for executing futures
-    pub workers: u64,
-}
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct ProtocolEndpointInfo {

@@ -5,21 +5,22 @@ use std::{
     future::pending,
     time::{Duration, Instant},
 };
+use webrtc_signaling::{WebRtcPatchSessionResponse, WebRtcSignalingError};
 
 use futures::future::BoxFuture;
-use server_utils::contracts::webrtc::{WebRtcPatchSessionResponse, WebRtcSignalingError};
 use stream_center::errors::StreamCenterResult;
-use tokio::{sync::oneshot, time};
+use tokio::time;
 
 use super::{StreamHandle, WebRtcSession};
-use crate::{engine::WebRtcPeerEngine, errors::signaling_error, negotiate::NegotiatedSession};
+use crate::{errors::signaling_error, negotiate::NegotiatedSession};
 
-type Responder = oneshot::Sender<Result<WebRtcPatchSessionResponse, WebRtcSignalingError>>;
+type Responder = webrtc_signaling::server::Responder<WebRtcPatchSessionResponse>;
 
 pub(super) struct PendingAnswer {
     candidate: NegotiatedSession,
     validation: BoxFuture<'static, StreamCenterResult<()>>,
     deadline: time::Instant,
+    expires_at: Option<time::Instant>,
     responder: Responder,
 }
 
@@ -29,6 +30,7 @@ impl PendingAnswer {
         session: &WebRtcSession,
         if_match: Option<&str>,
         answer: &str,
+        expires_at: Option<time::Instant>,
         responder: Responder,
     ) {
         if responder.is_closed() {
@@ -64,8 +66,11 @@ impl PendingAnswer {
         };
         *slot = Some(Self {
             candidate,
+            expires_at,
             validation: Box::pin(validation),
-            deadline: time::Instant::now() + Duration::from_secs(5),
+            deadline: responder
+                .deadline()
+                .min(time::Instant::now() + Duration::from_secs(5)),
             responder,
         });
     }
@@ -78,7 +83,7 @@ impl PendingAnswer {
             biased;
             _ = answer.responder.closed() => Err(WebRtcSignalingError::NotFound("PATCH cancelled".into())),
             result = time::timeout_at(answer.deadline, &mut answer.validation) => {
-                result.map_err(|_| WebRtcSignalingError::Internal("answer validation timed out".into()))?
+                result.map_err(|_| WebRtcSignalingError::Unavailable)?
                     .map_err(signaling_error)
             }
         }
@@ -86,11 +91,34 @@ impl PendingAnswer {
 
     pub(super) fn complete(
         self,
-        engine: &mut WebRtcPeerEngine,
+        session: &mut WebRtcSession,
         result: Result<(), WebRtcSignalingError>,
     ) {
-        if !self.responder.is_closed() {
-            let reply = result.and_then(|()| engine.commit_answer(Instant::now(), self.candidate));
+        if session.cancel.is_cancelled() {
+            let _ = self
+                .responder
+                .send(Err(WebRtcSignalingError::NotFound("session closed".into())));
+            return;
+        }
+        if self
+            .expires_at
+            .is_some_and(|deadline| time::Instant::now() >= deadline)
+        {
+            let _ = self.responder.send(Err(WebRtcSignalingError::Forbidden));
+            return;
+        }
+        if result.is_err() || self.responder.begin_mutation() {
+            let tracks = (
+                self.candidate.audio.is_some(),
+                self.candidate.video.is_some(),
+            );
+            let reply =
+                result.and_then(|()| session.engine.commit_answer(Instant::now(), self.candidate));
+            if reply.is_ok()
+                && let StreamHandle::Subscribe(sub) = &mut session.stream_handle
+            {
+                sub.restrict_tracks(tracks.0, tracks.1);
+            }
             let _ = self.responder.send(reply);
         }
     }

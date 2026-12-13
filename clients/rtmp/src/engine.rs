@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 use tokio_util::bytes::{Buf, BytesMut};
 
 use crate::{
-    errors::RtmpClientResult,
+    errors::{RtmpClientError, RtmpClientResult},
     handshake::{
         RtmpClientHandshakeEngine, RtmpClientHandshakePolicy, RtmpNegotiatedHandshakeMode,
     },
@@ -151,7 +151,7 @@ pub struct RtmpClientEngine {
     pending_txs: HashMap<u64, RtmpS2CCommandsType>,
 
     flv_demux_state: FlvDemuxState,
-    publish_nalu_length_size: Option<u8>,
+    flv_mux: flv_adapter::FlvMuxState,
 
     sequencer: TapSequencer,
     inbound_csid_units: HashMap<u32, ChunkUnits>,
@@ -187,7 +187,7 @@ impl RtmpClientEngine {
             next_tx_id: 2,
             pending_txs: HashMap::new(),
             flv_demux_state: FlvDemuxState::default(),
-            publish_nalu_length_size: None,
+            flv_mux: flv_adapter::FlvMuxState::default(),
             sequencer: TapSequencer::new(),
             inbound_csid_units: HashMap::new(),
             frames_received: 0,
@@ -246,6 +246,16 @@ impl RtmpClientEngine {
     #[inline]
     pub fn has_pending_outbound(&self) -> bool {
         !self.out_buf.is_empty()
+    }
+
+    pub(crate) fn finish_play_input(&self) -> RtmpClientResult<()> {
+        if !self.is_playing() {
+            return Err(RtmpClientError::UnexpectedEof("play negotiation"));
+        }
+        if !self.in_buf.is_empty() || self.chunk_reader.incomplete_bytes() != 0 {
+            return Err(RtmpClientError::UnexpectedEof("partial chunk or message"));
+        }
+        Ok(())
     }
 
     pub fn feed_inbound(&mut self, now: Instant, bytes: &[u8]) {

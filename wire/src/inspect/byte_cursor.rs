@@ -4,7 +4,7 @@ mod traced;
 
 use std::{borrow::Cow, fmt};
 
-use tokio_util::bytes::Bytes;
+use bytes::Bytes;
 
 use crate::{
     errors::{WireCodecError, WireCodecResult},
@@ -58,7 +58,10 @@ pub trait ByteCursor {
     fn u32_le_indexed(&mut self, field: FieldSpec, index: u32) -> WireCodecResult<u32>;
     fn u64_be(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
     fn u64_le(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
-    fn uleb128(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
+    fn uleb128(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
+        self.uleb128_bounded(field, 10)
+    }
+    fn uleb128_bounded(&mut self, field: FieldSpec, max_bytes: usize) -> WireCodecResult<u64>;
     fn quic_varint(&mut self, field: FieldSpec) -> WireCodecResult<u64>;
 
     fn array<const N: usize>(&mut self, field: FieldSpec) -> WireCodecResult<[u8; N]>;

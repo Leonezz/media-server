@@ -3,6 +3,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum RtspServerError {
+    #[error("RTSP outbound queue limit exceeded")]
+    OutputLimit,
     #[error("io error: {0}")]
     IoError(#[from] std::io::Error),
     #[error("rtsp message error: {0}")]

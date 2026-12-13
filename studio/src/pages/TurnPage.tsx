@@ -168,7 +168,7 @@ export function TurnPage() {
                       </span>
                     </div>
                     <div className="text-[11px] text-zinc-400 truncate">
-                      Server {s.server_addr} · 用户 {s.username || '-'}
+                      Server {s.server_addr}
                     </div>
                     <div className="text-[11px] text-zinc-300">
                       TX {formatKbps(s.tx_kbps)} · RX {formatKbps(s.rx_kbps)}

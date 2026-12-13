@@ -35,7 +35,13 @@ fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
     let peer_ssrc = 0x5566_7788;
     engine.add_track(video_ssrc, 90_000, 1_000_000, Some("yams".into()), 64);
     engine.set_track_codec(video_ssrc, 96, iana_formats::media_types::SUBTYPE_H264);
-    engine.configure_outbound_rtx(video_ssrc, rtx_ssrc, 97, 90_000, Some("yams".into()));
+    engine.configure_outbound_rtx(
+        video_ssrc,
+        rtx_ssrc,
+        97u8.try_into().unwrap(),
+        90_000,
+        Some("yams".into()),
+    );
 
     let mut dedicated = RtpTrackEngine::new(
         video_ssrc,
@@ -45,11 +51,10 @@ fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
         64,
         anchor,
     );
-    dedicated.configure_outbound_rtx(rtx_ssrc, 97);
+    dedicated.configure_outbound_rtx(rtx_ssrc, 97u8.try_into().unwrap());
     let sr_send_time = t0 + Duration::from_millis(100);
     for seq in 10..=14u16 {
-        let hdr = RtpHeaderBuilder::new()
-            .payload_type(96)
+        let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .sequence_number(seq)
             .timestamp(u32::from(seq) * 3000)
             .ssrc(video_ssrc)
@@ -76,11 +81,11 @@ fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
         .last_sr(lsr)
         .delay_since_last_sr(dlsr)
         .build();
-    let mut rr_pkt = RtcpReceiverReport::builder()
-        .report_blocks(vec![rb])
-        .build()
-        .unwrap();
-    rr_pkt.sender_ssrc = peer_ssrc;
+    let rr_pkt = RtcpReceiverReport::builder()
+        .ssrc(peer_ssrc)
+        .report_block(rb)
+        .unwrap()
+        .build();
     let rr = RtcpPacket::ReceiverReport(rr_pkt);
     let sdes = RtcpPacket::SourceDescription(
         RtcpSourceDescriptionPacket::builder()
@@ -148,7 +153,7 @@ fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
                         );
                     }
                     assert_eq!(retransmit_packets[0].header.ssrc, rtx_ssrc);
-                    assert_eq!(retransmit_packets[0].header.payload_type, 97);
+                    assert_eq!(retransmit_packets[0].header.payload_type(), 97);
                     assert_eq!(retransmit_packets[0].header.sequence_number, 1);
                     assert_eq!(&retransmit_packets[0].payload[..2], &[0, 10]);
                     assert_eq!(retransmit_packets[1].header.sequence_number, 2);
@@ -174,12 +179,19 @@ fn test_muxed_engine_nack_retransmit_pli_and_rtt() {
     let snap = engine
         .inspect_outbound_track(video_ssrc, rr_recv_time)
         .unwrap();
+    assert_eq!(
+        dedicated.inspect_outbound(rr_recv_time).retransmitted_pkts,
+        0
+    );
+    for packet in prepared {
+        dedicated.confirm_retransmission(rr_recv_time, packet);
+    }
     let other = dedicated.inspect_outbound(rr_recv_time);
     assert_eq!(snap.retransmitted_pkts, other.retransmitted_pkts);
     assert_eq!(snap.rtx_packets_tx, other.rtx_packets_tx);
     assert_eq!(snap.rtx_bytes_tx, other.rtx_bytes_tx);
     assert_eq!(snap.pli_rx_count, other.pli_rx_count);
-    assert_eq!(snap.packets_tx, 4);
+    assert_eq!(snap.packets_tx, 5);
     assert_eq!(snap.sr_tx_count, 1);
     assert_eq!(snap.rr_rx_count, 1);
     assert_eq!(snap.nack_rx_count, 1);
@@ -207,10 +219,9 @@ fn dedicated_and_muxed_receivers_share_nack_cooldown_and_abandonment() {
         mux.add_track(ssrc, 90_000, 512_000, None, 32);
     }
     for seq in [65534, 0] {
-        let header = RtpHeaderBuilder::new()
+        let header = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .ssrc(media)
             .sequence_number(seq)
-            .payload_type(96)
             .build();
         let bytes = RtpTrivialPacket::new(header, Bytes::from_static(b"data"))
             .encode_to_bytes()

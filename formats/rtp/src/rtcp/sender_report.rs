@@ -6,7 +6,7 @@ use wire_codec::{
 
 use crate::{
     errors::{RtpError, RtpResult},
-    util::padding::{rtp_need_padding, rtp_write_padding},
+    util::padding::rtp_write_padding,
 };
 
 use super::{
@@ -113,17 +113,31 @@ impl WireEncode for SenderInfo {
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "rtcp_sender_report")]
 pub struct RtcpSenderReport {
-    #[wire(skip)]
-    pub header: RtcpCommonHeader,
     #[wire(hex)]
     pub sender_ssrc: u32,
     pub sender_info: SenderInfo,
     #[wire(rename = "report_block")]
-    pub report_blocks: Vec<ReportBlock>,
-    pub profile_specific_extension: Option<Bytes>,
+    report_blocks: Vec<ReportBlock>,
+    profile_specific_extension: Option<Bytes>,
 }
 
 impl RtcpSenderReport {
+    fn checked_header(&self) -> RtpResult<RtcpCommonHeader> {
+        RtcpCommonHeader::report(
+            RtcpPayloadType::SenderReport,
+            self.report_blocks.len(),
+            self.raw_encoded_len(),
+        )
+    }
+
+    pub fn report_blocks(&self) -> &[ReportBlock] {
+        &self.report_blocks
+    }
+
+    pub fn profile_specific_extension(&self) -> Option<&[u8]> {
+        self.profile_specific_extension.as_deref()
+    }
+
     pub fn builder() -> RtcpSenderReportBuilder {
         RtcpSenderReportBuilder::new()
     }
@@ -142,14 +156,7 @@ impl RtcpPacketSizeTrait for RtcpSenderReport {
     }
 
     fn get_header(&self) -> RtcpCommonHeader {
-        let raw_size = self.raw_encoded_len();
-        RtcpCommonHeader {
-            version: 2,
-            padding: rtp_need_padding(raw_size),
-            count: self.report_blocks.len() as u8,
-            payload_type: RtcpPayloadType::SenderReport,
-            length: (self.encoded_len() / 4 - 1) as u16,
-        }
+        self.checked_header().expect("validated RTCP report")
     }
 }
 
@@ -187,13 +194,14 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpSenderReport {
             None
         };
 
-        Ok(Self {
-            header,
+        let report = Self {
             sender_ssrc,
             sender_info,
             report_blocks,
             profile_specific_extension,
-        })
+        };
+        report.checked_header()?;
+        Ok(report)
     }
 }
 
@@ -265,26 +273,30 @@ impl RtcpSenderReportBuilder {
         self
     }
 
-    pub fn report_block(mut self, block: ReportBlock) -> Self {
+    pub fn report_block(mut self, block: ReportBlock) -> RtpResult<Self> {
+        block.validate()?;
         self.0.report_blocks.push(block);
-        self
+        self.0.checked_header()?;
+        Ok(self)
     }
 
-    pub fn report_blocks(mut self, mut blocks: Vec<ReportBlock>) -> Self {
-        self.0.report_blocks.append(&mut blocks);
-        self
-    }
-
-    pub fn extension(mut self, extension_bytes: Bytes) -> Self {
-        self.0.profile_specific_extension = Some(extension_bytes);
-        self
-    }
-
-    pub fn build(mut self) -> RtpResult<RtcpSenderReport> {
-        if self.0.report_blocks.len() > 31 {
+    pub fn report_blocks(mut self, blocks: Vec<ReportBlock>) -> RtpResult<Self> {
+        if blocks.len() > 31 - self.0.report_blocks.len() {
             return Err(RtpError::TooManyReportBlocks);
         }
-        self.0.header = self.0.get_header();
-        Ok(self.0)
+        for block in blocks {
+            self = self.report_block(block)?;
+        }
+        Ok(self)
+    }
+
+    pub fn extension(mut self, extension_bytes: Bytes) -> RtpResult<Self> {
+        self.0.profile_specific_extension = Some(extension_bytes);
+        self.0.checked_header()?;
+        Ok(self)
+    }
+
+    pub fn build(self) -> RtcpSenderReport {
+        self.0
     }
 }

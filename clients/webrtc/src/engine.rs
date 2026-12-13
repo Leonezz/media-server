@@ -101,10 +101,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         mtu: usize,
         tap: T,
     ) -> WebRtcClientResult<Self> {
+        // Even on ICE-TCP, one RTP datagram must fit a 16-bit frame.
         let mtu = if mtu == 0 {
             DEFAULT_CLIENT_MTU
         } else {
-            mtu.max(256)
+            mtu.min(u16::MAX as usize)
         };
         let dtls = match negotiated.dtls_setup {
             SetupRole::Passive => DtlsSession::new_server(cert.dtls_cert.clone(), now)?,
@@ -179,6 +180,11 @@ impl<T: WireTap> WebRtcClientEngine<T> {
     #[inline]
     pub fn mtu(&self) -> usize {
         self.mtu
+    }
+
+    /// Acknowledge an accepted transport write before recording sender statistics and RTX history.
+    pub fn record_sent_rtp(&mut self, packet: &RtpTrivialPacket, now: Instant) {
+        self.mux_engine.on_outgoing_rtp(packet, now);
     }
 
     pub fn pop_transmit(&mut self) -> Option<ClientTransmit> {
@@ -522,7 +528,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     .video
                     .as_ref()
                     .and_then(|v| v.rtx)
-                    .is_some_and(|r| rtp_pkt.header.payload_type == r.payload_type);
+                    .is_some_and(|r| rtp_pkt.header.payload_type() == r.payload_type);
 
                 let unit_id = if T::ENABLED {
                     let id = self.tap_seq.next_unit_id();
@@ -534,7 +540,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                             kind: TapTransportKind::Rtp {
                                 transport: wire_transport,
                                 ssrc: rtp_pkt.header.ssrc,
-                                payload_type: rtp_pkt.header.payload_type,
+                                payload_type: rtp_pkt.header.payload_type(),
                                 seq: rtp_pkt.header.sequence_number,
                                 timestamp: rtp_pkt.header.timestamp,
                                 marker: rtp_pkt.header.marker,
@@ -575,10 +581,14 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         if !self.can_send_media() {
             return Ok(None);
         }
-        if record_history {
-            self.mux_engine.on_outgoing_rtp(pkt, now);
-        }
         let raw = pkt.encode_to_bytes()?;
+        if self
+            .transport
+            .send_media_packet(now, &raw, self.mtu, record_history.then_some(pkt))?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let unit_id = if T::ENABLED {
             let id = self.tap_seq.next_unit_id();
             let transport = self.active_wire_transport();
@@ -590,13 +600,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
                     kind: TapTransportKind::Rtp {
                         transport,
                         ssrc: pkt.header.ssrc,
-                        payload_type: pkt.header.payload_type,
+                        payload_type: pkt.header.payload_type(),
                         seq: pkt.header.sequence_number,
                         timestamp: pkt.header.timestamp,
                         marker: pkt.header.marker,
                         is_rtx,
                     },
-                    payload: Bytes::copy_from_slice(&raw),
+                    payload: raw.clone(),
                 },
             );
             Some(id)
@@ -604,7 +614,6 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             None
         };
 
-        self.transport.send_rtp(now, &raw)?;
         Ok(unit_id)
     }
 

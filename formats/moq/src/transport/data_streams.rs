@@ -332,55 +332,77 @@ pub struct SubgroupObjectRecord {
     pub payload: Bytes,
 }
 
+fn checked_object_len(prefix: usize, length: u64) -> MoqFormatResult<usize> {
+    let value = usize::try_from(length)
+        .ok()
+        .and_then(|n| prefix.checked_add(n))
+        .unwrap_or(usize::MAX);
+    if value > DEFAULT_MAX_WIRE_FRAME_LEN {
+        return Err(WireCodecError::LengthOverflow {
+            value,
+            max: DEFAULT_MAX_WIRE_FRAME_LEN,
+        }
+        .into());
+    }
+    Ok(value)
+}
+
+// Validate each advertised length before waiting for the corresponding bytes.
+// A properties block must also leave room for at least the payload length.
+fn peek_object_len(
+    mut peek: ByteReader<&[u8]>,
+    size: usize,
+    has_properties: bool,
+) -> MoqFormatResult<Option<usize>> {
+    if has_properties {
+        let Some(prop_len) = peek.try_read_quic_varint() else {
+            return Ok(None);
+        };
+        let offset = size - peek.remaining();
+        let end = checked_object_len(offset, prop_len)?;
+        checked_object_len(end, 1)?;
+        if peek.advance(end - offset).is_err() {
+            return Ok(None);
+        }
+    }
+    let Some(len) = peek.try_read_quic_varint() else {
+        return Ok(None);
+    };
+    if len == 0 && peek.try_read_quic_varint().is_none() {
+        return Ok(None);
+    }
+    checked_object_len(size - peek.remaining(), len).map(Some)
+}
+
+fn take_object(buf: &mut BytesMut, len: Option<usize>) -> MoqFormatResult<Option<Bytes>> {
+    match len {
+        Some(len) if buf.len() >= len => Ok(Some(buf.split_to(len).freeze())),
+        None if buf.len() >= DEFAULT_MAX_WIRE_FRAME_LEN => Err(WireCodecError::LengthOverflow {
+            value: buf.len(),
+            max: DEFAULT_MAX_WIRE_FRAME_LEN,
+        }
+        .into()),
+        // Do not reserve a full object on the strength of its length field alone.
+        _ => Ok(None),
+    }
+}
+
 impl SubgroupObjectRecord {
     pub fn peek_frame_len_with(has_properties: bool, buf: &[u8]) -> MoqFormatResult<Option<usize>> {
         let mut peek = ByteReader::from_slice(buf);
         if peek.try_read_quic_varint().is_none() {
             return Ok(None);
         }
-        if has_properties {
-            let Some(prop_len) = peek.try_read_quic_varint() else {
-                return Ok(None);
-            };
-            if peek.advance(prop_len as usize).is_err() {
-                return Ok(None);
-            }
-        }
-        let Some(payload_len_u64) = peek.try_read_quic_varint() else {
-            return Ok(None);
-        };
-        let payload_len = payload_len_u64 as usize;
-        if payload_len == 0 {
-            if peek.try_read_quic_varint().is_none() {
-                return Ok(None);
-            }
-            Ok(Some(buf.len() - peek.remaining()))
-        } else {
-            let header_len = buf.len() - peek.remaining();
-            Ok(Some(header_len + payload_len))
-        }
+        peek_object_len(peek, buf.len(), has_properties)
     }
 
     /// Non-blocking Subgroup Object parser for incremental stream buffers.
     pub fn try_decode(has_properties: bool, buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        if buf.is_empty() {
-            return Ok(None);
-        }
-        let Some(frame_len) = Self::peek_frame_len_with(has_properties, &buf[..])? else {
+        let len = Self::peek_frame_len_with(has_properties, buf)?;
+        let Some(raw) = take_object(buf, len)? else {
             return Ok(None);
         };
-        if frame_len > DEFAULT_MAX_WIRE_FRAME_LEN {
-            return Err(MoqFormatError::Wire(WireCodecError::LengthOverflow {
-                value: frame_len,
-                max: DEFAULT_MAX_WIRE_FRAME_LEN,
-            }));
-        }
-        if buf.len() < frame_len {
-            buf.reserve(frame_len - buf.len());
-            return Ok(None);
-        }
-        let raw = buf.split_to(frame_len).freeze();
-        Self::decode_with_from_bytes(raw, has_properties).map(Some)
+        Self::decode_with_exact(raw, has_properties).map(Some)
     }
 }
 
@@ -423,8 +445,10 @@ impl WireInspectWith<bool> for SubgroupObjectRecord {
         let object_id_delta =
             read_varint_u64_cursor(cursor, f.object_id_delta, "subgroup_object.id_delta")?;
         let properties = if has_properties {
-            let prop_len =
-                read_varint_u64_cursor(cursor, f.prop_len, "subgroup_object.prop_len")? as usize;
+            let prop_len = checked_object_len(
+                0,
+                read_varint_u64_cursor(cursor, f.prop_len, "subgroup_object.prop_len")?,
+            )?;
             cursor
                 .sub_bytes(f.properties, prop_len, |sub| {
                     let bytes = sub.remaining_bytes(f.properties);
@@ -440,8 +464,10 @@ impl WireInspectWith<bool> for SubgroupObjectRecord {
         } else {
             Vec::new()
         };
-        let payload_len =
-            read_varint_u64_cursor(cursor, f.payload_len, "subgroup_object.payload_len")? as usize;
+        let payload_len = checked_object_len(
+            0,
+            read_varint_u64_cursor(cursor, f.payload_len, "subgroup_object.payload_len")?,
+        )?;
         let (status, payload) = if payload_len == 0 {
             let st = ObjectStatus::from_wire(read_varint_u64_cursor(
                 cursor,
@@ -493,7 +519,8 @@ pub struct FetchObjectRecord {
 impl FetchObjectRecord {
     #[inline]
     pub fn try_decode(buf: &mut BytesMut) -> MoqFormatResult<Option<Self>> {
-        FramedWireCodec::<Self>::new().decode(buf)
+        let len = Self::peek_frame_len(buf)?;
+        take_object(buf, len)?.map(Self::decode_exact).transpose()
     }
 }
 
@@ -542,8 +569,10 @@ impl WireInspect for FetchObjectRecord {
                 .u8(f.publisher_priority)
                 .map_err(|_| MoqFormatError::UnexpectedEof("fetch_object.priority"))?,
         );
-        let prop_len =
-            read_varint_u64_cursor(cursor, f.prop_len, "fetch_object.prop_len")? as usize;
+        let prop_len = checked_object_len(
+            0,
+            read_varint_u64_cursor(cursor, f.prop_len, "fetch_object.prop_len")?,
+        )?;
         let properties = cursor
             .sub_bytes(f.properties, prop_len, |sub| {
                 let bytes = sub.remaining_bytes(f.properties);
@@ -557,8 +586,10 @@ impl WireInspect for FetchObjectRecord {
                 other => other,
             })?;
 
-        let payload_len =
-            read_varint_u64_cursor(cursor, f.payload_len, "fetch_object.payload_len")? as usize;
+        let payload_len = checked_object_len(
+            0,
+            read_varint_u64_cursor(cursor, f.payload_len, "fetch_object.payload_len")?,
+        )?;
         let (status, payload) = if payload_len == 0 {
             let st = ObjectStatus::from_wire(read_varint_u64_cursor(
                 cursor,
@@ -605,25 +636,7 @@ impl WireFrame for FetchObjectRecord {
         if peek.advance(1).is_err() {
             return Ok(None);
         }
-        let Some(prop_len) = peek.try_read_quic_varint() else {
-            return Ok(None);
-        };
-        if peek.advance(prop_len as usize).is_err() {
-            return Ok(None);
-        }
-        let Some(payload_len_u64) = peek.try_read_quic_varint() else {
-            return Ok(None);
-        };
-        let payload_len = payload_len_u64 as usize;
-        if payload_len == 0 {
-            if peek.try_read_quic_varint().is_none() {
-                return Ok(None);
-            }
-            Ok(Some(buf.len() - peek.remaining()))
-        } else {
-            let header_len = buf.len() - peek.remaining();
-            Ok(Some(header_len + payload_len))
-        }
+        peek_object_len(peek, buf.len(), true)
     }
 }
 

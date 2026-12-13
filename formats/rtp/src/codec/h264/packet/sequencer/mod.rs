@@ -79,10 +79,12 @@ impl RtpH264BufferItem {
     }
 }
 
-const DEFAULT_BUFFER_CAPACITY: usize = 1000 * 1000;
-const DEFAULT_FRAGMENT_BUFFER_CAPACITY: usize = 500000;
+const DEFAULT_BUFFER_CAPACITY: usize = 8192;
+const DEFAULT_FRAGMENT_BUFFER_CAPACITY: usize =
+    crate::packet::sequencer::ReassemblyBudget::MAX_BYTES;
 
 pub struct RtpH264Sequencer {
+    budget: crate::packet::sequencer::ReassemblyBudget,
     buffer_capacity: usize,
     decode_order_number_cycles: usize,
     packetization_mode: PacketizationMode,
@@ -107,6 +109,7 @@ impl RtpH264Sequencer {
             de_interleaving_parameters
         );
         Self {
+            budget: Default::default(),
             buffer_capacity: DEFAULT_BUFFER_CAPACITY,
             fragments_buffer: Some(RtpH264FragmentsBuffer::new(
                 DEFAULT_FRAGMENT_BUFFER_CAPACITY,
@@ -115,7 +118,7 @@ impl RtpH264Sequencer {
 
             packetization_mode,
 
-            decoder_buffer: VecDeque::with_capacity(DEFAULT_BUFFER_CAPACITY),
+            decoder_buffer: VecDeque::new(),
             de_interleaving_buffer: if packetization_mode == PacketizationMode::Interleaved {
                 Some(DeInterleavingBuffer::new(de_interleaving_parameters))
             } else {
@@ -128,12 +131,25 @@ impl RtpH264Sequencer {
     }
 
     fn enqueue_decoder_buffer(&mut self, mut item: RtpH264BufferItem) -> RtpH264Result<()> {
-        if let Some(timestamp_grouper) = self.timestamp_grouper.as_mut() {
-            let groupped = timestamp_grouper.enqueue(item)?;
-            if groupped.is_none() {
-                return Ok(());
+        // NAL units are complete and in decoding order here. A lost AU marker
+        // must not discard parameter sets needed by the next intact IDR.
+        for nal in &item.nal_units {
+            match nal.header.nal_unit_type {
+                NALUType::SPS => self.sps = Some(nal.clone()),
+                NALUType::PPS => self.pps = Some(nal.clone()),
+                NALUType::IDRSlice => {
+                    item.sps = self.sps.clone();
+                    item.pps = self.pps.clone();
+                }
+                _ => {}
             }
-            item = groupped.unwrap();
+        }
+
+        if let Some(timestamp_grouper) = self.timestamp_grouper.as_mut() {
+            let Some(grouped) = timestamp_grouper.enqueue(item)? else {
+                return Ok(());
+            };
+            item = grouped;
         }
 
         if self.decoder_buffer.len() >= self.buffer_capacity {
@@ -144,17 +160,6 @@ impl RtpH264Sequencer {
             );
         }
 
-        for nal in &item.nal_units {
-            if nal.header.nal_unit_type == NALUType::SPS {
-                self.sps = Some(nal.clone());
-            } else if nal.header.nal_unit_type == NALUType::PPS {
-                self.pps = Some(nal.clone());
-            } else if matches!(nal.header.nal_unit_type, NALUType::IDRSlice) {
-                item.sps = self.sps.clone();
-                item.pps = self.pps.clone();
-            }
-        }
-
         self.decoder_buffer.push_back(item);
 
         Ok(())
@@ -162,7 +167,7 @@ impl RtpH264Sequencer {
 
     fn enqueue_de_interleaving_buffer(&mut self, item: RtpH264BufferItem) -> RtpH264Result<()> {
         if let Some(de_interleaving) = &mut self.de_interleaving_buffer {
-            de_interleaving.enqueue(item).unwrap();
+            de_interleaving.enqueue(item)?;
             de_interleaving
                 .try_dump()
                 .into_iter()
@@ -181,7 +186,7 @@ impl RtpH264Sequencer {
             "on_aggregated_packet",
             rtp_sequence_number = rtp_header.sequence_number,
             rtp_timestamp = rtp_header.timestamp,
-            rtp_payload_type = rtp_header.payload_type,
+            rtp_payload_type = rtp_header.payload_type(),
         )
         .entered();
         match packet.payload {
@@ -372,6 +377,13 @@ impl RtpH264Sequencer {
 
 impl RtpBufferedSequencer for RtpH264Sequencer {
     fn enqueue(&mut self, packet: crate::packet::RtpTrivialPacket) -> Result<(), RtpError> {
+        if let Err(error) = self.budget.admit(&packet) {
+            self.fragments_buffer = Some(RtpH264FragmentsBuffer::new(
+                DEFAULT_FRAGMENT_BUFFER_CAPACITY,
+            ));
+            self.timestamp_grouper = Some(TimestampGrouper::new());
+            return Err(error);
+        }
         let h264_packet: RtpH264Packet = packet
             .try_into()
             .map_err(|err| RtpError::H264SequenceFailed(format!("{}", err)))?;
@@ -388,4 +400,40 @@ impl RtpBufferedSequencer for RtpH264Sequencer {
             .map(|item| RtpBufferItem::Video(RtpBufferVideoItem::H264(item)))
             .collect()
     }
+}
+
+#[test]
+fn fu_gaps_and_source_changes_cannot_splice_frames() {
+    use crate::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
+    use tokio_util::bytes::Bytes;
+    let packet = |ssrc, seq, end| {
+        let hdr = RtpHeaderBuilder::new(Default::default())
+            .ssrc(ssrc)
+            .timestamp(12)
+            .sequence_number(seq)
+            .marker(end)
+            .build();
+        let body = if end {
+            &[0x7c, 0x45, 0xbb][..]
+        } else {
+            &[0x7c, 0x85, 0xaa][..]
+        };
+        RtpTrivialPacket::new(hdr, Bytes::copy_from_slice(body))
+    };
+    let mut seq = RtpH264Sequencer::new(
+        PacketizationMode::NonInterleaved,
+        Default::default(),
+        None,
+        None,
+    );
+    seq.enqueue(packet(1, 1, false)).unwrap();
+    assert!(seq.enqueue(packet(1, 3, true)).is_err());
+    seq.enqueue(packet(1, 4, false)).unwrap();
+    assert!(seq.enqueue(packet(2, 5, true)).is_err());
+    assert!(seq.try_dump().is_empty());
+    seq.enqueue(packet(2, u16::MAX, false)).unwrap();
+    seq.enqueue(packet(2, 0, true)).unwrap();
+    let units = seq.try_dump_packets();
+    assert_eq!(units.len(), 1);
+    assert_eq!(&units[0].nal_units[0].body[..], &[0xaa, 0xbb]);
 }

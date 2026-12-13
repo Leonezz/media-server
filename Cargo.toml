@@ -59,6 +59,15 @@ bytes = "1"
 tokio = "1.54.1"
 tokio-util = "0.7.20"
 tracing = "0.1.44"
+async-trait = "0.1"
+opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest-blocking"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = "0.3.23"
 tracing-appender = "0.2.5"
 clap = "4.6.10"
@@ -97,6 +106,7 @@ aes = "0.9.4"
 aes-gcm = "0.11.1"
 ctr = "0.10.1"
 arc-swap = "1.7"
+x509-cert = { version = "0.3.1", default-features = false }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 hdrhistogram = { version = "7.5", default-features = false }
@@ -177,6 +187,7 @@ stun-server = { path = "servers/stun" }
 turn-server = { path = "servers/turn" }
 webrtc-server = { path = "servers/webrtc" }
 server-utils = { path = "servers/utils" }
+webrtc-signaling = { path = "servers/signaling" }
 
 utils = { path = "utils" }
 wire-codec = { path = "wire" }
@@ -201,14 +212,11 @@ tracing-subscriber = { workspace = true, features = [
     "std",
     "env-filter",
 ] }
-thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 time = { workspace = true, features = ["macros"] }
 tracing-appender = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-config = { workspace = true }
 
 yam_server = { workspace = true }
 observability = { workspace = true }

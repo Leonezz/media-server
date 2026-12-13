@@ -21,6 +21,7 @@ pub struct Amf3DecodeContext {
     traits: Vec<Amf3Trait>,
     strings: Vec<String>,
     objects: Vec<Value>,
+    pub(crate) budget: crate::ExpansionBudget,
     depth: usize,
 }
 
@@ -61,11 +62,13 @@ fn read_and_record_utf8<C: ByteCursor>(
                 .strings
                 .get(index)
                 .ok_or(AmfError::OutOfRangeReference { index })?;
+            ctx.budget.charge(0, result.len())?;
             Ok(result.clone())
         }
         SizeOrIndex::Size(size) => {
             let str = read_utf8(cursor, size)?;
             if !str.is_empty() {
+                ctx.budget.charge(1, str.len())?;
                 ctx.strings.push(str.clone());
             }
             Ok(str)
@@ -90,7 +93,7 @@ where
                 if *v == Value::Null {
                     Err(AmfError::CircularReference { index })
                 } else {
-                    Ok(v.clone())
+                    ctx.budget.copy(v, ctx.depth)
                 }
             }),
         SizeOrIndex::Size(size) => {
@@ -103,7 +106,7 @@ where
             let result = f(cursor, ctx, size);
             ctx.depth -= 1;
             let result = result?;
-            ctx.objects[index] = result.clone();
+            ctx.objects[index] = ctx.budget.copy(&result, ctx.depth)?;
             Ok(result)
         }
     }
@@ -120,6 +123,11 @@ fn read_trait<C: ByteCursor>(
             .traits
             .get(index)
             .ok_or(AmfError::OutOfRangeReference { index })?;
+        ctx.budget.charge(
+            result.fields.len(),
+            result.fields.iter().map(String::len).sum::<usize>()
+                + result.class_name.as_ref().map_or(0, String::len),
+        )?;
         return Ok(result.clone());
     }
 
@@ -151,7 +159,9 @@ fn read_and_record_trait<C: ByteCursor>(
     size: usize,
 ) -> AmfResult<Amf3Trait> {
     let result = read_trait(cursor, ctx, size)?;
-    ctx.traits.push(result.clone());
+    if size & 1 != 0 {
+        ctx.traits.push(result.clone());
+    }
     Ok(result)
 }
 
@@ -183,6 +193,7 @@ impl WireInspectWith<&mut Amf3DecodeContext> for Value {
         ctx: &mut Amf3DecodeContext,
     ) -> Result<Self, Self::Error> {
         let f = &Self::F;
+        ctx.budget.charge(1, 0)?;
         let marker = cursor.u8(f.marker)?;
         match marker {
             amf3_marker::UNDEFINED => Ok(Value::Undefined),
@@ -347,4 +358,19 @@ impl WireDecode for Value {
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
         Self::decode_wire(reader)
     }
+}
+
+#[test]
+fn references_charge_descendants_before_copying() {
+    let mut ctx = Amf3DecodeContext::default();
+    ctx.objects.push(Value::Array {
+        assoc_entries: vec![],
+        dense_entries: vec![Value::Null],
+    });
+    ctx.budget.charge(262_142, 0).unwrap();
+    let mut reader = ByteReader::new(&[amf3_marker::ARRAY, 0][..]);
+    assert!(matches!(
+        Value::decode_with(&mut reader, &mut ctx),
+        Err(AmfError::ExpansionLimit)
+    ));
 }

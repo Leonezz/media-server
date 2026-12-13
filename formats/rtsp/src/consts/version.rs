@@ -12,6 +12,15 @@ pub enum RtspVersion {
     Other(String),
 }
 
+impl RtspVersion {
+    pub(crate) fn validate(&self) -> Result<(), RtspMessageError> {
+        if let Self::Other(value) = self {
+            value.parse::<Self>()?;
+        }
+        Ok(())
+    }
+}
+
 impl FromStr for RtspVersion {
     type Err = RtspMessageError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -20,11 +29,11 @@ impl FromStr for RtspVersion {
             "RTSP/2.0" => Ok(Self::V2),
             value if value.starts_with("RTSP/1.") || value.starts_with("RTSP/2.") => {
                 if value.strip_prefix("RTSP/").unwrap().parse::<f64>().is_err() {
-                    return Err(RtspMessageError::UnknownRtspVersion(Some(value.to_owned())));
+                    return Err(RtspMessageError::UnknownRtspVersion(value.to_owned()));
                 }
                 Ok(Self::Other(value.to_owned()))
             }
-            _ => Err(RtspMessageError::UnknownRtspVersion(Some(s.to_owned()))),
+            _ => Err(RtspMessageError::UnknownRtspVersion(s.to_owned())),
         }
     }
 }

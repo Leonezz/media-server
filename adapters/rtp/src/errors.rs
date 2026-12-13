@@ -20,6 +20,12 @@ pub enum RtpAdapterError {
     CodecCommon(#[from] CodecCommonError),
     #[error("unsupported rtp encoding name: {0}")]
     UnsupportedEncoding(String),
+    #[error("a previous RTP sample is still pending")]
+    PendingSample,
+    #[error("RTP sample exceeds packetization limits")]
+    SampleTooLarge,
+    #[error("RTP batch budget cannot hold the next packet ({0} bytes)")]
+    BatchTooSmall(usize),
     #[error("invalid media configuration: {0}")]
     InvalidMediaConfiguration(String),
 }

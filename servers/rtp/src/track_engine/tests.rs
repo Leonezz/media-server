@@ -31,8 +31,7 @@ fn receiver_track_emits_periodic_rtcp_rr_even_when_publisher_sends_zero_rtcp() {
 
     // Feed 10 RTP packets (drop seq=5 to verify loss accounting in Receiver Report!)
     for seq in [1u16, 2, 3, 4, 6, 7, 8, 9, 10] {
-        let hdr = RtpHeaderBuilder::new()
-            .payload_type(96)
+        let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .sequence_number(seq)
             .timestamp(u32::from(seq) * 3000)
             .ssrc(0xBBBB_0002)
@@ -65,15 +64,64 @@ fn receiver_track_emits_periodic_rtcp_rr_even_when_publisher_sends_zero_rtcp() {
         })
         .expect("compound must contain ReceiverReport");
     assert_eq!(rr.sender_ssrc, 0xAAAA_0001);
-    assert_eq!(rr.report_blocks.len(), 1);
-    assert_eq!(rr.report_blocks[0].ssrc, 0xBBBB_0002);
-    assert_eq!(rr.report_blocks[0].cumulative_packet_lost, 1);
+    assert_eq!(rr.report_blocks().len(), 1);
+    assert_eq!(rr.report_blocks()[0].ssrc, 0xBBBB_0002);
+    assert_eq!(rr.report_blocks()[0].cumulative_packet_lost, 1);
 
     // Subsequent non-initial RTCP deadline advances by 5000ms (at jitter=1.0)
     assert!(track.poll_timeout() >= first_deadline + Duration::from_millis(5000));
     let snap = track.inspect_inbound(None, first_deadline);
     assert_eq!(snap.rr_tx_count, 1);
     assert_eq!(snap.cumulative_lost, 1);
+}
+
+#[test]
+fn receiver_report_commits_only_prepared_interval_after_successful_write() {
+    let start = Instant::now();
+    let mut track = RtpTrackEngine::new_with_jitter(
+        1,
+        90_000,
+        100_000,
+        None,
+        0,
+        ClockAnchor::new(start, SystemTime::now()),
+        1.0,
+    );
+    let feed = |track: &mut RtpTrackEngine, seq: u16| {
+        let header = RtpHeaderBuilder::new(96u8.try_into().unwrap())
+            .sequence_number(seq)
+            .timestamp(u32::from(seq) * 3_000)
+            .ssrc(2)
+            .build();
+        track.on_inbound_rtp_packet(
+            start + Duration::from_millis(u64::from(seq)),
+            &RtpTrivialPacket::new(header, Bytes::from_static(&[1])),
+        );
+    };
+    for seq in 1..=4 {
+        feed(&mut track, seq);
+    }
+    let due = start + Duration::from_millis(5);
+    let first = track.prepare_report(due, 1.0, vec![]).unwrap();
+    feed(&mut track, 6);
+    feed(&mut track, 7);
+    let now = start + Duration::from_millis(8);
+    assert_eq!(track.inspect_inbound(None, now).rr_tx_count, 0);
+    track.finish_report(first, now, true);
+    let second = track.prepare_report(now, 1.0, vec![]).unwrap();
+    let loss = second
+        .packet
+        .packets()
+        .iter()
+        .find_map(|packet| match packet {
+            RtcpPacket::ReceiverReport(rr) => Some(rr.report_blocks()[0].fraction_lost),
+            _ => None,
+        })
+        .unwrap();
+    assert!((loss - 1.0 / 3.0).abs() < 1e-6);
+    track.finish_report(second, now, false);
+    assert_eq!(track.inspect_inbound(None, now).rr_tx_count, 1);
+    assert_eq!(track.poll_timeout(), now + Duration::from_millis(100));
 }
 
 #[test]
@@ -94,8 +142,7 @@ fn sender_track_emits_sr_with_anchored_ntp_and_computes_rtt_from_rr() {
     .with_codec(96, "VP9");
 
     for seq in 1..=5u16 {
-        let hdr = RtpHeaderBuilder::new()
-            .payload_type(96)
+        let hdr = RtpHeaderBuilder::new(96u8.try_into().unwrap())
             .sequence_number(seq)
             .timestamp(u32::from(seq) * 3000)
             .ssrc(0x1111_2222)
@@ -128,11 +175,11 @@ fn sender_track_emits_sr_with_anchored_ntp_and_computes_rtt_from_rr() {
         .last_sr(lsr)
         .delay_since_last_sr(dlsr)
         .build();
-    let mut rr = RtcpReceiverReport::builder()
-        .report_blocks(vec![rb])
-        .build()
-        .unwrap();
-    rr.sender_ssrc = 0x3333_4444;
+    let rr = RtcpReceiverReport::builder()
+        .ssrc(0x3333_4444)
+        .report_block(rb)
+        .unwrap()
+        .build();
     let sdes = RtcpSourceDescriptionPacket::builder()
         .cname(0x3333_4444, "viewer".to_owned())
         .unwrap()

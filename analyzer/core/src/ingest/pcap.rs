@@ -1,6 +1,6 @@
 use std::{collections::HashMap, ops::Range};
 
-use rtp_formats::{codec::h264::fragmented::FUHeader, header::RtpHeader};
+use rtp_formats::{codec::h264::fragmented::FUHeader, packet::RtpTrivialPacket};
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireDecode;
 
@@ -65,29 +65,25 @@ impl RtpH264AccessUnit {
     }
 
     fn push(&mut self, packet: Range<usize>, raw: Bytes) -> Option<()> {
-        let header = RtpHeader::decode_from_bytes(raw.clone()).ok()?;
+        let rtp = RtpTrivialPacket::decode_exact(raw).ok()?;
+        let header = &rtp.header;
         let identity = (
             header.ssrc,
             header.timestamp,
-            header.payload_type,
+            header.payload_type(),
             header.sequence_number,
         );
-        if header.version != 2 || self.next.is_some_and(|expected| expected != identity) {
+        if self.next.is_some_and(|expected| expected != identity) {
             return None;
         }
         self.next = Some((
             header.ssrc,
             header.timestamp,
-            header.payload_type,
+            header.payload_type(),
             header.sequence_number.wrapping_add(1),
         ));
-        let pad = if header.padding {
-            usize::from(*raw.last().filter(|n| **n != 0)?)
-        } else {
-            0
-        };
         let start = header.encoded_len();
-        let data = raw.get(start..raw.len().checked_sub(pad)?)?;
+        let data = rtp.payload.as_ref();
         let offset = packet.start + start;
         let indicator = *data.first()?;
         let kind = indicator & 0x1f;
@@ -529,13 +525,15 @@ fn classify_media_or_rtsp_payload(
     if payload.len() >= 12
         && (payload[0] >> 6) == 2
         && let Ok(pkt_slice) = source.slice_bytes(l7_range.clone())
-        && let Ok(rtp_hdr) = RtpHeader::decode_from_bytes(pkt_slice)
+        && let Ok(packet) = RtpTrivialPacket::decode_exact(pkt_slice)
     {
+        let rtp_hdr = &packet.header;
         let hdr_len = rtp_hdr.encoded_len();
         if hdr_len <= payload.len() {
-            let rtp_body = &payload[hdr_len..];
+            let rtp_body = packet.payload.as_ref();
+            let body_end = l7_range.start + hdr_len + rtp_body.len();
             let ssrc = rtp_hdr.ssrc;
-            let pt = rtp_hdr.payload_type;
+            let pt = rtp_hdr.payload_type();
             let seq = rtp_hdr.sequence_number;
             let ts = rtp_hdr.timestamp;
 
@@ -618,7 +616,7 @@ fn classify_media_or_rtsp_payload(
                 Some((prev_ts, existing_fid)) if prev_ts == ts => {
                     let frame = &mut draft.frames[existing_fid.0 as usize];
                     frame.byte_range.end = l7_range.end;
-                    frame.payload_range.end = l7_range.end;
+                    frame.payload_range.end = body_end;
                     frame.packet_ids.push(pkt_id);
                     if is_h264_key && frame.kind == FrameKind::VideoDelta {
                         frame.kind = FrameKind::VideoKey;
@@ -672,7 +670,7 @@ fn classify_media_or_rtsp_payload(
                         cts_ms: 0,
                         duration_ms: None,
                         byte_range: l7_range.clone(),
-                        payload_range: (l7_range.start + hdr_len)..l7_range.end,
+                        payload_range: (l7_range.start + hdr_len)..body_end,
                         gop_index: state.gop_index,
                         sub_units: vec![sub_id],
                         packet_ids: vec![pkt_id],

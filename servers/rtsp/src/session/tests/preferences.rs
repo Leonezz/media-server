@@ -62,7 +62,9 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
     };
     let duplicate = control(RtspMethod::Describe, "source")
         .header(RtspHeader::Authorization, "Bearer PRIVATE_AUTH_A")
+        .unwrap()
         .header(RtspHeader::Authorization, "Bearer PRIVATE_AUTH_B")
+        .unwrap()
         .build()
         .unwrap();
     assert_eq!(
@@ -92,7 +94,7 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
     ] {
         let response = send_and_recv_response(&mut client, describe(query)).await;
         assert_eq!(response.status(), RtspStatus::OK);
-        let sdp = response.body().as_ref().unwrap();
+        let sdp = response.body_text().unwrap().unwrap();
         assert!(sdp.contains(&format!("control={track}")));
         assert!(!sdp.contains(&format!("control={excluded}")));
         assert_eq!(sdp.contains("VP8/90000"), track == "video");
@@ -101,6 +103,7 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
         let setup = |kind: &str| {
             control(RtspMethod::Setup, &format!("source/control={kind}"))
                 .header(RtspHeader::Transport, PLAY_TRANSPORT)
+                .unwrap()
                 .build()
                 .unwrap()
         };
@@ -113,6 +116,7 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
         let sid = session_id(&send_and_recv_response(&mut client, setup(track)).await);
         let conflicting = control(RtspMethod::Play, &format!("source?{conflict}"))
             .header(RtspHeader::Session, &sid)
+            .unwrap()
             .build()
             .unwrap();
         assert_eq!(
@@ -148,6 +152,7 @@ async fn describe_filters_setup_tracks_and_pins_the_requested_decoder_through_pl
         );
         let teardown = control(RtspMethod::TearDown, "source")
             .header(RtspHeader::Session, &sid)
+            .unwrap()
             .build()
             .unwrap();
         assert_eq!(
@@ -166,7 +171,9 @@ async fn play_can_narrow_a_two_track_setup() {
     let sid = session_id(&setup_player(&mut client, PLAY_TRANSPORT).await);
     let setup_audio = control(RtspMethod::Setup, "source/control=audio")
         .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=2-3")
+        .unwrap()
         .header(RtspHeader::Session, &sid)
+        .unwrap()
         .build()
         .unwrap();
     assert_eq!(
@@ -177,6 +184,7 @@ async fn play_can_narrow_a_two_track_setup() {
     );
     let audio_only = control(RtspMethod::Play, "source?tracks=audio")
         .header(RtspHeader::Session, &sid)
+        .unwrap()
         .build()
         .unwrap();
     assert_eq!(
@@ -215,7 +223,7 @@ async fn play_can_narrow_a_two_track_setup() {
             if let RtspMessage::Interleaved(packet) = client.next().await.unwrap().unwrap()
                 && packet.channel_id == 2
             {
-                break RtpTrivialPacket::decode_from_bytes(packet.payload).unwrap();
+                break RtpTrivialPacket::decode_exact(packet.into_payload()).unwrap();
             }
         }
     })

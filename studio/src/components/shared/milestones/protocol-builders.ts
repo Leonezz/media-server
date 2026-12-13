@@ -72,7 +72,7 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
     {
       id: 'sdp',
       title: `HTTP ${isPub ? 'WHIP' : 'WHEP'} SDP Offer/Answer 协商`,
-      detail: `201 Created · ETag "${s.signaling.etag}" · DTLS setup:${s.signaling.dtls_setup ?? 'passive'} · V(${s.signaling.video_codec ? `${s.signaling.video_codec} ` : ''}PT=${s.signaling.video_pt ?? '-'}) A(${s.signaling.audio_codec ? `${s.signaling.audio_codec} ` : ''}PT=${s.signaling.audio_pt ?? '-'})${s.signaling.transport_cc ? ` · TWCC ext=#${s.signaling.extmap?.transport_wide_cc ?? '-'}` : ''}`,
+      detail: `201 Created · DTLS setup:${s.signaling.dtls_setup ?? 'passive'} · V(${s.signaling.video_codec ? `${s.signaling.video_codec} ` : ''}PT=${s.signaling.video_pt ?? '-'}) A(${s.signaling.audio_codec ? `${s.signaling.audio_codec} ` : ''}PT=${s.signaling.audio_pt ?? '-'})${s.signaling.transport_cc ? ` · TWCC ext=#${s.signaling.extmap?.transport_wide_cc ?? '-'}` : ''}`,
       status: 'done',
       atUnixMs: t0,
       relMs: 0,
@@ -175,7 +175,7 @@ export function buildWebRtcMilestones(ctx: ProtocolMilestoneContext): MilestoneS
     list.push({
       id: 'ice-restart',
       title: `零中断 ICE Restart 凭据平滑轮换 (×${s.ice.restart_count ?? restartEv?.occurrences ?? 1})`,
-      detail: `当前新 ufrag "${s.ice.local_ufrag}"`,
+      detail: `ICE 凭据已更新`,
       status: 'done',
       atUnixMs: restartEv?.timestamp_unix_ms,
       relMs: restartEv ? restartEv.timestamp_unix_ms - t0 : undefined,

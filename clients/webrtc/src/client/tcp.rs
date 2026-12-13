@@ -180,6 +180,7 @@ async fn forward(
         tokio::select! {
             incoming = framed.next(), if !tx.is_closed() => {
                 let Some(Ok(frame)) = incoming else { break };
+                if frame.is_empty() { tokio::task::yield_now().await; continue; }
                 let _ = tx.send(Incoming::Frame(id, frame.freeze())).await;
             }
             outgoing = outbound.recv() => {

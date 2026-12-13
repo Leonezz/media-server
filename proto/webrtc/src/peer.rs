@@ -4,11 +4,18 @@
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
+use crate::negotiate::NegotiatedExtMap;
 use dimpl::SrtpProfile;
 use iana_formats::rtp_parameters::is_rfc5761_rtcp_packet_type;
+use rtp_formats::{
+    errors::{RtpError, RtpResult},
+    header::{
+        RtpHeaderExtension, RtpHeaderExtensionEntry, encode_abs_send_time, encode_transport_wide_cc,
+    },
+};
 use tokio_util::bytes::Bytes;
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
 
@@ -24,12 +31,90 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+impl NegotiatedExtMap {
+    /// Reserve the larger of the media and RTX layouts, including RFC 4588 OSN.
+    /// Until DTLS selects a profile the maximum supported authentication tag is required.
+    pub fn packetizer_mtu(
+        &self,
+        mtu: usize,
+        mid: &str,
+        rid: Option<&str>,
+        rtx: bool,
+    ) -> RtpResult<usize> {
+        let extension_size = |repair| -> RtpResult<usize> {
+            Ok(self
+                .outbound_extension(Some(mid), rid, repair, SystemTime::UNIX_EPOCH, 0)?
+                .map_or(0, |ext| ext.encoded_len()))
+        };
+        let media = extension_size(false)?;
+        let extra = if rtx {
+            media.max(extension_size(true)? + 2usize.next_multiple_of(4))
+        } else {
+            media
+        };
+        let available = mtu
+            .checked_sub(extra + crate::srtp::MAX_RTP_TAG_LEN)
+            .ok_or(RtpError::MTUTooSmall(mtu))?;
+        // Generated packets include up to three padding bytes, with a word-aligned header.
+        let aligned = available & !3;
+        if aligned < 16 {
+            return Err(RtpError::MTUTooSmall(mtu));
+        }
+        Ok(aligned)
+    }
+
+    pub fn outbound_extension(
+        &self,
+        mid: Option<&str>,
+        rid: Option<&str>,
+        repair: bool,
+        wall: SystemTime,
+        seq: u16,
+    ) -> RtpResult<Option<RtpHeaderExtension>> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(4);
+        let mut add = |id: u8, payload: &[u8]| {
+            entries.push(RtpHeaderExtensionEntry {
+                id,
+                payload: Bytes::copy_from_slice(payload),
+            });
+        };
+        if let (Some(id), Some(value)) = (self.mid, mid.filter(|v| !v.is_empty())) {
+            add(id, value.as_bytes());
+        }
+        if let Some(id) = self.abs_send_time {
+            add(id, &encode_abs_send_time(wall));
+        }
+        if let Some(id) = self.transport_wide_cc {
+            add(id, &encode_transport_wide_cc(seq));
+        }
+        let rid_id = if repair {
+            self.repaired_rtp_stream_id
+        } else {
+            self.rtp_stream_id
+        };
+        if let (Some(id), Some(value)) = (rid_id, rid.filter(|v| !v.is_empty())) {
+            add(id, value.as_bytes());
+        }
+        if entries.is_empty() {
+            Ok(None)
+        } else {
+            RtpHeaderExtension::from_entries(&entries).map(Some)
+        }
+    }
+}
+
 /// A physical socket write. TURN encapsulation has already been applied.
 #[derive(Debug, Clone)]
 pub struct Transmit {
     pub transport_id: TransportId,
     pub dst: SocketAddr,
     pub is_media: bool,
+    /// Only the actual media datagram (never a TURN permission request)
+    /// carries the packet to be committed to SR/RTX history on acceptance.
+    pub history: Option<Box<rtp_formats::packet::RtpTrivialPacket>>,
     pub bytes: Bytes,
 }
 
@@ -118,6 +203,7 @@ pub struct TransportEngine {
     ice: IceAgent,
     dtls: DtlsSession,
     expected_fingerprint: Option<String>,
+    awaiting_answer: bool,
     srtp: Option<SrtpContextPair>,
     closed: bool,
     regather: bool,
@@ -131,6 +217,7 @@ impl TransportEngine {
             ice,
             dtls,
             expected_fingerprint,
+            awaiting_answer: false,
             srtp: None,
             closed: false,
             regather: false,
@@ -175,6 +262,12 @@ impl TransportEngine {
         self.received.pop_front()
     }
 
+    /// A server offer has no authenticated DTLS peer until its answer commits.
+    /// Ignore early datagrams and let the peer retransmit after negotiation.
+    pub fn await_answer(&mut self) {
+        self.awaiting_answer = true;
+    }
+
     /// WHEP server-offer mode learns the expected certificate and DTLS role
     /// only when the answer arrives. An ICE restart never replaces these.
     pub fn set_answer(
@@ -191,6 +284,7 @@ impl TransportEngine {
             self.dtls = dtls;
         }
         self.expected_fingerprint = expected_fingerprint;
+        self.awaiting_answer = false;
         Ok(())
     }
 
@@ -207,6 +301,9 @@ impl TransportEngine {
     }
 
     fn dtls_deadline(&self) -> Option<Instant> {
+        if self.awaiting_answer {
+            return None;
+        }
         self.ice.selected_pair()?;
         self.dtls.next_timeout()
     }
@@ -334,6 +431,7 @@ impl TransportEngine {
                 dst: tx.dst,
                 bytes: tx.bytes,
                 is_media: false,
+                history: None,
             }));
         let mut first_pair = false;
         for event in poll.events {
@@ -355,6 +453,9 @@ impl TransportEngine {
     ) -> WebRtcProtoResult<()> {
         // Pair selection itself starts the active side. Its packet timestamp can
         // precede the engine's clock anchor when the driver has queued input.
+        if self.awaiting_answer {
+            return Ok(());
+        }
         let initiate = first_pair && !self.dtls.is_server() && !self.dtls.is_connected();
         if !self.closed
             && (initiate || self.dtls_deadline().is_some_and(|deadline| now >= deadline))
@@ -373,6 +474,7 @@ impl TransportEngine {
         observe: &mut impl FnMut(TransportEvent<'_>),
     ) -> WebRtcProtoResult<()> {
         match demux_packet(data) {
+            DemuxKind::Dtls if self.awaiting_answer => return Ok(()),
             DemuxKind::Dtls => {
                 observe(TransportEvent::DtlsReceived);
                 let poll = self.dtls.handle_packet(now, data)?;
@@ -463,15 +565,46 @@ impl TransportEngine {
         }
     }
 
-    pub fn send_rtp(&mut self, now: Instant, raw: &[u8]) -> WebRtcProtoResult<Option<usize>> {
+    pub fn send_media_packet(
+        &mut self,
+        now: Instant,
+        raw: &[u8],
+        mtu: usize,
+        history: Option<&rtp_formats::packet::RtpTrivialPacket>,
+    ) -> WebRtcProtoResult<Option<usize>> {
+        let before = self.transmits.len();
+        let size = self.send_rtp(now, raw, mtu)?;
+        if self.transmits.len() == before {
+            return Ok(None);
+        }
+        if let Some(packet) = history
+            && let Some(last) = self.transmits.back_mut()
+        {
+            last.history = Some(Box::new(packet.clone()));
+        }
+        Ok(size)
+    }
+
+    pub fn send_rtp(
+        &mut self,
+        now: Instant,
+        raw: &[u8],
+        mtu: usize,
+    ) -> WebRtcProtoResult<Option<usize>> {
         let Some(srtp) = &mut self.srtp else {
             return Ok(None);
         };
         if self.ice.selected_pair().is_none() {
             return Ok(None);
         }
+        if raw.len().saturating_add(srtp.outbound.rtp_tag_len()) > mtu {
+            return Err(RtpError::MTUTooSmall(mtu).into());
+        }
         let protected = srtp.outbound.protect_rtp(raw)?;
         let size = protected.len();
+        if size > mtu {
+            return Err(RtpError::MTUTooSmall(mtu).into());
+        }
         self.queue(now, Bytes::from(protected), true, None);
         Ok(Some(size))
     }
@@ -504,6 +637,7 @@ impl TransportEngine {
                         transport_id: base,
                         dst: server,
                         is_media,
+                        history: None,
                         bytes,
                     }));
             }
@@ -512,6 +646,7 @@ impl TransportEngine {
                 transport_id,
                 dst,
                 is_media,
+                history: None,
                 bytes,
             });
         }

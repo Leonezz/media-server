@@ -28,7 +28,8 @@ pub(super) async fn switch_layers() {
     use tokio_util::bytes::Bytes;
     use wire_codec::{WireDecode, WireEncode};
 
-    let http_port = services::start().await;
+    let services = services::start().await;
+    let http_port = services.port;
 
     // 1. Negotiate 3-layer Simulcast WHIP Offer (`h`, `m`, `~l`) WITHOUT static video `a=ssrc` lines
     //    so SSRC & RTX SSRC binding are dynamically driven by RFC 8852 `rtp-stream-id` / `repaired-rtp-stream-id`!
@@ -107,7 +108,7 @@ pub(super) async fn switch_layers() {
 
     // Synthesize two distinct H.264 SPS NALUs: `1280x720` (`h`) and `320x192` (`l`)
     let template_sps_nal =
-        NalUnit::decode_from_slice(&[0x67u8, 0x42, 0x80, 0x1f, 0xf4, 0xf2]).unwrap();
+        NalUnit::decode_exact(&[0x67u8, 0x42, 0x80, 0x1f, 0xf4, 0xf2][..]).unwrap();
     let make_sps_nal = |w_mb: u64, h_mb: u64| {
         let mut sps = Sps::try_from(&template_sps_nal).unwrap();
         sps.pic_width_in_mbs_minus1 = w_mb - 1;
@@ -117,7 +118,7 @@ pub(super) async fn switch_layers() {
     };
     let sps_h = make_sps_nal(80, 45); // 1280x720
     let sps_l = make_sps_nal(20, 12); // 320x192
-    let pps = NalUnit::decode_from_slice(&[0x68u8, 0xce, 0x38, 0x80]).unwrap();
+    let pps = NalUnit::decode_exact(&[0x68u8, 0xce, 0x38, 0x80][..]).unwrap();
 
     let ssrc_h: u32 = 0x1111_0001;
     let ssrc_l: u32 = 0x1111_0003;
@@ -127,14 +128,14 @@ pub(super) async fn switch_layers() {
     let mut pkt_h = RtpH264PacketPacketizer::new(1100, PacketizationMode::NonInterleaved, ssrc_h);
     {
         let mut h = pkt_h.rtp_header().clone();
-        h.payload_type = 102;
+        h.set_payload_type(102u8.try_into().unwrap());
         h.sequence_number = 100;
         pkt_h.set_rtp_header(h);
     }
     let mut pkt_l = RtpH264PacketPacketizer::new(1100, PacketizationMode::NonInterleaved, ssrc_l);
     {
         let mut h = pkt_l.rtp_header().clone();
-        h.payload_type = 102;
+        h.set_payload_type(102u8.try_into().unwrap());
         h.sequence_number = 500;
         pkt_l.set_rtp_header(h);
     }
@@ -149,7 +150,7 @@ pub(super) async fn switch_layers() {
                nalus: Vec<NalUnit>,
                twcc: &mut u16,
                srtp: &mut webrtc_server::srtp::SrtpContextPair| {
-            packetizer.set_frame_timestamp(ts_ms);
+            packetizer.set_frame_timestamp_ns(ts_ms * 1_000_000);
             packetizer
                 .packetize(RtpPacketizerItem::Video(RtpPacketizerVideoItem::H264(
                     RtpTrivialPacketizerH264Item { nalus },
@@ -182,9 +183,7 @@ pub(super) async fn switch_layers() {
 
     let send_audio_frame =
         async |ts_ms: u64, seq: &mut u16, srtp: &mut webrtc_server::srtp::SrtpContextPair| {
-            let mut hdr = RtpHeaderBuilder::new()
-                .version(2)
-                .payload_type(111)
+            let mut hdr = RtpHeaderBuilder::new(111u8.try_into().unwrap())
                 .sequence_number(*seq)
                 .timestamp((ts_ms * 48) as u32)
                 .ssrc(ssrc_audio)
@@ -206,7 +205,7 @@ pub(super) async fn switch_layers() {
     let make_nal = |hdr_byte: u8, tag: &[u8]| {
         let mut v = vec![hdr_byte];
         v.extend_from_slice(tag);
-        NalUnit::decode_from_slice(&v).unwrap()
+        NalUnit::decode_exact(&v[..]).unwrap()
     };
 
     // 2. Seed initial IDR + P-frame for both `h` and `l` (plus an RTX padding probe with `repaired-rtp-stream-id="l"`)
@@ -255,14 +254,11 @@ pub(super) async fn switch_layers() {
 
     // Dynamic RTX SSRC binding via RFC 8852 `repaired-rtp-stream-id` (`ext=11`)
     {
-        let mut probe_hdr = RtpHeaderBuilder::new()
-            .version(2)
-            .payload_type(103)
+        let mut probe_hdr = RtpHeaderBuilder::new(103u8.try_into().unwrap())
             .sequence_number(900)
             .timestamp(3600)
             .ssrc(rtx_ssrc_l)
             .build();
-        probe_hdr.padding = true;
         probe_hdr.set_extension(
             RtpHeaderExtension::from_entries(&[
                 RtpHeaderExtensionEntry {
@@ -281,10 +277,10 @@ pub(super) async fn switch_layers() {
             .unwrap(),
         );
         twcc_seq = twcc_seq.wrapping_add(1);
-        let mut raw_probe = probe_hdr.encode_to_vec().unwrap();
-        let mut pad = [0u8; 16];
-        pad[15] = 16;
-        raw_probe.extend_from_slice(&pad);
+        let raw_probe = RtpTrivialPacket::new(probe_hdr, Bytes::new())
+            .with_padding(16)
+            .encode_to_vec()
+            .unwrap();
         whip_sock
             .send(&whip_srtp.outbound.protect_rtp(&raw_probe).unwrap())
             .await
@@ -376,8 +372,8 @@ pub(super) async fn switch_layers() {
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
-        let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
-        if pkt.header.payload_type == 111 {
+        let pkt = RtpTrivialPacket::decode_exact(&plain[..]).unwrap();
+        if pkt.header.payload_type() == 111 {
             continue;
         }
         if let Some(prev_ssrc) = whep_video_ssrc {
@@ -460,7 +456,7 @@ pub(super) async fn switch_layers() {
             continue;
         }
         let plain_rtcp = whip_srtp.inbound.unprotect_rtcp(raw_rtcp).unwrap();
-        let compound = RtcpCompoundPacket::decode_from_slice(&plain_rtcp).unwrap();
+        let compound = RtcpCompoundPacket::decode_exact(&plain_rtcp[..]).unwrap();
         for rp in compound.packets() {
             if let RtcpPacket::PayloadFeedback(RtcpFeedbackPacket::Pli(pli)) = rp {
                 pli_ssrcs.push(pli.media_ssrc);
@@ -557,8 +553,8 @@ pub(super) async fn switch_layers() {
             continue;
         }
         let plain = whep_srtp.inbound.unprotect_rtp(raw).unwrap();
-        let pkt = RtpTrivialPacket::decode_from_slice(&plain).unwrap();
-        if pkt.header.payload_type == 111 {
+        let pkt = RtpTrivialPacket::decode_exact(&plain[..]).unwrap();
+        if pkt.header.payload_type() == 111 {
             continue;
         }
         // Seamless single-SSRC continuity across layer switch!
@@ -652,4 +648,5 @@ pub(super) async fn switch_layers() {
     assert_eq!(del_code, 200);
     let del_json: serde_json::Value = serde_json::from_str(&del_body).unwrap();
     assert!(del_json["target_layer"].is_null());
+    services.tasks.shutdown().await;
 }

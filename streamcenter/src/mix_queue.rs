@@ -7,6 +7,7 @@ use crate::gop::MediaFrame;
 #[derive(Debug)]
 pub struct MixQueue {
     media_frames: BTreeMap<(u64, u64), MediaFrame>, // (dts, seq)
+    bytes: usize,
     video_cnt: usize,
     audio_cnt: usize,
     pure_av_max_frame_count: usize,
@@ -29,6 +30,7 @@ impl MixQueue {
             media_frames: BTreeMap::new(),
             pure_av_max_frame_count,
             capacity,
+            bytes: 0,
             video_cnt: 0,
             audio_cnt: 0,
             seq_counter: 0,
@@ -100,12 +102,14 @@ impl MixQueue {
 
     pub fn push(&mut self, frame: MediaFrame, now: Instant) -> Result<(), StreamCenterError> {
         debug_assert!(!frame.is_sequence_header() && (frame.is_audio() || frame.is_video()));
-        if self.len() >= self.capacity {
+        let bytes = frame.retained_bytes();
+        if self.len() >= self.capacity || self.bytes + bytes > 32 * 1024 * 1024 {
             return Err(StreamCenterError::MixQueueFull(
                 frame.get_codec_name().to_owned(),
                 self.capacity,
             ));
         }
+        self.bytes += bytes;
         let dts = frame.get_decode_timestamp_ns();
         if frame.is_video() {
             self.video_cnt += 1;
@@ -123,6 +127,7 @@ impl MixQueue {
     fn pop_first(&mut self) -> Option<MediaFrame> {
         let ((_, seq), frame) = self.media_frames.pop_first()?;
         self.arrivals.remove(&seq);
+        self.bytes -= frame.retained_bytes();
         if frame.is_video() {
             self.video_cnt -= 1;
         } else {

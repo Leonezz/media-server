@@ -4,7 +4,6 @@ use crate::codec::mpeg4_generic::{
 };
 use sdp_formats::attributes::extension::SdpAttributeExtension;
 use tokio_util::bytes::Bytes;
-use utils::bytes::bytes_to_hex;
 use wire_codec::WireSchema;
 
 #[derive(Debug, Clone, WireSchema)]
@@ -58,6 +57,12 @@ impl Default for RtpMpeg4Fmtp {
 }
 
 impl RtpMpeg4Fmtp {
+    pub(crate) fn au_duration(&self) -> Option<u64> {
+        self.constant_duration.or(match self.mode {
+            Mode::AAClbr | Mode::AAChbr => Some(1024),
+            _ => None,
+        })
+    }
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode
     }
@@ -149,7 +154,17 @@ impl RtpMpeg4Fmtp {
             || self.random_access_indication.is_some()
     }
 
+    pub(crate) fn auxiliary_width(&self) -> RtpMpeg4Result<u32> {
+        match self.auxiliary_data_size_length.unwrap_or(0) {
+            bits @ 0..=64 => Ok(bits as u32),
+            _ => Err(RtpMpeg4Error::SyntaxError(
+                "auxiliaryDataSizeLength exceeds 64".into(),
+            )),
+        }
+    }
+
     pub fn validate(&self) -> RtpMpeg4Result<()> {
+        self.auxiliary_width()?;
         // The constantSize and the sizeLength parameters MUST NOT be simultaneously present.
         if self.constant_size.is_some() && self.size_length.is_some() {
             return Err(RtpMpeg4Error::SyntaxError(
@@ -223,7 +238,7 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
     ) -> Result<Self, Self::Error> {
         let mut result = Self::default();
         let config = value.to_bytes()?;
-        result.config = Bytes::from_owner(bytes_to_hex(&config));
+        result.config = config;
         Ok(result)
     }
 }

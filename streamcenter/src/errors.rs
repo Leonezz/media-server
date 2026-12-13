@@ -3,6 +3,14 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum StreamCenterError {
+    #[error("invalid stream center limits")]
+    InvalidLimits,
+    #[error("request exceeds the command payload budget")]
+    RequestTooLarge,
+    #[error("delivery budget exhausted: {0}")]
+    Delivery(#[from] media_core::delivery::DeliveryError),
+    #[error("requested replay exceeds its budget")]
+    ReplayTooLarge,
     #[error("stream is already publishing {0:?}")]
     DuplicateStream(StreamIdentifier),
     #[error("stream not found: {0:?}")]

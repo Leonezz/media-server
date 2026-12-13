@@ -69,7 +69,8 @@ pub(super) async fn establish_ice_dtls_srtp_client(
 ) -> (tokio::net::UdpSocket, webrtc_server::srtp::SrtpContextPair) {
     use std::time::Instant;
     use stun_formats::{
-        attributes::rfc8489::Username, builder::MessageBuilder, header::TransactionId,
+        attributes::rfc8489::Username, builder::Signing, header::TransactionId,
+        message::Message as StunMessage, methods::StunMethod,
     };
     use webrtc_server::{dtls::DtlsSession, srtp::SrtpContextPair};
 
@@ -78,15 +79,10 @@ pub(super) async fn establish_ice_dtls_srtp_client(
     sock.connect(&server_addr).await.unwrap();
 
     // 1. STUN Binding Request
-    let stun_req = MessageBuilder::new()
-        .binding()
-        .request()
-        .transaction_id(TransactionId::new_random())
+    let stun_req = StunMessage::request(StunMethod::BINDING, TransactionId::new_random())
         .attr(&Username(format!("{}:{}", server_ufrag, client_ufrag)))
         .unwrap()
-        .with_short_term_integrity(server_pwd)
-        .with_fingerprint()
-        .build()
+        .finish(Signing::fingerprint().with_short_term_integrity(server_pwd))
         .unwrap()
         .encode()
         .unwrap();

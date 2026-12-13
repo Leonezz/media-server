@@ -7,10 +7,7 @@ use wire_codec::{
 
 use crate::{
     errors::{RtpError, RtpResult},
-    util::{
-        RtpPaddedPacketTrait,
-        padding::{rtp_get_padding_size, rtp_need_padding, rtp_write_padding},
-    },
+    util::padding::{rtp_get_padding_size, rtp_need_padding, rtp_write_padding},
 };
 
 use super::{RtcpPacketSizeTrait, common_header::RtcpCommonHeader, payload_types::RtcpPayloadType};
@@ -54,8 +51,10 @@ impl TryFrom<u8> for SDESItemType {
 
 #[derive(Debug, Clone, WireSchema)]
 #[wire(name = "sdes_body")]
+#[wire_transient(prefix_length)]
 pub struct SDESBody {
     length: u8,
+    prefix: Option<String>,
     value: String,
 }
 
@@ -68,6 +67,7 @@ impl TryFrom<String> for SDESBody {
         }
         Ok(Self {
             length: value.len().to_u8().unwrap(),
+            prefix: None,
             value,
         })
     }
@@ -76,7 +76,26 @@ impl TryFrom<String> for SDESBody {
 impl SDESBody {
     #[inline]
     pub fn encoded_len(&self) -> usize {
-        1 + self.value.len()
+        1 + usize::from(self.length)
+    }
+
+    fn read_item<C: ByteCursor>(cursor: &mut C, kind: SDESItemType) -> RtpResult<Self> {
+        if kind != SDESItemType::PRIV {
+            return Self::decode_wire(cursor);
+        }
+        let f = &Self::F;
+        let length = cursor.u8(f.length)?;
+        let invalid = || wire_codec::WireCodecError::InvalidData("invalid PRIV prefix length");
+        let payload_len = length.checked_sub(1).ok_or_else(invalid)?;
+        let prefix_len = cursor.u8(f.prefix_length)?;
+        let value_len = payload_len.checked_sub(prefix_len).ok_or_else(invalid)?;
+        let prefix = String::from_utf8(cursor.bytes(f.prefix, prefix_len.into())?.to_vec())?;
+        let value = String::from_utf8(cursor.bytes(f.value, value_len.into())?.to_vec())?;
+        Ok(Self {
+            length,
+            prefix: Some(prefix),
+            value,
+        })
     }
 }
 
@@ -89,7 +108,11 @@ impl WireInspect for SDESBody {
         let length = cursor.u8(f.length)?;
         let bytes = cursor.bytes(f.value, length as usize)?;
         let value = String::from_utf8(bytes.to_vec())?;
-        Ok(Self { length, value })
+        Ok(Self {
+            length,
+            prefix: None,
+            value,
+        })
     }
 }
 
@@ -106,6 +129,10 @@ impl WireEncode for SDESBody {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.write_u8(self.length);
+        if let Some(prefix) = &self.prefix {
+            writer.write_u8(prefix.len() as u8);
+            writer.write_slice(prefix.as_bytes());
+        }
         writer.write_slice(self.value.as_bytes());
         Ok(())
     }
@@ -137,10 +164,7 @@ impl WireInspect for SDESItem {
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let item_type: SDESItemType = cursor.try_map_u8(f.item_type, SDESItemType::try_from)?;
-        if item_type == SDESItemType::PRIV {
-            todo!()
-        }
-        let item_body = cursor.scope(f.item_body, SDESBody::decode_wire)?;
+        let item_body = cursor.scope(f.item_body, |c| SDESBody::read_item(c, item_type))?;
         Ok(Self {
             item_type,
             item_body,
@@ -194,7 +218,7 @@ impl SDESChunk {
     }
 }
 
-impl RtpPaddedPacketTrait for SDESChunk {
+impl SDESChunk {
     fn raw_encoded_len(&self) -> usize {
         4 + self.items.iter().map(|v| v.encoded_len()).sum::<usize>()
     }
@@ -221,10 +245,9 @@ impl WireInspect for SDESChunk {
                 break;
             }
             let item_type: SDESItemType = raw_type.try_into()?;
-            if item_type == SDESItemType::PRIV {
-                todo!()
-            }
-            let item_body = cursor.scope_indexed(f.item_body, idx as u32, SDESBody::decode_wire)?;
+            let item_body = cursor.scope_indexed(f.item_body, idx as u32, |c| {
+                SDESBody::read_item(c, item_type)
+            })?;
             bytes_read += item_body.encoded_len();
             items.push(SDESItem {
                 item_type,
@@ -290,10 +313,8 @@ impl WireEncode for SDESChunk {
 #[derive(Debug, Default, Clone, WireSchema)]
 #[wire(name = "rtcp_sdes_packet")]
 pub struct RtcpSourceDescriptionPacket {
-    #[wire(skip)]
-    pub header: RtcpCommonHeader,
     #[wire(rename = "chunk")]
-    pub chunks: Vec<SDESChunk>,
+    chunks: Vec<SDESChunk>,
 }
 
 impl RtcpPacketSizeTrait for RtcpSourceDescriptionPacket {
@@ -306,9 +327,9 @@ impl RtcpPacketSizeTrait for RtcpSourceDescriptionPacket {
         RtcpCommonHeader {
             version: 2,
             padding: rtp_need_padding(raw_size),
-            count: self.chunks.len() as u8,
+            count: u8::try_from(self.chunks.len()).expect("validated SDES chunk count"),
             payload_type: RtcpPayloadType::SourceDescription,
-            length: (self.encoded_len() / 4 - 1) as u16,
+            length: RtcpCommonHeader::checked_length(raw_size).expect("validated SDES length"),
         }
     }
 }
@@ -334,7 +355,9 @@ impl WireInspectWith<RtcpCommonHeader> for RtcpSourceDescriptionPacket {
             chunks.push(cursor.scope_indexed(f.chunks, i as u32, SDESChunk::decode_wire)?);
         }
 
-        Ok(Self { header, chunks })
+        let packet = Self { chunks };
+        RtcpCommonHeader::checked_length(packet.raw_encoded_len())?;
+        Ok(packet)
     }
 }
 
@@ -373,13 +396,17 @@ impl RtcpSourceDescriptionPacket {
         RtcpSourceDescriptionPacketBuilder::new()
     }
 
-    pub fn get_cname(&self) -> Option<String> {
+    pub fn chunks(&self) -> &[SDESChunk] {
+        &self.chunks
+    }
+
+    pub fn get_cname(&self) -> Option<&str> {
         self.chunks.iter().find_map(|v| {
             v.items.iter().find_map(|item| {
                 if !matches!(item.item_type, SDESItemType::CNAME) {
                     return None;
                 }
-                Some(item.item_body.value.clone())
+                Some(item.item_body.value.as_str())
             })
         })
     }
@@ -407,29 +434,29 @@ impl RtcpSourceDescriptionPacketBuilder {
         Default::default()
     }
 
-    pub fn build(mut self) -> RtpResult<RtcpSourceDescriptionPacket> {
-        if self.0.chunks.len() > 31 {
-            return Err(RtpError::SDESTooManyChunks);
-        }
-        self.0.header = self.0.get_header();
+    pub fn build(self) -> RtpResult<RtcpSourceDescriptionPacket> {
+        RtcpCommonHeader::checked_length(self.0.raw_encoded_len())?;
         Ok(self.0)
     }
 
-    pub fn item(mut self, ssrc: u32, item: SDESItem) -> Self {
+    pub fn item(mut self, ssrc: u32, item: SDESItem) -> RtpResult<Self> {
         if let Some(chunk) = self.0.chunks.iter_mut().find(|v| v.ssrc == ssrc) {
             chunk.items.push(item);
         } else {
+            if self.0.chunks.len() == 31 {
+                return Err(RtpError::SDESTooManyChunks);
+            }
             self.0.chunks.push(SDESChunk {
                 ssrc,
                 items: vec![item],
             });
         }
-        self
+        Ok(self)
     }
 
     fn item_from_parts(self, ssrc: u32, item_type: SDESItemType, value: String) -> RtpResult<Self> {
         let item_body = SDESBody::try_from(value);
-        item_body.map(|v| {
+        item_body.and_then(|v| {
             self.item(
                 ssrc,
                 SDESItem {
@@ -469,6 +496,39 @@ impl RtcpSourceDescriptionPacketBuilder {
     }
 
     pub fn private(self, ssrc: u32, value: String) -> RtpResult<Self> {
-        self.item_from_parts(ssrc, SDESItemType::PRIV, value)
+        self.private_with_prefix(ssrc, String::new(), value)
     }
+
+    pub fn private_with_prefix(self, ssrc: u32, prefix: String, value: String) -> RtpResult<Self> {
+        let length = u8::try_from(1 + prefix.len() + value.len())
+            .map_err(|_| RtpError::SDESValueTooLarge(value.clone()))?;
+        self.item(
+            ssrc,
+            SDESItem {
+                item_type: SDESItemType::PRIV,
+                item_body: SDESBody {
+                    length,
+                    prefix: Some(prefix),
+                    value,
+                },
+            },
+        )
+    }
+}
+
+#[test]
+fn private_sdes_separates_binary_prefix_length_from_utf8() {
+    let prefix = "p".repeat(128);
+    let packet = RtcpSourceDescriptionPacketBuilder::new()
+        .private_with_prefix(1, prefix.clone(), "value".into())
+        .unwrap()
+        .build()
+        .unwrap();
+    let item = &packet.chunks[0].items[0];
+    let raw = item.encode_to_bytes().unwrap();
+    assert_eq!(&raw[..3], &[8, 134, 128]);
+    let decoded = SDESItem::decode_exact(raw).unwrap();
+    assert_eq!(decoded.item_body.prefix, Some(prefix));
+    assert_eq!(decoded.item_body.value, "value");
+    assert!(SDESItem::decode_exact(&[8u8, 1, 1][..]).is_err());
 }

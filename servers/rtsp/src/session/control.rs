@@ -1,5 +1,5 @@
 //! Control requests that need authentication, StreamCenter or socket access.
-use std::time::Instant;
+use std::{io, time::Duration};
 
 use chrono::TimeDelta;
 use iana_formats::media_types::{MIME_APPLICATION_SDP, mime_matches};
@@ -7,7 +7,7 @@ use rtsp_formats::{
     consts::{methods::RtspMethod, status::RtspStatus},
     header::RtspHeader,
     request::RtspRequest,
-    response::{RtspResponse, builder::RtspResponseBuilder},
+    response::RtspResponse,
 };
 use sdp_formats::session::{SDPMediaType, Sdp};
 use server_utils::{
@@ -37,24 +37,39 @@ use crate::{
 
 impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
     pub(super) async fn respond(&mut self, request: RtspRequest) -> RtspServerResult<()> {
-        let span = tracing::debug_span!(
+        let span = tracing::debug_span!(target:"yams.span",
             "handle_rtsp_request",
             method = %request.method(),
             session_id = %self.obs.session_id(),
             cseq = ?request.headers().cseq(),
         );
-        let res = self
-            .dispatch_control_request(&request)
-            .instrument(span)
-            .await;
+        let timeout = tokio::time::Instant::now() + Duration::from_secs(10);
+        let result = tokio::time::timeout_at(
+            self.expires_at.map_or(timeout, |d| d.min(timeout)),
+            self.dispatch_control_request(&request).instrument(span),
+        )
+        .await;
+        // A DESCRIBE deadline can interrupt an in-flight PLAY. Release the
+        // expired setup before queuing 403 so the session timer cannot drop it.
+        let res = if request.method() == RtspMethod::Play
+            && matches!(&self.role, ActiveRtspRole::Described { description, .. } if description.grant().is_expired())
+        {
+            self.cleanup_stream_role().await?;
+            Err(AuthError::forbidden("expired grant").into())
+        } else {
+            result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RTSP control timed out"))?
+        };
         let response = match res {
             Ok(resp) => resp,
             Err(RtspServerError::Authorization(AuthError::Unauthorized { challenge, .. })) => {
-                let mut builder = RtspResponse::builder().status(RtspStatus::Unauthorized);
-                if let Some(challenge) = challenge {
-                    builder = builder.header(RtspHeader::WWWAuthenticate, challenge);
+                let mut builder = RtspResponse::builder(RtspStatus::Unauthorized);
+                {
+                    builder = builder.header(RtspHeader::WWWAuthenticate, challenge.to_string())?;
                 }
                 builder.build()?
+            }
+            Err(RtspServerError::Authorization(AuthError::Unavailable)) => {
+                rtsp_server_simple_response(RtspStatus::ServiceUnavailable)
             }
             Err(RtspServerError::Authorization(AuthError::Forbidden { .. })) => {
                 rtsp_server_simple_response(RtspStatus::Forbidden)
@@ -87,7 +102,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 rtsp_server_simple_response(RtspStatus::InternalServerError)
             }
         };
-        self.engine.send_response(&request, response)
+        let starting_play =
+            request.method() == RtspMethod::Play && response.status() == RtspStatus::OK;
+        self.engine.send_response(&request, response)?;
+        if starting_play {
+            // Do not poll the subscription (including cached GOPs) until the
+            // PLAY response has crossed the TCP flush boundary.
+            tokio::time::timeout_at(
+                self.expires_at.map_or(timeout, |d| d.min(timeout)),
+                self.flush_tcp(),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PLAY response stalled"))??;
+        }
+        Ok(())
     }
 
     fn endpoint(&self) -> EndpointInfo {
@@ -98,12 +126,29 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         &mut self,
         request: &RtspRequest,
     ) -> RtspServerResult<RtspResponse> {
+        let uri = request.uri()?;
         if request.headers().get(RtspHeader::Authorization).len() > 1
-            || request.uri().password().is_some()
-            || !request.uri().username().is_empty()
-            || request.uri().fragment().is_some()
+            || uri.password().is_some()
+            || !uri.username().is_empty()
         {
             return Ok(rtsp_server_simple_response(RtspStatus::BadRequest));
+        }
+        if matches!(request.method(), RtspMethod::Setup | RtspMethod::Record) {
+            let provided = request
+                .headers()
+                .get_unique(RtspHeader::Authorization)
+                .is_some();
+            match &self.role {
+                ActiveRtspRole::Announced(publisher) | ActiveRtspRole::Publishing(_, publisher) => {
+                    self.verify_bound_grant(request, publisher, provided)
+                        .await?
+                }
+                ActiveRtspRole::Described { description, .. } => {
+                    self.verify_bound_grant(request, description, provided)
+                        .await?
+                }
+                _ => {}
+            }
         }
         match request.method() {
             RtspMethod::Describe | RtspMethod::Announce
@@ -117,6 +162,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             RtspMethod::Announce => self.handle_announce(request).await,
             RtspMethod::Setup => self.handle_setup(request).await,
             RtspMethod::Play => self.handle_play(request).await,
+            RtspMethod::Record => {
+                if !matches!(&self.role, ActiveRtspRole::Publishing(publication, _) if !publication.is_closed() && publication.lifetime().is_active())
+                {
+                    return Ok(rtsp_server_simple_response(
+                        RtspStatus::MethodNotValidInThisState,
+                    ));
+                }
+                let mut response = RtspResponse::builder(RtspStatus::OK);
+                if let Some(range) = request.headers().get_unique(RtspHeader::Range) {
+                    response = response.header(RtspHeader::Range, range)?;
+                }
+                Ok(response.build()?)
+            }
             RtspMethod::TearDown => {
                 self.cleanup_stream_role().await?;
                 Ok(rtsp_server_simple_response(RtspStatus::OK))
@@ -130,8 +188,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             .check_auth(
                 request,
                 DescribeIntent {
-                    stream: params::stream_from_url(request.uri())?,
-                    options: params::parse_playback(request.uri().query())?,
+                    stream: params::stream_from_url(request.uri()?)?,
+                    options: params::parse_playback(request.uri()?.query())?,
                 },
             )
             .await?;
@@ -159,20 +217,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             return Ok(rtsp_server_simple_response(RtspStatus::NotAcceptable));
         }
         let sdp = build_describe_sdp(&media_description)?;
-        let mut content_base = request.uri().clone();
+        let mut content_base = request.uri()?.clone();
         content_base.set_query(None);
-        let response = RtspResponseBuilder::new()
-            .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
-            .header(RtspHeader::ContentBase, content_base.as_str())
+        let response = RtspResponse::builder(RtspStatus::OK)
+            .header(RtspHeader::ContentBase, content_base.as_str())?
             .header(
                 RtspHeader::Expires,
                 chrono::Utc::now()
                     .checked_add_signed(TimeDelta::minutes(1))
                     .unwrap()
                     .to_rfc2822(),
-            )
-            .body(sdp.to_string())
-            .status(RtspStatus::OK)
+            )?
+            .body(rtsp_formats::header::ContentType::Sdp, sdp.to_string())
             .build()?;
         if let Err(resp) = self
             .engine
@@ -180,11 +236,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         {
             return Ok(resp);
         }
+        self.expires_at = description.grant().expires_at;
         self.role = ActiveRtspRole::Described {
-            negotiation: NegotiationSnapshot::from_description(
+            negotiation: Box::new(NegotiationSnapshot::from_description(
                 &media_description,
                 RevisionPolicy::Exact,
-            ),
+            )),
             selected_layer: media_description.selected_layer,
             description,
         };
@@ -192,14 +249,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
     }
 
     async fn handle_announce(&mut self, request: &RtspRequest) -> RtspServerResult<RtspResponse> {
-        if request.uri().query().is_some() {
+        if request.uri()?.query().is_some() {
             return Err(ParamError::Unexpected.into());
         }
         let publisher = self
             .check_auth(
                 request,
                 PublishIntent {
-                    stream: params::stream_from_url(request.uri())?,
+                    stream: params::stream_from_url(request.uri()?)?,
                 },
             )
             .await?;
@@ -210,15 +267,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             ));
         }
 
-        let Some(Ok(sdp)) = request.body().map(|v| v.parse::<Sdp>()) else {
+        let Ok(Some(sdp)) = request
+            .body_text()
+            .map(|body| body.and_then(|v| v.parse::<Sdp>().ok()))
+        else {
             return Ok(rtsp_server_simple_response(RtspStatus::BadRequest));
         };
         if let Err(resp) =
             self.engine
-                .set_presentation(sdp, request.uri().clone(), RtspDirection::Record)
+                .set_presentation(sdp, request.uri()?.clone(), RtspDirection::Record)
         {
             return Ok(resp);
         }
+        self.expires_at = publisher.grant().expires_at;
         self.role = ActiveRtspRole::Announced(publisher);
         Ok(rtsp_server_simple_response(RtspStatus::OK))
     }
@@ -233,7 +294,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             None => None,
         };
         let staged = plan.stage(
-            Instant::now(),
+            super::engine_now(),
             random_u32(),
             Uuid::now_v7().to_string(),
             pair.as_ref().map(UdpPair::ports),
@@ -252,8 +313,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             publish.endpoint =
                 EndpointInfo::new(Some(self.obs.session_id().to_owned()), Some(self.peer_addr));
             let publication = self.center.publish(publish).await?;
+            if publisher.grant().is_expired() {
+                publication.close().await?;
+                return Err(AuthError::forbidden("expired grant").into());
+            }
             self.obs.on_stream_bound(id);
-            self.role = ActiveRtspRole::Publishing(publication);
+            self.role = ActiveRtspRole::Publishing(publication, publisher.clone());
         }
         let commit = staged.commit();
         if let Some(pair) = pair {
@@ -280,7 +345,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 RtspStatus::MethodNotValidInThisState,
             ));
         }
-        let stream = params::stream_from_url(request.uri())?;
+        let stream = params::stream_from_url(request.uri()?)?;
         let described = description.payload();
         if description.grant().is_expired() {
             return Err(AuthError::forbidden("expired grant").into());
@@ -290,7 +355,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
                 RtspStatus::MethodNotValidInThisState,
             ));
         }
-        let options = params::parse_playback_update(request.uri().query(), &described.options)?;
+        let options = params::parse_playback_update(request.uri()?.query(), &described.options)?;
         let audio = self.engine.has_track(SDPMediaType::Audio);
         let video = self.engine.has_track(SDPMediaType::Video);
         let Ok(effective) = options.negotiate(audio, video) else {
@@ -322,7 +387,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
         let video = intent.options.tracks().video();
         let mut request = SubscribeRequest::negotiated(
             PlayProtocol::RTSP,
-            negotiation.clone(),
+            negotiation.as_ref().clone(),
             intent.options,
             audio,
             video,
@@ -343,11 +408,34 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send> RtspSession<IO> {
             subscription.close().await?;
             return Err(AuthError::forbidden("expired grant").into());
         }
+        self.expires_at = grant.expires_at;
         self.obs
             .on_stream_bound(&subscription.publication().stream_id);
         self.role = ActiveRtspRole::Playing(subscription);
         self.engine.mark_playing(video);
         Ok(rtsp_server_simple_response(RtspStatus::OK))
+    }
+
+    fn verify_bound_grant<'a, T: Intent + Send + Clone + 'a>(
+        &self,
+        request: &'a RtspRequest,
+        bound: &AuthorizedRequest<T>,
+        provided: bool,
+    ) -> impl Future<Output = RtspServerResult<()>> + Send + 'a {
+        let grant = bound.grant().clone();
+        let check = provided.then(|| self.check_auth(request, bound.payload().clone()));
+        async move {
+            if let Some(check) = check {
+                let current = check.await?;
+                if current.grant().subject != grant.subject || current.grant().is_expired() {
+                    return Err(AuthError::forbidden("conflicting RTSP grant").into());
+                }
+            }
+            if grant.is_expired() {
+                return Err(AuthError::forbidden("expired RTSP grant").into());
+            }
+            Ok(())
+        }
     }
 
     fn check_auth<'a, T: Intent + Send + 'a>(

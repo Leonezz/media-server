@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use iana_formats::media_types::MIME_APPLICATION_SDP;
-use rtp_formats::{header::RtpHeader, packet::RtpTrivialPacket};
+use rtp_formats::{header::RtpHeaderBuilder, packet::RtpTrivialPacket};
 use rtsp_formats::{
     RtspMessage, RtspMessageFramed,
     consts::version::RtspVersion,
@@ -25,7 +25,6 @@ use tokio_util::{bytes::Bytes, codec::Framed};
 use wire_codec::{WireDecode, WireEncode};
 
 use super::*;
-use crate::middleware::response_header_appender::ResponseHeaderAppender;
 
 mod preferences;
 
@@ -56,27 +55,29 @@ fn spawn_stream_center() -> StreamCenterHandle {
 fn spawn_rtsp_session(
     stream_center_tx: StreamCenterHandle,
 ) -> Framed<DuplexStream, RtspMessageFramed> {
-    spawn_authenticated_session(stream_center_tx, noop_auth_middleware())
+    spawn_authenticated_session(
+        stream_center_tx,
+        server_utils::auth::AdmissionService::local_development(),
+    )
 }
 
 fn spawn_authenticated_session(
     stream_center_tx: StreamCenterHandle,
-    auth: SharedAuthMiddleware,
+    auth: server_utils::auth::AdmissionService,
 ) -> Framed<DuplexStream, RtspMessageFramed> {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let mut session = RtspSession::new(
         stream_center_tx,
         server_io,
         "127.0.0.1:50000".parse().unwrap(),
-    )
-    .with_auth(auth)
-    .with_middleware(Box::new(ResponseHeaderAppender));
+        auth,
+    );
 
     tokio::spawn(async move {
         let _ = session.run().await;
     });
 
-    Framed::new(client_io, RtspMessageFramed)
+    Framed::new(client_io, RtspMessageFramed::default())
 }
 
 async fn send_and_recv_response(
@@ -105,30 +106,34 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
     // 1. Publisher connects and publishes via ANNOUNCE + SETUP (RTP/AVP/TCP) + RECORD
     let mut pub_client = spawn_rtsp_session(stream_center_tx.clone());
 
-    let announce = RtspRequest::builder()
-        .method(RtspMethod::Announce)
-        .uri("rtsp://127.0.0.1:8554/live/tcp_test".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "1")
-        .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
-        .body(TEST_SDP.to_owned())
-        .build()
-        .unwrap();
+    let announce = RtspRequest::builder(
+        RtspMethod::Announce,
+        "rtsp://127.0.0.1:8554/live/tcp_test"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "1")
+    .unwrap()
+    .body(rtsp_formats::header::ContentType::Sdp, TEST_SDP.to_owned())
+    .build()
+    .unwrap();
     let res = send_and_recv_response(&mut pub_client, announce).await;
     assert_eq!(res.status(), RtspStatus::OK);
 
-    let pub_setup = RtspRequest::builder()
-        .method(RtspMethod::Setup)
-        .uri(
-            "rtsp://127.0.0.1:8554/live/tcp_test/streamid=0"
-                .parse()
-                .unwrap(),
-        )
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "2")
-        .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
-        .build()
-        .unwrap();
+    let pub_setup = RtspRequest::builder(
+        RtspMethod::Setup,
+        "rtsp://127.0.0.1:8554/live/tcp_test/streamid=0"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "2")
+    .unwrap()
+    .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
+    .unwrap()
+    .build()
+    .unwrap();
     let res = send_and_recv_response(&mut pub_client, pub_setup).await;
     assert_eq!(res.status(), RtspStatus::OK);
     let pub_transport = res.headers().transport().expect("missing Transport header");
@@ -145,47 +150,44 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
         .unwrap()
         .to_owned();
 
-    let record = RtspRequest::builder()
-        .method(RtspMethod::Record)
-        .uri("rtsp://127.0.0.1:8554/live/tcp_test".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "3")
-        .header(RtspHeader::Session, &pub_session_id)
-        .build()
-        .unwrap();
+    let record = RtspRequest::builder(
+        RtspMethod::Record,
+        "rtsp://127.0.0.1:8554/live/tcp_test"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "3")
+    .unwrap()
+    .header(RtspHeader::Session, &pub_session_id)
+    .unwrap()
+    .build()
+    .unwrap();
     let res = send_and_recv_response(&mut pub_client, record).await;
     assert_eq!(res.status(), RtspStatus::OK);
 
     let idr_nalu = vec![0x65, 0x88, 0x84, 0x00, 0x33, 0xff];
     for seq in 1u16..=55 {
-        let pkt = RtpTrivialPacket {
-            header: RtpHeader {
-                version: 2,
-                padding: false,
-                extension: false,
-                csrc_count: 0,
-                marker: true,
-                payload_type: 96,
-                sequence_number: seq,
-                timestamp: 90000 + (seq as u32) * 9000,
-                ssrc: 0x11223344,
-                csrc_list: vec![],
-                header_extension: None,
-            },
-            payload: Bytes::from(if seq == 1 {
+        let pkt = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(96u8.try_into().unwrap())
+                .marker(true)
+                .sequence_number(seq)
+                .timestamp(90000 + u32::from(seq) * 9000)
+                .ssrc(0x11223344)
+                .build(),
+            Bytes::from(if seq == 1 {
                 TEST_SPS.to_vec()
             } else if seq == 2 {
                 TEST_PPS.to_vec()
             } else {
                 idr_nalu.clone()
             }),
-        };
+        );
         let rtp_bytes = pkt.encode_to_bytes().unwrap();
         pub_client
-            .send(RtspMessage::Interleaved(RtspInterleavedPacket {
-                channel_id: 0,
-                payload: rtp_bytes,
-            }))
+            .send(RtspMessage::Interleaved(
+                RtspInterleavedPacket::try_new(0, rtp_bytes).unwrap(),
+            ))
             .await
             .unwrap();
     }
@@ -208,30 +210,36 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
     // 2. Player connects and plays via DESCRIBE + SETUP (RTP/AVP/TCP;unicast;interleaved=0-1) + PLAY
     let mut play_client = spawn_rtsp_session(stream_center_tx);
 
-    let describe = RtspRequest::builder()
-        .method(RtspMethod::Describe)
-        .uri("rtsp://127.0.0.1:8554/live/tcp_test".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "1")
-        .header(RtspHeader::Accept, MIME_APPLICATION_SDP)
-        .build()
-        .unwrap();
+    let describe = RtspRequest::builder(
+        RtspMethod::Describe,
+        "rtsp://127.0.0.1:8554/live/tcp_test"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "1")
+    .unwrap()
+    .header(RtspHeader::Accept, MIME_APPLICATION_SDP)
+    .unwrap()
+    .build()
+    .unwrap();
     let res = send_and_recv_response(&mut play_client, describe).await;
     assert_eq!(res.status(), RtspStatus::OK);
-    assert!(res.body().as_ref().unwrap().contains("control=video"));
+    assert!(res.body_text().unwrap().unwrap().contains("control=video"));
 
-    let play_setup = RtspRequest::builder()
-        .method(RtspMethod::Setup)
-        .uri(
-            "rtsp://127.0.0.1:8554/live/tcp_test/control=video"
-                .parse()
-                .unwrap(),
-        )
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "2")
-        .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=0-1")
-        .build()
-        .unwrap();
+    let play_setup = RtspRequest::builder(
+        RtspMethod::Setup,
+        "rtsp://127.0.0.1:8554/live/tcp_test/control=video"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "2")
+    .unwrap()
+    .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=0-1")
+    .unwrap()
+    .build()
+    .unwrap();
     let res = send_and_recv_response(&mut play_client, play_setup).await;
     assert_eq!(res.status(), RtspStatus::OK);
     let play_transport = res.headers().transport().expect("missing Transport header");
@@ -248,41 +256,38 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
         .unwrap()
         .to_owned();
 
-    let play = RtspRequest::builder()
-        .method(RtspMethod::Play)
-        .uri("rtsp://127.0.0.1:8554/live/tcp_test".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "3")
-        .header(RtspHeader::Session, &play_session_id)
-        .build()
-        .unwrap();
+    let play = RtspRequest::builder(
+        RtspMethod::Play,
+        "rtsp://127.0.0.1:8554/live/tcp_test"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "3")
+    .unwrap()
+    .header(RtspHeader::Session, &play_session_id)
+    .unwrap()
+    .build()
+    .unwrap();
     let res = send_and_recv_response(&mut play_client, play).await;
     assert_eq!(res.status(), RtspStatus::OK);
 
     for seq in 56u16..=58 {
-        let rtp_bytes = RtpTrivialPacket {
-            header: RtpHeader {
-                version: 2,
-                padding: false,
-                extension: false,
-                csrc_count: 0,
-                marker: true,
-                payload_type: 96,
-                sequence_number: seq,
-                timestamp: 90000 + (seq as u32) * 9000,
-                ssrc: 0x11223344,
-                csrc_list: vec![],
-                header_extension: None,
-            },
-            payload: Bytes::from(idr_nalu.clone()),
-        }
+        let rtp_bytes = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(96u8.try_into().unwrap())
+                .marker(true)
+                .sequence_number(seq)
+                .timestamp(90000 + u32::from(seq) * 9000)
+                .ssrc(0x11223344)
+                .build(),
+            Bytes::from(idr_nalu.clone()),
+        )
         .encode_to_bytes()
         .unwrap();
         pub_client
-            .send(RtspMessage::Interleaved(RtspInterleavedPacket {
-                channel_id: 0,
-                payload: rtp_bytes,
-            }))
+            .send(RtspMessage::Interleaved(
+                RtspInterleavedPacket::try_new(0, rtp_bytes).unwrap(),
+            ))
             .await
             .unwrap();
     }
@@ -300,30 +305,48 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
         }
     };
 
-    let rtp_pkt = RtpTrivialPacket::decode_from_bytes(interleaved.payload)
+    let rtp_pkt = RtpTrivialPacket::decode_exact(interleaved.into_payload())
         .expect("interleaved payload should be a valid RTP packet");
-    assert_eq!(rtp_pkt.header.version, 2);
-    assert_eq!(rtp_pkt.header.payload_type, 96);
+    assert_eq!(rtp_pkt.header.payload_type(), 96);
 
-    let teardown = RtspRequest::builder()
-        .method(RtspMethod::TearDown)
-        .uri("rtsp://127.0.0.1:8554/live/tcp_test".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "4")
-        .header(RtspHeader::Session, &play_session_id)
-        .build()
-        .unwrap();
+    let teardown = RtspRequest::builder(
+        RtspMethod::TearDown,
+        "rtsp://127.0.0.1:8554/live/tcp_test"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "4")
+    .unwrap()
+    .header(RtspHeader::Session, &play_session_id)
+    .unwrap()
+    .build()
+    .unwrap();
     let res = send_and_recv_response(&mut play_client, teardown).await;
     assert_eq!(res.status(), RtspStatus::OK);
 }
 
 #[tokio::test]
 async fn rtsp_observability_introspection_and_topology() {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    // The tracing dispatcher and the session tasks share the current thread.
-    let (obs_hub, layer) = observability::ObservabilityHub::with_defaults();
-    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    use server_utils::auth::{
+        AuthCredential, AuthError, AuthFuture, AuthRequest, Authenticator, Identity,
+    };
+    #[derive(Debug)]
+    struct TestIdentity;
+    impl Authenticator for TestIdentity {
+        fn authenticate<'a>(&'a self, r: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(async move {
+                match r.credential {
+                    AuthCredential::None => Ok(Identity::authenticated("fixture", "viewer")),
+                    AuthCredential::Bearer(t) if t == "PRIVATE_AUTH_MARKER" => {
+                        Ok(Identity::authenticated("fixture", "publisher"))
+                    }
+                    _ => Err(AuthError::unauthorized("unknown credential")),
+                }
+            })
+        }
+    }
+    let obs_hub = observability::ObservabilityHub::with_defaults();
     let mut center = StreamCenter::with_observability(obs_hub.clone());
     let stream_center_tx = center.handle();
     tokio::spawn(async move {
@@ -341,28 +364,38 @@ async fn rtsp_observability_introspection_and_topology() {
             stream_center_tx.clone(),
             server_io,
             "127.0.0.1:50001".parse().unwrap(),
+            server_utils::auth::AdmissionService::new(
+                std::sync::Arc::new(TestIdentity),
+                std::sync::Arc::new(server_utils::auth::RequireIdentity),
+            ),
         )
-        .with_observability(session_obs)
-        .with_middleware(Box::new(ResponseHeaderAppender));
+        .with_observability(session_obs);
 
         tokio::spawn(async move {
             let _ = session.run().await;
             session.finish_observability("closed");
         });
-        Framed::new(client_io, RtspMessageFramed)
+        Framed::new(client_io, RtspMessageFramed::default())
     };
 
     let mut pub_client = spawn_obs_session("rtsp-pub-1");
-    let announce = RtspRequest::builder()
-        .method(RtspMethod::Announce)
-        .uri("rtsp://127.0.0.1:8554/live/obs_rtsp".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "1")
-        .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
-        .header(RtspHeader::Authorization, "Bearer PRIVATE_AUTH_MARKER")
-        .body(TEST_SDP.replace("streamid=0", "streamid=0?key=PRIVATE_SDP_MARKER"))
-        .build()
-        .unwrap();
+    let announce = RtspRequest::builder(
+        RtspMethod::Announce,
+        "rtsp://127.0.0.1:8554/live/obs_rtsp"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "1")
+    .unwrap()
+    .header(RtspHeader::Authorization, "Bearer PRIVATE_AUTH_MARKER")
+    .unwrap()
+    .body(
+        rtsp_formats::header::ContentType::Sdp,
+        TEST_SDP.replace("streamid=0", "streamid=0?key=PRIVATE_SDP_MARKER"),
+    )
+    .build()
+    .unwrap();
     assert_eq!(
         send_and_recv_response(&mut pub_client, announce)
             .await
@@ -370,18 +403,19 @@ async fn rtsp_observability_introspection_and_topology() {
         RtspStatus::OK
     );
 
-    let pub_setup = RtspRequest::builder()
-        .method(RtspMethod::Setup)
-        .uri(
-            "rtsp://127.0.0.1:8554/live/obs_rtsp/streamid=0?key=PRIVATE_SDP_MARKER"
-                .parse()
-                .unwrap(),
-        )
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "2")
-        .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
-        .build()
-        .unwrap();
+    let pub_setup = RtspRequest::builder(
+        RtspMethod::Setup,
+        "rtsp://127.0.0.1:8554/live/obs_rtsp/streamid=0?key=PRIVATE_SDP_MARKER"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "2")
+    .unwrap()
+    .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;mode=record")
+    .unwrap()
+    .build()
+    .unwrap();
     let res = send_and_recv_response(&mut pub_client, pub_setup).await;
     assert_eq!(res.status(), RtspStatus::OK);
     let pub_sid = res
@@ -393,14 +427,19 @@ async fn rtsp_observability_introspection_and_topology() {
         .unwrap()
         .to_owned();
 
-    let record = RtspRequest::builder()
-        .method(RtspMethod::Record)
-        .uri("rtsp://127.0.0.1:8554/live/obs_rtsp".parse().unwrap())
-        .version(RtspVersion::V1)
-        .header(RtspHeader::CSeq, "3")
-        .header(RtspHeader::Session, &pub_sid)
-        .build()
-        .unwrap();
+    let record = RtspRequest::builder(
+        RtspMethod::Record,
+        "rtsp://127.0.0.1:8554/live/obs_rtsp"
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "3")
+    .unwrap()
+    .header(RtspHeader::Session, &pub_sid)
+    .unwrap()
+    .build()
+    .unwrap();
     assert_eq!(
         send_and_recv_response(&mut pub_client, record)
             .await
@@ -411,10 +450,12 @@ async fn rtsp_observability_introspection_and_topology() {
     let pub_report = obs_hub
         .get_node(Some("rtsp_session"), "rtsp-pub-1", false)
         .expect("publisher rtsp_session node registered");
-    let events = obs_hub.query_events(&observability::EventQuery {
-        domain: Some("rtsp".to_owned()),
-        ..Default::default()
-    });
+    let events = obs_hub
+        .read_events(&observability::EventQuery {
+            domain: Some("rtsp".to_owned()),
+            ..Default::default()
+        })
+        .events;
     assert!(events.iter().any(|ev| ev.kind == "rtsp.method"));
     let diagnostics = format!("{:?} {events:?}", pub_report.snapshot);
     assert!(!diagnostics.contains("PRIVATE_AUTH_MARKER"));
@@ -446,15 +487,15 @@ const RECORD_TRANSPORT: &str = "RTP/AVP/TCP;unicast;mode=record";
 const PLAY_TRANSPORT: &str = "RTP/AVP/TCP;unicast;interleaved=0-1";
 
 fn control(method: RtspMethod, path: &str) -> rtsp_formats::request::builder::RtspRequestBuilder {
-    RtspRequest::builder()
-        .method(method)
-        .version(RtspVersion::V1)
-        .uri(
-            format!("rtsp://127.0.0.1:8554/live/{path}")
-                .parse()
-                .unwrap(),
-        )
-        .header(RtspHeader::CSeq, "1")
+    RtspRequest::builder(
+        method,
+        format!("rtsp://127.0.0.1:8554/live/{path}")
+            .parse::<url::Url>()
+            .unwrap(),
+    )
+    .version(RtspVersion::V1)
+    .header(RtspHeader::CSeq, "1")
+    .unwrap()
 }
 
 fn session_id(response: &RtspResponse) -> String {
@@ -485,8 +526,7 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
         "{TEST_SDP}m=audio 0 RTP/AVP 97\r\na=rtpmap:97 unsupported/48000\r\na=control:streamid=1\r\n"
     );
     let announce = control(RtspMethod::Announce, "source")
-        .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
-        .body(sdp)
+        .body(rtsp_formats::header::ContentType::Sdp, sdp)
         .build()
         .unwrap();
     assert_eq!(
@@ -497,7 +537,9 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     );
 
     let setup = |path, transport: &str| {
-        control(RtspMethod::Setup, path).header(RtspHeader::Transport, transport)
+        control(RtspMethod::Setup, path)
+            .header(RtspHeader::Transport, transport)
+            .unwrap()
     };
     for (path, transport, status) in [
         ("other/streamid=0", RECORD_TRANSPORT, RtspStatus::NotFound),
@@ -556,6 +598,7 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     let key = center.describe(&test_id()).await.unwrap().key();
     let second = setup("source/streamid=1", RECORD_TRANSPORT)
         .header(RtspHeader::Session, &sid)
+        .unwrap()
         .build()
         .unwrap();
     assert_eq!(
@@ -565,8 +608,8 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     assert_eq!(center.describe(&test_id()).await.unwrap().key(), key);
     let announce_again = control(RtspMethod::Announce, "source")
         .header(RtspHeader::Session, &sid)
-        .header(RtspHeader::ContentType, MIME_APPLICATION_SDP)
-        .body(TEST_SDP.to_owned())
+        .unwrap()
+        .body(rtsp_formats::header::ContentType::Sdp, TEST_SDP.to_owned())
         .build()
         .unwrap();
     assert_eq!(
@@ -575,9 +618,23 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
             .status(),
         RtspStatus::MethodNotValidInThisState
     );
+    let malformed = control(RtspMethod::Record, "source")
+        .header(RtspHeader::Session, &sid)
+        .unwrap()
+        .header(RtspHeader::Authorization, "Bearer")
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, malformed)
+            .await
+            .status(),
+        RtspStatus::BadRequest
+    );
     let record = |path| {
         control(RtspMethod::Record, path)
             .header(RtspHeader::Session, &sid)
+            .unwrap()
             .build()
             .unwrap()
     };
@@ -595,6 +652,7 @@ async fn announce_scopes_recording_and_failed_setup_does_not_commit_a_track() {
     );
     let teardown = control(RtspMethod::TearDown, "source")
         .header(RtspHeader::Session, &sid)
+        .unwrap()
         .build()
         .unwrap();
     assert_eq!(
@@ -648,6 +706,7 @@ async fn setup_player(
     );
     let setup = control(RtspMethod::Setup, "source/control=video")
         .header(RtspHeader::Transport, transport)
+        .unwrap()
         .build()
         .unwrap();
     let reply = send_and_recv_response(client, setup).await;
@@ -658,21 +717,65 @@ async fn setup_player(
 fn play(sid: &str) -> RtspRequest {
     control(RtspMethod::Play, "source")
         .header(RtspHeader::Session, sid)
+        .unwrap()
         .build()
         .unwrap()
 }
 
-#[derive(Debug)]
-struct PlayAuth {
-    describe_expiry: Option<std::time::SystemTime>,
+#[tokio::test]
+async fn udp_play_flushes_the_control_response_before_returning_to_media_polling() {
+    let center = spawn_stream_center();
+    let _source = video_source(&center).await;
+    let (io, peer) = tokio::io::duplex(64 * 1024);
+    // Without an explicit flush, all three responses stay in the writer.
+    let mut session = RtspSession::new(
+        center,
+        tokio::io::BufStream::new(io),
+        "127.0.0.1:50000".parse().unwrap(),
+        AdmissionService::local_development(),
+    );
+    let mut peer = Framed::new(peer, RtspMessageFramed::default());
+    let setup = control(RtspMethod::Setup, "source/control=video")
+        .header(
+            RtspHeader::Transport,
+            "RTP/AVP;unicast;client_port=52000-52001",
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    session
+        .respond(control(RtspMethod::Describe, "source").build().unwrap())
+        .await
+        .unwrap();
+    session.respond(setup).await.unwrap();
+    let request = play(session.engine.session_id().unwrap());
+    session.respond(request).await.unwrap();
+    assert!(session.engine.is_playing());
+    assert!(!session.engine.has_pending_outbound());
+    for _ in 0..3 {
+        let Some(Ok(RtspMessage::Response(res))) =
+            tokio::time::timeout(Duration::from_secs(1), peer.next())
+                .await
+                .expect("PLAY must flush before polling UDP media")
+        else {
+            panic!("expected an RTSP response");
+        };
+        assert_eq!(res.status(), RtspStatus::OK);
+    }
+    session.cleanup_stream_role().await.unwrap();
 }
 
-impl server_utils::auth::AuthMiddleware for PlayAuth {
+#[derive(Debug)]
+struct PlayAuth {
+    describe_expiry: Option<tokio::time::Instant>,
+}
+
+impl server_utils::auth::Authenticator for PlayAuth {
     fn authenticate<'a>(
         &'a self,
         req: &'a server_utils::auth::AuthRequest<'_>,
     ) -> server_utils::auth::AuthFuture<'a> {
-        use server_utils::auth::{AuthCredential, AuthError, Grant};
+        use server_utils::auth::{AuthCredential, AuthError, Identity};
         Box::pin(async move {
             let line = req.rtsp.expect("RTSP request line");
             let subject = match req.credential {
@@ -689,18 +792,11 @@ impl server_utils::auth::AuthMiddleware for PlayAuth {
             if line.method == "PLAY"
                 && let Some(expiry) = self.describe_expiry
             {
-                tokio::time::sleep(
-                    expiry
-                        .duration_since(std::time::SystemTime::now())
-                        .unwrap_or_default(),
-                )
-                .await;
+                tokio::time::sleep_until(expiry + Duration::from_millis(100)).await;
             }
-            Ok(Grant {
-                subject: Some(subject.to_owned()),
-                expires_at: self.describe_expiry.filter(|_| line.method == "DESCRIBE"),
-                ..Default::default()
-            })
+            let mut identity = Identity::authenticated("tests", subject.to_owned());
+            identity.expires_at = self.describe_expiry.filter(|_| line.method == "DESCRIBE");
+            Ok(identity)
         })
     }
 }
@@ -711,9 +807,12 @@ async fn digest_uses_exact_request_line_and_play_cannot_switch_subjects() {
     let _source = video_source(&center).await;
     let mut client = spawn_authenticated_session(
         center.clone(),
-        std::sync::Arc::new(PlayAuth {
-            describe_expiry: None,
-        }),
+        server_utils::auth::AdmissionService::new(
+            std::sync::Arc::new(PlayAuth {
+                describe_expiry: None,
+            }),
+            std::sync::Arc::new(server_utils::auth::RequireIdentity),
+        ),
     );
     let target = "RTSP://127.0.0.1:8554/live/./source";
     for (claimed, expected) in [
@@ -728,14 +827,30 @@ async fn digest_uses_exact_request_line_and_play_cannot_switch_subjects() {
             expected
         );
     }
+    let conflicting_setup = control(RtspMethod::Setup, "source/control=video")
+        .header(RtspHeader::Transport, PLAY_TRANSPORT)
+        .unwrap()
+        .header(RtspHeader::Authorization, "Bearer bob")
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, conflicting_setup)
+            .await
+            .status(),
+        RtspStatus::Forbidden
+    );
     let setup = control(RtspMethod::Setup, "source/control=video")
         .header(RtspHeader::Transport, PLAY_TRANSPORT)
+        .unwrap()
         .build()
         .unwrap();
     let sid = session_id(&send_and_recv_response(&mut client, setup).await);
     let switch = control(RtspMethod::Play, "source")
         .header(RtspHeader::Session, &sid)
+        .unwrap()
         .header(RtspHeader::Authorization, "Bearer bob")
+        .unwrap()
         .build()
         .unwrap();
     assert_eq!(
@@ -759,22 +874,25 @@ async fn digest_uses_exact_request_line_and_play_cannot_switch_subjects() {
 }
 
 #[tokio::test]
-async fn expired_describe_grant_is_forbidden_during_and_before_play_authentication() {
+async fn expired_describe_during_play_returns_forbidden_and_releases_setup() {
     let center = spawn_stream_center();
     let _source = video_source(&center).await;
     let mut client = spawn_authenticated_session(
         center.clone(),
-        std::sync::Arc::new(PlayAuth {
-            describe_expiry: Some(std::time::SystemTime::now() + Duration::from_millis(250)),
-        }),
+        server_utils::auth::AdmissionService::new(
+            std::sync::Arc::new(PlayAuth {
+                describe_expiry: Some(tokio::time::Instant::now() + Duration::from_millis(250)),
+            }),
+            std::sync::Arc::new(server_utils::auth::RequireIdentity),
+        ),
     );
     let sid = session_id(&setup_player(&mut client, PLAY_TRANSPORT).await);
-    for _ in 0..2 {
+    for expected in [RtspStatus::Forbidden, RtspStatus::SessionNotFound] {
         assert_eq!(
             send_and_recv_response(&mut client, play(&sid))
                 .await
                 .status(),
-            RtspStatus::Forbidden
+            expected
         );
     }
     assert!(
@@ -909,4 +1027,100 @@ async fn missing_source_at_play_invalidates_setup() {
             .status(),
         RtspStatus::SessionNotFound
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_recording_releases_publication_after_last_valid_keepalive() {
+    let center = spawn_stream_center();
+    let mut client = spawn_rtsp_session(center.clone());
+    let announce = control(RtspMethod::Announce, "source")
+        .body(rtsp_formats::header::ContentType::Sdp, TEST_SDP.to_owned())
+        .build()
+        .unwrap();
+    assert_eq!(
+        send_and_recv_response(&mut client, announce).await.status(),
+        RtspStatus::OK
+    );
+    let setup = control(RtspMethod::Setup, "source/streamid=0")
+        .header(RtspHeader::Transport, RECORD_TRANSPORT)
+        .unwrap()
+        .build()
+        .unwrap();
+    let reply = send_and_recv_response(&mut client, setup).await;
+    assert!(
+        reply
+            .headers()
+            .get_unique(RtspHeader::Session)
+            .unwrap()
+            .contains("timeout=60")
+    );
+    let sid = session_id(&reply);
+    let session_request = |method, sid: &str| {
+        control(method, "source")
+            .header(RtspHeader::Session, sid)
+            .unwrap()
+            .build()
+            .unwrap()
+    };
+    let record = session_request(RtspMethod::Record, &sid);
+    assert_eq!(
+        send_and_recv_response(&mut client, record).await.status(),
+        RtspStatus::OK
+    );
+    tokio::time::advance(Duration::from_secs(45)).await;
+    let keepalive = session_request(RtspMethod::GetParameter, &sid);
+    assert_eq!(
+        send_and_recv_response(&mut client, keepalive)
+            .await
+            .status(),
+        RtspStatus::OK
+    );
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let invalid = session_request(RtspMethod::GetParameter, "other");
+    assert_eq!(
+        send_and_recv_response(&mut client, invalid).await.status(),
+        RtspStatus::SessionNotFound
+    );
+    assert!(center.describe(&test_id()).await.is_ok());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(msg) = client.next().await {
+            assert!(matches!(msg.unwrap(), RtspMessage::Interleaved(_)));
+        }
+    })
+    .await
+    .expect("an idle publisher must release its connection");
+    assert!(matches!(
+        center.describe(&test_id()).await,
+        Err(StreamCenterError::StreamNotFound(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_deadline_and_truncated_input_are_distinct() {
+    for partial in [false, true] {
+        let (server, mut client) = tokio::io::duplex(1024);
+        let mut session = RtspSession::new(
+            spawn_stream_center(),
+            server,
+            "127.0.0.1:50000".parse().unwrap(),
+            AdmissionService::local_development(),
+        );
+        if partial {
+            client.write_all(b"OPTIONS * RTSP/1.0\r\n").await.unwrap();
+            client.shutdown().await.unwrap();
+        }
+        let error = session.run().await.unwrap_err();
+        let crate::errors::RtspServerError::IoError(err) = error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(
+            err.kind(),
+            if partial {
+                io::ErrorKind::UnexpectedEof
+            } else {
+                io::ErrorKind::TimedOut
+            }
+        );
+    }
 }

@@ -38,16 +38,16 @@ use crate::{
 #[test]
 fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     let t0 = Instant::now();
-    let mut engine = MoqtSessionEngine::new(
+    let mut engine = MoqtSessionEngine::try_new(
         t0,
         MoqtVersion::Draft23,
         MoqtEngineConfig {
             setup_timeout: Duration::from_secs(3),
-            max_pending_video_groups: 2,
             server_implementation: "yams-test".into(),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
 
     // 1. Setup timeout fires deterministically at t0 + 3s
     engine.handle_timeout(t0 + Duration::from_secs(2));
@@ -64,7 +64,8 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     ));
 
     // 2. Odd client RequestId triggers InvalidRequestId
-    let mut engine2 = MoqtSessionEngine::new(t0, MoqtVersion::Draft23, Default::default());
+    let mut engine2 =
+        MoqtSessionEngine::try_new(t0, MoqtVersion::Draft23, Default::default()).unwrap();
     let ctrl_sid = StreamId::new(Side::Client, Dir::Bi, 0);
     let setup_bytes = ControlStreamMessage::Setup(SetupMessage {
         options: vec![SetupOption::Path("/moq/live/cam".into())],
@@ -99,7 +100,8 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
     ));
 
     // 3. Duplicate inbound TrackAlias triggers DuplicateTrackAlias
-    let mut engine3 = MoqtSessionEngine::new(t0, MoqtVersion::Draft23, Default::default());
+    let mut engine3 =
+        MoqtSessionEngine::try_new(t0, MoqtVersion::Draft23, Default::default()).unwrap();
     engine3.handle_bi_stream_data(ctrl_sid, &setup_bytes, false);
     let _ = engine3.poll();
 
@@ -142,18 +144,97 @@ fn test_sans_io_moqt_engine_timeout_and_protocol_guards() {
 }
 
 #[test]
+fn single_pending_video_group_evicts_on_the_next_group() {
+    let config = MoqtEngineConfig {
+        max_pending_video_groups: std::num::NonZeroUsize::MIN,
+        ..Default::default()
+    };
+    let mut engine =
+        MoqtSessionEngine::try_new(Instant::now(), MoqtVersion::Draft23, config).unwrap();
+    for id in 0..=1 {
+        let object = PackagedMoqObject {
+            track: MoqStandardTrackKind::Video,
+            group_id: GroupId(id),
+            object_id: ObjectId(0),
+            publisher_priority: PublisherPriority(96),
+            properties: vec![],
+            payload: Bytes::from_static(b"idr"),
+            is_keyframe: true,
+        };
+        engine.send_subgroup_object(TrackAlias(1), &object, GroupOrder::Descending);
+        assert_eq!(engine.groups_reset_dropped(), id);
+    }
+}
+
+#[tokio::test]
+async fn preparation_owns_the_actual_port_and_releases_it_on_drop_or_cancellation() {
+    use crate::{config::CertificateSource, errors::MoqServerError, server::MoqServer};
+    use tokio_util::sync::CancellationToken;
+
+    let center = stream_center::stream_center::StreamCenter::new();
+    let config = MoqServerConfig {
+        address: "127.0.0.1".parse().unwrap(),
+        port: 0,
+        ..Default::default()
+    };
+    let stop = CancellationToken::new();
+    let prepared = MoqServer::new(
+        config.clone(),
+        center.handle(),
+        server_utils::auth::AdmissionService::local_development(),
+    )
+    .prepare(&stop)
+    .await
+    .unwrap();
+    let address = (config.address, prepared.bound_port());
+    assert_ne!(address.1, 0);
+    assert!(tokio::net::UdpSocket::bind(address).await.is_err());
+    drop(prepared);
+    let missing = MoqServerConfig {
+        port: address.1,
+        certificate: CertificateSource::try_from((
+            Some("missing-SECRET.pem".into()),
+            Some("SECRET.key".into()),
+        ))
+        .unwrap(),
+        ..config
+    };
+    let result = MoqServer::new(
+        missing.clone(),
+        center.handle(),
+        server_utils::auth::AdmissionService::local_development(),
+    )
+    .prepare(&stop)
+    .await;
+    assert!(matches!(&result, Err(MoqServerError::Tls(_))));
+    assert!(!format!("{:?}", result.err()).contains("SECRET"));
+    stop.cancel();
+    assert!(matches!(
+        MoqServer::new(
+            missing,
+            center.handle(),
+            server_utils::auth::AdmissionService::local_development()
+        )
+        .prepare(&stop)
+        .await,
+        Err(MoqServerError::Cancelled)
+    ));
+    tokio::net::UdpSocket::bind(address).await.unwrap();
+}
+
+#[test]
 fn test_sans_io_slow_consumer_stale_video_group_reset() {
     let t0 = Instant::now();
-    let mut engine = MoqtSessionEngine::new(
+    let mut engine = MoqtSessionEngine::try_new(
         t0,
         MoqtVersion::Draft23,
         MoqtEngineConfig {
             setup_timeout: Duration::from_secs(5),
-            max_pending_video_groups: 2,
             server_implementation: "yams-test".into(),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
 
     let video_alias = TrackAlias(1);
     let audio_alias = TrackAlias(2);
@@ -269,11 +350,11 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
     assert_eq!(engine.groups_reset_dropped(), 2);
 }
 
-#[test]
-fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
+#[tokio::test]
+async fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
     let mut t = Instant::now();
     let cfg = MoqServerConfig::default();
-    let (server_quic_cfg, cert_resolver) = build_quic_server_config(&cfg).unwrap();
+    let (server_quic_cfg, cert_resolver) = build_quic_server_config(&cfg).await.unwrap();
     let cert_hash = cert_resolver.hashes_handle().current_sha256_hashes()[0].clone();
     assert_eq!(cert_hash.len(), 64);
 

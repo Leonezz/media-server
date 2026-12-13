@@ -36,7 +36,6 @@ pub struct SimulcastLayerSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebRtcSignalingSnapshot {
-    pub etag: String,
     pub dtls_setup: String,
     pub transport_cc: bool,
     pub extmap: WebRtcExtMapSnapshot,
@@ -76,7 +75,6 @@ pub struct IceLiteSnapshot {
     pub mode: String,
     pub role: String,
     pub state: String,
-    pub local_ufrag: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_addr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,8 +103,6 @@ pub enum DtlsStageSnapshot {
     Handshaking,
     Connected {
         profile: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        peer_fingerprint: Option<String>,
         fingerprint_verified: bool,
         handshake_ms: f64,
     },

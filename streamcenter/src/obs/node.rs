@@ -9,6 +9,7 @@ use super::models::{
 
 #[derive(Debug)]
 pub struct StreamNode {
+    pub publication_id: StateCell<String>,
     pub app: String,
     pub stream_name: String,
     pub video_fps: RateWindow,
@@ -29,6 +30,7 @@ pub struct StreamNode {
 impl StreamNode {
     pub fn new(app: String, stream_name: String, initial_topology: StreamTopologySnapshot) -> Self {
         Self {
+            publication_id: StateCell::new(),
             app,
             stream_name,
             video_fps: RateWindow::new(),
@@ -59,6 +61,7 @@ impl Introspectable for StreamNode {
         let a_bytes = self.audio_bytes.snapshot(now);
 
         StreamSnapshot {
+            publication_id: self.publication_id.get_cloned(),
             app: self.app.clone(),
             stream_name: self.stream_name.clone(),
             video_fps: v_fps.per_sec,

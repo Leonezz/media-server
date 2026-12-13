@@ -4,7 +4,7 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use client_utils::{
     http::DefaultHttpBackend,
-    sink::{ClientControl, FuturesMpscMediaSink},
+    sink::{ClientControl, frame_channel},
     tap::{MemoryTap, TapEvent, TapSignalingEvent},
 };
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
@@ -14,14 +14,13 @@ use codec_common::{
     video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
 };
 use futures::{StreamExt, future::join_all};
-use http_server::{config::HttpServerConfig, server::HttpServer};
+use http_server::server::HttpServer;
 use httpflv_client::client::HttpFlvClient;
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_formats::{codec_id::WebCodecsCodec, msf::MsfCatalogDocument};
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use rtsp_client::client::RtspClient;
-use rtsp_server::{config::RtspServerConfig, server::RtspServer};
-use server_utils::service_bus::ServiceBus;
+use rtsp_server::server::RtspServer;
 use stream_center::{
     events::PublishRequest,
     gop::MediaFrame,
@@ -30,10 +29,14 @@ use stream_center::{
     stream_source::PublishProtocol,
 };
 use stream_types::StreamIdentifier;
-use tokio::{net::TcpListener, sync::mpsc, task::JoinSet, time};
-use tokio_util::{bytes::Bytes, sync::CancellationToken};
+use tokio::{net::TcpListener, sync::mpsc, time};
+use tokio_util::bytes::Bytes;
 use webrtc_client::client::WebRtcClient;
 use webrtc_server::{config::WebRtcServerConfig, server::WebRtcServer};
+
+#[path = "../../servers/utils/tests/support/services.rs"]
+mod services_owner;
+use services_owner::ServiceTasks;
 
 #[path = "common/h264.rs"]
 mod h264;
@@ -48,71 +51,57 @@ struct Services {
 }
 
 impl Services {
-    async fn start(
-        tx: StreamCenterHandle,
-        tasks: &mut JoinSet<()>,
-        shutdown: &CancellationToken,
-    ) -> Self {
+    async fn start(tx: StreamCenterHandle, tasks: &mut ServiceTasks) -> Self {
         let ip = Ipv4Addr::LOCALHOST;
-        let bus = ServiceBus::new();
         let server = WebRtcServer::new(
             WebRtcServerConfig {
-                address: ip.to_string(),
+                address: "127.0.0.1".parse().unwrap(),
                 port: 0,
-                candidate_ips: vec![ip.into()],
-                enable_tcp: false,
+                candidate_ips: "127.0.0.1".parse().unwrap(),
+                ice_tcp: webrtc_server::config::IceTcp::Disabled,
                 ..Default::default()
             },
             tx.clone(),
-            bus.clone(),
         )
-        .unwrap()
         .prepare()
         .await
         .unwrap();
-        let stop = shutdown.clone();
-        tasks.spawn(async move { server.run_until(stop).await.unwrap() });
+        let bus = server.signaling();
+        tasks.start(|stop| server.run_until(stop));
 
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let http = listener.local_addr().unwrap().port();
-        let server = HttpServer::new(
-            HttpServerConfig {
-                address: ip.into(),
-                port: http,
-                workers: 2,
-            },
+        let server = HttpServer::try_new(
+            listener,
             tx.clone(),
-            bus,
-        );
-        let stop = shutdown.clone();
-        tasks.spawn(async move { server.serve_until(listener, stop).await.unwrap() });
+            Some(bus),
+            server_utils::auth::AdmissionService::local_development(),
+        )
+        .unwrap();
+        tasks.start(|stop| server.run_until(stop));
 
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let rtsp = listener.local_addr().unwrap().port();
         let server = RtspServer::new(
+            listener,
             tx.clone(),
-            RtspServerConfig {
-                address: ip.into(),
-                port: rtsp,
-            },
+            server_utils::auth::AdmissionService::local_development(),
         );
-        let stop = shutdown.clone();
-        tasks.spawn(async move { server.serve_until(listener, stop).await.unwrap() });
+        tasks.start(|stop| server.run_until(stop));
 
-        let mut server = MoqServer::new(
+        let server = MoqServer::new(
             MoqServerConfig {
-                enable: true,
                 address: ip.into(),
                 port: 0,
                 ..Default::default()
             },
             tx,
-        )
-        .unwrap();
-        let moq = server.bind().unwrap();
+            server_utils::auth::AdmissionService::local_development(),
+        );
+        let server = server.prepare(tasks.cancellation()).await.unwrap();
+        let moq = server.bound_port();
         let pins = server.cert_hashes_handle().current_sha256_hashes();
-        let stop = shutdown.clone();
-        tasks.spawn(async move { server.run_until(stop).await.unwrap() });
+        tasks.start(|stop| server.run_until(stop));
         Self {
             http,
             rtsp,
@@ -139,7 +128,7 @@ impl Player {
             }
             _ => Some(audio),
         };
-        let (mut sink, mut frames) = FuturesMpscMediaSink::channel(32);
+        let (mut sink, mut frames) = frame_channel(32);
         let (stop, mut control) = mpsc::channel(1);
         let tap = MemoryTap::new();
         let pull = async move {
@@ -320,13 +309,10 @@ fn check_catalog(tap: &MemoryTap, audio: AudioCodecCommon) {
 
 async fn verify_publication(audio_config: AudioConfig) {
     let audio = AudioCodecCommon::from(&audio_config);
-    let mut center = StreamCenter::new();
+    let center = StreamCenter::new();
     let tx = center.handle();
-    let shutdown = CancellationToken::new();
-    let mut tasks = JoinSet::new();
-    let stop = shutdown.clone();
-    tasks.spawn(async move { center.run_until(stop.cancelled()).await.unwrap() });
-    let services = Services::start(tx.clone(), &mut tasks, &shutdown).await;
+    let mut tasks = ServiceTasks::new(center);
+    let services = Services::start(tx.clone(), &mut tasks).await;
     let id = StreamIdentifier::new("live".into(), "matrix".into()).unwrap();
     let publisher = tx
         .publish(PublishRequest::new(PublishProtocol::RTMP, id.clone()))
@@ -406,7 +392,7 @@ async fn verify_publication(audio_config: AudioConfig) {
         .await;
         loop {
             let desc = tx.describe(&id).await.unwrap();
-            if desc.subscribers.is_empty() {
+            if desc.subscriber_count == 0 {
                 break;
             }
             time::sleep(Duration::from_millis(10)).await;
@@ -419,10 +405,7 @@ async fn verify_publication(audio_config: AudioConfig) {
     }
     time::timeout(Duration::from_secs(5), async {
         publisher.close().await.unwrap();
-        shutdown.cancel();
-        while let Some(result) = tasks.join_next().await {
-            result.unwrap();
-        }
+        tasks.shutdown().await;
     })
     .await
     .expect("loopback services did not shut down");

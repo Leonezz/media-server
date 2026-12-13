@@ -7,7 +7,7 @@ use analyzer_core::{AnalysisSession, InputFormat};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::native::NativeHttp1Backend,
-    sink::{ClientControl, MediaSink, SequencedMediaFrame},
+    sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
         HttpBodyKind, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
         TapTransportKind, WireTap,
@@ -19,8 +19,11 @@ use httpflv_client::{
     errors::HttpFlvClientError,
 };
 use moq_client::client::{MoqClient, MoqClientConfig};
+use moq_client::errors::MoqClientError;
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
+use rtmp_client::errors::RtmpClientError;
 use rtsp_client::client::{RtspClient, RtspClientConfig};
+use rtsp_client::errors::RtspClientError;
 use stream_center::gop::MediaFrame;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::bytes::Bytes;
@@ -322,7 +325,7 @@ impl WireTap for CaptureWriter {
     }
 }
 
-/// The HTTP-FLV demuxer supplies whole tags through WireTap, not MediaSink.
+/// The HTTP-FLV demuxer supplies whole tags through WireTap.
 /// Leave HTTP_BODY disabled so the native codec can skip framing callbacks,
 /// and discard connection / header events before they consume any Feed budget.
 struct FlvTagsOnly(CaptureWriter);
@@ -343,8 +346,30 @@ impl WireTap for FlvTagsOnly {
     }
 }
 
-impl MediaSink for CaptureWriter {
-    async fn send_frame(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
+impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
+    type Error = ClientUtilsError;
+    fn poll_ready(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<ClientUtilsResult<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<ClientUtilsResult<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_close(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<ClientUtilsResult<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn start_send(
+        self: std::pin::Pin<&mut Self>,
+        item: SequencedMediaFrame,
+    ) -> ClientUtilsResult<()> {
         if self.0.flv {
             return Ok(());
         }
@@ -431,10 +456,12 @@ impl LiveCaptureHandle {
         runtime().spawn(async move {
             let mut sink = CaptureWriter(feed.clone());
             let tap = CaptureWriter(feed.clone());
+            // Only the stop branch below owns cancellation. Stop during setup
+            // is reported as Cancelled because there is no session report yet.
             let pull = async move {
                 let result = match protocol {
                     LiveProtocol::HttpFlv => {
-                        let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig::default());
+                        let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig{session:SessionOptions::ordered(),..Default::default()});
                         if options.strip_transport {
                             client.with_tap(FlvTagsOnly(tap))
                                 .pull(&parsed_url, &mut sink, Some(&mut control_rx)).await
@@ -444,27 +471,37 @@ impl LiveCaptureHandle {
                         }
                     }
                         .map(|_| ())
-                        .map_err(|e| match e {
+                        .or_else(|e| match e {
+                            HttpFlvClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
                             HttpFlvClientError::UnexpectedHttpStatus { status, .. }
                             | HttpFlvClientError::ClientUtils(ClientUtilsError::HttpStatus { status, .. }) =>
-                                format!("HTTP-FLV request returned HTTP {status}"),
+                                Err(format!("HTTP-FLV request returned HTTP {status}")),
                             // Protocol errors may include the offending header or status line.
                             HttpFlvClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) =>
-                                "HTTP-FLV protocol error".to_owned(),
-                            other => other.to_string(),
+                                Err("HTTP-FLV protocol error".to_owned()),
+                            other => Err(other.to_string()),
                         }),
-                    LiveProtocol::Rtmp => RtmpClient::new(RtmpClientConfig::default())
+                    LiveProtocol::Rtmp => RtmpClient::new(RtmpClientConfig{session:SessionOptions::ordered(),..Default::default()})
                         .with_tap(tap)
                         .pull(&url, &mut sink, Some(&mut control_rx))
-                        .await.map(|_| ()).map_err(|e| e.to_string()),
-                    LiveProtocol::Rtsp => RtspClient::new(RtspClientConfig::default())
+                        .await.map(|_| ()).or_else(|error| match error {
+                            RtmpClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                            other => Err(other.to_string()),
+                        }),
+                    LiveProtocol::Rtsp => RtspClient::new(RtspClientConfig{session:SessionOptions::ordered(),..Default::default()})
                         .with_tap(tap)
                         .pull(&url, &mut sink, Some(&mut control_rx))
-                        .await.map(|_| ()).map_err(|e| e.to_string()),
-                    LiveProtocol::Moq => MoqClient::new(MoqClientConfig::default())
+                        .await.map(|_| ()).or_else(|error| match error {
+                            RtspClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                            other => Err(other.to_string()),
+                        }),
+                    LiveProtocol::Moq => MoqClient::new(MoqClientConfig{session:SessionOptions::ordered(),..Default::default()})
                         .with_tap(tap)
                         .pull_into_sink(&url, sink, Some(control_rx))
-                        .await.map_err(|e| e.to_string()),
+                        .await.or_else(|error| match error {
+                            MoqClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                            other => Err(other.to_string()),
+                        }),
                 };
                 result.map_err(|error| redact_error(error, &parsed_url))
             };

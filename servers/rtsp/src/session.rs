@@ -2,8 +2,8 @@
 use std::{io, net::SocketAddr, time::Instant};
 
 use rtp_session::clock::ClockAnchor;
+use server_utils::auth::AdmissionService;
 use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
-use server_utils::auth::{SharedAuthMiddleware, noop_auth_middleware};
 use stream_center::{
     control::StreamControl,
     events::{NegotiationSnapshot, Publication, Subscription},
@@ -19,7 +19,6 @@ use utils::random::uniform_random_f64;
 use crate::{
     engine::{RtspEngineEvent, RtspServerEngine},
     errors::RtspServerResult,
-    middleware::RtspMiddleware,
     obs::RtspSessionObs,
 };
 
@@ -28,17 +27,21 @@ mod udp;
 use udp::UdpTracks;
 
 const TCP_READ_SCRATCH_LEN: usize = 16 * 1024;
-const UDP_READ_SCRATCH_LEN: usize = 2048;
-const OUT_BUF_HIGH_WATERMARK: usize = 512 * 1024;
-const EGRESS_BATCH_CAP: usize = 64;
+const UDP_READ_SCRATCH_LEN: usize = 65536;
+const EGRESS_BATCH_CAP: usize = 1;
+
+// Use the same monotonic clock for the Sans-I/O engine and its Tokio timers.
+fn engine_now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
 
 #[derive(Debug)]
 enum ActiveRtspRole {
     Idle,
     Announced(AuthorizedRequest<PublishIntent>),
-    Publishing(Publication),
+    Publishing(Publication, AuthorizedRequest<PublishIntent>),
     Described {
-        negotiation: NegotiationSnapshot,
+        negotiation: Box<NegotiationSnapshot>,
         selected_layer: Option<String>,
         description: AuthorizedRequest<DescribeIntent>,
     },
@@ -55,14 +58,20 @@ pub struct RtspSession<IO = TcpStream> {
     role: ActiveRtspRole,
     udp_tracks: UdpTracks,
     obs: RtspSessionObs,
-    auth: SharedAuthMiddleware,
+    auth: AdmissionService,
+    expires_at: Option<tokio::time::Instant>,
 }
 
 impl<IO> RtspSession<IO>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    pub fn new(center: StreamCenterHandle, io: IO, peer_addr: SocketAddr) -> Self {
+    pub fn new(
+        center: StreamCenterHandle,
+        io: IO,
+        peer_addr: SocketAddr,
+        auth: AdmissionService,
+    ) -> Self {
         let (reader, writer) = tokio::io::split(io);
         Self {
             center,
@@ -73,30 +82,19 @@ where
             role: ActiveRtspRole::Idle,
             udp_tracks: UdpTracks::default(),
             obs: RtspSessionObs::noop(),
-            auth: noop_auth_middleware(),
+            auth,
+            expires_at: None,
         }
-    }
-
-    pub fn with_auth(mut self, auth: SharedAuthMiddleware) -> Self {
-        self.auth = auth;
-        self
     }
 
     pub fn with_observability(mut self, obs: RtspSessionObs) -> Self {
-        if let Some(mid) = obs.make_middleware() {
-            self.engine.add_middleware(mid);
-        }
+        self.engine.response_observer = obs.response_observer();
         self.obs = obs;
         self
     }
 
     pub fn finish_observability(&mut self, reason: &str) {
         self.obs.close(reason);
-    }
-
-    pub fn with_middleware(mut self, middleware: Box<dyn RtspMiddleware + Send>) -> Self {
-        self.engine.add_middleware(middleware);
-        self
     }
 
     pub async fn run(&mut self) -> RtspServerResult<()> {
@@ -117,20 +115,55 @@ where
         udp_scratch: &mut [u8],
         egress_batch: &mut Vec<MediaFrame>,
     ) -> RtspServerResult<()> {
+        let mut write_deadline = None;
+        let mut frame_deadline = None;
+        let mut partial_frame = None;
+        // OPTIONS, partial requests and failed SETUP attempts cannot keep an
+        // unestablished presentation alive indefinitely.
+        let mut setup_deadline = None;
         loop {
-            self.drain_engine().await?;
-
             self.engine
-                .handle_timeout(Instant::now(), uniform_random_f64(0.5, 1.5))?;
-            self.drain_engine().await?;
+                .handle_timeout(engine_now(), uniform_random_f64(0.5, 1.5))?;
+            let resume_input = self.drain_engine().await?;
+            if self.engine.can_resume_egress() {
+                self.engine.resume_egress(engine_now())?;
+            }
 
             let has_tcp_outbound = self.engine.has_pending_outbound();
             let can_pull_play = self.engine.is_playing()
-                && self.engine.pending_outbound_len() < OUT_BUF_HIGH_WATERMARK;
+                && !self.engine.has_pending_sample()
+                && self.engine.can_buffer_batch();
+            let now = engine_now();
+            if has_tcp_outbound {
+                write_deadline.get_or_insert(now + std::time::Duration::from_secs(10));
+            } else {
+                write_deadline = None;
+            }
+            let input = self.engine.partial_input();
+            if input != partial_frame {
+                partial_frame = input;
+                frame_deadline = input.map(|_| now + std::time::Duration::from_secs(10));
+            }
             let next_deadline = self.engine.poll_timeout();
+            if matches!(
+                self.engine.mode(),
+                crate::engine::RtspEngineMode::Playing | crate::engine::RtspEngineMode::Recording
+            ) {
+                setup_deadline = None;
+            } else {
+                setup_deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + crate::engine::SESSION_TIMEOUT
+                });
+            }
 
             tokio::select! {
-                res = self.reader.read(tcp_scratch) => match res {
+                _=sleep_until_opt(self.expires_at.map(|t|t.into_std()))=>return Err(server_utils::auth::AuthError::forbidden("expired RTSP grant").into()),
+                _=sleep_until_opt(setup_deadline.map(|t|t.into_std()))=>return Err(io::Error::new(io::ErrorKind::TimedOut,"RTSP setup timed out").into()),
+                _=sleep_until_opt(write_deadline)=>return Err(io::Error::new(io::ErrorKind::TimedOut,"RTSP output stalled").into()),
+                _=sleep_until_opt(frame_deadline)=>return Err(io::Error::new(io::ErrorKind::TimedOut,"incomplete RTSP frame").into()),
+                _ = tokio::task::yield_now(), if resume_input || self.engine.can_resume_egress() => {}
+                res = self.reader.read(tcp_scratch), if !resume_input => match res {
+                    Ok(0) if input.is_some() => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated RTSP frame").into()),
                     Ok(0) => break,
                     Ok(n) => self.engine.feed_inbound(&tcp_scratch[..n]),
                     Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {
@@ -147,12 +180,16 @@ where
                             "rtsp tcp write returned 0 bytes",
                         ).into());
                     }
-                    self.engine.on_outbound_written(n);
+                    write_deadline=None;
+                    self.engine.on_outbound_written(engine_now(),n);
+                }
+                result=self.udp_tracks.send(self.engine.next_udp())=>{
+                    if let Some(packet)=self.engine.pop_outbound_udp(){self.engine.finish_udp(engine_now(),packet,result);}
                 }
                 res = self.udp_tracks.receive(udp_scratch) => {
                     let (track_index, is_rtcp, len) = res?;
                     if let Some(event) = self.engine.handle_udp_datagram(
-                        Instant::now(), track_index, is_rtcp, &udp_scratch[..len],
+                        engine_now(), track_index, is_rtcp, &udp_scratch[..len],
                     )? {
                         self.handle_engine_event(event).await?;
                     }
@@ -163,7 +200,7 @@ where
                         break;
                     }
                     RolePollOutcome::PlayBatch(_) => {
-                        let now = Instant::now();
+                        let now = engine_now();
                         for frame in egress_batch.drain(..) {
                             self.engine.push_egress_frame(now, frame)?;
                         }
@@ -171,32 +208,44 @@ where
                     RolePollOutcome::PublisherControl(
                         StreamControl::RequestKeyFrame | StreamControl::RequestLayerKeyFrame { .. },
                     ) => {
-                        self.engine.request_publisher_keyframe(Instant::now(), uniform_random_f64(0.5, 1.5))?;
+                        self.engine.request_publisher_keyframe(engine_now(), uniform_random_f64(0.5, 1.5))?;
                     }
-                    RolePollOutcome::PublisherControl(_) => {}
                     RolePollOutcome::PublicationEnded => break,
                 },
                 _ = sleep_until_opt(next_deadline) => {}
             }
         }
-        let _ = self.flush_all_tcp_outbound().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.flush_outbound())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RTSP final drain timed out"))??;
         Ok(())
     }
 
-    async fn drain_engine(&mut self) -> RtspServerResult<()> {
-        while let Some(event) = self.engine.step(Instant::now())? {
+    async fn drain_engine(&mut self) -> RtspServerResult<bool> {
+        for _ in 0..16 {
+            let Some(event) = self.engine.step(engine_now())? else {
+                return Ok(self.engine.needs_step());
+            };
             self.handle_engine_event(event).await?;
         }
-        self.udp_tracks.flush(&mut self.engine).await;
-        Ok(())
+        Ok(true)
     }
 
     async fn handle_engine_event(&mut self, event: RtspEngineEvent) -> RtspServerResult<()> {
         match event {
             RtspEngineEvent::IngressMediaFrames(frames) => {
-                if let ActiveRtspRole::Publishing(publication) = &self.role {
+                if let ActiveRtspRole::Publishing(publication, _) = &self.role {
                     for frame in frames {
-                        publication.send(frame).await?;
+                        let timeout =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                        tokio::time::timeout_at(
+                            self.expires_at.map_or(timeout, |d| d.min(timeout)),
+                            publication.send(frame),
+                        )
+                        .await
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::TimedOut, "RTSP publication stalled")
+                        })??;
                     }
                 }
             }
@@ -214,11 +263,12 @@ where
 
     pub(crate) async fn cleanup_stream_role(&mut self) -> RtspServerResult<()> {
         let prev_role = std::mem::replace(&mut self.role, ActiveRtspRole::Idle);
+        self.expires_at = None;
         self.udp_tracks.clear();
         self.engine.reset_presentation();
         self.obs.reset_presentation();
         match prev_role {
-            ActiveRtspRole::Publishing(publication) => publication.close().await?,
+            ActiveRtspRole::Publishing(publication, _) => publication.close().await?,
             ActiveRtspRole::Playing(subscription) => subscription.close().await?,
             ActiveRtspRole::Idle
             | ActiveRtspRole::Announced(_)
@@ -227,13 +277,23 @@ where
         Ok(())
     }
 
-    async fn flush_all_tcp_outbound(&mut self) -> io::Result<()> {
+    async fn flush_outbound(&mut self) -> io::Result<()> {
+        while self.engine.has_pending_udp() {
+            let result = self.udp_tracks.send(self.engine.next_udp()).await;
+            if let Some(packet) = self.engine.pop_outbound_udp() {
+                self.engine.finish_udp(engine_now(), packet, result);
+            }
+        }
+        self.flush_tcp().await
+    }
+
+    async fn flush_tcp(&mut self) -> io::Result<()> {
         while self.engine.has_pending_outbound() {
             let n = self.writer.write(self.engine.out_buf()).await?;
             if n == 0 {
-                break;
+                return Err(io::ErrorKind::WriteZero.into());
             }
-            self.engine.on_outbound_written(n);
+            self.engine.on_outbound_written(engine_now(), n);
         }
         self.writer.flush().await
     }
@@ -254,7 +314,7 @@ async fn poll_role_channel(
         ActiveRtspRole::Playing(subscription) if can_pull_play => {
             RolePollOutcome::PlayBatch(subscription.recv_many(dst, EGRESS_BATCH_CAP).await?)
         }
-        ActiveRtspRole::Publishing(publication) => match publication.recv_control().await {
+        ActiveRtspRole::Publishing(publication, _) => match publication.recv_control().await {
             Some(ctrl) => RolePollOutcome::PublisherControl(ctrl),
             None => RolePollOutcome::PublicationEnded,
         },

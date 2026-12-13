@@ -9,6 +9,8 @@ pub enum CodecCommonError {
     Io(#[from] std::io::Error),
     #[error("wire codec error: {0}")]
     Wire(#[from] WireCodecError),
+    #[error("invalid video parameter sets: {0}")]
+    InvalidParameterSets(&'static str),
     #[error("invalid codec id: {0}")]
     InvalidCodecId(u8),
     #[error("invalid nalu size length minus one: {0}")]
