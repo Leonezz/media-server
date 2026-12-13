@@ -160,6 +160,30 @@ fn same_source_traces_endpoint_precedes_base_endpoint() {
 }
 
 #[test]
+fn empty_certificate_paths_use_ephemeral_but_never_mask_a_partial_pair() {
+    let path = std::env::temp_dir().join(format!("yam-empty-paths-{}.ini", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    std::io::Write::write_all(
+        &mut file,
+        b"[moq_server]\nenable = true\ncert_path =  \nkey_path = \n",
+    )
+    .unwrap();
+    let args = ["--config", path.to_str().unwrap()];
+    let empty = load(&args, &[("OTEL_SDK_DISABLED", "  ")]);
+    let partial = load(&args, &[("YAM_MOQ_CERT_PATH", "cert.pem")]);
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        empty.unwrap().moq().unwrap().certificate,
+        CertificateSource::Ephemeral
+    ));
+    assert!(
+        rejected(partial)
+            .to_string()
+            .contains("moq_server.cert_path")
+    );
+}
+
+#[test]
 fn rejects_unsafe_limits_and_partial_certificate_pairs_in_all_modes() {
     for (flag, value, field) in [
         (

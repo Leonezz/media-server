@@ -185,15 +185,17 @@ export function useTelemetryCoordinator(): void {
       let delay = 15000;
       try {
         const info = await client.fetchServerInfo(AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
-        if (current()) setServerInfo(info, true);
+        if (current()) setServerInfo(info);
       } catch (error) {
         if (!current()) return;
         if (error instanceof AccessError && error.status === 401) {
           useStudioStore.getState().revokeAccess(generation, 401);
           return;
         }
-        setServerInfo(null, useStudioStore.getState().serverReachable);
-        if (!(error instanceof AccessError)) delay = 2000;
+        // An authorization change invalidates discovery. A transport failure
+        // leaves the last snapshot in place until the next successful refresh.
+        if (error instanceof AccessError) setServerInfo(null);
+        else delay = 2000;
       }
       if (current()) timer = window.setTimeout(refresh, delay);
     };
@@ -276,7 +278,7 @@ export function useTelemetryCoordinator(): void {
           useStudioStore.getState().revokeAccess(generation, err.status);
           controller.abort();
         } else {
-          setServerInfo(useStudioStore.getState().serverInfo, false, String(err));
+          useStudioStore.getState().setSnapshotError(String(err));
         }
       } finally {
         polling = false;
@@ -286,7 +288,7 @@ export function useTelemetryCoordinator(): void {
     void pollOnce();
     const timer = window.setInterval(() => void pollOnce(), intervalMs);
     return () => { controller.abort(); window.clearInterval(timer); };
-  }, [client, generation, discoveryRevision, accessDenied, focusedStreamKey, ingestSnapshotBatch, setServerInfo]);
+  }, [client, generation, discoveryRevision, accessDenied, focusedStreamKey, ingestSnapshotBatch]);
 
   // One stream owns bootstrap and resume. Commit the cursor only with a complete batch.
   useEffect(() => {

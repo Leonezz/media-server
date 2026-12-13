@@ -67,8 +67,9 @@ fn environment_key(section: &str, name: &str) -> String {
 
 impl RawAppConfig {
     pub(super) fn load(cli: AppCli, env: impl Fn(&str) -> Option<String>) -> AppResult<Self> {
-        let env =
-            |name: &str| env(name).filter(|value| !name.starts_with("OTEL_") || !value.is_empty());
+        let env = |name: &str| {
+            env(name).filter(|value| !name.starts_with("OTEL_") || !value.trim().is_empty())
+        };
         let mut file = if let Some(path) = cli.config {
             read_file(&path, "CLI")?
         } else if let Some(path) = env("YAM_CONFIG") {

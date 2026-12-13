@@ -1,6 +1,6 @@
-import { applyPage } from './event-feed';
+import { applyPage } from './event-feed.ts';
 import { create } from 'zustand';
-import { validHttpBase, type PlayRequest } from './media/media-request';
+import { validHttpBase, type PlayRequest } from './media/media-request.ts';
 import type {
   EventRecord,
   EventPage,
@@ -10,7 +10,7 @@ import type {
   StreamSnapshot,
 } from '@/types/observability';
 import type { ServerTarget } from './api-client';
-import { ringSeriesStore } from './ring-series';
+import { ringSeriesStore } from './ring-series.ts';
 
 const STORAGE_KEY = 'yams_studio_targets_v1';
 
@@ -91,7 +91,8 @@ export interface StudioState {
   setActiveTarget: (id: string) => void;
   upsertTarget: (target: ServerTarget) => void;
   removeTarget: (id: string) => void;
-  setServerInfo: (info: ServerProtocolsInfo | null, reachable: boolean, err?: string | null) => void;
+  setServerInfo: (info: ServerProtocolsInfo | null) => void;
+  setSnapshotError: (error: string) => void;
   setSseStatus: (status: SseStatus) => void;
   ingestSnapshotBatch: (payload: {
     overview: OverviewReport | null;
@@ -181,8 +182,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set({ ...resetView(get()), targets: next, activeTargetId: nextActive });
   },
 
-  setServerInfo: (info, reachable, err = null) =>
-    set({ serverInfo: info, serverReachable: reachable, lastError: err }),
+  setServerInfo: (serverInfo) => set({ serverInfo }),
+  setSnapshotError: (lastError) => set({ serverReachable: false, lastError }),
 
   setSseStatus: (sseStatus) => set({ sseStatus }),
 

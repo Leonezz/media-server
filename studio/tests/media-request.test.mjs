@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { useStudioStore } from '../src/core/store.ts';
 import { mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 
@@ -137,4 +138,20 @@ test('scoped overview is optional and MoQ credentials stay on the active discove
   });
   await discovery.api.fetchServerInfo();
   assert.equal(await new YamsApiClient(target.httpBaseUrl, 'scoped').fetchOverview(), null);
+});
+
+test('discovery and snapshot errors have independent lifetimes', () => {
+  const state = useStudioStore.getState;
+  const info = { moq: { enabled: true, port: 4443 } };
+  state().setServerInfo(info);
+  state().setSnapshotError('offline');
+  assert.equal(state().serverInfo, info);
+  state().setServerInfo({ ...info });
+  assert.equal(state().lastError, 'offline');
+  assert.equal(state().serverReachable, false);
+  state().setServerInfo(null);
+  assert.equal(state().lastError, 'offline');
+  state().ingestSnapshotBatch({ overview: null, streams: [], sessions: [] });
+  assert.equal(state().lastError, null);
+  assert.equal(state().serverReachable, true);
 });

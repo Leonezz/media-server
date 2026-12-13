@@ -320,11 +320,11 @@ impl RawAppConfig {
 
     fn moq(&self, address: IpAddr) -> AppResult<MoqServerConfig> {
         let defaults = MoqServerConfig::default();
-        let cert = self.value("moq_server.cert_path");
-        let key = self.value("moq_server.key_path");
+        let cert = self.value("moq_server.cert_path").filter(|v| !v.is_empty());
+        let key = self.value("moq_server.key_path").filter(|v| !v.is_empty());
         let certificate = CertificateSource::try_from((cert.map(Into::into), key.map(Into::into)))
             .map_err(|_| {
-                let field = if cert.is_none() || key == Some("") {
+                let field = if cert.is_none() {
                     "moq_server.key_path"
                 } else {
                     "moq_server.cert_path"
