@@ -163,6 +163,22 @@ pub(super) fn qp_overview(
     })
 }
 
+// Each interior edge belongs to the CU on its right or below it. A split
+// edge can span several smaller neighbours. CTU edges have a separate grid.
+fn cu_edges(
+    grid: BlockRect,
+    unit: BlockRect,
+    quad: Bounds<Pixels>,
+) -> impl Iterator<Item = (Point<Pixels>, Point<Pixels>)> {
+    let visible = quad.size.width >= px(5.) && quad.size.height >= px(5.);
+    [
+        (visible && unit.x > grid.x).then_some((quad.origin, quad.bottom_left())),
+        (visible && unit.y > grid.y).then_some((quad.origin, quad.top_right())),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 pub(super) fn paint(
     window: &mut Window,
     bounds: Bounds<Pixels>,
@@ -207,6 +223,7 @@ pub(super) fn paint(
         {
             // Adjacent CUs can have different heights. Advance to the nearest
             // lower edge, painting a tall CU only on its first visible row.
+            let mut edges = None;
             let mut y = rect.y;
             while y < rect.y + rect.height {
                 let mut x = rect.x;
@@ -225,21 +242,21 @@ pub(super) fn paint(
                             };
                             window.paint_quad(fill(quad, color));
                         }
-                        if block.unit_size < block.grid_size
-                            && quad.size.width >= px(5.)
-                            && quad.size.height >= px(5.)
-                        {
-                            window.paint_quad(outline(
-                                quad,
-                                colors::text_primary().opacity(0.38),
-                                BorderStyle::Solid,
-                            ));
+                        for (start, end) in cu_edges(block.grid, unit, quad) {
+                            let path = edges.get_or_insert_with(|| PathBuilder::stroke(px(1.)));
+                            path.move_to(start);
+                            path.line_to(end);
                         }
                     }
                     x = unit.x + unit.width;
                     next_y = next_y.min(unit.y + unit.height);
                 }
                 y = next_y;
+            }
+            if let Some(edges) = edges
+                && let Ok(path) = edges.build()
+            {
+                window.paint_path(path, colors::text_primary().opacity(0.38));
             }
         }
 
@@ -444,6 +461,48 @@ pub(super) fn readout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unequal_cus_share_one_edge_and_skip_the_cropped_grid_border() {
+        // A 32x32 CTU cropped by four columns. The 16x16 CU on the left
+        // shares its right edge with two stacked 8x8 neighbours.
+        let grid = BlockRect {
+            x: 0,
+            y: 16,
+            width: 28,
+            height: 32,
+        };
+        let edges = |unit: BlockRect| {
+            let origin = point(px(unit.x as f32), px(unit.y as f32));
+            let size = gpui::size(px(unit.width as f32), px(unit.height as f32));
+            cu_edges(grid, unit, Bounds::new(origin, size)).collect::<Vec<_>>()
+        };
+        assert!(
+            edges(BlockRect {
+                width: 12,
+                height: 16,
+                ..grid
+            })
+            .is_empty()
+        );
+        let top = BlockRect {
+            x: 12,
+            y: 16,
+            width: 8,
+            height: 8,
+        };
+        let bottom = BlockRect { y: 24, ..top };
+        let mid = point(px(12.), px(24.));
+        assert_eq!(edges(top), [(point(px(12.), px(16.)), mid)]);
+        assert_eq!(
+            edges(bottom),
+            [
+                (mid, point(px(12.), px(32.))),
+                (mid, point(px(20.), px(24.)))
+            ]
+        );
+        assert!(edges(BlockRect { width: 4, ..bottom }).is_empty());
+    }
 
     #[test]
     fn full_map_budget_tracks_the_smallest_unit() {

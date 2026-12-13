@@ -19,6 +19,12 @@ common `analyzer-` prefix.
 | [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `live`, `runtime` | Bind the workspace to GPUI. Schedule work, own native resources, lay out panels and render views. |
 | [`analyzer-cli`](cli/src/main.rs) | `core`, `live` | Run `doctor`, `inspect` and `extract` on recordings. `capture` stops the live client and reports on its final snapshot. |
 
+The AVC and HEVC codec crates own NAL syntax, parameter sets, slice headers,
+picture boundaries and reference lists. Each codec separates `picture/boundary`
+and `picture/dpb` from `slice/parameters` and `slice/references`. Pixel reconstruction
+and the decoder libraries live in `analyzer-decode`. The index, CLI and headless
+app can inspect the stream without linking those libraries.
+
 The timeline illustrates the boundary between **facts**, **projections** and **layout**.
 `core` stores a frame's timestamp and packet links. `app` derives a timeline item with
 a duration, category and selection anchor. `gpui` decides how wide to draw the item
@@ -52,6 +58,8 @@ flowchart TD
    [`ByteSource`](core/src/source.rs) and detect its `InputFormat`. [`ingest_source`](core/src/ingest/mod.rs)
    dispatches to a format reader. Its mutable `IngestDraft` contains tracks, frames, timing,
    sub-units, packets and signaling. Live capture grows the same draft across publications.
+   The FLV reader keeps its offset-indexed state in `ContainerConfigs`. Tag and HTTP
+   inspection use `flv_config_at` to recover the configuration at the original offset.
 2. **Publish.** [`SessionBuilder`](core/src/builder.rs) consumes a recording with `finish` or
    publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](core/src/doctor.rs)
    checks frames and packets. The builder links issues to the related entities and builds or
@@ -79,9 +87,15 @@ flowchart TD
   Use [`frame_spans`](core/src/index.rs) for original byte ranges. A single enclosing range
   can include unrelated packets. `ByteBacking::StreamSlice` retains outer and layer ranges,
   while `Reassembled` carries logical bytes and their contributing source ranges.
+- **Annex B.** Each parameter set has its own entry. An AUD immediately before
+  a slice shares its picture. An intervening parameter set leaves the AUD independently
+  selectable. [Sample export](core/src/export.rs) retains the selected picture's prefix
+  and the parameter sets needed for decoding. Trailing zero bytes belong to the packet.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `micros()` converts elapsed presentation ticks. Choose presentation time for display
   alignment, DTS for decode order and packet `arrival_us` for transport timing.
+  ADTS uses the native sample clock until an incompatible rate change. In that case
+  ingest converts the entire track, including earlier frames, to 28,224,000 ticks per second.
   When a secondary tab is linked, the engine can align it by any of these clocks
   or by frame index.
 
@@ -122,18 +136,19 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
 4. For H.264, OpenH264 owns the preview. The [AVC picture tracker](../codec/h264/src/picture.rs)
    supplies the POC before and after reference marking and the active reference slots.
    The [session index](core/src/index/references.rs) resolves SPS and PPS at the first
-   slice. The optional [codec-h264 reconstruction module](../codec/h264/src/reconstruct.rs)
-   runs `h264r-decoder` alongside OpenH264 on the same source, track and GOP. Both decoders can reuse a cursor across multiple verified appends.
-   It skips thumbnails and non-reference pictures passed during a seek. A replayed
+   slice. The [AVC reconstruction adapter](decode/src/avc/reconstruct.rs)
+   runs `h264r-decoder` alongside OpenH264 on the same source, track and GOP.
+   Both can reuse a cursor across verified appends. Supplemental reconstruction
+   skips thumbnails and non-reference pictures passed during a seek. A replayed
    reference must cover every macroblock and match all three visible preview planes
    before entering the reference buffer. The same checks apply to the selected picture.
 5. For HEVC, the [picture tracker](../codec/hevc/src/picture.rs) determines
    the replay start, reference picture set and per-segment L0/L1 lists. The
    [session index](core/src/index/references.rs) resolves the active parameter
    sets at the first slice. The adapter passes VCL bytes and opaque picture IDs
-   to [codec-hevc](../codec/hevc/src/reconstruct.rs) in decoding order. A RASL
+   to the [HEVC reconstructor](decode/src/hevc/reconstruct.rs) in decoding order. A RASL
    without its preceding GOP remains inspectable but has no preview.
-   The optional `reconstruct` feature uses `rusty_h265` to decode each segment
+   The reconstructor uses `rusty_h265` to decode each segment
    and checks CTU coverage in tile-scan order before applying in-loop filters.
    The decoder keeps the current picture and references retained by the RPS,
    including motion samples at 16×16 origins for temporal prediction.
@@ -145,15 +160,15 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
    the pixels and sends `FrameDecoded(DecodeSummary)` to the engine for the pending
    request. A slow decode cannot replace a newer selection.
 7. The selected picture can carry a [block map](decode/src/blocks.rs). Its backing
-   storage belongs to the codec. Replay intermediates and thumbnails skip map allocation.
-   The adapter projects a single block at a time using [shared coordinates and motion
-   vectors](../codec/h26x/src/block.rs) in the cropped preview.
+   storage belongs to the [AVC](decode/src/avc/blocks.rs) and [HEVC](decode/src/hevc/blocks.rs)
+   adapters. Replay intermediates and thumbnails skip map allocation. A probe projects
+   one block into the [shared value types](core/src/model.rs) in cropped preview coordinates.
 
 ### Inspecting a coding block
 
 The [canvas overlay](gpui/src/presenters/stage/video/blocks.rs) draws boundaries and
 luma QP separately from the image. Pixel probes and histograms always sample the
-preview. The reference graph shows candidate lists. The [block projection](app/src/projection/stage.rs) resolves motion vectors under the pointer through the active slice lists to frame IDs. Locking the pixel enables navigation. Dense QP views use a sampled texture cached with the displayed frame. Probes always use the original block map. The slice link opens the original syntax and bytes. The decoder does
+preview. The reference graph shows candidate lists. The [block projection](app/src/projection/stage.rs) resolves motion vectors under the pointer through the active slice lists to frame IDs. Locking the pixel enables navigation. Dense QP views use a sampled texture cached with the displayed frame. Detailed views batch interior CU edges into one path. Probes always use the original block map. The slice link opens the original syntax and bytes. The decoder does
 not assign individual byte ranges to derived motion vectors.
 
 - **AVC** stores QP and prediction per 16×16 macroblock, with motion per 4×4
@@ -163,7 +178,7 @@ not assign individual byte ranges to derived motion vectors.
   and CAVLC P slices with 8×8 transforms enabled. A missing reference, unsupported
   syntax or pixel mismatch leaves the OpenH264 preview available with a reason
   in the toolbar. A failed reference disables the map for the rest of that replay.
-- **HEVC** retains [CTU and CU geometry](../codec/hevc/src/reconstruct/blocks.rs)
+- **HEVC** retains [CTU and CU geometry](decode/src/hevc/blocks.rs)
   from the same decoder that produces the preview. The dashed 4×4 cell marks
   where the probe samples the intra prediction mode and whether the containing
   luma transform block has coded coefficients. PU and TU boundaries cannot be
@@ -190,6 +205,10 @@ limit, capture stops and retains the prefix so existing IDs remain valid.
   transport units to media by `TapUnitId` and frame sequence, in either arrival order.
   [`ExportCapability`](core/src/export.rs) distinguishes supported recordings,
   reconstructed FLV and inputs without a playable sample export, including raw live transport.
+- The [parameter timeline](core/src/index/parameters.rs) starts each RTSP track
+  with its SDP configuration. Later RTP updates replace only the IDs they carry.
+  FLV sequence headers replace the full configuration. The picture tracker checks
+  the active SPS on the next slice, preserving references across repeated headers.
 - [`ByteSourceBuilder`](core/src/source.rs) shares immutable chunks across revisions.
   Prefer `slice_bytes` for inspection. It shares a single chunk or copies only the requested
   range across chunks. A borrowed cross-chunk `slice` can materialize the entire capture.
