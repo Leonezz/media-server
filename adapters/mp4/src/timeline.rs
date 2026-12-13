@@ -187,27 +187,35 @@ pub fn expand_track_samples(
     }
 
     // 5. Apply EditListBox (`elst`) start offset / empty delay on signed timeline.
-    if let Some(edts) = &track.edts {
-        let mut edit_shift_ns: i128 = 0;
-        for entry in &edts.elst.entries {
-            if entry.is_empty() {
-                // Empty edit delays presentation by segment_duration (in movie timescale).
-                edit_shift_ns += ticks_to_ns(entry.segment_duration as i128, movie_timescale);
-            } else {
-                // First active media edit starts playback at `media_time` (in track media timescale).
-                edit_shift_ns -= ticks_to_ns(i128::from(entry.media_time), timescale);
-                break;
-            }
-        }
-        if edit_shift_ns != 0 {
-            for sample in &mut samples {
-                sample.dts_ns += edit_shift_ns;
-                sample.pts_ns += edit_shift_ns;
-            }
+    let edit_shift_ns = compute_edit_shift_ns(track, movie_timescale);
+    if edit_shift_ns != 0 {
+        for sample in &mut samples {
+            sample.dts_ns += edit_shift_ns;
+            sample.pts_ns += edit_shift_ns;
         }
     }
 
     Ok(samples)
+}
+
+/// Compute signed `elst` presentation offset shift in nanoseconds for a track.
+pub fn compute_edit_shift_ns(track: &TrackBox, movie_timescale: NonZeroU32) -> i128 {
+    let Some(edts) = &track.edts else {
+        return 0;
+    };
+    let timescale = track.mdia.mdhd.timescale;
+    let mut edit_shift_ns: i128 = 0;
+    for entry in &edts.elst.entries {
+        if entry.is_empty() {
+            // Empty edit delays presentation by segment_duration (in movie timescale).
+            edit_shift_ns += ticks_to_ns(entry.segment_duration as i128, movie_timescale);
+        } else {
+            // First active media edit starts playback at `media_time` (in track media timescale).
+            edit_shift_ns -= ticks_to_ns(i128::from(entry.media_time), timescale);
+            break;
+        }
+    }
+    edit_shift_ns
 }
 
 /// Shift all selected track timelines together by `-min_ts` whenever any DTS or PTS is negative,

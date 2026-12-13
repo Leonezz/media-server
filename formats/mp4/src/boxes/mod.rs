@@ -1,4 +1,5 @@
 pub mod elst;
+pub mod fragment;
 pub mod ftyp;
 pub mod hdlr;
 pub mod mdhd;
@@ -9,7 +10,13 @@ pub mod stsd;
 pub mod tkhd;
 
 pub use elst::{EditListBox, EditListEntry};
+pub use fragment::{
+    MovieExtendsBox, MovieExtendsHeaderBox, MovieFragmentBox, MovieFragmentHeaderBox, SampleFlags,
+    TfhdFlags, TrackExtendsBox, TrackFragmentBox, TrackFragmentDecodeTimeBox,
+    TrackFragmentHeaderBox, TrackRunBox, TrunFlags, TrunSample,
+};
 pub use ftyp::FileTypeBox;
+pub type SegmentTypeBox = FileTypeBox;
 pub use hdlr::{HandlerBox, HandlerType};
 pub use mdhd::MediaHeaderBox;
 pub use moov::{EditBox, MediaBox, MediaInformationBox, MovieBox, SampleTableBox, TrackBox};

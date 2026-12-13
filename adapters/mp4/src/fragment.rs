@@ -1,0 +1,194 @@
+use std::num::NonZeroU32;
+
+use mp4_formats::boxes::{MovieFragmentBox, SampleFlags, TrackExtendsBox, TrackRunBox};
+
+use crate::{
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+    timeline::{IndexedSample, ticks_to_ns, u_ticks_to_ns},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentTrackKind {
+    Video,
+    Audio,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackFragmentDefaults {
+    pub track_id: u32,
+    pub timescale: NonZeroU32,
+    pub edit_shift_ns: i128,
+    pub trex: Option<TrackExtendsBox>,
+    pub next_dts_ticks: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentSample {
+    pub kind: FragmentTrackKind,
+    pub sample: IndexedSample,
+    pub flags_explicit: bool,
+}
+
+fn add_signed_offset(base: u64, delta: i32) -> Mp4AdapterResult<u64> {
+    let sum = i128::from(base) + i128::from(delta);
+    u64::try_from(sum).map_err(|_| {
+        Mp4AdapterError::InvalidFragment(format!(
+            "trun data_offset {delta} from base {base:#x} produces negative/overflowing file offset"
+        ))
+    })
+}
+
+fn advance_unselected_truns(
+    truns: &[TrackRunBox],
+    traf_base: u64,
+    default_size: u32,
+) -> Mp4AdapterResult<u64> {
+    let mut running_offset = traf_base;
+    for trun in truns {
+        let mut cursor = match trun.data_offset {
+            Some(rel) => add_signed_offset(traf_base, rel)?,
+            None => running_offset,
+        };
+        for sample in &trun.samples {
+            let sz = u64::from(sample.size.unwrap_or(default_size));
+            cursor = cursor.checked_add(sz).ok_or_else(|| {
+                Mp4AdapterError::InvalidFragment("unselected traf offset overflow".into())
+            })?;
+        }
+        running_offset = cursor;
+    }
+    Ok(running_offset)
+}
+
+/// Resolve all selected-track samples inside a `moof` box into absolute offsets and timestamps,
+/// accurately maintaining `prev_traf_end` even across unselected `traf`s per ISO/IEC 14496-12 §8.8.
+pub fn resolve_moof_samples(
+    moof: &MovieFragmentBox,
+    moof_offset: u64,
+    mut video: Option<&mut TrackFragmentDefaults>,
+    mut audio: Option<&mut TrackFragmentDefaults>,
+    all_trex: &[TrackExtendsBox],
+) -> Mp4AdapterResult<Vec<FragmentSample>> {
+    let mut out = Vec::new();
+    let mut prev_traf_end = moof_offset;
+
+    for traf in &moof.trafs {
+        let traf_base = if let Some(bdo) = traf.tfhd.base_data_offset {
+            bdo
+        } else if traf.tfhd.default_base_is_moof() {
+            moof_offset
+        } else {
+            prev_traf_end
+        };
+
+        let track_id = traf.tfhd.track_id;
+        let trex = all_trex.iter().find(|t| t.track_id == track_id);
+
+        let default_duration = traf
+            .tfhd
+            .default_sample_duration
+            .or_else(|| trex.map(|t| t.default_sample_duration))
+            .unwrap_or(0);
+        let default_size = traf
+            .tfhd
+            .default_sample_size
+            .or_else(|| trex.map(|t| t.default_sample_size))
+            .unwrap_or(0);
+        let (default_flags, default_flags_explicit) =
+            if let Some(flags) = traf.tfhd.default_sample_flags {
+                (flags, true)
+            } else if let Some(tx) = trex {
+                (
+                    tx.default_sample_flags,
+                    tx.default_sample_flags.to_raw() != 0,
+                )
+            } else {
+                (SampleFlags::default(), false)
+            };
+
+        let sample_description_index = traf
+            .tfhd
+            .sample_description_index
+            .or_else(|| trex.map(|t| t.default_sample_description_index))
+            .unwrap_or(1);
+
+        let target = if let Some(v) = video.as_mut().filter(|v| v.track_id == track_id) {
+            Some((FragmentTrackKind::Video, &mut **v))
+        } else {
+            audio
+                .as_mut()
+                .filter(|a| a.track_id == track_id)
+                .map(|a| (FragmentTrackKind::Audio, &mut **a))
+        };
+
+        if let Some((kind, state)) = target {
+            if traf.tfhd.duration_is_empty() && traf.truns.is_empty() {
+                prev_traf_end = traf_base;
+                continue;
+            }
+
+            let mut dts_ticks: i128 = if let Some(tfdt) = traf.tfdt {
+                i128::from(tfdt.base_media_decode_time)
+            } else {
+                i128::from(state.next_dts_ticks)
+            };
+            let mut running_offset = traf_base;
+
+            for trun in &traf.truns {
+                let mut trun_cursor = match trun.data_offset {
+                    Some(rel) => add_signed_offset(traf_base, rel)?,
+                    None => running_offset,
+                };
+                for (idx, s) in trun.samples.iter().enumerate() {
+                    let dur = s.duration.unwrap_or(default_duration);
+                    let size = s.size.unwrap_or(default_size);
+                    let (flags, explicit) = if let Some(f) = s.flags {
+                        (f, true)
+                    } else if idx == 0
+                        && let Some(ff) = trun.first_sample_flags
+                    {
+                        (ff, true)
+                    } else {
+                        (default_flags, default_flags_explicit)
+                    };
+
+                    let dts_ns = ticks_to_ns(dts_ticks, state.timescale) + state.edit_shift_ns;
+                    let cts_ticks = dts_ticks + i128::from(s.composition_time_offset.unwrap_or(0));
+                    let pts_ns = ticks_to_ns(cts_ticks, state.timescale) + state.edit_shift_ns;
+                    let duration_ns = u_ticks_to_ns(u64::from(dur), state.timescale);
+
+                    let next_cursor =
+                        trun_cursor.checked_add(u64::from(size)).ok_or_else(|| {
+                            Mp4AdapterError::InvalidFragment("trun sample offset overflow".into())
+                        })?;
+
+                    out.push(FragmentSample {
+                        kind,
+                        sample: IndexedSample {
+                            file_offset: trun_cursor,
+                            size,
+                            dts_ns,
+                            pts_ns,
+                            duration_ns,
+                            is_sync: flags.is_sync(),
+                            sample_description_index,
+                        },
+                        flags_explicit: explicit,
+                    });
+
+                    trun_cursor = next_cursor;
+                    dts_ticks += i128::from(dur);
+                }
+                running_offset = trun_cursor;
+            }
+
+            state.next_dts_ticks = u64::try_from(dts_ticks.max(0)).unwrap_or(u64::MAX);
+            prev_traf_end = running_offset;
+        } else {
+            prev_traf_end = advance_unselected_truns(&traf.truns, traf_base, default_size)?;
+        }
+    }
+
+    out.sort_by_key(|s| s.sample.dts_ns);
+    Ok(out)
+}

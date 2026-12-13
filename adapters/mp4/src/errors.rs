@@ -37,8 +37,8 @@ pub enum Mp4AdapterError {
     #[error("missing required moov box in MP4 file")]
     MissingMoov,
 
-    #[error("fragmented MP4 (moof/mvex with empty moov sample tables) is not supported yet")]
-    FragmentedMp4Unsupported,
+    #[error("invalid fragmented MP4 stream: {0}")]
+    InvalidFragment(String),
 
     #[error("no supported video or audio tracks found in MP4 file")]
     NoSupportedTracks,
