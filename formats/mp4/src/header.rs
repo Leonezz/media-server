@@ -1,0 +1,357 @@
+use std::{
+    borrow::Cow,
+    io::{self, Read},
+};
+
+use bytes::{Buf, Bytes, BytesMut};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, ScopeTarget, StructSchema, SyntaxValue, WireCodecError,
+    WireDecode, WireEncode, WireInspect, WireSchema,
+};
+
+use crate::{
+    errors::{Mp4FormatError, Mp4FormatResult},
+    fourcc::FourCC,
+};
+
+/// ISO/IEC 14496-12 §4.2 standard box header (`size`, `type`, optional `largesize` & `usertype`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "box_header")]
+#[wire_transient(size, unit = "bytes")]
+#[wire_transient(largesize, unit = "bytes")]
+#[wire_computed(computed_payload_size, unit = "bytes")]
+pub struct BoxHeader {
+    #[wire(fourcc)]
+    pub box_type: FourCC,
+    #[wire(hex)]
+    pub user_type: Option<[u8; 16]>,
+    #[wire(skip)]
+    pub header_size: u64,
+    /// Payload size in bytes, or `None` when wire `size == 0` (box extends to EOF / parent end).
+    #[wire(skip)]
+    pub payload_size: Option<u64>,
+}
+
+impl BoxHeader {
+    /// Total encoded box size (`header_size + payload_size`), or `None` when open-ended (`size == 0`).
+    #[inline]
+    pub fn total_size(&self) -> Option<u64> {
+        self.payload_size
+            .and_then(|payload| self.header_size.checked_add(payload))
+    }
+
+    /// Read a box header from a synchronous stream, returning `Ok(None)` cleanly at exact EOF.
+    pub fn read_from_reader<R: Read>(reader: &mut R) -> Mp4FormatResult<Option<Self>> {
+        let mut head = [0u8; 8];
+        let mut read_len = 0usize;
+        while read_len < head.len() {
+            match reader.read(&mut head[read_len..]) {
+                Ok(0) if read_len == 0 => return Ok(None),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated MP4 box header",
+                    )
+                    .into());
+                }
+                Ok(n) => read_len += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let compact_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let box_type = FourCC::new([head[4], head[5], head[6], head[7]]);
+
+        let (total_size, mut header_size) = match compact_size {
+            0 => (None, 8u64),
+            1 => {
+                let mut large_buf = [0u8; 8];
+                reader.read_exact(&mut large_buf)?;
+                let large = u64::from_be_bytes(large_buf);
+                (Some(large), 16u64)
+            }
+            n => (Some(u64::from(n)), 8u64),
+        };
+
+        let user_type = if box_type == FourCC::UUID {
+            let mut uuid = [0u8; 16];
+            reader.read_exact(&mut uuid)?;
+            header_size += 16;
+            Some(uuid)
+        } else {
+            None
+        };
+
+        let payload_size = match total_size {
+            Some(size) if size < header_size => {
+                return Err(Mp4FormatError::InvalidBoxSize {
+                    box_type,
+                    size,
+                    header_size,
+                });
+            }
+            Some(size) => Some(size - header_size),
+            None => None,
+        };
+
+        Ok(Some(Self {
+            box_type,
+            user_type,
+            header_size,
+            payload_size,
+        }))
+    }
+}
+
+impl WireInspect for BoxHeader {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let compact_size = c.u32_be(f.size)?;
+        let box_type = FourCC::from_be_u32(c.u32_be(f.box_type)?);
+
+        let (total_size, mut header_size) = match compact_size {
+            0 => (None, 8u64),
+            1 => (Some(c.u64_be(f.largesize)?), 16u64),
+            n => (Some(u64::from(n)), 8u64),
+        };
+
+        let user_type = if box_type == FourCC::UUID {
+            header_size += 16;
+            Some(c.array::<16>(f.user_type)?)
+        } else {
+            None
+        };
+
+        let payload_size = match total_size {
+            Some(size) if size < header_size => {
+                return Err(Mp4FormatError::InvalidBoxSize {
+                    box_type,
+                    size,
+                    header_size,
+                });
+            }
+            Some(size) => Some(size - header_size),
+            None => None,
+        };
+
+        if let Some(payload) = payload_size {
+            c.computed(f.computed_payload_size, || {
+                (SyntaxValue::UInt(payload), None)
+            });
+        }
+
+        Ok(Self {
+            box_type,
+            user_type,
+            header_size,
+            payload_size,
+        })
+    }
+}
+
+impl WireDecode for BoxHeader {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for BoxHeader {
+    type Error = Mp4FormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let uuid_len = if self.user_type.is_some() {
+            16u64
+        } else {
+            0u64
+        };
+        match self.payload_size {
+            None => {
+                writer.write_u32_be(0);
+                writer.write_slice(self.box_type.as_bytes());
+            }
+            Some(payload) => {
+                let compact_total = 8u64
+                    .checked_add(uuid_len)
+                    .and_then(|v| v.checked_add(payload))
+                    .ok_or(Mp4FormatError::SizeOverflow("box total size"))?;
+                if compact_total <= u64::from(u32::MAX) && self.header_size <= 8 + uuid_len {
+                    writer.write_u32_be(compact_total as u32);
+                    writer.write_slice(self.box_type.as_bytes());
+                } else {
+                    let large_total = 16u64
+                        .checked_add(uuid_len)
+                        .and_then(|v| v.checked_add(payload))
+                        .ok_or(Mp4FormatError::SizeOverflow("large box total size"))?;
+                    writer.write_u32_be(1);
+                    writer.write_slice(self.box_type.as_bytes());
+                    writer.write_u64_be(large_total);
+                }
+            }
+        }
+        if let Some(uuid) = &self.user_type {
+            writer.write_slice(uuid);
+        }
+        Ok(())
+    }
+}
+
+/// ISO/IEC 14496-12 §4.2 FullBox extension (`version` u8 + 24-bit `flags`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "full_box_header")]
+pub struct FullBoxHeader {
+    pub version: u8,
+    #[wire(hex)]
+    pub flags: u32,
+}
+
+impl FullBoxHeader {
+    pub const fn new(version: u8, flags: u32) -> Self {
+        Self {
+            version,
+            flags: flags & 0x00FF_FFFF,
+        }
+    }
+}
+
+impl WireInspect for FullBoxHeader {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let version = c.u8(f.version)?;
+        let flags = c.u24_be(f.flags)?;
+        Ok(Self { version, flags })
+    }
+}
+
+impl WireDecode for FullBoxHeader {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for FullBoxHeader {
+    type Error = Mp4FormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        writer.write_u8(self.version);
+        writer.write_u24_be(self.flags & 0x00FF_FFFF)?;
+        Ok(())
+    }
+}
+
+/// Generic raw child box captured from an enclosing container payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawBox {
+    pub header: BoxHeader,
+    pub payload: Bytes,
+}
+
+/// Decode sequential child boxes within a container cursor using scoped `sub_bytes`.
+pub(crate) fn decode_child_boxes<C, ScBox, ScHdr, ScPayload, F>(
+    c: &mut C,
+    box_scope: ScBox,
+    header_scope: ScHdr,
+    payload_scope: ScPayload,
+    mut on_child: F,
+) -> Mp4FormatResult<()>
+where
+    C: ByteCursor,
+    ScBox: ScopeTarget,
+    ScHdr: ScopeTarget,
+    ScPayload: ScopeTarget,
+    F: FnMut(BoxHeader, &mut C::Sub) -> Mp4FormatResult<()>,
+{
+    let mut idx = 0u32;
+    while c.has_remaining() {
+        c.scope_indexed(box_scope, idx, |bc| {
+            let header = bc.scope(header_scope, BoxHeader::decode_wire)?;
+            bc.label_scope(|| Cow::Owned(header.box_type.to_string()));
+            let payload_len = match header.payload_size {
+                Some(sz) => usize::try_from(sz)
+                    .map_err(|_| Mp4FormatError::SizeOverflow("child box payload"))?,
+                None => bc.remaining(),
+            };
+            if bc.remaining() < payload_len {
+                return Err(Mp4FormatError::BoxTruncated {
+                    box_type: header.box_type,
+                    expected: payload_len as u64,
+                    actual: bc.remaining() as u64,
+                });
+            }
+            bc.sub_bytes(payload_scope, payload_len, |sub| on_child(header, sub))
+        })?;
+        idx = idx.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Ensure a child box sub-cursor consumed all bytes inside its bounded payload.
+#[inline]
+pub(crate) fn finish_exact_sub<C: ByteCursor>(sub: &C) -> Mp4FormatResult<()> {
+    if sub.has_remaining() {
+        return Err(WireCodecError::TrailingBytes(sub.remaining()).into());
+    }
+    Ok(())
+}
+
+/// Parse all child boxes sequentially within a bounded container payload (`Bytes`).
+pub fn parse_child_boxes(data: Bytes) -> Mp4FormatResult<Vec<RawBox>> {
+    let mut reader = ByteReader::from_bytes(data);
+    let mut boxes = Vec::new();
+    while reader.has_remaining() {
+        let header = BoxHeader::decode(&mut reader)?;
+        let payload_len = match header.payload_size {
+            Some(sz) => usize::try_from(sz)
+                .map_err(|_| Mp4FormatError::SizeOverflow("child box payload"))?,
+            None => reader.remaining(),
+        };
+        if reader.remaining() < payload_len {
+            return Err(Mp4FormatError::BoxTruncated {
+                box_type: header.box_type,
+                expected: payload_len as u64,
+                actual: reader.remaining() as u64,
+            });
+        }
+        let payload = reader.read_bytes(payload_len)?;
+        boxes.push(RawBox { header, payload });
+    }
+    Ok(boxes)
+}
+
+/// Encode any [`WireEncode`] body wrapped in a standard ISO BMFF box header.
+pub fn encode_box<T: WireEncode>(box_type: FourCC, body: &T) -> Mp4FormatResult<Bytes>
+where
+    Mp4FormatError: From<T::Error>,
+{
+    let payload = body.encode_to_bytes()?;
+    encode_raw_box(box_type, &payload)
+}
+
+/// Encode raw payload bytes wrapped in a standard ISO BMFF box header.
+pub fn encode_raw_box(box_type: FourCC, payload: &[u8]) -> Mp4FormatResult<Bytes> {
+    let header = BoxHeader {
+        box_type,
+        user_type: None,
+        header_size: 8,
+        payload_size: Some(payload.len() as u64),
+    };
+    let mut out = BytesMut::with_capacity(16 + payload.len());
+    {
+        let mut writer = ByteWriter::new(&mut out);
+        header.encode(&mut writer)?;
+        writer.write_slice(payload);
+    }
+    Ok(out.freeze())
+}

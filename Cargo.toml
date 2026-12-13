@@ -163,6 +163,7 @@ flv-formats = { path = "formats/flv" }
 iana-formats = { path = "formats/iana" }
 ice-formats = { path = "formats/ice" }
 moq-formats = { path = "formats/moq" }
+mp4-formats = { path = "formats/mp4" }
 rtmp-formats = { path = "formats/rtmp" }
 rtp-formats = { path = "formats/rtp", default-features = false }
 rtsp-formats = { path = "formats/rtsp" }
@@ -204,6 +205,7 @@ stream-center = { path = "streamcenter" }
 stream-types = { path = "stream-types" }
 flv-adapter = { path = "adapters/flv" }
 moq-adapter = { path = "adapters/moq" }
+mp4-adapter = { path = "adapters/mp4" }
 rtp-adapter = { path = "adapters/rtp" }
 yam_server = { path = "yam_server" }
 yam_client = { path = "yam_client" }

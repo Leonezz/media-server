@@ -1,0 +1,26 @@
+[package]
+name = "mp4-adapter"
+description = "MP4 / ISO BMFF demuxer adapter producing MediaFrame streams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+codec-aac = { workspace = true }
+codec-av1 = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+codec-hevc = { workspace = true }
+codec-opus = { workspace = true }
+codec-vp8 = { workspace = true }
+media-core = { workspace = true }
+mp4-formats = { workspace = true }
+wire-codec = { workspace = true }

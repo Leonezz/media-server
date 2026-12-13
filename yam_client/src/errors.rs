@@ -40,6 +40,9 @@ pub enum ClientError {
     #[error("flv adapter error: {0}")]
     FlvAdapter(#[from] flv_adapter::errors::FlvAdapterError),
 
+    #[error("mp4 adapter error: {0}")]
+    Mp4Adapter(#[from] mp4_adapter::errors::Mp4AdapterError),
+
     #[error("h264 codec error: {0}")]
     H264(#[from] codec_h264::errors::H264CodecError),
 

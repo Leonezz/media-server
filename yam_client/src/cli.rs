@@ -121,6 +121,7 @@ pub enum ProtocolChoice {
 pub enum PushSourceKind {
     Synthetic,
     Flv,
+    Mp4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -280,17 +281,25 @@ pub struct PushArgs {
     #[arg(long, value_enum, default_value_t = PushSourceKind::Synthetic)]
     pub source: PushSourceKind,
 
-    /// FLV file path or `-` for stdin (when `--source flv`)
+    /// File path (FLV or MP4), or `-` for stdin (FLV only)
     #[arg(short, long, value_name = "PATH_OR_-")]
     pub input: Option<String>,
 
-    /// Loop FLV file input
+    /// Loop FLV or MP4 file input
     #[arg(long = "loop")]
     pub loop_input: bool,
 
-    /// Pacing mode for FLV file input
+    /// Pacing mode for FLV/MP4 file input
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
+
+    /// Explicit MP4 video track ID (default: first enabled supported video track)
+    #[arg(long, value_name = "TRACK_ID")]
+    pub video_track: Option<u32>,
+
+    /// Explicit MP4 audio track ID (default: first enabled supported audio track)
+    #[arg(long, value_name = "TRACK_ID")]
+    pub audio_track: Option<u32>,
 
     /// Stop pushing after this duration (e.g. `10s`)
     #[arg(long, value_parser = parse_duration)]
@@ -442,7 +451,7 @@ pub struct PullArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct PipeArgs {
-    /// Input source (`synthetic`, `file.flv`, `-` for stdin FLV, or live pull URL)
+    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `-` for stdin FLV, or live pull URL)
     #[arg(short, long, value_name = "INPUT")]
     pub input: String,
 
@@ -458,13 +467,21 @@ pub struct PipeArgs {
     #[arg(long, value_enum)]
     pub out_protocol: Option<ProtocolChoice>,
 
-    /// Loop FLV file input
+    /// Loop FLV or MP4 file input
     #[arg(long = "loop")]
     pub loop_input: bool,
 
-    /// Pacing mode for FLV file input
+    /// Pacing mode for FLV/MP4 file input
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
+
+    /// Explicit MP4 video track ID (default: first enabled supported video track)
+    #[arg(long, value_name = "TRACK_ID")]
+    pub video_track: Option<u32>,
+
+    /// Explicit MP4 audio track ID (default: first enabled supported audio track)
+    #[arg(long, value_name = "TRACK_ID")]
+    pub audio_track: Option<u32>,
 
     /// FLV muxing mode when writing `.flv` file outputs
     #[arg(long, value_enum, default_value_t = FlvOutputMode::Enhanced)]
@@ -844,5 +861,39 @@ mod tests {
             panic!();
         };
         assert_eq!(t.count, 3);
+
+        let mp4_push = ClientCli::try_parse_from([
+            "yam_client",
+            "push",
+            "rtmp://127.0.0.1:1935/live/demo",
+            "--source",
+            "mp4",
+            "-i",
+            "demo.mp4",
+            "--video-track",
+            "1",
+            "--audio-track",
+            "2",
+            "--pace",
+            "asap",
+        ])
+        .unwrap();
+        let Command::Push(mp) = mp4_push.command else {
+            panic!();
+        };
+        assert_eq!(mp.source, PushSourceKind::Mp4);
+        assert_eq!(mp.input.as_deref(), Some("demo.mp4"));
+        assert_eq!(mp.video_track, Some(1));
+        assert_eq!(mp.audio_track, Some(2));
+        assert_eq!(mp.pace, PaceMode::Asap);
+
+        let mp4_pipe =
+            ClientCli::try_parse_from(["yam_client", "pipe", "-i", "demo.mp4", "-o", "stats"])
+                .unwrap();
+        let Command::Pipe(mpi) = mp4_pipe.command else {
+            panic!();
+        };
+        assert_eq!(mpi.input, "demo.mp4");
+        assert_eq!(mpi.outputs, vec!["stats"]);
     }
 }

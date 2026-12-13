@@ -15,6 +15,7 @@ use crate::{
         },
         sources::{
             flv::spawn_flv_source,
+            mp4::{Mp4SourceConfig, is_mp4_file_path, spawn_mp4_source},
             protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
             synthetic::spawn_synthetic_source,
         },
@@ -54,6 +55,17 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             moq_fetch: None,
         };
         spawn_protocol_pull_source(cfg, tap.clone(), cancel.clone())?
+    } else if args.input != "-" && is_mp4_file_path(&args.input) {
+        spawn_mp4_source(
+            Mp4SourceConfig {
+                input: args.input.clone(),
+                loop_input: args.loop_input,
+                pace: args.pace,
+                video_track_id: args.video_track,
+                audio_track_id: args.audio_track,
+            },
+            cancel.clone(),
+        )?
     } else {
         spawn_flv_source(
             args.input.clone(),

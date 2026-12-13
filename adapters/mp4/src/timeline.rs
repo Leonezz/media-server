@@ -1,0 +1,234 @@
+use std::num::NonZeroU32;
+
+use mp4_formats::boxes::{CttsEntries, TrackBox};
+
+use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
+
+/// Expanded per-sample location and normalized timestamps in nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedSample {
+    pub file_offset: u64,
+    pub size: u32,
+    pub dts_ns: i128,
+    pub pts_ns: i128,
+    pub duration_ns: u64,
+    pub is_sync: bool,
+    pub sample_description_index: u32,
+}
+
+#[inline]
+pub fn ticks_to_ns(ticks: i128, timescale: NonZeroU32) -> i128 {
+    (ticks * 1_000_000_000) / i128::from(timescale.get())
+}
+
+#[inline]
+pub fn u_ticks_to_ns(ticks: u64, timescale: NonZeroU32) -> u64 {
+    ((u128::from(ticks) * 1_000_000_000) / u128::from(timescale.get())) as u64
+}
+
+/// Expand all ISO BMFF sample tables (`stts`, `ctts`, `stsc`, `stsz`, `stco`/`co64`, `stss`, `elst`)
+/// for a single `trak` into an ordered list of [`IndexedSample`] entries.
+pub fn expand_track_samples(
+    track: &TrackBox,
+    movie_timescale: NonZeroU32,
+    file_len: Option<u64>,
+) -> Mp4AdapterResult<Vec<IndexedSample>> {
+    let track_id = track.tkhd.track_id;
+    let stbl = &track.mdia.minf.stbl;
+    let sample_count = stbl.stsz.sample_count() as usize;
+    if sample_count == 0 {
+        return Ok(Vec::new());
+    }
+    if stbl.stsc.entries.is_empty() || stbl.stco.offsets.is_empty() {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "track {track_id} has {sample_count} samples but empty stsc or stco"
+        )));
+    }
+
+    // 1. Expand stsc + stco + stsz into (file_offset, size, sample_description_index).
+    let chunk_offsets = &stbl.stco.offsets;
+    let stsc = &stbl.stsc.entries;
+    if stsc[0].first_chunk.get() != 1 {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "track {track_id} stsc must start at chunk 1, got {}",
+            stsc[0].first_chunk
+        )));
+    }
+    for win in stsc.windows(2) {
+        if win[1].first_chunk <= win[0].first_chunk {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {track_id} non-monotonic stsc first_chunk {} -> {}",
+                win[0].first_chunk, win[1].first_chunk
+            )));
+        }
+    }
+
+    let mut samples = Vec::with_capacity(sample_count);
+    let mut sample_idx = 0usize;
+    let mut stsc_idx = 0usize;
+
+    for (chunk_idx_0, &chunk_offset) in chunk_offsets.iter().enumerate() {
+        if sample_idx >= sample_count {
+            break;
+        }
+        let chunk_num_1 = (chunk_idx_0 + 1) as u32;
+        while stsc_idx + 1 < stsc.len() && chunk_num_1 >= stsc[stsc_idx + 1].first_chunk.get() {
+            stsc_idx += 1;
+        }
+        let run = &stsc[stsc_idx];
+        let mut cursor_offset = chunk_offset;
+        let mut remaining_in_chunk = run.samples_per_chunk;
+        while remaining_in_chunk > 0 && sample_idx < sample_count {
+            let size = stbl.stsz.size_at(sample_idx).ok_or_else(|| {
+                Mp4AdapterError::InvalidSampleTable(format!(
+                    "track {track_id} missing sample size at {sample_idx}"
+                ))
+            })?;
+            let end_offset = cursor_offset.checked_add(u64::from(size)).ok_or_else(|| {
+                Mp4AdapterError::InvalidSampleTable(format!(
+                    "track {track_id} sample offset overflow at {sample_idx}"
+                ))
+            })?;
+            if let Some(limit) = file_len
+                && end_offset > limit
+            {
+                return Err(Mp4AdapterError::SampleOutOfBounds {
+                    track_id,
+                    sample_index: sample_idx,
+                    offset: cursor_offset,
+                    size,
+                    file_len: limit,
+                });
+            }
+            samples.push(IndexedSample {
+                file_offset: cursor_offset,
+                size,
+                dts_ns: 0,
+                pts_ns: 0,
+                duration_ns: 0,
+                is_sync: false,
+                sample_description_index: run.sample_description_index.get(),
+            });
+            cursor_offset = end_offset;
+            remaining_in_chunk -= 1;
+            sample_idx += 1;
+        }
+    }
+
+    if samples.len() != sample_count {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "track {track_id} chunk map covered {} samples, expected {sample_count}",
+            samples.len()
+        )));
+    }
+
+    // 2. Compute raw DTS + sample duration from stts.
+    let timescale = track.mdia.mdhd.timescale;
+    let mut dts_ticks: i128 = 0;
+    let mut idx = 0usize;
+    for entry in &stbl.stts.entries {
+        for _ in 0..entry.sample_count {
+            if idx >= sample_count {
+                break;
+            }
+            let dts_ns = ticks_to_ns(dts_ticks, timescale);
+            let dur_ns = u_ticks_to_ns(u64::from(entry.sample_delta), timescale);
+            samples[idx].dts_ns = dts_ns;
+            samples[idx].pts_ns = dts_ns;
+            samples[idx].duration_ns = dur_ns;
+            dts_ticks += i128::from(entry.sample_delta);
+            idx += 1;
+        }
+    }
+
+    // 3. Apply CompositionOffsetBox (ctts v0 unsigned or v1 signed negative offset).
+    if let Some(ctts) = &stbl.ctts {
+        let mut idx = 0usize;
+        match &ctts.entries {
+            CttsEntries::V0(entries) => {
+                for entry in entries {
+                    let off_ns = ticks_to_ns(i128::from(entry.sample_offset), timescale);
+                    for _ in 0..entry.sample_count {
+                        if idx >= sample_count {
+                            break;
+                        }
+                        samples[idx].pts_ns = samples[idx].dts_ns + off_ns;
+                        idx += 1;
+                    }
+                }
+            }
+            CttsEntries::V1(entries) => {
+                for entry in entries {
+                    let off_ns = ticks_to_ns(i128::from(entry.sample_offset), timescale);
+                    for _ in 0..entry.sample_count {
+                        if idx >= sample_count {
+                            break;
+                        }
+                        samples[idx].pts_ns = samples[idx].dts_ns + off_ns;
+                        idx += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Sync sample flags (absence of stss => every sample is a sync sample per ISO 14496-12 §8.6.2).
+    if let Some(stss) = &stbl.stss {
+        for &num_1 in &stss.sample_numbers {
+            let idx_0 = (num_1.get() - 1) as usize;
+            if let Some(sample) = samples.get_mut(idx_0) {
+                sample.is_sync = true;
+            }
+        }
+    } else {
+        for sample in &mut samples {
+            sample.is_sync = true;
+        }
+    }
+
+    // 5. Apply EditListBox (`elst`) start offset / empty delay on signed timeline.
+    if let Some(edts) = &track.edts {
+        let mut edit_shift_ns: i128 = 0;
+        for entry in &edts.elst.entries {
+            if entry.is_empty() {
+                // Empty edit delays presentation by segment_duration (in movie timescale).
+                edit_shift_ns += ticks_to_ns(entry.segment_duration as i128, movie_timescale);
+            } else {
+                // First active media edit starts playback at `media_time` (in track media timescale).
+                edit_shift_ns -= ticks_to_ns(i128::from(entry.media_time), timescale);
+                break;
+            }
+        }
+        if edit_shift_ns != 0 {
+            for sample in &mut samples {
+                sample.dts_ns += edit_shift_ns;
+                sample.pts_ns += edit_shift_ns;
+            }
+        }
+    }
+
+    Ok(samples)
+}
+
+/// Shift all selected track timelines together by `-min_ts` whenever any DTS or PTS is negative,
+/// guaranteeing `>= 0` unsigned `MediaFrame` timestamps while preserving exact inter-track sync.
+pub fn normalize_timelines(tracks: &mut [&mut Vec<IndexedSample>]) -> i128 {
+    let mut min_ts: i128 = 0;
+    for track in tracks.iter() {
+        for sample in track.iter() {
+            min_ts = min_ts.min(sample.dts_ns).min(sample.pts_ns);
+        }
+    }
+    if min_ts < 0 {
+        let shift = -min_ts;
+        for track in tracks.iter_mut() {
+            for sample in track.iter_mut() {
+                sample.dts_ns += shift;
+                sample.pts_ns += shift;
+            }
+        }
+        shift
+    } else {
+        0
+    }
+}
