@@ -1,6 +1,12 @@
 # Topic 10 · Wire、Codec 与 Adapter
 
-**状态**　设计稿，尚未实施。现状基线为合并提交 `f6c3332`。接口草图和目标行为用于评审，实测结果描述当前实现。
+**状态**　在工作分支实现，待评审。[Wire](../../wire/src/traits.rs) 区分完整值与前缀解码。FLV 输出共用配置与事务写入，MoQ 按轨道维护配置和时钟，RTP 统一处理排序、缺包和扩展时间戳。CI 校验基础 Wire 与协议适配器的依赖边界。
+
+用 `cargo test --release -p moq-adapter --lib moq_payload_throughput -- --ignored --nocapture` 复测单 NAL 路径。每种编码 4,096 个 64 KiB 样本，整包载荷复制从约 256 MiB 降到 0。该指标不含描述符分配、网络和解码耗时。
+
+**RTP 边界**　[聚合 AAC 的解码](../../formats/rtp/src/codec/mpeg4_generic/access_unit/reader.rs) 按 [RFC 3640 §3.2.3.2](https://www.rfc-editor.org/rfc/rfc3640.html#section-3.2.3.2) 在 RTP 时钟域恢复每个访问单元的时间，覆盖连续、跳号、显式 CTS 和回绕。RTSP、WebRTC 双端使用 [RTP 输出游标](../../adapters/rtp/src/engine.rs) 分批交付，常规上限为每批 32 包或 64 KiB。底层编解码器仍会在单帧限额内一次生成该帧的包列表。SRTP 长度校验不含外层 TURN 与网络头。
+
+第 1 节保留重构前基线 `f6c3332` 的问题与复现条件。后文的接口草图和验收计划用于对照实现。
 
 **决策**　把字节语法、编码媒体语义和目标协议的封装选择分开。Wire 提供有界读写与检查，Codec 解释编码配置与访问单元，Format 定义容器或协议结构。Adapter 持有每条轨道的转换状态，让配置声明、样本字节与时间戳来自同一次决定。客户端和服务端共享这条转换路径。
 

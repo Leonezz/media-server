@@ -9,7 +9,7 @@
 | 重构前的路径 | 风险与目标 |
 | --- | --- |
 | [HTTP-FLV 入口](../../servers/http/src/routes/httpflv.rs) 将解析好的布尔值重新写成空字符串，[ParsedContext](../../streamcenter/src/stream_source/subscriber.rs) 再判断键是否存在 | `videoOnly=false` 在不同入口产生不同结果，两个独立开关还能同时排除所有轨道。用单个枚举消除歧义 |
-| [WHEP 入口](../../servers/http/src/routes/whep.rs) 和 [ServiceBus 契约](../../servers/utils/src/contracts/webrtc.rs) 传递原始 Query，[建会代码](../../servers/webrtc/src/server/opening.rs) 修改后再次传给中心 | 参数被多次解释，凭据可能随长期订阅保留。传递播放意图和最终计划 |
+| [WHEP 入口](../../servers/http/src/routes/whep.rs) 和 [ServiceBus 契约](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/utils/src/contracts/webrtc.rs) 传递原始 Query，[建会代码](../../servers/webrtc/src/server/opening.rs) 修改后再次传给中心 | 参数被多次解释，凭据可能随长期订阅保留。传递播放意图和最终计划 |
 | [AuthRequest](../../servers/utils/src/auth/mod.rs) 同时携带可选流名、资源 ID、Header、Query 和凭据 | 操作与目标可能不匹配。用带数据的操作枚举和短期鉴权输入 |
 | [EndpointInfo](../../stream-types/src/lib.rs) 既能显式创建，又能从普通 Map 恢复 | 可信端点信息只来自连接和本地会话。删除从请求参数推导端点的入口 |
 | [RTMP Connect 观测](../../servers/rtmp/src/obs/probe.rs)、[RTSP URI](../../servers/rtsp/src/obs/probes.rs)、[MoQ Path](../../servers/moq/src/obs/probes.rs) 和 [中心事件日志](../../streamcenter/src/stream_center.rs) 可包含原始输入 | 日志、事件和快照按用途投影，禁止直接输出原始请求 |
@@ -152,7 +152,7 @@ Metrics 只使用协议、操作和结果等低基数字段。日志、Trace、�
 | --- | --- |
 | [stream-types](../../stream-types/src/lib.rs) | 两侧共同使用的流身份、端点、轨道选择、回放、选层和批准属性。仅放有跨模块消费者的值类型，不依赖运行时、HTTP、编解码或中心 |
 | [server-utils](../../servers/utils/Cargo.toml) | 可信请求元信息、授权操作、鉴权输入和参数规范化函数。协议输入解析在各自入口完成 |
-| [信令契约](../../servers/utils/src/contracts/webrtc.rs)（Topic 08 再提取 `webrtc-signaling`） | HTTP 与 WebRTC 共用的类型化信令句柄、请求、结果和交付契约，见 [Topic 08](08-typed-command-services.md) |
+| [信令契约](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/utils/src/contracts/webrtc.rs)（Topic 08 再提取 `webrtc-signaling`） | HTTP 与 WebRTC 共用的类型化信令句柄、请求、结果和交付契约，见 [Topic 08](08-typed-command-services.md) |
 | [stream-center](../../streamcenter/Cargo.toml) | 发布与订阅对象、源状态、回放与转发、协商版本检查。私有的版本和生命周期类型留在此处 |
 | 协议服务和客户端 | 协议适配器、协商、封装和本协议的凭据作用域。使用各自的原生寻址和认证机制 |
 

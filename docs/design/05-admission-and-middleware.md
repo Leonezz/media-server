@@ -1,6 +1,8 @@
 # Topic 05 · 鉴权、准入与 Tower 的架构定位
 
-**状态**　设计稿，尚未实施。现状基线为合并提交 `f6c3332`。延续 [Topic 01 的资源所有权](01-stream-ownership.md)、[Topic 02 的请求边界](02-request-context.md)、[Topic 03 的受检构造](03-construction-and-validation.md) 和 [Topic 04 的取消语义](04-media-delivery.md)。
+**状态**　在工作分支实现，待评审。[AdmissionService](../../servers/utils/src/auth/admission.rs) 分离身份验证和策略判定。HTTP 使用 Axum 提取器和 Tower 层管理准入与容量，长连接保留各自的状态机。`local-development` 限回环监听，`public-playback` 仅允许名单内的播放和描述。探测 ICE、重启 ICE 和管理操作分别授权。管理策略可将列表、详情和事件限定到单个注册实例，受限授权不能读取全局汇总。独立 TURN 服务要求显式配置凭据。
+
+第 1 节保留重构前基线 `f6c3332` 的问题与复现条件。后文的接口草图和验收计划用于对照实现。延续 [Topic 01 的资源所有权](01-stream-ownership.md)、[Topic 02 的请求边界](02-request-context.md)、[Topic 03 的受检构造](03-construction-and-validation.md) 和 [Topic 04 的取消语义](04-media-delivery.md)。
 
 **决策**　跨协议统一身份、动作、授权结果和资源校验。用 Strategy 表达可替换的认证与授权规则，用 Tower 组合可以独立执行的异步请求。Session 和 Engine 持有协议状态、顺序及提交权。直接迁移应用、嵌入方、客户端与测试，删除被替换的接口和隐式放行路径。
 
@@ -12,7 +14,7 @@
 | [应用组装](../../yam_server/src/lib.rs) 给四个协议入口传入同一个 noop，独立的 [STUN](../../servers/stun/src/lib.rs) 和 [TURN](../../servers/turn/src/lib.rs) 另行构造 | 调用方可能遗漏策略仍启动成功。所有入口均需显式选择访问模式 |
 | [WHIP](../../servers/http/src/routes/whip.rs) 和 [WHEP](../../servers/http/src/routes/whep.rs) 在 handler 内鉴权，创建时已提取 SDP，资源操作共用 Manage | 拒绝前已付出读请求体的成本。PATCH、重启 ICE、切层与删除需要不同权限 |
 | [ICE Link 编码](../../formats/ice/src/lib.rs) 能输出用户名和凭据，HTTP 和服务端 ICE 共用配置 | 直接返回配置可能暴露服务端专用凭据。分离客户端发现与服务端连接配置 |
-| [资源路由](../../servers/webrtc/src/server/routes.rs) 按 ID 转发指令，[信令契约](../../servers/utils/src/contracts/webrtc.rs) 缺少主体与授权范围 | 资源定位、访问权、版本检查须分别验证。路由存在不能证明有权修改 |
+| [资源路由](../../servers/webrtc/src/server/routes.rs) 按 ID 转发指令，[信令契约](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/utils/src/contracts/webrtc.rs) 缺少主体与授权范围 | 资源定位、访问权、版本检查须分别验证。路由存在不能证明有权修改 |
 | [RTMP 重复发布](../../servers/rtmp/src/engine/session_engine/streams.rs)、[RTSP 控制](../../servers/rtsp/src/session/control.rs)、[MoQ 绑定](../../servers/moq/src/session/binding.rs) 各自判断是否复用决策 | 重复命令、跨轨道操作、加入既有请求都必须检查所依附的授权仍有效 |
 | [STUN/TURN 默认回调](../../servers/utils/src/auth/mod.rs) 允许普通鉴权成功映射为免完整性校验，挑战拼成字符串 | 开放 Binding、取得校验材料、报文验证成功是三种不同事实 |
 | [管理路由](../../servers/http/src/routes/observability/mod.rs) 同时承载查询、持续订阅、指标和性能分析 | 读取单个流、查看全局状态、触发昂贵采样需要独立授权和预算 |
@@ -164,7 +166,7 @@ WHIP 的依据见 [RFC 9725 §4.6](https://www.rfc-editor.org/rfc/rfc9725.html#s
 | RTSP | DESCRIBE 和 ANNOUNCE 必须先得到有效聚合目标，固定轨道控制地址与方向。[SETUP](../../servers/rtsp/src/engine/setup.rs) 校验实际轨道属于该目标，RECORD 复核发布许可，PLAY 按当前请求授权。Digest 使用真实请求输入。外部操作遵循会话所有权，TEARDOWN 和断开共用幂等释放 |
 | MoQ | 原生令牌保留类型和字节，授权别名与轨道别名分开管理。按请求种类、命名空间、轨道及范围授权，不回退到传输路径。Joining FETCH 必须依附有效的父授权并限制范围。[请求取消](../../proto/moq/src/moqt_engine/peer_requests.rs) 或 FIN 先使请求失效，晚到结果不得安装别名、接受请求或绑定订阅 |
 
-移除 [RTSP 通用回调链](../../servers/rtsp/src/middleware/mod.rs)。把 [响应头生成](../../servers/rtsp/src/middleware/response_header_appender.rs) 放在最终响应构造处，[探针](../../servers/rtsp/src/obs/probes.rs) 只读取已提交状态及实际响应。业务拒绝统一进入准入流程。
+移除 [RTSP 通用回调链](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtsp/src/middleware/mod.rs)。把 [响应头生成](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/rtsp/src/middleware/response_header_appender.rs) 放在最终响应构造处，[探针](../../servers/rtsp/src/obs/probes.rs) 只读取已提交状态及实际响应。业务拒绝统一进入准入流程。
 
 ### 4.4 STUN、TURN 与 ICE
 
@@ -192,7 +194,7 @@ WHIP 的依据见 [RFC 9725 §4.6](https://www.rfc-editor.org/rfc/rfc9725.html#s
 
 错误内部保留类型与来源，对外只输出协议允许的安全摘要。资源不存在、ETag 不匹配、协商冲突与媒体错误由各领域单独映射。
 
-[现有 ServiceBus](../../servers/utils/src/service_bus/mod.rs) 用动态类型注册和无界发送转发 WebRTC 信令。[Topic 08](08-typed-command-services.md) 建议由 `PreparedWebRtcServer` 暴露类型化的 `WebRtcSignaling` 句柄，分离建会、控制和删除的有界容量。保留单一调度者的资源状态。[建会逻辑](../../servers/webrtc/src/server/opening.rs) 目前限制出队后的并发和时间，还需覆盖入队前等待，以及结果已发送但接收方未取走时的资源释放。中心的[有序请求处理](../../streamcenter/src/stream_center/requests.rs) 保留自己的顺序与清理约束。
+[现有 ServiceBus](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/utils/src/service_bus/mod.rs) 用动态类型注册和无界发送转发 WebRTC 信令。[Topic 08](08-typed-command-services.md) 建议由 `PreparedWebRtcServer` 暴露类型化的 `WebRtcSignaling` 句柄，分离建会、控制和删除的有界容量。保留单一调度者的资源状态。[建会逻辑](../../servers/webrtc/src/server/opening.rs) 目前限制出队后的并发和时间，还需覆盖入队前等待，以及结果已发送但接收方未取走时的资源释放。中心的[有序请求处理](../../streamcenter/src/stream_center/requests.rs) 保留自己的顺序与清理约束。
 
 ## 6. 实施与验收
 

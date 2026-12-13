@@ -1,6 +1,8 @@
 # Topic 09 · 服务装配、依赖注入与资源生命周期
 
-**状态**　设计稿，尚未实施。现状基线为合并提交 `f6c3332`。文中的类型、配置决定和接口用于评审。
+**状态**　在工作分支实现，待评审。[应用装配](../../yam_server/src/lib.rs) 在任务接管监听器后发布就绪信息，退出时撤回。应用可注入 TCP 监听器，WebRTC 按地址族记录实际可用的 ICE TCP 端口，MoQ 管理证书轮换。客户端复用 [TCP 和 TLS 拨号](../../clients/utils/src/dial.rs)。
+
+第 1 节保留重构前基线 `f6c3332` 的问题与复现条件。后文的接口草图和验收计划用于对照实现。
 
 **决策**　每个应用入口集中组装依赖（Composition Root），各协议拥有自己的资源准备和会话工厂。使用 Rust 构造函数显式注入必需能力，使用消耗式接口移交资源。监督者在全体必需服务就绪后统一开放入口，并对启动失败、运行故障和正常停服负责。
 
@@ -197,7 +199,7 @@ Full 模式的[会话专用 TURN 套接字](../../servers/webrtc/src/session.rs)
 
 ### 5.3 客户端工厂只复用拨号部分
 
-[HTTP](../../clients/utils/src/http/transport.rs)、[RTMP](../../clients/rtmp/src/client.rs) 和 [RTSP](../../clients/rtsp/src/client/transport.rs) 都有 TCP 连接、nodelay、两端地址、Tap 和可选 TLS 的处理，TCP 与 TLS 各自重新开始计时。建议在 `client-utils` 共享小型 `Dialer`，返回拥有传输与地址的 `ConnectedStream`。解析、连接和 TLS 共享一次拨号的剩余期限，错误注明发生阶段。遵守现有 feature 隔离，保留 Tap 的泛型优化。
+[HTTP](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/clients/utils/src/http/transport.rs)、[RTMP](../../clients/rtmp/src/client.rs) 和 [RTSP](../../clients/rtsp/src/client/transport.rs) 都有 TCP 连接、nodelay、两端地址、Tap 和可选 TLS 的处理，TCP 与 TLS 各自重新开始计时。建议在 `client-utils` 共享小型 `Dialer`，返回拥有传输与地址的 `ConnectedStream`。解析、连接和 TLS 共享一次拨号的剩余期限，错误注明发生阶段。遵守现有 feature 隔离，保留 Tap 的泛型优化。
 
 HTTP 后端选择、RTSP 传输回退、RTMP 握手和 ICE 候选选择留给调用方。客户端的一次拨号无需参与服务发现和整组启动确认。
 

@@ -1,6 +1,8 @@
 # Topic 08 · 类型化命令服务、ServiceBus 与内部通信
 
-**状态**　设计稿，尚未实施。现状基线为合并提交 `f6c3332`。下文的接口、容量公式和 HTTP 行为用于评审。
+**状态**　在工作分支实现，待评审。[WebRtcSignaling](../../servers/signaling/src/lib.rs) 已替换动态总线。建会、控制和删除共享有序通道，分别保留数量和字节配额。[OpenHandoff](../../servers/signaling/src/handoff.rs) 负责领取与撤销，响应字节许可跟随正文释放。控制提交后未收到确认时返回结果未知，删除等待目标媒体资源释放。中心普通命令与清理票据独立计费。
+
+第 1 节保留重构前基线 `f6c3332` 的问题与复现条件。后文的接口草图和验收计划用于对照实现。
 
 **决策**　跨任务修改状态时，调用方使用类型化句柄，状态所有者串行决定能否提交。按所有者设置有界命令队列，每次调用携带自己的类型化回复。删除动态 ServiceBus。统一的是命令何时生效、谁负责清理和过载时如何失败，队列数量和顺序由具体资源决定。
 
@@ -15,7 +17,7 @@
 
 | 路径 | 已有保障 | 缺口 |
 | --- | --- | --- |
-| [ServiceBus](../../servers/utils/src/service_bus/mod.rs) 与 [WebRTC 契约](../../servers/utils/src/contracts/webrtc.rs) | 调用方已有类型化请求和回复。注册表只在短临界区加锁，注册守卫按通道身份注销 | 生产环境只有五类固定请求。每类靠 `TypeId`、`Any` 和向下转型查找独立无界队列，缺失依赖推迟到运行时，跨类型没有接收顺序 |
+| [ServiceBus](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/utils/src/service_bus/mod.rs) 与 [WebRTC 契约](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/utils/src/contracts/webrtc.rs) | 调用方已有类型化请求和回复。注册表只在短临界区加锁，注册守卫按通道身份注销 | 生产环境只有五类固定请求。每类靠 `TypeId`、`Any` 和向下转型查找独立无界队列，缺失依赖推迟到运行时，跨类型没有接收顺序 |
 | [准备与运行](../../servers/webrtc/src/server.rs) 和 [应用装配](../../yam_server/src/lib.rs) | 先绑定 HTTP，再准备 WebRTC 套接字并注册服务，之后启动 HTTP。准备失败可回滚 | [HTTP 路由](../../servers/http/src/server.rs) 独立挂载，禁用 WebRTC 仍存在信令入口和 [OPTIONS](../../servers/http/src/routes/whip.rs)。持有总线无法证明调度者已就绪 |
 | [建会](../../servers/webrtc/src/server/opening.rs) | `FuturesUnordered` 限制同时准备的数量为 64，处理接收方提前关闭和发送失败 | 10 秒计时从出队后开始。发送普通回复成功即保留 `ReadySession`，回复里只有数据，没有清理责任 |
 | [会话路由](../../servers/webrtc/src/server/routes.rs) 与 [会话循环](../../servers/webrtc/src/session.rs) | 每会话 512 个槽，包流量给控制预留 8 个，普通控制还为 Close 留一个 | DELETE 移除路由后尝试发送 Close 即可返回。已排队的 PATCH 可能随后执行，资源回收另靠会话通知，异常退出也需要归属 |
@@ -207,8 +209,8 @@ Ok(response)
 | 08-E | P0 | [中心测试](../../streamcenter/src/stream_center/tests.rs) 验证两级普通容量均为 1、所有清理票据同时提交、主动驱逐与 Drop 竞争、旧代次迟到、回复无人读取。退订不会被越过，同名占位保留到收尾完成 |
 | 08-F | P0 | [时间线测试](../../streamcenter/tests/timeline.rs) 覆盖正常关闭、EOF、停服时仍持有发送许可、源 panic 与清理超时。慢源不会阻塞其他流，正常退出尾帧只交付一次 |
 | 08-G | P1 | [端到端信令](../../yam_server/tests/whip_whep_e2e/signaling.rs)、[协议矩阵](../../yam_server/tests/protocol_matrix.rs) 与 [客户端夹具](../../clients/webrtc/tests/webrtc_server_e2e/environment.rs) 验证两种 Offer、重启、选层、状态码、授权、发现与删除确认 |
-| 08-H | P1 | 移除 `ServiceBus`、注册守卫、动态请求和错误类型、[旧契约](../../servers/utils/src/contracts/mod.rs) 与 ICE 类型的间接导出。清除 [HTTP-FLV](../../clients/httpflv/tests/httpflv_server_e2e.rs)、[MoQ](../../yam_server/tests/moq_e2e.rs) 和 [管理路由测试](../../servers/http/src/routes/observability/mod.rs) 中的空总线 |
-| 08-I | P1 | 删除公开的中心事件发送端、被替换的[旧信令枚举](../../streamcenter/src/signal.rs)、双层回复任务、Removals、手发退出通知及无生产消费者的 `OpaqueControl`。保留明确的关键帧反馈和必要的路由更新 |
+| 08-H | P1 | 移除 `ServiceBus`、注册守卫、动态请求和错误类型、[旧契约](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/servers/utils/src/contracts/mod.rs) 与 ICE 类型的间接导出。清除 [HTTP-FLV](../../clients/httpflv/tests/httpflv_server_e2e.rs)、[MoQ](../../yam_server/tests/moq_e2e.rs) 和 [管理路由测试](../../servers/http/src/routes/observability/mod.rs) 中的空总线 |
+| 08-I | P1 | 删除公开的中心事件发送端、被替换的[旧信令枚举](https://github.com/Leonezz/media-server/blob/f6c333266bd8af3223a40b5247291fb71947539b/streamcenter/src/signal.rs)、双层回复任务、Removals、手发退出通知及无生产消费者的 `OpaqueControl`。保留明确的关键帧反馈和必要的路由更新 |
 | 08-J | P1 | 混合压测记录排队时间、执行时间、未领取时长、关闭耗时、拒绝原因、票据占用和保留字节。验证内存有界、无饥饿、停服后任务和配额归零，观测中没有原始 SDP、凭据或高基数资源标签 |
 
 [Topic 09](09-service-composition-and-lifecycle.md) 接续服务装配、依赖注入与资源准备，统一各协议的工厂边界、就绪通知、失败回滚和停服次序。
