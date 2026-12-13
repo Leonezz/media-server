@@ -6,7 +6,7 @@ use moq_adapter::egress::{
     MoqEgressEngine, MoqEgressEvent, MoqStandardTrackKind, PackagedMoqObject, SubscriptionRange,
 };
 use moq_formats::{
-    primitives::{Location, RequestId, TrackAlias},
+    primitives::{FullTrackName, Location, RequestId, TrackAlias, TrackNamespace},
     transport::{
         messages::{FetchMode, FetchRequest, SubscribeRequest},
         params::{GroupOrder, SubscriptionFilter},
@@ -212,11 +212,13 @@ impl Egress {
         for event in events {
             match event {
                 MoqEgressEvent::GroupEnded { track, group_id } => {
-                    for sub in &self.tracks {
-                        if sub.kind == track {
-                            moqt.finish_subgroup(sub.alias, group_id);
-                        }
-                    }
+                    let stream = &self.subscription.publication().stream_id;
+                    let namespace =
+                        TrackNamespace::from_yams_stream(stream.app(), stream.stream_name());
+                    moqt.finish_track_group(
+                        &FullTrackName::new(namespace, track.track_name()),
+                        group_id,
+                    );
                 }
                 MoqEgressEvent::Object(obj) => {
                     let mut bytes = 0;

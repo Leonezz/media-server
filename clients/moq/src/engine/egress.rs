@@ -241,25 +241,27 @@ impl<T: WireTap> MoqClientEngine<T> {
                     .tracks
                     .insert(track_kind, PublishTrackState::PendingAccept { queue });
             }
-            MoqPublishMode::PublishNamespace => {
-                for index in 0..self.publisher.subscribers.len() {
-                    let sub = self.publisher.subscribers[index];
-                    let matches_track = match &ev {
-                        MoqEgressEvent::GroupEnded { track, .. } => *track == sub.track_kind,
-                        MoqEgressEvent::Object(obj) => {
-                            obj.track == sub.track_kind && sub.range.includes(obj)
-                        }
-                    };
-                    if matches_track {
-                        self.transmit_egress_event_to_alias(
-                            now,
-                            sub.track_alias,
-                            sub.group_order,
-                            &ev,
-                        );
+            MoqPublishMode::PublishNamespace => match ev {
+                MoqEgressEvent::GroupEnded { track, group_id } => {
+                    if let Some(moqt) = self.driver.moqt_mut() {
+                        let name = FullTrackName::new(self.namespace.clone(), track.track_name());
+                        moqt.finish_track_group(&name, group_id);
                     }
                 }
-            }
+                MoqEgressEvent::Object(obj) => {
+                    for index in 0..self.publisher.subscribers.len() {
+                        let sub = self.publisher.subscribers[index];
+                        if obj.track == sub.track_kind && sub.range.includes(&obj) {
+                            self.transmit_packaged_object(
+                                now,
+                                sub.track_alias,
+                                sub.group_order,
+                                &obj,
+                            );
+                        }
+                    }
+                }
+            },
         }
     }
 

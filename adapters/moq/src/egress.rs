@@ -273,7 +273,7 @@ impl MoqEgressEngine {
         }
     }
 
-    /// Retrieve the latest cached GOP snapshot for fast-start subscriber bootstrap.
+    /// Bootstrap a subscriber from the current group. Closed groups remain available to FETCH.
     pub fn latest_cached_group(&self, track: MoqStandardTrackKind) -> Vec<PackagedMoqObject> {
         match track {
             MoqStandardTrackKind::Catalog => self.latest_catalog_object.iter().cloned().collect(),
@@ -284,6 +284,8 @@ impl MoqEgressEngine {
             MoqStandardTrackKind::Audio => self
                 .audio_cache
                 .back()
+                // A video keyframe can end an audio group before the next audio frame arrives.
+                .filter(|g| Some(g.group_id) == self.audio_group)
                 .map_or_else(Vec::new, |g| g.objects.clone()),
         }
     }
@@ -642,6 +644,54 @@ fn collect_cached_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_group_closed_by_video_keyframe_is_fetchable_but_not_live() {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            audio::{AudioCodecCommon, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+            video::{VideoCodecCommon, VideoFrameInfo},
+        };
+        let mut egress = MoqEgressEngine::default();
+        let kind = MoqStandardTrackKind::Audio;
+        let audio = |ns| MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ns,
+            ),
+            payload: Bytes::from_static(b"audio"),
+        };
+        egress.push_frame(&audio(0)).unwrap();
+        let first = egress.latest_cached_group(kind);
+        assert_eq!(first.len(), 1);
+        let events = egress
+            .push_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_ms(10),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: Bytes::from_static(b"video"),
+                },
+            })
+            .unwrap();
+        assert!(events.contains(&MoqEgressEvent::GroupEnded {
+            track: kind,
+            group_id: GroupId(0)
+        }));
+        assert!(egress.latest_cached_group(kind).is_empty());
+        assert_eq!(
+            egress.fetch_range(kind, Location::ZERO, Location::ZERO),
+            first
+        );
+        egress.push_frame(&audio(20_000_000)).unwrap();
+        assert_eq!(egress.latest_cached_group(kind)[0].group_id, GroupId(1));
+    }
 
     #[test]
     fn joining_fetch_uses_the_active_subscription_and_latest_group() {

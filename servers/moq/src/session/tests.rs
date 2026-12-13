@@ -272,6 +272,54 @@ async fn second_track_and_fetch_dispatch_queued_video_and_finish_groups() {
 }
 
 #[tokio::test]
+async fn group_end_reaches_the_alias_after_its_last_subscriber_cancels() {
+    let mut session = Session::new().await;
+    assert!(matches!(
+        session.request(announce(0, "a")).await.0,
+        Message::RequestOk(_)
+    ));
+    assert!(matches!(
+        session.request(subscribe(2, "a", "video")).await.0,
+        Message::SubscribeOk(_)
+    ));
+    session
+        .bindings
+        .dispatch_batch(&mut session.engine, vp8(10, b"first"))
+        .unwrap();
+    let Action::OpenUniDataStream { context, .. } = session.engine.poll().actions.pop().unwrap()
+    else {
+        panic!("expected video subgroup");
+    };
+    let sid = StreamId::new(Side::Server, Dir::Uni, 0);
+    session.engine.register_opened_uni_stream(&context, sid);
+    session
+        .engine
+        .handle_bi_stream_data(StreamId::new(Side::Client, Dir::Bi, 2), &[], true);
+    for event in session.engine.poll().events {
+        session
+            .bindings
+            .handle_event(&mut session.engine, Instant::now(), event)
+            .await;
+    }
+    assert!(
+        !session
+            .bindings
+            .egress()
+            .unwrap()
+            .is_subscribed(RequestId(2))
+    );
+    session
+        .bindings
+        .dispatch_batch(&mut session.engine, vp8(20, b"next"))
+        .unwrap();
+    assert!(matches!(
+        session.engine.poll().actions.as_slice(),
+        [Action::WriteStream {stream_id, fin: true, ..}] if *stream_id == sid
+    ));
+    session.bindings.close().await;
+}
+
+#[tokio::test]
 async fn retired_subscriber_cannot_publish_into_its_own_cached_generation() {
     let mut session = Session::new().await;
     let id = StreamIdentifier::new("live".to_owned(), "a".to_owned()).unwrap();

@@ -509,7 +509,7 @@ export function encodeUtf8(s: string): Uint8Array {
 
 /**
  * Connect to YAMS MoQ server over WebTransport (`https://<host>:<moqPort>/moq`)
- * using dynamic SHA-256 certificate hashes from `/rest/v1/server-info` and complete MOQT `SETUP`.
+ * using dynamic SHA-256 certificate hashes from `/rest/v1/moq-endpoint` and complete MOQT `SETUP`.
  */
 export async function connectMoqSession(
   httpBaseUrl: string,

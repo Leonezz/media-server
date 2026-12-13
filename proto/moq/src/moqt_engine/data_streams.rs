@@ -3,7 +3,7 @@ use tokio_util::bytes::{Bytes, BytesMut};
 
 use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
 use moq_formats::{
-    primitives::{GroupId, ObjectId, SubgroupId, TrackAlias},
+    primitives::{FullTrackName, GroupId, ObjectId, SubgroupId, TrackAlias},
     transport::{
         data_streams::{
             FetchObjectRecord, ObjectDatagram, ObjectStatus, SubgroupHeader, SubgroupIdMode,
@@ -440,6 +440,14 @@ impl MoqtSessionEngine {
             sub.pending_buf.extend_from_slice(&obj_buf);
         }
         true
+    }
+
+    /// A SUBSCRIBE alias outlives individual requests. Finish its group even
+    /// when the last subscriber cancelled after STOP_SENDING.
+    pub fn finish_track_group(&mut self, track: &FullTrackName, group_id: GroupId) {
+        if let Some(&alias) = self.egress_track_aliases.get(track) {
+            self.finish_subgroup(alias, group_id);
+        }
     }
 
     /// Gracefully finish an open subgroup stream (`FIN` with `END_OF_GROUP` flag set).

@@ -523,6 +523,60 @@ fn stop_drops_queued_and_future_objects_until_the_next_group() {
 }
 
 #[test]
+fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
+    let (mut client, mut server) = pair();
+    let mut subscribe = |server: &mut MoqtSessionEngine, name: &FullTrackName| {
+        let id = client
+            .send_server_subscribe(name.clone(), Default::default())
+            .unwrap();
+        let sid = open(&mut client, server, id);
+        let alias = server.accept_subscribe(id, name, Default::default());
+        server.poll();
+        (sid, alias)
+    };
+    let video = track();
+    let audio = FullTrackName::new(video.namespace.clone(), "audio");
+    let other = FullTrackName::new(TrackNamespace::from_yams_stream("live", "other"), "video");
+    subscribe(&mut server, &audio);
+    subscribe(&mut server, &other);
+    let (request, alias) = subscribe(&mut server, &video);
+    let mut obj = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(4),
+        object_id: ObjectId(0),
+        publisher_priority: Default::default(),
+        properties: vec![],
+        payload: Bytes::from_static(b"sample"),
+        is_keyframe: true,
+    };
+    assert!(server.send_subgroup_object(alias, &obj, GroupOrder::Ascending));
+    let MoqtTransportAction::OpenUniDataStream { context, .. } =
+        server.poll().actions.pop().unwrap()
+    else {
+        panic!()
+    };
+    let sid = StreamId::new(Side::Server, Dir::Uni, 0);
+    server.register_opened_uni_stream(&context, sid);
+    server.notify_stream_stopped(sid);
+    server.handle_bi_stream_data(request, &[], true);
+    server.poll();
+
+    let (retry, reused) = subscribe(&mut server, &video);
+    assert_eq!(reused, alias);
+    obj.group_id = GroupId(5);
+    assert!(server.send_subgroup_object(reused, &obj, GroupOrder::Ascending));
+    server.finish_track_group(&video, obj.group_id);
+    obj.group_id = GroupId(4);
+    server.finish_track_group(&audio, obj.group_id);
+    server.finish_track_group(&other, obj.group_id);
+    assert!(!server.send_subgroup_object(reused, &obj, GroupOrder::Ascending));
+    server.handle_bi_stream_data(retry, &[], true);
+    assert_eq!(server.stopped_subgroups.len(), 1);
+    server.finish_track_group(&video, obj.group_id);
+    assert!(server.stopped_subgroups.is_empty());
+}
+
+#[test]
 fn stop_on_control_stream_is_a_protocol_violation() {
     let (_, mut server) = pair();
     server.notify_stream_stopped(server.control_stream.unwrap());
