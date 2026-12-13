@@ -1,9 +1,24 @@
 //! A common probe over backend-specific maps. Keep the backing arrays in their
 //! native layouts and project only the block requested by the viewport.
 
-use crate::{AvcBlockMap, HevcBlockMap};
+use crate::{AvcBlockMap, BlockRect, HevcBlockMap};
 
 pub use analyzer_core::model::{BlockDetails, VideoBlock};
+
+/// Clip the square containing a coded pixel to the displayed viewport. The
+/// sample grid stays aligned to the coded origin even with a left/top crop.
+pub(crate) fn visible_square(crop: BlockRect, x: u32, y: u32, size: u32) -> BlockRect {
+    let left = x / size * size;
+    let top = y / size * size;
+    let x = left.saturating_sub(crop.x);
+    let y = top.saturating_sub(crop.y);
+    BlockRect {
+        x,
+        y,
+        width: (left + size - crop.x).min(crop.width) - x,
+        height: (top + size - crop.y).min(crop.height) - y,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoBlockMap {
@@ -22,6 +37,7 @@ impl VideoBlockMap {
                     address: b.address,
                     unit: b.rect,
                     unit_size: 16,
+                    cell: b.cell,
                     slice_index: 0,
                     qp_y: b.qp_y,
                     slice_qp_y: b.slice_qp_y,
@@ -31,6 +47,7 @@ impl VideoBlockMap {
                         transform_8x8: b.transform_8x8,
                         cbp: b.cbp,
                         cabac: b.cabac,
+                        sample: b.sample,
                     },
                 }
             }
@@ -42,6 +59,7 @@ impl VideoBlockMap {
                     address: b.ctu_address,
                     unit: b.cu,
                     unit_size: b.cu_size,
+                    cell: b.cell,
                     slice_index: b.slice_index,
                     qp_y: b.qp_y,
                     slice_qp_y: b.slice_qp_y,
@@ -49,9 +67,9 @@ impl VideoBlockMap {
                     motion: b.motion,
                     details: BlockDetails::Hevc {
                         tile_id: b.tile_id,
-                        cell: b.cell,
                         intra_mode: b.intra_mode,
                         luma_cbf: b.luma_cbf,
+                        filters: b.filters,
                     },
                 }
             }

@@ -1,7 +1,7 @@
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat, SliceKind};
 use analyzer_decode::{
-    BlockDetails, BlockRect, DecodeState, DecodedVideoFrame, HybridVideoDecoder, MotionVector,
-    Prediction, VideoDecoder,
+    AvcLuma, BlockDetails, BlockRect, DecodeState, DecodedVideoFrame, HybridVideoDecoder,
+    MotionVector, Prediction, VideoDecoder,
 };
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 
@@ -40,6 +40,89 @@ fn ready(state: DecodeState) -> DecodedVideoFrame {
 }
 
 #[test]
+fn cabac_intra_samples_preserve_luma_and_chroma_granularity() {
+    // Two libx264 IDRs from the same I420 ramp. Y=32+8*x, Cb=72+8*x, Cr=160.
+    // 16×16, 25 fps, medium, QP 24, cabac=1:ref=1:bframes=0:keyint=1:no-deblock=1:ipratio=1.
+    // Partitions i4x4 / i8x8 with 8x8dct=0 / 1 respectively. SEI removed.
+    const I4: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x4d, 0x40, 0x0a, 0xdd, 0xe8, 0x40, 0x00, 0x00, 0x03, 0x00,
+        0x40, 0x00, 0x00, 0x0c, 0x83, 0xc4, 0x89, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x0b,
+        0x2c, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0xaf, 0xdf, 0xe8, 0x40, 0xb1, 0x03,
+        0x98, 0x11, 0x82, 0x47, 0xd8, 0x3e, 0x75, 0x40, 0x93, 0x98, 0x58, 0x63, 0x4d, 0x6e, 0xcb,
+        0xb7, 0x3c, 0x72, 0xb6, 0x41, 0x7a, 0x16, 0x29, 0xa1,
+    ];
+    const I8: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x10, 0x0a, 0xac, 0xbb, 0xd0, 0x80, 0x00, 0x00, 0x03,
+        0x00, 0x80, 0x00, 0x00, 0x19, 0x02, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x0b, 0x2c, 0x8b,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0xaf, 0x82, 0x20, 0x3f, 0xfe, 0xbf, 0xe1, 0xe0,
+        0x49, 0x4e, 0x04, 0xc2, 0x11, 0xfa, 0x93, 0x6a, 0x3b, 0xc9, 0x24, 0x7d, 0xac, 0x9f, 0xd1,
+        0xdd, 0xfb, 0x7c, 0xc1, 0x9d, 0x4a, 0x81,
+    ];
+    for (bytes, large) in [(I4, false), (I8, true)] {
+        let source = ByteSource::from_bytes("ramp.h264", Bytes::from_static(bytes));
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBH264).unwrap();
+        let id = session.frames.last().unwrap().id;
+        let frame = ready(HybridVideoDecoder::new().decode_frame(&session, id));
+        assert_eq!(frame.block_error, None);
+        // FFmpeg reconstruction of the first luma and chroma rows.
+        let expected_y = if large {
+            [
+                34, 40, 50, 55, 66, 71, 81, 87, 98, 104, 114, 119, 130, 135, 145, 151,
+            ]
+        } else {
+            [
+                33, 38, 48, 53, 66, 71, 80, 85, 98, 103, 112, 117, 130, 135, 144, 149,
+            ]
+        };
+        assert_eq!(frame.y_plane[..16], expected_y);
+        assert_eq!(frame.u_plane[..8], [74, 79, 89, 94, 106, 111, 121, 126]);
+        assert_eq!(frame.v_plane, [160; 64]);
+        let map = frame.blocks.unwrap();
+        for y in (0..16).step_by(4) {
+            for x in (0..16).step_by(4) {
+                let block = map.at(x, y).unwrap();
+                let BlockDetails::Avc {
+                    transform_8x8: Some(size),
+                    sample: Some(sample),
+                    ..
+                } = block.details
+                else {
+                    panic!("{:?}", block.details);
+                };
+                assert_eq!(
+                    block.cell,
+                    BlockRect {
+                        x,
+                        y,
+                        width: 4,
+                        height: 4
+                    }
+                );
+                assert_eq!(size, large);
+                // x264 reports DC on the first row of prediction blocks,
+                // vertical below it. Only the final 8×8 is uncoded in I8.
+                let first_row = y < if large { 8 } else { 4 };
+                assert_eq!(sample.intra_mode, Some(if first_row { 2 } else { 0 }));
+                let luma = if large {
+                    AvcLuma::EightByEight {
+                        coded: x < 8 || y < 8,
+                    }
+                } else {
+                    AvcLuma::FourByFour {
+                        nonzero: if first_row { 2 } else { 0 },
+                    }
+                };
+                assert_eq!(sample.luma, Some(luma));
+                assert_eq!(sample.chroma_intra_mode, Some(0));
+                assert_eq!(sample.chroma_qp, [22, 22]);
+                assert_eq!(sample.chroma_dc, Some([true, true]));
+                assert_eq!(sample.chroma_ac, [1, 0]);
+            }
+        }
+    }
+}
+
+#[test]
 fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
     let (session, [idr, p, b]) = stream(CABAC);
     let mut decoder = HybridVideoDecoder::new();
@@ -71,6 +154,15 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
             }
         );
         assert_eq!(corner.unit, corner.grid);
+        assert_eq!(
+            corner.cell,
+            BlockRect {
+                x: 60,
+                y: 44,
+                width: 2,
+                height: 2
+            }
+        );
         assert!(blocks.at(62, 0).is_none());
         assert!(blocks.at(0, 46).is_none());
 
@@ -80,15 +172,17 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
                 assert_eq!(block.address, row * 4 + col);
                 assert_eq!(block.slice_index, 0);
                 assert_eq!((block.qp_y, block.slice_qp_y), (qp, qp));
-                assert_eq!(
-                    block.details,
-                    BlockDetails::Avc {
-                        cabac: true,
-                        cbp: Some(0),
-                        transform_8x8: None,
-                    }
-                );
+                let BlockDetails::Avc {
+                    cabac: true,
+                    cbp: Some(0),
+                    transform_8x8: None,
+                    sample,
+                } = block.details
+                else {
+                    panic!("{:?}", block.details);
+                };
                 if id == b {
+                    assert_eq!(sample, None);
                     // FFmpeg +export_mvs reports both a past and a future vector
                     // for each of these MBs, even though neither moves.
                     let still = MotionVector {
@@ -104,6 +198,18 @@ fn cabac_b_skip_uses_both_references_and_clips_the_last_macroblock() {
                     assert_eq!(slice.lists[1][0], Some(p));
                 } else {
                     // x264 codes the P picture entirely as I16x16.
+                    let sample = sample.unwrap();
+                    assert_eq!(sample.intra_mode, None);
+                    assert_eq!(sample.chroma_qp, [(qp - 2) as u8; 2]);
+                    assert_eq!(sample.chroma_dc, Some([false; 2]));
+                    assert_eq!(sample.chroma_ac, [0; 2]);
+                    assert_eq!(
+                        sample.luma,
+                        Some(AvcLuma::Intra16x16 {
+                            ac_nonzero: 0,
+                            dc_coded: row == 0 && col == 0,
+                        })
+                    );
                     assert_eq!(block.mode, Prediction::Intra);
                     assert_eq!(block.motion, [None; 2]);
                 }
@@ -127,14 +233,24 @@ fn cavlc_skip_and_coded_inter_macroblocks_retain_the_same_displacement() {
         for x in (0..64).step_by(4) {
             let block = blocks.at(x, y).unwrap();
             assert_eq!((block.qp_y, block.slice_qp_y), (24, 24));
-            assert_eq!(
-                block.details,
-                BlockDetails::Avc {
-                    cabac: false,
-                    cbp: None,
-                    transform_8x8: None,
-                }
-            );
+            let BlockDetails::Avc {
+                cabac: false,
+                cbp: None,
+                transform_8x8: None,
+                sample,
+            } = block.details
+            else {
+                panic!("{:?}", block.details);
+            };
+            if block.mode == Prediction::Skip {
+                assert_eq!(sample, None);
+            } else {
+                let sample = sample.unwrap();
+                assert_eq!(sample.intra_mode, None);
+                assert_eq!(sample.chroma_intra_mode, None);
+                assert_eq!(sample.chroma_dc, None);
+                assert_eq!(sample.luma, Some(AvcLuma::FourByFour { nonzero: 0 }));
+            }
             assert_eq!(
                 block.mode,
                 if x < 16 || y < 16 {

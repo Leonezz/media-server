@@ -168,21 +168,38 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
 
 The [canvas overlay](gpui/src/presenters/stage/video/blocks.rs) draws boundaries and
 luma QP separately from the image. Pixel probes and histograms always sample the
-preview. The reference graph shows candidate lists. The [block projection](app/src/projection/stage.rs) resolves motion vectors under the pointer through the active slice lists to frame IDs. Locking the pixel enables navigation. Dense QP views use a sampled texture cached with the displayed frame. Detailed views batch interior CU edges into one path. Probes always use the original block map. The slice link opens the original syntax and bytes. The decoder does
-not assign individual byte ranges to derived motion vectors.
+preview. The reference graph shows candidate lists. The [block projection](app/src/projection/stage.rs)
+resolves motion vectors under the pointer through the active slice lists to frame IDs.
+Lock a pixel to follow a reference or hover over the block readout for details. The
+slice link opens the original syntax and bytes. Derived values such as motion vectors
+have no individual byte ranges.
+
+Dense QP views use a sampled texture cached with the displayed frame. Detailed views
+batch interior CU edges into one path. Probes always use the original block map.
+Both adapters [clip the coded grid](decode/src/blocks.rs) to the visible picture.
+When zoomed in, a dashed box marks the queried 4×4 luma cell. Prediction and transform
+blocks can span several cells.
 
 - **AVC** stores QP and prediction per 16×16 macroblock, with motion per 4×4
-  location. CABAC can also report the coded block pattern and luma transform size.
+  location. For I4 and I8 the probe can show the derived prediction direction.
+  CABAC exposes the coded block pattern, 4×4 nonzero counts and 8×8 coefficient
+  presence. I16 reports AC counts per 4×4 and a single DC flag for the macroblock.
+  Chroma QP and AC counts are separate for Cb and Cr. Each chroma 4×4 covers 8×8
+  luma samples. CABAC also retains chroma DC flags and the intra chroma mode.
+  CAVLC leaves ambiguous intra modes and spatial counts unavailable when the decoder
+  cannot distinguish I16 from all-DC prediction or 8×8 interleaved scans from 4×4 blocks.
   Inspection covers single-slice progressive 8-bit 4:2:0 pictures, including CABAC
   I/P/B and CAVLC I/P. Unsupported inputs include sub-partitioned CABAC B blocks
   and CAVLC P slices with 8×8 transforms enabled. A missing reference, unsupported
   syntax or pixel mismatch leaves the OpenH264 preview available with a reason
   in the toolbar. A failed reference disables the map for the rest of that replay.
 - **HEVC** retains [CTU and CU geometry](decode/src/hevc/blocks.rs)
-  from the same decoder that produces the preview. The dashed 4×4 cell marks
-  where the probe samples the intra prediction mode and whether the containing
-  luma transform block has coded coefficients. PU and TU boundaries cannot be
-  recovered from this grid. Ambiguous PCM samples omit those two fields.
+  from the same decoder that produces the preview. A cell carries the intra mode,
+  luma coded-block flag, left and top deblocking strengths and local filter bypass.
+  Ambiguous PCM samples omit the mode and coded-block flag. The CTU stores deblocking
+  offsets and resolved sample adaptive offset (SAO) parameters for Y, Cb and Cr.
+  A boundary strength describes a filter input. It cannot establish that a pixel
+  changed or recover exact PU and TU boundaries.
 
 File opens, capture starts and exports use a workspace `TaskId` to match completions.
 For an export, the adapter pins the snapshot before opening the save dialog, so switching

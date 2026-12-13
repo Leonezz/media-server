@@ -1,6 +1,7 @@
 use analyzer_core::{AnalysisSession, ByteSource, FrameId, FrameKind, InputFormat};
 use analyzer_decode::{
-    BlockRect, DecodeState, HybridVideoDecoder, MotionVector, Prediction, VideoDecoder,
+    BlockRect, DecodeState, HevcDeblock, HevcFilters, HevcSao, HybridVideoDecoder, MotionVector,
+    Prediction, VideoDecoder,
 };
 use tokio_util::bytes::Bytes;
 
@@ -61,6 +62,8 @@ fn check_picture(
             assert_eq!(block.slice_index, (y / 32) as usize);
             assert_eq!(block.slice_qp_y, QP_BY_POC[usize::from(poc)]);
             assert_eq!(block.qp_y, block.slice_qp_y);
+            // The PPS disables deblocking and the SPS disables SAO.
+            assert_eq!(block.filters, HevcFilters::default());
             // x265 analysis-save reports every B CU as a 32×32 bi-predicted
             // skip. Zero displacement still selects both lists, even on RASLs.
             if matches!(poc, 1..=3 | 5..=7) {
@@ -113,6 +116,63 @@ fn check_picture(
             "POC {poc}, {channel}"
         );
     }
+}
+
+#[test]
+fn deblocking_strengths_and_sao_follow_the_coded_ctus() {
+    // libx265, one 64×64 YUV420 IDR. Y=100+2*(x%16), Cb=Cr=128.
+    // pools=none:frame-threads=1:info=0:ctu=32:qp=28:sao=1:deblock=1,-2
+    const FILTERED: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03,
+        0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x95, 0x98, 0x09, 0x00, 0x00,
+        0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0x56, 0x6b, 0x93, 0x2b, 0x9a,
+        0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x32, 0x10, 0x00, 0x00, 0x00,
+        0x01, 0x44, 0x01, 0xc1, 0x71, 0xa1, 0x85, 0x44, 0x80, 0x00, 0x00, 0x01, 0x28, 0x01, 0xaf,
+        0x78, 0x18, 0x52, 0x60, 0x1b, 0xee, 0x84, 0xc6, 0xbc, 0x04, 0x2d, 0x4c, 0xb6, 0x9c, 0x9f,
+        0xd2, 0xf3, 0x95, 0x76, 0xab, 0xd5, 0x7a, 0x08, 0x18, 0x86, 0xba, 0x9f, 0xac, 0x5d, 0x1f,
+        0x43, 0x92, 0x6e, 0xdd, 0x91, 0x10,
+    ];
+    let (session, ids) = stream(FILTERED);
+    let DecodeState::Ready(frame) = HybridVideoDecoder::new().decode_frame(&session, ids[0]) else {
+        panic!("missing IDR picture")
+    };
+    let map = frame.hevc_blocks().unwrap();
+    // FFmpeg trace_headers reports PPS beta/2 = -2 and tc/2 = 1. Each
+    // internal CTU edge has an intra neighbour, the picture edges have none.
+    for (x, y, left_bs, top_bs) in [(0, 0, 0, 0), (32, 0, 2, 0), (0, 32, 0, 2), (32, 32, 2, 2)] {
+        let filters = map.at(x, y).unwrap().filters;
+        let probe = frame.blocks.as_ref().unwrap().at(x, y).unwrap();
+        assert_eq!(probe.cell, map.at(x, y).unwrap().cell);
+        assert!(matches!(
+            probe.details, analyzer_decode::BlockDetails::Hevc { filters: actual, .. } if actual == filters
+        ));
+        assert!(!filters.bypass);
+        assert_eq!(
+            filters.deblock,
+            Some(HevcDeblock {
+                left_bs,
+                top_bs,
+                beta_offset_div2: -2,
+                tc_offset_div2: 1,
+            })
+        );
+        let luma = if (x, y) == (32, 32) {
+            HevcSao::Band {
+                start: 10,
+                offsets: [0, 0, -1, 1],
+            }
+        } else {
+            HevcSao::Band {
+                start: 12,
+                offsets: [0, 1, 0, 1],
+            }
+        };
+        assert_eq!(filters.sao, [luma, HevcSao::Off, HevcSao::Off]);
+    }
+    // FFmpeg's reconstructed luma on the two sides of the SAO change.
+    assert_eq!(frame.y_plane[32], 103);
+    assert_eq!(frame.y_plane[32 * 64 + 32], 102);
 }
 
 #[test]

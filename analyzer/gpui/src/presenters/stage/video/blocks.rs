@@ -55,7 +55,7 @@ pub(super) fn buttons(services: &AppServices, selected: BlockOverlay) -> impl In
         .child(button(
             BlockOverlay::Grid,
             "Blocks",
-            "Show coding blocks and motion at the probe",
+            "Inspect coding blocks, prediction and filters · Lock a pixel and hover over the readout for details",
         ))
         .child(button(
             BlockOverlay::Qp,
@@ -302,12 +302,10 @@ pub(super) fn paint(
             ));
             // The dashed box marks the queried 4×4 cell. Its edges can
             // lie inside a prediction or transform unit.
-            if let BlockDetails::Hevc { cell, .. } = block.details {
-                let quad = image.block_bounds(cell);
-                let threshold = px(14. / window.scale_factor());
-                if quad.size.width >= threshold && quad.size.height >= threshold {
-                    window.paint_quad(outline(quad, colors::text_primary(), BorderStyle::Dashed));
-                }
+            let quad = image.block_bounds(block.cell);
+            let threshold = px(14. / window.scale_factor());
+            if quad.size.width >= threshold && quad.size.height >= threshold {
+                window.paint_quad(outline(quad, colors::text_primary(), BorderStyle::Dashed));
             }
             for (list, mv) in block.motion.iter().enumerate() {
                 if let Some(mv) = mv {
@@ -452,7 +450,7 @@ pub(super) fn readout(
         row = row.child(
             div()
                 .text_color(colors::text_muted())
-                .child("Click to lock"),
+                .child("Click to lock · Hover over the readout for details"),
         );
     }
     Some(row.into_any_element())
@@ -517,26 +515,24 @@ mod tests {
             BlockDetails::Avc {
                 cabac: true,
                 cbp: None,
-                transform_8x8: None
+                transform_8x8: None,
+                sample: None,
             }
         ));
         assert!(dense(
             area,
             BlockDetails::Hevc {
                 tile_id: 0,
-                cell: BlockRect {
-                    width: 4,
-                    height: 4,
-                    ..area
-                },
                 intra_mode: None,
                 luma_cbf: None,
+                filters: Default::default(),
             }
         ));
         let avc = BlockDetails::Avc {
             cabac: true,
             cbp: None,
             transform_8x8: None,
+            sample: None,
         };
         assert_eq!(overview_size(3840, 2160, avc), (240, 135));
         assert_eq!(overview_size(16384, 8192, avc), (631, 316));

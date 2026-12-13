@@ -1,4 +1,6 @@
-use analyzer_core::model::{BlockDetails, Prediction, VideoBlock};
+use analyzer_core::model::{
+    AvcLuma, AvcSample, BlockDetails, HevcFilters, HevcSao, Prediction, VideoBlock,
+};
 use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, FrameKind, HttpPartKind, HttpRecord, InspectTarget,
     LineageStack, PictureReferences, SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId,
@@ -582,10 +584,115 @@ pub fn project_video_block(
     })
 }
 
+fn avc_direction(mode: u8) -> Option<&'static str> {
+    [
+        "Vertical",
+        "Horizontal",
+        "DC",
+        "Diagonal down-left",
+        "Diagonal down-right",
+        "Vertical right",
+        "Horizontal down",
+        "Vertical left",
+        "Horizontal up",
+    ]
+    .get(usize::from(mode))
+    .copied()
+}
+
+fn describe_avc_sample(sample: AvcSample, label: &mut String, tooltip: &mut String) {
+    let coded = |flag| if flag { "coded" } else { "uncoded" };
+    match sample.luma {
+        Some(AvcLuma::Uncoded) => label.push_str(" · No Y coeffs"),
+        Some(AvcLuma::FourByFour { nonzero }) => {
+            label.push_str(&format!(" · Y nonzero {nonzero}"));
+            tooltip.push_str(&format!("\nY 4×4 · {nonzero} nonzero coefficients"));
+        }
+        Some(AvcLuma::EightByEight { coded: present }) => {
+            label.push_str(if present {
+                " · Y coeffs"
+            } else {
+                " · No Y coeffs"
+            });
+            tooltip.push_str(&format!("\nY 8×8 · {} · Count unavailable", coded(present)));
+        }
+        Some(AvcLuma::Intra16x16 {
+            ac_nonzero,
+            dc_coded,
+        }) => {
+            label.push_str(&format!(" · Y AC {ac_nonzero} · MB DC {}", coded(dc_coded)));
+            tooltip.push_str(&format!(
+                "\nIntra 16×16 · Y DC group {}\nY 4×4 · {ac_nonzero} nonzero AC coefficients",
+                coded(dc_coded)
+            ));
+        }
+        None => tooltip.push_str("\nY coefficient count unavailable"),
+    }
+    if let Some(mode) = sample.chroma_intra_mode
+        && let Some(name) = ["DC", "Horizontal", "Vertical", "Plane"].get(usize::from(mode))
+    {
+        tooltip.push_str(&format!("\nChroma prediction · {name} ({mode})"));
+    }
+    for (i, plane) in ["Cb", "Cr"].iter().enumerate() {
+        tooltip.push_str(&format!(
+            "\n{plane} · QP {} · 4×4 nonzero AC {}",
+            sample.chroma_qp[i], sample.chroma_ac[i],
+        ));
+        if let Some(dc) = sample.chroma_dc {
+            tooltip.push_str(&format!(" · MB DC {}", coded(dc[i])));
+        }
+    }
+}
+
+fn describe_hevc_filters(filters: HevcFilters, label: &mut String, tooltip: &mut String) {
+    if filters.bypass {
+        label.push_str(" · Filters bypassed");
+        tooltip.push_str("\nThis sample bypasses the CTU filters.");
+    }
+    if let Some(d) = filters.deblock {
+        if !filters.bypass {
+            label.push_str(&format!(" · bS left {} top {}", d.left_bs, d.top_bs));
+        }
+        tooltip.push_str(&format!(
+            "\nDeblocking strength · Left {} · Top {}\nβ offset ÷ 2 {:+} · tC offset ÷ 2 {:+}",
+            d.left_bs, d.top_bs, d.beta_offset_div2, d.tc_offset_div2
+        ));
+    } else {
+        tooltip.push_str("\nDeblocking off");
+    }
+    if filters.sao == [HevcSao::Off; 3] {
+        tooltip.push_str("\nCTU SAO off");
+        return;
+    }
+    if !filters.bypass {
+        label.push_str(" · SAO");
+    }
+    tooltip.push_str("\nCTU sample adaptive offsets");
+    for (plane, sao) in ["Y", "Cb", "Cr"].into_iter().zip(filters.sao) {
+        tooltip.push_str(&format!("\n{plane} · "));
+        match sao {
+            HevcSao::Off => tooltip.push_str("Off"),
+            HevcSao::Band { start, offsets } => {
+                tooltip.push_str(&format!("Start band {start} · {offsets:?}"));
+            }
+            HevcSao::Edge { class, offsets } => {
+                let direction = match class {
+                    0 => "horizontal",
+                    1 => "vertical",
+                    2 => "top-left to bottom-right",
+                    3 => "top-right to bottom-left",
+                    _ => "unknown",
+                };
+                tooltip.push_str(&format!("Edge class {class} ({direction}) · {offsets:?}"));
+            }
+        }
+    }
+}
+
 fn describe(block: VideoBlock) -> (String, String) {
     let origin = format!(
-        "Origin ({}, {}) · Slice QP {}",
-        block.unit.x, block.unit.y, block.slice_qp_y
+        "Origin ({}, {}) · Slice QP {}\n4×4 sample at ({}, {})",
+        block.unit.x, block.unit.y, block.slice_qp_y, block.cell.x, block.cell.y
     );
     let size = block.unit_size;
     let mode = match block.mode {
@@ -600,11 +707,18 @@ fn describe(block: VideoBlock) -> (String, String) {
             transform_8x8,
             cbp,
             cabac,
+            sample,
         } => {
             let entropy = if cabac { "CABAC" } else { "CAVLC" };
             let mut label = format!("MB #{} · {size}×{size} · {mode}", block.address);
             let mut tooltip = format!("{entropy} · {origin}");
             if block.mode != Prediction::Pcm {
+                if let Some(mode) = sample.and_then(|s| s.intra_mode)
+                    && let Some(name) = avc_direction(mode)
+                {
+                    label.push_str(&format!(" {name}"));
+                    tooltip.push_str(&format!("\nY prediction · {name} ({mode})"));
+                }
                 label.push_str(&format!(" · QP {}", block.qp_y));
                 if let Some(pattern) = cbp {
                     label.push_str(&format!(" · CBP {pattern:#04x}"));
@@ -618,14 +732,17 @@ fn describe(block: VideoBlock) -> (String, String) {
                         tooltip.push_str("\nY indicates the luma transform size.");
                     }
                 }
+                if let Some(sample) = sample {
+                    describe_avc_sample(sample, &mut label, &mut tooltip);
+                }
             }
             (label, tooltip)
         }
         BlockDetails::Hevc {
             tile_id,
-            cell,
             intra_mode,
             luma_cbf,
+            filters,
         } => {
             let mut label = format!("CTU #{} · CU {size}×{size} · {mode}", block.address);
             match intra_mode {
@@ -635,10 +752,7 @@ fn describe(block: VideoBlock) -> (String, String) {
                 _ => {}
             }
             let grid_size = block.grid_size;
-            let mut tooltip = format!(
-                "Tile {tile_id} · CTU {grid_size}×{grid_size} · {origin}\n4×4 sample at ({}, {})",
-                cell.x, cell.y
-            );
+            let mut tooltip = format!("Tile {tile_id} · CTU {grid_size}×{grid_size} · {origin}");
             if block.mode != Prediction::Pcm {
                 label.push_str(&format!(" · QP {}", block.qp_y));
             }
@@ -654,6 +768,7 @@ fn describe(block: VideoBlock) -> (String, String) {
                     "\nThe luma transform block at this sample has no coded coefficients."
                 });
             }
+            describe_hevc_filters(filters, &mut label, &mut tooltip);
             (label, tooltip)
         }
     }
@@ -915,6 +1030,12 @@ mod block_tests {
             grid_size: 16,
             unit,
             unit_size: 16,
+            cell: BlockRect {
+                x: 8,
+                y: 16,
+                width: 4,
+                height: 4,
+            },
             mode: Prediction::Intra,
             slice_index: 0,
             qp_y: 21,
@@ -931,6 +1052,7 @@ mod block_tests {
                 cabac: cbp.is_some(),
                 transform_8x8,
                 cbp,
+                sample: None,
             })
         };
         let (label, tooltip) = describe(mb(Some(0x23), Some(true)));
@@ -948,23 +1070,107 @@ mod block_tests {
     }
 
     #[test]
+    fn avc_probe_keeps_direction_counts_and_dc_scope_distinct() {
+        let probe = |intra_mode, luma: Option<AvcLuma>| {
+            let cabac = luma.is_some();
+            sample(BlockDetails::Avc {
+                cabac,
+                cbp: cabac.then_some(0x2f),
+                transform_8x8: luma.map(|v| matches!(v, AvcLuma::EightByEight { .. })),
+                sample: Some(AvcSample {
+                    intra_mode,
+                    luma,
+                    chroma_intra_mode: cabac.then_some(2),
+                    chroma_qp: [19, 20],
+                    chroma_ac: [2, 0],
+                    chroma_dc: cabac.then_some([false, true]),
+                }),
+            })
+        };
+        let (label, tooltip) = describe(probe(Some(2), Some(AvcLuma::FourByFour { nonzero: 3 })));
+        assert!(label.contains("Intra DC"));
+        assert!(label.contains("Y nonzero 3"));
+        assert!(tooltip.contains("4×4 sample at (8, 16)"));
+        assert!(tooltip.contains("Chroma prediction · Vertical (2)"));
+        assert!(tooltip.contains("Cb · QP 19 · 4×4 nonzero AC 2 · MB DC uncoded"));
+        assert!(tooltip.contains("Cr · QP 20 · 4×4 nonzero AC 0 · MB DC coded"));
+        let (label, tooltip) =
+            describe(probe(Some(8), Some(AvcLuma::EightByEight { coded: true })));
+        assert!(label.contains("Intra Horizontal up"));
+        assert!(label.ends_with("Y 8×8 · Y coeffs"));
+        assert!(tooltip.contains("Y 8×8 · coded · Count unavailable"));
+        let (label, _) = describe(probe(
+            None,
+            Some(AvcLuma::Intra16x16 {
+                ac_nonzero: 0,
+                dc_coded: true,
+            }),
+        ));
+        assert!(label.contains("Y AC 0 · MB DC coded"));
+        assert!(!label.contains("Intra DC"));
+        let (label, tooltip) = describe(probe(None, None));
+        assert!(!label.contains("coeffs"));
+        assert!(!tooltip.contains("MB DC"));
+        assert!(!tooltip.contains("prediction"));
+    }
+
+    #[test]
+    fn hevc_probe_separates_local_bypass_from_ctu_filter_parameters() {
+        let probe = |bypass| {
+            sample(BlockDetails::Hevc {
+                tile_id: 2,
+                intra_mode: None,
+                luma_cbf: None,
+                filters: HevcFilters {
+                    bypass,
+                    deblock: Some(analyzer_core::model::HevcDeblock {
+                        left_bs: 1,
+                        top_bs: 2,
+                        beta_offset_div2: -2,
+                        tc_offset_div2: 1,
+                    }),
+                    sao: [
+                        HevcSao::Band {
+                            start: 12,
+                            offsets: [2, 0, -1, 1],
+                        },
+                        HevcSao::Edge {
+                            class: 3,
+                            offsets: [3, 0, -2, -4],
+                        },
+                        HevcSao::Off,
+                    ],
+                },
+            })
+        };
+        let (label, tooltip) = describe(probe(false));
+        assert!(label.ends_with("bS left 1 top 2 · SAO"));
+        assert!(tooltip.contains("Left 1 · Top 2"));
+        assert!(tooltip.contains("β offset ÷ 2 -2 · tC offset ÷ 2 +1"));
+        assert!(tooltip.contains("Y · Start band 12 · [2, 0, -1, 1]"));
+        assert!(tooltip.contains("Cb · Edge class 3 (top-right to bottom-left) · [3, 0, -2, -4]"));
+        assert!(tooltip.ends_with("Cr · Off"));
+        let (label, tooltip) = describe(probe(true));
+        assert!(label.ends_with("Filters bypassed"));
+        assert!(!label.contains("SAO"));
+        assert!(tooltip.contains("bypasses the CTU filters"));
+        assert!(tooltip.contains("Y · Start band 12"));
+    }
+
+    #[test]
     fn hevc_probe_distinguishes_unknown_state_from_planar_and_zero_coefficients() {
         let cu = |intra_mode, luma_cbf| {
             sample(BlockDetails::Hevc {
                 tile_id: 2,
-                cell: BlockRect {
-                    x: 8,
-                    y: 16,
-                    width: 4,
-                    height: 4,
-                },
                 intra_mode,
                 luma_cbf,
+                filters: HevcFilters::default(),
             })
         };
         let (label, tooltip) = describe(cu(Some(0), Some(false)));
         assert!(label.contains("Intra Planar · QP 21 · No Y coeffs"));
         assert!(tooltip.contains("4×4 sample at (8, 16)"));
+        assert!(tooltip.contains("Deblocking off\nCTU SAO off"));
         assert!(
             describe(cu(Some(1), Some(true)))
                 .0
@@ -980,6 +1186,7 @@ mod block_tests {
             cabac: true,
             transform_8x8: None,
             cbp: None,
+            sample: None,
         });
         let mv = MotionVector {
             dx: 3,

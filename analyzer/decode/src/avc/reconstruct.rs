@@ -263,10 +263,7 @@ impl Reconstructor {
                     .map(|&i| self.dpb.get(i).map(|pic| pic.poc))
                     .collect::<Vec<_>>()
             });
-            Some(
-                AvcBlockMap::capture(&state, crop, &sh, pps.entropy_coding_mode_flag, pocs)
-                    .map_err(Invalid)?,
-            )
+            Some(AvcBlockMap::capture(&mut state, crop, &sh, &pps, pocs).map_err(Invalid)?)
         } else {
             None
         };
