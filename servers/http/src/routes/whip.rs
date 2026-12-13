@@ -199,6 +199,7 @@ pub(crate) fn map_signaling_error(err: WebRtcSignalingError) -> (StatusCode, Str
         WebRtcSignalingError::Conflict(msg) => (StatusCode::CONFLICT, msg),
         WebRtcSignalingError::PreconditionFailed(msg) => (StatusCode::PRECONDITION_FAILED, msg),
         WebRtcSignalingError::PreconditionRequired(msg) => (StatusCode::PRECONDITION_REQUIRED, msg),
+        WebRtcSignalingError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
         WebRtcSignalingError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
     }
 }

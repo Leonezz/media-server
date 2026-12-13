@@ -115,7 +115,7 @@ impl StreamCenter {
         let permit = self
             .streams
             .get(&key.stream_id)
-            .ok_or(StreamCenterError::Closed)
+            .ok_or_else(|| StreamCenterError::StreamNotFound(key.stream_id.clone()))
             .and_then(|stream| {
                 if stream.publication_id != key.id {
                     return Err(StreamCenterError::PublicationChanged);

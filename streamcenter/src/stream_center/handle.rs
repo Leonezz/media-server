@@ -19,6 +19,7 @@ pub enum StreamCenterEvent {
     },
     Unpublish {
         key: PublicationKey,
+        writer: mpsc::Sender<crate::gop::MediaFrame>,
         result_sender: Reply<()>,
     },
     Subscribe {

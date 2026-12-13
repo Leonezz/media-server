@@ -80,7 +80,10 @@ async fn test_reverse_control_channel_and_throttling() {
 
     pub_res.close().await.unwrap();
     assert!(hub.get_node(Some("stream"), "live/test", false).is_none());
-    assert!(hub.get_node(Some("stream"), "live/test", true).is_some());
+    assert!(matches!(
+        hub.get_node(Some("stream"), "live/test", true).unwrap().lifecycle,
+        observability::NodeLifecycle::Closed { reason, .. } if reason == "unpublished"
+    ));
     handle.abort();
 }
 
@@ -560,6 +563,7 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
     let (ack, mut done) = oneshot::channel();
     center.process_event(StreamCenterEvent::Unpublish {
         key: key.clone(),
+        writer: a.frames.clone(),
         result_sender: ack,
     });
     assert!(matches!(
@@ -584,6 +588,7 @@ async fn stale_shutdown_cannot_close_a_reused_name() {
         let (ack, done) = oneshot::channel();
         center.process_event(StreamCenterEvent::Unpublish {
             key: key.clone(),
+            writer: mpsc::channel(1).0,
             result_sender: ack,
         });
         done.await.unwrap().unwrap();
@@ -615,6 +620,11 @@ async fn publication_cancellation_before_delivery_and_after_reply_releases_the_n
     let mut close = Box::pin(publisher.close());
     assert!(futures::poll!(&mut close).is_pending());
     let event = center.event_receiver.try_recv().unwrap();
+    // A queued close holds the sole writer until the registry marks it closing.
+    assert!(!center.streams[&id].clean_exit.load(Ordering::Acquire));
+    assert!(
+        matches!(&event, StreamCenterEvent::Unpublish { writer, .. } if writer.strong_count() == 1)
+    );
     center.process_event(event);
     drop(close);
     let joined = center.sources.join_next_with_id().await.unwrap();
@@ -643,11 +653,47 @@ async fn aborted_source_reports_a_single_error_before_eof_and_releases_the_name(
     assert!(sub.recv().await.unwrap().is_none());
     assert!(sub.try_recv().unwrap().is_none());
     let b = local_publish(&mut center, &id);
-    drop(publisher);
+    let mut close = Box::pin(publisher.close());
+    assert!(futures::poll!(&mut close).is_pending());
+    let event = center.event_receiver.try_recv().unwrap();
+    center.process_event(event);
+    assert!(matches!(close.await, Err(StreamCenterError::SourceFailed)));
     drop(sub);
     assert!(center.event_receiver.is_empty());
     assert_eq!(center.streams[&id].publication_id, b.id());
     center.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_whep_controls_distinguish_a_missing_source_from_a_replacement() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    let id = source_id("late-control");
+    let publish = || handle.publish(PublishRequest::new(PublishProtocol::WebRTC, id.clone()));
+    let publisher = publish().await.unwrap();
+    let sub = handle
+        .subscribe(SubscribeRequest::new(PlayProtocol::WebRTC, id.clone()))
+        .await
+        .unwrap();
+    publisher.close().await.unwrap();
+    assert!(
+        matches!(sub.select_layer(None).await, Err(StreamCenterError::StreamNotFound(name)) if name == id)
+    );
+    assert!(
+        matches!(sub.begin_validate(true, false).unwrap().await, Err(StreamCenterError::StreamNotFound(name)) if name == id)
+    );
+    let next = publish().await.unwrap();
+    assert!(matches!(
+        sub.select_layer(None).await,
+        Err(StreamCenterError::PublicationChanged)
+    ));
+    assert!(matches!(
+        sub.begin_validate(true, false).unwrap().await,
+        Err(StreamCenterError::PublicationChanged)
+    ));
+    next.close().await.unwrap();
+    task.abort();
 }
 
 #[tokio::test]
@@ -690,6 +736,7 @@ async fn subscription_close_waits_for_release_when_publication_is_closing() {
         let (tx, ack) = oneshot::channel();
         let stop = StreamCenterEvent::Unpublish {
             key: publisher.key().clone(),
+            writer: publisher.frames.clone(),
             result_sender: tx,
         };
         let mut close = Box::pin(sub.close());
