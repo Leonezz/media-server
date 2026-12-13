@@ -146,7 +146,7 @@ impl InspectView {
             let (coding, value, meaning) = if local.len() == packet.byte_range.len() {
                 payload
                     .configs
-                    .record(local.start, session.flv_configs.at(packet.byte_range.start));
+                    .record(local.start, session.flv_config_at(packet.byte_range.start));
                 // Common tag types need no per-packet heap allocation.
                 let protocol = match packet.protocol.as_str() {
                     "FLV-Audio" => Cow::Borrowed("FLV-Audio"),

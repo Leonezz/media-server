@@ -52,7 +52,13 @@ impl Default for FlvConfig {
 /// Sparse changes in byte order. Lazy inspection must use the configuration
 /// in effect at this tag, even after more sequence headers have arrived.
 #[derive(Debug, Clone, Default)]
-pub struct FlvConfigs(crate::SnapshotVec<(usize, FlvConfig)>);
+pub(crate) struct FlvConfigs(crate::SnapshotVec<(usize, FlvConfig)>);
+
+impl crate::AnalysisSession {
+    pub(crate) fn flv_config_at(&self, offset: usize) -> FlvConfig {
+        self.container_configs.flv.at(offset)
+    }
+}
 
 impl FlvConfigs {
     fn current(&self) -> FlvConfig {
@@ -355,7 +361,7 @@ fn process_decoded_flv_tag(
         script_track_idx,
         current_gop_index,
     } = indexer;
-    let mut config = draft.flv_configs.current();
+    let mut config = draft.container_configs.flv.current();
     let frame_id = FrameId(draft.frames.len() as u32);
     let packet_id = PacketId(draft.packets.len() as u32);
     let dts_ms = i64::from(tag.tag_header.timestamp);
@@ -399,7 +405,7 @@ fn process_decoded_flv_tag(
                         CodecKind::H264 => {
                             if let Ok(avcc) = codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord::decode_exact(body.clone()) {
                                 config.avcc_len_size = avcc.length_size_minus_one.saturating_add(1).clamp(1, 4);
-                                draft.flv_configs.record(tag_range.start, config);
+                                draft.container_configs.flv.record(tag_range.start, config);
                                 if let Some(sps) = avcc.sequence_parameter_sets.first() {
                                     let track = &mut draft.tracks[track_id.0 as usize];
                                     track.width = Some(sps.parameter_set.get_video_width() as u32);
@@ -435,7 +441,7 @@ fn process_decoded_flv_tag(
                                 )
                             {
                                 config.hvcc_len_size = hvcc.length_size.byte_len().clamp(1, 4);
-                                draft.flv_configs.record(tag_range.start, config);
+                                draft.container_configs.flv.record(tag_range.start, config);
                                 draft.tracks[track_id.0 as usize].decoder_config =
                                     Some(body.clone());
                             } else {
@@ -599,7 +605,7 @@ fn process_decoded_flv_tag(
                 // Codec changes delimit independent configuration histories.
                 *slot = None;
                 config.opus_multistream = false;
-                draft.flv_configs.record(tag_range.start, config);
+                draft.container_configs.flv.record(tag_range.start, config);
             }
             let track_id = ensure_track(
                 &mut draft.tracks,
@@ -665,7 +671,7 @@ fn process_decoded_flv_tag(
                         Ok(head) => {
                             config.opus_multistream =
                                 !matches!(head.channel_mapping, OpusChannelMapping::Family0);
-                            draft.flv_configs.record(tag_range.start, config);
+                            draft.container_configs.flv.record(tag_range.start, config);
                             track.channels = Some(u16::from(head.output_channel_count.get()));
                             track.decoder_config = Some(body.clone());
                         }

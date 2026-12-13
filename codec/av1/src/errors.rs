@@ -40,6 +40,8 @@ pub enum Av1CodecError {
         context: &'static str,
         reason: String,
     },
+    #[error(transparent)]
+    InvalidConfigObus(WireCodecError),
     #[error("invalid av1C marker bit (expected 1, got {0})")]
     InvalidAv1cMarker(u8),
     #[error("unsupported av1C version {0} (expected 1)")]

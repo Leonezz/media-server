@@ -1,6 +1,6 @@
 use codec_av1::{
     obu::{Av1Obu, Av1ObuType},
-    seq::{Av1SequenceHeader, is_av1_frame_obu_keyframe},
+    seq::Av1SequenceState,
 };
 use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode};
@@ -101,7 +101,7 @@ pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
 
         let obu_type = obu.header.obu_type;
         let is_config = obu_type == Av1ObuType::SequenceHeader;
-        let is_key = av1.is_keyframe(&obu);
+        let is_key = av1.sequence.is_keyframe(&obu);
         if is_key {
             gop_index = gop_index.saturating_add(1);
         }
@@ -166,27 +166,13 @@ pub fn ingest_av1_obu(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     Ok(draft)
 }
 
-/// Sequence state needed to interpret the first bits of a frame OBU.
+/// Maps codec-owned AV1 sequence state to source offsets and frame IDs.
 #[derive(Default)]
 pub struct Av1Index {
-    reduced_still_picture_header: bool,
+    sequence: Av1SequenceState,
 }
 
 impl Av1Index {
-    fn is_keyframe(&mut self, obu: &Av1Obu) -> bool {
-        match obu.header.obu_type {
-            Av1ObuType::SequenceHeader => {
-                self.reduced_still_picture_header =
-                    Av1SequenceHeader::from_obu(obu).is_ok_and(|s| s.reduced_still_picture_header);
-                false
-            }
-            Av1ObuType::Frame | Av1ObuType::FrameHeader => {
-                is_av1_frame_obu_keyframe(&obu.payload, self.reduced_still_picture_header)
-            }
-            _ => false,
-        }
-    }
-
     /// Index low-overhead OBUs at absolute source offsets.
     /// Returns (contains a key frame, encountered a malformed OBU).
     pub fn collect_payload(
@@ -206,7 +192,7 @@ impl Av1Index {
                 return (is_key, true);
             };
             let end = offset + (remaining - reader.remaining());
-            is_key |= self.is_keyframe(&obu);
+            is_key |= self.sequence.is_keyframe(&obu);
             index_obu(&obu, offset..end, frame_id, sub_units, out_ids);
             offset = end;
         }

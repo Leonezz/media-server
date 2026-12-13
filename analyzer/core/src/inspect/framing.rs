@@ -1,9 +1,9 @@
 //! Inspect the container in packet coordinates, then offset the codec trace once.
-use codec_av1::obu::Av1Obu;
+use codec_av1::obu::Av1ObuStream;
 use codec_h264::nalu::NalUnit;
 use codec_hevc::nalu::HevcNalUnit;
 use codec_vp8::frame::Vp8Frame;
-use codec_vp9::{header::Vp9FrameHeader, superframe::Vp9Superframe};
+use codec_vp9::superframe::Vp9Superframe;
 use tokio_util::bytes::Bytes;
 use wire_codec::{
     ByteCursor, StructSchema, SyntaxTree, WireCodecError, WireCodecResult, WireInspect, WireSchema,
@@ -53,53 +53,15 @@ pub(super) fn inspect(
         },
     };
     let (subtree, codec_error) = match codec {
-        Some(CodecKind::H264) => codec_tree::<NalUnit>(body),
-        Some(CodecKind::Hevc) => codec_tree::<HevcNalUnit>(body),
-        Some(CodecKind::Vp8) => codec_tree::<Vp8Frame>(body),
-        Some(CodecKind::Vp9) => inspect_vp9(body),
-        Some(CodecKind::Av1) => codec_tree::<ObuStream>(body),
+        Some(CodecKind::H264) => super::trace(NalUnit::inspect_bytes(body)),
+        Some(CodecKind::Hevc) => super::trace(HevcNalUnit::inspect_bytes(body)),
+        Some(CodecKind::Vp8) => super::trace(Vp8Frame::inspect_bytes(body)),
+        Some(CodecKind::Vp9) => super::trace(Vp9Superframe::inspect_sample(body)),
+        Some(CodecKind::Av1) => super::trace(Av1ObuStream::inspect_bytes(body)),
         _ => return (raw, tree, error),
     };
     tree.mount_subtree(payload.id, offset, subtree);
     (raw, tree, error.or(codec_error))
-}
-
-fn codec_tree<T: WireInspect>(body: Bytes) -> (SyntaxTree, Option<String>) {
-    let report = T::inspect_bytes(body);
-    (report.tree, report.parsed.err().map(|e| e.to_string()))
-}
-
-pub(super) fn inspect_vp9(body: Bytes) -> (SyntaxTree, Option<String>) {
-    let len = body.len();
-    let report = Vp9Superframe::inspect_bytes(body);
-    let mut tree = report.tree;
-    let frames = match report.parsed {
-        Ok(sample) => sample.frames,
-        Err(err) => return (tree, Some(err.to_string())),
-    };
-    // The splitter returns the entire sample for an ordinary frame. A real
-    // index can also describe just one frame, but then excludes the index bytes.
-    if let [frame] = frames.as_slice()
-        && frame.len() == len
-    {
-        return codec_tree::<Vp9FrameHeader>(frame.clone());
-    }
-    let mut error = None;
-    for (index, frame) in frames.into_iter().enumerate() {
-        let Some(parent) = tree
-            .nodes
-            .iter()
-            .find(|n| n.name() == "frames" && n.index == Some(index as u32))
-        else {
-            continue;
-        };
-        let (header, err) = codec_tree::<Vp9FrameHeader>(frame);
-        tree.mount_subtree(parent.id, parent.span.start.byte, header);
-        if let Some(err) = err {
-            error.get_or_insert_with(|| format!("VP9 frame[{index}]: {err}"));
-        }
-    }
-    (tree, error)
 }
 
 #[derive(WireSchema)]
@@ -121,40 +83,6 @@ impl WireInspect for AnnexB {
             c.bytes(Self::F.start_code, len)?;
         }
         c.bytes(Self::F.payload, c.remaining().max(1))?;
-        Ok(Self)
-    }
-}
-
-#[derive(WireSchema)]
-#[wire(name = "av1_obu_stream")]
-#[wire_scope(obu)]
-#[wire_transient(unparsed)]
-pub(super) struct ObuStream;
-
-impl WireInspect for ObuStream {
-    type Error = WireCodecError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_wire<C: ByteCursor>(c: &mut C) -> WireCodecResult<Self> {
-        // Bound the trace independently of the frame size for streams made up
-        // of thousands of empty or padding OBUs.
-        for index in 0..16_384 {
-            if !c.has_remaining() {
-                return Ok(Self);
-            }
-            if let Err(err) = c.scope_indexed(Self::F.obu, index, Av1Obu::decode_wire) {
-                if c.has_remaining() {
-                    c.remaining_bytes(Self::F.unparsed);
-                }
-                return Err(WireCodecError::Malformed(err.to_string()));
-            }
-        }
-        if c.has_remaining() {
-            c.remaining_bytes(Self::F.unparsed);
-            return Err(WireCodecError::InvalidData(
-                "AV1 OBU inspection limit exceeded",
-            ));
-        }
         Ok(Self)
     }
 }
@@ -382,28 +310,6 @@ mod tests {
         assert_eq!(span(&frame, "superframe_index"), 14..18);
         assert_eq!(span(&frame, "superframe_index.frame_size[1]"), 16..17);
         assert_eq!(span(&frame, "superframe_index.superframe_footer"), 17..18);
-    }
-
-    #[test]
-    fn vp9_only_wraps_indexed_samples_and_keeps_valid_siblings_after_a_bad_header() {
-        let (plain, err) = inspect_vp9(Bytes::from_static(&[0x88]));
-        assert!(err.is_none());
-        assert_eq!(plain.root().unwrap().name(), "vp9_uncompressed_header");
-        let (single, err) = inspect_vp9(Bytes::from_static(&[0x88, 0xc0, 1, 0xc0]));
-        assert!(err.is_none());
-        assert!(single.find_by_path("superframe_index").is_some());
-        let (broken, err) = inspect_vp9(Bytes::from_static(&[0, 0x8b, 0xc1, 1, 1, 0xc1]));
-        assert!(err.is_some());
-        assert_eq!(
-            broken
-                .find_by_path("frame_to_show_map_idx")
-                .unwrap()
-                .span
-                .start
-                .byte,
-            1
-        );
-        assert!(broken.find_by_path("superframe_index").is_some());
     }
 
     #[test]

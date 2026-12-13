@@ -5,7 +5,11 @@ use std::fmt::Write;
 
 use codec_aac::adts::AdtsFrame;
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
-use codec_av1::{av1c::Av1CodecConfigurationRecord, obu::Av1Obu, seq::Av1SequenceHeader};
+use codec_av1::{
+    av1c::Av1CodecConfigurationRecord,
+    obu::{Av1Obu, Av1ObuStream},
+    seq::Av1SequenceHeader,
+};
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
     avcc::AvccNaluStream,
@@ -19,6 +23,7 @@ use codec_hevc::{
 };
 use codec_opus::{head::OpusHead, packet::OpusPacket};
 use codec_vp8::frame::Vp8Frame;
+use codec_vp9::superframe::Vp9Superframe;
 use dash_formats::mpd::Mpd;
 use flv_formats::{
     header::FLVHeader,
@@ -112,7 +117,7 @@ fn inspect_target_bytes(
         InspectTarget::FlvTag => {
             let context = match &backing {
                 ByteBacking::StreamSlice { layer_range, .. } => {
-                    session.flv_configs.at(layer_range.start)
+                    session.flv_config_at(layer_range.start)
                 }
                 _ => FlvConfig::default(),
             };
@@ -159,18 +164,17 @@ fn inspect_target_bytes(
             &slice,
             HevcDecoderConfigurationRecord::inspect_bytes(slice.clone()),
         ),
-        InspectTarget::Av1Config => {
-            let (tree, error) = inspect_av1_config(slice.clone());
-            (slice, tree, error)
-        }
+        InspectTarget::Av1Config => from_report(
+            &slice,
+            Av1CodecConfigurationRecord::inspect_bytes(slice.clone()),
+        ),
         InspectTarget::Av1Obu => from_report(&slice, Av1Obu::inspect_bytes(slice.clone())),
         InspectTarget::Av1SequenceHeader => {
             from_report(&slice, Av1SequenceHeader::inspect_bytes(slice.clone()))
         }
         InspectTarget::Vp8Frame => from_report(&slice, Vp8Frame::inspect_bytes(slice.clone())),
         InspectTarget::Vp9FrameHeader => {
-            let (tree, error) = framing::inspect_vp9(slice.clone());
-            (slice, tree, error)
+            from_report(&slice, Vp9Superframe::inspect_sample(slice.clone()))
         }
         InspectTarget::AacAudioSpecificConfig => {
             from_report(&slice, AudioSpecificConfig::inspect_bytes(slice.clone()))
@@ -269,20 +273,6 @@ fn trace<T, E: std::fmt::Display>(report: InspectReport<T, E>) -> (SyntaxTree, O
     (report.tree, report.parsed.err().map(|e| e.to_string()))
 }
 
-fn inspect_av1_config(body: Bytes) -> (SyntaxTree, Option<String>) {
-    let report = Av1CodecConfigurationRecord::inspect_bytes(body);
-    let obus = report.parsed.as_ref().ok().map(|r| r.config_obus.clone());
-    let (mut tree, mut error) = trace(report);
-    if let Some(bytes) = obus.filter(|b| !b.is_empty())
-        && let Some(node) = tree.find_by_path("config_obus")
-    {
-        let (child, err) = trace(framing::ObuStream::inspect_bytes(bytes));
-        tree.mount_subtree(node.id, node.span.start.byte, child);
-        error = error.or(err);
-    }
-    (tree, error)
-}
-
 fn inspect_flv_payload(
     body: FLVTagBody,
     config: FlvConfig,
@@ -308,10 +298,10 @@ fn inspect_flv_payload(
                     body,
                     config.hvcc_len_size,
                 )),
-                (CodecKind::Av1, true) => inspect_av1_config(body),
-                (CodecKind::Av1, false) => trace(framing::ObuStream::inspect_bytes(body)),
+                (CodecKind::Av1, true) => trace(Av1CodecConfigurationRecord::inspect_bytes(body)),
+                (CodecKind::Av1, false) => trace(Av1ObuStream::inspect_bytes(body)),
                 (CodecKind::Vp8, false) => trace(Vp8Frame::inspect_bytes(body)),
-                (CodecKind::Vp9, false) => framing::inspect_vp9(body),
+                (CodecKind::Vp9, false) => trace(Vp9Superframe::inspect_sample(body)),
                 _ => return None,
             }
         }

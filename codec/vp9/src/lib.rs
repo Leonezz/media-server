@@ -21,7 +21,7 @@ mod tests {
             Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
             Vp9IntraFrameInfo, Vp9Profile,
         },
-        superframe::{pack_superframe, split_superframe},
+        superframe::{Vp9Superframe, pack_superframe, split_superframe},
     };
 
     #[test]
@@ -116,6 +116,32 @@ mod tests {
             invalid_srgb.encode_prefix_with_tail(&[]),
             Err(Vp9CodecError::InvalidSrgbProfile(0))
         ));
+    }
+
+    #[test]
+    fn vp9_only_wraps_indexed_samples_and_keeps_valid_siblings_after_a_bad_header() {
+        let plain = Vp9Superframe::inspect_sample(Bytes::from_static(&[0x88]));
+        assert!(plain.parsed.is_ok());
+        let plain = plain.tree;
+        assert_eq!(plain.root().unwrap().name(), "vp9_uncompressed_header");
+        let single = Vp9Superframe::inspect_sample(Bytes::from_static(&[0x88, 0xc0, 1, 0xc0]));
+        assert!(single.parsed.is_ok());
+        let single = single.tree;
+        assert!(single.find_by_path("superframe_index").is_some());
+        let broken =
+            Vp9Superframe::inspect_sample(Bytes::from_static(&[0, 0x8b, 0xc1, 1, 1, 0xc1]));
+        assert!(broken.parsed.is_err());
+        let broken = broken.tree;
+        assert_eq!(
+            broken
+                .find_by_path("frame_to_show_map_idx")
+                .unwrap()
+                .span
+                .start
+                .byte,
+            1
+        );
+        assert!(broken.find_by_path("superframe_index").is_some());
     }
 
     #[test]

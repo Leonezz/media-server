@@ -5,14 +5,14 @@ use std::{borrow::Cow, fmt, str::FromStr};
 
 use tokio_util::bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectReport, StructSchema, SyntaxValue,
+    WireDecode, WireEncode, WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
 use crate::{
     errors::{Av1CodecError, Av1CodecResult},
-    obu::{Av1Obu, Av1ObuType, encode_av1_obus, split_av1_obus},
+    obu::{Av1Obu, Av1ObuStream, Av1ObuType, encode_av1_obus, split_av1_obus},
     seq::{
         Av1BitDepth, Av1ChromaSamplePosition, Av1InitialDisplayDelay, Av1Level, Av1Profile,
         Av1SequenceHeader, Av1Tier,
@@ -132,9 +132,40 @@ impl TryFrom<Av1SequenceHeader> for Av1CodecConfigurationRecord {
     }
 }
 
+// Use the default trace for the record fields so the OBU tree can then be
+// mounted directly on the byte range already recorded for config_obus.
+struct ConfigFields(Av1CodecConfigurationRecord);
+
+impl WireInspect for ConfigFields {
+    type Error = Av1CodecError;
+    const SCHEMA: &'static StructSchema = &Av1CodecConfigurationRecord::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Av1CodecResult<Self> {
+        Av1CodecConfigurationRecord::decode_wire(c).map(Self)
+    }
+}
+
 impl WireInspect for Av1CodecConfigurationRecord {
     type Error = Av1CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn inspect_bytes(bytes: Bytes) -> InspectReport<Self, Self::Error> {
+        let InspectReport { parsed, mut tree } = ConfigFields::inspect_bytes(bytes);
+        let parsed = parsed.and_then(|ConfigFields(record)| {
+            if !record.config_obus.is_empty()
+                && let Some(field) = tree
+                    .nodes
+                    .iter()
+                    .find(|n| n.desc == Self::F.config_obus.descriptor())
+            {
+                let obus = Av1ObuStream::inspect_bytes(record.config_obus.clone());
+                tree.mount_subtree(field.id, field.span.start.byte, obus.tree);
+                obus.parsed.map_err(Av1CodecError::InvalidConfigObus)?;
+            }
+            Ok(record)
+        });
+        InspectReport { parsed, tree }
+    }
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;

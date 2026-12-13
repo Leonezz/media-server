@@ -329,6 +329,21 @@ mod tests {
     }
 
     #[test]
+    fn adts_header_alone_cannot_configure_the_decoder() {
+        let bytes = Bytes::from_static(&[0xff, 0xf1, 0x4c, 0x80, 0, 0xff, 0xfc]);
+        let session =
+            AnalysisSession::from_bytes("empty.aac", bytes, Some("empty.aac".as_ref())).unwrap();
+        let mut frame = session.frames[0].clone();
+        assert!(frame.payload_range.is_empty());
+        // Exercise the decoder guard independently of the ingest diagnosis.
+        frame.is_corrupted = false;
+        assert!(matches!(
+            config(&session, &frame),
+            Err(DecodeError::DecoderFailed(_))
+        ));
+    }
+
+    #[test]
     fn adts_decoder_checks_frame_boundaries_and_rejects_unsupported_layouts() {
         let session = adts();
         let mut frame = session.frames[0].clone();

@@ -76,8 +76,18 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
             // The LCM of the 13 ADTS sample rates preserves the exact elapsed
             // time if the stream changes rate between frames.
             const COMMON_CLOCK: u32 = 28_224_000;
-            ticks *= u64::from(COMMON_CLOCK / timescale);
+            // Convert the prefix once, before publication. A constant-rate stream
+            // keeps its native sample ticks and all frames share the track clock.
+            let factor = u64::from(COMMON_CLOCK / timescale);
+            ticks *= factor;
             timescale = COMMON_CLOCK;
+            draft.tracks[0].timescale = timescale;
+            for (_, time) in draft.frame_times.iter_mut() {
+                time.domain = crate::ClockDomain::MediaPts { timescale };
+                time.denominator = timescale;
+                time.ticks *= factor;
+                time.elapsed_ticks *= i128::from(factor);
+            }
         }
         let frame_ticks =
             header.map(|h| 1024 * h.block_count() as u64 * u64::from(timescale / h.sample_rate));
@@ -240,8 +250,30 @@ mod tests {
         assert_eq!(ingest(&[&eight_channels]).tracks[0].channels, Some(8));
         let mut at_32k = SINGLE;
         at_32k[2] = 0x54;
-        let draft = ingest(&[&SINGLE, &at_32k, &SINGLE]);
+        let native = ingest(&[&SINGLE, &SINGLE]);
+        assert_eq!(native.tracks[0].timescale, 48_000);
+        assert_eq!(native.frame_times[&FrameId(1)].ticks, 1024);
+
+        let mut at_44k = SINGLE;
+        at_44k[2] = 0x50;
+        let draft = ingest(&[&SINGLE, &SINGLE, &at_32k, &at_44k, &SINGLE]);
+        let timescale = draft.tracks[0].timescale;
+        assert_eq!(timescale, 28_224_000);
+        assert_eq!(draft.tracks[0].sample_rate, Some(48_000));
+        let mut ticks = 0;
+        for (i, rate) in [48_000, 48_000, 32_000, 44_100, 48_000]
+            .into_iter()
+            .enumerate()
+        {
+            let time = draft.frame_times[&FrameId(i as u32)];
+            assert_eq!(time.domain, crate::ClockDomain::MediaPts { timescale });
+            assert_eq!(time.denominator, timescale);
+            assert_eq!(time.ticks, ticks);
+            assert_eq!(time.elapsed_ticks, i128::from(ticks));
+            assert_eq!(time.micros(), draft.packets[i].arrival_us);
+            ticks += 1024 * u64::from(timescale / rate);
+        }
         assert_eq!(draft.packets[1].arrival_us, 21_333);
-        assert_eq!(draft.packets[2].arrival_us, 53_333);
+        assert_eq!(draft.packets[3].arrival_us, 74_666);
     }
 }

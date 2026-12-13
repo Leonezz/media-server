@@ -15,9 +15,16 @@ pub mod ivf;
 pub mod pcap;
 pub mod signaling;
 
+/// Opaque container state shared by an ingest draft and its published snapshots.
+/// Each format owns its accessors and the meaning of configuration offsets.
+#[derive(Debug, Clone, Default)]
+pub struct ContainerConfigs {
+    flv: flv::FlvConfigs,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IngestDraft {
-    pub flv_configs: flv::FlvConfigs,
+    pub container_configs: ContainerConfigs,
     pub frame_times: imbl::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
     pub tracks: Vec<MediaTrack>,

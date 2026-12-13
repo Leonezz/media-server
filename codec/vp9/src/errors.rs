@@ -9,6 +9,12 @@ pub enum Vp9CodecError {
     #[error("vpcc error: {0}")]
     Vpcc(#[from] codec_vp8::errors::Vp8CodecError),
 
+    #[error("VP9 frame[{index}]: {source}")]
+    FrameHeader {
+        index: usize,
+        source: Box<Vp9CodecError>,
+    },
+
     #[error("empty VP9 frame")]
     EmptyFrame,
 

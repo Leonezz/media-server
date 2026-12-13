@@ -468,7 +468,7 @@ pub struct AnalysisSession {
     pub origin: SessionOrigin,
     pub(crate) index: SessionIndex,
     pub(crate) frame_times: imbl::HashMap<FrameId, FrameTime>,
-    pub(crate) flv_configs: crate::ingest::flv::FlvConfigs,
+    pub(crate) container_configs: crate::ingest::ContainerConfigs,
     pub source: ByteSource,
     pub name: String,
     pub format: InputFormat,
