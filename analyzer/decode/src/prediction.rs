@@ -234,7 +234,14 @@ impl HybridVideoDecoder {
             ),
             duplicate: false,
         };
-        let replay = self.decode(session, frame, true, Some(&mut capture), &mut cancelled);
+        let replay = self.decode(
+            session,
+            frame,
+            true,
+            Some(&mut capture),
+            &mut cancelled,
+            &mut None,
+        );
         if cancelled() {
             return Err("Prediction replay cancelled".into());
         }

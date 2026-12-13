@@ -115,7 +115,15 @@ fn window(session: &AnalysisSession, anchor: FrameId) -> (Vec<FrameId>, bool) {
             break;
         }
         match session.frames[id.0 as usize].kind {
-            FrameKind::VideoKey if id != anchor && next_gop => break,
+            FrameKind::VideoKey
+                if id != anchor
+                    && (next_gop
+                        || session
+                            .picture_references(id)
+                            .is_some_and(|p| p.dpb.marking.is_random_access_reset())) =>
+            {
+                break;
+            }
             FrameKind::VideoKey => next_gop = id != anchor,
             FrameKind::VideoDelta => {}
             _ => continue,
@@ -183,6 +191,9 @@ impl Region {
         cell: PredictionCell,
     ) -> u64 {
         let rect = cell.cell;
+        if !(1..=4).contains(&rect.width) || !(1..=4).contains(&rect.height) {
+            return 0;
+        }
         let mut mask = 0_u16;
         for (list, motion) in cell.motion.into_iter().enumerate() {
             let Some(mv) = motion else { continue };
@@ -251,7 +262,7 @@ fn candidates(session: &AnalysisSession, id: FrameId) -> ScanFrame {
 pub(crate) fn replay_picture(
     session: &AnalysisSession,
     id: FrameId,
-) -> Result<&PictureReferences, ScanStatus> {
+) -> Result<(&PictureReferences, FrameId), ScanStatus> {
     let frame = session.frame(id).ok_or(ScanStatus::Unavailable)?;
     if frame.is_corrupted || frame.is_error_propagated {
         return Err(ScanStatus::Damaged);
@@ -273,7 +284,7 @@ pub(crate) fn replay_picture(
     if to.saturating_sub(from) >= MAX_TRACK_RECORDS {
         return Err(ScanStatus::ReplayLimit);
     }
-    Ok(picture)
+    Ok((picture, start))
 }
 
 /// A target can first appear as an unused candidate in an earlier segment.
@@ -301,6 +312,19 @@ pub fn scan_references(
     region: Option<BlockRect>,
     cancelled: impl Fn() -> bool,
 ) -> ReferenceScan {
+    let mut decoder = HybridVideoDecoder::new();
+    scan_with(session, anchor, region, &cancelled, |id| {
+        decoder.decode_for_scan(session, id, &cancelled)
+    })
+}
+
+fn scan_with(
+    session: &AnalysisSession,
+    anchor: FrameId,
+    region: Option<BlockRect>,
+    cancelled: impl Fn() -> bool,
+    mut decode: impl FnMut(FrameId) -> (DecodeState, Option<FrameId>),
+) -> ReferenceScan {
     let (ids, truncated) = window(session, anchor);
     let mut scan = ReferenceScan {
         anchor,
@@ -310,14 +334,16 @@ pub fn scan_references(
         frames: ids.into_iter().map(|id| candidates(session, id)).collect(),
         users: BTreeMap::new(),
     };
-    let mut decoder = HybridVideoDecoder::new();
     let mut area = None;
+    // Cold seeks from a CRA skip leading RASLs. Their own replay may
+    // still start at the previous IRAP, so keep the two paths separate.
+    let mut blocked = BTreeMap::new();
     for row in &mut scan.frames {
         if cancelled() {
             scan.cancelled = true;
             break;
         }
-        let picture = match replay_picture(session, row.id) {
+        let (picture, start) = match replay_picture(session, row.id) {
             Ok(p) => p,
             Err(status) => {
                 row.status = status;
@@ -325,27 +351,32 @@ pub fn scan_references(
                 continue;
             }
         };
-        let state = decoder.decode_cancellable(session, row.id, &cancelled);
-        if cancelled() {
-            scan.cancelled = true;
-            break;
-        }
         let unavailable = if picture.missing_slot_count() != 0 {
             ScanStatus::MissingReferences
         } else {
             ScanStatus::Unavailable
         };
+        if blocked.get(&start).is_some_and(|&id| id < row.id) {
+            row.status = unavailable;
+            continue;
+        }
+        let (state, prerequisite) = decode(row.id);
+        if cancelled() {
+            scan.cancelled = true;
+            break;
+        }
+        if let Some(id) = prerequisite {
+            blocked.insert(start, id);
+        }
         let DecodeState::Ready(preview) = state else {
             row.status = unavailable;
             continue;
         };
-        let Some(map) = preview.blocks.as_ref() else {
-            row.status = unavailable;
-            continue;
-        };
-        let geometry = map.picture_geometry();
         if row.id == anchor {
-            area = region.and_then(|r| Region::new(anchor, r, geometry));
+            area = preview
+                .blocks
+                .as_ref()
+                .and_then(|map| Region::new(anchor, region?, map.picture_geometry()));
         }
         if row.edges.is_empty() {
             row.status = if unavailable == ScanStatus::MissingReferences {
@@ -355,6 +386,11 @@ pub fn scan_references(
             };
             continue;
         }
+        let Some(map) = preview.blocks.as_ref() else {
+            row.status = unavailable;
+            continue;
+        };
+        let geometry = map.picture_geometry();
         let region = area
             .as_ref()
             .filter(|_| row.edges.iter().any(|e| e.target == anchor));
@@ -574,6 +610,93 @@ mod tests {
         assert_eq!(region.hits(&picture, source, cell), 12);
         cell.motion[1] = mv(5);
         assert_eq!(region.hits(&picture, source, cell), 16);
+        cell.cell.height = 5;
+        assert_eq!(region.hits(&picture, source, cell), 0);
+    }
+
+    #[test]
+    fn a_failed_prerequisite_blocks_only_the_same_replay_start() {
+        let mut session = stream(OPEN_GOP, InputFormat::AnnexBHevc);
+        let ids = window(&session, FrameId(4)).0;
+        let slice = session.picture_references(ids[1]).unwrap().slices[0].sub_unit_id;
+        let range = &mut session.sub_units[slice.0 as usize].byte_range;
+        range.end = range.start + 1;
+        let mut calls = Vec::new();
+        let mut decoder = HybridVideoDecoder::new();
+        let scan = scan_with(
+            &session,
+            ids[0],
+            None,
+            || false,
+            |id| {
+                let result = decoder.decode_for_scan(&session, id, || false);
+                calls.push((id, result.1));
+                result
+            },
+        );
+        // The first target failure needs confirmation as a prerequisite.
+        // CRA and trailing pictures can restart independently, RASLs cannot.
+        assert_eq!(
+            calls,
+            [
+                (ids[0], None),
+                (ids[1], None),
+                (ids[2], Some(ids[1])),
+                (ids[5], None),
+                (ids[9], None)
+            ]
+        );
+        for (i, row) in scan.frames.iter().enumerate() {
+            assert_eq!(row.status.is_verified(), matches!(i, 0 | 5 | 9));
+            if !row.status.is_verified() {
+                assert!(row.edges.iter().all(|e| e.coverage.is_none()));
+            }
+        }
+        let mut cancelled = HybridVideoDecoder::new();
+        let mut polls = 0;
+        let (_, blocked) = cancelled.decode_for_scan(&session, ids[2], || {
+            polls += 1;
+            polls == 2
+        });
+        assert_eq!(blocked, None);
+    }
+
+    #[test]
+    fn avc_closed_gop_preserves_its_budget_and_multi_slice_idr_has_no_references() {
+        let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");
+        let session = stream(bytes, InputFormat::AnnexBH264);
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(window(&session, ids[1]), (ids[..2].to_vec(), false));
+        let id = ids[2];
+        assert_eq!(session.picture_references(id).unwrap().slices.len(), 2);
+        let scan = scan_references(&session, id, None, || false);
+        assert_eq!(scan.frame(id).unwrap().status, ScanStatus::NoReferences);
+    }
+
+    #[test]
+    fn avc_target_only_failures_do_not_poison_the_rest_of_the_gop() {
+        let mut session = stream(
+            include_bytes!("../../decode/tests/avc_cabac.h264"),
+            InputFormat::AnnexBH264,
+        );
+        let ids = window(&session, FrameId(2)).0;
+        let mut decoder = HybridVideoDecoder::new();
+        let sub = session.frames[ids[1].0 as usize].sub_units[0];
+        session.frames[ids[1].0 as usize].sub_units.clear();
+        let (result, failure) = decoder.decode_for_scan(&session, ids[1], || false);
+        assert!(matches!(result, DecodeState::Undecodable { .. }));
+        assert_eq!(failure, None);
+        session.frames[ids[1].0 as usize].sub_units.push(sub);
+        let end = session.source.len();
+        session.sub_units[sub.0 as usize].byte_range = end..end + 1;
+        let (result, failure) = decoder.decode_for_scan(&session, ids[2], || false);
+        assert!(matches!(result, DecodeState::Undecodable { .. }));
+        assert_eq!(failure, Some(ids[1]));
     }
 
     #[test]

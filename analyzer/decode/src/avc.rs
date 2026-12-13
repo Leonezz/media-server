@@ -44,6 +44,7 @@ impl AvcDecoder {
         inspect_blocks: bool,
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
+        blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, String> {
         let key = session
             .nearest_keyframe_before(target.id)
@@ -71,6 +72,7 @@ impl AvcDecoder {
             }),
         };
         let ids = session.track_frames(target.track_id);
+        let cold = replay.last.is_none();
         let begin = ids.partition_point(|&id| replay.last.map_or(id < key, |last| id <= last));
         for &id in ids.range(begin..).take_while(|&&id| id <= target.id) {
             if cancelled() {
@@ -81,14 +83,26 @@ impl AvcDecoder {
                 continue;
             }
             let selected = id == target.id;
+            let mut permanent = |reason: String| {
+                if cold && !selected {
+                    *blocked = Some(id);
+                }
+                reason
+            };
             if !selected && frame.is_corrupted {
                 if frame.kind == FrameKind::Config {
-                    return Err(format!("Damaged AVC configuration at frame #{}", id.0));
+                    return Err(permanent(format!(
+                        "Damaged AVC configuration at frame #{}",
+                        id.0
+                    )));
                 }
                 continue;
             }
             if frame.codec != CodecKind::H264 {
-                return Err(format!("Incompatible codec at AVC frame #{}", id.0));
+                return Err(permanent(format!(
+                    "Incompatible codec at AVC frame #{}",
+                    id.0
+                )));
             }
             // Use every active ID at the first slice, including in-band changes
             // after avcC. RTP captures carry their own reassembled NALs instead.
@@ -97,12 +111,13 @@ impl AvcDecoder {
             {
                 session
                     .avc_decoder_parameters(key)
-                    .ok_or("Missing AVC SPS or PPS at keyframe")?
+                    .ok_or_else(|| permanent("Missing AVC SPS or PPS at keyframe".into()))?
                     .annex_b()
             } else {
                 Vec::new()
             };
-            let has_picture = append_access_unit(session, frame, &mut bytes)?;
+            let has_picture =
+                append_access_unit(session, frame, &mut bytes).map_err(&mut permanent)?;
             if bytes.is_empty() {
                 continue;
             }
@@ -110,7 +125,7 @@ impl AvcDecoder {
             // Drop the replay cursor on cancellation, even if the preview
             // decoder already returned a complete picture.
             let mut interrupted = false;
-            let result = decode_unit(&mut replay.decoder, &bytes, id, |image| {
+            let result = decode_unit(&mut replay.decoder, &bytes, id, permanent, |image| {
                 let mut stop = || {
                     interrupted = cancelled();
                     interrupted
@@ -183,9 +198,10 @@ fn decode_unit<T>(
     decoder: &mut Decoder,
     bytes: &[u8],
     id: FrameId,
+    mut permanent: impl FnMut(String) -> String,
     consume: impl FnOnce(Option<&DecodedYUV<'_>>) -> T,
 ) -> Result<T, String> {
-    let failed = |e: openh264::Error| {
+    let mut failed = |e: openh264::Error| {
         // OpenH264 can report dsOutOfMemory when its reorder queue runs
         // out of pictures. A delayed output cannot stand in for this AU.
         if e.native_code() == 0x4000 {
@@ -193,21 +209,25 @@ fn decode_unit<T>(
                 "OpenH264 frame #{} · decoder buffer allocation failed (native 16384)",
                 id.0
             )
+        } else if e.native_code() != 0 && e.native_code() & !0x7e == 0 {
+            // OpenH264 DECODING_STATE bits dsRefLost through dsRefListNullPtrs.
+            // Never memoize pending output, resource or initialization errors.
+            permanent(format!("OpenH264 frame #{}: {e}", id.0))
         } else {
             format!("OpenH264 frame #{}: {e}", id.0)
         }
     };
     let multiple = || format!("Multiple pictures for AVC frame #{}", id.0);
-    if let Some(image) = decoder.decode(bytes).map_err(failed)? {
+    if let Some(image) = decoder.decode(bytes).map_err(&mut failed)? {
         let result = consume(Some(&image));
         if !decoder.flush_remaining().map_err(failed)?.is_empty() {
-            return Err(multiple());
+            return Err(permanent(multiple()));
         }
         Ok(result)
     } else {
         let delayed = decoder.flush_remaining().map_err(failed)?;
         if delayed.len() > 1 {
-            return Err(multiple());
+            return Err(permanent(multiple()));
         }
         Ok(consume(delayed.first()))
     }

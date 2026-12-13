@@ -468,9 +468,12 @@ pub fn project_reference_order(
     session: &AnalysisSession,
     decoded: &[FrameId],
 ) -> Option<(PresentationBasis, Vec<usize>)> {
-    use analyzer_core::{ClockDomain, PictureDetails};
+    use analyzer_core::ClockDomain;
 
     let first = *decoded.first()?;
+    if !decoded.windows(2).all(|pair| pair[0] < pair[1]) {
+        return None;
+    }
     let track = session.frame(first)?.track_id;
     if !decoded.iter().all(|&id| {
         session.frame(id).is_some_and(|f| {
@@ -502,12 +505,8 @@ pub fn project_reference_order(
             if picture.skipped_rasl() {
                 return None;
             }
-            // An IDR can restart POC at zero. Keep each access point in
-            // its own group, sorting the CRA *with* its following RASLs.
-            // AVC MMCO 5 also restarts POC between random access points.
-            if session.frame(id)?.kind == FrameKind::VideoKey
-                || matches!(picture.details, PictureDetails::Avc { prediction_poc, .. } if prediction_poc != picture.poc)
-            {
+            // A CRA can share a POC epoch with the preceding pictures.
+            if picture.dpb.marking.resets_poc() {
                 epoch += 1;
             }
             keys.push((epoch, i128::from(picture.poc)));
@@ -1109,6 +1108,24 @@ mod order_tests {
             .collect::<Vec<_>>();
         assert_eq!(pocs, (0..10).cycle().take(20).collect::<Vec<_>>());
         assert!(project_reference_order(&session, &[ids[1], ids[1]]).is_none());
+        assert!(project_reference_order(&session, &[ids[0], ids[0]]).is_none());
+        assert!(project_reference_order(&session, &[ids[1], ids[0]]).is_none());
+        assert!(
+            !session
+                .picture_references(ids[5])
+                .unwrap()
+                .dpb
+                .marking
+                .resets_poc()
+        );
+        assert!(
+            session
+                .picture_references(ids[10])
+                .unwrap()
+                .dpb
+                .marking
+                .resets_poc()
+        );
     }
 
     #[test]

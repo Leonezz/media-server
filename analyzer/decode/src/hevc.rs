@@ -45,6 +45,7 @@ impl HevcDecoder {
         inspect_blocks: bool,
         mut capture: Option<&mut crate::prediction::Capture>,
         mut cancelled: impl FnMut() -> bool,
+        blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, String> {
         let picture = session.picture_references(target.id).ok_or_else(|| {
             session
@@ -96,6 +97,7 @@ impl HevcDecoder {
                     last: None,
                 })
             });
+        let cold = replay.last.is_none();
         let begin = replay
             .last
             .filter(|&last| last >= start)
@@ -104,19 +106,25 @@ impl HevcDecoder {
             if cancelled() {
                 return Err("HEVC seek cancelled".into());
             }
+            let mut permanent = |reason: String| {
+                if cold && id != target.id {
+                    *blocked = Some(id);
+                }
+                reason
+            };
             let frame = session.frame(id).ok_or("Missing HEVC access unit")?;
             if frame.kind == FrameKind::Signaling {
                 continue;
             }
             if frame.is_corrupted || frame.codec != CodecKind::Hevc {
-                return Err(format!(
+                return Err(permanent(format!(
                     "Cannot replay HEVC across damaged or incompatible frame #{}",
                     id.0
-                ));
+                )));
             }
             let Some(picture) = session.picture_references(id) else {
                 if let Some(error) = session.reference_error(id) {
-                    return Err(format!("HEVC frame #{}: {error}", id.0));
+                    return Err(permanent(format!("HEVC frame #{}: {error}", id.0)));
                 }
                 // Standalone parameter sets, SEI and delimiters have no pixels.
                 continue;
@@ -128,7 +136,7 @@ impl HevcDecoder {
                 replay.start = start;
                 continue;
             }
-            let unit = access_unit(session, id, picture)?;
+            let unit = access_unit(session, id, picture).map_err(&mut permanent)?;
             let output = if id != target.id {
                 Output::ReferenceOnly
             } else if inspect_blocks {
@@ -144,7 +152,15 @@ impl HevcDecoder {
                     capture.as_deref_mut().filter(|_| id == target.id),
                     &mut cancelled,
                 )
-                .map_err(|e| format!("HEVC frame #{}: {e}", id.0))?;
+                .map_err(|e| {
+                    let reason = format!("HEVC frame #{}: {e}", id.0);
+                    match e {
+                        rusty_h265::Error::InvalidData(_)
+                        | rusty_h265::Error::Unsupported(_)
+                        | rusty_h265::Error::Unimplemented(_) => permanent(reason),
+                        _ => reason,
+                    }
+                })?;
             if let Some(preview) = decoded {
                 replay.last = Some(id);
                 replay.revision = session.revision;

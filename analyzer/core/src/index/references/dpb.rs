@@ -41,6 +41,19 @@ pub enum DpbMarking {
     SkippedRasl,
 }
 
+impl DpbMarking {
+    /// Starts a new independently decodable sequence. An in-stream CRA
+    /// retains the preceding pictures for its leading RASLs.
+    pub fn is_random_access_reset(&self) -> bool {
+        matches!(self, Self::HevcReset | Self::Avc(RefMarking::Idr { .. }))
+    }
+
+    pub fn resets_poc(&self) -> bool {
+        self.is_random_access_reset()
+            || matches!(self, Self::Avc(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::Reset))
+    }
+}
+
 impl Default for DpbMarking {
     fn default() -> Self {
         Self::Avc(RefMarking::None)
