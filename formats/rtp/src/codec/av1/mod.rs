@@ -24,7 +24,10 @@ use crate::{
             RtpPacketizerItem, RtpPacketizerVideoItem, RtpPayloadizer, RtpTrivialPacketPacketizer,
             rtp_timestamp_from_pts_ns,
         },
-        sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{
+            RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer,
+            drain_ordered,
+        },
     },
     payload_types::rtp_payload_type::AV1_VIDEO,
 };
@@ -658,24 +661,8 @@ impl RtpAv1Sequencer {
             )));
     }
 
-    fn drain_ordered(&mut self) -> Result<(), RtpError> {
-        let mut first_error = None;
-        for packet in self.seq.try_dump() {
-            if let Err(error) = self.process_ordered_packet(packet) {
-                self.current_tu = None;
-                self.current_frag = None;
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
-        if let Err(error) = self.budget.admit(&pkt) {
-            self.current_frag = None;
-            self.current_tu = None;
-            return Err(error);
-        }
+        self.budget.admit(&pkt)?;
         if self.current_tu.as_ref().is_some_and(|unit| {
             unit.first_header.ssrc != pkt.header.ssrc
                 || unit.first_header.timestamp != pkt.header.timestamp
@@ -746,14 +733,17 @@ impl RtpAv1Sequencer {
 
 impl RtpBufferedSequencer for RtpAv1Sequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
-        self.seq.enqueue(packet)?;
-        self.drain_ordered()
+        let queued = self.seq.enqueue(packet);
+        let drained = drain_ordered(self.seq.try_dump(), |pkt| {
+            self.process_ordered_packet(pkt).inspect_err(|_| {
+                self.current_tu = None;
+                self.current_frag = None;
+            })
+        });
+        queued.and(drained)
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        if let Err(error) = self.drain_ordered() {
-            tracing::debug!(%error, "dropping malformed RTP packet");
-        }
         std::mem::take(&mut self.ready)
     }
 }

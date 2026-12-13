@@ -20,7 +20,10 @@ use crate::{
             RtpPacketizerItem, RtpPacketizerVideoItem, RtpTrivialPacketPacketizer,
             rtp_timestamp_from_pts_ns,
         },
-        sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{
+            RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer,
+            drain_ordered,
+        },
     },
     payload_types::rtp_payload_type::VP9_VIDEO,
 };
@@ -230,10 +233,7 @@ impl RtpVp9Sequencer {
     }
 
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
-        if let Err(error) = self.budget.admit(&pkt) {
-            self.in_flight = None;
-            return Err(error);
-        }
+        self.budget.admit(&pkt)?;
         if pkt.payload.is_empty() {
             return Ok(());
         }
@@ -241,15 +241,14 @@ impl RtpVp9Sequencer {
         let desc = Vp9PayloadDescriptor::decode(&mut reader)?;
         let vp9_slice = reader.read_remaining_bytes();
         if vp9_slice.is_empty() {
-            return Ok(());
+            return Err(RtpError::EmptyPayload);
         }
 
         let ends_frame = desc.end_of_frame || pkt.header.marker;
 
         if desc.start_of_frame && ends_frame {
             self.in_flight = None;
-            self.emit_complete_frame(pkt.header, desc, vp9_slice);
-            return Ok(());
+            return self.emit_complete_frame(pkt.header, desc, vp9_slice);
         }
 
         if desc.start_of_frame {
@@ -281,7 +280,7 @@ impl RtpVp9Sequencer {
         if ends_frame {
             let mut hdr = state.first_header;
             hdr.marker = pkt.header.marker;
-            self.emit_complete_frame(hdr, state.first_descriptor, state.buf.freeze());
+            self.emit_complete_frame(hdr, state.first_descriptor, state.buf.freeze())?;
         } else {
             self.in_flight = Some(state);
         }
@@ -294,11 +293,9 @@ impl RtpVp9Sequencer {
         rtp_header: RtpHeader,
         descriptor: Vp9PayloadDescriptor,
         frame: Bytes,
-    ) {
-        let Ok(parsed_hdr) = inspect_vp9_sample(&frame) else {
-            tracing::debug!("dropping malformed reassembled VP9 frame");
-            return;
-        };
+    ) -> Result<(), RtpError> {
+        let parsed_hdr = inspect_vp9_sample(&frame)
+            .map_err(|error| RtpError::Vp9SequenceFailed(error.to_string()))?;
         let is_keyframe = parsed_hdr.is_keyframe();
         let profile = parsed_hdr.profile;
         let intra_info = parsed_hdr.intra_info().copied();
@@ -313,18 +310,22 @@ impl RtpVp9Sequencer {
                     intra_info,
                 },
             )));
+        Ok(())
     }
 }
 
 impl RtpBufferedSequencer for RtpVp9Sequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
-        self.pkt_sequencer.enqueue(packet)
+        let queued = self.pkt_sequencer.enqueue(packet);
+        let drained = drain_ordered(self.pkt_sequencer.try_dump(), |pkt| {
+            self.process_ordered_packet(pkt).inspect_err(|_| {
+                self.in_flight = None;
+            })
+        });
+        queued.and(drained)
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        for pkt in self.pkt_sequencer.try_dump() {
-            let _ = self.process_ordered_packet(pkt);
-        }
         std::mem::take(&mut self.ready)
     }
 }

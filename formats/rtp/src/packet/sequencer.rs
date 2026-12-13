@@ -194,6 +194,22 @@ mod media {
         fn try_dump(&mut self) -> Vec<RtpBufferItem>;
     }
 
+    /// A single enqueue can release a whole reordered batch. Process every
+    /// packet so one invalid frame cannot discard the next complete frame.
+    /// Pass-through sequencers release at most one packet per enqueue.
+    pub(crate) fn drain_ordered(
+        packets: Vec<RtpTrivialPacket>,
+        mut process: impl FnMut(RtpTrivialPacket) -> Result<(), RtpError>,
+    ) -> Result<(), RtpError> {
+        let mut first_error = None;
+        for packet in packets {
+            if let Err(error) = process(packet) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     #[test]
     fn h264_offsets_wrap_at_the_rtp_timestamp_boundary() {
         let header = crate::header::RtpHeaderBuilder::new(Default::default())

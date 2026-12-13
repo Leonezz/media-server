@@ -17,7 +17,10 @@ use crate::{
             RtpPacketizerItem, RtpPacketizerVideoItem, RtpTrivialPacketPacketizer,
             rtp_timestamp_from_pts_ns,
         },
-        sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer},
+        sequencer::{
+            RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer, RtpTrivialSequencer,
+            drain_ordered,
+        },
     },
     payload_types::rtp_payload_type::VP8_VIDEO,
 };
@@ -224,10 +227,7 @@ impl RtpVp8Sequencer {
     }
 
     fn process_ordered_packet(&mut self, pkt: RtpTrivialPacket) -> Result<(), RtpError> {
-        if let Err(error) = self.budget.admit(&pkt) {
-            self.in_flight = None;
-            return Err(error);
-        }
+        self.budget.admit(&pkt)?;
         if pkt.payload.is_empty() {
             // Pure RTP padding probe packet (e.g. WebRTC BWE padding)
             return Ok(());
@@ -236,14 +236,13 @@ impl RtpVp8Sequencer {
         let desc = Vp8PayloadDescriptor::decode(&mut reader)?;
         let vp8_slice = reader.read_remaining_bytes();
         if vp8_slice.is_empty() {
-            return Ok(());
+            return Err(RtpError::EmptyPayload);
         }
 
         // Zero-copy fast path: single-packet VP8 frame (`S=1, PID=0` and `M=1`)
         if desc.is_start_of_frame() && pkt.header.marker {
             self.in_flight = None;
-            self.emit_complete_frame(pkt.header, desc, vp8_slice);
-            return Ok(());
+            return self.emit_complete_frame(pkt.header, desc, vp8_slice);
         }
 
         if desc.is_start_of_frame() {
@@ -277,7 +276,7 @@ impl RtpVp8Sequencer {
         if pkt.header.marker {
             let mut hdr = state.first_header;
             hdr.marker = true;
-            self.emit_complete_frame(hdr, state.first_descriptor, state.buf.freeze());
+            self.emit_complete_frame(hdr, state.first_descriptor, state.buf.freeze())?;
         } else {
             self.in_flight = Some(state);
         }
@@ -290,11 +289,9 @@ impl RtpVp8Sequencer {
         rtp_header: RtpHeader,
         descriptor: Vp8PayloadDescriptor,
         frame: Bytes,
-    ) {
-        let Ok(parsed_hdr) = Vp8FrameHeader::inspect(&frame) else {
-            tracing::debug!("dropping malformed reassembled VP8 frame");
-            return;
-        };
+    ) -> Result<(), RtpError> {
+        let parsed_hdr = Vp8FrameHeader::inspect(&frame)
+            .map_err(|error| RtpError::Vp8SequenceFailed(error.to_string()))?;
         let is_keyframe = parsed_hdr.is_keyframe();
         let keyframe_header = parsed_hdr.keyframe().copied();
         self.ready
@@ -307,18 +304,22 @@ impl RtpVp8Sequencer {
                     keyframe_header,
                 },
             )));
+        Ok(())
     }
 }
 
 impl RtpBufferedSequencer for RtpVp8Sequencer {
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
-        self.pkt_sequencer.enqueue(packet)
+        let queued = self.pkt_sequencer.enqueue(packet);
+        let drained = drain_ordered(self.pkt_sequencer.try_dump(), |pkt| {
+            self.process_ordered_packet(pkt).inspect_err(|_| {
+                self.in_flight = None;
+            })
+        });
+        queued.and(drained)
     }
 
     fn try_dump(&mut self) -> Vec<RtpBufferItem> {
-        for pkt in self.pkt_sequencer.try_dump() {
-            let _ = self.process_ordered_packet(pkt);
-        }
         std::mem::take(&mut self.ready)
     }
 }
@@ -331,6 +332,26 @@ mod tests {
 
     use super::*;
     use crate::packet::packetizer::RtpTrivialPacketizerVp8Item;
+
+    #[test]
+    fn buffered_release_consumes_valid_frames_after_a_bad_descriptor() {
+        let mut seq = RtpVp8Sequencer::new(16, 2);
+        let packet = |sequence, payload| {
+            let header = RtpHeaderBuilder::new(Default::default())
+                .sequence_number(sequence)
+                .timestamp(u32::from(sequence))
+                .marker(true)
+                .build();
+            RtpTrivialPacket::new(header, Bytes::from_static(payload))
+        };
+        seq.enqueue(packet(5, &[0x80])).unwrap();
+        assert!(seq.try_dump().is_empty());
+        assert!(seq.enqueue(packet(6, &[0x10, 0x31, 0, 0, 0x55])).is_err());
+        let ready = seq.try_dump();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].get_sequence_number(), 6);
+        assert!(seq.try_dump().is_empty());
+    }
 
     #[test]
     fn mtu_counts_csrcs_extensions_and_padding() {

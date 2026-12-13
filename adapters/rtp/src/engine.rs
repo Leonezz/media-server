@@ -992,6 +992,52 @@ mod tests {
     }
 
     #[test]
+    fn vp8_and_vp9_report_bad_packets_without_losing_the_next_reordered_frame() {
+        for (codec, bad_frame, good_frame) in [
+            ("VP8", &[0x10, 0][..], &[0x10, 0x31, 0, 0, 0x55][..]),
+            ("VP9", &[0x0c, 0][..], &[0x0c, 0x88][..]),
+        ] {
+            let map = RtpMap {
+                payload_type: 96,
+                encoding_name: codec.into(),
+                clock_rate: 90_000,
+                encoding_params: None,
+            };
+            let mut ingest = RtpIngestTrackEngine::from_sdp(
+                SDPMediaType::Video,
+                &map,
+                None,
+                64,
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            let now = Instant::now();
+            let mut push = |seq, bytes| {
+                ingest
+                    .push_rtp(now, rtp_packet(5, seq, u32::from(seq) * 90, 96, bytes))
+                    .unwrap()
+            };
+            // Padding is valid. Queue the next complete frame behind a gap
+            // containing a truncated descriptor and an invalid frame header.
+            for (seq, bytes) in [(10, &[][..]), (13, good_frame), (12, bad_frame)] {
+                let out = push(seq, bytes);
+                assert!(out.frames.is_empty() && out.rejected_packets.is_empty());
+            }
+            let out = push(11, &[0x80]);
+            assert_eq!(
+                out.rejected_packets
+                    .iter()
+                    .map(|(seq, _)| *seq)
+                    .collect::<Vec<_>>(),
+                [11, 12],
+                "{codec}"
+            );
+            assert_eq!(out.frames.len(), 1, "{codec}");
+            assert_eq!(out.frames[0].rtp_timestamp, Some(13 * 90));
+        }
+    }
+
+    #[test]
     fn vp8_egress_to_ingest_roundtrip_extracts_inband_video_config_and_reorders_packets() {
         let t0 = Instant::now();
         let rtpmap = RtpMap {
