@@ -1,7 +1,10 @@
 use std::num::NonZeroU32;
 
 use bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -9,46 +12,71 @@ use crate::{
     header::FullBoxHeader,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "stts_entry")]
 pub struct SttsEntry {
     pub sample_count: u32,
+    #[wire(unit = "ticks")]
     pub sample_delta: u32,
 }
 
+impl WireInspect for SttsEntry {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        Ok(Self {
+            sample_count: c.u32_be(f.sample_count)?,
+            sample_delta: c.u32_be(f.sample_delta)?,
+        })
+    }
+}
+
 /// ISO/IEC 14496-12 §8.6.1.2 `TimeToSampleBox` (`stts` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stts")]
+#[wire_transient(entry_count)]
 pub struct TimeToSampleBox {
     pub full_header: FullBoxHeader,
     pub entries: Vec<SttsEntry>,
 }
 
-impl WireDecode for TimeToSampleBox {
+impl WireInspect for TimeToSampleBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let count = reader.read_u32_be()? as usize;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let count = c.u32_be(f.entry_count)? as usize;
         let expected = count
             .checked_mul(8)
             .ok_or(Mp4FormatError::SizeOverflow("stts entries"))?;
-        if reader.remaining() < expected {
+        if c.remaining() < expected {
             return Err(Mp4FormatError::BoxTruncated {
                 box_type: FourCC::STTS,
                 expected: expected as u64,
-                actual: reader.remaining() as u64,
+                actual: c.remaining() as u64,
             });
         }
         let mut entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            entries.push(SttsEntry {
-                sample_count: reader.read_u32_be()?,
-                sample_delta: reader.read_u32_be()?,
-            });
+        for idx in 0..count {
+            entries.push(c.scope_indexed(f.entries, idx as u32, SttsEntry::decode_wire)?);
         }
         Ok(Self {
             full_header,
             entries,
         })
+    }
+}
+
+impl WireDecode for TimeToSampleBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -68,16 +96,46 @@ impl WireEncode for TimeToSampleBox {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "ctts_entry_v0")]
 pub struct CttsEntryV0 {
     pub sample_count: u32,
+    #[wire(unit = "ticks")]
     pub sample_offset: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl WireInspect for CttsEntryV0 {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        Ok(Self {
+            sample_count: c.u32_be(f.sample_count)?,
+            sample_offset: c.u32_be(f.sample_offset)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "ctts_entry_v1")]
 pub struct CttsEntryV1 {
     pub sample_count: u32,
+    #[wire(unit = "ticks")]
     pub sample_offset: i32,
+}
+
+impl WireInspect for CttsEntryV1 {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        Ok(Self {
+            sample_count: c.u32_be(f.sample_count)?,
+            sample_offset: c.i32_be(f.sample_offset)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,46 +145,44 @@ pub enum CttsEntries {
 }
 
 /// ISO/IEC 14496-12 §8.6.1.3 `CompositionOffsetBox` (`ctts` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "ctts")]
+#[wire_transient(entry_count)]
 pub struct CompositionOffsetBox {
     pub full_header: FullBoxHeader,
     pub entries: CttsEntries,
 }
 
-impl WireDecode for CompositionOffsetBox {
+impl WireInspect for CompositionOffsetBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let count = reader.read_u32_be()? as usize;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let count = c.u32_be(f.entry_count)? as usize;
         let expected = count
             .checked_mul(8)
             .ok_or(Mp4FormatError::SizeOverflow("ctts entries"))?;
-        if reader.remaining() < expected {
+        if c.remaining() < expected {
             return Err(Mp4FormatError::BoxTruncated {
                 box_type: FourCC::CTTS,
                 expected: expected as u64,
-                actual: reader.remaining() as u64,
+                actual: c.remaining() as u64,
             });
         }
         let entries = match full_header.version {
             0 => {
                 let mut v = Vec::with_capacity(count);
-                for _ in 0..count {
-                    v.push(CttsEntryV0 {
-                        sample_count: reader.read_u32_be()?,
-                        sample_offset: reader.read_u32_be()?,
-                    });
+                for idx in 0..count {
+                    v.push(c.scope_indexed(f.entries, idx as u32, CttsEntryV0::decode_wire)?);
                 }
                 CttsEntries::V0(v)
             }
             1 => {
                 let mut v = Vec::with_capacity(count);
-                for _ in 0..count {
-                    v.push(CttsEntryV1 {
-                        sample_count: reader.read_u32_be()?,
-                        sample_offset: reader.read_i32_be()?,
-                    });
+                for idx in 0..count {
+                    v.push(c.scope_indexed(f.entries, idx as u32, CttsEntryV1::decode_wire)?);
                 }
                 CttsEntries::V1(v)
             }
@@ -141,6 +197,15 @@ impl WireDecode for CompositionOffsetBox {
             full_header,
             entries,
         })
+    }
+}
+
+impl WireDecode for CompositionOffsetBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -174,65 +239,87 @@ impl WireEncode for CompositionOffsetBox {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "stsc_entry")]
 pub struct StscEntry {
     pub first_chunk: NonZeroU32,
     pub samples_per_chunk: u32,
     pub sample_description_index: NonZeroU32,
 }
 
+impl WireInspect for StscEntry {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let first_chunk = c.try_map_u32_be(f.first_chunk, |raw| {
+            NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
+                box_type: FourCC::STSC,
+                field: "first_chunk",
+                reason: "stsc first_chunk is 1-based and cannot be 0".to_owned(),
+            })
+        })?;
+        let samples_per_chunk = c.u32_be(f.samples_per_chunk)?;
+        let sample_description_index = c.try_map_u32_be(f.sample_description_index, |raw| {
+            NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
+                box_type: FourCC::STSC,
+                field: "sample_description_index",
+                reason: "stsc sample_description_index is 1-based and cannot be 0".to_owned(),
+            })
+        })?;
+        Ok(Self {
+            first_chunk,
+            samples_per_chunk,
+            sample_description_index,
+        })
+    }
+}
+
 /// ISO/IEC 14496-12 §8.7.4 `SampleToChunkBox` (`stsc` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stsc")]
+#[wire_transient(entry_count)]
 pub struct SampleToChunkBox {
     pub full_header: FullBoxHeader,
     pub entries: Vec<StscEntry>,
 }
 
-impl WireDecode for SampleToChunkBox {
+impl WireInspect for SampleToChunkBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let count = reader.read_u32_be()? as usize;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let count = c.u32_be(f.entry_count)? as usize;
         let expected = count
             .checked_mul(12)
             .ok_or(Mp4FormatError::SizeOverflow("stsc entries"))?;
-        if reader.remaining() < expected {
+        if c.remaining() < expected {
             return Err(Mp4FormatError::BoxTruncated {
                 box_type: FourCC::STSC,
                 expected: expected as u64,
-                actual: reader.remaining() as u64,
+                actual: c.remaining() as u64,
             });
         }
         let mut entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            let first_chunk = NonZeroU32::new(reader.read_u32_be()?).ok_or_else(|| {
-                Mp4FormatError::InvalidField {
-                    box_type: FourCC::STSC,
-                    field: "first_chunk",
-                    reason: "stsc first_chunk is 1-based and cannot be 0".to_owned(),
-                }
-            })?;
-            let samples_per_chunk = reader.read_u32_be()?;
-            let sample_description_index =
-                NonZeroU32::new(reader.read_u32_be()?).ok_or_else(|| {
-                    Mp4FormatError::InvalidField {
-                        box_type: FourCC::STSC,
-                        field: "sample_description_index",
-                        reason: "stsc sample_description_index is 1-based and cannot be 0"
-                            .to_owned(),
-                    }
-                })?;
-            entries.push(StscEntry {
-                first_chunk,
-                samples_per_chunk,
-                sample_description_index,
-            });
+        for idx in 0..count {
+            entries.push(c.scope_indexed(f.entries, idx as u32, StscEntry::decode_wire)?);
         }
         Ok(Self {
             full_header,
             entries,
         })
+    }
+}
+
+impl WireDecode for SampleToChunkBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -263,9 +350,14 @@ pub enum SampleSizeMode {
 }
 
 /// ISO/IEC 14496-12 §8.7.3.2 `SampleSizeBox` (`stsz` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stsz")]
+#[wire_transient(sample_size, unit = "bytes")]
+#[wire_transient(sample_count)]
+#[wire_transient(entry_size, unit = "bytes")]
 pub struct SampleSizeBox {
     pub full_header: FullBoxHeader,
+    #[wire(skip)]
     pub mode: SampleSizeMode,
 }
 
@@ -291,13 +383,15 @@ impl SampleSizeBox {
     }
 }
 
-impl WireDecode for SampleSizeBox {
+impl WireInspect for SampleSizeBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let raw_sample_size = reader.read_u32_be()?;
-        let sample_count = reader.read_u32_be()?;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let raw_sample_size = c.u32_be(f.sample_size)?;
+        let sample_count = c.u32_be(f.sample_count)?;
         let mode = if let Some(sample_size) = NonZeroU32::new(raw_sample_size) {
             SampleSizeMode::Uniform {
                 sample_size,
@@ -308,20 +402,29 @@ impl WireDecode for SampleSizeBox {
             let expected = count
                 .checked_mul(4)
                 .ok_or(Mp4FormatError::SizeOverflow("stsz entry_size table"))?;
-            if reader.remaining() < expected {
+            if c.remaining() < expected {
                 return Err(Mp4FormatError::BoxTruncated {
                     box_type: FourCC::STSZ,
                     expected: expected as u64,
-                    actual: reader.remaining() as u64,
+                    actual: c.remaining() as u64,
                 });
             }
             let mut sizes = Vec::with_capacity(count);
-            for _ in 0..count {
-                sizes.push(reader.read_u32_be()?);
+            for idx in 0..count {
+                sizes.push(c.u32_be_indexed(f.entry_size, idx as u32)?);
             }
             SampleSizeMode::Variable(sizes)
         };
         Ok(Self { full_header, mode })
+    }
+}
+
+impl WireDecode for SampleSizeBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -353,10 +456,14 @@ impl WireEncode for SampleSizeBox {
 }
 
 /// ISO/IEC 14496-12 §8.7.3.3 `CompactSampleSizeBox` (`stz2` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stz2")]
+#[wire_transient(reserved)]
+#[wire_transient(sample_count)]
 pub struct CompactSampleSizeBox {
     pub full_header: FullBoxHeader,
     pub field_size: u8,
+    #[wire(unit = "bytes")]
     pub sample_sizes: Vec<u16>,
 }
 
@@ -369,27 +476,29 @@ impl CompactSampleSizeBox {
     }
 }
 
-impl WireDecode for CompactSampleSizeBox {
+impl WireInspect for CompactSampleSizeBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        reader.advance(3)?; // reserved[3]
-        let field_size = reader.read_u8()?;
-        let sample_count = reader.read_u32_be()? as usize;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        c.advance(f.reserved, 3)?;
+        let field_size = c.u8(f.field_size)?;
+        let sample_count = c.u32_be(f.sample_count)? as usize;
         let mut sample_sizes = Vec::with_capacity(sample_count);
         match field_size {
             4 => {
                 let byte_len = sample_count.div_ceil(2);
-                if reader.remaining() < byte_len {
+                if c.remaining() < byte_len {
                     return Err(Mp4FormatError::BoxTruncated {
                         box_type: FourCC::STZ2,
                         expected: byte_len as u64,
-                        actual: reader.remaining() as u64,
+                        actual: c.remaining() as u64,
                     });
                 }
                 for pair_idx in 0..byte_len {
-                    let b = reader.read_u8()?;
+                    let b = c.u8_indexed(f.sample_sizes, pair_idx as u32)?;
                     sample_sizes.push(u16::from(b >> 4));
                     if pair_idx * 2 + 1 < sample_count {
                         sample_sizes.push(u16::from(b & 0x0F));
@@ -397,30 +506,30 @@ impl WireDecode for CompactSampleSizeBox {
                 }
             }
             8 => {
-                if reader.remaining() < sample_count {
+                if c.remaining() < sample_count {
                     return Err(Mp4FormatError::BoxTruncated {
                         box_type: FourCC::STZ2,
                         expected: sample_count as u64,
-                        actual: reader.remaining() as u64,
+                        actual: c.remaining() as u64,
                     });
                 }
-                for _ in 0..sample_count {
-                    sample_sizes.push(u16::from(reader.read_u8()?));
+                for idx in 0..sample_count {
+                    sample_sizes.push(u16::from(c.u8_indexed(f.sample_sizes, idx as u32)?));
                 }
             }
             16 => {
                 let byte_len = sample_count
                     .checked_mul(2)
                     .ok_or(Mp4FormatError::SizeOverflow("stz2 16-bit table"))?;
-                if reader.remaining() < byte_len {
+                if c.remaining() < byte_len {
                     return Err(Mp4FormatError::BoxTruncated {
                         box_type: FourCC::STZ2,
                         expected: byte_len as u64,
-                        actual: reader.remaining() as u64,
+                        actual: c.remaining() as u64,
                     });
                 }
-                for _ in 0..sample_count {
-                    sample_sizes.push(reader.read_u16_be()?);
+                for idx in 0..sample_count {
+                    sample_sizes.push(c.u16_be_indexed(f.sample_sizes, idx as u32)?);
                 }
             }
             other => {
@@ -436,6 +545,15 @@ impl WireDecode for CompactSampleSizeBox {
             field_size,
             sample_sizes,
         })
+    }
+}
+
+impl WireDecode for CompactSampleSizeBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -480,10 +598,48 @@ impl WireEncode for CompactSampleSizeBox {
 }
 
 /// ISO/IEC 14496-12 §8.7.5 `ChunkOffsetBox` (`stco` 32-bit or `co64` 64-bit).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "chunk_offset_box")]
+#[wire_transient(entry_count)]
 pub struct ChunkOffsetBox {
     pub full_header: FullBoxHeader,
+    #[wire(hex)]
     pub offsets: Vec<u64>,
+}
+
+impl WireInspectWith<bool> for ChunkOffsetBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, is_64bit: bool) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let count = c.u32_be(f.entry_count)? as usize;
+        let elem_bytes = if is_64bit { 8usize } else { 4usize };
+        let expected = count
+            .checked_mul(elem_bytes)
+            .ok_or(Mp4FormatError::SizeOverflow("chunk offset entries"))?;
+        if c.remaining() < expected {
+            return Err(Mp4FormatError::BoxTruncated {
+                box_type: if is_64bit { FourCC::CO64 } else { FourCC::STCO },
+                expected: expected as u64,
+                actual: c.remaining() as u64,
+            });
+        }
+        let mut offsets = Vec::with_capacity(count);
+        for idx in 0..count {
+            let offset = if is_64bit {
+                c.u64_be_indexed(f.offsets, idx as u32)?
+            } else {
+                u64::from(c.u32_be_indexed(f.offsets, idx as u32)?)
+            };
+            offsets.push(offset);
+        }
+        Ok(Self {
+            full_header,
+            offsets,
+        })
+    }
 }
 
 impl ChunkOffsetBox {
@@ -493,49 +649,11 @@ impl ChunkOffsetBox {
     }
 
     pub fn decode_stco<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Mp4FormatResult<Self> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let count = reader.read_u32_be()? as usize;
-        let expected = count
-            .checked_mul(4)
-            .ok_or(Mp4FormatError::SizeOverflow("stco entries"))?;
-        if reader.remaining() < expected {
-            return Err(Mp4FormatError::BoxTruncated {
-                box_type: FourCC::STCO,
-                expected: expected as u64,
-                actual: reader.remaining() as u64,
-            });
-        }
-        let mut offsets = Vec::with_capacity(count);
-        for _ in 0..count {
-            offsets.push(u64::from(reader.read_u32_be()?));
-        }
-        Ok(Self {
-            full_header,
-            offsets,
-        })
+        Self::decode_wire_with(reader, false)
     }
 
     pub fn decode_co64<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Mp4FormatResult<Self> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let count = reader.read_u32_be()? as usize;
-        let expected = count
-            .checked_mul(8)
-            .ok_or(Mp4FormatError::SizeOverflow("co64 entries"))?;
-        if reader.remaining() < expected {
-            return Err(Mp4FormatError::BoxTruncated {
-                box_type: FourCC::CO64,
-                expected: expected as u64,
-                actual: reader.remaining() as u64,
-            });
-        }
-        let mut offsets = Vec::with_capacity(count);
-        for _ in 0..count {
-            offsets.push(reader.read_u64_be()?);
-        }
-        Ok(Self {
-            full_header,
-            offsets,
-        })
+        Self::decode_wire_with(reader, true)
     }
 
     pub fn encode_stco(&self, writer: &mut ByteWriter<'_>) -> Mp4FormatResult<()> {
@@ -564,36 +682,43 @@ impl ChunkOffsetBox {
 }
 
 /// ISO/IEC 14496-12 §8.6.2 `SyncSampleBox` (`stss` FullBox payload, 1-based sample numbers).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stss")]
+#[wire_transient(entry_count)]
+#[wire_scope(entry)]
 pub struct SyncSampleBox {
     pub full_header: FullBoxHeader,
     pub sample_numbers: Vec<NonZeroU32>,
 }
 
-impl WireDecode for SyncSampleBox {
+impl WireInspect for SyncSampleBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let count = reader.read_u32_be()? as usize;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let count = c.u32_be(f.entry_count)? as usize;
         let expected = count
             .checked_mul(4)
             .ok_or(Mp4FormatError::SizeOverflow("stss entries"))?;
-        if reader.remaining() < expected {
+        if c.remaining() < expected {
             return Err(Mp4FormatError::BoxTruncated {
                 box_type: FourCC::STSS,
                 expected: expected as u64,
-                actual: reader.remaining() as u64,
+                actual: c.remaining() as u64,
             });
         }
         let mut sample_numbers = Vec::with_capacity(count);
-        for _ in 0..count {
-            let num = NonZeroU32::new(reader.read_u32_be()?).ok_or_else(|| {
-                Mp4FormatError::InvalidField {
-                    box_type: FourCC::STSS,
-                    field: "sample_number",
-                    reason: "stss sample_number is 1-based and cannot be 0".to_owned(),
-                }
+        for idx in 0..count {
+            let num = c.scope_indexed(f.entry, idx as u32, |ec| {
+                ec.try_map_u32_be(f.sample_numbers, |raw| {
+                    NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
+                        box_type: FourCC::STSS,
+                        field: "sample_number",
+                        reason: "stss sample_number is 1-based and cannot be 0".to_owned(),
+                    })
+                })
             })?;
             sample_numbers.push(num);
         }
@@ -601,6 +726,15 @@ impl WireDecode for SyncSampleBox {
             full_header,
             sample_numbers,
         })
+    }
+}
+
+impl WireDecode for SyncSampleBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

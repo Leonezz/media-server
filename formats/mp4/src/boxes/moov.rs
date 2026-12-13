@@ -1,5 +1,8 @@
 use bytes::{Buf, BytesMut};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireInspectWith, WireSchema,
+};
 
 use crate::{
     boxes::{
@@ -9,30 +12,51 @@ use crate::{
     },
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
-    header::{FullBoxHeader, encode_box, encode_raw_box, parse_child_boxes},
+    header::{FullBoxHeader, decode_child_boxes, encode_box, encode_raw_box, finish_exact_sub},
 };
 
 /// ISO/IEC 14496-12 §8.6.5 `EditBox` (`edts`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "edts")]
+#[wire_scope(child_box)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(unknown_box)]
 pub struct EditBox {
     pub elst: EditListBox,
 }
 
-impl WireDecode for EditBox {
+impl WireInspect for EditBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut elst = None;
-        for child in parse_child_boxes(reader.read_remaining_bytes())? {
-            if child.header.box_type == FourCC::ELST && elst.is_none() {
-                elst = Some(EditListBox::decode_exact(child.payload)?);
+        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+            if hdr.box_type == FourCC::ELST && elst.is_none() {
+                let parsed = sub.scope(f.elst, EditListBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                elst = Some(parsed);
+            } else {
+                sub.advance(f.unknown_box, sub.remaining())?;
             }
-        }
+            Ok(())
+        })?;
         let elst = elst.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::EDTS,
             child: FourCC::ELST,
         })?;
         Ok(Self { elst })
+    }
+}
+
+impl WireDecode for EditBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -46,7 +70,13 @@ impl WireEncode for EditBox {
 }
 
 /// ISO/IEC 14496-12 §8.5.1 `SampleTableBox` (`stbl`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stbl")]
+#[wire_scope(child_box)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_scope(stz2)]
+#[wire_transient(unknown_box)]
 pub struct SampleTableBox {
     pub stsd: SampleDescriptionBox,
     pub stts: TimeToSampleBox,
@@ -57,10 +87,12 @@ pub struct SampleTableBox {
     pub stss: Option<SyncSampleBox>,
 }
 
-impl WireDecode for SampleTableBox {
+impl WireInspect for SampleTableBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut stsd = None;
         let mut stts = None;
         let mut ctts = None;
@@ -69,39 +101,49 @@ impl WireDecode for SampleTableBox {
         let mut stco = None;
         let mut stss = None;
 
-        for child in parse_child_boxes(reader.read_remaining_bytes())? {
-            let t = child.header.box_type;
+        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+            let t = hdr.box_type;
             if t == FourCC::STSD && stsd.is_none() {
-                stsd = Some(SampleDescriptionBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.stsd, SampleDescriptionBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                stsd = Some(parsed);
             } else if t == FourCC::STTS && stts.is_none() {
-                stts = Some(TimeToSampleBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.stts, TimeToSampleBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                stts = Some(parsed);
             } else if t == FourCC::CTTS && ctts.is_none() {
-                ctts = Some(CompositionOffsetBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.ctts, CompositionOffsetBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                ctts = Some(parsed);
             } else if t == FourCC::STSC && stsc.is_none() {
-                stsc = Some(SampleToChunkBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.stsc, SampleToChunkBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                stsc = Some(parsed);
             } else if t == FourCC::STSZ && stsz.is_none() {
-                stsz = Some(SampleSizeBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.stsz, SampleSizeBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                stsz = Some(parsed);
             } else if t == FourCC::STZ2 && stsz.is_none() {
-                let compact = CompactSampleSizeBox::decode_exact(child.payload)?;
+                let compact = sub.scope(f.stz2, CompactSampleSizeBox::decode_wire)?;
+                finish_exact_sub(sub)?;
                 stsz = Some(compact.into_sample_size_box());
             } else if t == FourCC::STCO && stco.is_none() {
-                let mut r = ByteReader::from_bytes(child.payload);
-                let parsed = ChunkOffsetBox::decode_stco(&mut r)?;
-                if r.has_remaining() {
-                    return Err(wire_codec::WireCodecError::TrailingBytes(r.remaining()).into());
-                }
+                let parsed = sub.scope(f.stco, |sc| ChunkOffsetBox::decode_wire_with(sc, false))?;
+                finish_exact_sub(sub)?;
                 stco = Some(parsed);
             } else if t == FourCC::CO64 && stco.is_none() {
-                let mut r = ByteReader::from_bytes(child.payload);
-                let parsed = ChunkOffsetBox::decode_co64(&mut r)?;
-                if r.has_remaining() {
-                    return Err(wire_codec::WireCodecError::TrailingBytes(r.remaining()).into());
-                }
+                let parsed = sub.scope(f.stco, |sc| ChunkOffsetBox::decode_wire_with(sc, true))?;
+                finish_exact_sub(sub)?;
                 stco = Some(parsed);
             } else if t == FourCC::STSS && stss.is_none() {
-                stss = Some(SyncSampleBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.stss, SyncSampleBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                stss = Some(parsed);
+            } else {
+                sub.advance(f.unknown_box, sub.remaining())?;
             }
-        }
+            Ok(())
+        })?;
 
         let stsd = stsd.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::STBL,
@@ -133,6 +175,15 @@ impl WireDecode for SampleTableBox {
             stco,
             stss,
         })
+    }
+}
+
+impl WireDecode for SampleTableBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -170,26 +221,47 @@ impl WireEncode for SampleTableBox {
 }
 
 /// ISO/IEC 14496-12 §8.4.4 `MediaInformationBox` (`minf`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "minf")]
+#[wire_scope(child_box)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(unknown_box)]
 pub struct MediaInformationBox {
     pub stbl: SampleTableBox,
 }
 
-impl WireDecode for MediaInformationBox {
+impl WireInspect for MediaInformationBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut stbl = None;
-        for child in parse_child_boxes(reader.read_remaining_bytes())? {
-            if child.header.box_type == FourCC::STBL && stbl.is_none() {
-                stbl = Some(SampleTableBox::decode_exact(child.payload)?);
+        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+            if hdr.box_type == FourCC::STBL && stbl.is_none() {
+                let parsed = sub.scope(f.stbl, SampleTableBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                stbl = Some(parsed);
+            } else {
+                sub.advance(f.unknown_box, sub.remaining())?;
             }
-        }
+            Ok(())
+        })?;
         let stbl = stbl.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::MINF,
             child: FourCC::STBL,
         })?;
         Ok(Self { stbl })
+    }
+}
+
+impl WireDecode for MediaInformationBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -228,30 +300,46 @@ impl MediaInformationBox {
 }
 
 /// ISO/IEC 14496-12 §8.4.1 `MediaBox` (`mdia`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "mdia")]
+#[wire_scope(child_box)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(unknown_box)]
 pub struct MediaBox {
     pub mdhd: MediaHeaderBox,
     pub hdlr: HandlerBox,
     pub minf: MediaInformationBox,
 }
 
-impl WireDecode for MediaBox {
+impl WireInspect for MediaBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut mdhd = None;
         let mut hdlr = None;
         let mut minf = None;
-        for child in parse_child_boxes(reader.read_remaining_bytes())? {
-            let t = child.header.box_type;
+        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+            let t = hdr.box_type;
             if t == FourCC::MDHD && mdhd.is_none() {
-                mdhd = Some(MediaHeaderBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.mdhd, MediaHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                mdhd = Some(parsed);
             } else if t == FourCC::HDLR && hdlr.is_none() {
-                hdlr = Some(HandlerBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.hdlr, HandlerBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                hdlr = Some(parsed);
             } else if t == FourCC::MINF && minf.is_none() {
-                minf = Some(MediaInformationBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.minf, MediaInformationBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                minf = Some(parsed);
+            } else {
+                sub.advance(f.unknown_box, sub.remaining())?;
             }
-        }
+            Ok(())
+        })?;
         let mdhd = mdhd.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::MDIA,
             child: FourCC::MDHD,
@@ -268,6 +356,15 @@ impl WireDecode for MediaBox {
     }
 }
 
+impl WireDecode for MediaBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
 impl WireEncode for MediaBox {
     type Error = Mp4FormatError;
 
@@ -281,30 +378,46 @@ impl WireEncode for MediaBox {
 }
 
 /// ISO/IEC 14496-12 §8.3.1 `TrackBox` (`trak`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "trak")]
+#[wire_scope(child_box)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(unknown_box)]
 pub struct TrackBox {
     pub tkhd: TrackHeaderBox,
     pub edts: Option<EditBox>,
     pub mdia: MediaBox,
 }
 
-impl WireDecode for TrackBox {
+impl WireInspect for TrackBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut tkhd = None;
         let mut edts = None;
         let mut mdia = None;
-        for child in parse_child_boxes(reader.read_remaining_bytes())? {
-            let t = child.header.box_type;
+        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+            let t = hdr.box_type;
             if t == FourCC::TKHD && tkhd.is_none() {
-                tkhd = Some(TrackHeaderBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.tkhd, TrackHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                tkhd = Some(parsed);
             } else if t == FourCC::EDTS && edts.is_none() {
-                edts = Some(EditBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.edts, EditBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                edts = Some(parsed);
             } else if t == FourCC::MDIA && mdia.is_none() {
-                mdia = Some(MediaBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.mdia, MediaBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                mdia = Some(parsed);
+            } else {
+                sub.advance(f.unknown_box, sub.remaining())?;
             }
-        }
+            Ok(())
+        })?;
         let tkhd = tkhd.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::TRAK,
             child: FourCC::TKHD,
@@ -314,6 +427,15 @@ impl WireDecode for TrackBox {
             child: FourCC::MDIA,
         })?;
         Ok(Self { tkhd, edts, mdia })
+    }
+}
+
+impl WireDecode for TrackBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -331,31 +453,49 @@ impl WireEncode for TrackBox {
 }
 
 /// ISO/IEC 14496-12 §8.2.1 `MovieBox` (`moov`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "moov")]
+#[wire_scope(child_box)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(mvex)]
+#[wire_transient(unknown_box)]
 pub struct MovieBox {
     pub mvhd: MovieHeaderBox,
     pub tracks: Vec<TrackBox>,
     /// True when `mvex` (`MovieExtendsBox`) is present, indicating fragmented MP4.
+    #[wire(skip)]
     pub has_mvex: bool,
 }
 
-impl WireDecode for MovieBox {
+impl WireInspect for MovieBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         let mut mvhd = None;
         let mut tracks = Vec::new();
         let mut has_mvex = false;
-        for child in parse_child_boxes(reader.read_remaining_bytes())? {
-            let t = child.header.box_type;
+        decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+            let t = hdr.box_type;
             if t == FourCC::MVHD && mvhd.is_none() {
-                mvhd = Some(MovieHeaderBox::decode_exact(child.payload)?);
+                let parsed = sub.scope(f.mvhd, MovieHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                mvhd = Some(parsed);
             } else if t == FourCC::TRAK {
-                tracks.push(TrackBox::decode_exact(child.payload)?);
+                let idx = tracks.len() as u32;
+                let parsed = sub.scope_indexed(f.tracks, idx, TrackBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                tracks.push(parsed);
             } else if t == FourCC::MVEX {
                 has_mvex = true;
+                sub.advance(f.mvex, sub.remaining())?;
+            } else {
+                sub.advance(f.unknown_box, sub.remaining())?;
             }
-        }
+            Ok(())
+        })?;
         let mvhd = mvhd.ok_or(Mp4FormatError::MissingRequiredBox {
             parent: FourCC::MOOV,
             child: FourCC::MVHD,
@@ -365,6 +505,15 @@ impl WireDecode for MovieBox {
             tracks,
             has_mvex,
         })
+    }
+}
+
+impl WireDecode for MovieBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

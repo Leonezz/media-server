@@ -1,15 +1,21 @@
+use std::borrow::Cow;
+
 use bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue, WireDecode,
+    WireEncode, WireInspect, WireSchema,
+};
 
 use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 
 /// ISO/IEC 14496-12 §8.4.3 track handler classification (`hdlr.handler_type`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
 pub enum HandlerType {
     Video,
     Audio,
     Hint,
     Meta,
+    #[inspect(none)]
     Other(FourCC),
 }
 
@@ -44,9 +50,13 @@ impl From<HandlerType> for FourCC {
 }
 
 /// ISO/IEC 14496-12 §8.4.3 `HandlerBox` (`hdlr` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "hdlr")]
+#[wire_transient(pre_defined)]
+#[wire_transient(reserved)]
 pub struct HandlerBox {
     pub full_header: FullBoxHeader,
+    #[wire(fourcc)]
     pub handler_type: HandlerType,
     pub name: String,
 }
@@ -69,16 +79,20 @@ impl HandlerBox {
     }
 }
 
-impl WireDecode for HandlerBox {
+impl WireInspect for HandlerBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        reader.advance(4)?; // pre_defined / component_type
-        let handler_type = HandlerType::from(FourCC::new(reader.read_array::<4>()?));
-        reader.advance(12)?; // reserved[3]
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        c.advance(f.pre_defined, 4)?;
+        let handler_type = c.try_map_u32_be(f.handler_type, |raw| {
+            Ok::<_, Mp4FormatError>(HandlerType::from(FourCC::from_be_u32(raw)))
+        })?;
+        c.advance(f.reserved, 12)?;
 
-        let raw_name = reader.read_remaining_bytes();
+        let raw_name = c.remaining_bytes(f.name);
         // ISOBMFF uses NUL-terminated UTF-8; legacy QuickTime uses length-prefixed Pascal string.
         let name_bytes = if raw_name.last() == Some(&0) {
             let end = raw_name
@@ -92,12 +106,24 @@ impl WireDecode for HandlerBox {
             &raw_name[..]
         };
         let name = String::from_utf8_lossy(name_bytes).into_owned();
+        c.annotate_field(f.name, || {
+            (SyntaxValue::Text(Cow::Owned(name.clone())), None)
+        });
 
         Ok(Self {
             full_header,
             handler_type,
             name,
         })
+    }
+}
+
+impl WireDecode for HandlerBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

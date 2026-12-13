@@ -1,5 +1,8 @@
 use bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::{
     boxes::mvhd::IDENTITY_MATRIX, errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader,
@@ -16,20 +19,31 @@ impl TrackHeaderFlags {
 }
 
 /// ISO/IEC 14496-12 §8.3.2 `TrackHeaderBox` (`tkhd` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "tkhd")]
+#[wire_transient(reserved_32)]
+#[wire_transient(reserved_64)]
+#[wire_transient(reserved_16)]
+#[wire_computed(width_px, unit = "px")]
+#[wire_computed(height_px, unit = "px")]
 pub struct TrackHeaderBox {
     pub full_header: FullBoxHeader,
     pub creation_time: u64,
     pub modification_time: u64,
     pub track_id: u32,
+    #[wire(unit = "ticks")]
     pub duration: u64,
     pub layer: i16,
     pub alternate_group: i16,
+    #[wire(hex)]
     pub volume: i16,
+    #[wire(hex)]
     pub matrix: [i32; 9],
     /// Fixed-point 16.16 display width.
+    #[wire(hex)]
     pub width_fixed: u32,
     /// Fixed-point 16.16 display height.
+    #[wire(hex)]
     pub height_fixed: u32,
 }
 
@@ -88,27 +102,29 @@ impl TrackHeaderBox {
     }
 }
 
-impl WireDecode for TrackHeaderBox {
+impl WireInspect for TrackHeaderBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
         let (creation_time, modification_time, track_id, duration) = match full_header.version {
             0 => {
-                let c = u64::from(reader.read_u32_be()?);
-                let m = u64::from(reader.read_u32_be()?);
-                let tid = reader.read_u32_be()?;
-                reader.advance(4)?; // reserved
-                let dur = u64::from(reader.read_u32_be()?);
-                (c, m, tid, dur)
+                let ct = u64::from(c.u32_be(f.creation_time)?);
+                let mt = u64::from(c.u32_be(f.modification_time)?);
+                let tid = c.u32_be(f.track_id)?;
+                c.advance(f.reserved_32, 4)?;
+                let dur = u64::from(c.u32_be(f.duration)?);
+                (ct, mt, tid, dur)
             }
             1 => {
-                let c = reader.read_u64_be()?;
-                let m = reader.read_u64_be()?;
-                let tid = reader.read_u32_be()?;
-                reader.advance(4)?; // reserved
-                let dur = reader.read_u64_be()?;
-                (c, m, tid, dur)
+                let ct = c.u64_be(f.creation_time)?;
+                let mt = c.u64_be(f.modification_time)?;
+                let tid = c.u32_be(f.track_id)?;
+                c.advance(f.reserved_32, 4)?;
+                let dur = c.u64_be(f.duration)?;
+                (ct, mt, tid, dur)
             }
             v => {
                 return Err(Mp4FormatError::UnsupportedVersion {
@@ -117,17 +133,30 @@ impl WireDecode for TrackHeaderBox {
                 });
             }
         };
-        reader.advance(8)?; // reserved[2]
-        let layer = reader.read_i16_be()?;
-        let alternate_group = reader.read_i16_be()?;
-        let volume = reader.read_i16_be()?;
-        reader.advance(2)?; // reserved
+        c.advance(f.reserved_64, 8)?;
+        let layer = c.i16_be(f.layer)?;
+        let alternate_group = c.i16_be(f.alternate_group)?;
+        let volume = c.i16_be(f.volume)?;
+        c.advance(f.reserved_16, 2)?;
         let mut matrix = [0i32; 9];
-        for entry in &mut matrix {
-            *entry = reader.read_i32_be()?;
+        for (idx, entry) in matrix.iter_mut().enumerate() {
+            *entry = c.i32_be_indexed(f.matrix, idx as u32)?;
         }
-        let width_fixed = reader.read_u32_be()?;
-        let height_fixed = reader.read_u32_be()?;
+        let width_fixed = c.u32_be(f.width_fixed)?;
+        let height_fixed = c.u32_be(f.height_fixed)?;
+
+        c.computed(f.width_px, || {
+            (
+                SyntaxValue::UInt(u64::from((width_fixed >> 16) as u16)),
+                None,
+            )
+        });
+        c.computed(f.height_px, || {
+            (
+                SyntaxValue::UInt(u64::from((height_fixed >> 16) as u16)),
+                None,
+            )
+        });
 
         Ok(Self {
             full_header,
@@ -142,6 +171,15 @@ impl WireDecode for TrackHeaderBox {
             width_fixed,
             height_fixed,
         })
+    }
+}
+
+impl WireDecode for TrackHeaderBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

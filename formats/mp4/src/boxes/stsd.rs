@@ -1,28 +1,43 @@
 use bytes::{Buf, Bytes, BytesMut};
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue, WireDecode,
+    WireEncode, WireInspect, WireInspectWith, WireSchema,
+};
 
 use crate::{
     descriptors::EsdsBox,
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
-    header::{FullBoxHeader, encode_box, encode_raw_box, parse_child_boxes},
+    header::{FullBoxHeader, decode_child_boxes, encode_box, encode_raw_box, finish_exact_sub},
 };
 
 /// `pasp` (`PixelAspectRatioBox`, ISO/IEC 14496-12 §12.1.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "pasp")]
 pub struct PixelAspectRatioBox {
     pub h_spacing: u32,
     pub v_spacing: u32,
 }
 
+impl WireInspect for PixelAspectRatioBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        Ok(Self {
+            h_spacing: c.u32_be(f.h_spacing)?,
+            v_spacing: c.u32_be(f.v_spacing)?,
+        })
+    }
+}
+
 impl WireDecode for PixelAspectRatioBox {
     type Error = Mp4FormatError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            h_spacing: reader.read_u32_be()?,
-            v_spacing: reader.read_u32_be()?,
-        })
+        Self::decode_wire(reader)
     }
 }
 
@@ -37,22 +52,37 @@ impl WireEncode for PixelAspectRatioBox {
 }
 
 /// `btrt` (`BitRateBox`, ISO/IEC 14496-12 §8.5.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "btrt")]
 pub struct BitRateBox {
+    #[wire(unit = "bytes")]
     pub buffer_size_db: u32,
+    #[wire(unit = "bps")]
     pub max_bitrate: u32,
+    #[wire(unit = "bps")]
     pub avg_bitrate: u32,
+}
+
+impl WireInspect for BitRateBox {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        Ok(Self {
+            buffer_size_db: c.u32_be(f.buffer_size_db)?,
+            max_bitrate: c.u32_be(f.max_bitrate)?,
+            avg_bitrate: c.u32_be(f.avg_bitrate)?,
+        })
+    }
 }
 
 impl WireDecode for BitRateBox {
     type Error = Mp4FormatError;
 
+    #[inline]
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            buffer_size_db: reader.read_u32_be()?,
-            max_bitrate: reader.read_u32_be()?,
-            avg_bitrate: reader.read_u32_be()?,
-        })
+        Self::decode_wire(reader)
     }
 }
 
@@ -68,12 +98,23 @@ impl WireEncode for BitRateBox {
 }
 
 /// Common 78-byte `VisualSampleEntry` header (ISO/IEC 14496-12 §12.1.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "visual_sample_entry_header")]
+#[wire_transient(reserved_6)]
+#[wire_transient(pre_defined_2)]
+#[wire_transient(reserved_2)]
+#[wire_transient(pre_defined_12)]
+#[wire_transient(reserved_4)]
+#[wire_transient(pre_defined_trailing)]
 pub struct VisualSampleEntryHeader {
     pub data_reference_index: u16,
+    #[wire(unit = "px")]
     pub width: u16,
+    #[wire(unit = "px")]
     pub height: u16,
+    #[wire(hex)]
     pub horiz_resolution: u32,
+    #[wire(hex)]
     pub vert_resolution: u32,
     pub frame_count: u16,
     pub compressor_name: [u8; 32],
@@ -95,24 +136,26 @@ impl VisualSampleEntryHeader {
     }
 }
 
-impl WireDecode for VisualSampleEntryHeader {
+impl WireInspect for VisualSampleEntryHeader {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        reader.advance(6)?; // reserved[6]
-        let data_reference_index = reader.read_u16_be()?;
-        reader.advance(2)?; // pre_defined
-        reader.advance(2)?; // reserved
-        reader.advance(12)?; // pre_defined[3]
-        let width = reader.read_u16_be()?;
-        let height = reader.read_u16_be()?;
-        let horiz_resolution = reader.read_u32_be()?;
-        let vert_resolution = reader.read_u32_be()?;
-        reader.advance(4)?; // reserved
-        let frame_count = reader.read_u16_be()?;
-        let compressor_name = reader.read_array::<32>()?;
-        let depth = reader.read_u16_be()?;
-        reader.advance(2)?; // pre_defined (-1)
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        c.advance(f.reserved_6, 6)?;
+        let data_reference_index = c.u16_be(f.data_reference_index)?;
+        c.advance(f.pre_defined_2, 2)?;
+        c.advance(f.reserved_2, 2)?;
+        c.advance(f.pre_defined_12, 12)?;
+        let width = c.u16_be(f.width)?;
+        let height = c.u16_be(f.height)?;
+        let horiz_resolution = c.u32_be(f.horiz_resolution)?;
+        let vert_resolution = c.u32_be(f.vert_resolution)?;
+        c.advance(f.reserved_4, 4)?;
+        let frame_count = c.u16_be(f.frame_count)?;
+        let compressor_name = c.array::<32>(f.compressor_name)?;
+        let depth = c.u16_be(f.depth)?;
+        c.advance(f.pre_defined_trailing, 2)?;
 
         Ok(Self {
             data_reference_index,
@@ -124,6 +167,15 @@ impl WireDecode for VisualSampleEntryHeader {
             compressor_name,
             depth,
         })
+    }
+}
+
+impl WireDecode for VisualSampleEntryHeader {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -150,13 +202,28 @@ impl WireEncode for VisualSampleEntryHeader {
 }
 
 /// `AudioSampleEntry` header (ISO/IEC 14496-12 §12.2.3, plus QuickTime v1/v2 extension skip).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "audio_sample_entry_header")]
+#[wire_transient(reserved_6)]
+#[wire_transient(revision)]
+#[wire_transient(vendor)]
+#[wire_transient(pre_defined)]
+#[wire_transient(reserved_2)]
+#[wire_transient(sample_rate_fixed, hex)]
+#[wire_transient(qt_v1_ext)]
+#[wire_transient(qt_v2_struct_size)]
+#[wire_transient(qt_v2_sample_rate)]
+#[wire_transient(qt_v2_channels)]
+#[wire_transient(qt_v2_ext)]
+#[wire_computed(computed_sample_rate_hz, unit = "Hz")]
 pub struct AudioSampleEntryHeader {
     pub data_reference_index: u16,
     pub version: u16,
     pub channel_count: u16,
+    #[wire(unit = "bits")]
     pub sample_size: u16,
     /// Sample rate in Hz (for v0/v1: integer part of 16.16 fixed-point; for v2: truncated `f64`).
+    #[wire(skip)]
     pub sample_rate_hz: u32,
 }
 
@@ -172,34 +239,36 @@ impl AudioSampleEntryHeader {
     }
 }
 
-impl WireDecode for AudioSampleEntryHeader {
+impl WireInspect for AudioSampleEntryHeader {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        reader.advance(6)?; // reserved[6]
-        let data_reference_index = reader.read_u16_be()?;
-        let version = reader.read_u16_be()?;
-        reader.advance(2)?; // revision
-        reader.advance(4)?; // vendor
-        let mut channel_count = reader.read_u16_be()?;
-        let sample_size = reader.read_u16_be()?;
-        reader.advance(2)?; // pre_defined / compression_id
-        reader.advance(2)?; // reserved / packet_size
-        let sample_rate_fixed = reader.read_u32_be()?;
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        c.advance(f.reserved_6, 6)?;
+        let data_reference_index = c.u16_be(f.data_reference_index)?;
+        let version = c.u16_be(f.version)?;
+        c.advance(f.revision, 2)?;
+        c.advance(f.vendor, 4)?;
+        let mut channel_count = c.u16_be(f.channel_count)?;
+        let sample_size = c.u16_be(f.sample_size)?;
+        c.advance(f.pre_defined, 2)?;
+        c.advance(f.reserved_2, 2)?;
+        let sample_rate_fixed = c.u32_be(f.sample_rate_fixed)?;
         let mut sample_rate_hz = sample_rate_fixed >> 16;
 
         match version {
             0 => {}
             1 => {
                 // QuickTime Sound Sample Description v1 adds 16 bytes before child boxes.
-                reader.advance(16)?;
+                c.advance(f.qt_v1_ext, 16)?;
             }
             2 => {
                 // QuickTime Sound Sample Description v2 adds 36 bytes after offset 28 (total 64B payload).
-                let _struct_size = reader.read_u32_be()?;
-                let f64_rate = reader.read_f64_be()?;
-                let v2_channels = reader.read_u32_be()?;
-                reader.advance(20)?; // always7F000000 + constBitsPerChannel + flags + bytesPerPkt + framesPerPkt
+                let _struct_size = c.u32_be(f.qt_v2_struct_size)?;
+                let f64_rate = c.f64_be(f.qt_v2_sample_rate)?;
+                let v2_channels = c.u32_be(f.qt_v2_channels)?;
+                c.advance(f.qt_v2_ext, 20)?;
                 if f64_rate.is_finite() && f64_rate > 0.0 {
                     sample_rate_hz = f64_rate.round() as u32;
                 }
@@ -216,6 +285,10 @@ impl WireDecode for AudioSampleEntryHeader {
             }
         }
 
+        c.computed(f.computed_sample_rate_hz, || {
+            (SyntaxValue::UInt(u64::from(sample_rate_hz)), None)
+        });
+
         Ok(Self {
             data_reference_index,
             version,
@@ -223,6 +296,15 @@ impl WireDecode for AudioSampleEntryHeader {
             sample_size,
             sample_rate_hz,
         })
+    }
+}
+
+impl WireDecode for AudioSampleEntryHeader {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 
@@ -244,7 +326,7 @@ impl WireEncode for AudioSampleEntryHeader {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum AvcSampleEntryKind {
     Avc1,
     Avc3,
@@ -259,7 +341,7 @@ impl AvcSampleEntryKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum HevcSampleEntryKind {
     Hvc1,
     Hev1,
@@ -275,7 +357,21 @@ impl HevcSampleEntryKind {
 }
 
 /// Strongly-typed `stsd` Sample Entry (ISO/IEC 14496-12 / -14 / -15, AV1, VPx, Opus).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "sample_entry")]
+#[wire_scope(visual)]
+#[wire_scope(audio)]
+#[wire_scope(child_box)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(codec_config)]
+#[wire_scope(pasp)]
+#[wire_scope(btrt)]
+#[wire_scope(esds)]
+#[wire_transient(unknown_box)]
+#[wire_transient(reserved_6)]
+#[wire_transient(data_reference_index)]
+#[wire_transient(unknown_payload)]
 pub enum SampleEntry {
     Avc {
         kind: AvcSampleEntryKind,
@@ -326,26 +422,15 @@ pub enum SampleEntry {
     },
 }
 
-impl SampleEntry {
-    pub fn format(&self) -> FourCC {
-        match self {
-            Self::Avc { kind, .. } => kind.fourcc(),
-            Self::Hevc { kind, .. } => kind.fourcc(),
-            Self::Av1 { .. } => FourCC::AV01,
-            Self::Vp8 { .. } => FourCC::VP08,
-            Self::Vp9 { .. } => FourCC::VP09,
-            Self::Mp4a { .. } => FourCC::MP4A,
-            Self::Opus { .. } => FourCC::OPUS,
-            Self::Unknown { format, .. } => *format,
-        }
-    }
+impl WireInspectWith<FourCC> for SampleEntry {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode_entry(format: FourCC, payload: Bytes) -> Mp4FormatResult<Self> {
-        let mut reader = ByteReader::from_bytes(payload.clone());
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, format: FourCC) -> Result<Self, Self::Error> {
+        let f = &Self::F;
         if format == FourCC::AVC1 || format == FourCC::AVC3 {
-            let visual = VisualSampleEntryHeader::decode(&mut reader)?;
-            let children = parse_child_boxes(reader.read_remaining_bytes())?;
-            let (avcc, pasp, btrt) = extract_visual_children(format, FourCC::AVCC, children)?;
+            let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
+            let (avcc, pasp, btrt) = extract_visual_children(c, format, FourCC::AVCC)?;
             return Ok(Self::Avc {
                 kind: if format == FourCC::AVC1 {
                     AvcSampleEntryKind::Avc1
@@ -359,9 +444,8 @@ impl SampleEntry {
             });
         }
         if format == FourCC::HVC1 || format == FourCC::HEV1 {
-            let visual = VisualSampleEntryHeader::decode(&mut reader)?;
-            let children = parse_child_boxes(reader.read_remaining_bytes())?;
-            let (hvcc, pasp, btrt) = extract_visual_children(format, FourCC::HVCC, children)?;
+            let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
+            let (hvcc, pasp, btrt) = extract_visual_children(c, format, FourCC::HVCC)?;
             return Ok(Self::Hevc {
                 kind: if format == FourCC::HVC1 {
                     HevcSampleEntryKind::Hvc1
@@ -375,9 +459,8 @@ impl SampleEntry {
             });
         }
         if format == FourCC::AV01 {
-            let visual = VisualSampleEntryHeader::decode(&mut reader)?;
-            let children = parse_child_boxes(reader.read_remaining_bytes())?;
-            let (av1c, pasp, btrt) = extract_visual_children(format, FourCC::AV1C, children)?;
+            let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
+            let (av1c, pasp, btrt) = extract_visual_children(c, format, FourCC::AV1C)?;
             return Ok(Self::Av1 {
                 visual,
                 av1c,
@@ -386,9 +469,8 @@ impl SampleEntry {
             });
         }
         if format == FourCC::VP08 || format == FourCC::VP09 {
-            let visual = VisualSampleEntryHeader::decode(&mut reader)?;
-            let children = parse_child_boxes(reader.read_remaining_bytes())?;
-            let (vpcc, pasp, btrt) = extract_visual_children(format, FourCC::VPCC, children)?;
+            let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
+            let (vpcc, pasp, btrt) = extract_visual_children(c, format, FourCC::VPCC)?;
             return Ok(if format == FourCC::VP08 {
                 Self::Vp8 {
                     visual,
@@ -406,17 +488,23 @@ impl SampleEntry {
             });
         }
         if format == FourCC::MP4A {
-            let audio = AudioSampleEntryHeader::decode(&mut reader)?;
-            let children = parse_child_boxes(reader.read_remaining_bytes())?;
+            let audio = c.scope(f.audio, AudioSampleEntryHeader::decode_wire)?;
             let mut esds = None;
             let mut btrt = None;
-            for child in children {
-                if child.header.box_type == FourCC::ESDS && esds.is_none() {
-                    esds = Some(EsdsBox::decode_exact(child.payload)?);
-                } else if child.header.box_type == FourCC::BTRT && btrt.is_none() {
-                    btrt = Some(BitRateBox::decode_exact(child.payload)?);
+            decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+                if hdr.box_type == FourCC::ESDS && esds.is_none() {
+                    let parsed = sub.scope(f.esds, EsdsBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    esds = Some(parsed);
+                } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
+                    let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    btrt = Some(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
                 }
-            }
+                Ok(())
+            })?;
             let esds = esds.ok_or(Mp4FormatError::MissingRequiredBox {
                 parent: FourCC::MP4A,
                 child: FourCC::ESDS,
@@ -424,17 +512,21 @@ impl SampleEntry {
             return Ok(Self::Mp4a { audio, esds, btrt });
         }
         if format == FourCC::OPUS {
-            let audio = AudioSampleEntryHeader::decode(&mut reader)?;
-            let children = parse_child_boxes(reader.read_remaining_bytes())?;
+            let audio = c.scope(f.audio, AudioSampleEntryHeader::decode_wire)?;
             let mut dops = None;
             let mut btrt = None;
-            for child in children {
-                if child.header.box_type == FourCC::DOPS && dops.is_none() {
-                    dops = Some(child.payload);
-                } else if child.header.box_type == FourCC::BTRT && btrt.is_none() {
-                    btrt = Some(BitRateBox::decode_exact(child.payload)?);
+            decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+                if hdr.box_type == FourCC::DOPS && dops.is_none() {
+                    dops = Some(sub.remaining_bytes(f.codec_config));
+                } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
+                    let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
+                    finish_exact_sub(sub)?;
+                    btrt = Some(parsed);
+                } else {
+                    sub.advance(f.unknown_box, sub.remaining())?;
                 }
-            }
+                Ok(())
+            })?;
             let dops = dops.ok_or(Mp4FormatError::MissingRequiredBox {
                 parent: FourCC::OPUS,
                 child: FourCC::DOPS,
@@ -442,17 +534,42 @@ impl SampleEntry {
             return Ok(Self::Opus { audio, dops, btrt });
         }
 
-        let data_reference_index = if payload.len() >= 8 {
-            reader.advance(6)?;
-            reader.read_u16_be()?
+        if c.remaining() >= 8 {
+            let reserved = c.bytes(f.reserved_6, 6)?;
+            let data_reference_index = c.u16_be(f.data_reference_index)?;
+            let rest = c.remaining_bytes(f.unknown_payload);
+            let mut full = BytesMut::with_capacity(8 + rest.len());
+            full.extend_from_slice(&reserved);
+            full.extend_from_slice(&data_reference_index.to_be_bytes());
+            full.extend_from_slice(&rest);
+            Ok(Self::Unknown {
+                format,
+                data_reference_index,
+                payload: full.freeze(),
+            })
         } else {
-            0
-        };
-        Ok(Self::Unknown {
-            format,
-            data_reference_index,
-            payload,
-        })
+            let payload = c.remaining_bytes(f.unknown_payload);
+            Ok(Self::Unknown {
+                format,
+                data_reference_index: 0,
+                payload,
+            })
+        }
+    }
+}
+
+impl SampleEntry {
+    pub fn format(&self) -> FourCC {
+        match self {
+            Self::Avc { kind, .. } => kind.fourcc(),
+            Self::Hevc { kind, .. } => kind.fourcc(),
+            Self::Av1 { .. } => FourCC::AV01,
+            Self::Vp8 { .. } => FourCC::VP08,
+            Self::Vp9 { .. } => FourCC::VP09,
+            Self::Mp4a { .. } => FourCC::MP4A,
+            Self::Opus { .. } => FourCC::OPUS,
+            Self::Unknown { format, .. } => *format,
+        }
     }
 
     fn encode_entry_box(&self) -> Mp4FormatResult<Bytes> {
@@ -535,23 +652,31 @@ fn encode_visual_entry(
     Ok(())
 }
 
-fn extract_visual_children(
+fn extract_visual_children<C: ByteCursor>(
+    c: &mut C,
     parent: FourCC,
     cfg_fourcc: FourCC,
-    children: Vec<crate::header::RawBox>,
 ) -> Mp4FormatResult<(Bytes, Option<PixelAspectRatioBox>, Option<BitRateBox>)> {
+    let f = &SampleEntry::F;
     let mut cfg = None;
     let mut pasp = None;
     let mut btrt = None;
-    for child in children {
-        if child.header.box_type == cfg_fourcc && cfg.is_none() {
-            cfg = Some(child.payload);
-        } else if child.header.box_type == FourCC::PASP && pasp.is_none() {
-            pasp = Some(PixelAspectRatioBox::decode_exact(child.payload)?);
-        } else if child.header.box_type == FourCC::BTRT && btrt.is_none() {
-            btrt = Some(BitRateBox::decode_exact(child.payload)?);
+    decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
+        if hdr.box_type == cfg_fourcc && cfg.is_none() {
+            cfg = Some(sub.remaining_bytes(f.codec_config));
+        } else if hdr.box_type == FourCC::PASP && pasp.is_none() {
+            let parsed = sub.scope(f.pasp, PixelAspectRatioBox::decode_wire)?;
+            finish_exact_sub(sub)?;
+            pasp = Some(parsed);
+        } else if hdr.box_type == FourCC::BTRT && btrt.is_none() {
+            let parsed = sub.scope(f.btrt, BitRateBox::decode_wire)?;
+            finish_exact_sub(sub)?;
+            btrt = Some(parsed);
+        } else {
+            sub.advance(f.unknown_box, sub.remaining())?;
         }
-    }
+        Ok(())
+    })?;
     let cfg = cfg.ok_or(Mp4FormatError::MissingRequiredBox {
         parent,
         child: cfg_fourcc,
@@ -560,34 +685,56 @@ fn extract_visual_children(
 }
 
 /// ISO/IEC 14496-12 §8.5.2 `SampleDescriptionBox` (`stsd` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "stsd")]
+#[wire_transient(entry_count)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(extra_entry)]
 pub struct SampleDescriptionBox {
     pub full_header: FullBoxHeader,
     pub entries: Vec<SampleEntry>,
 }
 
-impl WireDecode for SampleDescriptionBox {
+impl WireInspect for SampleDescriptionBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let entry_count = reader.read_u32_be()? as usize;
-        let child_boxes = parse_child_boxes(reader.read_remaining_bytes())?;
-        if child_boxes.len() < entry_count {
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let entry_count = c.u32_be(f.entry_count)? as usize;
+        let mut entries = Vec::with_capacity(entry_count);
+        decode_child_boxes(c, f.entries, f.box_header, f.box_payload, |hdr, sub| {
+            if entries.len() < entry_count {
+                let entry = SampleEntry::decode_wire_with(sub, hdr.box_type)?;
+                finish_exact_sub(sub)?;
+                entries.push(entry);
+            } else {
+                sub.advance(f.extra_entry, sub.remaining())?;
+            }
+            Ok(())
+        })?;
+        if entries.len() < entry_count {
             return Err(Mp4FormatError::BoxTruncated {
                 box_type: FourCC::STSD,
                 expected: entry_count as u64,
-                actual: child_boxes.len() as u64,
+                actual: entries.len() as u64,
             });
-        }
-        let mut entries = Vec::with_capacity(entry_count);
-        for raw in child_boxes.into_iter().take(entry_count) {
-            entries.push(SampleEntry::decode_entry(raw.header.box_type, raw.payload)?);
         }
         Ok(Self {
             full_header,
             entries,
         })
+    }
+}
+
+impl WireDecode for SampleDescriptionBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

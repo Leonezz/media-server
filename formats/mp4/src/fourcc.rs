@@ -1,4 +1,6 @@
-use std::fmt;
+use std::{borrow::Cow, fmt};
+
+use wire_codec::InspectLabel;
 
 /// ISO BMFF 4-byte box / brand / handler identifier (`uint(32)` big-endian).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -126,5 +128,11 @@ impl fmt::Display for FourCC {
 impl fmt::Debug for FourCC {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "FourCC({self})")
+    }
+}
+
+impl InspectLabel for FourCC {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        Some(Cow::Owned(self.to_string()))
     }
 }

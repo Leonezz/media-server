@@ -1,22 +1,34 @@
 use std::num::NonZeroU32;
 
 use bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
 
 use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 
 pub const IDENTITY_MATRIX: [i32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
 /// ISO/IEC 14496-12 §8.2.2 `MovieHeaderBox` (`mvhd` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "mvhd")]
+#[wire_transient(reserved_16)]
+#[wire_transient(reserved_64)]
+#[wire_transient(pre_defined)]
 pub struct MovieHeaderBox {
     pub full_header: FullBoxHeader,
     pub creation_time: u64,
     pub modification_time: u64,
+    #[wire(unit = "ticks/s")]
     pub timescale: NonZeroU32,
+    #[wire(unit = "ticks")]
     pub duration: u64,
+    #[wire(hex)]
     pub rate: i32,
+    #[wire(hex)]
     pub volume: i16,
+    #[wire(hex)]
     pub matrix: [i32; 9],
     pub next_track_id: u32,
 }
@@ -37,25 +49,40 @@ impl Default for MovieHeaderBox {
     }
 }
 
-impl WireDecode for MovieHeaderBox {
+impl WireInspect for MovieHeaderBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let (creation_time, modification_time, raw_timescale, duration) = match full_header.version
-        {
-            0 => (
-                u64::from(reader.read_u32_be()?),
-                u64::from(reader.read_u32_be()?),
-                reader.read_u32_be()?,
-                u64::from(reader.read_u32_be()?),
-            ),
-            1 => (
-                reader.read_u64_be()?,
-                reader.read_u64_be()?,
-                reader.read_u32_be()?,
-                reader.read_u64_be()?,
-            ),
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let (creation_time, modification_time, timescale, duration) = match full_header.version {
+            0 => {
+                let ct = u64::from(c.u32_be(f.creation_time)?);
+                let mt = u64::from(c.u32_be(f.modification_time)?);
+                let ts = c.try_map_u32_be(f.timescale, |raw| {
+                    NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
+                        box_type: FourCC::MVHD,
+                        field: "timescale",
+                        reason: "mvhd timescale cannot be zero".to_owned(),
+                    })
+                })?;
+                let dur = u64::from(c.u32_be(f.duration)?);
+                (ct, mt, ts, dur)
+            }
+            1 => {
+                let ct = c.u64_be(f.creation_time)?;
+                let mt = c.u64_be(f.modification_time)?;
+                let ts = c.try_map_u32_be(f.timescale, |raw| {
+                    NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
+                        box_type: FourCC::MVHD,
+                        field: "timescale",
+                        reason: "mvhd timescale cannot be zero".to_owned(),
+                    })
+                })?;
+                let dur = c.u64_be(f.duration)?;
+                (ct, mt, ts, dur)
+            }
             v => {
                 return Err(Mp4FormatError::UnsupportedVersion {
                     box_type: FourCC::MVHD,
@@ -63,22 +90,16 @@ impl WireDecode for MovieHeaderBox {
                 });
             }
         };
-        let timescale =
-            NonZeroU32::new(raw_timescale).ok_or_else(|| Mp4FormatError::InvalidField {
-                box_type: FourCC::MVHD,
-                field: "timescale",
-                reason: "mvhd timescale cannot be zero".to_owned(),
-            })?;
-        let rate = reader.read_i32_be()?;
-        let volume = reader.read_i16_be()?;
-        reader.advance(2)?; // reserved
-        reader.advance(8)?; // reserved[2]
+        let rate = c.i32_be(f.rate)?;
+        let volume = c.i16_be(f.volume)?;
+        c.advance(f.reserved_16, 2)?;
+        c.advance(f.reserved_64, 8)?;
         let mut matrix = [0i32; 9];
-        for entry in &mut matrix {
-            *entry = reader.read_i32_be()?;
+        for (idx, entry) in matrix.iter_mut().enumerate() {
+            *entry = c.i32_be_indexed(f.matrix, idx as u32)?;
         }
-        reader.advance(24)?; // pre_defined[6]
-        let next_track_id = reader.read_u32_be()?;
+        c.advance(f.pre_defined, 24)?;
+        let next_track_id = c.u32_be(f.next_track_id)?;
 
         Ok(Self {
             full_header,
@@ -91,6 +112,15 @@ impl WireDecode for MovieHeaderBox {
             matrix,
             next_track_id,
         })
+    }
+}
+
+impl WireDecode for MovieHeaderBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

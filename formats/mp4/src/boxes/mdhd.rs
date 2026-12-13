@@ -1,17 +1,24 @@
-use std::num::NonZeroU32;
+use std::{borrow::Cow, num::NonZeroU32};
 
 use bytes::Buf;
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode, WireEncode,
+    WireInspect, WireSchema,
+};
 
 use crate::{errors::Mp4FormatError, fourcc::FourCC, header::FullBoxHeader};
 
 /// ISO/IEC 14496-12 §8.4.2 `MediaHeaderBox` (`mdhd` FullBox payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "mdhd")]
+#[wire_transient(pre_defined)]
 pub struct MediaHeaderBox {
     pub full_header: FullBoxHeader,
     pub creation_time: u64,
     pub modification_time: u64,
+    #[wire(unit = "ticks/s")]
     pub timescale: NonZeroU32,
+    #[wire(unit = "ticks")]
     pub duration: u64,
     /// Unpacked ISO-639-2/T 3-letter language code (`"und"` by default).
     pub language: [u8; 3],
@@ -45,25 +52,40 @@ fn pack_language(lang: [u8; 3]) -> u16 {
     (c0 << 10) | (c1 << 5) | c2
 }
 
-impl WireDecode for MediaHeaderBox {
+impl WireInspect for MediaHeaderBox {
     type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
-    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let full_header = FullBoxHeader::decode(reader)?;
-        let (creation_time, modification_time, raw_timescale, duration) = match full_header.version
-        {
-            0 => (
-                u64::from(reader.read_u32_be()?),
-                u64::from(reader.read_u32_be()?),
-                reader.read_u32_be()?,
-                u64::from(reader.read_u32_be()?),
-            ),
-            1 => (
-                reader.read_u64_be()?,
-                reader.read_u64_be()?,
-                reader.read_u32_be()?,
-                reader.read_u64_be()?,
-            ),
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        let (creation_time, modification_time, timescale, duration) = match full_header.version {
+            0 => {
+                let ct = u64::from(c.u32_be(f.creation_time)?);
+                let mt = u64::from(c.u32_be(f.modification_time)?);
+                let ts = c.try_map_u32_be(f.timescale, |raw| {
+                    NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
+                        box_type: FourCC::MDHD,
+                        field: "timescale",
+                        reason: "mdhd timescale cannot be zero".to_owned(),
+                    })
+                })?;
+                let dur = u64::from(c.u32_be(f.duration)?);
+                (ct, mt, ts, dur)
+            }
+            1 => {
+                let ct = c.u64_be(f.creation_time)?;
+                let mt = c.u64_be(f.modification_time)?;
+                let ts = c.try_map_u32_be(f.timescale, |raw| {
+                    NonZeroU32::new(raw).ok_or_else(|| Mp4FormatError::InvalidField {
+                        box_type: FourCC::MDHD,
+                        field: "timescale",
+                        reason: "mdhd timescale cannot be zero".to_owned(),
+                    })
+                })?;
+                let dur = c.u64_be(f.duration)?;
+                (ct, mt, ts, dur)
+            }
             v => {
                 return Err(Mp4FormatError::UnsupportedVersion {
                     box_type: FourCC::MDHD,
@@ -71,14 +93,15 @@ impl WireDecode for MediaHeaderBox {
                 });
             }
         };
-        let timescale =
-            NonZeroU32::new(raw_timescale).ok_or_else(|| Mp4FormatError::InvalidField {
-                box_type: FourCC::MDHD,
-                field: "timescale",
-                reason: "mdhd timescale cannot be zero".to_owned(),
-            })?;
-        let language = unpack_language(reader.read_u16_be()?);
-        reader.advance(2)?; // pre_defined
+        let raw_lang = c.u16_be(f.language)?;
+        let language = unpack_language(raw_lang);
+        c.annotate_field(f.language, || {
+            (
+                SyntaxValue::Text(Cow::Owned(String::from_utf8_lossy(&language).into_owned())),
+                None,
+            )
+        });
+        c.advance(f.pre_defined, 2)?;
 
         Ok(Self {
             full_header,
@@ -88,6 +111,15 @@ impl WireDecode for MediaHeaderBox {
             duration,
             language,
         })
+    }
+}
+
+impl WireDecode for MediaHeaderBox {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
     }
 }
 

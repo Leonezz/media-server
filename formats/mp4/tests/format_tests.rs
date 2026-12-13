@@ -19,7 +19,10 @@ use mp4_formats::{
     fourcc::FourCC,
     header::{BoxHeader, FullBoxHeader, encode_box, encode_raw_box, parse_child_boxes},
 };
-use wire_codec::{ByteReader, ByteWriter, WireDecode, WireEncode};
+use wire_codec::{
+    ByteReader, ByteWriter, DisplayHint, NodeStatus, SyntaxValue, WireDecode, WireEncode,
+    WireInspect,
+};
 
 #[test]
 fn box_header_compact_largesize_eof_uuid_and_invalid() {
@@ -444,4 +447,347 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
     );
     assert_eq!(parsed_moov.tracks[0].tkhd.width_px(), 1280);
     assert!(!parsed_moov.has_mvex);
+}
+
+#[test]
+fn inspect_box_header_and_ftyp_syntax_trees() {
+    // 1. Compact, largesize, and uuid BoxHeader inspection
+    let uuid = [0xAAu8; 16];
+    let uuid_hdr = BoxHeader {
+        box_type: FourCC::UUID,
+        user_type: Some(uuid),
+        header_size: 32,
+        payload_size: Some(64),
+    };
+    let rep = BoxHeader::inspect_bytes(uuid_hdr.encode_to_bytes().unwrap());
+    assert!(rep.is_ok());
+    assert!(rep.tree.diagnostics.is_empty());
+    let computed_node = rep
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "computed_payload_size")
+        .unwrap();
+    assert_eq!(computed_node.value, SyntaxValue::UInt(64));
+
+    // 2. FileTypeBox inspection & FourCC DisplayHint
+    let ftyp = FileTypeBox {
+        major_brand: FourCC::ISOM,
+        minor_version: 512,
+        compatible_brands: vec![FourCC::ISOM, FourCC::ISO2, FourCC::MP41],
+    };
+    let ftyp_rep = FileTypeBox::inspect_bytes(ftyp.encode_to_bytes().unwrap());
+    assert!(ftyp_rep.is_ok());
+    let major_node = ftyp_rep
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "major_brand")
+        .unwrap();
+    assert_eq!(major_node.display_hint(), DisplayHint::FourCc);
+    assert_eq!(
+        major_node
+            .value
+            .format_with_hint(major_node.display_hint(), major_node.span.effective_bits),
+        "'isom' (0x69736f6d)"
+    );
+    let compat_count = ftyp_rep
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "compatible_brands")
+        .count();
+    assert_eq!(compat_count, 3);
+}
+
+#[test]
+fn inspect_esds_descriptors_and_labels() {
+    let asc = Bytes::from_static(&[0x11, 0x90]);
+    let esds = EsdsBox::from_aac_audio_specific_config(2, asc.clone(), 128_000);
+    let wire = esds.encode_to_bytes().unwrap();
+
+    let rep = EsdsBox::inspect_bytes(wire);
+    assert!(rep.is_ok());
+    assert!(rep.tree.diagnostics.is_empty());
+
+    let oti_node = rep
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "object_type_indication")
+        .unwrap();
+    assert_eq!(oti_node.meaning.as_deref(), Some("Mpeg4Audio"));
+
+    let st_node = rep
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "stream_type")
+        .unwrap();
+    assert_eq!(st_node.meaning.as_deref(), Some("AudioStream"));
+
+    let dsi_node = rep
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "decoder_specific_info")
+        .unwrap();
+    assert_eq!(
+        dsi_node.value,
+        SyntaxValue::BytesRange {
+            start: dsi_node.span.start.byte,
+            len: 2
+        }
+    );
+}
+
+#[test]
+fn inspect_full_multi_track_moov_syntax_tree() {
+    let avc_entry = SampleEntry::Avc {
+        kind: AvcSampleEntryKind::Avc1,
+        visual: VisualSampleEntryHeader::new(1280, 720),
+        avcc: Bytes::from_static(&[1, 100, 0, 31, 0xff]),
+        pasp: Some(PixelAspectRatioBox {
+            h_spacing: 1,
+            v_spacing: 1,
+        }),
+        btrt: Some(BitRateBox {
+            buffer_size_db: 1024,
+            max_bitrate: 2_000_000,
+            avg_bitrate: 1_500_000,
+        }),
+    };
+    let aac_entry = SampleEntry::Mp4a {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        esds: EsdsBox::from_aac_audio_specific_config(
+            2,
+            Bytes::from_static(&[0x11, 0x90]),
+            128_000,
+        ),
+        btrt: None,
+    };
+
+    let moov = MovieBox {
+        mvhd: MovieHeaderBox {
+            duration: 2000,
+            next_track_id: 3,
+            ..Default::default()
+        },
+        tracks: vec![
+            TrackBox {
+                tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
+                edts: Some(EditBox {
+                    elst: EditListBox {
+                        full_header: FullBoxHeader::new(0, 0),
+                        entries: vec![EditListEntry {
+                            segment_duration: 2000,
+                            media_time: 100,
+                            media_rate_integer: 1,
+                            media_rate_fraction: 0,
+                        }],
+                    },
+                }),
+                mdia: MediaBox {
+                    mdhd: MediaHeaderBox {
+                        timescale: NonZeroU32::new(30_000).unwrap(),
+                        duration: 60_000,
+                        ..Default::default()
+                    },
+                    hdlr: HandlerBox::video("VideoHandler"),
+                    minf: MediaInformationBox {
+                        stbl: SampleTableBox {
+                            stsd: SampleDescriptionBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![avc_entry],
+                            },
+                            stts: TimeToSampleBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![SttsEntry {
+                                    sample_count: 2,
+                                    sample_delta: 1000,
+                                }],
+                            },
+                            ctts: Some(CompositionOffsetBox {
+                                full_header: FullBoxHeader::new(1, 0),
+                                entries: CttsEntries::V1(vec![CttsEntryV1 {
+                                    sample_count: 1,
+                                    sample_offset: -1500,
+                                }]),
+                            }),
+                            stsc: SampleToChunkBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![StscEntry {
+                                    first_chunk: NonZeroU32::new(1).unwrap(),
+                                    samples_per_chunk: 2,
+                                    sample_description_index: NonZeroU32::new(1).unwrap(),
+                                }],
+                            },
+                            stsz: SampleSizeBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                mode: SampleSizeMode::Variable(vec![200, 100]),
+                            },
+                            stco: ChunkOffsetBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                offsets: vec![512],
+                            },
+                            stss: Some(SyncSampleBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                sample_numbers: vec![NonZeroU32::new(1).unwrap()],
+                            }),
+                        },
+                    },
+                },
+            },
+            TrackBox {
+                tkhd: TrackHeaderBox::default_audio(2, 2000),
+                edts: None,
+                mdia: MediaBox {
+                    mdhd: MediaHeaderBox {
+                        timescale: NonZeroU32::new(48_000).unwrap(),
+                        duration: 96_000,
+                        ..Default::default()
+                    },
+                    hdlr: HandlerBox::audio("SoundHandler"),
+                    minf: MediaInformationBox {
+                        stbl: SampleTableBox {
+                            stsd: SampleDescriptionBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![aac_entry],
+                            },
+                            stts: TimeToSampleBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![SttsEntry {
+                                    sample_count: 1,
+                                    sample_delta: 1024,
+                                }],
+                            },
+                            ctts: None,
+                            stsc: SampleToChunkBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                entries: vec![StscEntry {
+                                    first_chunk: NonZeroU32::new(1).unwrap(),
+                                    samples_per_chunk: 1,
+                                    sample_description_index: NonZeroU32::new(1).unwrap(),
+                                }],
+                            },
+                            stsz: SampleSizeBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                mode: SampleSizeMode::Uniform {
+                                    sample_size: NonZeroU32::new(64).unwrap(),
+                                    sample_count: 1,
+                                },
+                            },
+                            stco: ChunkOffsetBox {
+                                full_header: FullBoxHeader::new(0, 0),
+                                offsets: vec![0x1_0000_0000],
+                            },
+                            stss: None,
+                        },
+                    },
+                },
+            },
+        ],
+        has_mvex: false,
+    };
+
+    let moov_bytes = moov.encode_to_bytes().unwrap();
+    let rep = MovieBox::inspect_bytes(moov_bytes.clone());
+    assert!(rep.is_ok());
+    assert!(rep.tree.diagnostics.is_empty());
+
+    // All recorded byte spans lie within the moov payload
+    for node in &rep.tree.nodes {
+        let r = node.span.byte_range();
+        assert!(
+            r.end <= moov_bytes.len(),
+            "node {} span {:?} exceeds {}",
+            node.name(),
+            r,
+            moov_bytes.len()
+        );
+    }
+
+    // Track box scope labels, language annotation, handler InspectLabel, ctts signed negative offset
+    assert!(
+        rep.tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "child_box" && n.meaning.as_deref() == Some("trak"))
+    );
+    assert!(
+        rep.tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "language" && n.value == SyntaxValue::Text("und".into()))
+    );
+    let hdlr_labels: Vec<_> = rep
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "handler_type")
+        .filter_map(|n| n.meaning.as_deref())
+        .collect();
+    assert_eq!(hdlr_labels, vec!["Video", "Audio"]);
+
+    assert!(
+        rep.tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "sample_offset" && n.value == SyntaxValue::Int(-1500))
+    );
+    assert!(rep.tree.nodes.iter().any(|n| n.name() == "esds"));
+}
+
+#[test]
+fn inspect_partial_tree_recovery_and_invalid_diagnostics() {
+    // 1. mvhd with timescale == 0 triggers InvalidField and marks node Invalid
+    let mut bad_mvhd = MovieHeaderBox::default()
+        .encode_to_bytes()
+        .unwrap()
+        .to_vec();
+    bad_mvhd[12..16].copy_from_slice(&0u32.to_be_bytes());
+    let bad_rep = MovieHeaderBox::inspect_bytes(Bytes::from(bad_mvhd));
+    assert!(matches!(
+        bad_rep.parsed,
+        Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::MVHD,
+            field: "timescale",
+            ..
+        })
+    ));
+    let ts_node = bad_rep
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "timescale")
+        .unwrap();
+    assert_eq!(ts_node.status, NodeStatus::Invalid);
+    assert!(!bad_rep.tree.diagnostics.is_empty());
+
+    // 2. Truncated stts records partial tree & BoxTruncated error
+    let valid_stts = TimeToSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        entries: vec![SttsEntry {
+            sample_count: 10,
+            sample_delta: 3000,
+        }],
+    }
+    .encode_to_bytes()
+    .unwrap();
+    let truncated_stts = valid_stts.slice(..valid_stts.len() - 3);
+    let trunc_rep = TimeToSampleBox::inspect_bytes(truncated_stts);
+    assert!(matches!(
+        trunc_rep.parsed,
+        Err(Mp4FormatError::BoxTruncated {
+            box_type: FourCC::STTS,
+            ..
+        })
+    ));
+    assert!(
+        trunc_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "entry_count" && n.value == SyntaxValue::UInt(1))
+    );
 }
