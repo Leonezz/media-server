@@ -459,7 +459,7 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let dims = decoded.map(|f| (f.width, f.height)).unwrap_or_default();
     let blocks = decoded.and_then(|frame| Some((frame.blocks.clone()?, frame.source_bit_depth)));
     let vp = &services.viewport;
-    let overview = decoded.and_then(|frame| blocks::qp_overview(store, &vp.read(cx).video, frame));
+    let engine = services.engine.clone();
     let vp_layout = vp.clone();
     let vp_move = vp.clone();
     let vp_press = vp.clone();
@@ -539,9 +539,16 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                             update_video(&vp_layout, cx, |state| state.layout(bounds, dims, scale));
                         });
                     }
-                    video
+                    // Use the actual visible area after layout. At high zoom
+                    // there is no need to rasterize the rest of the picture.
+                    let store = engine.read(cx);
+                    let overview = store
+                        .active_decode_state()
+                        .and_then(DecodeState::frame)
+                        .and_then(|frame| blocks::qp_overview(store, &video, frame));
+                    (video, overview)
                 },
-                move |bounds, video, window, _cx| {
+                move |bounds, (video, overview), window, _cx| {
                     let (Some(img), Some(image)) = (cached_image, video.geometry()) else {
                         return;
                     };

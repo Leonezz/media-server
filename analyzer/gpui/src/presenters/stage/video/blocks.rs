@@ -134,15 +134,7 @@ pub(super) fn qp_overview(
     let map = frame.blocks.as_ref()?;
     let details = map.at(0, 0)?.details;
     let (w, h) = (frame.width, frame.height);
-    if !dense(
-        BlockRect {
-            x: 0,
-            y: 0,
-            width: w,
-            height: h,
-        },
-        details,
-    ) {
+    if !dense(video.visible_pixels()?, details) {
         return None;
     }
     let (cols, rows) = overview_size(w, h, details);

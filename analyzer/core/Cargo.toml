@@ -24,7 +24,7 @@ mp4-formats.workspace = true
 hls-formats.workspace = true
 dash-formats.workspace = true
 codec-h264.workspace = true
-codec-h26x.workspace = true
+codec-h26x = { workspace = true, features = ["blocks"] }
 codec-hevc.workspace = true
 codec-av1.workspace = true
 codec-vp8.workspace = true

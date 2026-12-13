@@ -10,7 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [features]
-reconstruct = ["dep:h264r-common", "dep:h264r-decoder"]
+reconstruct = ["dep:h264r-common", "dep:h264r-decoder", "codec-h26x/blocks"]
 
 [dependencies]
 h264r-common = { workspace = true, optional = true }

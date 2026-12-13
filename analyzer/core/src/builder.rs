@@ -195,9 +195,10 @@ impl SessionBuilder {
         index.append_issues(diagnostics.range(base.map_or(0, |s| s.diagnostics.len())..));
         let summary = index.summary(self.format, source.len(), &draft);
         AnalysisSession {
-            stable_since: base
+            stable_revisions: base
                 .filter(|_| stable)
-                .map_or(self.revision, |s| s.stable_since),
+                .map_or(self.revision, |s| s.stable_revisions.start)
+                ..self.revision,
             source_id: self.source_id,
             revision: self.revision,
             origin: self.origin,

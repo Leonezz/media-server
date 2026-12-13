@@ -497,7 +497,9 @@ pub struct SessionSummary {
 pub struct AnalysisSession {
     pub source_id: SourceId,
     pub revision: u64,
-    pub(crate) stable_since: u64,
+    // Only the builder can certify an append. Changing the public revision
+    // number alone must never extend the decoder's cache lifetime.
+    pub(crate) stable_revisions: Range<u64>,
     pub origin: SessionOrigin,
     pub(crate) index: SessionIndex,
     pub(crate) frame_times: imbl::HashMap<FrameId, FrameTime>,
@@ -521,13 +523,15 @@ impl AnalysisSession {
     /// The immediately preceding revision when previously published records,
     /// their issue links and track metadata are unchanged. Compare source IDs too.
     pub fn append_base_revision(&self) -> Option<u64> {
-        (self.stable_since < self.revision).then(|| self.revision - 1)
+        self.revision
+            .checked_sub(1)
+            .filter(|&r| self.extends_revision(r))
     }
 
     /// True if all snapshots since this earlier revision preserved their prefix.
     /// The caller must also match the source ID. Replays start a new chain.
     pub fn extends_revision(&self, revision: u64) -> bool {
-        (self.stable_since..self.revision).contains(&revision)
+        self.revision == self.stable_revisions.end && self.stable_revisions.contains(&revision)
     }
 
     /// Open and index a media recording or capture from disk via `memmap2`.

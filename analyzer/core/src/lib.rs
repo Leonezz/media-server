@@ -701,6 +701,57 @@ mod tests {
     }
 
     #[test]
+    fn repeated_hvcc_before_a_cra_keeps_the_previous_gop_available_to_rasl() {
+        use codec_h26x::annexb::find_annexb_nalu_ranges;
+        use codec_hevc::{
+            hvcc::HevcDecoderConfigurationRecord, nalu::HevcNalUnit, params::HevcSps,
+        };
+        use tokio_util::bytes::Bytes;
+        use wire_codec::{WireDecode, WireEncode};
+
+        // Two five-picture x265 GOPs with two slices per picture. Publish
+        // the same sequence header before both the IDR and the CRA.
+        let sample = Bytes::from_static(include_bytes!("../../decode/tests/open_gop.h265"));
+        let units: Vec<_> = find_annexb_nalu_ranges(&sample)
+            .into_iter()
+            .map(|(_, range)| sample.slice(range))
+            .collect();
+        let sps =
+            HevcSps::from_nalu(&HevcNalUnit::decode_from_bytes(units[1].clone()).unwrap()).unwrap();
+        let config = HevcDecoderConfigurationRecord::from_parameter_sets(
+            vec![units[0].clone()],
+            vec![units[1].clone()],
+            vec![units[2].clone()],
+            &sps,
+        )
+        .encode_to_bytes()
+        .unwrap();
+        let mut flv = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        let (gops, remainder) = units.as_chunks::<13>();
+        assert!(remainder.is_empty());
+        for (i, gop) in gops.iter().enumerate() {
+            let time = (i * 100) as u8;
+            push_video_tag(&mut flv, time, b"\x90hvc1", &config);
+            for (j, pair) in gop[3..].as_chunks::<2>().0.iter().enumerate() {
+                let mut body = Vec::new();
+                for nalu in pair {
+                    body.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+                    body.extend_from_slice(nalu);
+                }
+                let header = if j == 0 { b"\x93hvc1" } else { b"\xa3hvc1" };
+                push_video_tag(&mut flv, time + j as u8 * 20, header, &body);
+            }
+        }
+        let session = AnalysisSession::from_bytes("open-gop.flv", flv.into(), None).unwrap();
+        assert_eq!(session.picture_references(FrameId(7)).unwrap().poc, 8);
+        let rasl = session.picture_references(FrameId(8)).unwrap();
+        assert_eq!(rasl.poc, 6);
+        assert!(!rasl.skipped_rasl());
+        assert_eq!(rasl.missing_slot_count(), 0);
+        assert!(rasl.slices[0].lists[0].iter().flatten().any(|id| id.0 < 6));
+    }
+
+    #[test]
     fn enhanced_flv_hevc_exposes_hvcc_sps_and_two_byte_coded_frames_x() {
         use std::num::NonZeroU32;
 
