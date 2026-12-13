@@ -1,8 +1,7 @@
-//! A common probe over codec-owned maps. Keep the backing arrays in their
+//! A common probe over backend-specific maps. Keep the backing arrays in their
 //! native layouts and project only the block requested by the viewport.
 
-use codec_h264::reconstruct::AvcBlockMap;
-use codec_hevc::reconstruct::HevcBlockMap;
+use crate::{AvcBlockMap, HevcBlockMap};
 
 pub use analyzer_core::model::{BlockDetails, VideoBlock};
 

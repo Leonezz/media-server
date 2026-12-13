@@ -9,8 +9,5 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
-[features]
-blocks = []
-
 [dependencies]
 wire-codec = { workspace = true }

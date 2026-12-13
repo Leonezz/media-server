@@ -1,7 +1,7 @@
 //! Retain only the selected picture's block metadata. No reconstructed planes,
 //! reference picture handles or decoder scratch buffers escape into this map.
 
-use codec_h26x::block::{BlockRect, MotionVector, Prediction};
+use analyzer_core::model::{BlockRect, MotionVector, Prediction};
 use rusty_h265::{
     decoder::{CurrentPicture, RefLists},
     intra::MODE_DC,

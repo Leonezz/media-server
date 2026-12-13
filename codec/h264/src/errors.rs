@@ -5,9 +5,6 @@ use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum H264CodecError {
-    #[cfg(feature = "reconstruct")]
-    #[error("AVC macroblock decoding failed: {0}")]
-    Reconstruction(#[from] h264r_common::error::Error),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("wire codec error: {0}")]

@@ -1,18 +1,21 @@
 //! OpenH264 preview and optional macroblock reconstruction share one AVC replay.
+
+mod blocks;
+mod reconstruct;
+
 use analyzer_core::{
     AnalysisSession, ByteBacking, CodecKind, FrameId, FrameKind, InputFormat, MediaFrame,
     PictureDetails, SourceId, SubUnitKind, TrackId, ingest::pcap::h264_units,
 };
-use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-    reconstruct::{AccessUnit, AvcBlockMap, Preview, Reconstructor},
-};
+use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use openh264::{
     decoder::{DecodedYUV, Decoder},
     formats::YUVSource,
 };
 
 use crate::DecodedVideoFrame;
+pub use blocks::{AvcBlock, AvcBlockMap};
+use reconstruct::{AccessUnit, Preview, Reconstructor};
 
 #[derive(Default)]
 pub(crate) struct AvcDecoder {

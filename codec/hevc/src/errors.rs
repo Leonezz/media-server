@@ -3,10 +3,6 @@ use wire_codec::WireCodecError;
 
 #[derive(Debug, Error)]
 pub enum HevcCodecError {
-    #[cfg(feature = "reconstruct")]
-    #[error("HEVC picture reconstruction failed: {0}")]
-    Reconstruction(#[from] rusty_h265::Error),
-
     #[error("wire codec error: {0}")]
     Wire(#[from] WireCodecError),
 

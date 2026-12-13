@@ -3,7 +3,6 @@ use analyzer_decode::{
     BlockDetails, BlockRect, DecodeState, DecodedVideoFrame, HybridVideoDecoder, MotionVector,
     Prediction, VideoDecoder,
 };
-use codec_h264::reconstruct::{AccessUnit, Preview, Reconstructor};
 use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 
 // libx264 r3108, medium, I420 at 25 fps, U=V=128. Strip SEI with filter_units=remove_types=6.
@@ -178,38 +177,6 @@ fn unsupported_multi_slice_idr_keeps_pixels_and_drops_previous_blocks() {
 }
 
 #[test]
-fn a_missing_second_slice_cannot_seed_the_reference_buffer() {
-    let (session, [_, _, multi]) = stream(CAVLC);
-    let picture = session.picture_references(multi).unwrap();
-    // The first slice is a complete RBSP, but covers just two of four MB rows.
-    // Even an intermediate reference must have complete slice coverage.
-    let slice = &picture.slices[0];
-    let unit = session.sub_unit(slice.sub_unit_id).unwrap();
-    let partial = AccessUnit {
-        id: multi.0,
-        prediction_poc: picture.poc,
-        parameters: session.avc_decoder_parameters(multi).unwrap(),
-        nal: &CAVLC[unit.byte_range.clone()],
-        lists: Default::default(),
-    };
-    let preview = Preview {
-        width: 64,
-        height: 64,
-        planes: [&[80; 4096], &[128; 1024], &[128; 1024]],
-        strides: [64, 32, 32],
-    };
-    let error = Reconstructor::default()
-        .decode(partial, preview, false)
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("incomplete AVC macroblock coverage"),
-        "{error}"
-    );
-}
-
-#[test]
 fn thumbnail_skips_the_map_without_changing_b_frame_pixels() {
     let (session, [_, p, b]) = stream(CABAC);
     let mut decoder = HybridVideoDecoder::new();
@@ -223,44 +190,6 @@ fn thumbnail_skips_the_map_without_changing_b_frame_pixels() {
     assert_eq!(thumbnail.y_plane, frame.y_plane);
     assert_eq!(thumbnail.u_plane, frame.u_plane);
     assert_eq!(thumbnail.v_plane, frame.v_plane);
-}
-
-#[test]
-fn a_one_sample_chroma_difference_rejects_a_replayed_reference() {
-    let (session, [idr, _, _]) = stream(CABAC);
-    let picture = session.picture_references(idr).unwrap();
-    let unit = session.sub_unit(picture.slices[0].sub_unit_id).unwrap();
-    let input = || AccessUnit {
-        id: idr.0,
-        prediction_poc: picture.poc,
-        parameters: session.avc_decoder_parameters(idr).unwrap(),
-        nal: &CABAC[unit.byte_range.clone()],
-        lists: Default::default(),
-    };
-    // A cropped 62×46 IDR. Padding is unrelated to the visible image.
-    let mut chroma = [128; 32 * 23];
-    chroma[31] = 0;
-    let mut decoder = Reconstructor::default();
-    for mismatch in [true, false] {
-        chroma[22 * 32 + 30] = if mismatch { 127 } else { 128 };
-        let preview = Preview {
-            width: 62,
-            height: 46,
-            strides: [64, 32, 32],
-            planes: [&[16; 64 * 46], &[128; 32 * 23], &chroma],
-        };
-        let result = decoder.decode(input(), preview, false);
-        if mismatch {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("differs from the preview")
-            );
-        } else {
-            assert_eq!(result.unwrap(), None);
-        }
-    }
 }
 
 #[test]

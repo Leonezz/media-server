@@ -1,9 +1,7 @@
-//! Optional base-layer pixel and coding-block reconstruction from an indexed
+//! Base-layer pixel and coding-block reconstruction from an indexed
 //! access unit. The picture tracker owns POC, reference marking and list order.
 //! Decode each segment once and capture its actual 4×4 prediction state before
 //! reducing the motion field to the 16×16 samples needed for future TMVP.
-
-mod blocks;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -20,22 +18,20 @@ use rusty_h265::{
 };
 use tokio_util::bytes::Bytes;
 
-use crate::{
-    errors::HevcCodecResult,
+use codec_hevc::{
     picture::{Reference, ReferenceTarget},
     slice::DecoderParameterSets,
 };
 
-pub use blocks::{HevcBlock, HevcBlockMap};
-pub use codec_h26x::block::{BlockRect, MotionVector, Prediction};
+use super::HevcBlockMap;
 
 /// Unframed VCL NAL and the active L0/L1 picture IDs from the same segment.
-pub struct CodedSegment {
+pub(super) struct CodedSegment {
     pub nal: Bytes,
     pub lists: [Vec<u32>; 2],
 }
 
-pub struct AccessUnit<'a> {
+pub(super) struct AccessUnit<'a> {
     pub id: u32,
     pub poc: i64,
     pub parameters: DecoderParameterSets<'a>,
@@ -44,14 +40,14 @@ pub struct AccessUnit<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Output {
+pub(super) enum Output {
     ReferenceOnly,
     Preview,
     Inspect,
 }
 
 /// Cropped 8-bit 4:2:0 planes. Block coordinates use the same visible origin.
-pub struct Preview {
+pub(super) struct Preview {
     pub width: u32,
     pub height: u32,
     pub bit_depth: u8,
@@ -62,23 +58,23 @@ pub struct Preview {
 /// One replay cursor. Only pictures retained by the indexed RPS survive
 /// between access units. The block map never retains the DPB or source bytes.
 #[derive(Default)]
-pub struct Reconstructor {
+pub(super) struct Reconstructor {
     dpb: HashMap<u32, Arc<Picture>>,
     scratch: FilterScratch,
 }
 
 impl Reconstructor {
-    pub fn decode(
+    pub(super) fn decode(
         &mut self,
         unit: AccessUnit<'_>,
         output: Output,
         mut cancelled: impl FnMut() -> bool,
-    ) -> HevcCodecResult<Option<Preview>> {
+    ) -> rusty_h265::Result<Option<Preview>> {
         let mut cur = begin_picture(&unit)?;
         let mut next_ts = 0;
         for segment in &unit.segments {
             if cancelled() {
-                return Err(Error::invalid("HEVC seek cancelled").into());
+                return Err(Error::invalid("HEVC seek cancelled"));
             }
             let [l0, l1] = &segment.lists;
             let refs = RefLists {
@@ -91,11 +87,10 @@ impl Reconstructor {
             return Err(Error::invalid(format!(
                 "Missing CTU at raster address {} (incomplete picture)",
                 cur.tiles.ts_to_rs[next_ts]
-            ))
-            .into());
+            )));
         }
         if cancelled() {
-            return Err(Error::invalid("HEVC seek cancelled").into());
+            return Err(Error::invalid("HEVC seek cancelled"));
         }
 
         apply_in_loop_filters(&mut cur, &mut self.scratch);
@@ -126,7 +121,7 @@ impl Reconstructor {
         ids: &[u32],
         rps: &[Reference],
         cur: &CurrentPicture,
-    ) -> HevcCodecResult<Vec<RefPic>> {
+    ) -> rusty_h265::Result<Vec<RefPic>> {
         ids.iter()
             .map(|&id| {
                 let entry = rps
@@ -151,8 +146,7 @@ impl Reconstructor {
                 {
                     return Err(Error::invalid(
                         "reference picture does not match the active sequence",
-                    )
-                    .into());
+                    ));
                 }
                 Ok(RefPic {
                     pic: Arc::clone(pic),

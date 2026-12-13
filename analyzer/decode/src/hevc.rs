@@ -1,16 +1,18 @@
 //! HEVC picture reconstruction. The codec index owns parameter selection,
 //! access-unit boundaries and open-GOP dependencies, independently of pixels.
 
+mod blocks;
+mod reconstruct;
+
 use analyzer_core::{
     AnalysisSession, CodecKind, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
     SourceId, TrackId,
 };
-use codec_hevc::{
-    picture::Reference,
-    reconstruct::{AccessUnit, CodedSegment, Output, Reconstructor},
-};
+use codec_hevc::picture::Reference;
 
 use crate::DecodedVideoFrame;
+pub use blocks::{HevcBlock, HevcBlockMap};
+use reconstruct::{AccessUnit, CodedSegment, Output, Reconstructor};
 
 #[derive(Default)]
 pub(crate) struct HevcDecoder {

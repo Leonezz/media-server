@@ -1,8 +1,6 @@
 //! Shared AVC/HEVC NAL unit framing, supplemental enhancement information and access unit delimiters.
 
 pub mod annexb;
-#[cfg(feature = "blocks")]
-pub mod block;
 mod user_data;
 
 use std::{borrow::Cow, ops::Range};
