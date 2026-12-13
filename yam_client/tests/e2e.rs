@@ -1445,3 +1445,208 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
     let _ = push_handle.await;
     srv.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
+    let srv = TestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. CMAF HTTP ingest -> simultaneous HTTP-fMP4 + HTTP-FLV egress.
+    let cmaf_url = format!("{}/cmaf/v1/live/e2e_cmaf", srv.http_base());
+    let cmaf_push = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: cmaf_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(5)),
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_cmaf").await;
+
+    let fmp4_pull_url = format!("{}/fmp4/v1/live/e2e_cmaf.mp4", srv.http_base());
+    let flv_pull_url = format!(
+        "{}/live_stream/v1/live/e2e_cmaf.flv?flv=enhanced",
+        srv.http_base()
+    );
+    let fmp4_fut = commands::pull::execute(
+        GlobalOpts::default(),
+        PullArgs {
+            source: fmp4_pull_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Httpfmp4),
+            output: None,
+            out_format: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            discard: true,
+            duration: Some(Duration::from_millis(1800)),
+            max_frames: None,
+            timeout: None,
+            assertions: PullAssertions {
+                expect_video: Some(VideoCodecExpect::H264),
+                expect_audio: Some(AudioCodecExpect::Opus),
+                min_video_frames: Some(5),
+                min_audio_frames: Some(5),
+                max_ttff_ms: Some(3000),
+                check_monotonic_pts: false,
+            },
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_fetch: None,
+        },
+    );
+    let flv_fut = commands::pull::execute(
+        GlobalOpts::default(),
+        PullArgs {
+            source: flv_pull_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Httpflv),
+            output: None,
+            out_format: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            discard: true,
+            duration: Some(Duration::from_millis(1800)),
+            max_frames: None,
+            timeout: None,
+            assertions: PullAssertions {
+                expect_video: Some(VideoCodecExpect::H264),
+                expect_audio: Some(AudioCodecExpect::Opus),
+                min_video_frames: Some(5),
+                min_audio_frames: Some(5),
+                max_ttff_ms: Some(3000),
+                check_monotonic_pts: false,
+            },
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_fetch: None,
+        },
+    );
+    let (fmp4_rep, flv_rep) = timeout(Duration::from_secs(10), async {
+        tokio::join!(fmp4_fut, flv_fut)
+    })
+    .await
+    .unwrap();
+    let fmp4_rep = fmp4_rep.unwrap();
+    let flv_rep = flv_rep.unwrap();
+    assert_eq!(fmp4_rep.source.kind, "httpfmp4");
+    assert_eq!(flv_rep.source.kind, "httpflv");
+    let _ = cmaf_push.await;
+
+    // 2. RTMP push -> HTTP-fMP4 pull saving to standard `.mp4`.
+    let rtmp_url = format!("rtmp://127.0.0.1:{}/live/e2e_rtmp_to_fmp4", srv.rtmp_port);
+    let rtmp_push = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: rtmp_url,
+            protocol: None,
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(4)),
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_rtmp_to_fmp4").await;
+
+    let recorded_mp4 = dir.path().join("rtmp_via_httpfmp4.mp4");
+    let httpfmp4_url = format!("{}/fmp4/v1/live/e2e_rtmp_to_fmp4.mp4", srv.http_base());
+    let rec_rep = timeout(
+        Duration::from_secs(8),
+        commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: httpfmp4_url,
+                protocol: None,
+                output: Some(recorded_mp4.clone()),
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: false,
+                duration: Some(Duration::from_millis(1500)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(AudioCodecExpect::Opus),
+                    min_video_frames: Some(5),
+                    min_audio_frames: Some(5),
+                    max_ttff_ms: Some(3000),
+                    check_monotonic_pts: false,
+                },
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rec_rep.source.kind, "httpfmp4");
+    assert_eq!(rec_rep.sinks[1].kind, "mp4-file");
+
+    let file = std::fs::File::open(&recorded_mp4).unwrap();
+    let mut demux =
+        mp4_adapter::demux::Mp4Demuxer::open(file, mp4_adapter::demux::Mp4DemuxConfig::default())
+            .unwrap();
+    assert!(!demux.file_info().is_fragmented);
+    assert!(demux.file_info().total_video_samples >= 5);
+    assert!(demux.file_info().total_audio_samples >= 5);
+    let mut v_cnt = 0usize;
+    while let Some(frame) = demux.next_frame().unwrap() {
+        if matches!(frame, media_core::MediaFrame::Video { .. }) {
+            v_cnt += 1;
+        }
+    }
+    assert!(v_cnt >= 5);
+
+    let _ = rtmp_push.await;
+    srv.shutdown().await;
+}

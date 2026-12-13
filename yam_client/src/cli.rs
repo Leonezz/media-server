@@ -111,6 +111,8 @@ pub enum ProtocolChoice {
     Rtmp,
     Rtsp,
     Httpflv,
+    Httpfmp4,
+    Cmaf,
     Whip,
     Whep,
     MoqQuic,
@@ -553,6 +555,7 @@ pub enum MatrixIngest {
     Rtmp,
     Rtsp,
     Whip,
+    Cmaf,
     MoqQuic,
     MoqWt,
 }
@@ -561,6 +564,7 @@ pub enum MatrixIngest {
 pub enum MatrixEgress {
     Httpflv,
     HttpflvStd,
+    Httpfmp4,
     Rtmp,
     Rtsp,
     Whep,
@@ -596,6 +600,7 @@ pub struct MatrixArgs {
             MatrixIngest::Rtmp,
             MatrixIngest::Rtsp,
             MatrixIngest::Whip,
+            MatrixIngest::Cmaf,
             MatrixIngest::MoqQuic,
             MatrixIngest::MoqWt,
         ]
@@ -610,6 +615,7 @@ pub struct MatrixArgs {
         default_values_t = [
             MatrixEgress::Httpflv,
             MatrixEgress::HttpflvStd,
+            MatrixEgress::Httpfmp4,
             MatrixEgress::Rtmp,
             MatrixEgress::Rtsp,
             MatrixEgress::Whep,

@@ -4,6 +4,7 @@ use client_utils::{
     http::DefaultHttpBackend,
     sink::{ClientControl, SessionOptions},
 };
+use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use media_core::MediaFrame;
 use moq_client::{
     client::{MoqClient, MoqClientConfig},
@@ -14,6 +15,7 @@ use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WebRtcControl, WhipPublishSpec};
 use webrtc_proto::negotiate::WhipSimulcastLayerSpec;
 
@@ -28,7 +30,7 @@ use crate::{
     target::{
         ProtocolKind, build_client_auth, build_http_config, build_moq_cert_verification,
         build_tls_config, discover_moq_hashes, map_ice_policy, map_moq_underlay,
-        map_rtsp_transport, parse_ice_servers,
+        map_rtsp_transport, parse_headers, parse_ice_servers,
     },
 };
 
@@ -306,7 +308,41 @@ pub fn spawn_protocol_push_sink(
                     detail: None,
                 })
             }
-            ProtocolKind::HttpFlv | ProtocolKind::Whep => {
+            ProtocolKind::Cmaf => {
+                let mut http = build_http_config(&cfg.global)?;
+                http.connect_timeout = cfg.global.connect_timeout;
+                let client_cfg = HttpFmp4ClientConfig {
+                    session,
+                    http,
+                    write_stall_timeout: cfg.global.idle_timeout,
+                    extra_headers: parse_headers(&cfg.global.headers)?,
+                    ..Default::default()
+                };
+                let url = Url::parse(&cfg.url)?;
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+                let stopper =
+                    spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
+                let report = HttpFmp4Client::<DefaultHttpBackend>::new(client_cfg)
+                    .with_tap(tap.clone())
+                    .push(&url, &mut frame_rx, Some(&mut ctrl_rx))
+                    .await?;
+                stopper.abort();
+                tap.flush();
+                Ok(SinkReport {
+                    kind: "cmaf-push".into(),
+                    target: Some(cfg.url),
+                    frames_consumed: report.frames_published,
+                    bytes_sent: report.bytes_sent,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stats: None,
+                    detail: Some(serde_json::json!({
+                        "status": report.response_head.status,
+                        "fragments_sent": report.fragments_sent,
+                        "final_url": report.final_url.as_str(),
+                    })),
+                })
+            }
+            ProtocolKind::HttpFlv | ProtocolKind::Httpfmp4 | ProtocolKind::Whep => {
                 Err(ClientError::InvalidArgument(format!(
                     "{:?} is a playback protocol and cannot be used as a push sink",
                     cfg.protocol

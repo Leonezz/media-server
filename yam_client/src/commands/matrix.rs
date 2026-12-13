@@ -828,6 +828,10 @@ fn ingest_endpoint(
             ProtocolKind::Whip,
             format!("{http_base}/webrtc/v1/whip/live/{stream}"),
         ),
+        MatrixIngest::Cmaf => (
+            ProtocolKind::Cmaf,
+            format!("{http_base}/cmaf/v1/live/{stream}"),
+        ),
         MatrixIngest::MoqQuic => (
             ProtocolKind::MoqRawQuic,
             format!("moqt://{host}:{moq_port}{wt_path}/live/{stream}"),
@@ -867,6 +871,12 @@ fn egress_endpoint(
             format!("{http_base}/live_stream/v1/live/{stream}.flv?flv=standard"),
             WhepModeChoice::ClientOffer,
             AudioCodecExpect::None,
+        ),
+        MatrixEgress::Httpfmp4 => (
+            ProtocolKind::Httpfmp4,
+            format!("{http_base}/fmp4/v1/live/{stream}.mp4"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
         ),
         MatrixEgress::Rtmp => (
             ProtocolKind::Rtmp,

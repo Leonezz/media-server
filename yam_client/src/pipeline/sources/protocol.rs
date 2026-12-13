@@ -5,6 +5,7 @@ use client_utils::{
     sink::{ClientControl, SessionOptions, TokioMpscMediaSink},
 };
 use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
+use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use moq_client::client::{MoqClient, MoqClientConfig, MoqControl};
 use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
@@ -101,6 +102,44 @@ pub fn spawn_protocol_pull_source(
                     detail: Some(serde_json::json!({
                         "status": report.response_head.status,
                         "tags_received": report.tags_received,
+                        "final_url": report.final_url.as_str(),
+                    })),
+                })
+            }
+            ProtocolKind::Httpfmp4 => {
+                let mut http = build_http_config(&cfg.global)?;
+                http.connect_timeout = cfg.global.connect_timeout;
+                let client_cfg = HttpFmp4ClientConfig {
+                    session,
+                    http,
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    extra_headers: parse_headers(&cfg.global.headers)?,
+                    ..Default::default()
+                };
+                let url = Url::parse(&cfg.url)?;
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx,
+                    ClientControl::Stop,
+                );
+                let report = HttpFmp4Client::<DefaultHttpBackend>::new(client_cfg)
+                    .with_tap(tap.clone())
+                    .pull(&url, &mut sink, Some(&mut ctrl_rx))
+                    .await?;
+                stopper.abort();
+                tap.flush();
+                Ok(SourceReport {
+                    kind: "httpfmp4".into(),
+                    target: Some(cfg.url),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: report.bytes_received,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "status": report.response_head.status,
+                        "boxes_received": report.boxes_received,
                         "final_url": report.final_url.as_str(),
                     })),
                 })
@@ -313,9 +352,10 @@ pub fn spawn_protocol_pull_source(
                     detail: None,
                 })
             }
-            ProtocolKind::Whip => Err(ClientError::InvalidArgument(
-                "WHIP is an ingest protocol and cannot be used as a pull source".into(),
-            )),
+            ProtocolKind::Whip | ProtocolKind::Cmaf => Err(ClientError::InvalidArgument(format!(
+                "{:?} is an ingest protocol and cannot be used as a pull source",
+                cfg.protocol
+            ))),
         }
     });
 

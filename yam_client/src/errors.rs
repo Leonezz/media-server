@@ -16,6 +16,9 @@ pub enum ClientError {
     #[error("http-flv client error: {0}")]
     HttpFlv(#[from] httpflv_client::errors::HttpFlvClientError),
 
+    #[error("http-fmp4 client error: {0}")]
+    HttpFmp4(#[from] httpfmp4_client::errors::HttpFmp4ClientError),
+
     #[error("rtmp client error: {0}")]
     Rtmp(#[from] rtmp_client::errors::RtmpClientError),
 
