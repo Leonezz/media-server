@@ -12,6 +12,10 @@ name = "yam_server"
 path = "src/media_server.rs"
 
 [[bin]]
+name = "yam_client"
+path = "src/media_client.rs"
+
+[[bin]]
 name = "stun_client"
 path = "src/stun_client.rs"
 
@@ -42,6 +46,7 @@ members = [
     "media-core",
     "debug_tools",
     "yam_server",
+    "yam_client",
     "stun_client",
     "stun_server",
     "turn_server",
@@ -119,6 +124,7 @@ pprof = { version = "0.14", default-features = false, features = ["flamegraph"] 
 fxprof-processed-profile = "0.8"
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring", "log"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"
 rustls-pki-types = "1"
 http = "1.6"
 http-body = "1.0"
@@ -200,6 +206,7 @@ flv-adapter = { path = "adapters/flv" }
 moq-adapter = { path = "adapters/moq" }
 rtp-adapter = { path = "adapters/rtp" }
 yam_server = { path = "yam_server" }
+yam_client = { path = "yam_client" }
 stun_client = { path = "stun_client" }
 stun_server = { path = "stun_server" }
 turn_server = { path = "turn_server" }
@@ -219,6 +226,7 @@ time = { workspace = true, features = ["macros"] }
 tracing-appender = { workspace = true }
 
 yam_server = { workspace = true }
+yam_client = { workspace = true }
 observability = { workspace = true }
 stun_client = { workspace = true }
 stun_server = { workspace = true }
