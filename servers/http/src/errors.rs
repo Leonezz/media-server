@@ -76,6 +76,7 @@ pub(crate) fn signaling_status(error: WebRtcSignalingError) -> StatusCode {
         WebRtcSignalingError::Conflict(_) => StatusCode::CONFLICT,
         WebRtcSignalingError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
         WebRtcSignalingError::PreconditionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
+        WebRtcSignalingError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         WebRtcSignalingError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

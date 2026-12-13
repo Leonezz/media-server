@@ -111,6 +111,7 @@ pub struct Publication {
     pub(crate) center: Center,
     pub(crate) frames: mpsc::Sender<MediaFrame>,
     pub(crate) control: mpsc::Receiver<StreamControl>,
+    pub(crate) clean_exit: Arc<AtomicBool>,
 }
 
 impl Publication {
@@ -149,12 +150,18 @@ impl Publication {
     /// The registry holds the name until it has joined the source and closed its probe.
     pub async fn close(self) -> StreamCenterResult<()> {
         let center = self.center.upgrade().ok_or(StreamCenterError::Closed)?;
-        let reply = request(&center, |result_sender| StreamCenterEvent::Unpublish {
+        request(&center, |result_sender| StreamCenterEvent::Unpublish {
             key: self.key,
+            writer: self.frames,
             result_sender,
-        })?;
-        drop(self.frames);
-        reply.await
+        })?
+        .await?;
+        // A failed source can be reaped before this command reaches the registry.
+        // Its name may already identify a different publication by then.
+        if !self.clean_exit.load(Ordering::Acquire) {
+            return Err(StreamCenterError::SourceFailed);
+        }
+        Ok(())
     }
 }
 

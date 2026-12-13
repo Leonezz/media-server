@@ -176,8 +176,8 @@ impl StreamSource {
                                 }
                                 let plan = handler.negotiation.as_ref().ok_or(StreamCenterError::NegotiationStale)?;
                                 let layer = &handler.layer_state;
-                                let selected = layer.active_layer.as_deref().or(layer.pending_layer.as_deref());
-                                plan.validate_subset(audio, video, &self.timeline.snapshot, selected)
+                                plan.validate_subset(audio, video, &self.timeline.snapshot,
+                                    layer.active_layer.as_deref(), layer.pending_layer.as_deref())
                             });
                         let _ = responder.send(result);
                     }

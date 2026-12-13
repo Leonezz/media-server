@@ -199,6 +199,7 @@ async fn closing_whip_releases_only_its_own_publication() {
         &center,
         StreamCenterEvent::Unpublish {
             key: initial,
+            writer: mpsc::channel(1).0,
             result_sender,
         },
     )

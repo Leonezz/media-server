@@ -30,6 +30,8 @@ pub enum WebRtcSignalingError {
     PreconditionFailed(String),
     #[error("{0}")]
     PreconditionRequired(String),
+    #[error("signaling service unavailable")]
+    Unavailable,
     #[error("{0}")]
     Internal(String),
 }

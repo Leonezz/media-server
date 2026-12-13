@@ -31,6 +31,7 @@ struct WhepFixture {
     session: WebRtcSession,
     commands: mpsc::Sender<SessionCommand>,
     publisher: Publication,
+    center: StreamCenterHandle,
     _center: tokio_util::task::AbortOnDropHandle<()>,
 }
 
@@ -114,6 +115,7 @@ async fn pending_offer(want_video: bool) -> (WhepFixture, String) {
             session,
             commands: cmd_tx,
             publisher,
+            center: tx,
             _center: task,
         },
         answer.local_sdp,
@@ -243,11 +245,14 @@ async fn pending_answer_allows_trickle_cancellation_and_close() {
                 mut session,
                 commands,
                 publisher: _publisher,
+                center,
                 _center,
             },
             answer,
         ) = pending_offer(false).await;
         let (_proxy, mut events) = intercept_control(&mut session);
+        let (notify, mut notifications) = mpsc::unbounded_channel();
+        session.notify_tx = notify;
         let run = tokio::spawn(session.run());
         let submit = || {
             let (responder, reply) = oneshot::channel();
@@ -292,7 +297,18 @@ async fn pending_answer_allows_trickle_cancellation_and_close() {
             panic!("missing second validation request")
         };
         commands.try_send(SessionCommand::Close).unwrap();
+        let cleanup = events.recv().await.unwrap();
+        assert!(matches!(cleanup, StreamCenterEvent::Unsubscribe { .. }));
+        assert!(
+            notifications.is_empty(),
+            "Closed preceded unsubscribe confirmation"
+        );
+        stream_center::test_support::forward(&center, cleanup).unwrap();
         run.await.unwrap();
+        assert!(matches!(
+            notifications.try_recv(),
+            Ok(crate::session::SessionNotify::Closed { .. })
+        ));
         assert!(result_sender.is_closed());
         assert!(matches!(
             second.await.unwrap(),
@@ -309,6 +325,7 @@ async fn stalled_selection_does_not_block_patch_or_close() {
         mut session,
         commands,
         publisher: _publisher,
+        center,
         _center,
     } = whep_fixture(true).await;
     let (_proxy, mut selections) = intercept_control(&mut session);
@@ -325,6 +342,11 @@ async fn stalled_selection_does_not_block_patch_or_close() {
     assert_patch_responds(&commands).await;
     assert!(selections.is_empty());
     commands.try_send(SessionCommand::Close).unwrap();
+    let cleanup = time::timeout(Duration::from_secs(1), selections.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    stream_center::test_support::forward(&center, cleanup).unwrap();
     time::timeout(Duration::from_secs(1), run)
         .await
         .expect("close blocked")
@@ -346,6 +368,7 @@ async fn selections_are_ordered_and_skip_cancelled_waiters() {
         mut session,
         commands,
         publisher: _publisher,
+        center,
         _center,
     } = whep_fixture(true).await;
     let (_proxy, mut selections) = intercept_control(&mut session);
@@ -399,6 +422,7 @@ async fn selections_are_ordered_and_skip_cancelled_waiters() {
         Err(WebRtcSignalingError::BadRequest(_))
     ));
     commands.try_send(SessionCommand::Close).unwrap();
+    stream_center::test_support::forward(&center, selections.recv().await.unwrap()).unwrap();
     run.await.unwrap();
 }
 

@@ -189,9 +189,13 @@ impl StreamCenter {
             } => {
                 self.process_publish_event(request, result_sender);
             }
-            StreamCenterEvent::Unpublish { key, result_sender } => {
-                // The only writer is consumed by close. EOF drains its accepted
-                // frames. Never wait for that drain on the registry event loop.
+            StreamCenterEvent::Unpublish {
+                key,
+                writer,
+                result_sender,
+            } => {
+                // Register the close before releasing the only writer. EOF can
+                // then drain accepted frames without racing the close reason.
                 if let Some(stream) = self.streams.get_mut(&key.stream_id)
                     && stream.publication_id == key.id
                 {
@@ -199,6 +203,7 @@ impl StreamCenter {
                 } else {
                     let _ = result_sender.send(Ok(()));
                 }
+                drop(writer);
             }
             StreamCenterEvent::Subscribe {
                 request,
@@ -307,7 +312,7 @@ impl StreamCenter {
                 removals: Default::default(),
                 subscriber_control_sender,
                 task_id,
-                clean_exit,
+                clean_exit: clean_exit.clone(),
                 closing: Vec::new(),
                 publication_id: key.id,
                 publish_protocol: protocol,
@@ -326,6 +331,7 @@ impl StreamCenter {
             center: self.event_sender.downgrade(),
             frames,
             control,
+            clean_exit,
         }));
     }
 }

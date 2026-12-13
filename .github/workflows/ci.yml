@@ -3,8 +3,8 @@ name: CI
 on:
   push:
     branches: [master]
-  pull_request:
-    branches: [master]
+  # Include stacked PRs whose base is another feature branch.
+  pull_request: {}
 
 env:
   CARGO_TERM_COLOR: always
