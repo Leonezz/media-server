@@ -196,6 +196,8 @@ async fn push_and_pull_with_assertions_and_flv_capture() {
             input: None,
             loop_input: false,
             pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
             duration: Some(Duration::from_secs(4)),
             synthetic: SyntheticArgs::default(),
             rtsp_transport: RtspTransportMode::Tcp,
@@ -305,6 +307,8 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             input: None,
             loop_input: false,
             pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
             duration: Some(Duration::from_secs(8)),
             synthetic: SyntheticArgs::default(),
             rtsp_transport: RtspTransportMode::Tcp,
@@ -329,6 +333,8 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             out_protocol: None,
             loop_input: false,
             pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
             flv_mode: FlvOutputMode::Enhanced,
             duration: Some(Duration::from_secs(5)),
             max_frames: None,
@@ -505,4 +511,337 @@ async fn turn_command_verifies_allocation_and_udp_echo() {
 
     stop.cancel();
     srv_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn e2e_mp4_input_push_and_pipe() {
+    use std::num::NonZeroU32;
+
+    use bytes::Bytes;
+    use codec_h264::{
+        avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
+    use codec_opus::{dops::OpusSpecificBox, head::OpusHead};
+    use mp4_formats::{
+        boxes::{
+            AudioSampleEntryHeader, AvcSampleEntryKind, ChunkOffsetBox, FileTypeBox, HandlerBox,
+            MediaBox, MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox,
+            SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox,
+            SampleToChunkBox, StscEntry, SttsEntry, SyncSampleBox, TimeToSampleBox, TrackBox,
+            TrackHeaderBox, VisualSampleEntryHeader,
+        },
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box, encode_raw_box},
+    };
+    use wire_codec::{WireDecode, WireEncode};
+
+    let sps_bytes: &[u8] = &[
+        0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+    ];
+    let pps_bytes: &[u8] = &[0x68, 0xCB, 0x83, 0xCB, 0x20];
+    let idr_bytes: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+    let non_idr_bytes: &[u8] = &[0x41, 0x9A, 0x24, 0x6C];
+
+    let wrap_nalu = |raw: &[u8]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(4 + raw.len());
+        v.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        v.extend_from_slice(raw);
+        v
+    };
+
+    let sps =
+        Sps::try_from(&NalUnit::decode_exact(Bytes::from_static(sps_bytes)).unwrap()).unwrap();
+    let pps = Pps::try_from((
+        ChromaFormatIdc::Chroma420,
+        &NalUnit::decode_exact(Bytes::from_static(pps_bytes)).unwrap(),
+    ))
+    .unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps))
+        .unwrap()
+        .encode_to_bytes()
+        .unwrap();
+    let dops =
+        OpusSpecificBox::from(&OpusHead::with_channels_and_sample_rate(2, 48_000, 312).unwrap())
+            .encode_to_bytes()
+            .unwrap();
+
+    // 10 video samples + 15 opus audio samples (~330ms clip)
+    let mut v_samples = Vec::with_capacity(10);
+    let mut v_sizes = Vec::with_capacity(10);
+    for i in 0..10 {
+        let s = wrap_nalu(if i == 0 { idr_bytes } else { non_idr_bytes });
+        v_sizes.push(s.len() as u32);
+        v_samples.push(s);
+    }
+    let a_pkt = vec![0xF8u8, 0xFF, 0xFE, 0x01];
+    let a_sizes = vec![a_pkt.len() as u32; 15];
+
+    let ftyp = encode_box(
+        FourCC::FTYP,
+        &FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 512,
+            compatible_brands: vec![FourCC::ISOM, FourCC::MP41],
+        },
+    )
+    .unwrap();
+
+    let mut mdat_payload = Vec::new();
+    let v_chunk_off = (ftyp.len() + 8) as u64;
+    for s in &v_samples {
+        mdat_payload.extend_from_slice(s);
+    }
+    let a_chunk_off = (ftyp.len() + 8 + mdat_payload.len()) as u64;
+    for _ in 0..15 {
+        mdat_payload.extend_from_slice(&a_pkt);
+    }
+    let mdat = encode_raw_box(FourCC::MDAT, &mdat_payload).unwrap();
+
+    let moov = encode_box(
+        FourCC::MOOV,
+        &MovieBox {
+            mvhd: MovieHeaderBox {
+                timescale: NonZeroU32::new(1000).unwrap(),
+                duration: 333,
+                next_track_id: 3,
+                ..Default::default()
+            },
+            tracks: vec![
+                TrackBox {
+                    tkhd: TrackHeaderBox::default_video(1, 256, 144, 333),
+                    edts: None,
+                    mdia: MediaBox {
+                        mdhd: MediaHeaderBox {
+                            timescale: NonZeroU32::new(30_000).unwrap(),
+                            duration: 10_000,
+                            ..Default::default()
+                        },
+                        hdlr: HandlerBox::video("Video"),
+                        minf: MediaInformationBox {
+                            stbl: SampleTableBox {
+                                stsd: SampleDescriptionBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    entries: vec![SampleEntry::Avc {
+                                        kind: AvcSampleEntryKind::Avc1,
+                                        visual: VisualSampleEntryHeader::new(256, 144),
+                                        avcc,
+                                        pasp: None,
+                                        btrt: None,
+                                    }],
+                                },
+                                stts: TimeToSampleBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    entries: vec![SttsEntry {
+                                        sample_count: 10,
+                                        sample_delta: 1000,
+                                    }],
+                                },
+                                ctts: None,
+                                stsc: SampleToChunkBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    entries: vec![StscEntry {
+                                        first_chunk: NonZeroU32::new(1).unwrap(),
+                                        samples_per_chunk: 10,
+                                        sample_description_index: NonZeroU32::new(1).unwrap(),
+                                    }],
+                                },
+                                stsz: SampleSizeBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    mode: SampleSizeMode::Variable(v_sizes),
+                                },
+                                stco: ChunkOffsetBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    offsets: vec![v_chunk_off],
+                                },
+                                stss: Some(SyncSampleBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    sample_numbers: vec![NonZeroU32::new(1).unwrap()],
+                                }),
+                            },
+                        },
+                    },
+                },
+                TrackBox {
+                    tkhd: TrackHeaderBox::default_audio(2, 300),
+                    edts: None,
+                    mdia: MediaBox {
+                        mdhd: MediaHeaderBox {
+                            timescale: NonZeroU32::new(48_000).unwrap(),
+                            duration: 14_400,
+                            ..Default::default()
+                        },
+                        hdlr: HandlerBox::audio("Audio"),
+                        minf: MediaInformationBox {
+                            stbl: SampleTableBox {
+                                stsd: SampleDescriptionBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    entries: vec![SampleEntry::Opus {
+                                        audio: AudioSampleEntryHeader::new(2, 48_000),
+                                        dops,
+                                        btrt: None,
+                                    }],
+                                },
+                                stts: TimeToSampleBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    entries: vec![SttsEntry {
+                                        sample_count: 15,
+                                        sample_delta: 960,
+                                    }],
+                                },
+                                ctts: None,
+                                stsc: SampleToChunkBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    entries: vec![StscEntry {
+                                        first_chunk: NonZeroU32::new(1).unwrap(),
+                                        samples_per_chunk: 15,
+                                        sample_description_index: NonZeroU32::new(1).unwrap(),
+                                    }],
+                                },
+                                stsz: SampleSizeBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    mode: SampleSizeMode::Variable(a_sizes),
+                                },
+                                stco: ChunkOffsetBox {
+                                    full_header: FullBoxHeader::new(0, 0),
+                                    offsets: vec![a_chunk_off],
+                                },
+                                stss: None,
+                            },
+                        },
+                    },
+                },
+            ],
+            has_mvex: false,
+        },
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mp4_path = dir.path().join("input_test.mp4");
+    let flv_out = dir.path().join("from_mp4.flv");
+    {
+        let mut raw_mp4 = Vec::new();
+        raw_mp4.extend_from_slice(&ftyp);
+        raw_mp4.extend_from_slice(&mdat);
+        raw_mp4.extend_from_slice(&moov);
+        std::fs::write(&mp4_path, &raw_mp4).unwrap();
+    }
+
+    // 1. Test `pipe -i <file.mp4> -o <file.flv> --pace asap`
+    let pipe_rep = commands::pipe::execute(
+        GlobalOpts::default(),
+        PipeArgs {
+            input: mp4_path.display().to_string(),
+            outputs: vec![flv_out.display().to_string()],
+            in_protocol: None,
+            out_protocol: None,
+            loop_input: false,
+            pace: PaceMode::Asap,
+            video_track: None,
+            audio_track: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            duration: None,
+            max_frames: None,
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pipe_rep.source.kind, "mp4");
+    assert_eq!(pipe_rep.frames_forwarded, 25);
+    assert!(std::fs::metadata(&flv_out).unwrap().len() > 100);
+
+    // 2. Test `push --source mp4 -i <file.mp4> --loop` into yam_server + HTTP-FLV pull
+    let srv = TestServer::start().await;
+    let push_url = format!("rtmp://127.0.0.1:{}/live/e2e_mp4_push", srv.rtmp_port);
+    let push_handle = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: push_url,
+            protocol: None,
+            source: PushSourceKind::Mp4,
+            input: Some(mp4_path.display().to_string()),
+            loop_input: true,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(4)),
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+
+    srv.wait_stream_active("e2e_mp4_push").await;
+
+    let pull_url = format!(
+        "http://127.0.0.1:{}/live_stream/v1/live/e2e_mp4_push.flv?flv=enhanced",
+        srv.http_port
+    );
+    let pull_rep = timeout(
+        Duration::from_secs(8),
+        commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: pull_url,
+                protocol: None,
+                output: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: false,
+                duration: Some(Duration::from_millis(1200)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(AudioCodecExpect::Opus),
+                    min_video_frames: Some(5),
+                    min_audio_frames: Some(5),
+                    max_ttff_ms: Some(3000),
+                    check_monotonic_pts: false,
+                },
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let stats = pull_rep.sinks[0].stats.as_ref().unwrap();
+    assert_eq!(stats.video_codec.as_deref(), Some("H264"));
+    assert_eq!(stats.audio_codec.as_deref(), Some("OPUS"));
+    assert!(stats.video_frames >= 5);
+    assert!(stats.audio_frames >= 5);
+
+    let push_rep = push_handle.await.unwrap().unwrap();
+    assert_eq!(push_rep.source.kind, "mp4");
+    assert!(push_rep.frames_forwarded >= 25);
+
+    srv.shutdown().await;
 }

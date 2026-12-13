@@ -7,7 +7,11 @@ use crate::{
     pipeline::{
         PipelineReport, run_fanout_pump,
         sinks::protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
-        sources::{flv::spawn_flv_source, synthetic::spawn_synthetic_source},
+        sources::{
+            flv::spawn_flv_source,
+            mp4::{Mp4SourceConfig, spawn_mp4_source},
+            synthetic::spawn_synthetic_source,
+        },
     },
     tap::ClientTap,
     target::{Direction, detect_protocol},
@@ -28,6 +32,21 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
                 ClientError::InvalidArgument("--source flv requires --input <PATH_OR_->".into())
             })?;
             spawn_flv_source(input, args.loop_input, args.pace, cancel.clone())?
+        }
+        PushSourceKind::Mp4 => {
+            let input = args.input.clone().ok_or_else(|| {
+                ClientError::InvalidArgument("--source mp4 requires --input <PATH>".into())
+            })?;
+            spawn_mp4_source(
+                Mp4SourceConfig {
+                    input,
+                    loop_input: args.loop_input,
+                    pace: args.pace,
+                    video_track_id: args.video_track,
+                    audio_track_id: args.audio_track,
+                },
+                cancel.clone(),
+            )?
         }
     };
 

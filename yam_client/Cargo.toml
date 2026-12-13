@@ -38,6 +38,7 @@ media-core = { workspace = true }
 moq-client = { workspace = true }
 moq-formats = { workspace = true }
 moq-proto = { workspace = true }
+mp4-adapter = { workspace = true }
 rtmp-client = { workspace = true }
 rtp-formats = { workspace = true }
 rtsp-client = { workspace = true }
@@ -49,6 +50,7 @@ wire-codec = { workspace = true }
 [dev-dependencies]
 http-server = { workspace = true }
 moq-server = { workspace = true }
+mp4-formats = { workspace = true }
 observability = { workspace = true }
 rtmp-server = { workspace = true }
 rtsp-server = { workspace = true }
