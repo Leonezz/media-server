@@ -33,6 +33,8 @@ export async function startMoqPlay(
   canvas.width = 1280;
   canvas.height = 720;
   const ctx2d = canvas.getContext('2d')!;
+  ctx2d.fillStyle = '#000';
+  ctx2d.fillRect(0, 0, canvas.width, canvas.height);
   const outStream = receiveVideo ? canvas.captureStream(60) : new MediaStream();
 
   let audioCtx: AudioContext | null = null;
@@ -51,7 +53,43 @@ export async function startMoqPlay(
     }
   }
 
-  const aliasToRole = new Map<number, 'catalog' | 'video' | 'audio'>();
+  type TrackRole = 'catalog' | 'video' | 'audio';
+  const aliasToRole = new Map<number, TrackRole>();
+  const aliasWaiters = new Map<number, Array<(role: TrackRole | undefined) => void>>();
+  let subscriptionsSettled = false;
+
+  const registerAliasRole = (alias: number, role: TrackRole) => {
+    aliasToRole.set(alias, role);
+    const waiters = aliasWaiters.get(alias);
+    if (waiters) {
+      aliasWaiters.delete(alias);
+      for (const resolve of waiters) {
+        resolve(role);
+      }
+    }
+  };
+
+  const finishSubscriptions = () => {
+    subscriptionsSettled = true;
+    for (const waiters of aliasWaiters.values()) {
+      for (const resolve of waiters) {
+        resolve(undefined);
+      }
+    }
+    aliasWaiters.clear();
+  };
+
+  const resolveRole = (alias: number): Promise<TrackRole | undefined> => {
+    const existing = aliasToRole.get(alias);
+    if (existing !== undefined) return Promise.resolve(existing);
+    if (subscriptionsSettled || stopped) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      const list = aliasWaiters.get(alias) ?? [];
+      list.push(resolve);
+      aliasWaiters.set(alias, list);
+    });
+  };
+
   const decoders: { video: VideoDecoder | null; audio: AudioDecoder | null } = {
     video: null,
     audio: null,
@@ -160,7 +198,7 @@ export async function startMoqPlay(
   const subscribeTrack = async (
     reqId: number,
     trackName: string,
-    role: 'catalog' | 'video' | 'audio',
+    role: TrackRole,
     priority: number,
   ) => {
     const reqStream = await wt.createBidirectionalStream();
@@ -191,7 +229,7 @@ export async function startMoqPlay(
     const idVi = tryDecodeVarInt(resp.payload, 0);
     const aliasVi = idVi ? tryDecodeVarInt(resp.payload, idVi.bytesRead) : null;
     if (aliasVi) {
-      aliasToRole.set(Number(aliasVi.value), role);
+      registerAliasRole(Number(aliasVi.value), role);
     }
   };
 
@@ -207,7 +245,8 @@ export async function startMoqPlay(
           try {
             const hdr = await sr.readSubgroupHeader();
             if (!hdr) return;
-            const role = aliasToRole.get(hdr.trackAlias);
+            const role = await resolveRole(hdr.trackAlias);
+            if (!role) return;
             for (;;) {
               const obj = await sr.readSubgroupObject(hdr.hasProperties);
               if (!obj || stopped) break;
@@ -266,9 +305,12 @@ export async function startMoqPlay(
                 );
               }
             }
-          } catch {
+          } catch (err) {
             // Subgroup reset (e.g. intentional stale GOP drop!) -> wait cleanly for next keyframe
             waitingForVideoKey = true;
+            if (!stopped) {
+              console.debug('MoQ subgroup stream ended/reset:', err);
+            }
           }
         })();
       }
@@ -277,12 +319,16 @@ export async function startMoqPlay(
     }
   })();
 
-  await subscribeTrack(0, 'catalog', 'catalog', 0);
-  if (receiveVideo) {
-    await subscribeTrack(2, 'video', 'video', 64);
-  }
-  if (receiveAudio) {
-    await subscribeTrack(4, 'audio', 'audio', 32).catch(() => {});
+  try {
+    await subscribeTrack(0, 'catalog', 'catalog', 0);
+    if (receiveVideo) {
+      await subscribeTrack(2, 'video', 'video', 64);
+    }
+    if (receiveAudio) {
+      await subscribeTrack(4, 'audio', 'audio', 32).catch(() => {});
+    }
+  } finally {
+    finishSubscriptions();
   }
 
   return {
@@ -290,6 +336,7 @@ export async function startMoqPlay(
     stop: async () => {
       if (stopped) return;
       stopped = true;
+      finishSubscriptions();
       await uniStreamsReader.cancel().catch(() => {});
       try {
         if (decoders.video && decoders.video.state !== 'closed') decoders.video.close();

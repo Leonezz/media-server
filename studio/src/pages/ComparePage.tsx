@@ -118,7 +118,7 @@ function CompareSlotCard({
           }
           moqRef.current = h;
           vEl.srcObject = h.stream;
-          await vEl.play().catch(() => {});
+          void vEl.play().catch(() => {});
         } else {
           const h = startHttpFlvPlay({
             httpBaseUrl,
