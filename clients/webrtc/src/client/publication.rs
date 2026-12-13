@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use client_utils::{sink::ClientControl, tap::WireTap};
 use media_core::MediaFrame;
+use rtp_adapter::{engine::MAX_SAMPLE_BYTES, errors::RtpAdapterError};
 use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use tokio::{sync::mpsc, time};
 use webrtc_proto::negotiate::WhipSimulcastLayerSpec;
@@ -169,6 +170,8 @@ fn record_probed_whip_frame(
     }
 }
 
+const PROBE_BYTES: usize = 8 * 1024 * 1024;
+
 async fn probe_initial_whip_frames(
     frame_rx: &mut mpsc::Receiver<MediaFrame>,
 ) -> WebRtcClientResult<(WhipPublishSpec, Vec<MediaFrame>)> {
@@ -182,7 +185,7 @@ async fn probe_initial_whip_frames(
     // Stop probing at the first limit once a track is usable. Do not drain
     // an arbitrarily large backlog just to look for a companion track.
     let mut companion_deadline = None;
-    while buffered.len() < 256 && bytes < 8 * 1024 * 1024 {
+    while buffered.len() < 256 && bytes < PROBE_BYTES {
         let until = companion_deadline.unwrap_or(deadline);
         if time::Instant::now() >= until {
             break;
@@ -190,10 +193,18 @@ async fn probe_initial_whip_frames(
         let Ok(Some(frame)) = time::timeout_at(until, frame_rx.recv()).await else {
             break;
         };
-        bytes = bytes.saturating_add(frame.retained_bytes());
-        if bytes > 8 * 1024 * 1024 {
-            break;
+        // recv has transferred ownership. Keep the sample crossing the probe
+        // budget (including its RID), subject to the packetizer's hard limit.
+        let retained = frame.retained_bytes();
+        let sample = if frame.is_sequence_header() {
+            retained
+        } else {
+            frame.payload_bytes_len()
+        };
+        if sample > MAX_SAMPLE_BYTES {
+            return Err(RtpAdapterError::SampleTooLarge.into());
         }
+        bytes = bytes.saturating_add(retained);
         let payload = record_probed_whip_frame(
             &frame,
             &mut video_codec,
@@ -244,6 +255,52 @@ async fn probe_initial_whip_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video(size: usize, rid: &str) -> MediaFrame {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+        };
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(100),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: tokio_util::bytes::Bytes::from(vec![0; size]),
+            },
+        }
+        .with_video_layer(Some(rid.into()))
+    }
+
+    #[tokio::test]
+    async fn probe_preserves_the_frame_and_rid_crossing_the_byte_budget() {
+        let (tx, mut rx) = mpsc::channel(3);
+        tx.try_send(video(PROBE_BYTES / 2, "low")).unwrap();
+        tx.try_send(video(PROBE_BYTES / 2, "high")).unwrap();
+        tx.try_send(video(16, "low")).unwrap();
+        let (spec, buffered) = probe_initial_whip_frames(&mut rx).await.unwrap();
+        assert_eq!(spec.simulcast_layers.len(), 2);
+        assert_eq!(buffered.len(), 2);
+        assert_eq!(buffered[0].video_layer(), Some("low"));
+        assert_eq!(buffered[1].video_layer(), Some("high"));
+        assert_eq!(rx.try_recv().unwrap().payload_bytes_len(), 16);
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_oversized_sample_even_after_finding_a_track() {
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.try_send(video(16, "low")).unwrap();
+        tx.try_send(video(MAX_SAMPLE_BYTES + 1, "high")).unwrap();
+        assert!(matches!(
+            probe_initial_whip_frames(&mut rx).await,
+            Err(WebRtcClientError::RtpAdapter(
+                RtpAdapterError::SampleTooLarge
+            ))
+        ));
+    }
+
     #[tokio::test]
     async fn valid_single_track_stops_probing_before_the_backlog_is_drained() {
         use codec_common::{

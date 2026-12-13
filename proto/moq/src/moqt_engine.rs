@@ -230,6 +230,7 @@ struct ActiveOutboundSubgroup {
 }
 
 pub(crate) const MAX_QUEUED_STREAM_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_PENDING_STREAMS: usize = 1024;
 pub const DEFAULT_PENDING_VIDEO_GROUPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 #[derive(Debug, Clone)]
@@ -285,6 +286,7 @@ pub struct MoqtSessionEngine {
     // Data plane streams
     inbound_uni: HashMap<StreamId, InboundUniState>,
     outbound_subgroups: HashMap<OutboundSubgroupKey, ActiveOutboundSubgroup>,
+    stopped_subgroups: HashSet<OutboundSubgroupKey>,
     uni_stream_to_subgroup: HashMap<StreamId, OutboundSubgroupKey>,
     active_video_group_order: VecDeque<OutboundSubgroupKey>,
 
@@ -382,6 +384,7 @@ impl MoqtSessionEngine {
             inbound_alias_to_track: HashMap::new(),
             inbound_uni: HashMap::new(),
             outbound_subgroups: HashMap::new(),
+            stopped_subgroups: HashSet::new(),
             uni_stream_to_subgroup: HashMap::new(),
             active_video_group_order: VecDeque::new(),
             groups_reset_dropped: 0,

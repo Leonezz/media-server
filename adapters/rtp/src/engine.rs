@@ -474,7 +474,8 @@ impl RtpIngestTrackEngine {
     }
 }
 
-const MAX_SAMPLE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum payload bytes for a single RTP sample, or retained bytes for its configuration.
+pub const MAX_SAMPLE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SAMPLE_PACKETS: usize = 8192;
 
 struct PendingSample {
@@ -865,6 +866,50 @@ mod tests {
         assert!(out.frames.is_empty());
         assert_eq!(out.rejected_packets.len(), 1);
         assert_eq!(out.rejected_packets[0].0, 10);
+    }
+
+    #[test]
+    fn h264_incomplete_access_unit_keeps_only_complete_parameter_sets_for_next_idr() {
+        const SPS: &[u8] = &[
+            0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x01, 0x01, 0xfb, 0x01, 0x10, 0, 0, 3, 0, 0x10, 0, 0, 3,
+            3, 0xc0, 0xf1, 0x42, 0x99, 0x60,
+        ];
+        const PPS: &[u8] = &[0x68, 0xcb, 0x83, 0xcb, 0x20];
+        const IDR: &[u8] = &[0x65, 0x88, 0x84, 0, 0x10];
+        let map = RtpMap {
+            payload_type: 96,
+            encoding_name: "H264".into(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let mut ingest =
+            RtpIngestTrackEngine::from_sdp(SDPMediaType::Video, &map, None, 64, Duration::ZERO)
+                .unwrap();
+        let now = Instant::now();
+        // SPS arrives on its own timestamp. The following AU has a complete
+        // PPS but loses its final slice. Neither should produce a frame.
+        for (seq, ts, bytes) in [(1, 10, SPS), (2, 20, PPS), (3, 20, &[0x65, 0xaa][..])] {
+            let mut packet = rtp_packet(5, seq, ts, 96, bytes);
+            packet.header.marker = false;
+            let out = ingest.push_rtp(now, packet).unwrap();
+            assert!(out.frames.is_empty() && out.rejected_packets.is_empty());
+        }
+        let out = ingest.push_rtp(now, rtp_packet(5, 4, 30, 96, IDR)).unwrap();
+        assert!(out.inband_config_updated);
+        assert_eq!(out.frames.len(), 2);
+        assert!(out.frames[0].frame.is_sequence_header());
+        assert_eq!(out.frames[1].rtp_timestamp, Some(30));
+        let MediaFrame::Video {
+            payload: VideoFrameUnit::H264 { nal_units },
+            ..
+        } = &out.frames[1].frame
+        else {
+            panic!("expected an intact H.264 IDR");
+        };
+        assert_eq!(nal_units.len(), 3);
+        for (nal, bytes) in nal_units.iter().zip([SPS, PPS, IDR]) {
+            assert_eq!(nal.body.as_ref(), &bytes[1..]);
+        }
     }
 
     #[test]

@@ -131,12 +131,25 @@ impl RtpH264Sequencer {
     }
 
     fn enqueue_decoder_buffer(&mut self, mut item: RtpH264BufferItem) -> RtpH264Result<()> {
-        if let Some(timestamp_grouper) = self.timestamp_grouper.as_mut() {
-            let groupped = timestamp_grouper.enqueue(item)?;
-            if groupped.is_none() {
-                return Ok(());
+        // NAL units are complete and in decoding order here. A lost AU marker
+        // must not discard parameter sets needed by the next intact IDR.
+        for nal in &item.nal_units {
+            match nal.header.nal_unit_type {
+                NALUType::SPS => self.sps = Some(nal.clone()),
+                NALUType::PPS => self.pps = Some(nal.clone()),
+                NALUType::IDRSlice => {
+                    item.sps = self.sps.clone();
+                    item.pps = self.pps.clone();
+                }
+                _ => {}
             }
-            item = groupped.unwrap();
+        }
+
+        if let Some(timestamp_grouper) = self.timestamp_grouper.as_mut() {
+            let Some(grouped) = timestamp_grouper.enqueue(item)? else {
+                return Ok(());
+            };
+            item = grouped;
         }
 
         if self.decoder_buffer.len() >= self.buffer_capacity {
@@ -145,17 +158,6 @@ impl RtpH264Sequencer {
                 "dropped item from rtp h264 sequencer because of capacity exceed: {:?}",
                 dropped
             );
-        }
-
-        for nal in &item.nal_units {
-            if nal.header.nal_unit_type == NALUType::SPS {
-                self.sps = Some(nal.clone());
-            } else if nal.header.nal_unit_type == NALUType::PPS {
-                self.pps = Some(nal.clone());
-            } else if matches!(nal.header.nal_unit_type, NALUType::IDRSlice) {
-                item.sps = self.sps.clone();
-                item.pps = self.pps.clone();
-            }
         }
 
         self.decoder_buffer.push_back(item);

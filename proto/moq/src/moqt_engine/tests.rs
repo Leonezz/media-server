@@ -480,9 +480,9 @@ fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
 }
 
 #[test]
-fn stop_retires_a_subgroup_even_before_its_fin() {
+fn stop_drops_queued_and_future_objects_until_the_next_group() {
     let (_, mut server) = pair();
-    let obj = PackagedMoqObject {
+    let mut obj = PackagedMoqObject {
         track: MoqStandardTrackKind::Video,
         group_id: GroupId(1),
         object_id: ObjectId(0),
@@ -499,8 +499,38 @@ fn stop_retires_a_subgroup_even_before_its_fin() {
     };
     let sid = StreamId::new(Side::Server, Dir::Uni, 0);
     server.register_opened_uni_stream(&context, sid);
+    obj.object_id = ObjectId(1);
+    obj.is_keyframe = false;
+    assert!(server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    server.notify_stream_stopped(sid);
     server.notify_stream_stopped(sid);
     assert!(server.uni_stream_to_subgroup.is_empty());
     assert!(server.outbound_subgroups.is_empty());
     assert!(server.active_video_group_order.is_empty());
+    obj.object_id = ObjectId(2);
+    assert!(!server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    assert!(server.poll().actions.is_empty());
+    server.finish_subgroup(TrackAlias(7), obj.group_id);
+    assert!(server.stopped_subgroups.is_empty());
+    obj.group_id = GroupId(2);
+    obj.object_id = ObjectId(0);
+    obj.is_keyframe = true;
+    assert!(server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    assert!(matches!(
+        server.poll().actions.as_slice(),
+        [MoqtTransportAction::OpenUniDataStream { .. }]
+    ));
+}
+
+#[test]
+fn stop_on_control_stream_is_a_protocol_violation() {
+    let (_, mut server) = pair();
+    server.notify_stream_stopped(server.control_stream.unwrap());
+    assert!(matches!(
+        server.poll().actions.as_slice(),
+        [MoqtTransportAction::CloseSession {
+            code: SessionErrorCode::ProtocolViolation,
+            ..
+        }]
+    ));
 }

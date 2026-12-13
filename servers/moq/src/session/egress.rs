@@ -35,13 +35,12 @@ struct SubscriberTrack {
 
 impl SubscriberTrack {
     fn send(&mut self, moqt: &mut MoqtSessionEngine, obj: &PackagedMoqObject) -> bool {
-        if !self.range.includes(obj) {
+        if !self.range.includes(obj) || !moqt.send_subgroup_object(self.alias, obj, self.order) {
             return false;
         }
         self.groups += u64::from(obj.object_id.0 == 0);
         self.objects += 1;
         self.bytes += obj.payload.len() as u64;
-        moqt.send_subgroup_object(self.alias, obj, self.order);
         true
     }
 }

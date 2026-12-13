@@ -15,8 +15,8 @@ use tokio_util::bytes::{Buf, Bytes, BytesMut};
 
 use crate::{
     moqt_engine::{
-        MoqtControlTrace, MoqtEngineConfig, MoqtSessionEngine, MoqtSessionEvent,
-        MoqtTransportAction, OutboundUniContext,
+        MAX_PENDING_STREAMS, MoqtControlTrace, MoqtEngineConfig, MoqtSessionEngine,
+        MoqtSessionEvent, MoqtTransportAction, OutboundUniContext,
     },
     underlay_engine::{
         MoqEndpointRole, MoqUnderlayKind, UnderlayAction, UnderlayEvent, UnderlayFramingEngine,
@@ -82,7 +82,6 @@ const EVENTS_PER_TURN: usize = 128;
 
 // Include blocked opens, FINs awaiting acknowledgement, and chunks queued
 // behind QUIC flow control. Bound tiny writes independently of their payloads.
-const MAX_PENDING_STREAMS: usize = 1024;
 const MAX_PENDING_CHUNKS: usize = 16384;
 
 fn within_send_budget(streams: usize, chunks: impl Iterator<Item = usize>) -> bool {
