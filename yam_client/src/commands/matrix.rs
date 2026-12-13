@@ -1,0 +1,1004 @@
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::{
+    cli::{
+        AudioCodecExpect, GlobalOpts, IcePolicyChoice, MatrixArgs, MatrixEgress, MatrixIngest,
+        MoqFetchModeChoice, MoqPublishModeChoice, MoqUnderlayChoice, OutputFormat, PullAssertions,
+        RtspTransportMode, SimulcastSpec, SyntheticArgs, TimedLayerSwitch, VideoCodecExpect,
+        WhepModeChoice,
+    },
+    errors::{ClientError, ClientResult},
+    pipeline::{
+        MediaSinkHandle, run_fanout_pump,
+        sinks::{
+            protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+            stats::{StatsSnapshot, evaluate_assertions, spawn_stats_sink},
+        },
+        sources::{
+            protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+            synthetic::spawn_synthetic_source,
+        },
+    },
+    tap::ClientTap,
+    target::{ProtocolKind, build_http_config, fetch_server_info, http_get_json},
+};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MatrixCaseResult {
+    pub name: String,
+    pub ingest: String,
+    pub egress: String,
+    pub passed: bool,
+    pub introspected: bool,
+    pub cleaned_up: bool,
+    pub stats: Option<StatsSnapshot>,
+    pub error: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MatrixReport {
+    pub http_url: String,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub cases: Vec<MatrixCaseResult>,
+}
+
+pub async fn execute(mut global: GlobalOpts, args: MatrixArgs) -> ClientResult<MatrixReport> {
+    let http_url = Url::parse(&args.http)?;
+    let host = http_url
+        .host_str()
+        .ok_or_else(|| ClientError::InvalidArgument("matrix --http URL missing host".into()))?
+        .to_owned();
+    let http_scheme = http_url.scheme().to_owned();
+    let http_port = http_url.port_or_known_default().unwrap_or(8000);
+    let http_base = format!("{http_scheme}://{host}:{http_port}");
+
+    let http_cfg = build_http_config(&global)?;
+    let server_info = fetch_server_info(&http_base, &http_cfg).await?;
+
+    let rtmp_port = args.rtmp_port.unwrap_or(server_info.rtmp.port);
+    let rtsp_port = args.rtsp_port.unwrap_or(server_info.rtsp.port);
+    let moq_port = args.moq_port.unwrap_or(server_info.moq.port);
+    for h in &server_info.moq.cert_sha256_hashes {
+        if !global.cert_sha256.contains(h) {
+            global.cert_sha256.push(h.clone());
+        }
+    }
+
+    let mut cases = Vec::new();
+    let mut seq = 0usize;
+
+    for &ingest in &args.ingest {
+        seq += 1;
+        let stream = format!("{}_{seq}", args.stream_prefix);
+        let ingest_cases = run_ingest_group(
+            &global,
+            &http_base,
+            &host,
+            rtmp_port,
+            rtsp_port,
+            moq_port,
+            &server_info.moq.webtransport_path,
+            &stream,
+            ingest,
+            &args.egress,
+            args.case_duration,
+        )
+        .await;
+        cases.extend(ingest_cases);
+    }
+
+    if args.include_advanced {
+        seq += 1;
+        cases.push(
+            run_simulcast_case(
+                &global,
+                &http_base,
+                &format!("{}_{seq}_sim", args.stream_prefix),
+                args.case_duration,
+            )
+            .await,
+        );
+        seq += 1;
+        cases.push(
+            run_ice_restart_case(
+                &global,
+                &http_base,
+                &format!("{}_{seq}_restart", args.stream_prefix),
+                args.case_duration,
+            )
+            .await,
+        );
+        seq += 1;
+        cases.push(
+            run_ice_tcp_case(
+                &global,
+                &http_base,
+                &format!("{}_{seq}_icetcp", args.stream_prefix),
+                args.case_duration,
+            )
+            .await,
+        );
+        seq += 1;
+        cases.push(
+            run_moq_fetch_case(
+                &global,
+                &http_base,
+                &host,
+                moq_port,
+                &server_info.moq.webtransport_path,
+                &format!("{}_{seq}_fetch", args.stream_prefix),
+            )
+            .await,
+        );
+    }
+
+    let passed = cases.iter().filter(|c| c.passed).count();
+    let total = cases.len();
+    Ok(MatrixReport {
+        http_url: http_base,
+        total,
+        passed,
+        failed: total - passed,
+        cases,
+    })
+}
+
+fn matrix_synthetic_args() -> SyntheticArgs {
+    SyntheticArgs {
+        gop: 15,
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ingest_group(
+    global: &GlobalOpts,
+    http_base: &str,
+    host: &str,
+    rtmp_port: u16,
+    rtsp_port: u16,
+    moq_port: u16,
+    moq_wt_path: &str,
+    stream: &str,
+    ingest: MatrixIngest,
+    egresses: &[MatrixEgress],
+    case_duration: Duration,
+) -> Vec<MatrixCaseResult> {
+    if egresses.is_empty() {
+        return Vec::new();
+    }
+    let (in_proto, in_url) = ingest_endpoint(
+        http_base,
+        host,
+        rtmp_port,
+        rtsp_port,
+        moq_port,
+        moq_wt_path,
+        stream,
+        ingest,
+    );
+
+    let push_cancel = CancellationToken::new();
+    let push_src = match spawn_synthetic_source(matrix_synthetic_args(), push_cancel.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            return egresses
+                .iter()
+                .map(|&egress| {
+                    failed_case(
+                        format!("{ingest:?}->{egress:?}"),
+                        ingest,
+                        egress,
+                        Instant::now(),
+                        e.to_string(),
+                    )
+                })
+                .collect();
+        }
+    };
+    let push_cfg = ProtocolPushConfig {
+        url: in_url,
+        protocol: in_proto,
+        global: global.clone(),
+        rtsp_transport: RtspTransportMode::Tcp,
+        ice_policy: IcePolicyChoice::UdpAndTcp,
+        ice_servers: Vec::new(),
+        ice_restart_after: None,
+        ice_restart_rebind: false,
+        simulcast: Vec::new(),
+        moq_underlay: MoqUnderlayChoice::Auto,
+        moq_publish_mode: MoqPublishModeChoice::Publish,
+        keyframe_tx: push_src.keyframe_tx.clone(),
+    };
+    let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
+    let total_budget =
+        case_duration.saturating_mul(egresses.len() as u32 + 2) + Duration::from_secs(10);
+    let mut push_handle = tokio::spawn(run_fanout_pump(
+        push_src,
+        vec![push_sink],
+        Some(total_budget),
+        None,
+        push_cancel.clone(),
+    ));
+
+    let introspected =
+        wait_for_stream_active(http_base, stream, global, Duration::from_secs(6)).await;
+
+    let mut results = Vec::with_capacity(egresses.len());
+    for &egress in egresses {
+        let started = Instant::now();
+        let name = format!("{ingest:?}->{egress:?}");
+        if !introspected {
+            results.push(failed_case(
+                name,
+                ingest,
+                egress,
+                started,
+                "ingest stream did not become active in StreamCenter".into(),
+            ));
+            continue;
+        }
+
+        let (out_proto, out_url, whep_mode, expect_audio) = egress_endpoint(
+            http_base,
+            host,
+            rtmp_port,
+            rtsp_port,
+            moq_port,
+            moq_wt_path,
+            stream,
+            egress,
+        );
+        let pull_cancel = CancellationToken::new();
+        let pull_cfg = ProtocolPullConfig {
+            url: out_url,
+            protocol: out_proto,
+            global: global.clone(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_fetch: None,
+        };
+
+        let pull_res =
+            match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
+                Ok(src) => {
+                    let stats_sink: MediaSinkHandle = spawn_stats_sink("matrix-stats");
+                    run_fanout_pump(
+                        src,
+                        vec![stats_sink],
+                        Some(case_duration),
+                        None,
+                        pull_cancel.clone(),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+
+        let (stats, err) = match pull_res {
+            Ok(pull_rep) => {
+                let snap = pull_rep.sinks[0].stats.clone();
+                let assertions = PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(expect_audio),
+                    min_video_frames: Some(5),
+                    min_audio_frames: if matches!(expect_audio, AudioCodecExpect::None) {
+                        None
+                    } else {
+                        Some(5)
+                    },
+                    max_ttff_ms: Some(4000),
+                    check_monotonic_pts: false,
+                };
+                match snap.as_ref().map(|s| evaluate_assertions(s, &assertions)) {
+                    Some(Ok(())) => (snap, None),
+                    Some(Err(failures)) => (snap, Some(failures.join("; "))),
+                    None => (None, Some("missing stats snapshot".into())),
+                }
+            }
+            Err(e) => (None, Some(format!("pull error: {e}"))),
+        };
+
+        results.push(MatrixCaseResult {
+            name,
+            ingest: format!("{ingest:?}"),
+            egress: format!("{egress:?}"),
+            passed: err.is_none(),
+            introspected,
+            cleaned_up: false,
+            stats,
+            error: err,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    push_cancel.cancel();
+    let push_res = (&mut push_handle).await;
+    let cleaned_up =
+        wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
+
+    let push_err = match push_res {
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(format!("push error: {e}")),
+        Err(e) => Some(format!("push join error: {e}")),
+    };
+
+    for res in &mut results {
+        res.cleaned_up = cleaned_up;
+        if res.error.is_none() {
+            if let Some(pe) = &push_err {
+                res.error = Some(pe.clone());
+                res.passed = false;
+            } else if !cleaned_up {
+                res.error = Some("stream was not cleaned up after publisher stopped".into());
+                res.passed = false;
+            }
+        }
+    }
+
+    results
+}
+
+async fn run_simulcast_case(
+    global: &GlobalOpts,
+    http_base: &str,
+    stream: &str,
+    case_duration: Duration,
+) -> MatrixCaseResult {
+    let started = Instant::now();
+    let push_cancel = CancellationToken::new();
+    let layers = vec![
+        SimulcastSpec {
+            rid: "l".into(),
+            width: 160,
+            height: 96,
+            bitrate_bps: 150_000,
+        },
+        SimulcastSpec {
+            rid: "h".into(),
+            width: 320,
+            height: 192,
+            bitrate_bps: 450_000,
+        },
+    ];
+    let syn_args = SyntheticArgs {
+        gop: 15,
+        simulcast: layers.clone(),
+        ..Default::default()
+    };
+    let push_src = match spawn_synthetic_source(syn_args, push_cancel.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            return MatrixCaseResult {
+                name: "Advanced:SimulcastSwitch".into(),
+                ingest: "Whip(Simulcast)".into(),
+                egress: "Whep(Switch l->h)".into(),
+                passed: false,
+                introspected: false,
+                cleaned_up: false,
+                stats: None,
+                error: Some(e.to_string()),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    };
+    let push_cfg = ProtocolPushConfig {
+        url: format!("{http_base}/webrtc/v1/whip/live/{stream}"),
+        protocol: ProtocolKind::Whip,
+        global: global.clone(),
+        rtsp_transport: RtspTransportMode::Tcp,
+        ice_policy: IcePolicyChoice::UdpAndTcp,
+        ice_servers: Vec::new(),
+        ice_restart_after: None,
+        ice_restart_rebind: false,
+        simulcast: layers,
+        moq_underlay: MoqUnderlayChoice::Auto,
+        moq_publish_mode: MoqPublishModeChoice::Publish,
+        keyframe_tx: push_src.keyframe_tx.clone(),
+    };
+    let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
+    let push_task = tokio::spawn(run_fanout_pump(
+        push_src,
+        vec![push_sink],
+        Some(case_duration + Duration::from_secs(5)),
+        None,
+        push_cancel.clone(),
+    ));
+
+    let introspected =
+        wait_for_stream_active(http_base, stream, global, Duration::from_secs(6)).await;
+
+    let pull_cancel = CancellationToken::new();
+    let pull_cfg = ProtocolPullConfig {
+        url: format!("{http_base}/webrtc/v1/whep/live/{stream}"),
+        protocol: ProtocolKind::Whep,
+        global: global.clone(),
+        rtsp_transport: RtspTransportMode::Tcp,
+        whep_mode: WhepModeChoice::ClientOffer,
+        ice_policy: IcePolicyChoice::UdpAndTcp,
+        ice_servers: Vec::new(),
+        layer: Some("l".into()),
+        switch_layer_after: vec![TimedLayerSwitch {
+            after: Duration::from_millis(1200),
+            rid: "h".into(),
+        }],
+        auto_layer_after: None,
+        request_keyframe_after: None,
+        ice_restart_after: None,
+        ice_restart_rebind: false,
+        moq_underlay: MoqUnderlayChoice::Auto,
+        moq_fetch: None,
+    };
+    let pull_res =
+        match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
+            Ok(src) => {
+                let stats = spawn_stats_sink("matrix-sim");
+                run_fanout_pump(
+                    src,
+                    vec![stats],
+                    Some(case_duration.max(Duration::from_millis(2600))),
+                    None,
+                    pull_cancel.clone(),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+    push_cancel.cancel();
+    let _ = push_task.await;
+    let cleaned_up =
+        wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
+
+    let (stats, err) = match pull_res {
+        Ok(rep) => {
+            let s = rep.sinks[0].stats.clone();
+            let ok = s.as_ref().is_some_and(|st| st.video_frames >= 5);
+            (
+                s,
+                if ok && introspected && cleaned_up {
+                    None
+                } else {
+                    Some("simulcast switch did not receive expected video frames".into())
+                },
+            )
+        }
+        Err(e) => (None, Some(e.to_string())),
+    };
+
+    MatrixCaseResult {
+        name: "Advanced:SimulcastSwitch".into(),
+        ingest: "Whip(Simulcast)".into(),
+        egress: "Whep(Switch l->h)".into(),
+        passed: err.is_none(),
+        introspected,
+        cleaned_up,
+        stats,
+        error: err,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+async fn run_ice_restart_case(
+    global: &GlobalOpts,
+    http_base: &str,
+    stream: &str,
+    case_duration: Duration,
+) -> MatrixCaseResult {
+    run_whep_control_advanced_case(
+        global,
+        http_base,
+        stream,
+        case_duration.max(Duration::from_millis(2500)),
+        "Advanced:IceRestart",
+        "Whip",
+        "Whep(IceRestart)",
+        IcePolicyChoice::UdpAndTcp,
+        Some(Duration::from_millis(900)),
+        true,
+    )
+    .await
+}
+
+async fn run_ice_tcp_case(
+    global: &GlobalOpts,
+    http_base: &str,
+    stream: &str,
+    case_duration: Duration,
+) -> MatrixCaseResult {
+    run_whep_control_advanced_case(
+        global,
+        http_base,
+        stream,
+        case_duration.max(Duration::from_millis(2000)),
+        "Advanced:IceTcp",
+        "Whip(TcpOnly)",
+        "Whep(TcpOnly)",
+        IcePolicyChoice::TcpOnly,
+        None,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_whep_control_advanced_case(
+    global: &GlobalOpts,
+    http_base: &str,
+    stream: &str,
+    duration: Duration,
+    name: &str,
+    ingest_label: &str,
+    egress_label: &str,
+    ice_policy: IcePolicyChoice,
+    ice_restart_after: Option<Duration>,
+    ice_restart_rebind: bool,
+) -> MatrixCaseResult {
+    let started = Instant::now();
+    let push_cancel = CancellationToken::new();
+    let push_src = match spawn_synthetic_source(matrix_synthetic_args(), push_cancel.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            return MatrixCaseResult {
+                name: name.into(),
+                ingest: ingest_label.into(),
+                egress: egress_label.into(),
+                passed: false,
+                introspected: false,
+                cleaned_up: false,
+                stats: None,
+                error: Some(e.to_string()),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    };
+    let push_cfg = ProtocolPushConfig {
+        url: format!("{http_base}/webrtc/v1/whip/live/{stream}"),
+        protocol: ProtocolKind::Whip,
+        global: global.clone(),
+        rtsp_transport: RtspTransportMode::Tcp,
+        ice_policy,
+        ice_servers: Vec::new(),
+        ice_restart_after: None,
+        ice_restart_rebind: false,
+        simulcast: Vec::new(),
+        moq_underlay: MoqUnderlayChoice::Auto,
+        moq_publish_mode: MoqPublishModeChoice::Publish,
+        keyframe_tx: push_src.keyframe_tx.clone(),
+    };
+    let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
+    let push_task = tokio::spawn(run_fanout_pump(
+        push_src,
+        vec![push_sink],
+        Some(duration + Duration::from_secs(5)),
+        None,
+        push_cancel.clone(),
+    ));
+    let introspected =
+        wait_for_stream_active(http_base, stream, global, Duration::from_secs(6)).await;
+
+    let pull_cancel = CancellationToken::new();
+    let pull_cfg = ProtocolPullConfig {
+        url: format!("{http_base}/webrtc/v1/whep/live/{stream}"),
+        protocol: ProtocolKind::Whep,
+        global: global.clone(),
+        rtsp_transport: RtspTransportMode::Tcp,
+        whep_mode: WhepModeChoice::ClientOffer,
+        ice_policy,
+        ice_servers: Vec::new(),
+        layer: None,
+        switch_layer_after: Vec::new(),
+        auto_layer_after: None,
+        request_keyframe_after: None,
+        ice_restart_after,
+        ice_restart_rebind,
+        moq_underlay: MoqUnderlayChoice::Auto,
+        moq_fetch: None,
+    };
+    let pull_res =
+        match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
+            Ok(src) => {
+                let stats = spawn_stats_sink("matrix-adv");
+                run_fanout_pump(src, vec![stats], Some(duration), None, pull_cancel.clone()).await
+            }
+            Err(e) => Err(e),
+        };
+    push_cancel.cancel();
+    let _ = push_task.await;
+    let cleaned_up =
+        wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
+
+    let (stats, err) = match pull_res {
+        Ok(rep) => {
+            let s = rep.sinks[0].stats.clone();
+            let ok = s
+                .as_ref()
+                .is_some_and(|st| st.video_frames >= 5 && st.audio_frames >= 5);
+            let msg = if ok && introspected && cleaned_up {
+                None
+            } else {
+                Some(format!(
+                    "missing frames or cleanup (frames={:?}, intro={introspected}, clean={cleaned_up})",
+                    s.as_ref().map(|x| (x.video_frames, x.audio_frames))
+                ))
+            };
+            (s, msg)
+        }
+        Err(e) => (None, Some(e.to_string())),
+    };
+
+    MatrixCaseResult {
+        name: name.into(),
+        ingest: ingest_label.into(),
+        egress: egress_label.into(),
+        passed: err.is_none(),
+        introspected,
+        cleaned_up,
+        stats,
+        error: err,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+async fn run_moq_fetch_case(
+    global: &GlobalOpts,
+    http_base: &str,
+    host: &str,
+    moq_port: u16,
+    moq_wt_path: &str,
+    stream: &str,
+) -> MatrixCaseResult {
+    let started = Instant::now();
+    let wt_path = if moq_wt_path.is_empty() {
+        "/moq"
+    } else {
+        moq_wt_path
+    };
+    let push_cancel = CancellationToken::new();
+    let push_src = match spawn_synthetic_source(matrix_synthetic_args(), push_cancel.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            return MatrixCaseResult {
+                name: "Advanced:MoqFetch".into(),
+                ingest: "MoqQuic".into(),
+                egress: "MoqWt(StandaloneFetch)".into(),
+                passed: false,
+                introspected: false,
+                cleaned_up: false,
+                stats: None,
+                error: Some(e.to_string()),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    };
+    let push_cfg = ProtocolPushConfig {
+        url: format!("moqt://{host}:{moq_port}{wt_path}/live/{stream}"),
+        protocol: ProtocolKind::MoqRawQuic,
+        global: global.clone(),
+        rtsp_transport: RtspTransportMode::Tcp,
+        ice_policy: IcePolicyChoice::UdpAndTcp,
+        ice_servers: Vec::new(),
+        ice_restart_after: None,
+        ice_restart_rebind: false,
+        simulcast: Vec::new(),
+        moq_underlay: MoqUnderlayChoice::Quic,
+        moq_publish_mode: MoqPublishModeChoice::Publish,
+        keyframe_tx: push_src.keyframe_tx.clone(),
+    };
+    let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
+    let push_task = tokio::spawn(run_fanout_pump(
+        push_src,
+        vec![push_sink],
+        Some(Duration::from_secs(6)),
+        None,
+        push_cancel.clone(),
+    ));
+    let introspected =
+        wait_for_stream_active(http_base, stream, global, Duration::from_secs(6)).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let pull_cancel = CancellationToken::new();
+    let pull_cfg = ProtocolPullConfig {
+        url: format!("https://{host}:{moq_port}{wt_path}/live/{stream}"),
+        protocol: ProtocolKind::MoqWebTransport,
+        global: global.clone(),
+        rtsp_transport: RtspTransportMode::Tcp,
+        whep_mode: WhepModeChoice::ClientOffer,
+        ice_policy: IcePolicyChoice::UdpAndTcp,
+        ice_servers: Vec::new(),
+        layer: None,
+        switch_layer_after: Vec::new(),
+        auto_layer_after: None,
+        request_keyframe_after: None,
+        ice_restart_after: None,
+        ice_restart_rebind: false,
+        moq_underlay: MoqUnderlayChoice::Webtransport,
+        moq_fetch: Some(MoqFetchModeChoice::Standalone),
+    };
+    let pull_res =
+        match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
+            Ok(src) => {
+                let stats = spawn_stats_sink("matrix-fetch");
+                run_fanout_pump(
+                    src,
+                    vec![stats],
+                    Some(Duration::from_secs(3)),
+                    None,
+                    pull_cancel.clone(),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+    push_cancel.cancel();
+    let _ = push_task.await;
+    let cleaned_up =
+        wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
+
+    let (stats, err) = match pull_res {
+        Ok(rep) => {
+            let s = rep.sinks[0].stats.clone();
+            let ok = s.as_ref().is_some_and(|st| st.video_frames >= 1);
+            (
+                s,
+                if ok && introspected && cleaned_up {
+                    None
+                } else {
+                    Some("MoQ FETCH returned zero video frames".into())
+                },
+            )
+        }
+        Err(e) => (None, Some(e.to_string())),
+    };
+
+    MatrixCaseResult {
+        name: "Advanced:MoqFetch".into(),
+        ingest: "MoqQuic".into(),
+        egress: "MoqWt(StandaloneFetch)".into(),
+        passed: err.is_none(),
+        introspected,
+        cleaned_up,
+        stats,
+        error: err,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn failed_case(
+    name: String,
+    ingest: MatrixIngest,
+    egress: MatrixEgress,
+    started: Instant,
+    err: String,
+) -> MatrixCaseResult {
+    MatrixCaseResult {
+        name,
+        ingest: format!("{ingest:?}"),
+        egress: format!("{egress:?}"),
+        passed: false,
+        introspected: false,
+        cleaned_up: false,
+        stats: None,
+        error: Some(err),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_endpoint(
+    http_base: &str,
+    host: &str,
+    rtmp_port: u16,
+    rtsp_port: u16,
+    moq_port: u16,
+    moq_wt_path: &str,
+    stream: &str,
+    ingest: MatrixIngest,
+) -> (ProtocolKind, String) {
+    let wt_path = if moq_wt_path.is_empty() {
+        "/moq"
+    } else {
+        moq_wt_path
+    };
+    match ingest {
+        MatrixIngest::Rtmp => (
+            ProtocolKind::Rtmp,
+            format!("rtmp://{host}:{rtmp_port}/live/{stream}"),
+        ),
+        MatrixIngest::Rtsp => (
+            ProtocolKind::Rtsp,
+            format!("rtsp://{host}:{rtsp_port}/live/{stream}"),
+        ),
+        MatrixIngest::Whip => (
+            ProtocolKind::Whip,
+            format!("{http_base}/webrtc/v1/whip/live/{stream}"),
+        ),
+        MatrixIngest::MoqQuic => (
+            ProtocolKind::MoqRawQuic,
+            format!("moqt://{host}:{moq_port}{wt_path}/live/{stream}"),
+        ),
+        MatrixIngest::MoqWt => (
+            ProtocolKind::MoqWebTransport,
+            format!("https://{host}:{moq_port}{wt_path}/live/{stream}"),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn egress_endpoint(
+    http_base: &str,
+    host: &str,
+    rtmp_port: u16,
+    rtsp_port: u16,
+    moq_port: u16,
+    moq_wt_path: &str,
+    stream: &str,
+    egress: MatrixEgress,
+) -> (ProtocolKind, String, WhepModeChoice, AudioCodecExpect) {
+    let wt_path = if moq_wt_path.is_empty() {
+        "/moq"
+    } else {
+        moq_wt_path
+    };
+    match egress {
+        MatrixEgress::Httpflv => (
+            ProtocolKind::HttpFlv,
+            format!("{http_base}/live_stream/v1/live/{stream}.flv?flv=enhanced"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
+        MatrixEgress::HttpflvStd => (
+            ProtocolKind::HttpFlv,
+            format!("{http_base}/live_stream/v1/live/{stream}.flv?flv=standard"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::None,
+        ),
+        MatrixEgress::Rtmp => (
+            ProtocolKind::Rtmp,
+            format!("rtmp://{host}:{rtmp_port}/live/{stream}"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
+        MatrixEgress::Rtsp => (
+            ProtocolKind::Rtsp,
+            format!("rtsp://{host}:{rtsp_port}/live/{stream}"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
+        MatrixEgress::Whep => (
+            ProtocolKind::Whep,
+            format!("{http_base}/webrtc/v1/whep/live/{stream}"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
+        MatrixEgress::WhepServerOffer => (
+            ProtocolKind::Whep,
+            format!("{http_base}/webrtc/v1/whep/live/{stream}"),
+            WhepModeChoice::ServerOffer,
+            AudioCodecExpect::Opus,
+        ),
+        MatrixEgress::MoqQuic => (
+            ProtocolKind::MoqRawQuic,
+            format!("moqt://{host}:{moq_port}{wt_path}/live/{stream}"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
+        MatrixEgress::MoqWt => (
+            ProtocolKind::MoqWebTransport,
+            format!("https://{host}:{moq_port}{wt_path}/live/{stream}"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
+    }
+}
+
+async fn wait_for_stream_active(
+    http_base: &str,
+    stream: &str,
+    global: &GlobalOpts,
+    timeout: Duration,
+) -> bool {
+    let Ok(cfg) = build_http_config(global) else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    let url = format!("{http_base}/rest/v1/streams/live/{stream}");
+    while Instant::now() < deadline {
+        if let Ok(v) = http_get_json(&url, &cfg).await {
+            let has_v = v["snapshot"]["video_frames_total"].as_u64().unwrap_or(0) > 0;
+            let has_a = v["snapshot"]["audio_frames_total"].as_u64().unwrap_or(0) > 0;
+            if has_v && has_a {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    false
+}
+
+async fn wait_for_stream_removed(
+    http_base: &str,
+    stream: &str,
+    global: &GlobalOpts,
+    timeout: Duration,
+) -> bool {
+    let Ok(cfg) = build_http_config(global) else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    let url = format!("{http_base}/rest/v1/streams");
+    let expected_key = format!("live/{stream}");
+    while Instant::now() < deadline {
+        if let Ok(serde_json::Value::Array(items)) = http_get_json(&url, &cfg).await
+            && !items
+                .iter()
+                .any(|item| item["meta"]["key"].as_str() == Some(expected_key.as_str()))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    false
+}
+
+pub async fn run(global: GlobalOpts, args: MatrixArgs) -> ClientResult<()> {
+    let format = global.format;
+    let report = execute(global, args).await?;
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Text => {
+            println!(
+                "YAMS Matrix Report ({}) : {}/{} passed",
+                report.http_url, report.passed, report.total
+            );
+            println!(
+                "{:<28} {:<8} {:<7} {:<7} {:<8} {:<8} {:<8}",
+                "CASE", "STATUS", "INTRO", "CLEAN", "TTFF(ms)", "VIDEO", "AUDIO"
+            );
+            for case in &report.cases {
+                let status = if case.passed { "PASS" } else { "FAIL" };
+                let ttff = case
+                    .stats
+                    .as_ref()
+                    .and_then(|s| s.ttff_ms)
+                    .map_or_else(|| "-".into(), |v| v.to_string());
+                let vf = case
+                    .stats
+                    .as_ref()
+                    .map_or_else(|| "-".into(), |s| s.video_frames.to_string());
+                let af = case
+                    .stats
+                    .as_ref()
+                    .map_or_else(|| "-".into(), |s| s.audio_frames.to_string());
+                println!(
+                    "{:<28} {:<8} {:<7} {:<7} {:<8} {:<8} {:<8}",
+                    case.name, status, case.introspected, case.cleaned_up, ttff, vf, af
+                );
+                if let Some(err) = &case.error {
+                    println!("  -> error: {err}");
+                }
+            }
+        }
+    }
+    if report.failed > 0 {
+        return Err(ClientError::MatrixFailed(report.failed));
+    }
+    Ok(())
+}

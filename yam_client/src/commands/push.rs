@@ -1,0 +1,75 @@
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    cli::{GlobalOpts, OutputFormat, PushArgs, PushSourceKind},
+    commands::spawn_ctrl_c_cancel,
+    errors::{ClientError, ClientResult},
+    pipeline::{
+        PipelineReport, run_fanout_pump,
+        sinks::protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+        sources::{flv::spawn_flv_source, synthetic::spawn_synthetic_source},
+    },
+    tap::ClientTap,
+    target::{Direction, detect_protocol},
+};
+
+pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
+    let protocol = detect_protocol(&args.target, args.protocol, Direction::Push)?;
+    let cancel = CancellationToken::new();
+    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
+    let tap = ClientTap::from_path(global.tap_out.as_deref())?;
+
+    let source = match args.source {
+        PushSourceKind::Synthetic => {
+            spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
+        }
+        PushSourceKind::Flv => {
+            let input = args.input.clone().ok_or_else(|| {
+                ClientError::InvalidArgument("--source flv requires --input <PATH_OR_->".into())
+            })?;
+            spawn_flv_source(input, args.loop_input, args.pace, cancel.clone())?
+        }
+    };
+
+    let push_cfg = ProtocolPushConfig {
+        url: args.target.clone(),
+        protocol,
+        global: global.clone(),
+        rtsp_transport: args.rtsp_transport,
+        ice_policy: args.ice_policy,
+        ice_servers: args.ice_servers.clone(),
+        ice_restart_after: args.ice_restart_after,
+        ice_restart_rebind: args.ice_restart_rebind,
+        simulcast: args.synthetic.simulcast.clone(),
+        moq_underlay: args.moq_underlay,
+        moq_publish_mode: args.moq_publish_mode,
+        keyframe_tx: source.keyframe_tx.clone(),
+    };
+
+    let sink = spawn_protocol_push_sink(push_cfg, tap, cancel.clone());
+    let report = run_fanout_pump(source, vec![sink], args.duration, None, cancel).await;
+    ctrl_c.abort();
+    report
+}
+
+pub async fn run(global: GlobalOpts, args: PushArgs) -> ClientResult<()> {
+    let format = global.format;
+    let report = execute(global, args).await?;
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Text => {
+            let sink = &report.sinks[0];
+            println!(
+                "push complete: target={} source={} frames_forwarded={} elapsed_ms={} tx_bytes={}",
+                sink.target.as_deref().unwrap_or("-"),
+                report.source.kind,
+                report.frames_forwarded,
+                report.elapsed_ms,
+                sink.bytes_sent,
+            );
+        }
+    }
+    Ok(())
+}

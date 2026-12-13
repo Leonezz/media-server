@@ -1,0 +1,132 @@
+use std::path::PathBuf;
+
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    cli::{GlobalOpts, OutputFormat, PipeArgs},
+    commands::spawn_ctrl_c_cancel,
+    errors::ClientResult,
+    pipeline::{
+        PipelineReport, run_fanout_pump,
+        sinks::{
+            flv::spawn_flv_file_sink,
+            protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+            stats::spawn_stats_sink,
+        },
+        sources::{
+            flv::spawn_flv_source,
+            protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+            synthetic::spawn_synthetic_source,
+        },
+    },
+    tap::ClientTap,
+    target::{Direction, detect_protocol},
+};
+
+fn is_url(s: &str) -> bool {
+    s.contains("://")
+}
+
+pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<PipelineReport> {
+    let cancel = CancellationToken::new();
+    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
+    let tap = ClientTap::from_path(global.tap_out.as_deref())?;
+
+    let source = if args.input == "synthetic" {
+        spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
+    } else if is_url(&args.input) {
+        let protocol = detect_protocol(&args.input, args.in_protocol, Direction::Pull)?;
+        let cfg = ProtocolPullConfig {
+            url: args.input.clone(),
+            protocol,
+            global: global.clone(),
+            rtsp_transport: args.rtsp_transport,
+            whep_mode: args.whep_mode,
+            ice_policy: args.ice_policy,
+            ice_servers: args.ice_servers.clone(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: args.moq_underlay,
+            moq_fetch: None,
+        };
+        spawn_protocol_pull_source(cfg, tap.clone(), cancel.clone())?
+    } else {
+        spawn_flv_source(
+            args.input.clone(),
+            args.loop_input,
+            args.pace,
+            cancel.clone(),
+        )?
+    };
+
+    let mut sinks = Vec::with_capacity(args.outputs.len());
+    for output in &args.outputs {
+        if output == "stats" || output == "discard" {
+            sinks.push(spawn_stats_sink(if output == "discard" {
+                "discard"
+            } else {
+                "stats"
+            }));
+        } else if is_url(output) {
+            let protocol = detect_protocol(output, args.out_protocol, Direction::Push)?;
+            let push_cfg = ProtocolPushConfig {
+                url: output.clone(),
+                protocol,
+                global: global.clone(),
+                rtsp_transport: args.rtsp_transport,
+                ice_policy: args.ice_policy,
+                ice_servers: args.ice_servers.clone(),
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                simulcast: args.synthetic.simulcast.clone(),
+                moq_underlay: args.moq_underlay,
+                moq_publish_mode: args.moq_publish_mode,
+                keyframe_tx: source.keyframe_tx.clone(),
+            };
+            sinks.push(spawn_protocol_push_sink(
+                push_cfg,
+                tap.clone(),
+                cancel.clone(),
+            ));
+        } else {
+            sinks.push(spawn_flv_file_sink(PathBuf::from(output), args.flv_mode));
+        }
+    }
+
+    let report = run_fanout_pump(source, sinks, args.duration, args.max_frames, cancel).await;
+    ctrl_c.abort();
+    report
+}
+
+pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
+    let format = global.format;
+    let report = execute(global, args).await?;
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        OutputFormat::Text => {
+            println!(
+                "pipe complete: source={} -> {} sink(s), frames_forwarded={}, elapsed_ms={}",
+                report.source.kind,
+                report.sinks.len(),
+                report.frames_forwarded,
+                report.elapsed_ms,
+            );
+            for (idx, sink) in report.sinks.iter().enumerate() {
+                println!(
+                    "  sink[{idx}]: kind={} target={} frames={} bytes={}",
+                    sink.kind,
+                    sink.target.as_deref().unwrap_or("-"),
+                    sink.frames_consumed,
+                    sink.bytes_sent,
+                );
+            }
+        }
+    }
+    Ok(())
+}

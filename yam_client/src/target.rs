@@ -1,0 +1,404 @@
+use std::{collections::HashSet, path::Path, sync::Arc};
+
+use client_utils::{
+    auth::ClientAuth,
+    http::{DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod},
+    tap::NoopTap,
+    tls::ClientTlsConfig,
+};
+use moq_client::client::MoqUnderlayPreference;
+use moq_proto::tls::MoqCertVerification;
+use rustls::RootCertStore;
+use rustls_pki_types::{CertificateDer, pem::PemObject};
+use serde::Deserialize;
+use url::Url;
+use webrtc_client::client::{IceTransportPolicy, WhepSignalingMode};
+use webrtc_proto::types::IceServerConfig;
+
+use crate::{
+    cli::{
+        GlobalOpts, IcePolicyChoice, MoqUnderlayChoice, ProtocolChoice, RtspTransportMode,
+        WhepModeChoice,
+    },
+    errors::{ClientError, ClientResult},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolKind {
+    Rtmp,
+    Rtsp,
+    HttpFlv,
+    Whip,
+    Whep,
+    MoqRawQuic,
+    MoqWebTransport,
+}
+
+impl From<ProtocolChoice> for ProtocolKind {
+    fn from(value: ProtocolChoice) -> Self {
+        match value {
+            ProtocolChoice::Rtmp => Self::Rtmp,
+            ProtocolChoice::Rtsp => Self::Rtsp,
+            ProtocolChoice::Httpflv => Self::HttpFlv,
+            ProtocolChoice::Whip => Self::Whip,
+            ProtocolChoice::Whep => Self::Whep,
+            ProtocolChoice::MoqQuic => Self::MoqRawQuic,
+            ProtocolChoice::MoqWt => Self::MoqWebTransport,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Push,
+    Pull,
+}
+
+pub fn detect_protocol(
+    raw_url: &str,
+    override_kind: Option<ProtocolChoice>,
+    direction: Direction,
+) -> ClientResult<ProtocolKind> {
+    if let Some(kind) = override_kind {
+        return Ok(kind.into());
+    }
+    let url = Url::parse(raw_url)?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    match scheme.as_str() {
+        "rtmp" | "rtmps" => Ok(ProtocolKind::Rtmp),
+        "rtsp" | "rtsps" => Ok(ProtocolKind::Rtsp),
+        "moqt" | "moq" | "quic" => Ok(ProtocolKind::MoqRawQuic),
+        "wt" => Ok(ProtocolKind::MoqWebTransport),
+        "http" | "https" => {
+            if path.ends_with(".flv") || path.contains("/live_stream/") {
+                return Ok(ProtocolKind::HttpFlv);
+            }
+            if path.contains("/whip/") || path.ends_with("/whip") {
+                return Ok(ProtocolKind::Whip);
+            }
+            if path.contains("/whep/") || path.ends_with("/whep") {
+                return Ok(ProtocolKind::Whep);
+            }
+            if scheme == "https" && (path == "/moq" || path.starts_with("/moq/")) {
+                return Ok(ProtocolKind::MoqWebTransport);
+            }
+            match direction {
+                Direction::Push => Err(ClientError::InvalidArgument(format!(
+                    "cannot infer push protocol from '{raw_url}'; pass --protocol whip or --protocol moq-wt"
+                ))),
+                Direction::Pull => Err(ClientError::InvalidArgument(format!(
+                    "cannot infer pull protocol from '{raw_url}'; pass --protocol httpflv, whep, or moq-wt"
+                ))),
+            }
+        }
+        other => Err(ClientError::InvalidArgument(format!(
+            "unsupported URL scheme '{other}' in '{raw_url}'"
+        ))),
+    }
+}
+
+pub fn build_client_auth(global: &GlobalOpts) -> ClientResult<Option<ClientAuth>> {
+    if let Some(token) = &global.bearer {
+        return Ok(Some(ClientAuth::Bearer {
+            token: token.clone(),
+        }));
+    }
+    if let Some(basic) = &global.basic {
+        let (username, password) = basic.split_once(':').ok_or_else(|| {
+            ClientError::InvalidArgument("--basic must be formatted as USER:PASS".into())
+        })?;
+        return Ok(Some(ClientAuth::UsernamePassword {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+
+pub fn parse_headers(raw_headers: &[String]) -> ClientResult<Vec<(String, String)>> {
+    let mut out = Vec::with_capacity(raw_headers.len());
+    for item in raw_headers {
+        let (k, v) = item.split_once(':').ok_or_else(|| {
+            ClientError::InvalidArgument(format!("invalid --header '{item}': expected Key:Value"))
+        })?;
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(ClientError::InvalidArgument(format!(
+                "invalid --header '{item}': header name cannot be empty"
+            )));
+        }
+        out.push((key.to_owned(), v.trim().to_owned()));
+    }
+    Ok(out)
+}
+
+pub fn load_root_cert_store(ca_cert: Option<&Path>) -> ClientResult<Arc<RootCertStore>> {
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if let Some(path) = ca_cert {
+        let iter = CertificateDer::pem_file_iter(path).map_err(|e| {
+            ClientError::InvalidArgument(format!(
+                "failed to read --ca-cert '{}': {e}",
+                path.display()
+            ))
+        })?;
+        for item in iter {
+            let cert = item.map_err(|e| {
+                ClientError::InvalidArgument(format!(
+                    "invalid PEM certificate in '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            roots.add(cert).map_err(|e| {
+                ClientError::InvalidArgument(format!(
+                    "failed to add CA cert from '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
+    Ok(Arc::new(roots))
+}
+
+pub fn build_tls_config(global: &GlobalOpts) -> ClientResult<ClientTlsConfig> {
+    if global.insecure {
+        return Ok(ClientTlsConfig::insecure());
+    }
+    let roots = load_root_cert_store(global.ca_cert.as_deref())?;
+    Ok(ClientTlsConfig::with_roots(roots))
+}
+
+pub fn build_http_config(global: &GlobalOpts) -> ClientResult<HttpClientConfig> {
+    Ok(HttpClientConfig {
+        connect_timeout: global.connect_timeout,
+        auth: build_client_auth(global)?,
+        tls: build_tls_config(global)?,
+        ..Default::default()
+    })
+}
+
+pub fn build_moq_cert_verification(
+    global: &GlobalOpts,
+    discovered_hashes: &[String],
+) -> ClientResult<MoqCertVerification> {
+    if global.insecure {
+        return Ok(MoqCertVerification::SkipVerification);
+    }
+    let mut hashes: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for h in global.cert_sha256.iter().chain(discovered_hashes.iter()) {
+        let normalized = h.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            hashes.push(normalized);
+        }
+    }
+    if !hashes.is_empty() {
+        return Ok(MoqCertVerification::PinnedSha256Hex(hashes));
+    }
+    let roots = load_root_cert_store(global.ca_cert.as_deref())?;
+    Ok(MoqCertVerification::RootStore(roots))
+}
+
+pub fn parse_ice_servers(raw: &[String]) -> ClientResult<Vec<IceServerConfig>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let parsed = IceServerConfig::parse_entry(entry).ok_or_else(|| {
+            ClientError::InvalidArgument(format!("invalid --ice-server '{entry}'"))
+        })?;
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+pub fn map_ice_policy(choice: IcePolicyChoice) -> IceTransportPolicy {
+    match choice {
+        IcePolicyChoice::UdpAndTcp => IceTransportPolicy::UdpAndTcp,
+        IcePolicyChoice::UdpOnly => IceTransportPolicy::UdpOnly,
+        IcePolicyChoice::TcpOnly => IceTransportPolicy::TcpOnly,
+        IcePolicyChoice::RelayOnly => IceTransportPolicy::RelayOnly,
+    }
+}
+
+pub fn map_whep_mode(choice: WhepModeChoice) -> WhepSignalingMode {
+    match choice {
+        WhepModeChoice::ClientOffer => WhepSignalingMode::ClientOffer,
+        WhepModeChoice::ServerOffer => WhepSignalingMode::ServerOffer,
+    }
+}
+
+pub fn map_rtsp_transport(
+    choice: RtspTransportMode,
+) -> rtsp_client::engine::RtspTransportPreference {
+    match choice {
+        RtspTransportMode::Tcp => rtsp_client::engine::RtspTransportPreference::TcpInterleaved,
+        RtspTransportMode::Udp => rtsp_client::engine::RtspTransportPreference::UdpUnicast,
+        RtspTransportMode::UdpFallbackTcp => {
+            rtsp_client::engine::RtspTransportPreference::UdpWithTcpFallback
+        }
+    }
+}
+
+pub fn map_moq_underlay(
+    choice: MoqUnderlayChoice,
+    protocol: ProtocolKind,
+) -> MoqUnderlayPreference {
+    match choice {
+        MoqUnderlayChoice::Quic => MoqUnderlayPreference::RawQuic,
+        MoqUnderlayChoice::Webtransport => MoqUnderlayPreference::WebTransport,
+        MoqUnderlayChoice::Auto => match protocol {
+            ProtocolKind::MoqRawQuic => MoqUnderlayPreference::RawQuic,
+            ProtocolKind::MoqWebTransport => MoqUnderlayPreference::WebTransport,
+            _ => MoqUnderlayPreference::AutoUrl,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProtocolEndpointInfo {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MoqEndpointInfo {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub webtransport_path: String,
+    #[serde(default)]
+    pub cert_sha256_hashes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ServerInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub http: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub rtmp: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub rtsp: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub webrtc_udp: ProtocolEndpointInfo,
+    #[serde(default)]
+    pub moq: MoqEndpointInfo,
+}
+
+pub async fn http_get_json(
+    url_str: &str,
+    cfg: &HttpClientConfig,
+) -> ClientResult<serde_json::Value> {
+    let url = Url::parse(url_str)?;
+    let client = HttpClient::<DefaultHttpBackend>::new(cfg.clone(), &url)?;
+    let (_final_url, head, mut conn) = client
+        .execute_with_tap(
+            &url,
+            HttpMethod::Get,
+            Vec::new(),
+            bytes::Bytes::new(),
+            Arc::new(std::sync::Mutex::new(NoopTap)),
+        )
+        .await?;
+    let body = conn.collect_body(2 * 1024 * 1024).await?;
+    if head.status < 200 || head.status >= 300 {
+        return Err(ClientError::Discovery(format!(
+            "GET {url_str} returned HTTP {}",
+            head.status
+        )));
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+pub async fn fetch_server_info(
+    base_or_endpoint: &str,
+    cfg: &HttpClientConfig,
+) -> ClientResult<ServerInfo> {
+    let trimmed = base_or_endpoint.trim_end_matches('/');
+    let url = if trimmed.ends_with("/rest/v1/server-info") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/rest/v1/server-info")
+    };
+    let val = http_get_json(&url, cfg).await?;
+    serde_json::from_value(val)
+        .map_err(|e| ClientError::Discovery(format!("invalid server-info JSON: {e}")))
+}
+
+pub async fn discover_moq_hashes(global: &GlobalOpts) -> ClientResult<Vec<String>> {
+    let Some(endpoint) = &global.moq_server_info else {
+        return Ok(Vec::new());
+    };
+    let cfg = build_http_config(global)?;
+    let info = fetch_server_info(endpoint, &cfg).await?;
+    Ok(info.moq.cert_sha256_hashes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_protocols_from_urls_and_overrides() {
+        assert_eq!(
+            detect_protocol("rtmp://127.0.0.1:1935/live/s", None, Direction::Push).unwrap(),
+            ProtocolKind::Rtmp
+        );
+        assert_eq!(
+            detect_protocol("rtsp://127.0.0.1:8554/live/s", None, Direction::Pull).unwrap(),
+            ProtocolKind::Rtsp
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/live_stream/v1/live/s.flv?flv=enhanced",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::HttpFlv
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/webrtc/v1/whip/live/s",
+                None,
+                Direction::Push
+            )
+            .unwrap(),
+            ProtocolKind::Whip
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/webrtc/v1/whep/live/s",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Whep
+        );
+        assert_eq!(
+            detect_protocol("moqt://127.0.0.1:4443/live/s", None, Direction::Push).unwrap(),
+            ProtocolKind::MoqRawQuic
+        );
+        assert_eq!(
+            detect_protocol("https://127.0.0.1:4443/moq/live/s", None, Direction::Pull).unwrap(),
+            ProtocolKind::MoqWebTransport
+        );
+        assert_eq!(
+            detect_protocol(
+                "https://127.0.0.1:8443/custom",
+                Some(ProtocolChoice::Whip),
+                Direction::Push
+            )
+            .unwrap(),
+            ProtocolKind::Whip
+        );
+    }
+}

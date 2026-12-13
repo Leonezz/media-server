@@ -1,0 +1,486 @@
+use std::{
+    f64::consts::TAU,
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    audio::{
+        AudioCodecCommon, AudioConfig, AudioFormat, AudioFrameInfo, ChannelLayout, OpusConfig,
+        SampleFormat, SampleRate,
+    },
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+};
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    nalu::NalUnit,
+    nalu_type::NALUType,
+    pps::Pps,
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+};
+use media_core::MediaFrame;
+use openh264::{
+    OpenH264API,
+    encoder::{
+        BitRate, Encoder as H264Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile,
+    },
+    formats::YUVSlices,
+};
+use opus::{Application, Bitrate as OpusBitrate, Channels as OpusChannels, Encoder as OpusEncoder};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use wire_codec::{WireDecode, nalu::split_annexb_nalus};
+
+use crate::{
+    cli::{SimulcastSpec, SyntheticArgs, SyntheticAudioChoice, SyntheticVideoChoice},
+    errors::{ClientError, ClientResult},
+    pipeline::{MediaSourceHandle, SourceReport},
+};
+
+const OPUS_SAMPLE_RATE: u32 = 48_000;
+const OPUS_CHANNELS: usize = 2;
+const OPUS_FRAME_SAMPLES: usize = 960; // 20ms at 48kHz
+const OPUS_FRAME_NS: u64 = 20_000_000;
+
+struct LayerEncoder {
+    rid: Option<String>,
+    width: usize,
+    height: usize,
+    encoder: H264Encoder,
+    y_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    v_buf: Vec<u8>,
+    sps: Option<Sps>,
+    pps: Option<Pps>,
+    sps_raw: Option<Bytes>,
+    pps_raw: Option<Bytes>,
+    config_emitted: bool,
+}
+
+impl LayerEncoder {
+    fn new(
+        rid: Option<String>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        gop: u32,
+        bitrate_bps: u64,
+    ) -> ClientResult<Self> {
+        let bps_u32 = u32::try_from(bitrate_bps.clamp(50_000, 50_000_000)).unwrap_or(800_000);
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(bps_u32))
+            .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(gop))
+            .profile(Profile::Baseline)
+            .skip_frames(false);
+        let encoder = H264Encoder::with_api_config(OpenH264API::from_source(), config)
+            .map_err(|e| ClientError::Encoder(format!("openh264 init failed: {e}")))?;
+        let w = width as usize;
+        let h = height as usize;
+        let uv_len = (w / 2) * (h / 2);
+        Ok(Self {
+            rid,
+            width: w,
+            height: h,
+            encoder,
+            y_buf: vec![16u8; w * h],
+            u_buf: vec![128u8; uv_len],
+            v_buf: vec![128u8; uv_len],
+            sps: None,
+            pps: None,
+            sps_raw: None,
+            pps_raw: None,
+            config_emitted: false,
+        })
+    }
+
+    fn encode_frame(&mut self, frame_idx: u64, ts_ns: u64) -> ClientResult<Vec<MediaFrame>> {
+        fill_test_pattern(
+            self.width,
+            self.height,
+            frame_idx,
+            &mut self.y_buf,
+            &mut self.u_buf,
+            &mut self.v_buf,
+        );
+        let slices = YUVSlices::new(
+            (&self.y_buf, &self.u_buf, &self.v_buf),
+            (self.width, self.height),
+            (self.width, self.width / 2, self.width / 2),
+        );
+        let bs = self
+            .encoder
+            .encode(&slices)
+            .map_err(|e| ClientError::Encoder(format!("openh264 encode failed: {e}")))?;
+        let mut annexb = Vec::with_capacity(4096);
+        bs.write_vec(&mut annexb);
+
+        let raw_nalus = split_annexb_nalus(Bytes::from(annexb));
+        let mut vcl_nalus = Vec::with_capacity(raw_nalus.len());
+        let mut is_idr = false;
+        let mut config_updated = false;
+
+        for raw in raw_nalus {
+            if raw.is_empty() {
+                continue;
+            }
+            let raw_copy = raw.clone();
+            let nalu = NalUnit::decode_exact(raw)?;
+            match nalu.header.nal_unit_type {
+                NALUType::SPS => {
+                    let parsed = Sps::try_from(&nalu)?;
+                    if self.sps_raw.as_ref() != Some(&raw_copy) {
+                        self.sps_raw = Some(raw_copy);
+                        self.sps = Some(parsed);
+                        config_updated = true;
+                    }
+                }
+                NALUType::PPS => {
+                    let parsed = Pps::try_from((ChromaFormatIdc::Chroma420, &nalu))?;
+                    if self.pps_raw.as_ref() != Some(&raw_copy) {
+                        self.pps_raw = Some(raw_copy);
+                        self.pps = Some(parsed);
+                        config_updated = true;
+                    }
+                }
+                NALUType::IDRSlice => {
+                    is_idr = true;
+                    vcl_nalus.push(nalu);
+                }
+                NALUType::SEI | NALUType::AccessUnitDelimiter => {}
+                _ => {
+                    vcl_nalus.push(nalu);
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        if (!self.config_emitted || config_updated || is_idr)
+            && let (Some(sps), Some(pps)) = (&self.sps, &self.pps)
+            && !self.config_emitted
+        {
+            let avcc = AvcDecoderConfigurationRecord::try_from((sps, pps))?;
+            out.push(MediaFrame::VideoConfig {
+                timestamp_nano: ts_ns,
+                config: Box::new(VideoConfig::from(avcc)),
+                layer_id: self.rid.clone(),
+            });
+            self.config_emitted = true;
+        }
+
+        if !vcl_nalus.is_empty() {
+            let frame_type = if is_idr {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            };
+            out.push(MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    frame_type,
+                    MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+                )
+                .with_layer(self.rid.clone()),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vcl_nalus,
+                },
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn fill_test_pattern(w: usize, h: usize, frame_idx: u64, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    const BARS: [(u8, u8, u8); 8] = [
+        (235, 128, 128),
+        (210, 16, 146),
+        (170, 166, 16),
+        (145, 54, 34),
+        (106, 202, 222),
+        (81, 90, 240),
+        (41, 240, 110),
+        (32, 128, 128),
+    ];
+    let uv_w = w / 2;
+    let bar_w = (w / BARS.len()).max(1);
+    let box_sz = (w.min(h) / 6).max(8);
+    let max_x = w.saturating_sub(box_sz + 2).max(1);
+    let box_x = ((frame_idx as usize) * 8) % max_x;
+    let box_y = (h / 2).saturating_sub(box_sz / 2);
+
+    for row in 0..h {
+        let row_off = row * w;
+        for col in 0..w {
+            let in_box =
+                row >= box_y && row < box_y + box_sz && col >= box_x && col < box_x + box_sz;
+            let (py, pu, pv) = if in_box {
+                (235, 64, 212)
+            } else {
+                BARS[(col / bar_w).min(BARS.len() - 1)]
+            };
+            y[row_off + col] = py;
+            if row % 2 == 0 && col % 2 == 0 {
+                let uv_idx = (row / 2) * uv_w + (col / 2);
+                u[uv_idx] = pu;
+                v[uv_idx] = pv;
+            }
+        }
+    }
+}
+
+pub fn spawn_synthetic_source(
+    args: SyntheticArgs,
+    cancel: CancellationToken,
+) -> ClientResult<MediaSourceHandle> {
+    if args.video == SyntheticVideoChoice::None && args.audio == SyntheticAudioChoice::None {
+        return Err(ClientError::InvalidArgument(
+            "synthetic source cannot disable both video and audio".into(),
+        ));
+    }
+    let fps = args.fps.max(1);
+    let layer_specs: Vec<SimulcastSpec> = if args.video == SyntheticVideoChoice::None {
+        Vec::new()
+    } else if args.simulcast.is_empty() {
+        vec![SimulcastSpec {
+            rid: String::new(),
+            width: args.size.0,
+            height: args.size.1,
+            bitrate_bps: args.bitrate,
+        }]
+    } else {
+        args.simulcast.clone()
+    };
+
+    let mut video_encoders = Vec::with_capacity(layer_specs.len());
+    for spec in &layer_specs {
+        let rid = if spec.rid.is_empty() {
+            None
+        } else {
+            Some(spec.rid.clone())
+        };
+        video_encoders.push(LayerEncoder::new(
+            rid,
+            spec.width,
+            spec.height,
+            fps,
+            args.gop,
+            spec.bitrate_bps,
+        )?);
+    }
+
+    let mut opus_encoder = if args.audio == SyntheticAudioChoice::Opus {
+        let mut enc = OpusEncoder::new(OPUS_SAMPLE_RATE, OpusChannels::Stereo, Application::Audio)
+            .map_err(|e| ClientError::Encoder(format!("opus encoder init failed: {e}")))?;
+        enc.set_bitrate(OpusBitrate::Bits(64_000))
+            .map_err(|e| ClientError::Encoder(format!("opus bitrate failed: {e}")))?;
+        Some(enc)
+    } else {
+        None
+    };
+
+    let (tx, rx) = mpsc::channel(64);
+    let (keyframe_tx, mut keyframe_rx) = mpsc::unbounded_channel::<Option<String>>();
+
+    let task = tokio::task::spawn_blocking(move || -> ClientResult<SourceReport> {
+        let started = Instant::now();
+        let mut frames_emitted = 0u64;
+        let frame_ns_video = 1_000_000_000u64 / u64::from(fps);
+        let mut next_video_ns = 0u64;
+        let mut next_audio_ns = 0u64;
+        let mut video_idx = 0u64;
+        let mut audio_idx = 0u64;
+        let mut pcm = vec![0i16; OPUS_FRAME_SAMPLES * OPUS_CHANNELS];
+        let mut opus_out = [0u8; 1500];
+        let mut audio_config_emitted = false;
+        let mut phase = 0.0f64;
+        let phase_step = TAU * 1_000.0 / f64::from(OPUS_SAMPLE_RATE);
+
+        let has_video = !video_encoders.is_empty();
+        let has_audio = opus_encoder.is_some();
+
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            while let Ok(req_rid) = keyframe_rx.try_recv() {
+                for enc in &mut video_encoders {
+                    if req_rid.is_none() || enc.rid == req_rid {
+                        enc.encoder.force_intra_frame();
+                    }
+                }
+            }
+
+            let target_ns = match (has_video, has_audio) {
+                (true, true) => next_video_ns.min(next_audio_ns),
+                (true, false) => next_video_ns,
+                (false, true) => next_audio_ns,
+                (false, false) => break,
+            };
+
+            let target_elapsed = Duration::from_nanos(target_ns);
+            let now_elapsed = started.elapsed();
+            if target_elapsed > now_elapsed {
+                let mut remaining = target_elapsed - now_elapsed;
+                while remaining > Duration::ZERO && !cancel.is_cancelled() {
+                    let step = remaining.min(Duration::from_millis(20));
+                    std::thread::sleep(step);
+                    remaining = target_elapsed.saturating_sub(started.elapsed());
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+            }
+
+            if has_video && next_video_ns <= next_audio_ns {
+                for enc in &mut video_encoders {
+                    let frames = enc.encode_frame(video_idx, next_video_ns)?;
+                    for f in frames {
+                        if matches!(f, MediaFrame::Video { .. }) {
+                            frames_emitted += 1;
+                        }
+                        if tx.blocking_send(f).is_err() {
+                            return Ok(SourceReport {
+                                kind: "synthetic".into(),
+                                target: None,
+                                frames_emitted,
+                                bytes_received: 0,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                detail: None,
+                            });
+                        }
+                    }
+                }
+                video_idx += 1;
+                next_video_ns += frame_ns_video;
+                continue;
+            }
+
+            if let Some(enc) = &mut opus_encoder {
+                if !audio_config_emitted {
+                    let cfg_frame = MediaFrame::AudioConfig {
+                        timestamp_nano: next_audio_ns,
+                        audio_format: AudioFormat {
+                            sample_rate: SampleRate::Hz48000,
+                            sample_format: SampleFormat::S16,
+                            channels: ChannelLayout::Stereo,
+                        },
+                        config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+                    };
+                    if tx.blocking_send(cfg_frame).is_err() {
+                        break;
+                    }
+                    audio_config_emitted = true;
+                }
+                for sample_idx in 0..OPUS_FRAME_SAMPLES {
+                    let s = (phase.sin() * 6_000.0) as i16;
+                    pcm[sample_idx * 2] = s;
+                    pcm[sample_idx * 2 + 1] = s;
+                    phase = (phase + phase_step) % TAU;
+                }
+                let encoded_len = enc
+                    .encode(&pcm, &mut opus_out)
+                    .map_err(|e| ClientError::Encoder(format!("opus encode failed: {e}")))?;
+                let frame = MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::CodedFrames,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        next_audio_ns,
+                    ),
+                    payload: Bytes::copy_from_slice(&opus_out[..encoded_len]),
+                };
+                frames_emitted += 1;
+                if tx.blocking_send(frame).is_err() {
+                    break;
+                }
+                audio_idx += 1;
+                let _ = audio_idx;
+                next_audio_ns += OPUS_FRAME_NS;
+            }
+        }
+
+        Ok(SourceReport {
+            kind: "synthetic".into(),
+            target: None,
+            frames_emitted,
+            bytes_received: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            detail: None,
+        })
+    });
+
+    Ok(MediaSourceHandle {
+        rx,
+        task,
+        keyframe_tx: Some(keyframe_tx),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn synthetic_source_emits_configs_and_media_frames_for_single_and_simulcast() {
+        let cancel = CancellationToken::new();
+        let mut handle = spawn_synthetic_source(
+            SyntheticArgs {
+                simulcast: vec![
+                    SimulcastSpec {
+                        rid: "l".into(),
+                        width: 160,
+                        height: 96,
+                        bitrate_bps: 150_000,
+                    },
+                    SimulcastSpec {
+                        rid: "h".into(),
+                        width: 320,
+                        height: 192,
+                        bitrate_bps: 400_000,
+                    },
+                ],
+                ..Default::default()
+            },
+            cancel.clone(),
+        )
+        .unwrap();
+
+        let mut video_configs = Vec::new();
+        let mut audio_configs = 0usize;
+        let mut video_layers = Vec::new();
+        let mut audio_frames = 0usize;
+
+        while let Some(frame) = handle.rx.recv().await {
+            match &frame {
+                MediaFrame::VideoConfig { layer_id, .. } => {
+                    video_configs.push(layer_id.clone());
+                }
+                MediaFrame::AudioConfig { .. } => {
+                    audio_configs += 1;
+                }
+                MediaFrame::Video { frame_info, .. } => {
+                    video_layers.push(frame_info.layer_id.clone());
+                }
+                MediaFrame::Audio { .. } => {
+                    audio_frames += 1;
+                }
+                MediaFrame::Metadata { .. } => {}
+            }
+            if video_layers.len() >= 4 && audio_frames >= 2 {
+                cancel.cancel();
+                break;
+            }
+        }
+        handle.rx.close();
+        let rep = handle.task.await.unwrap().unwrap();
+        assert_eq!(audio_configs, 1);
+        assert!(video_configs.contains(&Some("l".into())));
+        assert!(video_configs.contains(&Some("h".into())));
+        assert!(video_layers.contains(&Some("l".into())));
+        assert!(video_layers.contains(&Some("h".into())));
+        assert!(rep.frames_emitted >= 6);
+    }
+}
