@@ -368,8 +368,8 @@ fn sans_io_publish_pipeline_and_aggregate_over_4_3_seconds_no_panic() {
             credential,
             reply,
         } => {
-            assert_eq!(intent.stream.app, "live");
-            assert_eq!(intent.stream.stream_name, "cam1");
+            assert_eq!(intent.stream.app(), "live");
+            assert_eq!(intent.stream.stream_name(), "cam1");
             assert_eq!(credential, AuthCredential::QueryToken("secret123".into()));
             reply
         }
@@ -427,7 +427,7 @@ fn play_session_processes_inbound_ping_ack_mute_and_pause_during_playback() {
             intent,
             reset: true,
             ..
-        }) if intent.stream.stream_name == "room42"
+        }) if intent.stream.stream_name() == "room42"
     ));
 
     engine.accept_play(t0).unwrap();
@@ -516,7 +516,13 @@ fn connect_and_target_credentials_are_scoped_and_never_projected() {
         "rtmp://host/live?token=PRIVATE-ignored",
     );
     connect.command_object.flash_version = "PRIVATE-flash".into();
-    connect.command_object.four_cc_list = Some(vec!["PRIVATE-codec".into(), "av01".into()]);
+    connect.command_object.four_cc_list = Some(vec![
+        "PRIVATE-codec".into(),
+        "av01".into(),
+        "hev1".into(),
+        "Opus".into(),
+        "opus".into(),
+    ]);
     engine
         .handle_c2s_command(RtmpC2SCommands::Connect(connect), &header)
         .unwrap();
@@ -530,7 +536,7 @@ fn connect_and_target_credentials_are_scoped_and_never_projected() {
         connect_credential,
         AuthCredential::QueryToken("PRIVATE-connect".into())
     );
-    assert_eq!(info.four_cc_list, ["av01"]);
+    assert_eq!(info.four_cc_list, ["av01", "hev1", "Opus"]);
 
     for raw in [
         "cam?token=",
@@ -563,7 +569,7 @@ fn connect_and_target_credentials_are_scoped_and_never_projected() {
         credential,
         AuthCredential::QueryToken("PRIVATE-target".into())
     );
-    assert_eq!(intent.stream.stream_name, "cam%2B");
+    assert_eq!(intent.stream.stream_name(), "cam%2B");
     assert_eq!(intent.options.tracks(), TrackSelection::VideoOnly);
     assert_eq!(intent.options.replay(), ReplayPolicy::LiveOnly);
     assert_eq!(intent.options.preferred_layer(), Some("Auto"));
@@ -711,7 +717,7 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
     else {
         panic!("the host must authorize a different target");
     };
-    assert_eq!(intent.stream.stream_name, "two");
+    assert_eq!(intent.stream.stream_name(), "two");
     assert_eq!(credential, AuthCredential::None);
 
     engine

@@ -20,10 +20,7 @@ async fn test_reverse_control_channel_and_throttling() {
         let _ = center.run().await;
     });
 
-    let stream_id = StreamIdentifier {
-        app: "live".to_string(),
-        stream_name: "test".to_string(),
-    };
+    let stream_id = StreamIdentifier::new("live".to_string(), "test".to_string()).unwrap();
 
     let mut pub_res = tx
         .publish(PublishRequest {
@@ -69,7 +66,10 @@ async fn test_reverse_control_channel_and_throttling() {
 
     pub_res.close().await.unwrap();
     assert!(hub.get_node(Some("stream"), "live/test", false).is_none());
-    assert!(hub.get_node(Some("stream"), "live/test", true).is_some());
+    assert!(matches!(
+        hub.get_node(Some("stream"), "live/test", true).unwrap().lifecycle,
+        observability::NodeLifecycle::Closed { reason, .. } if reason == "unpublished"
+    ));
     handle.abort();
 }
 
@@ -132,10 +132,7 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
         let _ = center.run().await;
     });
 
-    let stream_id = StreamIdentifier {
-        app: "live".to_string(),
-        stream_name: "sim".to_string(),
-    };
+    let stream_id = StreamIdentifier::new("live".to_string(), "sim".to_string()).unwrap();
 
     let mut pub_res = tx
         .publish(PublishRequest {
@@ -322,10 +319,7 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
 }
 
 fn source_id(name: &str) -> StreamIdentifier {
-    StreamIdentifier {
-        app: "live".into(),
-        stream_name: name.into(),
-    }
+    StreamIdentifier::new("live".into(), name.into()).unwrap()
 }
 
 fn local_publish(center: &mut StreamCenter, id: &StreamIdentifier) -> Publication {

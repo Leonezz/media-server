@@ -359,6 +359,12 @@ fn token_cache_budget_is_advertised_and_includes_each_entry_overhead() {
             &[MessageParameter::AuthorizationToken(token)],
         )
     };
+    // A malformed request must not consume the alias or the only 17 bytes
+    // available for the valid registration below.
+    assert_eq!(
+        resolve(&mut server, register(1, b"")),
+        Err(RequestErrorCode::MalformedAuthToken)
+    );
     // Over-budget registrations in SETUP never become active aliases.
     assert_eq!(
         resolve(&mut server, AuthToken::UseAlias { alias: 1 }),
@@ -394,6 +400,14 @@ fn setup_rejects_alias_references_and_duplicate_registrations() {
         token_value: Bytes::from_static(b"value"),
     };
     for (tokens, expected) in [
+        (
+            vec![AuthToken::Register {
+                alias: 1,
+                token_type: 2,
+                token_value: Bytes::new(),
+            }],
+            SessionErrorCode::MalformedAuthToken,
+        ),
         (
             vec![token.clone(), token],
             SessionErrorCode::DuplicateAuthTokenAlias,

@@ -254,10 +254,7 @@ mod tests {
             publisher_endpoint: Default::default(),
             publisher_attributes: Default::default(),
             track_ids: Default::default(),
-            stream_id: StreamIdentifier {
-                app: "live".into(),
-                stream_name: "audio".into(),
-            },
+            stream_id: StreamIdentifier::new("live".into(), "audio".into()).unwrap(),
             video_config: None,
             has_video: false,
             audio_config: Some(config),

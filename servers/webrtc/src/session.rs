@@ -465,12 +465,13 @@ impl WebRtcSession {
     async fn cleanup(mut self, reason_override: Option<&'static str>) {
         self.engine.finish(Instant::now(), reason_override);
 
-        // Normal WHIP shutdown waits for its accepted frames to drain. On cancellation
-        // dropping the publication still releases its sole writer.
-        if let StreamHandle::Publish(publication) = self.stream_handle
-            && let Err(error) = publication.close().await
-        {
-            tracing::warn!(session_id = %self.session_id, %error, "failed to close WHIP publication");
+        // Do not advertise a closed session while the source still owns its subscription.
+        let result = match self.stream_handle {
+            StreamHandle::Publish(publication) => publication.close().await,
+            StreamHandle::Subscribe(subscription) => subscription.close().await,
+        };
+        if let Err(error) = result {
+            tracing::warn!(session_id = %self.session_id, %error, "failed to release WebRTC stream");
         }
     }
 }

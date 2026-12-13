@@ -72,6 +72,11 @@ impl TokenCache {
         scope: Option<TokenScope>,
         limit: u64,
     ) -> Result<(), SessionErrorCode> {
+        // SETUP and media requests must reject malformed registrations before
+        // checking aliases or charging the peer's cache budget.
+        if value.is_empty() {
+            return Err(SessionErrorCode::MalformedAuthToken);
+        }
         if self.entries.contains_key(&alias) {
             return Err(SessionErrorCode::DuplicateAuthTokenAlias);
         }
@@ -148,6 +153,9 @@ impl MoqtSessionEngine {
                         self.cfg.max_auth_token_cache_size,
                     )
                 {
+                    if code == SessionErrorCode::MalformedAuthToken {
+                        return Err(RequestErrorCode::MalformedAuthToken);
+                    }
                     self.fail_session(code, "token registration failed");
                     return Err(RequestErrorCode::GoingAway);
                 }

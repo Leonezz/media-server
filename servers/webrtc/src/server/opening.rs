@@ -352,7 +352,7 @@ impl SessionFactory<'_> {
             NegotiationSnapshot::from_description(&desc, RevisionPolicy::ConfirmAnnouncedCodec)
                 .with_preferred_layer(options.preferred_layer().map(str::to_owned));
         let whep_msid = WhepMsidConfig {
-            default_stream_id: Some(format!("{}-{}", stream_id.app, stream_id.stream_name)),
+            default_stream_id: Some(format!("{}-{}", stream_id.app(), stream_id.stream_name())),
             video_msids: desc
                 .track_ids
                 .video_msids

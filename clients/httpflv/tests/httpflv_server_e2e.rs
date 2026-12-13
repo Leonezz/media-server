@@ -98,10 +98,7 @@ impl TestHttpFlvEnv {
     }
 
     async fn open_publisher(&self, app: &str, stream_name: &str) -> Publication {
-        let stream_id = StreamIdentifier {
-            app: app.to_owned(),
-            stream_name: stream_name.to_owned(),
-        };
+        let stream_id = StreamIdentifier::new(app.to_owned(), stream_name.to_owned()).unwrap();
         self.center
             .publish(PublishRequest {
                 endpoint: EndpointInfo::new(Some(format!("pub-{stream_name}")), None),

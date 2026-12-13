@@ -220,10 +220,7 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
                 .subscribe({
                     let mut request = SubscribeRequest::current(
                         PlayProtocol::HTTPFLV,
-                        StreamIdentifier {
-                            app: "live".to_owned(),
-                            stream_name: "moq_e2e".to_owned(),
-                        },
+                        StreamIdentifier::new("live".to_owned(), "moq_e2e".to_owned()).unwrap(),
                         Default::default(),
                     );
                     request.endpoint = EndpointInfo::new(Some("flv-bridge-check".to_owned()), None);
@@ -470,10 +467,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     tasks.start(|stop| moq_srv.run_until(stop));
 
     // 1. Publish into StreamCenter simulating an RTMP upstream source
-    let stream_id = StreamIdentifier {
-        app: "live".to_owned(),
-        stream_name: "rtmp_src".to_owned(),
-    };
+    let stream_id = StreamIdentifier::new("live".to_owned(), "rtmp_src".to_owned()).unwrap();
     let pub_resp = sc_tx
         .publish(PublishRequest {
             protocol: PublishProtocol::RTMP,

@@ -152,14 +152,25 @@ impl NegotiationSnapshot {
         audio: bool,
         video: bool,
         current: &TrackSnapshot,
-        selected: Option<&str>,
+        active: Option<&str>,
+        pending: Option<&str>,
     ) -> StreamCenterResult<()> {
         if !(audio || video) || (audio && !self.audio) || (video && !self.video) {
             return Err(StreamCenterError::TrackUnavailable);
         }
-        self.clone()
-            .restrict(audio, video)
-            .validate(current, selected)
+        let plan = self.clone().restrict(audio, video);
+        plan.validate(current, active.or(pending))?;
+        // An automatic switch keeps forwarding the old RID until a keyframe
+        // activates the replacement. Both can carry the negotiated video.
+        if video
+            && matches!(self.layer, Layer::Automatic)
+            && active.is_some()
+            && pending.is_some()
+            && active != pending
+        {
+            plan.validate(current, pending)?;
+        }
+        Ok(())
     }
 
     fn check_track<C: PartialEq>(
@@ -187,6 +198,54 @@ impl NegotiationSnapshot {
                 }
             }
             _ => Err(StreamCenterError::TrackUnavailable),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codec_common::video::VideoCodecCommon;
+
+    #[test]
+    fn automatic_answer_checks_both_layers_before_the_switch_keyframe() {
+        let track = TrackState::Present {
+            codec: VideoCodecCommon::VP8,
+            revision: TrackRevision(1),
+        };
+        let described = TrackSnapshot {
+            video: track,
+            layers: [("old".into(), track), ("next".into(), track)].into(),
+            ..Default::default()
+        };
+        let plan = NegotiationSnapshot {
+            key: PublicationKey {
+                stream_id: stream_types::StreamIdentifier::new("live".into(), "layers".into())
+                    .unwrap(),
+                id: described.publication_id,
+            },
+            described: described.clone(),
+            described_layer: Some("old".into()),
+            layer: Layer::Automatic,
+            policy: RevisionPolicy::Exact,
+            audio: false,
+            video: true,
+        };
+        let validate = |current: &TrackSnapshot| {
+            plan.validate_subset(false, true, current, Some("old"), Some("next"))
+        };
+        validate(&described).unwrap();
+        for rid in ["old", "next"] {
+            let mut current = described.clone();
+            current
+                .layers
+                .get_mut(rid)
+                .unwrap()
+                .observe(VideoCodecCommon::VP8, true);
+            assert!(matches!(
+                validate(&current),
+                Err(StreamCenterError::NegotiationStale)
+            ));
         }
     }
 }

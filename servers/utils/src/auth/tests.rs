@@ -72,7 +72,7 @@ impl AccessPolicy for Policy {
         let Action::Play(play) = req.action else {
             return Err(AuthError::forbidden("action"));
         };
-        if play.stream.stream_name != "allowed" {
+        if play.stream.stream_name() != "allowed" {
             return Err(AuthError::forbidden("target"));
         }
 

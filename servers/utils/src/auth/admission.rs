@@ -312,14 +312,14 @@ async fn authorize_request<T: Intent>(
                     namespace,
                     operation: MoqOperation::PublishNamespace | MoqOperation::Publish { .. },
                 }),
-            ) => namespace.as_slice() == ["yams", &intent.stream.app, &intent.stream.stream_name],
+            ) => namespace.as_slice() == ["yams", intent.stream.app(), intent.stream.stream_name()],
             (
                 Action::Play(intent),
                 Some(MoqTarget {
                     namespace,
                     operation: MoqOperation::Subscribe { .. } | MoqOperation::Fetch { .. },
                 }),
-            ) => namespace.as_slice() == ["yams", &intent.stream.app, &intent.stream.stream_name],
+            ) => namespace.as_slice() == ["yams", intent.stream.app(), intent.stream.stream_name()],
             _ => false,
         };
         if !valid_target {

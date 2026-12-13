@@ -92,7 +92,8 @@ impl StreamCenterEvent {
     }
 
     fn bounded(&self) -> bool {
-        let valid_id = |id: &StreamIdentifier| id.app.len() <= 1024 && id.stream_name.len() <= 1024;
+        let valid_id =
+            |id: &StreamIdentifier| id.app().len() <= 1024 && id.stream_name().len() <= 1024;
         let valid_text = |id: &Option<String>| id.as_ref().is_none_or(|s| s.len() <= 256);
         match self {
             Self::Publish { request, .. } => {

@@ -7,7 +7,7 @@ use rtmp_formats::commands::{
     CallCommandRequest, CapsExInfo, ConnectCommandRequest, ConnectCommandRequestObject,
     CreateStreamCommandRequest, DeleteStreamCommand, FourCCInfo, OnStatusCommand, PlayCommand,
     PublishCommand, RtmpC2SCommands, RtmpS2CCommands, RtmpS2CCommandsType,
-    consts::{audio_codecs, c2s_command_names, s2c_command_names, video_codecs},
+    consts::{audio_codecs, c2s_command_names, four_cc, s2c_command_names, video_codecs},
 };
 use tokio_util::either::Either;
 
@@ -107,8 +107,14 @@ impl RtmpClientEngine {
                     can_encode: !is_play,
                     can_forward: true,
                 };
-                let v_list = ["hvc1", "av01", "vp09", "vp08", "avc1"];
-                let a_list = ["Opus", "mp4a"];
+                let v_list = [
+                    four_cc::HEVC,
+                    four_cc::AV1,
+                    four_cc::VP9,
+                    four_cc::VP8,
+                    four_cc::AVC,
+                ];
+                let a_list = [four_cc::OPUS, four_cc::AAC];
                 let mut four_ccs = Vec::with_capacity(v_list.len() + a_list.len());
                 let mut v_map = HashMap::with_capacity(v_list.len());
                 let mut a_map = HashMap::with_capacity(a_list.len());

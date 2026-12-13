@@ -335,7 +335,7 @@ impl SessionBindings {
                         }
                         let stream = &egress.subscription.publication().stream_id;
                         (
-                            TrackNamespace::from_yams_stream(&stream.app, &stream.stream_name),
+                            TrackNamespace::from_yams_stream(stream.app(), stream.stream_name()),
                             kind,
                             start,
                             end,

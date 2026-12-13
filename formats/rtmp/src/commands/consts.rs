@@ -23,6 +23,25 @@ pub mod s2c_command_names {
 pub const AMF0_ENCODING: u8 = 0;
 pub const AMF3_ENCODING: u8 = 3;
 
+/// Enhanced RTMP codec identifiers used in connect capability lists and maps.
+pub mod four_cc {
+    pub const AVC: &str = "avc1";
+    pub const HEVC: &str = "hvc1";
+    pub const HEVC_IN_BAND: &str = "hev1";
+    pub const AV1: &str = "av01";
+    pub const VP8: &str = "vp08";
+    pub const VP9: &str = "vp09";
+    pub const AAC: &str = "mp4a";
+    pub const OPUS: &str = "Opus";
+
+    pub fn is_known(value: &str) -> bool {
+        matches!(
+            value,
+            AVC | HEVC | HEVC_IN_BAND | AV1 | VP8 | VP9 | AAC | OPUS
+        )
+    }
+}
+
 pub mod audio_codecs {
     pub const SUPPORT_SND_NONE: u16 = 0x0001; // Raw sound, no compression
     pub const SUPPORT_SND_ADPCM: u16 = 0x0002; // ADPCM compression

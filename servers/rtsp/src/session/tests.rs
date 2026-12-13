@@ -192,10 +192,7 @@ async fn tcp_interleaved_publish_and_play_end_to_end() {
             .unwrap();
     }
 
-    let id = StreamIdentifier {
-        app: "live".into(),
-        stream_name: "tcp_test".into(),
-    };
+    let id = StreamIdentifier::new("live".into(), "tcp_test".into()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while stream_center_tx
             .describe(&id)
@@ -510,10 +507,7 @@ fn session_id(response: &RtspResponse) -> String {
 }
 
 fn test_id() -> StreamIdentifier {
-    StreamIdentifier {
-        app: "live".into(),
-        stream_name: "source".into(),
-    }
+    StreamIdentifier::new("live".into(), "source".into()).unwrap()
 }
 
 #[tokio::test]

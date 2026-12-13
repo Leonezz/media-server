@@ -55,6 +55,7 @@ pub type WebRtcServerResult<T> = Result<T, WebRtcServerError>;
 
 pub(crate) fn signaling_error(err: StreamCenterError) -> WebRtcSignalingError {
     match err {
+        StreamCenterError::Closed | StreamCenterError::Busy => WebRtcSignalingError::Unavailable,
         StreamCenterError::DuplicateStream(id) => {
             WebRtcSignalingError::Conflict(format!("stream is already publishing: {id}"))
         }
