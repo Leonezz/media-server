@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{GlobalOpts, OutputFormat, PipeArgs},
+    cli::{FileInputFormat, GlobalOpts, OutputFormat, PipeArgs},
     commands::spawn_ctrl_c_cancel,
     errors::ClientResult,
     pipeline::{
@@ -55,24 +55,31 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             moq_fetch: None,
         };
         spawn_protocol_pull_source(cfg, tap.clone(), cancel.clone())?
-    } else if args.input != "-" && is_mp4_file_path(&args.input) {
-        spawn_mp4_source(
-            Mp4SourceConfig {
-                input: args.input.clone(),
-                loop_input: args.loop_input,
-                pace: args.pace,
-                video_track_id: args.video_track,
-                audio_track_id: args.audio_track,
-            },
-            cancel.clone(),
-        )?
     } else {
-        spawn_flv_source(
-            args.input.clone(),
-            args.loop_input,
-            args.pace,
-            cancel.clone(),
-        )?
+        let use_mp4 = match args.in_format {
+            Some(FileInputFormat::Mp4) => true,
+            Some(FileInputFormat::Flv) => false,
+            None => args.input != "-" && is_mp4_file_path(&args.input),
+        };
+        if use_mp4 {
+            spawn_mp4_source(
+                Mp4SourceConfig {
+                    input: args.input.clone(),
+                    loop_input: args.loop_input,
+                    pace: args.pace,
+                    video_track_id: args.video_track,
+                    audio_track_id: args.audio_track,
+                },
+                cancel.clone(),
+            )?
+        } else {
+            spawn_flv_source(
+                args.input.clone(),
+                args.loop_input,
+                args.pace,
+                cancel.clone(),
+            )?
+        }
     };
 
     let mut sinks = Vec::with_capacity(args.outputs.len());

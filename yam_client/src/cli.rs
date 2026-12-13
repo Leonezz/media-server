@@ -125,6 +125,12 @@ pub enum PushSourceKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FileInputFormat {
+    Flv,
+    Mp4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PaceMode {
     Realtime,
     Asap,
@@ -281,15 +287,15 @@ pub struct PushArgs {
     #[arg(long, value_enum, default_value_t = PushSourceKind::Synthetic)]
     pub source: PushSourceKind,
 
-    /// File path (FLV or MP4), or `-` for stdin (FLV only)
+    /// File path (FLV, MP4, or fMP4), or `-` for stdin (FLV or streaming fMP4)
     #[arg(short, long, value_name = "PATH_OR_-")]
     pub input: Option<String>,
 
-    /// Loop FLV or MP4 file input
+    /// Loop FLV, MP4, or fMP4 file input
     #[arg(long = "loop")]
     pub loop_input: bool,
 
-    /// Pacing mode for FLV/MP4 file input
+    /// Pacing mode for FLV/MP4/fMP4 file or stdin input
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
 
@@ -451,13 +457,17 @@ pub struct PullArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct PipeArgs {
-    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `-` for stdin FLV, or live pull URL)
+    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `-` for stdin, or live pull URL)
     #[arg(short, long, value_name = "INPUT")]
     pub input: String,
 
     /// Output destination (`file.flv`, `stats`, `discard`, or live push URL; repeatable)
     #[arg(short, long = "output", required = true, value_name = "OUTPUT")]
     pub outputs: Vec<String>,
+
+    /// Override container format for local file or stdin (`-`) input (default: auto-detect, stdin=flv)
+    #[arg(long, value_enum)]
+    pub in_format: Option<FileInputFormat>,
 
     /// Override input URL protocol detection
     #[arg(long, value_enum)]
@@ -895,5 +905,23 @@ mod tests {
         };
         assert_eq!(mpi.input, "demo.mp4");
         assert_eq!(mpi.outputs, vec!["stats"]);
+        assert_eq!(mpi.in_format, None);
+
+        let fmp4_stdin_pipe = ClientCli::try_parse_from([
+            "yam_client",
+            "pipe",
+            "-i",
+            "-",
+            "--in-format",
+            "mp4",
+            "-o",
+            "stats",
+        ])
+        .unwrap();
+        let Command::Pipe(fpi) = fmp4_stdin_pipe.command else {
+            panic!();
+        };
+        assert_eq!(fpi.input, "-");
+        assert_eq!(fpi.in_format, Some(FileInputFormat::Mp4));
     }
 }
