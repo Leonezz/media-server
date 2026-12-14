@@ -179,6 +179,7 @@ webrtc-proto = { path = "proto/webrtc" }
 
 client-utils = { path = "clients/utils" }
 cmaf-client = { path = "clients/cmaf" }
+hls-client = { path = "clients/hls" }
 httpflv-client = { path = "clients/httpflv" }
 httpfmp4-client = { path = "clients/httpfmp4" }
 moq-client = { path = "clients/moq" }
