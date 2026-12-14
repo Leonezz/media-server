@@ -10,4 +10,6 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+bytes = { workspace = true }
 thiserror = { workspace = true }
+wire-codec = { workspace = true }

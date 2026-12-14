@@ -8,223 +8,241 @@ use crate::{
 };
 
 pub fn render_playlist(playlist: &HlsPlaylist) -> String {
+    let mut out = String::new();
+    let _ = write_playlist(&mut out, playlist);
+    out
+}
+
+pub fn write_playlist<W: Write>(out: &mut W, playlist: &HlsPlaylist) -> std::fmt::Result {
     match playlist {
-        HlsPlaylist::Master(master) => render_master_playlist(master),
-        HlsPlaylist::Media(media) => render_media_playlist(media),
+        HlsPlaylist::Master(master) => write_master_playlist(out, master),
+        HlsPlaylist::Media(media) => write_media_playlist(out, media),
     }
 }
 
 pub fn render_master_playlist(master: &MasterPlaylist) -> String {
-    let mut out = String::from("#EXTM3U\n");
+    let mut out = String::new();
+    let _ = write_master_playlist(&mut out, master);
+    out
+}
+
+pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> std::fmt::Result {
+    out.write_str("#EXTM3U\n")?;
     if let Some(version) = master.version {
-        let _ = writeln!(out, "#EXT-X-VERSION:{version}");
+        writeln!(out, "#EXT-X-VERSION:{version}")?;
     }
     if master.independent_segments {
-        out.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
+        out.write_str("#EXT-X-INDEPENDENT-SEGMENTS\n")?;
     }
 
     for media in &master.media {
-        let _ = write!(
+        write!(
             out,
             "#EXT-X-MEDIA:TYPE={},GROUP-ID=\"{}\",NAME=\"{}\"",
             media.media_type.as_str(),
             media.group_id,
             media.name
-        );
+        )?;
         if let Some(ref lang) = media.language {
-            let _ = write!(out, ",LANGUAGE=\"{lang}\"");
+            write!(out, ",LANGUAGE=\"{lang}\"")?;
         }
         if media.default {
-            out.push_str(",DEFAULT=YES");
+            out.write_str(",DEFAULT=YES")?;
         }
         if media.autoselect {
-            out.push_str(",AUTOSELECT=YES");
+            out.write_str(",AUTOSELECT=YES")?;
         }
         if let Some(ref uri) = media.uri {
-            let _ = write!(out, ",URI=\"{uri}\"");
+            write!(out, ",URI=\"{uri}\"")?;
         }
-        out.push('\n');
+        out.write_char('\n')?;
     }
 
     for variant in &master.variants {
-        let _ = write!(out, "#EXT-X-STREAM-INF:BANDWIDTH={}", variant.bandwidth);
+        write!(out, "#EXT-X-STREAM-INF:BANDWIDTH={}", variant.bandwidth)?;
         if let Some(avg) = variant.average_bandwidth {
-            let _ = write!(out, ",AVERAGE-BANDWIDTH={avg}");
+            write!(out, ",AVERAGE-BANDWIDTH={avg}")?;
         }
         if let Some(ref codecs) = variant.codecs {
-            let _ = write!(out, ",CODECS=\"{codecs}\"");
+            write!(out, ",CODECS=\"{codecs}\"")?;
         }
         if let Some(res) = variant.resolution {
-            let _ = write!(out, ",RESOLUTION={res}");
+            write!(out, ",RESOLUTION={res}")?;
         }
         if let Some(fps) = variant.frame_rate {
-            let _ = write!(out, ",FRAME-RATE={}", format_duration(fps));
+            write!(out, ",FRAME-RATE={}", format_duration(fps))?;
         }
         if let Some(ref audio) = variant.audio {
-            let _ = write!(out, ",AUDIO=\"{audio}\"");
+            write!(out, ",AUDIO=\"{audio}\"")?;
         }
-        let _ = writeln!(out, "\n{}", variant.uri);
+        writeln!(out, "\n{}", variant.uri)?;
     }
 
-    out
+    Ok(())
 }
 
 pub fn render_media_playlist(media: &MediaPlaylist) -> String {
-    let mut out = String::from("#EXTM3U\n");
+    let mut out = String::new();
+    let _ = write_media_playlist(&mut out, media);
+    out
+}
+
+pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std::fmt::Result {
+    out.write_str("#EXTM3U\n")?;
     if let Some(version) = media.version {
-        let _ = writeln!(out, "#EXT-X-VERSION:{version}");
+        writeln!(out, "#EXT-X-VERSION:{version}")?;
     }
-    let _ = writeln!(out, "#EXT-X-TARGETDURATION:{}", media.target_duration);
-    let _ = writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", media.media_sequence);
+    writeln!(out, "#EXT-X-TARGETDURATION:{}", media.target_duration)?;
+    writeln!(out, "#EXT-X-MEDIA-SEQUENCE:{}", media.media_sequence)?;
     if let Some(disc_seq) = media.discontinuity_sequence {
-        let _ = writeln!(out, "#EXT-X-DISCONTINUITY-SEQUENCE:{disc_seq}");
+        writeln!(out, "#EXT-X-DISCONTINUITY-SEQUENCE:{disc_seq}")?;
     }
     if let Some(kind) = media.playlist_type {
-        let _ = writeln!(out, "#EXT-X-PLAYLIST-TYPE:{}", kind.as_str());
+        writeln!(out, "#EXT-X-PLAYLIST-TYPE:{}", kind.as_str())?;
     }
     if media.independent_segments {
-        out.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
+        out.write_str("#EXT-X-INDEPENDENT-SEGMENTS\n")?;
     }
     if let Some(sc) = media.server_control {
-        write_server_control(&mut out, sc);
+        write_server_control(out, sc)?;
     }
     if let Some(part_inf) = media.part_inf {
-        let _ = writeln!(
+        writeln!(
             out,
             "#EXT-X-PART-INF:PART-TARGET={}",
             format_duration(part_inf.part_target)
-        );
+        )?;
     }
 
     let mut active_map: Option<&InitMap> = None;
     if let Some(ref map) = media.init_map {
-        write_init_map(&mut out, map);
+        write_init_map(out, map)?;
         active_map = Some(map);
     }
     for seg in &media.segments {
         if let Some(ref map) = seg.init_map
             && active_map != Some(map)
         {
-            write_init_map(&mut out, map);
+            write_init_map(out, map)?;
             active_map = Some(map);
         }
         if seg.discontinuity {
-            out.push_str("#EXT-X-DISCONTINUITY\n");
+            out.write_str("#EXT-X-DISCONTINUITY\n")?;
         }
         if let Some(ref pdt) = seg.program_date_time {
-            let _ = writeln!(out, "#EXT-X-PROGRAM-DATE-TIME:{pdt}");
+            writeln!(out, "#EXT-X-PROGRAM-DATE-TIME:{pdt}")?;
         }
         for part in &seg.parts {
-            write_part(&mut out, part);
+            write_part(out, part)?;
         }
         if let Some(br) = seg.byte_range {
-            let _ = writeln!(out, "#EXT-X-BYTERANGE:{br}");
+            writeln!(out, "#EXT-X-BYTERANGE:{br}")?;
         }
-        let _ = write!(out, "#EXTINF:{},", format_duration(seg.duration));
+        write!(out, "#EXTINF:{},", format_duration(seg.duration))?;
         if let Some(ref title) = seg.title {
-            out.push_str(title);
+            out.write_str(title)?;
         }
-        let _ = writeln!(out, "\n{}", seg.uri);
+        writeln!(out, "\n{}", seg.uri)?;
     }
 
     for part in &media.trailing_parts {
-        write_part(&mut out, part);
+        write_part(out, part)?;
     }
     for hint in &media.preload_hints {
-        write_preload_hint(&mut out, hint);
+        write_preload_hint(out, hint)?;
     }
     for report in &media.rendition_reports {
-        write_rendition_report(&mut out, report);
+        write_rendition_report(out, report)?;
     }
     if media.end_list {
-        out.push_str("#EXT-X-ENDLIST\n");
+        out.write_str("#EXT-X-ENDLIST\n")?;
     }
 
-    out
+    Ok(())
 }
 
-fn write_server_control(out: &mut String, sc: ServerControl) {
-    out.push_str("#EXT-X-SERVER-CONTROL:");
+fn write_server_control<W: Write>(out: &mut W, sc: ServerControl) -> std::fmt::Result {
+    out.write_str("#EXT-X-SERVER-CONTROL:")?;
     let mut first = true;
     if sc.can_block_reload {
-        out.push_str("CAN-BLOCK-RELOAD=YES");
+        out.write_str("CAN-BLOCK-RELOAD=YES")?;
         first = false;
     }
     if let Some(phb) = sc.part_hold_back {
         if !first {
-            out.push(',');
+            out.write_char(',')?;
         }
-        let _ = write!(out, "PART-HOLD-BACK={}", format_duration(phb));
+        write!(out, "PART-HOLD-BACK={}", format_duration(phb))?;
         first = false;
     }
     if let Some(hb) = sc.hold_back {
         if !first {
-            out.push(',');
+            out.write_char(',')?;
         }
-        let _ = write!(out, "HOLD-BACK={}", format_duration(hb));
+        write!(out, "HOLD-BACK={}", format_duration(hb))?;
         first = false;
     }
     if let Some(skip) = sc.can_skip_until {
         if !first {
-            out.push(',');
+            out.write_char(',')?;
         }
-        let _ = write!(out, "CAN-SKIP-UNTIL={}", format_duration(skip));
+        write!(out, "CAN-SKIP-UNTIL={}", format_duration(skip))?;
     }
-    out.push('\n');
+    out.write_char('\n')
 }
 
-fn write_init_map(out: &mut String, map: &InitMap) {
-    let _ = write!(out, "#EXT-X-MAP:URI=\"{}\"", map.uri);
+fn write_init_map<W: Write>(out: &mut W, map: &InitMap) -> std::fmt::Result {
+    write!(out, "#EXT-X-MAP:URI=\"{}\"", map.uri)?;
     if let Some(br) = map.byte_range {
-        let _ = write!(out, ",BYTERANGE=\"{br}\"");
+        write!(out, ",BYTERANGE=\"{br}\"")?;
     }
-    out.push('\n');
+    out.write_char('\n')
 }
 
-fn write_part(out: &mut String, part: &PartialSegment) {
-    let _ = write!(
+fn write_part<W: Write>(out: &mut W, part: &PartialSegment) -> std::fmt::Result {
+    write!(
         out,
         "#EXT-X-PART:DURATION={},URI=\"{}\"",
         format_duration(part.duration),
         part.uri
-    );
+    )?;
     if part.independent {
-        out.push_str(",INDEPENDENT=YES");
+        out.write_str(",INDEPENDENT=YES")?;
     }
     if let Some(br) = part.byte_range {
-        let _ = write!(out, ",BYTERANGE=\"{br}\"");
+        write!(out, ",BYTERANGE=\"{br}\"")?;
     }
     if part.gap {
-        out.push_str(",GAP=YES");
+        out.write_str(",GAP=YES")?;
     }
-    out.push('\n');
+    out.write_char('\n')
 }
 
-fn write_preload_hint(out: &mut String, hint: &PreloadHint) {
-    let _ = write!(
+fn write_preload_hint<W: Write>(out: &mut W, hint: &PreloadHint) -> std::fmt::Result {
+    write!(
         out,
         "#EXT-X-PRELOAD-HINT:TYPE={},URI=\"{}\"",
         hint.hint_type.as_str(),
         hint.uri
-    );
+    )?;
     if let Some(start) = hint.byte_range_start {
-        let _ = write!(out, ",BYTERANGE-START={start}");
+        write!(out, ",BYTERANGE-START={start}")?;
     }
     if let Some(len) = hint.byte_range_length {
-        let _ = write!(out, ",BYTERANGE-LENGTH={len}");
+        write!(out, ",BYTERANGE-LENGTH={len}")?;
     }
-    out.push('\n');
+    out.write_char('\n')
 }
 
-fn write_rendition_report(out: &mut String, report: &RenditionReport) {
-    let _ = write!(out, "#EXT-X-RENDITION-REPORT:URI=\"{}\"", report.uri);
+fn write_rendition_report<W: Write>(out: &mut W, report: &RenditionReport) -> std::fmt::Result {
+    write!(out, "#EXT-X-RENDITION-REPORT:URI=\"{}\"", report.uri)?;
     if let Some(msn) = report.last_msn {
-        let _ = write!(out, ",LAST-MSN={msn}");
+        write!(out, ",LAST-MSN={msn}")?;
     }
     if let Some(part) = report.last_part {
-        let _ = write!(out, ",LAST-PART={part}");
+        write!(out, ",LAST-PART={part}")?;
     }
-    out.push('\n');
+    out.write_char('\n')
 }
 
 fn format_duration(val: f64) -> String {

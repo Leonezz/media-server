@@ -1,4 +1,6 @@
-//! RFC 8216bis M3U8 line and attribute-list parser.
+//! RFC 8216bis M3U8 line and attribute-list parser backed by `wire_codec::TextCursor`.
+
+use wire_codec::{FieldSpec, TextCursor, TextInspect};
 
 use crate::{
     errors::{HlsFormatError, HlsFormatResult},
@@ -17,17 +19,25 @@ enum PlaylistKindHint {
     Media,
 }
 
+/// Parse an M3U8 playlist on the zero-overhead production path (`PlainTextReader`).
 pub fn parse_playlist(input: &str) -> HlsFormatResult<HlsPlaylist> {
-    let mut lines = input
-        .lines()
-        .map(|l| l.trim_end_matches('\r').trim())
-        .filter(|l| !l.is_empty());
+    <HlsPlaylist as TextInspect>::parse_text(input)
+}
 
-    let first = lines.next().ok_or(HlsFormatError::MissingHeader)?;
-    let first = first.strip_prefix('\u{feff}').unwrap_or(first);
-    if first != "#EXTM3U" {
-        return Err(HlsFormatError::MissingHeader);
-    }
+/// Single normative cursor-based M3U8 parser shared by hot-path `parse_playlist`
+/// (`PlainTextReader`) and byte-accurate syntax inspection (`InspectTextReader`).
+pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResult<HlsPlaylist> {
+    let first_raw = c
+        .next_non_empty_trimmed_line()
+        .ok_or(HlsFormatError::MissingHeader)?;
+    let first = first_raw.strip_prefix('\u{feff}').unwrap_or(first_raw);
+    c.try_map_str(HlsPlaylist::F.header, first, |s| {
+        if s == "#EXTM3U" {
+            Ok(s)
+        } else {
+            Err(HlsFormatError::MissingHeader)
+        }
+    })?;
 
     let mut kind = PlaylistKindHint::Unknown;
     let mut version: Option<u8> = None;
@@ -36,7 +46,6 @@ pub fn parse_playlist(input: &str) -> HlsFormatResult<HlsPlaylist> {
     // Master state
     let mut media_renditions = Vec::new();
     let mut variants = Vec::new();
-    let mut pending_variant: Option<PendingVariant> = None;
 
     // Media state
     let mut target_duration: Option<u64> = None;
@@ -52,159 +61,244 @@ pub fn parse_playlist(input: &str) -> HlsFormatResult<HlsPlaylist> {
     let mut pending_program_date_time: Option<String> = None;
     let mut pending_byte_range: Option<ByteRange> = None;
     let mut pending_parts: Vec<PartialSegment> = Vec::new();
-    let mut pending_extinf: Option<(f64, Option<String>)> = None;
     let mut segments = Vec::new();
     let mut preload_hints = Vec::new();
     let mut rendition_reports = Vec::new();
     let mut end_list = false;
 
-    for line in lines {
-        if let Some(variant) = pending_variant.take() {
-            if line.starts_with('#') {
-                return Err(HlsFormatError::UnexpectedEof {
-                    tag: "#EXT-X-STREAM-INF",
-                });
-            }
-            variants.push(VariantStream {
-                bandwidth: variant.bandwidth,
-                average_bandwidth: variant.average_bandwidth,
-                codecs: variant.codecs,
-                resolution: variant.resolution,
-                frame_rate: variant.frame_rate,
-                audio: variant.audio,
-                uri: line.to_owned(),
-            });
-            continue;
-        }
+    // Syntax tree indices for repeated scopes/fields.
+    let mut media_idx = 0u32;
+    let mut variant_idx = 0u32;
+    let mut part_idx = 0u32;
+    let mut seg_idx = 0u32;
+    let mut preload_idx = 0u32;
+    let mut report_idx = 0u32;
+    let mut comment_idx = 0u32;
 
-        if let Some((duration, title)) = pending_extinf.take() {
-            if line.starts_with('#') {
-                return Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" });
-            }
-            let seq = next_sequence.unwrap_or(media_sequence);
-            next_sequence = Some(seq + 1);
-            segments.push(MediaSegment {
-                sequence: seq,
-                duration,
-                title,
-                uri: line.to_owned(),
-                byte_range: pending_byte_range.take(),
-                discontinuity: std::mem::take(&mut pending_discontinuity),
-                program_date_time: pending_program_date_time.take(),
-                init_map: if current_init_dirty {
-                    current_init_dirty = false;
-                    current_init_map.clone()
-                } else {
-                    None
-                },
-                parts: std::mem::take(&mut pending_parts),
-            });
-            continue;
-        }
-
+    while let Some(line) = c.next_non_empty_trimmed_line() {
         if !line.starts_with('#') {
             continue;
         }
 
         if line == "#EXT-X-INDEPENDENT-SEGMENTS" {
+            c.record_str(HlsPlaylist::F.independent_segments, line);
             independent_segments = true;
             continue;
         }
         if line == "#EXT-X-ENDLIST" {
-            set_kind(&mut kind, PlaylistKindHint::Media)?;
+            set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+            c.record_str(HlsPlaylist::F.end_list, line);
             end_list = true;
             continue;
         }
         if line == "#EXT-X-DISCONTINUITY" {
-            set_kind(&mut kind, PlaylistKindHint::Media)?;
+            set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+            c.record_str(HlsPlaylist::F.discontinuity, line);
             pending_discontinuity = true;
             continue;
         }
 
         let Some((tag, rest)) = line.split_once(':') else {
+            c.record_str_indexed(HlsPlaylist::F.comment, comment_idx, line);
+            comment_idx += 1;
             continue;
         };
 
         match tag {
             "#EXT-X-VERSION" => {
-                version = Some(parse_u8(rest.trim(), "#EXT-X-VERSION")?);
+                version = Some(parse_u8_cursor(
+                    c,
+                    HlsPlaylist::F.version,
+                    rest.trim(),
+                    "#EXT-X-VERSION",
+                )?);
             }
             "#EXT-X-MEDIA" => {
-                set_kind(&mut kind, PlaylistKindHint::Master)?;
-                media_renditions.push(parse_media_rendition(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Master, line)?;
+                let rendition =
+                    c.scope_str_indexed(HlsPlaylist::F.media_rendition, media_idx, line, |sc| {
+                        decode_media_rendition_cursor(sc, rest)
+                    })?;
+                media_idx += 1;
+                media_renditions.push(rendition);
             }
             "#EXT-X-STREAM-INF" => {
-                set_kind(&mut kind, PlaylistKindHint::Master)?;
-                pending_variant = Some(parse_variant_inf(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Master, line)?;
+                let next_line = c.next_non_empty_trimmed_line();
+                let span_sub = match next_line {
+                    Some(uri) if !uri.starts_with('#') => span_between(c, line, uri),
+                    _ => line,
+                };
+                let variant =
+                    c.scope_str_indexed(HlsPlaylist::F.variant, variant_idx, span_sub, |sc| {
+                        let pv = decode_variant_inf_cursor(sc, rest)?;
+                        let Some(uri_line) = next_line else {
+                            return Err(HlsFormatError::UnexpectedEof {
+                                tag: "#EXT-X-STREAM-INF",
+                            });
+                        };
+                        if uri_line.starts_with('#') {
+                            return Err(HlsFormatError::UnexpectedEof {
+                                tag: "#EXT-X-STREAM-INF",
+                            });
+                        }
+                        sc.record_str(VariantStream::F.uri, uri_line);
+                        Ok(VariantStream {
+                            bandwidth: pv.bandwidth,
+                            average_bandwidth: pv.average_bandwidth,
+                            codecs: pv.codecs,
+                            resolution: pv.resolution,
+                            frame_rate: pv.frame_rate,
+                            audio: pv.audio,
+                            uri: uri_line.to_owned(),
+                        })
+                    })?;
+                variant_idx += 1;
+                variants.push(variant);
             }
             "#EXT-X-TARGETDURATION" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                target_duration = Some(parse_u64(rest.trim(), "#EXT-X-TARGETDURATION")?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                target_duration = Some(parse_u64_cursor(
+                    c,
+                    HlsPlaylist::F.target_duration,
+                    rest.trim(),
+                    "#EXT-X-TARGETDURATION",
+                )?);
             }
             "#EXT-X-MEDIA-SEQUENCE" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                media_sequence = parse_u64(rest.trim(), "#EXT-X-MEDIA-SEQUENCE")?;
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                media_sequence = parse_u64_cursor(
+                    c,
+                    HlsPlaylist::F.media_sequence,
+                    rest.trim(),
+                    "#EXT-X-MEDIA-SEQUENCE",
+                )?;
                 if next_sequence.is_none() {
                     next_sequence = Some(media_sequence);
                 }
             }
             "#EXT-X-DISCONTINUITY-SEQUENCE" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                discontinuity_sequence =
-                    Some(parse_u64(rest.trim(), "#EXT-X-DISCONTINUITY-SEQUENCE")?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                discontinuity_sequence = Some(parse_u64_cursor(
+                    c,
+                    HlsPlaylist::F.discontinuity_sequence,
+                    rest.trim(),
+                    "#EXT-X-DISCONTINUITY-SEQUENCE",
+                )?);
             }
             "#EXT-X-PLAYLIST-TYPE" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                playlist_type = Some(PlaylistType::parse(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                let val_str = rest.trim();
+                playlist_type = Some(c.try_map_str(
+                    HlsPlaylist::F.playlist_type,
+                    val_str,
+                    PlaylistType::parse,
+                )?);
             }
             "#EXT-X-SERVER-CONTROL" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                server_control = Some(parse_server_control(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                server_control = Some(c.scope_str(HlsPlaylist::F.server_control, line, |sc| {
+                    decode_server_control_cursor(sc, rest)
+                })?);
             }
             "#EXT-X-PART-INF" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                part_inf = Some(parse_part_inf(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                part_inf = Some(c.scope_str(HlsPlaylist::F.part_inf, line, |sc| {
+                    decode_part_inf_cursor(sc, rest)
+                })?);
             }
             "#EXT-X-MAP" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                current_init_map = Some(parse_init_map(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                let map = c.scope_str(HlsPlaylist::F.init_map, line, |sc| {
+                    decode_init_map_cursor(sc, rest)
+                })?;
+                current_init_map = Some(map);
                 current_init_dirty = true;
             }
             "#EXT-X-PROGRAM-DATE-TIME" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                pending_program_date_time = Some(rest.trim().to_owned());
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                let val_str = rest.trim();
+                c.record_str(HlsPlaylist::F.program_date_time, val_str);
+                pending_program_date_time = Some(val_str.to_owned());
             }
             "#EXT-X-BYTERANGE" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                pending_byte_range = Some(ByteRange::parse(rest.trim())?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                let br_str = rest.trim();
+                let br = c.scope_str(HlsPlaylist::F.byte_range, line, |sc| {
+                    ByteRange::decode_from_cursor(sc, br_str)
+                })?;
+                pending_byte_range = Some(br);
             }
             "#EXT-X-PART" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                pending_parts.push(parse_part(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                let part =
+                    c.scope_str_indexed(HlsPlaylist::F.partial_segment, part_idx, line, |sc| {
+                        decode_part_cursor(sc, rest)
+                    })?;
+                part_idx += 1;
+                pending_parts.push(part);
             }
             "#EXTINF" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                pending_extinf = Some(parse_extinf(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                let next_line = c.next_non_empty_trimmed_line();
+                let span_sub = match next_line {
+                    Some(uri) if !uri.starts_with('#') => span_between(c, line, uri),
+                    _ => line,
+                };
+                let seg = c.scope_str_indexed(HlsPlaylist::F.segment, seg_idx, span_sub, |sc| {
+                    let (duration, title) = decode_extinf_cursor(sc, rest)?;
+                    let Some(uri_line) = next_line else {
+                        return Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" });
+                    };
+                    if uri_line.starts_with('#') {
+                        return Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" });
+                    }
+                    sc.record_str(MediaSegment::F.uri, uri_line);
+                    let seq = next_sequence.unwrap_or(media_sequence);
+                    next_sequence = Some(seq + 1);
+                    Ok(MediaSegment {
+                        sequence: seq,
+                        duration,
+                        title,
+                        uri: uri_line.to_owned(),
+                        byte_range: pending_byte_range.take(),
+                        discontinuity: std::mem::take(&mut pending_discontinuity),
+                        program_date_time: pending_program_date_time.take(),
+                        init_map: if current_init_dirty {
+                            current_init_dirty = false;
+                            current_init_map.clone()
+                        } else {
+                            None
+                        },
+                        parts: std::mem::take(&mut pending_parts),
+                    })
+                })?;
+                seg_idx += 1;
+                segments.push(seg);
             }
             "#EXT-X-PRELOAD-HINT" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                preload_hints.push(parse_preload_hint(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                let hint =
+                    c.scope_str_indexed(HlsPlaylist::F.preload_hint, preload_idx, line, |sc| {
+                        decode_preload_hint_cursor(sc, rest)
+                    })?;
+                preload_idx += 1;
+                preload_hints.push(hint);
             }
             "#EXT-X-RENDITION-REPORT" => {
-                set_kind(&mut kind, PlaylistKindHint::Media)?;
-                rendition_reports.push(parse_rendition_report(rest)?);
+                set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
+                let report =
+                    c.scope_str_indexed(HlsPlaylist::F.rendition_report, report_idx, line, |sc| {
+                        decode_rendition_report_cursor(sc, rest)
+                    })?;
+                report_idx += 1;
+                rendition_reports.push(report);
             }
-            _ => {}
+            _ => {
+                c.record_str_indexed(HlsPlaylist::F.comment, comment_idx, line);
+                comment_idx += 1;
+            }
         }
-    }
-
-    if pending_variant.is_some() {
-        return Err(HlsFormatError::UnexpectedEof {
-            tag: "#EXT-X-STREAM-INF",
-        });
-    }
-    if pending_extinf.is_some() {
-        return Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" });
     }
 
     match kind {
@@ -249,14 +343,34 @@ pub fn parse_playlist(input: &str) -> HlsFormatResult<HlsPlaylist> {
     }
 }
 
-fn set_kind(hint: &mut PlaylistKindHint, next: PlaylistKindHint) -> HlsFormatResult<()> {
+fn span_between<'a, C: TextCursor<'a>>(c: &C, start: &'a str, end: &'a str) -> &'a str {
+    if let (Some(s_off), Some(e_off)) = (c.byte_offset_of(start), c.byte_offset_of(end)) {
+        let end_byte = e_off + end.len();
+        if s_off <= end_byte && end_byte <= c.root_str().len() {
+            return &c.root_str()[s_off..end_byte];
+        }
+    }
+    start
+}
+
+fn set_kind_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    hint: &mut PlaylistKindHint,
+    next: PlaylistKindHint,
+    line: &'a str,
+) -> HlsFormatResult<()> {
     match (*hint, next) {
         (PlaylistKindHint::Unknown, target) => {
             *hint = target;
             Ok(())
         }
         (a, b) if a == b => Ok(()),
-        _ => Err(HlsFormatError::MixedPlaylistType),
+        _ => {
+            c.try_map_str::<(), _, _>(HlsPlaylist::F.tag, line, |_| {
+                Err(HlsFormatError::MixedPlaylistType)
+            })?;
+            unreachable!()
+        }
     }
 }
 
@@ -269,7 +383,11 @@ struct PendingVariant {
     audio: Option<String>,
 }
 
-fn parse_attr_list(raw: &str) -> HlsFormatResult<Vec<(&str, &str)>> {
+fn parse_attr_list_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+    unknown_field: FieldSpec,
+) -> HlsFormatResult<Vec<(&'a str, &'a str, &'a str)>> {
     let mut attrs = Vec::new();
     let bytes = raw.as_bytes();
     let mut start = 0usize;
@@ -281,7 +399,8 @@ fn parse_attr_list(raw: &str) -> HlsFormatResult<Vec<(&str, &str)>> {
             b',' if !in_quotes => {
                 let item = raw[start..i].trim();
                 if !item.is_empty() {
-                    attrs.push(split_kv(item)?);
+                    let (k, v) = split_kv_cursor(c, item, unknown_field)?;
+                    attrs.push((item, k, v));
                 }
                 start = i + 1;
             }
@@ -289,90 +408,160 @@ fn parse_attr_list(raw: &str) -> HlsFormatResult<Vec<(&str, &str)>> {
         }
     }
     if in_quotes {
-        return Err(HlsFormatError::InvalidAttribute {
-            name: raw.to_owned(),
-            detail: "unterminated quoted string".to_owned(),
-        });
+        c.try_map_str::<(), _, _>(unknown_field, raw, |r| {
+            Err(HlsFormatError::InvalidAttribute {
+                name: r.to_owned(),
+                detail: "unterminated quoted string".to_owned(),
+            })
+        })?;
+        unreachable!()
     }
     let tail = raw[start..].trim();
     if !tail.is_empty() {
-        attrs.push(split_kv(tail)?);
+        let (k, v) = split_kv_cursor(c, tail, unknown_field)?;
+        attrs.push((tail, k, v));
     }
     Ok(attrs)
 }
 
-fn split_kv(item: &str) -> HlsFormatResult<(&str, &str)> {
-    let (k, v) = item
-        .split_once('=')
-        .ok_or_else(|| HlsFormatError::InvalidAttribute {
-            name: item.to_owned(),
-            detail: "expected KEY=VALUE".to_owned(),
+fn split_kv_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    item: &'a str,
+    unknown_field: FieldSpec,
+) -> HlsFormatResult<(&'a str, &'a str)> {
+    let Some((k, v)) = item.split_once('=') else {
+        c.try_map_str::<(), _, _>(unknown_field, item, |it| {
+            Err(HlsFormatError::InvalidAttribute {
+                name: it.to_owned(),
+                detail: "expected KEY=VALUE".to_owned(),
+            })
         })?;
+        unreachable!()
+    };
     Ok((k.trim(), v.trim()))
 }
 
-fn unquote(raw: &str, name: &str) -> HlsFormatResult<String> {
+fn unquote_slice<'a>(raw: &'a str, name: &str) -> HlsFormatResult<&'a str> {
     raw.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .map(str::to_owned)
         .ok_or_else(|| HlsFormatError::InvalidAttribute {
             name: name.to_owned(),
             detail: format!("expected quoted string, got `{raw}`"),
         })
 }
 
-fn parse_yes_no(raw: &str, name: &str) -> HlsFormatResult<bool> {
-    match raw {
+fn parse_quoted_str_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+    attr_name: &str,
+) -> HlsFormatResult<String> {
+    c.try_map_str(field, raw, |s| {
+        unquote_slice(s, attr_name).map(str::to_owned)
+    })
+}
+
+fn decode_quoted_byterange_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+    attr_name: &str,
+) -> HlsFormatResult<ByteRange> {
+    match unquote_slice(raw, attr_name) {
+        Ok(inner) => c.scope_str(field, inner, |sc| ByteRange::decode_from_cursor(sc, inner)),
+        Err(err) => {
+            c.try_map_str::<(), _, _>(field, raw, |_| Err(err))?;
+            unreachable!()
+        }
+    }
+}
+
+fn parse_yes_no_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+    name: &str,
+) -> HlsFormatResult<bool> {
+    c.try_map_str(field, raw, |s| match s {
         "YES" => Ok(true),
         "NO" => Ok(false),
         other => Err(HlsFormatError::InvalidAttribute {
             name: name.to_owned(),
             detail: format!("expected YES or NO, got `{other}`"),
         }),
-    }
+    })
 }
 
-fn parse_u8(raw: &str, context: &'static str) -> HlsFormatResult<u8> {
-    raw.parse::<u8>()
-        .map_err(|e| HlsFormatError::InvalidNumber {
+fn parse_u8_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+    context: &'static str,
+) -> HlsFormatResult<u8> {
+    c.parse_uint_str(field, raw, |e: std::num::ParseIntError| {
+        HlsFormatError::InvalidNumber {
             context,
             detail: e.to_string(),
-        })
+        }
+    })
 }
 
-fn parse_u32(raw: &str, context: &'static str) -> HlsFormatResult<u32> {
-    raw.parse::<u32>()
-        .map_err(|e| HlsFormatError::InvalidNumber {
+fn parse_u32_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+    context: &'static str,
+) -> HlsFormatResult<u32> {
+    c.parse_uint_str(field, raw, |e: std::num::ParseIntError| {
+        HlsFormatError::InvalidNumber {
             context,
             detail: e.to_string(),
-        })
+        }
+    })
 }
 
-fn parse_u64(raw: &str, context: &'static str) -> HlsFormatResult<u64> {
-    raw.parse::<u64>()
-        .map_err(|e| HlsFormatError::InvalidNumber {
+fn parse_u64_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+    context: &'static str,
+) -> HlsFormatResult<u64> {
+    c.parse_uint_str(field, raw, |e: std::num::ParseIntError| {
+        HlsFormatError::InvalidNumber {
             context,
             detail: e.to_string(),
-        })
+        }
+    })
 }
 
-fn parse_f64(raw: &str, context: &'static str) -> HlsFormatResult<f64> {
-    let val = raw
-        .parse::<f64>()
-        .map_err(|e| HlsFormatError::InvalidNumber {
-            context,
-            detail: e.to_string(),
-        })?;
-    if !val.is_finite() || val < 0.0 {
-        return Err(HlsFormatError::InvalidNumber {
-            context,
-            detail: format!("non-finite or negative float `{raw}`"),
-        });
-    }
-    Ok(val)
+fn parse_f64_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+    context: &'static str,
+) -> HlsFormatResult<f64> {
+    c.try_map_float_str(field, raw, |s| {
+        let val = s
+            .parse::<f64>()
+            .map_err(|e| HlsFormatError::InvalidNumber {
+                context,
+                detail: e.to_string(),
+            })?;
+        if !val.is_finite() || val < 0.0 {
+            return Err(HlsFormatError::InvalidNumber {
+                context,
+                detail: format!("non-finite or negative float `{s}`"),
+            });
+        }
+        Ok((val, val))
+    })
 }
 
-fn parse_media_rendition(raw: &str) -> HlsFormatResult<MediaRendition> {
+pub(crate) fn decode_media_rendition_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<MediaRendition> {
+    let f = &MediaRendition::F;
     let mut media_type = None;
     let mut group_id = None;
     let mut name = None;
@@ -380,17 +569,21 @@ fn parse_media_rendition(raw: &str) -> HlsFormatResult<MediaRendition> {
     let mut default = false;
     let mut autoselect = false;
     let mut uri = None;
+    let mut unknown_idx = 0u32;
 
-    for (k, v) in parse_attr_list(raw)? {
+    for (item, k, v) in parse_attr_list_cursor(c, raw, f.unknown_attribute)? {
         match k {
-            "TYPE" => media_type = Some(MediaType::parse(v)?),
-            "GROUP-ID" => group_id = Some(unquote(v, k)?),
-            "NAME" => name = Some(unquote(v, k)?),
-            "LANGUAGE" => language = Some(unquote(v, k)?),
-            "DEFAULT" => default = parse_yes_no(v, k)?,
-            "AUTOSELECT" => autoselect = parse_yes_no(v, k)?,
-            "URI" => uri = Some(unquote(v, k)?),
-            _ => {}
+            "TYPE" => media_type = Some(c.try_map_str(f.media_type, v, MediaType::parse)?),
+            "GROUP-ID" => group_id = Some(parse_quoted_str_cursor(c, f.group_id, v, k)?),
+            "NAME" => name = Some(parse_quoted_str_cursor(c, f.name, v, k)?),
+            "LANGUAGE" => language = Some(parse_quoted_str_cursor(c, f.language, v, k)?),
+            "DEFAULT" => default = parse_yes_no_cursor(c, f.default, v, k)?,
+            "AUTOSELECT" => autoselect = parse_yes_no_cursor(c, f.autoselect, v, k)?,
+            "URI" => uri = Some(parse_quoted_str_cursor(c, f.uri, v, k)?),
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_idx, item);
+                unknown_idx += 1;
+            }
         }
     }
 
@@ -414,23 +607,43 @@ fn parse_media_rendition(raw: &str) -> HlsFormatResult<MediaRendition> {
     })
 }
 
-fn parse_variant_inf(raw: &str) -> HlsFormatResult<PendingVariant> {
+fn decode_variant_inf_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<PendingVariant> {
+    let f = &VariantStream::F;
     let mut bandwidth = None;
     let mut average_bandwidth = None;
     let mut codecs = None;
     let mut resolution = None;
     let mut frame_rate = None;
     let mut audio = None;
+    let mut unknown_idx = 0u32;
 
-    for (k, v) in parse_attr_list(raw)? {
+    for (item, k, v) in parse_attr_list_cursor(c, raw, f.unknown_attribute)? {
         match k {
-            "BANDWIDTH" => bandwidth = Some(parse_u64(v, "BANDWIDTH")?),
-            "AVERAGE-BANDWIDTH" => average_bandwidth = Some(parse_u64(v, "AVERAGE-BANDWIDTH")?),
-            "CODECS" => codecs = Some(unquote(v, k)?),
-            "RESOLUTION" => resolution = Some(Resolution::parse(v)?),
-            "FRAME-RATE" => frame_rate = Some(parse_f64(v, "FRAME-RATE")?),
-            "AUDIO" => audio = Some(unquote(v, k)?),
-            _ => {}
+            "BANDWIDTH" => bandwidth = Some(parse_u64_cursor(c, f.bandwidth, v, "BANDWIDTH")?),
+            "AVERAGE-BANDWIDTH" => {
+                average_bandwidth = Some(parse_u64_cursor(
+                    c,
+                    f.average_bandwidth,
+                    v,
+                    "AVERAGE-BANDWIDTH",
+                )?);
+            }
+            "CODECS" => codecs = Some(parse_quoted_str_cursor(c, f.codecs, v, k)?),
+            "RESOLUTION" => {
+                resolution =
+                    Some(c.scope_str(f.resolution, v, |sc| Resolution::decode_from_cursor(sc, v))?);
+            }
+            "FRAME-RATE" => {
+                frame_rate = Some(parse_f64_cursor(c, f.frame_rate, v, "FRAME-RATE")?);
+            }
+            "AUDIO" => audio = Some(parse_quoted_str_cursor(c, f.audio, v, k)?),
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_idx, item);
+                unknown_idx += 1;
+            }
         }
     }
 
@@ -447,25 +660,53 @@ fn parse_variant_inf(raw: &str) -> HlsFormatResult<PendingVariant> {
     })
 }
 
-fn parse_server_control(raw: &str) -> HlsFormatResult<ServerControl> {
+pub(crate) fn decode_server_control_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<ServerControl> {
+    let f = &ServerControl::F;
     let mut sc = ServerControl::default();
-    for (k, v) in parse_attr_list(raw)? {
+    let mut unknown_idx = 0u32;
+
+    for (item, k, v) in parse_attr_list_cursor(c, raw, f.unknown_attribute)? {
         match k {
-            "CAN-BLOCK-RELOAD" => sc.can_block_reload = parse_yes_no(v, k)?,
-            "PART-HOLD-BACK" => sc.part_hold_back = Some(parse_f64(v, "PART-HOLD-BACK")?),
-            "HOLD-BACK" => sc.hold_back = Some(parse_f64(v, "HOLD-BACK")?),
-            "CAN-SKIP-UNTIL" => sc.can_skip_until = Some(parse_f64(v, "CAN-SKIP-UNTIL")?),
-            _ => {}
+            "CAN-BLOCK-RELOAD" => {
+                sc.can_block_reload = parse_yes_no_cursor(c, f.can_block_reload, v, k)?;
+            }
+            "PART-HOLD-BACK" => {
+                sc.part_hold_back =
+                    Some(parse_f64_cursor(c, f.part_hold_back, v, "PART-HOLD-BACK")?);
+            }
+            "HOLD-BACK" => {
+                sc.hold_back = Some(parse_f64_cursor(c, f.hold_back, v, "HOLD-BACK")?);
+            }
+            "CAN-SKIP-UNTIL" => {
+                sc.can_skip_until =
+                    Some(parse_f64_cursor(c, f.can_skip_until, v, "CAN-SKIP-UNTIL")?);
+            }
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_idx, item);
+                unknown_idx += 1;
+            }
         }
     }
     Ok(sc)
 }
 
-fn parse_part_inf(raw: &str) -> HlsFormatResult<PartInf> {
+pub(crate) fn decode_part_inf_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<PartInf> {
+    let f = &PartInf::F;
     let mut part_target = None;
-    for (k, v) in parse_attr_list(raw)? {
+    let mut unknown_idx = 0u32;
+
+    for (item, k, v) in parse_attr_list_cursor(c, raw, f.unknown_attribute)? {
         if k == "PART-TARGET" {
-            part_target = Some(parse_f64(v, "PART-TARGET")?);
+            part_target = Some(parse_f64_cursor(c, f.part_target, v, "PART-TARGET")?);
+        } else {
+            c.record_str_indexed(f.unknown_attribute, unknown_idx, item);
+            unknown_idx += 1;
         }
     }
     Ok(PartInf {
@@ -476,14 +717,25 @@ fn parse_part_inf(raw: &str) -> HlsFormatResult<PartInf> {
     })
 }
 
-fn parse_init_map(raw: &str) -> HlsFormatResult<InitMap> {
+pub(crate) fn decode_init_map_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<InitMap> {
+    let f = &InitMap::F;
     let mut uri = None;
     let mut byte_range = None;
-    for (k, v) in parse_attr_list(raw)? {
+    let mut unknown_idx = 0u32;
+
+    for (item, k, v) in parse_attr_list_cursor(c, raw, f.unknown_attribute)? {
         match k {
-            "URI" => uri = Some(unquote(v, k)?),
-            "BYTERANGE" => byte_range = Some(ByteRange::parse(&unquote(v, k)?)?),
-            _ => {}
+            "URI" => uri = Some(parse_quoted_str_cursor(c, f.uri, v, k)?),
+            "BYTERANGE" => {
+                byte_range = Some(decode_quoted_byterange_cursor(c, f.byte_range, v, k)?);
+            }
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_idx, item);
+                unknown_idx += 1;
+            }
         }
     }
     Ok(InitMap {
@@ -495,21 +747,31 @@ fn parse_init_map(raw: &str) -> HlsFormatResult<InitMap> {
     })
 }
 
-fn parse_part(raw: &str) -> HlsFormatResult<PartialSegment> {
+pub(crate) fn decode_part_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<PartialSegment> {
+    let f = &PartialSegment::F;
     let mut uri = None;
     let mut duration = None;
     let mut independent = false;
     let mut byte_range = None;
     let mut gap = false;
+    let mut unknown_idx = 0u32;
 
-    for (k, v) in parse_attr_list(raw)? {
+    for (item, k, v) in parse_attr_list_cursor(c, raw, f.unknown_attribute)? {
         match k {
-            "URI" => uri = Some(unquote(v, k)?),
-            "DURATION" => duration = Some(parse_f64(v, "DURATION")?),
-            "INDEPENDENT" => independent = parse_yes_no(v, k)?,
-            "BYTERANGE" => byte_range = Some(ByteRange::parse(&unquote(v, k)?)?),
-            "GAP" => gap = parse_yes_no(v, k)?,
-            _ => {}
+            "URI" => uri = Some(parse_quoted_str_cursor(c, f.uri, v, k)?),
+            "DURATION" => duration = Some(parse_f64_cursor(c, f.duration, v, "DURATION")?),
+            "INDEPENDENT" => independent = parse_yes_no_cursor(c, f.independent, v, k)?,
+            "BYTERANGE" => {
+                byte_range = Some(decode_quoted_byterange_cursor(c, f.byte_range, v, k)?);
+            }
+            "GAP" => gap = parse_yes_no_cursor(c, f.gap, v, k)?,
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_idx, item);
+                unknown_idx += 1;
+            }
         }
     }
 
@@ -528,30 +790,65 @@ fn parse_part(raw: &str) -> HlsFormatResult<PartialSegment> {
     })
 }
 
-fn parse_extinf(raw: &str) -> HlsFormatResult<(f64, Option<String>)> {
-    let (dur_str, title) = match raw.split_once(',') {
+fn decode_extinf_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<(f64, Option<String>)> {
+    let f = &MediaSegment::F;
+    match raw.split_once(',') {
         Some((d, t)) => {
-            let trimmed = t.trim();
-            (d.trim(), (!trimmed.is_empty()).then(|| trimmed.to_owned()))
+            let dur = parse_f64_cursor(c, f.duration, d.trim(), "#EXTINF")?;
+            let t_trim = t.trim();
+            let title = if t_trim.is_empty() {
+                None
+            } else {
+                c.record_str(f.title, t_trim);
+                Some(t_trim.to_owned())
+            };
+            Ok((dur, title))
         }
-        None => (raw.trim(), None),
-    };
-    Ok((parse_f64(dur_str, "#EXTINF")?, title))
+        None => {
+            let dur = parse_f64_cursor(c, f.duration, raw.trim(), "#EXTINF")?;
+            Ok((dur, None))
+        }
+    }
 }
 
-fn parse_preload_hint(raw: &str) -> HlsFormatResult<PreloadHint> {
+pub(crate) fn decode_preload_hint_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<PreloadHint> {
+    let f = &PreloadHint::F;
     let mut hint_type = None;
     let mut uri = None;
     let mut byte_range_start = None;
     let mut byte_range_length = None;
+    let mut unknown_idx = 0u32;
 
-    for (k, v) in parse_attr_list(raw)? {
+    for (item, k, v) in parse_attr_list_cursor(c, raw, f.unknown_attribute)? {
         match k {
-            "TYPE" => hint_type = Some(PreloadHintType::parse(v)?),
-            "URI" => uri = Some(unquote(v, k)?),
-            "BYTERANGE-START" => byte_range_start = Some(parse_u64(v, "BYTERANGE-START")?),
-            "BYTERANGE-LENGTH" => byte_range_length = Some(parse_u64(v, "BYTERANGE-LENGTH")?),
-            _ => {}
+            "TYPE" => hint_type = Some(c.try_map_str(f.hint_type, v, PreloadHintType::parse)?),
+            "URI" => uri = Some(parse_quoted_str_cursor(c, f.uri, v, k)?),
+            "BYTERANGE-START" => {
+                byte_range_start = Some(parse_u64_cursor(
+                    c,
+                    f.byte_range_start,
+                    v,
+                    "BYTERANGE-START",
+                )?);
+            }
+            "BYTERANGE-LENGTH" => {
+                byte_range_length = Some(parse_u64_cursor(
+                    c,
+                    f.byte_range_length,
+                    v,
+                    "BYTERANGE-LENGTH",
+                )?);
+            }
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_idx, item);
+                unknown_idx += 1;
+            }
         }
     }
 
@@ -569,17 +866,25 @@ fn parse_preload_hint(raw: &str) -> HlsFormatResult<PreloadHint> {
     })
 }
 
-fn parse_rendition_report(raw: &str) -> HlsFormatResult<RenditionReport> {
+pub(crate) fn decode_rendition_report_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    raw: &'a str,
+) -> HlsFormatResult<RenditionReport> {
+    let f = &RenditionReport::F;
     let mut uri = None;
     let mut last_msn = None;
     let mut last_part = None;
+    let mut unknown_idx = 0u32;
 
-    for (k, v) in parse_attr_list(raw)? {
+    for (item, k, v) in parse_attr_list_cursor(c, raw, f.unknown_attribute)? {
         match k {
-            "URI" => uri = Some(unquote(v, k)?),
-            "LAST-MSN" => last_msn = Some(parse_u64(v, "LAST-MSN")?),
-            "LAST-PART" => last_part = Some(parse_u32(v, "LAST-PART")?),
-            _ => {}
+            "URI" => uri = Some(parse_quoted_str_cursor(c, f.uri, v, k)?),
+            "LAST-MSN" => last_msn = Some(parse_u64_cursor(c, f.last_msn, v, "LAST-MSN")?),
+            "LAST-PART" => last_part = Some(parse_u32_cursor(c, f.last_part, v, "LAST-PART")?),
+            _ => {
+                c.record_str_indexed(f.unknown_attribute, unknown_idx, item);
+                unknown_idx += 1;
+            }
         }
     }
 

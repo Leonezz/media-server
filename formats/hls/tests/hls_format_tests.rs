@@ -6,6 +6,7 @@ use hls_formats::{
         VariantStream,
     },
 };
+use wire_codec::{ByteWriter, NodeStatus, TextInspect, WireDecode, WireEncode};
 
 #[test]
 fn master_playlist_roundtrip_with_quoted_codecs_and_audio_rendition() {
@@ -164,16 +165,16 @@ fn vod_media_playlist_with_endlist_and_unknown_comments() {
 
 #[test]
 fn rejects_missing_header_mixed_tags_and_dangling_extinf() {
-    assert_eq!(
+    assert!(matches!(
         parse_playlist("#EXT-X-VERSION:7\n"),
         Err(HlsFormatError::MissingHeader)
-    );
-    assert_eq!(
+    ));
+    assert!(matches!(
         parse_playlist(
             "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nv.m3u8\n#EXT-X-TARGETDURATION:2\n"
         ),
         Err(HlsFormatError::MixedPlaylistType)
-    );
+    ));
     assert!(matches!(
         parse_playlist("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n"),
         Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
@@ -221,4 +222,186 @@ fn startup_ll_hls_playlist_preserves_init_map_before_first_completed_segment() {
     assert!(m3u8.contains("#EXT-X-MAP:URI=\"init.mp4\""));
     let parsed = parse_playlist(&m3u8).unwrap();
     assert_eq!(parsed, HlsPlaylist::Media(startup));
+}
+
+#[test]
+fn text_inspect_master_and_ll_hls_media_playlists_record_exact_spans() {
+    let master_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Main\",URI=\"audio/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"
+layers/high/index.m3u8
+";
+    let report = HlsPlaylist::inspect_text(master_m3u8);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    assert_eq!(report.parsed.unwrap(), parse_playlist(master_m3u8).unwrap());
+
+    let span_slice = |path: &str| -> &str {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing syntax path `{path}` in:\n{}", report.tree));
+        &master_m3u8[node.span.byte_range()]
+    };
+
+    assert_eq!(span_slice("header"), "#EXTM3U");
+    assert_eq!(span_slice("media_rendition[0].media_type"), "AUDIO");
+    assert_eq!(span_slice("variant[0].bandwidth"), "2400000");
+    assert_eq!(span_slice("variant[0].resolution.width"), "1280");
+    assert_eq!(span_slice("variant[0].resolution.height"), "720");
+    assert_eq!(span_slice("variant[0].uri"), "layers/high/index.m3u8");
+
+    let media_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=0.75
+#EXT-X-PART-INF:PART-TARGET=0.25
+#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"
+#EXT-X-PART:DURATION=0.25,URI=\"part_10_0.m4s\",INDEPENDENT=YES
+#EXT-X-BYTERANGE:12345@0
+#EXTINF:2.0,seg10
+seg_10.m4s
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"part_11_0.m4s\"
+#EXT-X-RENDITION-REPORT:URI=\"../low/index.m3u8\",LAST-MSN=10,LAST-PART=0
+";
+    let media_report = HlsPlaylist::inspect_text(media_m3u8);
+    assert!(media_report.is_ok(), "tree:\n{}", media_report.tree);
+    assert_eq!(
+        media_report.parsed.unwrap(),
+        parse_playlist(media_m3u8).unwrap()
+    );
+
+    let media_slice = |path: &str| -> &str {
+        let node = media_report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing syntax path `{path}` in:\n{}", media_report.tree));
+        &media_m3u8[node.span.byte_range()]
+    };
+
+    assert_eq!(media_slice("part_inf.part_target"), "0.25");
+    assert_eq!(media_slice("init_map.byte_range.length"), "720");
+    assert_eq!(media_slice("init_map.byte_range.offset"), "0");
+    assert_eq!(media_slice("partial_segment[0].duration"), "0.25");
+    assert_eq!(media_slice("byte_range.length"), "12345");
+    assert_eq!(media_slice("byte_range.offset"), "0");
+    assert_eq!(media_slice("segment[0].duration"), "2.0");
+    assert_eq!(media_slice("segment[0].title"), "seg10");
+    assert_eq!(media_slice("segment[0].uri"), "seg_10.m4s");
+    assert_eq!(media_slice("rendition_report[0].last_msn"), "10");
+}
+
+#[test]
+fn text_inspect_diagnostics_pin_exact_invalid_nodes() {
+    let missing_header = HlsPlaylist::inspect_text("#EXT-X-VERSION:7\n");
+    assert!(matches!(
+        missing_header.parsed,
+        Err(HlsFormatError::MissingHeader)
+    ));
+    assert!(!missing_header.tree.diagnostics.is_empty());
+    let header_node = missing_header.tree.find_by_path("header").unwrap();
+    assert_eq!(header_node.status, NodeStatus::Invalid);
+
+    let mixed = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nv.m3u8\n#EXT-X-TARGETDURATION:2\n";
+    let mixed_report = HlsPlaylist::inspect_text(mixed);
+    assert!(matches!(
+        mixed_report.parsed,
+        Err(HlsFormatError::MixedPlaylistType)
+    ));
+    assert!(!mixed_report.tree.diagnostics.is_empty());
+    let tag_node = mixed_report.tree.find_by_path("tag").unwrap();
+    assert_eq!(tag_node.status, NodeStatus::Invalid);
+    assert_eq!(
+        &mixed[tag_node.span.byte_range()],
+        "#EXT-X-TARGETDURATION:2"
+    );
+
+    let bad_bw = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=not_a_num\nv.m3u8\n";
+    let bad_bw_report = HlsPlaylist::inspect_text(bad_bw);
+    assert!(matches!(
+        bad_bw_report.parsed,
+        Err(HlsFormatError::InvalidNumber {
+            context: "BANDWIDTH",
+            ..
+        })
+    ));
+    assert!(!bad_bw_report.tree.diagnostics.is_empty());
+    let bw_node = bad_bw_report
+        .tree
+        .find_by_path("variant[0].bandwidth")
+        .unwrap();
+    assert_eq!(bw_node.status, NodeStatus::Invalid);
+    assert_eq!(&bad_bw[bw_node.span.byte_range()], "not_a_num");
+
+    let unterminated = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\n";
+    let unterminated_report = HlsPlaylist::inspect_text(unterminated);
+    assert!(matches!(
+        unterminated_report.parsed,
+        Err(HlsFormatError::InvalidAttribute { .. })
+    ));
+    assert!(!unterminated_report.tree.diagnostics.is_empty());
+
+    let dangling = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n";
+    let dangling_report = HlsPlaylist::inspect_text(dangling);
+    assert!(matches!(
+        dangling_report.parsed,
+        Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
+    ));
+    assert!(!dangling_report.tree.diagnostics.is_empty());
+}
+
+#[test]
+fn standalone_substructures_and_wire_codec_roundtrip() {
+    let br_report = ByteRange::inspect_text("1024@512");
+    assert!(br_report.is_ok());
+    assert_eq!(
+        br_report.parsed.unwrap(),
+        ByteRange {
+            length: 1024,
+            offset: Some(512)
+        }
+    );
+
+    let res_report = Resolution::inspect_text("1920x1080");
+    assert!(res_report.is_ok());
+    assert_eq!(
+        res_report.parsed.unwrap(),
+        Resolution {
+            width: 1920,
+            height: 1080
+        }
+    );
+
+    let part_report =
+        PartialSegment::inspect_text("#EXT-X-PART:DURATION=0.5,URI=\"p.m4s\",INDEPENDENT=YES");
+    assert!(part_report.is_ok());
+    assert_eq!(part_report.parsed.unwrap().uri, "p.m4s");
+
+    let playlist = HlsPlaylist::Master(MasterPlaylist {
+        version: Some(7),
+        independent_segments: true,
+        media: Vec::new(),
+        variants: vec![VariantStream {
+            bandwidth: 1_200_000,
+            average_bandwidth: None,
+            codecs: Some("avc1.4d401f".to_owned()),
+            resolution: Some(Resolution {
+                width: 1280,
+                height: 720,
+            }),
+            frame_rate: None,
+            audio: None,
+            uri: "stream.m3u8".to_owned(),
+        }],
+    });
+
+    let mut buf = bytes::BytesMut::new();
+    let mut writer = ByteWriter::new(&mut buf);
+    playlist.encode(&mut writer).unwrap();
+    let decoded = HlsPlaylist::decode_exact(buf.freeze()).unwrap();
+    assert_eq!(decoded, playlist);
 }

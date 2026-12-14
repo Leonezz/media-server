@@ -2,8 +2,12 @@
 
 use thiserror::Error;
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum HlsFormatError {
+    #[error("wire codec error: {0}")]
+    Wire(#[from] wire_codec::WireCodecError),
+    #[error("format error: {0}")]
+    Fmt(#[from] std::fmt::Error),
     #[error("missing #EXTM3U header on first non-empty line")]
     MissingHeader,
     #[error("invalid HLS tag `{tag}`: {detail}")]
