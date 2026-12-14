@@ -1611,3 +1611,108 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
         assert_eq!(rep.parsed.unwrap(), *node);
     }
 }
+
+#[test]
+fn bitfield_boxes_and_urn_emit_distinct_wire_inspect_nodes() {
+    let sidx = SegmentIndexBox {
+        full_header: FullBoxHeader::new(0, 0),
+        reference_id: 1,
+        timescale: 1000,
+        earliest_presentation_time: 100,
+        first_offset: 0,
+        references: vec![SegmentIndexReference {
+            reference_type: true,
+            referenced_size: 4096,
+            subsegment_duration: 1000,
+            starts_with_sap: true,
+            sap_type: 1,
+            sap_delta_time: 50,
+        }],
+    };
+    let sidx_rep = SegmentIndexBox::inspect_bytes(sidx.encode_to_bytes().unwrap());
+    assert!(sidx_rep.is_ok());
+    assert_eq!(sidx_rep.parsed.unwrap(), sidx);
+    assert!(
+        sidx_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "reference_type" && n.span.effective_bits == 1)
+    );
+    assert!(
+        sidx_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "sap_type" && n.span.effective_bits == 3)
+    );
+
+    let leva = LevelAssignmentBox {
+        full_header: FullBoxHeader::new(0, 0),
+        levels: vec![LevelAssignment {
+            track_id: 1,
+            padding_flag: true,
+            kind: LevelAssignmentKind::IndependentTrack,
+        }],
+    };
+    let leva_rep = LevelAssignmentBox::inspect_bytes(leva.encode_to_bytes().unwrap());
+    assert!(leva_rep.is_ok());
+    assert_eq!(leva_rep.parsed.unwrap(), leva);
+    assert!(
+        leva_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "padding_flag" && n.span.effective_bits == 1)
+    );
+
+    let tenc = TrackEncryptionBox {
+        full_header: FullBoxHeader::new(1, 0),
+        default_crypt_byte_block: 1,
+        default_skip_byte_block: 9,
+        default_is_protected: 1,
+        default_per_sample_iv_size: 8,
+        default_kid: [0x11; 16],
+        default_constant_iv: None,
+    };
+    let tenc_rep = TrackEncryptionBox::inspect_bytes(tenc.encode_to_bytes().unwrap());
+    assert!(tenc_rep.is_ok());
+    assert_eq!(tenc_rep.parsed.unwrap(), tenc);
+    assert!(
+        tenc_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "default_crypt_byte_block" && n.span.effective_bits == 4)
+    );
+    assert!(
+        tenc_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "default_skip_byte_block" && n.span.effective_bits == 4)
+    );
+
+    let urn = DataEntryUrnBox {
+        full_header: FullBoxHeader::new(0, 0),
+        name: "urn:example:name".to_owned(),
+        location: "https://example.com/loc".to_owned(),
+    };
+    let urn_rep = DataEntryUrnBox::inspect_bytes(urn.encode_to_bytes().unwrap());
+    assert!(urn_rep.is_ok());
+    assert_eq!(urn_rep.parsed.unwrap(), urn);
+    let name_node = urn_rep
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "name")
+        .unwrap();
+    let loc_node = urn_rep
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.name() == "location")
+        .unwrap();
+    assert_eq!(name_node.span.end, loc_node.span.start);
+    assert!(name_node.span.effective_bits > 0 && loc_node.span.effective_bits > 0);
+}

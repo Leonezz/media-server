@@ -1,5 +1,7 @@
 use dash_formats::{
-    DashFormatError, Mpd, parse_mpd,
+    errors::DashFormatError,
+    mpd::Mpd,
+    parser::parse_mpd,
     types::{
         AdaptationSet, ContentType, IsoDuration, Latency, MpdType, Period, Representation,
         SegmentTemplate, SegmentTimelineEntry, ServiceDescription, UtcTiming,

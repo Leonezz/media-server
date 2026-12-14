@@ -10,7 +10,8 @@ use client_utils::{
     tap::{TapDir, TapEvent, TapQosEvent, TapSequencer, TapTransportKind, TapUnitId, WireTap},
 };
 use dash_formats::{
-    Mpd, parse_mpd,
+    mpd::Mpd,
+    parser::parse_mpd,
     types::{AdaptationSet, ContentType, MpdType, Representation, SegmentTemplate},
 };
 use media_core::MediaFrame;

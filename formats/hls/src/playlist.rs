@@ -31,6 +31,15 @@ pub struct MasterPlaylist {
 }
 
 impl MasterPlaylist {
+    pub fn validate(&self) -> HlsFormatResult<()> {
+        writer::validate_master_playlist(self)
+    }
+
+    pub fn try_to_m3u8(&self) -> HlsFormatResult<String> {
+        self.validate()?;
+        Ok(writer::render_master_playlist(self))
+    }
+
     pub fn to_m3u8(&self) -> String {
         writer::render_master_playlist(self)
     }
@@ -46,6 +55,7 @@ impl WireEncode for MasterPlaylist {
     type Error = HlsFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.validate()?;
         write!(writer, "{self}")?;
         Ok(())
     }
@@ -74,6 +84,15 @@ pub struct MediaPlaylist {
 }
 
 impl MediaPlaylist {
+    pub fn validate(&self) -> HlsFormatResult<()> {
+        writer::validate_media_playlist(self)
+    }
+
+    pub fn try_to_m3u8(&self) -> HlsFormatResult<String> {
+        self.validate()?;
+        Ok(writer::render_media_playlist(self))
+    }
+
     pub fn to_m3u8(&self) -> String {
         writer::render_media_playlist(self)
     }
@@ -89,6 +108,7 @@ impl WireEncode for MediaPlaylist {
     type Error = HlsFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.validate()?;
         write!(writer, "{self}")?;
         Ok(())
     }
@@ -126,6 +146,18 @@ pub enum HlsPlaylist {
 impl HlsPlaylist {
     pub fn parse(input: &str) -> HlsFormatResult<Self> {
         <Self as TextInspect>::parse_text(input)
+    }
+
+    pub fn validate(&self) -> HlsFormatResult<()> {
+        match self {
+            Self::Master(master) => master.validate(),
+            Self::Media(media) => media.validate(),
+        }
+    }
+
+    pub fn try_to_m3u8(&self) -> HlsFormatResult<String> {
+        self.validate()?;
+        Ok(writer::render_playlist(self))
     }
 
     pub fn to_m3u8(&self) -> String {
@@ -169,6 +201,7 @@ impl WireEncode for HlsPlaylist {
     type Error = HlsFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.validate()?;
         write!(writer, "{self}")?;
         Ok(())
     }

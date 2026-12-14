@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hls_formats::{
-    MasterPlaylist,
+    playlist::MasterPlaylist,
     types::{Resolution, VariantStream},
 };
 use stream_center::stream_source::PlayProtocol;

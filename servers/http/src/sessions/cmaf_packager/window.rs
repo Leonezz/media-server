@@ -7,7 +7,7 @@ use std::{
 
 use dash_formats::types::SegmentTimelineEntry;
 use hls_formats::{
-    MediaPlaylist,
+    playlist::MediaPlaylist,
     types::{
         InitMap, MediaSegment, PartInf, PartialSegment, PreloadHint, PreloadHintType, ServerControl,
     },

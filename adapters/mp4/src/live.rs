@@ -546,6 +546,23 @@ impl Fmp4StreamDemuxEngine {
     where
         F: FnMut(FourCC, &[u8]),
     {
+        self.push_bytes_traced(chunk, out, |box_type, raw_box, _frames| {
+            on_box(box_type, raw_box);
+        })
+    }
+
+    /// Feed an arbitrary byte slice into the demuxer, invoking
+    /// `on_box(fourcc, raw_box_bytes, emitted_frames)` for each complete top-level ISO BMFF box
+    /// encountered along with the exact slice of frames produced by handling that box.
+    pub fn push_bytes_traced<F>(
+        &mut self,
+        chunk: &[u8],
+        out: &mut Vec<MediaFrame>,
+        mut on_box: F,
+    ) -> Mp4AdapterResult<usize>
+    where
+        F: FnMut(FourCC, &[u8], &[MediaFrame]),
+    {
         if self
             .buf
             .len()
@@ -568,12 +585,13 @@ impl Fmp4StreamDemuxEngine {
             }
             let box_start = self.bytes_consumed;
             let raw_box = self.buf.split_to(total_size).freeze();
-            on_box(box_type, &raw_box);
             self.bytes_consumed = self.bytes_consumed.saturating_add(total_size as u64);
 
             let payload = raw_box.slice(header_size..total_size);
             let payload_start = box_start + header_size as u64;
+            let box_frame_start = out.len();
             self.handle_box(box_type, box_start, payload_start, payload, out)?;
+            on_box(box_type, &raw_box, &out[box_frame_start..]);
         }
 
         Ok(out.len() - start_out)

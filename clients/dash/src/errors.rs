@@ -9,7 +9,7 @@ pub enum DashClientError {
     #[error("client utils error: {0}")]
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
     #[error("DASH MPD format error: {0}")]
-    DashFormat(#[from] dash_formats::DashFormatError),
+    DashFormat(#[from] dash_formats::errors::DashFormatError),
     #[error("MP4/CMAF adapter error: {0}")]
     Mp4Adapter(#[from] mp4_adapter::errors::Mp4AdapterError),
     #[error("URL error: {0}")]

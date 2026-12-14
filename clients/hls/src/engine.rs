@@ -10,7 +10,8 @@ use client_utils::{
     tap::{TapDir, TapEvent, TapQosEvent, TapSequencer, TapTransportKind, TapUnitId, WireTap},
 };
 use hls_formats::{
-    HlsPlaylist, MasterPlaylist, MediaPlaylist, parse_playlist,
+    parser::parse_playlist,
+    playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
     types::{PreloadHintType, VariantStream},
 };
 use media_core::MediaFrame;

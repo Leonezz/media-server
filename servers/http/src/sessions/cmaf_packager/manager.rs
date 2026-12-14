@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use hls_formats::MediaPlaylist;
+use hls_formats::playlist::MediaPlaylist;
 use mp4_adapter::cmaf::{CmafEvent, CmafInitSegment, CmafSegmenter, CmafSegmenterConfig};
 use observability::ObservabilityHub;
 use server_utils::auth::Grant;

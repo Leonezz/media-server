@@ -326,6 +326,25 @@ pub fn build_stream_metadata(
     meta
 }
 
+/// Returns whether `codec` is supported for ISO BMFF/fMP4 video sample-entry encoding.
+#[inline]
+pub const fn supports_video_codec(codec: VideoCodecCommon) -> bool {
+    matches!(
+        codec,
+        VideoCodecCommon::AVC
+            | VideoCodecCommon::HEVC
+            | VideoCodecCommon::AV1
+            | VideoCodecCommon::VP8
+            | VideoCodecCommon::VP9
+    )
+}
+
+/// Returns whether `codec` is supported for ISO BMFF/fMP4 audio sample-entry encoding.
+#[inline]
+pub const fn supports_audio_codec(codec: AudioCodecCommon) -> bool {
+    matches!(codec, AudioCodecCommon::AAC | AudioCodecCommon::OPUS)
+}
+
 /// Encode a `VideoConfig` into a strongly-typed MP4 `stsd` [`SampleEntry`] plus its resolved
 /// `(width, height)` and length-prefixed NALU size width (if NALU-based).
 pub fn encode_video_sample_entry(

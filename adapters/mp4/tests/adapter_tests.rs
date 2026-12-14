@@ -1906,3 +1906,55 @@ fn cmaf_segmenter_parts_and_segments_demux_roundtrip() {
         14
     );
 }
+
+#[test]
+fn traced_demux_reports_exact_frames_per_box_and_codec_support_helpers() {
+    use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+    use mp4_adapter::track::{supports_audio_codec, supports_video_codec};
+
+    assert!(supports_video_codec(VideoCodecCommon::AVC));
+    assert!(supports_video_codec(VideoCodecCommon::HEVC));
+    assert!(supports_audio_codec(AudioCodecCommon::AAC));
+    assert!(supports_audio_codec(AudioCodecCommon::OPUS));
+
+    let frames = build_h264_and_opus_test_frames();
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig::default()).unwrap();
+    let mut stream_bytes = Vec::new();
+    for frame in &frames {
+        if let Some(out) = mux.push_frame(frame).unwrap() {
+            stream_bytes.extend_from_slice(&out);
+        }
+    }
+    if let Some(tail) = mux.flush().unwrap() {
+        stream_bytes.extend_from_slice(&tail);
+    }
+
+    let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut decoded = Vec::new();
+    let mut box_events: Vec<(mp4_formats::fourcc::FourCC, usize)> = Vec::new();
+    demux
+        .push_bytes_traced(&stream_bytes, &mut decoded, |fourcc, _raw, box_frames| {
+            box_events.push((fourcc, box_frames.len()));
+        })
+        .unwrap();
+    demux.finish_eof().unwrap();
+
+    assert!(
+        box_events
+            .iter()
+            .any(|(cc, count)| *cc == mp4_formats::fourcc::FourCC::MOOV && *count >= 2)
+    );
+    assert!(
+        box_events
+            .iter()
+            .all(|(cc, count)| *cc != mp4_formats::fourcc::FourCC::MOOF || *count == 0)
+    );
+    let mdat_frames: usize = box_events
+        .iter()
+        .filter(|(cc, _)| *cc == mp4_formats::fourcc::FourCC::MDAT)
+        .map(|(_, count)| *count)
+        .sum();
+    let total_box_frames: usize = box_events.iter().map(|(_, count)| *count).sum();
+    assert!(mdat_frames > 0);
+    assert_eq!(total_box_frames, decoded.len());
+}

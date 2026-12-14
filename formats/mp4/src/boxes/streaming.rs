@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode, WireEncode,
-    WireInspect, WireInspectWith, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode,
+    WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
 use crate::{
@@ -57,6 +57,8 @@ fn write_be_uint(writer: &mut ByteWriter<'_>, val: u32, byte_len: usize) {
 /// Entry inside `SegmentIndexBox` (`sidx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sidx_reference")]
+#[wire_scope(word0)]
+#[wire_scope(word2)]
 pub struct SegmentIndexReference {
     pub reference_type: bool,
     pub referenced_size: u32,
@@ -72,14 +74,20 @@ impl WireInspect for SegmentIndexReference {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let word0 = c.u32_be(f.referenced_size)?;
-        let reference_type = (word0 >> 31) != 0;
-        let referenced_size = word0 & 0x7FFF_FFFF;
+        let (reference_type, referenced_size) =
+            c.msb_fields::<4, _, _, Mp4FormatError, _>(f.word0, |b| {
+                let reference_type = b.bit(f.reference_type)?;
+                let referenced_size = b.u32_bits(f.referenced_size, 31)?;
+                Ok((reference_type, referenced_size))
+            })?;
         let subsegment_duration = c.u32_be(f.subsegment_duration)?;
-        let word2 = c.u32_be(f.sap_delta_time)?;
-        let starts_with_sap = (word2 >> 31) != 0;
-        let sap_type = ((word2 >> 28) & 0x07) as u8;
-        let sap_delta_time = word2 & 0x0FFF_FFFF;
+        let (starts_with_sap, sap_type, sap_delta_time) = c
+            .msb_fields::<4, _, _, Mp4FormatError, _>(f.word2, |b| {
+                let starts_with_sap = b.bit(f.starts_with_sap)?;
+                let sap_type = b.u8_bits(f.sap_type, 3)?;
+                let sap_delta_time = b.u32_bits(f.sap_delta_time, 28)?;
+                Ok((starts_with_sap, sap_type, sap_delta_time))
+            })?;
         Ok(Self {
             reference_type,
             referenced_size,
@@ -856,7 +864,8 @@ impl LevelAssignmentKind {
 /// Entry inside `LevelAssignmentBox` (`leva`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "leva_level")]
-#[wire_transient(flags_byte)]
+#[wire_scope(flags_byte)]
+#[wire_transient(assignment_type)]
 #[wire_transient(grouping_type)]
 #[wire_transient(grouping_type_parameter)]
 #[wire_transient(sub_track_id)]
@@ -874,9 +883,12 @@ impl WireInspect for LevelAssignment {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let track_id = c.u32_be(f.track_id)?;
-        let byte = c.u8(f.flags_byte)?;
-        let padding_flag = (byte & 0x80) != 0;
-        let assignment_type = byte & 0x7F;
+        let (padding_flag, assignment_type) =
+            c.msb_fields::<1, _, _, Mp4FormatError, _>(f.flags_byte, |b| {
+                let padding_flag = b.bit(f.padding_flag)?;
+                let assignment_type = b.u8_bits(f.assignment_type, 7)?;
+                Ok((padding_flag, assignment_type))
+            })?;
         let kind = match assignment_type {
             0 => LevelAssignmentKind::SampleGroup {
                 grouping_type: FourCC::from_be_u32(c.u32_be(f.grouping_type)?),

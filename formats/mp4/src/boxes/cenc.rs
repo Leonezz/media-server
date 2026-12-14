@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode,
+    WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -229,7 +229,8 @@ impl WireEncode for SchemeTypeBox {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "tenc")]
 #[wire_transient(reserved)]
-#[wire_transient(pattern)]
+#[wire_scope(pattern)]
+#[wire_transient(pattern_reserved)]
 #[wire_transient(constant_iv_size)]
 pub struct TrackEncryptionBox {
     pub full_header: FullBoxHeader,
@@ -257,11 +258,16 @@ impl WireInspect for TrackEncryptionBox {
         }
         c.advance(f.reserved, 1)?;
         let (default_crypt_byte_block, default_skip_byte_block) = if full_header.version == 0 {
-            c.advance(f.pattern, 1)?;
-            (0, 0)
+            c.msb_fields::<1, _, _, Mp4FormatError, _>(f.pattern, |b| {
+                let _ = b.u8_bits(f.pattern_reserved, 8)?;
+                Ok((0, 0))
+            })?
         } else {
-            let pat = c.u8(f.pattern)?;
-            (pat >> 4, pat & 0x0F)
+            c.msb_fields::<1, _, _, Mp4FormatError, _>(f.pattern, |b| {
+                let crypt = b.u8_bits(f.default_crypt_byte_block, 4)?;
+                let skip = b.u8_bits(f.default_skip_byte_block, 4)?;
+                Ok((crypt, skip))
+            })?
         };
         let default_is_protected = c.u8(f.default_is_protected)?;
         let default_per_sample_iv_size = c.u8(f.default_per_sample_iv_size)?;

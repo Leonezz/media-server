@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, SecondsFormat};
 use dash_formats::{
-    Mpd,
+    mpd::Mpd,
     types::{
         AdaptationSet, ContentType, IsoDuration, Latency, MpdType, Period, Representation,
         SegmentTemplate, ServiceDescription, UtcTiming,

@@ -994,8 +994,8 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
             .to_vec(),
     )
     .unwrap();
-    let hls_formats::HlsPlaylist::Master(master) =
-        hls_formats::parse_playlist(&master_text).unwrap()
+    let hls_formats::playlist::HlsPlaylist::Master(master) =
+        hls_formats::parser::parse_playlist(&master_text).unwrap()
     else {
         panic!("expected master playlist");
     };
@@ -1020,8 +1020,8 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
             .to_vec(),
     )
     .unwrap();
-    let hls_formats::HlsPlaylist::Media(live_media) =
-        hls_formats::parse_playlist(&live_text).unwrap()
+    let hls_formats::playlist::HlsPlaylist::Media(live_media) =
+        hls_formats::parser::parse_playlist(&live_text).unwrap()
     else {
         panic!("expected media playlist");
     };
@@ -1103,8 +1103,8 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
                     .to_vec(),
             )
             .unwrap();
-            let hls_formats::HlsPlaylist::Media(media) =
-                hls_formats::parse_playlist(&final_text).unwrap()
+            let hls_formats::playlist::HlsPlaylist::Media(media) =
+                hls_formats::parser::parse_playlist(&final_text).unwrap()
             else {
                 panic!("expected media playlist");
             };
@@ -1302,7 +1302,8 @@ async fn hls_simulcast_master_routes_layer_variants() {
             .to_vec(),
     )
     .unwrap();
-    let hls_formats::HlsPlaylist::Master(master) = hls_formats::parse_playlist(&body).unwrap()
+    let hls_formats::playlist::HlsPlaylist::Master(master) =
+        hls_formats::parser::parse_playlist(&body).unwrap()
     else {
         panic!("expected master playlist");
     };
@@ -1328,8 +1329,8 @@ async fn hls_simulcast_master_routes_layer_variants() {
         )
         .unwrap();
         assert!(matches!(
-            hls_formats::parse_playlist(&text).unwrap(),
-            hls_formats::HlsPlaylist::Media(_)
+            hls_formats::parser::parse_playlist(&text).unwrap(),
+            hls_formats::playlist::HlsPlaylist::Media(_)
         ));
     }
 
@@ -1527,7 +1528,7 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
             .to_vec(),
     )
     .unwrap();
-    let mpd = dash_formats::parse_mpd(&mpd_xml).unwrap();
+    let mpd = dash_formats::parser::parse_mpd(&mpd_xml).unwrap();
     assert_eq!(mpd.mpd_type, MpdType::Dynamic);
     assert!(!mpd.service_descriptions.is_empty());
     assert!(mpd.service_descriptions[0].latency.is_some());
@@ -1649,7 +1650,7 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
                     .to_vec(),
             )
             .unwrap();
-            let candidate = dash_formats::parse_mpd(&xml).unwrap();
+            let candidate = dash_formats::parser::parse_mpd(&xml).unwrap();
             if candidate.mpd_type == MpdType::Static {
                 parsed = Some(candidate);
                 break;
@@ -1798,7 +1799,7 @@ async fn dash_simulcast_manifest_routes_layer_representations() {
             .to_vec(),
     )
     .unwrap();
-    let mpd = dash_formats::parse_mpd(&xml).unwrap();
+    let mpd = dash_formats::parser::parse_mpd(&xml).unwrap();
     let reps = &mpd.periods[0].adaptation_sets[0].representations;
     assert_eq!(reps.len(), 2);
     assert_eq!(reps[0].id, "h");

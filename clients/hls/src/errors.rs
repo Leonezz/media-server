@@ -9,7 +9,7 @@ pub enum HlsClientError {
     #[error("client utils error: {0}")]
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
     #[error("HLS playlist format error: {0}")]
-    HlsFormat(#[from] hls_formats::HlsFormatError),
+    HlsFormat(#[from] hls_formats::errors::HlsFormatError),
     #[error("MP4/CMAF adapter error: {0}")]
     Mp4Adapter(#[from] mp4_adapter::errors::Mp4AdapterError),
     #[error("URL error: {0}")]

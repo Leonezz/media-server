@@ -1,5 +1,7 @@
 use hls_formats::{
-    HlsFormatError, HlsPlaylist, MasterPlaylist, MediaPlaylist, parse_playlist,
+    errors::HlsFormatError,
+    parser::parse_playlist,
+    playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
     types::{
         ByteRange, InitMap, MediaRendition, MediaSegment, MediaType, PartInf, PartialSegment,
         PlaylistType, PreloadHint, PreloadHintType, RenditionReport, Resolution, ServerControl,
@@ -404,4 +406,85 @@ fn standalone_substructures_and_wire_codec_roundtrip() {
     playlist.encode(&mut writer).unwrap();
     let decoded = HlsPlaylist::decode_exact(buf.freeze()).unwrap();
     assert_eq!(decoded, playlist);
+}
+
+#[test]
+fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
+    let malicious_master = MasterPlaylist {
+        version: Some(7),
+        independent_segments: true,
+        media: vec![MediaRendition {
+            media_type: MediaType::Audio,
+            group_id: "g\"\n#EXT-X-FAKE:1".to_owned(),
+            name: "bad\r\nname".to_owned(),
+            language: Some("en\"".to_owned()),
+            default: false,
+            autoselect: false,
+            uri: Some("audio\".m3u8\n#EXT".to_owned()),
+        }],
+        variants: vec![VariantStream {
+            bandwidth: 1_000_000,
+            average_bandwidth: None,
+            codecs: Some("avc1\"\n".to_owned()),
+            resolution: None,
+            frame_rate: None,
+            audio: Some("g\"".to_owned()),
+            uri: "sub.m3u8\n#EXT-X-FAKE:2".to_owned(),
+        }],
+    };
+    assert!(matches!(
+        malicious_master.validate(),
+        Err(HlsFormatError::InvalidAttribute { .. })
+    ));
+    let mut buf = bytes::BytesMut::new();
+    let mut writer = ByteWriter::new(&mut buf);
+    assert!(malicious_master.encode(&mut writer).is_err());
+
+    let sanitized_master = malicious_master.to_m3u8();
+    assert!(!sanitized_master.contains('\r'));
+    assert!(
+        !sanitized_master
+            .lines()
+            .any(|l| l.starts_with("#EXT-X-FAKE"))
+    );
+    assert!(parse_playlist(&sanitized_master).is_ok());
+
+    let malicious_media = MediaPlaylist {
+        version: Some(7),
+        target_duration: 2,
+        media_sequence: 1,
+        discontinuity_sequence: None,
+        playlist_type: None,
+        independent_segments: false,
+        server_control: None,
+        part_inf: None,
+        init_map: Some(InitMap {
+            uri: "init\".mp4\n#EXT-X-ENDLIST".to_owned(),
+            byte_range: None,
+        }),
+        segments: vec![MediaSegment {
+            sequence: 1,
+            duration: 2.0,
+            title: Some("t\n#EXT-X-FAKE".to_owned()),
+            uri: "seg.m4s\r\n#EXT-X-FAKE".to_owned(),
+            discontinuity: false,
+            byte_range: None,
+            program_date_time: None,
+            init_map: None,
+            parts: Vec::new(),
+        }],
+        trailing_parts: Vec::new(),
+        preload_hints: Vec::new(),
+        rendition_reports: Vec::new(),
+        end_list: false,
+    };
+    assert!(malicious_media.validate().is_err());
+    let sanitized_media = malicious_media.to_m3u8();
+    assert!(!sanitized_media.contains('\r'));
+    assert!(
+        !sanitized_media
+            .lines()
+            .any(|l| l.starts_with("#EXT-X-ENDLIST") || l.starts_with("#EXT-X-FAKE"))
+    );
+    assert!(parse_playlist(&sanitized_media).is_ok());
 }

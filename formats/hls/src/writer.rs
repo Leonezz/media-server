@@ -3,9 +3,108 @@
 use std::fmt::Write;
 
 use crate::{
+    errors::{HlsFormatError, HlsFormatResult},
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
     types::{InitMap, PartialSegment, PreloadHint, RenditionReport, ServerControl},
 };
+
+fn check_quoted_attr(name: &str, value: &str) -> HlsFormatResult<()> {
+    if value.chars().any(|c| matches!(c, '"' | '\r' | '\n' | '\0')) {
+        return Err(HlsFormatError::InvalidAttribute {
+            name: name.to_owned(),
+            detail: "quoted HLS attribute must not contain quotes or line breaks".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_line_value(tag: &'static str, value: &str) -> HlsFormatResult<()> {
+    if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(HlsFormatError::InvalidTag {
+            tag,
+            detail: "HLS tag value or URI must not contain line breaks or NUL bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Reject control characters (`\r`, `\n`, `\0`) or unescaped quotes (`"`) in interpolated fields.
+pub(crate) fn validate_master_playlist(master: &MasterPlaylist) -> HlsFormatResult<()> {
+    for media in &master.media {
+        check_quoted_attr("GROUP-ID", &media.group_id)?;
+        check_quoted_attr("NAME", &media.name)?;
+        if let Some(ref lang) = media.language {
+            check_quoted_attr("LANGUAGE", lang)?;
+        }
+        if let Some(ref uri) = media.uri {
+            check_quoted_attr("URI", uri)?;
+        }
+    }
+    for variant in &master.variants {
+        if let Some(ref codecs) = variant.codecs {
+            check_quoted_attr("CODECS", codecs)?;
+        }
+        if let Some(ref audio) = variant.audio {
+            check_quoted_attr("AUDIO", audio)?;
+        }
+        check_line_value("#EXT-X-STREAM-INF", &variant.uri)?;
+    }
+    Ok(())
+}
+
+/// Reject control characters (`\r`, `\n`, `\0`) or unescaped quotes (`"`) in interpolated fields.
+pub(crate) fn validate_media_playlist(media: &MediaPlaylist) -> HlsFormatResult<()> {
+    if let Some(ref map) = media.init_map {
+        check_quoted_attr("URI", &map.uri)?;
+    }
+    for seg in &media.segments {
+        if let Some(ref map) = seg.init_map {
+            check_quoted_attr("URI", &map.uri)?;
+        }
+        if let Some(ref pdt) = seg.program_date_time {
+            check_line_value("#EXT-X-PROGRAM-DATE-TIME", pdt)?;
+        }
+        for part in &seg.parts {
+            check_quoted_attr("URI", &part.uri)?;
+        }
+        if let Some(ref title) = seg.title {
+            check_line_value("#EXTINF", title)?;
+        }
+        check_line_value("#EXTINF", &seg.uri)?;
+    }
+    for part in &media.trailing_parts {
+        check_quoted_attr("URI", &part.uri)?;
+    }
+    for hint in &media.preload_hints {
+        check_quoted_attr("URI", &hint.uri)?;
+    }
+    for report in &media.rendition_reports {
+        check_quoted_attr("URI", &report.uri)?;
+    }
+    Ok(())
+}
+
+fn write_sanitized_quoted<W: Write>(out: &mut W, val: &str, escape_uri: bool) -> std::fmt::Result {
+    out.write_char('"')?;
+    for ch in val.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '"' if escape_uri => out.write_str("%22")?,
+            '"' => out.write_char('\'')?,
+            _ => out.write_char(ch)?,
+        }
+    }
+    out.write_char('"')
+}
+
+fn write_sanitized_line_str<W: Write>(out: &mut W, val: &str) -> std::fmt::Result {
+    for ch in val.chars() {
+        if !matches!(ch, '\r' | '\n' | '\0') {
+            out.write_char(ch)?;
+        }
+    }
+    Ok(())
+}
 
 pub fn render_playlist(playlist: &HlsPlaylist) -> String {
     let mut out = String::new();
@@ -38,13 +137,15 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
     for media in &master.media {
         write!(
             out,
-            "#EXT-X-MEDIA:TYPE={},GROUP-ID=\"{}\",NAME=\"{}\"",
-            media.media_type.as_str(),
-            media.group_id,
-            media.name
+            "#EXT-X-MEDIA:TYPE={},GROUP-ID=",
+            media.media_type.as_str()
         )?;
+        write_sanitized_quoted(out, &media.group_id, false)?;
+        out.write_str(",NAME=")?;
+        write_sanitized_quoted(out, &media.name, false)?;
         if let Some(ref lang) = media.language {
-            write!(out, ",LANGUAGE=\"{lang}\"")?;
+            out.write_str(",LANGUAGE=")?;
+            write_sanitized_quoted(out, lang, false)?;
         }
         if media.default {
             out.write_str(",DEFAULT=YES")?;
@@ -53,7 +154,8 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
             out.write_str(",AUTOSELECT=YES")?;
         }
         if let Some(ref uri) = media.uri {
-            write!(out, ",URI=\"{uri}\"")?;
+            out.write_str(",URI=")?;
+            write_sanitized_quoted(out, uri, true)?;
         }
         out.write_char('\n')?;
     }
@@ -64,7 +166,8 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
             write!(out, ",AVERAGE-BANDWIDTH={avg}")?;
         }
         if let Some(ref codecs) = variant.codecs {
-            write!(out, ",CODECS=\"{codecs}\"")?;
+            out.write_str(",CODECS=")?;
+            write_sanitized_quoted(out, codecs, false)?;
         }
         if let Some(res) = variant.resolution {
             write!(out, ",RESOLUTION={res}")?;
@@ -73,9 +176,12 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
             write!(out, ",FRAME-RATE={}", format_duration(fps))?;
         }
         if let Some(ref audio) = variant.audio {
-            write!(out, ",AUDIO=\"{audio}\"")?;
+            out.write_str(",AUDIO=")?;
+            write_sanitized_quoted(out, audio, false)?;
         }
-        writeln!(out, "\n{}", variant.uri)?;
+        out.write_char('\n')?;
+        write_sanitized_line_str(out, &variant.uri)?;
+        out.write_char('\n')?;
     }
 
     Ok(())
@@ -130,7 +236,9 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
             out.write_str("#EXT-X-DISCONTINUITY\n")?;
         }
         if let Some(ref pdt) = seg.program_date_time {
-            writeln!(out, "#EXT-X-PROGRAM-DATE-TIME:{pdt}")?;
+            out.write_str("#EXT-X-PROGRAM-DATE-TIME:")?;
+            write_sanitized_line_str(out, pdt)?;
+            out.write_char('\n')?;
         }
         for part in &seg.parts {
             write_part(out, part)?;
@@ -140,9 +248,11 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
         }
         write!(out, "#EXTINF:{},", format_duration(seg.duration))?;
         if let Some(ref title) = seg.title {
-            out.write_str(title)?;
+            write_sanitized_line_str(out, title)?;
         }
-        writeln!(out, "\n{}", seg.uri)?;
+        out.write_char('\n')?;
+        write_sanitized_line_str(out, &seg.uri)?;
+        out.write_char('\n')?;
     }
 
     for part in &media.trailing_parts {
@@ -192,7 +302,8 @@ fn write_server_control<W: Write>(out: &mut W, sc: ServerControl) -> std::fmt::R
 }
 
 fn write_init_map<W: Write>(out: &mut W, map: &InitMap) -> std::fmt::Result {
-    write!(out, "#EXT-X-MAP:URI=\"{}\"", map.uri)?;
+    out.write_str("#EXT-X-MAP:URI=")?;
+    write_sanitized_quoted(out, &map.uri, true)?;
     if let Some(br) = map.byte_range {
         write!(out, ",BYTERANGE=\"{br}\"")?;
     }
@@ -202,10 +313,10 @@ fn write_init_map<W: Write>(out: &mut W, map: &InitMap) -> std::fmt::Result {
 fn write_part<W: Write>(out: &mut W, part: &PartialSegment) -> std::fmt::Result {
     write!(
         out,
-        "#EXT-X-PART:DURATION={},URI=\"{}\"",
+        "#EXT-X-PART:DURATION={},URI=",
         format_duration(part.duration),
-        part.uri
     )?;
+    write_sanitized_quoted(out, &part.uri, true)?;
     if part.independent {
         out.write_str(",INDEPENDENT=YES")?;
     }
@@ -221,10 +332,10 @@ fn write_part<W: Write>(out: &mut W, part: &PartialSegment) -> std::fmt::Result 
 fn write_preload_hint<W: Write>(out: &mut W, hint: &PreloadHint) -> std::fmt::Result {
     write!(
         out,
-        "#EXT-X-PRELOAD-HINT:TYPE={},URI=\"{}\"",
+        "#EXT-X-PRELOAD-HINT:TYPE={},URI=",
         hint.hint_type.as_str(),
-        hint.uri
     )?;
+    write_sanitized_quoted(out, &hint.uri, true)?;
     if let Some(start) = hint.byte_range_start {
         write!(out, ",BYTERANGE-START={start}")?;
     }
@@ -235,7 +346,8 @@ fn write_preload_hint<W: Write>(out: &mut W, hint: &PreloadHint) -> std::fmt::Re
 }
 
 fn write_rendition_report<W: Write>(out: &mut W, report: &RenditionReport) -> std::fmt::Result {
-    write!(out, "#EXT-X-RENDITION-REPORT:URI=\"{}\"", report.uri)?;
+    out.write_str("#EXT-X-RENDITION-REPORT:URI=")?;
+    write_sanitized_quoted(out, &report.uri, true)?;
     if let Some(msn) = report.last_msn {
         write!(out, ",LAST-MSN={msn}")?;
     }

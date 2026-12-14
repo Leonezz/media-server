@@ -116,22 +116,29 @@ impl WireInspect for DataEntryUrnBox {
                 version: full_header.version,
             });
         }
-        let raw = c.remaining_bytes(f.name);
-        let (name, location) = if raw.is_empty() {
+        let rem = c.remaining();
+        let (name, location) = if rem == 0 {
             (String::new(), String::new())
-        } else if let Some(nul) = raw.iter().position(|&b| b == 0) {
-            let n = String::from_utf8_lossy(&raw[..nul]).into_owned();
-            let l = decode_c_string(&raw[nul + 1..]);
-            (n, l)
         } else {
-            (String::from_utf8_lossy(&raw).into_owned(), String::new())
+            let mut peek_buf = vec![0u8; rem];
+            let peeked = c.peek_up_to(&mut peek_buf);
+            if let Some(nul) = peek_buf[..peeked].iter().position(|&b| b == 0) {
+                let name_bytes = c.bytes(f.name, nul + 1)?;
+                let n = decode_c_string(&name_bytes[..nul]);
+                c.annotate_field(f.name, || (SyntaxValue::Text(Cow::Owned(n.clone())), None));
+                let loc_bytes = c.remaining_bytes(f.location);
+                let l = decode_c_string(&loc_bytes);
+                c.annotate_field(f.location, || {
+                    (SyntaxValue::Text(Cow::Owned(l.clone())), None)
+                });
+                (n, l)
+            } else {
+                let name_bytes = c.remaining_bytes(f.name);
+                let n = String::from_utf8_lossy(&name_bytes).into_owned();
+                c.annotate_field(f.name, || (SyntaxValue::Text(Cow::Owned(n.clone())), None));
+                (n, String::new())
+            }
         };
-        c.annotate_field(f.name, || {
-            (SyntaxValue::Text(Cow::Owned(name.clone())), None)
-        });
-        c.annotate_field(f.location, || {
-            (SyntaxValue::Text(Cow::Owned(location.clone())), None)
-        });
         Ok(Self {
             full_header,
             name,
