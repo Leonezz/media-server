@@ -328,7 +328,7 @@ pub(crate) fn build_cmaf_init_segment(
     )
 }
 
-pub(crate) fn encode_styp_box() -> Mp4AdapterResult<Bytes> {
+pub fn encode_styp_box() -> Mp4AdapterResult<Bytes> {
     let styp = mp4_formats::boxes::SegmentTypeBox {
         major_brand: FourCC::MSDH,
         minor_version: 0,

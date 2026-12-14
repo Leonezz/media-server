@@ -25,13 +25,13 @@ use stream_center::{
     stream_source::PlayProtocol,
 };
 use stream_types::{PlaybackOptions, StreamIdentifier, TrackSelection};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::{bytes::Bytes, sync::CancellationToken};
 
 use super::{
     errors::{CmafPackagerError, CmafPackagerResult},
     obs::HlsSessionObs,
-    window::{CmafCursor, CmafWindow},
+    window::{CmafCursor, CmafWindow, DashWindowSnapshot},
 };
 
 #[derive(Debug, Clone)]
@@ -97,6 +97,7 @@ impl CmafPackagerManager {
     /// live publication returned by `StreamCenter::describe` if none exists (or if replaced).
     pub async fn get_or_start(
         &self,
+        protocol: PlayProtocol,
         stream: &StreamIdentifier,
         options: &PlaybackOptions,
         center: &StreamCenterHandle,
@@ -180,6 +181,7 @@ impl CmafPackagerManager {
 
         tokio::spawn(async move {
             run_packager_loop(
+                protocol,
                 key,
                 pub_key,
                 options_clone,
@@ -468,10 +470,122 @@ impl CmafPackagerHandle {
             .unwrap_or_else(|e| e.into_inner())
             .estimated_bandwidth_bps()
     }
+
+    pub fn dash_snapshot(&self) -> Option<DashWindowSnapshot> {
+        self.touch();
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .dash_snapshot(
+                self.config.segmenter.target_segment_duration_ns,
+                self.config.segmenter.part_target_duration_ns,
+            )
+    }
+
+    pub async fn open_dash_segment(
+        self: &Arc<Self>,
+        msn: u64,
+        grant: &Grant,
+    ) -> CmafPackagerResult<DashSegmentStream> {
+        self.touch();
+        self.wait_ready(grant).await?;
+
+        let styp = {
+            let win = self.window.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(bytes) = win.get_segment_bytes(msn) {
+                return Ok(DashSegmentStream::Complete(bytes));
+            }
+            let c = win.cursor;
+            if c.failed {
+                return Err(self.terminal_or_default());
+            }
+            if c.ended || msn != c.current_msn {
+                return Err(CmafPackagerError::NotFound);
+            }
+            win.styp_bytes.clone()
+        };
+
+        let (tx, rx) = mpsc::channel(16);
+        let handle = Arc::clone(self);
+        let grant = grant.clone();
+        let mut watch_rx = self.watch_tx.subscribe();
+
+        tokio::spawn(async move {
+            if !styp.is_empty() && tx.send(Ok(styp)).await.is_err() {
+                return;
+            }
+            let mut next_part_idx = 0u32;
+            let mut deadline = tokio::time::Instant::now() + handle.config.block_timeout;
+            let mut pending = Vec::new();
+
+            loop {
+                let cursor = {
+                    let win = handle.window.read().unwrap_or_else(|e| e.into_inner());
+                    while let Some(chunk) = win.get_part_raw_moof_mdat(msn, next_part_idx) {
+                        pending.push(chunk);
+                        next_part_idx += 1;
+                    }
+                    win.cursor
+                };
+
+                if !pending.is_empty() {
+                    handle.touch();
+                    deadline = tokio::time::Instant::now() + handle.config.block_timeout;
+                    for chunk in pending.drain(..) {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+
+                if cursor.failed {
+                    let _ = tx
+                        .send(Err(std::io::Error::other("CMAF packager failed")))
+                        .await;
+                    return;
+                }
+                if cursor.current_msn > msn || cursor.ended {
+                    return;
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = grant.expired() => {
+                        let _ = tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "playback grant expired",
+                        ))).await;
+                        return;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let _ = tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "DASH CTE segment timed out",
+                        ))).await;
+                        return;
+                    }
+                    changed = watch_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(DashSegmentStream::Chunked(rx))
+    }
+}
+
+pub enum DashSegmentStream {
+    Complete(Bytes),
+    Chunked(mpsc::Receiver<Result<Bytes, std::io::Error>>),
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_packager_loop(
+    protocol: PlayProtocol,
     key: PackagerKey,
     pub_key: PublicationKey,
     options: PlaybackOptions,
@@ -482,7 +596,7 @@ async fn run_packager_loop(
     stop: CancellationToken,
 ) {
     let stream_key = key.0.to_string();
-    let request = SubscribeRequest::same_publication(PlayProtocol::HLS, pub_key, options.clone());
+    let request = SubscribeRequest::same_publication(protocol, pub_key, options.clone());
     let mut subscription = match center.subscribe(request).await {
         Ok(sub) => sub,
         Err(StreamCenterError::StreamNotFound(_)) => {

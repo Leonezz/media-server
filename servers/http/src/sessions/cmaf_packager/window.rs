@@ -1,15 +1,37 @@
-//! In-memory sliding-window CMAF segment & LL-HLS partial-segment store.
+//! In-memory sliding-window CMAF segment, LL-HLS partial-segment, and LL-DASH snapshot store.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
+use dash_formats::types::SegmentTimelineEntry;
 use hls_formats::{
     MediaPlaylist,
     types::{
         InitMap, MediaSegment, PartInf, PartialSegment, PreloadHint, PreloadHintType, ServerControl,
     },
 };
-use mp4_adapter::cmaf::{CmafInitSegment, CmafPart, CmafPartMeta, CmafSegment};
+use mp4_adapter::{
+    cmaf::{CmafInitSegment, CmafPart, CmafPartMeta, CmafSegment},
+    mux::encode_styp_box,
+};
 use tokio_util::bytes::Bytes;
+
+#[derive(Debug, Clone)]
+pub struct DashWindowSnapshot {
+    pub init: CmafInitSegment,
+    pub bandwidth_bps: u64,
+    pub availability_start_unix_ms: i64,
+    pub start_number: u64,
+    pub timeline: Vec<SegmentTimelineEntry>,
+    pub has_active_cte_segment: bool,
+    pub ended: bool,
+    pub target_seg_ms: u64,
+    pub part_target_ms: u64,
+    pub window_duration_ms: u64,
+    pub total_duration_ms: u64,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CmafCursor {
@@ -25,6 +47,8 @@ pub struct CmafCursor {
 pub struct CmafWindow {
     window_segments: usize,
     part_window_segments: u64,
+    pub styp_bytes: Bytes,
+    pub availability_start_unix_ms: i64,
     pub init: Option<CmafInitSegment>,
     pub segments: VecDeque<CmafSegment>,
     pub part_cache: BTreeMap<(u64, u32), CmafPart>,
@@ -37,6 +61,8 @@ impl CmafWindow {
         Self {
             window_segments: window_segments.max(2),
             part_window_segments: 3,
+            styp_bytes: encode_styp_box().unwrap_or_default(),
+            availability_start_unix_ms: now_unix_ms(),
             init: None,
             segments: VecDeque::new(),
             part_cache: BTreeMap::new(),
@@ -46,6 +72,9 @@ impl CmafWindow {
     }
 
     pub fn set_init(&mut self, init: CmafInitSegment) {
+        if self.segments.is_empty() && self.current_parts.is_empty() {
+            self.availability_start_unix_ms = now_unix_ms();
+        }
         self.init = Some(init);
         self.cursor.init_ready = true;
     }
@@ -116,6 +145,77 @@ impl CmafWindow {
         self.part_cache
             .get(&(msn, part_index))
             .map(|p| p.bytes.clone())
+    }
+
+    pub fn get_part_raw_moof_mdat(&self, msn: u64, part_index: u32) -> Option<Bytes> {
+        self.part_cache
+            .get(&(msn, part_index))
+            .map(|p| p.raw_moof_mdat.clone())
+    }
+
+    pub fn dash_snapshot(
+        &self,
+        configured_target_seg_ns: u64,
+        configured_part_target_ns: u64,
+    ) -> Option<DashWindowSnapshot> {
+        let init = self.init.clone()?;
+        let has_active_cte_segment = !self.cursor.ended && !self.current_parts.is_empty();
+        if self.segments.is_empty() && !has_active_cte_segment {
+            return None;
+        }
+
+        let start_number = self
+            .segments
+            .front()
+            .map_or(self.cursor.current_msn, |s| s.msn);
+        let target_seg_ms = (configured_target_seg_ns / 1_000_000).max(1);
+        let part_target_ms = (configured_part_target_ns / 1_000_000).max(1);
+
+        let mut timeline = Vec::with_capacity(self.segments.len() + 1);
+        let mut window_duration_ms = 0u64;
+        let mut total_duration_ms = 0u64;
+
+        for seg in &self.segments {
+            let t_ms = seg.start_ns / 1_000_000;
+            let d_ms = (seg.duration_ns / 1_000_000).max(1);
+            window_duration_ms = window_duration_ms.saturating_add(d_ms);
+            total_duration_ms = (seg.start_ns.saturating_add(seg.duration_ns)) / 1_000_000;
+            timeline.push(SegmentTimelineEntry {
+                t: Some(t_ms),
+                d: d_ms,
+                r: None,
+            });
+        }
+
+        if has_active_cte_segment {
+            let active_parts_ms: u64 = self
+                .current_parts
+                .iter()
+                .map(|p| p.duration_ns)
+                .sum::<u64>()
+                / 1_000_000;
+            let d_ms = target_seg_ms.max(active_parts_ms).max(1);
+            timeline.push(SegmentTimelineEntry {
+                t: Some(total_duration_ms),
+                d: d_ms,
+                r: None,
+            });
+            window_duration_ms = window_duration_ms.saturating_add(d_ms);
+        }
+
+        Some(DashWindowSnapshot {
+            init,
+            bandwidth_bps: self.estimated_bandwidth_bps(),
+            availability_start_unix_ms: self.availability_start_unix_ms,
+            start_number,
+            timeline,
+            has_active_cte_segment,
+            ended: self.cursor.ended,
+            target_seg_ms,
+            part_target_ms,
+            window_duration_ms: window_duration_ms.max(target_seg_ms),
+            total_duration_ms: total_duration_ms.max(target_seg_ms),
+        })
     }
 
     pub fn render_hls_media_playlist(
@@ -247,4 +347,10 @@ impl CmafWindow {
             end_list: self.cursor.ended,
         }
     }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }

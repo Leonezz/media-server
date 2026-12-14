@@ -50,6 +50,7 @@ pub enum PlayProtocol {
     HTTPFLV,
     HTTPFMP4,
     HLS,
+    DASH,
     RTSP,
     WebRTC,
     MoQ,

@@ -1,4 +1,5 @@
 pub mod cmaf;
+pub mod dash;
 pub mod hello;
 pub mod hls;
 pub mod httpflv;

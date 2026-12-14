@@ -98,6 +98,8 @@ async fn limit_request(
             | "/fmp4/v1/{app}/{stream}"
             | "/hls/v1/{app}/{stream}/{file}"
             | "/hls/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/dash/v1/{app}/{stream}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
             | "/rest/v1/events/stream",
         ) => capacity.streams,
         _ => capacity.queries,
@@ -289,6 +291,14 @@ impl HttpServer {
             .route(
                 "/hls/v1/{app}/{stream}/layers/{layer}/{file}",
                 get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/dash/v1/{app}/{stream}/{file}",
+                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/dash/v1/{app}/{stream}/layers/{layer}/{file}",
+                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
             );
         let router = if context.signaling.is_some() {
             router
@@ -398,7 +408,8 @@ async fn media_response(
     let fmp4 = route.starts_with("/fmp4/");
     let cmaf = route.starts_with("/cmaf/");
     let hls = route.starts_with("/hls/");
-    let media = flv || fmp4 || cmaf || hls || route.starts_with("/webrtc/");
+    let dash = route.starts_with("/dash/");
+    let media = flv || fmp4 || cmaf || hls || dash || route.starts_with("/webrtc/");
     if !media && !route.starts_with("/debug/") {
         let mut response = next.run(req).await;
         routes::observability::apply_obs_cors(response.headers_mut());
@@ -423,7 +434,7 @@ async fn media_response(
             HttpFmp4SessionObs::on_request_status(resp.status());
         } else if cmaf {
             CmafIngestSessionObs::on_request_status(resp.status());
-        } else if hls {
+        } else if hls || dash {
             HlsSessionObs::on_request_status(resp.status());
         }
     }
@@ -437,7 +448,7 @@ async fn media_response(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             HeaderValue::from_static(if flv || fmp4 {
                 "GET, OPTIONS"
-            } else if hls {
+            } else if hls || dash {
                 "GET, HEAD, OPTIONS"
             } else if cmaf {
                 "POST, PUT, OPTIONS"

@@ -388,6 +388,7 @@ async fn authorize_request<T: Intent>(
                 | AuthProtocol::HttpFlv
                 | AuthProtocol::HttpFmp4
                 | AuthProtocol::Hls
+                | AuthProtocol::Dash
                 | AuthProtocol::Rtsp
                 | AuthProtocol::Rtmp
                 | AuthProtocol::Moq

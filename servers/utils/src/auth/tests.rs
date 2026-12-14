@@ -405,6 +405,18 @@ async fn public_playback_allows_http_fmp4_play_and_denies_cmaf_ingest_publish() 
     .await;
     assert!(hls_play_ok.is_ok());
 
+    let dash_play_ok = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::Dash, None, None),
+        PlayIntent {
+            stream: stream.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await;
+    assert!(dash_play_ok.is_ok());
+
     let publish_denied = authorize(
         &allow_public,
         RequestMeta::new(AuthProtocol::CmafIngest, None, None),

@@ -1847,6 +1847,12 @@ fn cmaf_segmenter_parts_and_segments_demux_roundtrip() {
         segments.iter().map(|s| s.msn).collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
+    assert_eq!(segments[0].start_ns, 0);
+    assert!(
+        segments
+            .windows(2)
+            .all(|w| w[1].start_ns == w[0].start_ns + w[0].duration_ns)
+    );
 
     // 1. Demux init + all low-latency parts
     let mut parts_demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());

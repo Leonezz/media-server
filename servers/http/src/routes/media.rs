@@ -39,6 +39,18 @@ pub(crate) struct Hls {
     pub asset: HlsAsset,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DashAsset {
+    Manifest,
+    InitSegment,
+    MediaSegment(u64),
+}
+
+pub(crate) struct Dash {
+    pub request: AuthorizedRequest<PlayIntent>,
+    pub asset: DashAsset,
+}
+
 pub(crate) struct Whip(pub AuthorizedRequest<PublishIntent>);
 pub(crate) struct Whep(pub AuthorizedRequest<PlayIntent>);
 pub(crate) struct Resource(pub AuthorizedRequest<ResourceIntent>);
@@ -147,19 +159,64 @@ impl FromRequestParts<HttpServerContext> for CmafIngest {
     }
 }
 
+fn parse_layered_asset_path(
+    path: &str,
+    prefix: &str,
+) -> Result<(StreamIdentifier, Option<LayerId>, String), ParamError> {
+    let tail = path.strip_prefix(prefix).ok_or(ParamError::Target)?;
+    let segs: Vec<&str> = tail.split('/').collect();
+    let (raw_app, raw_stream, path_layer, raw_file) = match segs.as_slice() {
+        [app, stream, file] => (*app, *stream, None, *file),
+        [app, stream, "layers", layer, file] => (
+            *app,
+            *stream,
+            Some(LayerId::new(decode_segment(layer)?).map_err(|_| ParamError::Invalid("layer"))?),
+            *file,
+        ),
+        _ => return Err(ParamError::Target),
+    };
+
+    let app = decode_segment(raw_app)?;
+    let stream_name = decode_segment(raw_stream)?;
+    let file = decode_segment(raw_file)?;
+    let stream = StreamIdentifier::new(app, stream_name).map_err(|_| ParamError::Target)?;
+    Ok((stream, path_layer, file))
+}
+
+fn apply_path_layer(
+    options: PlaybackOptions,
+    path_layer: Option<LayerId>,
+) -> Result<PlaybackOptions, ParamError> {
+    let Some(layer_id) = path_layer else {
+        return Ok(options);
+    };
+    if options.preferred_layer().is_some() {
+        return Err(ParamError::Duplicate("layer"));
+    }
+    PlaybackOptions::new(
+        options.tracks(),
+        options.replay(),
+        LayerSelection::Fixed(layer_id),
+    )
+    .map_err(|_| ParamError::Invalid("layer"))
+}
+
+fn parse_seg_m4s(other: &str) -> Option<u64> {
+    let num = other.strip_prefix("seg_")?.strip_suffix(".m4s")?;
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+        num.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
 fn parse_hls_asset(file: &str, has_layer_prefix: bool) -> Result<HlsAsset, ParamError> {
     match file {
         "master.m3u8" if !has_layer_prefix => Ok(HlsAsset::MasterPlaylist),
         "index.m3u8" => Ok(HlsAsset::MediaPlaylist),
         "init.mp4" => Ok(HlsAsset::InitSegment),
         other => {
-            if let Some(num) = other
-                .strip_prefix("seg_")
-                .and_then(|s| s.strip_suffix(".m4s"))
-                && !num.is_empty()
-                && num.bytes().all(|b| b.is_ascii_digit())
-            {
-                let msn = num.parse::<u64>().map_err(|_| ParamError::Target)?;
+            if let Some(msn) = parse_seg_m4s(other) {
                 return Ok(HlsAsset::MediaSegment(msn));
             }
             if let Some(rest) = other
@@ -180,53 +237,30 @@ fn parse_hls_asset(file: &str, has_layer_prefix: bool) -> Result<HlsAsset, Param
     }
 }
 
+fn parse_dash_asset(file: &str, has_layer_prefix: bool) -> Result<DashAsset, ParamError> {
+    match file {
+        "manifest.mpd" if !has_layer_prefix => Ok(DashAsset::Manifest),
+        "init.mp4" => Ok(DashAsset::InitSegment),
+        other => parse_seg_m4s(other)
+            .map(DashAsset::MediaSegment)
+            .ok_or(ParamError::Target),
+    }
+}
+
 impl FromRequestParts<HttpServerContext> for Hls {
     type Rejection = HttpServerError;
     async fn from_request_parts(
         parts: &mut Parts,
         ctx: &HttpServerContext,
     ) -> HttpServerResult<Self> {
-        let tail = parts
-            .uri
-            .path()
-            .strip_prefix("/hls/v1/")
-            .ok_or(ParamError::Target)?;
-        let segs: Vec<&str> = tail.split('/').collect();
-        let (raw_app, raw_stream, path_layer, raw_file) = match segs.as_slice() {
-            [app, stream, file] => (*app, *stream, None, *file),
-            [app, stream, "layers", layer, file] => (
-                *app,
-                *stream,
-                Some(
-                    LayerId::new(decode_segment(layer)?)
-                        .map_err(|_| ParamError::Invalid("layer"))?,
-                ),
-                *file,
-            ),
-            _ => return Err(ParamError::Target.into()),
-        };
-
-        let app = decode_segment(raw_app)?;
-        let stream_name = decode_segment(raw_stream)?;
-        let file = decode_segment(raw_file)?;
-        let stream = StreamIdentifier::new(app, stream_name).map_err(|_| ParamError::Target)?;
+        let (stream, path_layer, file) = parse_layered_asset_path(parts.uri.path(), "/hls/v1/")?;
         let asset = parse_hls_asset(&file, path_layer.is_some())?;
 
-        let (mut options, query) = parse_hls(parts.uri.query())?;
+        let (options, query) = parse_hls(parts.uri.query())?;
         if asset != HlsAsset::MediaPlaylist && query.has_ll_params() {
             return Err(ParamError::Unexpected.into());
         }
-        if let Some(layer_id) = path_layer {
-            if options.preferred_layer().is_some() {
-                return Err(ParamError::Duplicate("layer").into());
-            }
-            options = PlaybackOptions::new(
-                options.tracks(),
-                options.replay(),
-                LayerSelection::Fixed(layer_id),
-            )
-            .map_err(|_| ParamError::Invalid("layer"))?;
-        }
+        let options = apply_path_layer(options, path_layer)?;
 
         let request = admit(
             parts,
@@ -240,6 +274,27 @@ impl FromRequestParts<HttpServerContext> for Hls {
             query,
             asset,
         })
+    }
+}
+
+impl FromRequestParts<HttpServerContext> for Dash {
+    type Rejection = HttpServerError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        ctx: &HttpServerContext,
+    ) -> HttpServerResult<Self> {
+        let (stream, path_layer, file) = parse_layered_asset_path(parts.uri.path(), "/dash/v1/")?;
+        let asset = parse_dash_asset(&file, path_layer.is_some())?;
+        let options = apply_path_layer(parse_playback(parts.uri.query())?, path_layer)?;
+
+        let request = admit(
+            parts,
+            ctx,
+            AuthProtocol::Dash,
+            PlayIntent { stream, options },
+        )
+        .await?;
+        Ok(Self { request, asset })
     }
 }
 

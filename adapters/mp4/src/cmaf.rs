@@ -99,6 +99,7 @@ pub struct CmafPartMeta {
 #[derive(Debug, Clone)]
 pub struct CmafSegment {
     pub msn: u64,
+    pub start_ns: u64,
     pub duration_ns: u64,
     pub independent: bool,
     pub parts: Vec<CmafPartMeta>,
@@ -141,6 +142,7 @@ pub struct CmafSegmenter {
     seg_part_metas: Vec<CmafPartMeta>,
     seg_raw_chunks: Vec<Bytes>,
     seg_duration_ns: u64,
+    cumulative_duration_ns: u64,
 
     stats: Mp4MuxStats,
 }
@@ -174,6 +176,7 @@ impl CmafSegmenter {
             seg_part_metas: Vec::new(),
             seg_raw_chunks: Vec::new(),
             seg_duration_ns: 0,
+            cumulative_duration_ns: 0,
             stats: Mp4MuxStats::default(),
         })
     }
@@ -398,6 +401,8 @@ impl CmafSegmenter {
         let msn = self.current_msn;
         let parts = std::mem::take(&mut self.seg_part_metas);
         let duration_ns = std::mem::take(&mut self.seg_duration_ns);
+        let start_ns = self.cumulative_duration_ns;
+        self.cumulative_duration_ns = self.cumulative_duration_ns.saturating_add(duration_ns);
         let independent = std::mem::take(&mut self.seg_independent);
 
         self.current_msn += 1;
@@ -407,6 +412,7 @@ impl CmafSegmenter {
 
         events.push(CmafEvent::Segment(CmafSegment {
             msn,
+            start_ns,
             duration_ns,
             independent,
             parts,

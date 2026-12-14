@@ -1337,3 +1337,490 @@ async fn hls_simulcast_master_routes_layer_variants() {
     packager.shutdown();
     center_task.abort();
 }
+
+#[tokio::test]
+async fn dash_validation_auth_and_missing_stream() {
+    let public_auth = AdmissionService::public_playback(vec![PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "pubdash".into()).unwrap(),
+        options: Default::default(),
+    }])
+    .unwrap();
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle,
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: public_auth,
+        client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
+    });
+
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/dash/v1/live/pubdash/manifest.mpd",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/dash/v1/live/other/manifest.mpd",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for bad in [
+        "/dash/v1/live/pubdash/layers/h/manifest.mpd",
+        "/dash/v1/live/pubdash/layers/h/init.mp4?layer=l",
+        "/dash/v1/live/pubdash/unknown.bin",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(request(Method::GET, bad, Body::empty()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    };
+    use dash_formats::types::MpdType;
+    use mp4_adapter::cmaf::CmafSegmenterConfig;
+    use stream_center::gop::MediaFrame;
+
+    use crate::sessions::cmaf_packager::{CmafPackagerConfig, CmafPackagerManager};
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let hub = ObservabilityHub::with_defaults();
+
+    let packager = CmafPackagerManager::new(CmafPackagerConfig {
+        segmenter: CmafSegmenterConfig {
+            min_segment_duration_ns: 400_000_000,
+            target_segment_duration_ns: 1_000_000_000,
+            part_target_duration_ns: 150_000_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: hub.clone(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+    });
+
+    let sid = StreamIdentifier::new("live".into(), "dash_rt".into()).unwrap();
+    let mut pub_handle = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    pub_handle.ignore_control();
+
+    let vcfg = VideoConfig::from(Vp8VideoConfig {
+        width: Some(320),
+        height: Some(180),
+        ..Vp8VideoConfig::default()
+    });
+    let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+    let afmt = acfg.audio_format().unwrap();
+    pub_handle
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    pub_handle
+        .send(MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(acfg),
+        })
+        .await
+        .unwrap();
+
+    async fn send_pair(pub_handle: &mut stream_center::events::Publication, ts_ns: u64, key: bool) {
+        let vf = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[
+                    0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                ]),
+            },
+        };
+        let af = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ts_ns,
+            ),
+            payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+        };
+        pub_handle.send(vf).await.unwrap();
+        pub_handle.send(af).await.unwrap();
+    }
+
+    // Initial 200ms emits first CMAF part in active segment 0 without completing segment 0 yet.
+    send_pair(&mut pub_handle, 0, true).await;
+    send_pair(&mut pub_handle, 200_000_000, false).await;
+
+    let mpd_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/dash_rt/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(mpd_resp.status(), StatusCode::OK);
+    let mpd_xml = String::from_utf8(
+        to_bytes(mpd_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let mpd = dash_formats::parse_mpd(&mpd_xml).unwrap();
+    assert_eq!(mpd.mpd_type, MpdType::Dynamic);
+    assert!(!mpd.service_descriptions.is_empty());
+    assert!(mpd.service_descriptions[0].latency.is_some());
+    assert!(!mpd.utc_timings.is_empty());
+    let tpl = mpd.periods[0].adaptation_sets[0].representations[0]
+        .segment_template
+        .as_ref()
+        .unwrap();
+    assert_eq!(tpl.availability_time_complete, Some(false));
+    assert_eq!(tpl.start_number, 0);
+    assert_eq!(tpl.timeline.len(), 1);
+
+    // Concurrent HLS fetch shares the exact same CmafPackagerManager session node.
+    let hls_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/dash_rt/index.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hls_resp.status(), StatusCode::OK);
+
+    // Start LL-DASH chunked transfer request on active seg_0.m4s BEFORE segment 0 closes.
+    let cte_task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(request(
+                    Method::GET,
+                    "/dash/v1/live/dash_rt/seg_0.m4s",
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()
+        }
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // Keyframe at 500ms closes segment 0 (completing the CTE stream), and 700ms starts segment 1.
+    send_pair(&mut pub_handle, 500_000_000, true).await;
+    send_pair(&mut pub_handle, 700_000_000, false).await;
+
+    let cte_seg0 = tokio::time::timeout(std::time::Duration::from_secs(3), cte_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!cte_seg0.is_empty());
+
+    let init_bytes = to_bytes(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/dash/v1/live/dash_rt/init.mp4",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+            .into_body(),
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let completed_seg0 = to_bytes(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/dash/v1/live/dash_rt/seg_0.m4s",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+            .into_body(),
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cte_seg0, completed_seg0);
+
+    let mut demux = mp4_adapter::live::Fmp4StreamDemuxEngine::new(
+        mp4_adapter::live::Fmp4StreamDemuxConfig::default(),
+    );
+    let mut out_frames = Vec::new();
+    demux.push_bytes(&init_bytes, &mut out_frames).unwrap();
+    demux.push_bytes(&cte_seg0, &mut out_frames).unwrap();
+    demux.finish_eof().unwrap();
+    assert!(
+        out_frames
+            .iter()
+            .any(|f| matches!(f, MediaFrame::Video { .. }))
+    );
+    assert!(
+        out_frames
+            .iter()
+            .any(|f| matches!(f, MediaFrame::Audio { .. }))
+    );
+
+    // Close publisher -> manifest transitions to Static VOD-like MPD with total duration.
+    pub_handle.close().await.unwrap();
+    let static_mpd = {
+        let mut parsed = None;
+        for _ in 0..30 {
+            let resp = app
+                .clone()
+                .oneshot(request(
+                    Method::GET,
+                    "/dash/v1/live/dash_rt/manifest.mpd",
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            let xml = String::from_utf8(
+                to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            let candidate = dash_formats::parse_mpd(&xml).unwrap();
+            if candidate.mpd_type == MpdType::Static {
+                parsed = Some(candidate);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        parsed.expect("expected Static MPD after publisher close")
+    };
+    assert!(static_mpd.media_presentation_duration.is_some());
+
+    // Ensure only one shared CMAF packager node was created across DASH + HLS.
+    let hls_nodes = hub
+        .list_nodes(None, true)
+        .into_iter()
+        .filter(|n| n.meta.kind == "hls_session")
+        .count();
+    assert_eq!(hls_nodes, 1);
+
+    packager.shutdown();
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn dash_simulcast_manifest_routes_layer_representations() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    };
+    use stream_center::{events::StreamTrackIds, gop::MediaFrame};
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = crate::sessions::cmaf_packager::CmafPackagerManager::default();
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+    });
+
+    let sid = StreamIdentifier::new("live".into(), "dash_sim".into()).unwrap();
+    let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid);
+    req.track_ids = StreamTrackIds {
+        simulcast_rids: vec!["h".to_owned(), "l".to_owned()],
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        announced_audio_codec: Some(AudioCodecCommon::AAC),
+        ..Default::default()
+    };
+    let mut pub_handle = handle.publish(req).await.unwrap();
+    pub_handle.ignore_control();
+
+    let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+    let afmt = acfg.audio_format().unwrap();
+    pub_handle
+        .send(MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(acfg),
+        })
+        .await
+        .unwrap();
+    for (rid, w, h) in [("h", 1280u32, 720u32), ("l", 640u32, 360u32)] {
+        let vcfg = VideoConfig::from(Vp8VideoConfig {
+            width: Some(w),
+            height: Some(h),
+            ..Vp8VideoConfig::default()
+        });
+        pub_handle
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(vcfg),
+                layer_id: Some(rid.to_owned()),
+            })
+            .await
+            .unwrap();
+    }
+    for (ts, is_key) in [
+        (0u64, true),
+        (150_000_000u64, false),
+        (300_000_000u64, false),
+        (360_000_000u64, false),
+    ] {
+        for rid in ["h", "l"] {
+            let mut info = VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if is_key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts),
+            );
+            info.layer_id = Some(rid.to_owned());
+            pub_handle
+                .send(MediaFrame::Video {
+                    frame_info: info,
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: Bytes::from_static(&[
+                            0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                        ]),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        pub_handle
+            .send(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ts,
+                ),
+                payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/dash_sim/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let xml = String::from_utf8(
+        to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let mpd = dash_formats::parse_mpd(&xml).unwrap();
+    let reps = &mpd.periods[0].adaptation_sets[0].representations;
+    assert_eq!(reps.len(), 2);
+    assert_eq!(reps[0].id, "h");
+    assert_eq!(reps[0].base_url.as_deref(), Some("layers/h/"));
+    assert_eq!(reps[1].id, "l");
+    assert_eq!(reps[1].base_url.as_deref(), Some("layers/l/"));
+
+    for rep in reps {
+        let base = rep.base_url.as_deref().unwrap();
+        let init_resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/dash/v1/live/dash_sim/{base}init.mp4"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+    }
+
+    pub_handle.close().await.unwrap();
+    packager.shutdown();
+    center_task.abort();
+}

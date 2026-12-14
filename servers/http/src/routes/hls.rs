@@ -9,6 +9,7 @@ use hls_formats::{
     MasterPlaylist,
     types::{Resolution, VariantStream},
 };
+use stream_center::stream_source::PlayProtocol;
 use stream_types::{LayerId, LayerSelection, PlaybackOptions};
 
 use crate::{
@@ -43,6 +44,7 @@ pub(crate) async fn serve(
                 let handle = ctx
                     .cmaf_packager
                     .get_or_start(
+                        PlayProtocol::HLS,
                         &intent.stream,
                         &intent.options,
                         &ctx.stream_center,
@@ -80,6 +82,7 @@ pub(crate) async fn serve(
                     if let Ok(handle) = ctx
                         .cmaf_packager
                         .get_or_start(
+                            PlayProtocol::HLS,
                             &intent.stream,
                             &layer_opts,
                             &ctx.stream_center,
@@ -127,6 +130,7 @@ pub(crate) async fn serve(
             let handle = ctx
                 .cmaf_packager
                 .get_or_start(
+                    PlayProtocol::HLS,
                     &intent.stream,
                     &intent.options,
                     &ctx.stream_center,
@@ -150,6 +154,7 @@ pub(crate) async fn serve(
             let handle = ctx
                 .cmaf_packager
                 .get_or_start(
+                    PlayProtocol::HLS,
                     &intent.stream,
                     &intent.options,
                     &ctx.stream_center,
@@ -170,6 +175,7 @@ pub(crate) async fn serve(
             let handle = ctx
                 .cmaf_packager
                 .get_or_start(
+                    PlayProtocol::HLS,
                     &intent.stream,
                     &intent.options,
                     &ctx.stream_center,
@@ -191,6 +197,7 @@ pub(crate) async fn serve(
             let handle = ctx
                 .cmaf_packager
                 .get_or_start(
+                    PlayProtocol::HLS,
                     &intent.stream,
                     &intent.options,
                     &ctx.stream_center,
