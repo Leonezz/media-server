@@ -884,6 +884,12 @@ fn egress_endpoint(
             WhepModeChoice::ClientOffer,
             AudioCodecExpect::Opus,
         ),
+        MatrixEgress::Dash => (
+            ProtocolKind::Dash,
+            format!("{http_base}/dash/v1/live/{stream}/manifest.mpd"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
         MatrixEgress::Rtmp => (
             ProtocolKind::Rtmp,
             format!("rtmp://{host}:{rtmp_port}/live/{stream}"),

@@ -30,6 +30,7 @@ pub enum ProtocolKind {
     HttpFlv,
     Httpfmp4,
     Hls,
+    Dash,
     Cmaf,
     Whip,
     Whep,
@@ -45,6 +46,7 @@ impl From<ProtocolChoice> for ProtocolKind {
             ProtocolChoice::Httpflv => Self::HttpFlv,
             ProtocolChoice::Httpfmp4 => Self::Httpfmp4,
             ProtocolChoice::Hls => Self::Hls,
+            ProtocolChoice::Dash => Self::Dash,
             ProtocolChoice::Cmaf => Self::Cmaf,
             ProtocolChoice::Whip => Self::Whip,
             ProtocolChoice::Whep => Self::Whep,
@@ -86,6 +88,9 @@ pub fn detect_protocol(
             if path.contains("/hls/") || path.ends_with(".m3u8") {
                 return Ok(ProtocolKind::Hls);
             }
+            if path.contains("/dash/") || path.ends_with(".mpd") {
+                return Ok(ProtocolKind::Dash);
+            }
             if path.contains("/fmp4/") {
                 return Ok(ProtocolKind::Httpfmp4);
             }
@@ -109,7 +114,7 @@ pub fn detect_protocol(
                     "cannot infer push protocol from '{raw_url}'; pass --protocol whip, --protocol cmaf, or --protocol moq-wt"
                 ))),
                 Direction::Pull => Err(ClientError::InvalidArgument(format!(
-                    "cannot infer pull protocol from '{raw_url}'; pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol whep, or --protocol moq-wt"
+                    "cannot infer pull protocol from '{raw_url}'; pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol dash, --protocol whep, or --protocol moq-wt"
                 ))),
             }
         }
@@ -403,6 +408,15 @@ mod tests {
             )
             .unwrap(),
             ProtocolKind::Hls
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Dash
         );
         assert_eq!(
             detect_protocol(

@@ -25,6 +25,9 @@ pub enum ClientError {
     #[error("hls client error: {0}")]
     Hls(#[from] hls_client::errors::HlsClientError),
 
+    #[error("dash client error: {0}")]
+    Dash(#[from] dash_client::errors::DashClientError),
+
     #[error("rtmp client error: {0}")]
     Rtmp(#[from] rtmp_client::errors::RtmpClientError),
 
