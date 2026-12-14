@@ -26,6 +26,7 @@ config = { workspace = true }
 observability = { workspace = true, features = ["otlp-config"] }
 rtmp-server = { workspace = true }
 http-server = { workspace = true }
+mp4-adapter = { workspace = true }
 moq-server = { workspace = true }
 rtsp-server = { workspace = true }
 webrtc-server = { workspace = true }

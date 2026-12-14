@@ -326,6 +326,8 @@ impl Application {
         }
         if let Some(server) = http_server {
             let mut server = server
+                .with_cmaf_packager_config(config.cmaf_packager)
+                .with_httpfmp4_config(config.httpfmp4_config)
                 .with_protocols_watch(endpoints)
                 .with_observability(obs_hub);
             if let Some(handle) = hashes {

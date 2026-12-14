@@ -8,7 +8,10 @@ use std::{
 };
 
 use futures::Stream;
-use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode};
+use mp4_adapter::{
+    live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode},
+    track::{supports_audio_codec, supports_video_codec},
+};
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
 use stream_center::{
     events::{SubscribeRequest, Subscription},
@@ -18,6 +21,11 @@ use stream_center::{
 };
 use stream_types::EndpointInfo;
 use tokio_util::bytes::Bytes;
+
+use crate::sessions::lookahead::{
+    DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES, LookaheadError,
+    resolve_codecs_lookahead,
+};
 
 use super::{
     errors::{HttpFmp4SessionError, HttpFmp4SessionResult},
@@ -87,37 +95,35 @@ impl HttpFmp4Session {
         let mut audio = subscription.snapshot().audio.codec();
         let mut video = subscription.snapshot().video.codec();
 
-        if has_video && let Err(error) = subscription.request_keyframe() {
+        if has_video
+            && video.is_none_or(supports_video_codec)
+            && let Err(error) = subscription.request_keyframe()
+        {
             tracing::debug!(%error, "HTTP-fMP4 keyframe request was not delivered");
         }
 
         // Resolve initial codec presence before emitting immutable moov/mvex init segment.
-        let mut pending = VecDeque::new();
-        let mut pending_bytes = 0usize;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-        while pending.len() < 32
-            && ((has_audio && audio.is_none()) || (has_video && video.is_none()))
-        {
-            let Ok(next) = tokio::time::timeout_at(deadline, subscription.recv()).await else {
-                break;
-            };
-            let Some(frame) = next? else { break };
-            match &frame {
-                MediaFrame::AudioConfig { config, .. } => audio = Some(config.as_ref().into()),
-                MediaFrame::Audio { frame_info, .. } => audio = Some(frame_info.codec_id),
-                MediaFrame::VideoConfig { config, .. } => video = Some(config.as_ref().into()),
-                MediaFrame::Video { frame_info, .. } => video = Some(frame_info.codec_id),
-                MediaFrame::Metadata { .. } => {}
+        let pending = resolve_codecs_lookahead(
+            &mut subscription,
+            has_audio,
+            has_video,
+            &mut audio,
+            &mut video,
+            Duration::from_millis(200),
+            DEFAULT_LOOKAHEAD_MAX_FRAMES,
+            DEFAULT_LOOKAHEAD_MAX_BYTES,
+            None,
+        )
+        .await
+        .map_err(|err| match err {
+            LookaheadError::StreamCenter(e) => HttpFmp4SessionError::from(e),
+            LookaheadError::RequestTooLarge | LookaheadError::Cancelled => {
+                stream_center::errors::StreamCenterError::RequestTooLarge.into()
             }
-            pending_bytes += frame.retained_bytes();
-            if pending_bytes > 8 * 1024 * 1024 {
-                return Err(stream_center::errors::StreamCenterError::RequestTooLarge.into());
-            }
-            pending.push_back(frame);
-        }
+        })?;
 
-        has_audio &= audio.is_some();
-        has_video &= video.is_some();
+        has_audio &= audio.is_some_and(supports_audio_codec);
+        has_video &= video.is_some_and(supports_video_codec);
         options
             .negotiate(has_audio, has_video)
             .map_err(|_| HttpFmp4SessionError::NoCompatibleTracks)?;
@@ -140,7 +146,7 @@ impl HttpFmp4Session {
             stream_key,
             obs: self.obs,
             last_ingested_at: None,
-            last_was_video: false,
+            pending_has_video: false,
         })
     }
 }
@@ -153,7 +159,7 @@ pub struct HttpFmp4BodyStream {
     stream_key: String,
     obs: HttpFmp4SessionObs,
     last_ingested_at: Option<Instant>,
-    last_was_video: bool,
+    pending_has_video: bool,
 }
 
 impl HttpFmp4BodyStream {
@@ -180,11 +186,12 @@ impl Stream for HttpFmp4BodyStream {
                 this.flush_due = None;
                 match this.engine.flush() {
                     Ok(Some(chunk)) => {
+                        let has_video = std::mem::take(&mut this.pending_has_video);
                         this.obs.on_chunk_flushed(
                             chunk.len() as u64,
                             this.engine.init_emitted(),
                             this.last_ingested_at,
-                            this.last_was_video,
+                            has_video,
                         );
                         return Poll::Ready(Some(Ok(chunk)));
                     }
@@ -207,16 +214,17 @@ impl Stream for HttpFmp4BodyStream {
                     let ingested_at = frame.ingested_at();
                     let is_coded_video = frame.is_video() && !frame.is_sequence_header();
                     this.last_ingested_at = ingested_at;
-                    this.last_was_video = is_coded_video;
+                    this.pending_has_video |= is_coded_video;
 
                     match this.engine.push_frame(&frame) {
                         Ok(Some(chunk)) => {
                             this.flush_due = None;
+                            let has_video = std::mem::take(&mut this.pending_has_video);
                             this.obs.on_chunk_flushed(
                                 chunk.len() as u64,
                                 this.engine.init_emitted(),
                                 ingested_at,
-                                is_coded_video,
+                                has_video,
                             );
                             return Poll::Ready(Some(Ok(chunk)));
                         }
@@ -251,11 +259,12 @@ impl Stream for HttpFmp4BodyStream {
                         }
                     };
                     if let Some(chunk) = trailing {
+                        let has_video = std::mem::take(&mut this.pending_has_video);
                         this.obs.on_chunk_flushed(
                             chunk.len() as u64,
                             this.engine.init_emitted(),
                             this.last_ingested_at,
-                            this.last_was_video,
+                            has_video,
                         );
                         this.teardown("stream_closed");
                         return Poll::Ready(Some(Ok(chunk)));

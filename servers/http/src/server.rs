@@ -18,9 +18,9 @@ use crate::{
     routes,
     sessions::{
         cmaf::obs::CmafIngestSessionObs,
-        cmaf_packager::{CmafPackagerManager, obs::HlsSessionObs},
+        cmaf_packager::{CmafPackagerConfig, CmafPackagerManager, obs::CmafPackagerObs},
         httpflv::obs::HttpFlvSessionObs,
-        httpfmp4::obs::HttpFmp4SessionObs,
+        httpfmp4::{obs::HttpFmp4SessionObs, session::HttpFmp4SessionConfig},
     },
 };
 
@@ -34,6 +34,7 @@ pub struct HttpServerContext {
     pub auth: AdmissionService,
     pub client_ice_servers: Vec<IceServerConfig>,
     pub cmaf_packager: CmafPackagerManager,
+    pub httpfmp4_config: HttpFmp4SessionConfig,
 }
 
 /// Per-listener limits are shared by all clones of the router. Requests
@@ -76,11 +77,24 @@ async fn limit_request(
         .map_or("", |p| p.as_str());
     let streaming = matches!(
         route,
-        "/live_stream/v1/{app}/{stream}" | "/fmp4/v1/{app}/{stream}" | "/rest/v1/events/stream"
+        "/live_stream/v1/{app}/{stream}"
+            | "/fmp4/v1/{app}/{stream}"
+            | "/dash/v1/{app}/{stream}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/rest/v1/events/stream"
+    );
+    let packaged_playlist_or_seg = matches!(
+        route,
+        "/hls/v1/{app}/{stream}/{file}"
+            | "/hls/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/dash/v1/{app}/{stream}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
     );
     let ingest = route == "/cmaf/v1/{app}/{stream}";
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
-    if req.method() == Method::HEAD && (streaming || ingest || route == "/debug/pprof/profile") {
+    if req.method() == Method::HEAD
+        && (streaming || packaged_playlist_or_seg || ingest || route == "/debug/pprof/profile")
+    {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
     let lane = match (req.method(), route) {
@@ -169,8 +183,19 @@ impl HttpServer {
                 auth,
                 client_ice_servers: Vec::new(),
                 cmaf_packager: CmafPackagerManager::default(),
+                httpfmp4_config: HttpFmp4SessionConfig::default(),
             },
         })
+    }
+
+    pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
+        self.context.cmaf_packager = CmafPackagerManager::new(config);
+        self
+    }
+
+    pub fn with_httpfmp4_config(mut self, config: HttpFmp4SessionConfig) -> Self {
+        self.context.httpfmp4_config = config;
+        self
     }
 
     pub fn with_observability(mut self, observability: ObservabilityHub) -> Self {
@@ -325,12 +350,16 @@ impl HttpServer {
         } else {
             router
         };
+        let media_ctx = context.clone();
         router
             .route_layer(axum::middleware::from_fn_with_state(
                 capacity,
                 limit_request,
             ))
-            .layer(axum::middleware::from_fn(media_response))
+            .layer(axum::middleware::from_fn_with_state(
+                media_ctx,
+                media_response,
+            ))
             .with_state(context)
     }
 
@@ -340,7 +369,23 @@ impl HttpServer {
         use hyper_util::rt::{TokioIo, TokioTimer};
         use tower::ServiceExt;
 
+        struct PackagerShutdownGuard(CmafPackagerManager);
+        impl Drop for PackagerShutdownGuard {
+            fn drop(&mut self) {
+                self.0.shutdown();
+            }
+        }
+
         let packager = self.context.cmaf_packager.clone();
+        let _packager_guard = PackagerShutdownGuard(packager.clone());
+        let shutdown_bridge = tokio::spawn({
+            let shutdown = shutdown.clone();
+            let packager = packager.clone();
+            async move {
+                shutdown.cancelled().await;
+                packager.shutdown();
+            }
+        });
         let app = Self::build_router(self.context);
         let serve_result =
             server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
@@ -389,12 +434,14 @@ impl HttpServer {
             })
             .await
             .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")));
-        packager.shutdown();
+        shutdown_bridge.abort();
+        packager.shutdown_and_wait().await;
         serve_result
     }
 }
 
 async fn media_response(
+    axum::extract::State(ctx): axum::extract::State<HttpServerContext>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -434,8 +481,10 @@ async fn media_response(
             HttpFmp4SessionObs::on_request_status(resp.status());
         } else if cmaf {
             CmafIngestSessionObs::on_request_status(resp.status());
-        } else if hls || dash {
-            HlsSessionObs::on_request_status(resp.status());
+        } else if hls {
+            CmafPackagerObs::on_hls_request_status(&ctx.observability, resp.status());
+        } else if dash {
+            CmafPackagerObs::on_dash_request_status(&ctx.observability, resp.status());
         }
     }
     if media {
@@ -446,10 +495,8 @@ async fn media_response(
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static(if flv || fmp4 {
+            HeaderValue::from_static(if flv || fmp4 || hls || dash {
                 "GET, OPTIONS"
-            } else if hls || dash {
-                "GET, HEAD, OPTIONS"
             } else if cmaf {
                 "POST, PUT, OPTIONS"
             } else {

@@ -8,6 +8,7 @@ use super::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
+use stream_types::{LayerSelection, PlaybackOptions};
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
@@ -238,6 +239,32 @@ impl AuthorizedRequest<ResourceIntent> {
             },
         )?;
         Ok(())
+    }
+}
+
+impl AuthorizedRequest<PlayIntent> {
+    /// Re-evaluate admission policy when an authorized master/manifest request fans out to a
+    /// fixed simulcast layer (preserving the verified subject and grant expiry).
+    pub fn authorize_sub_play(&self, layer: LayerSelection) -> Result<Grant, AuthError> {
+        let options = PlaybackOptions::new(
+            self.payload.options.tracks(),
+            self.payload.options.replay(),
+            layer,
+        )
+        .map_err(|_| AuthError::forbidden("invalid layer"))?;
+        let payload = PlayIntent {
+            stream: self.payload.stream.clone(),
+            options,
+        };
+        AdmissionService::evaluate(
+            self.policy.as_ref(),
+            &self.meta,
+            payload.action(),
+            Identity {
+                subject: self.grant.subject.clone(),
+                expires_at: self.grant.expires_at,
+            },
+        )
     }
 }
 

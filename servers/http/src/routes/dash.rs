@@ -16,14 +16,17 @@ use dash_formats::{
         SegmentTemplate, ServiceDescription, UtcTiming,
     },
 };
-use futures::stream;
+use futures::StreamExt;
+use server_utils::auth::AuthError;
 use stream_center::{errors::StreamCenterError, stream_source::PlayProtocol};
 use stream_types::{LayerId, LayerSelection, PlaybackOptions};
 
 use crate::{
     errors::HttpServerResult,
     server::HttpServerContext,
-    sessions::cmaf_packager::{errors::CmafPackagerError, manager::DashSegmentStream},
+    sessions::cmaf_packager::{
+        errors::CmafPackagerError, manager::DashSegmentStream, obs::CmafPackagerObs,
+    },
 };
 
 use super::media::{Dash, DashAsset};
@@ -35,8 +38,10 @@ pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     dash: Dash,
 ) -> HttpServerResult<Response> {
-    let grant = dash.request.grant().clone();
-    let (_, intent, _) = dash.request.into_parts();
+    let request = dash.request;
+    let meta = request.meta().clone();
+    let grant = request.grant().clone();
+    let intent = request.payload().clone();
 
     match dash.asset {
         DashAsset::Manifest => {
@@ -51,6 +56,7 @@ pub(crate) async fn serve(
             };
 
             let mut snapshots = Vec::new();
+            let mut any_auth_denied = false;
             if let Some(ref d) = desc
                 && !d.track_ids.simulcast_rids.is_empty()
                 && intent.options.preferred_layer().is_none()
@@ -59,6 +65,15 @@ pub(crate) async fn serve(
                     let Ok(layer_id) = LayerId::new(rid.clone()) else {
                         continue;
                     };
+                    let sub_grant =
+                        match request.authorize_sub_play(LayerSelection::Fixed(layer_id.clone())) {
+                            Ok(g) => g,
+                            Err(AuthError::Forbidden { .. }) => {
+                                any_auth_denied = true;
+                                continue;
+                            }
+                            Err(err) => return Err(err.into()),
+                        };
                     let Ok(layer_opts) = PlaybackOptions::new(
                         intent.options.tracks(),
                         intent.options.replay(),
@@ -72,11 +87,13 @@ pub(crate) async fn serve(
                             PlayProtocol::DASH,
                             &intent.stream,
                             &layer_opts,
+                            &meta,
+                            &sub_grant,
                             &ctx.stream_center,
                             &ctx.observability,
                         )
                         .await
-                        && handle.wait_ready(&grant).await.is_ok()
+                        && handle.wait_ready(&sub_grant).await.is_ok()
                         && let Some(snap) = handle.dash_snapshot()
                     {
                         snapshots.push((rid.clone(), Some(format!("layers/{rid}/")), snap));
@@ -89,6 +106,8 @@ pub(crate) async fn serve(
                         PlayProtocol::DASH,
                         &intent.stream,
                         &intent.options,
+                        &meta,
+                        &grant,
                         &ctx.stream_center,
                         &ctx.observability,
                     )
@@ -108,16 +127,21 @@ pub(crate) async fn serve(
             }
 
             if snapshots.is_empty() {
+                if any_auth_denied {
+                    return Err(StatusCode::FORBIDDEN.into());
+                }
                 return Err(StatusCode::NOT_FOUND.into());
             }
 
             let mpd = build_mpd(snapshots);
+            let body = mpd.to_xml();
+            CmafPackagerObs::record_egress_bytes(&ctx.observability, "dash", body.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MPD),
                     (header::CACHE_CONTROL, "no-cache"),
                 ],
-                mpd.to_xml(),
+                body,
             )
                 .into_response())
         }
@@ -128,11 +152,18 @@ pub(crate) async fn serve(
                     PlayProtocol::DASH,
                     &intent.stream,
                     &intent.options,
+                    &meta,
+                    &grant,
                     &ctx.stream_center,
                     &ctx.observability,
                 )
                 .await?;
             let init = handle.get_init(&grant).await?;
+            CmafPackagerObs::record_egress_bytes(
+                &ctx.observability,
+                "dash",
+                init.bytes.len() as u64,
+            );
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),
@@ -149,22 +180,35 @@ pub(crate) async fn serve(
                     PlayProtocol::DASH,
                     &intent.stream,
                     &intent.options,
+                    &meta,
+                    &grant,
                     &ctx.stream_center,
                     &ctx.observability,
                 )
                 .await?;
             match handle.open_dash_segment(msn, &grant).await? {
-                DashSegmentStream::Complete(bytes) => Ok((
-                    [
-                        (header::CONTENT_TYPE, MIME_MP4),
-                        (header::CACHE_CONTROL, "public, max-age=60"),
-                    ],
-                    bytes,
-                )
-                    .into_response()),
-                DashSegmentStream::Chunked(rx) => {
-                    let body = Body::from_stream(stream::unfold(rx, |mut rx| async move {
-                        rx.recv().await.map(|item| (item, rx))
+                DashSegmentStream::Complete(bytes) => {
+                    CmafPackagerObs::record_egress_bytes(
+                        &ctx.observability,
+                        "dash",
+                        bytes.len() as u64,
+                    );
+                    Ok((
+                        [
+                            (header::CONTENT_TYPE, MIME_MP4),
+                            (header::CACHE_CONTROL, "public, max-age=60"),
+                        ],
+                        bytes,
+                    )
+                        .into_response())
+                }
+                DashSegmentStream::Chunked(chunk_stream) => {
+                    let hub = ctx.observability.clone();
+                    let body = Body::from_stream(chunk_stream.map(move |item| {
+                        if let Ok(ref bytes) = item {
+                            CmafPackagerObs::record_egress_bytes(&hub, "dash", bytes.len() as u64);
+                        }
+                        item
                     }));
                     Ok((
                         [

@@ -11,7 +11,10 @@ use server_utils::{
         AuthCredential, AuthProtocol, AuthorizedRequest, Intent, PlayIntent, PublishIntent,
         RequestMeta, ResourceAction, ResourceIntent, authorize,
     },
-    params::{FlvMode, HlsQuery, ParamError, decode_segment, parse_flv, parse_hls, parse_playback},
+    params::{
+        FlvMode, HlsQuery, ParamError, decode_segment, parse_dash, parse_flv, parse_hls,
+        parse_playback,
+    },
 };
 use stream_types::{LayerId, LayerSelection, PlaybackOptions, StreamIdentifier};
 
@@ -285,7 +288,7 @@ impl FromRequestParts<HttpServerContext> for Dash {
     ) -> HttpServerResult<Self> {
         let (stream, path_layer, file) = parse_layered_asset_path(parts.uri.path(), "/dash/v1/")?;
         let asset = parse_dash_asset(&file, path_layer.is_some())?;
-        let options = apply_path_layer(parse_playback(parts.uri.query())?, path_layer)?;
+        let options = apply_path_layer(parse_dash(parts.uri.query())?, path_layer)?;
 
         let request = admit(
             parts,

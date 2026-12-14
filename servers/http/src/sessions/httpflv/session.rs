@@ -10,6 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::sessions::lookahead::{
+    DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES, LookaheadError,
+    resolve_codecs_lookahead,
+};
 use futures::Stream;
 use server_utils::{
     auth::{AuthProtocol, AuthorizedRequest, PlayIntent},
@@ -89,30 +93,26 @@ impl HttpFlvSession {
         }
         let mut pending = VecDeque::new();
         if self.config.mode == FlvMode::Standard {
-            let mut pending_bytes = 0;
             // Standard FLV cannot mux enhanced codecs. Resolve unknown codecs
             // before writing its immutable header, preserving every read frame.
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
-            while pending.len() < 32
-                && ((has_audio && audio.is_none()) || (has_video && video.is_none()))
-            {
-                let Ok(next) = tokio::time::timeout_at(deadline, subscription.recv()).await else {
-                    break;
-                };
-                let Some(frame) = next? else { break };
-                match &frame {
-                    MediaFrame::AudioConfig { config, .. } => audio = Some(config.as_ref().into()),
-                    MediaFrame::Audio { frame_info, .. } => audio = Some(frame_info.codec_id),
-                    MediaFrame::VideoConfig { config, .. } => video = Some(config.as_ref().into()),
-                    MediaFrame::Video { frame_info, .. } => video = Some(frame_info.codec_id),
-                    MediaFrame::Metadata { .. } => {}
+            pending = resolve_codecs_lookahead(
+                &mut subscription,
+                has_audio,
+                has_video,
+                &mut audio,
+                &mut video,
+                Duration::from_millis(150),
+                DEFAULT_LOOKAHEAD_MAX_FRAMES,
+                DEFAULT_LOOKAHEAD_MAX_BYTES,
+                None,
+            )
+            .await
+            .map_err(|err| match err {
+                LookaheadError::StreamCenter(e) => HttpFlvSessionError::from(e),
+                LookaheadError::RequestTooLarge | LookaheadError::Cancelled => {
+                    stream_center::errors::StreamCenterError::RequestTooLarge.into()
                 }
-                pending_bytes += frame.retained_bytes();
-                if pending_bytes > 8 * 1024 * 1024 {
-                    return Err(stream_center::errors::StreamCenterError::RequestTooLarge.into());
-                }
-                pending.push_back(frame);
-            }
+            })?;
         }
         // Enhanced FLV can start on a quiet stream before the first headers.
         // Standard FLV must first establish a compatible output track.

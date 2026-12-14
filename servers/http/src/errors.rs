@@ -87,6 +87,9 @@ impl From<HttpFmp4SessionError> for HttpServerError {
             E::NoCompatibleTracks | E::StreamCenterError(StreamCenterError::TrackUnavailable) => {
                 StatusCode::NOT_ACCEPTABLE
             }
+            E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
             E::Io(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
         .into()
@@ -99,9 +102,8 @@ impl From<CmafIngestSessionError> for HttpServerError {
         match value {
             E::Forbidden => StatusCode::FORBIDDEN,
             E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => StatusCode::CONFLICT,
-            E::StreamCenterError(StreamCenterError::Busy | StreamCenterError::Closed) => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            E::StreamCenterError(StreamCenterError::Busy | StreamCenterError::Closed)
+            | E::PublishClosed(_) => StatusCode::SERVICE_UNAVAILABLE,
             E::InvalidStream(_) | E::Mp4AdapterError(_) | E::BodyRead(_) => StatusCode::BAD_REQUEST,
             E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
                 StatusCode::PAYLOAD_TOO_LARGE
@@ -127,8 +129,11 @@ impl From<CmafPackagerError> for HttpServerError {
             E::StreamCenterError(StreamCenterError::InvalidLayer(_))
             | E::Mp4AdapterError(_)
             | E::BadRequest(_) => StatusCode::BAD_REQUEST,
-            E::NoCompatibleTracks | E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
+            E::NoCompatibleTracks | E::StreamCenterError(StreamCenterError::TrackUnavailable) => {
                 StatusCode::NOT_ACCEPTABLE
+            }
+            E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
+                StatusCode::PAYLOAD_TOO_LARGE
             }
             E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }

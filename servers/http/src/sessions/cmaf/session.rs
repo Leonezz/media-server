@@ -47,6 +47,7 @@ impl CmafIngestSession {
         let mut obs = self.obs;
         let (meta, intent, grant) = self.request.into_parts();
         if meta.protocol != AuthProtocol::CmafIngest || grant.is_expired() {
+            obs.close(&intent.stream.to_string(), "forbidden");
             return Err(CmafIngestSessionError::Forbidden);
         }
 
@@ -103,10 +104,10 @@ impl CmafIngestSession {
             }
         }
 
-        let info = demux
-            .file_info()
-            .cloned()
-            .ok_or_else(|| CmafIngestSessionError::InvalidStream("missing moov".into()))?;
+        let Some(info) = demux.file_info().cloned() else {
+            obs.close(&stream_key, "missing_moov");
+            return Err(CmafIngestSessionError::InvalidStream("missing moov".into()));
+        };
         if info.video_codec.is_none() && info.audio_codec.is_none() {
             obs.close(&stream_key, "no_tracks");
             return Err(CmafIngestSessionError::InvalidStream(
@@ -146,7 +147,7 @@ impl CmafIngestSession {
                 res = publication.send(frame) => {
                     if let Err(err) = res {
                         obs.close(&stream_key, "stream_closed");
-                        return Err(CmafIngestSessionError::InvalidStream(format!("publish channel closed: {err}")));
+                        return Err(CmafIngestSessionError::PublishClosed(err.to_string()));
                     }
                 }
             }
@@ -186,7 +187,7 @@ impl CmafIngestSession {
                                         res = publication.send(frame) => {
                                             if let Err(err) = res {
                                                 obs.close(&stream_key, "stream_closed");
-                                                return Err(CmafIngestSessionError::InvalidStream(format!("publish channel closed: {err}")));
+                                                return Err(CmafIngestSessionError::PublishClosed(err.to_string()));
                                             }
                                         }
                                     }

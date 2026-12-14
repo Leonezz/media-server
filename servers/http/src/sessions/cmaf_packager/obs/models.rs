@@ -7,7 +7,7 @@ use observability::{Counter, Introspectable, StateCell};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HlsSessionSnapshot {
+pub struct CmafPackagerSnapshot {
     pub stream_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscribe_id: Option<String>,
@@ -22,7 +22,7 @@ pub struct HlsSessionSnapshot {
 }
 
 #[derive(Debug)]
-pub struct HlsSessionNode {
+pub struct CmafPackagerNode {
     pub stream_id: String,
     pub layer: Option<String>,
     pub subscribe_info: StateCell<(String, bool, bool)>,
@@ -32,7 +32,7 @@ pub struct HlsSessionNode {
     pub bytes_produced: AtomicU64,
 }
 
-impl HlsSessionNode {
+impl CmafPackagerNode {
     pub fn new(stream_id: String, layer: Option<String>) -> Self {
         Self {
             stream_id,
@@ -46,16 +46,16 @@ impl HlsSessionNode {
     }
 }
 
-impl Introspectable for HlsSessionNode {
-    const KIND: &'static str = "hls_session";
-    type Snapshot = HlsSessionSnapshot;
+impl Introspectable for CmafPackagerNode {
+    const KIND: &'static str = "cmaf_packager_session";
+    type Snapshot = CmafPackagerSnapshot;
 
     fn inspect(&self, _now: Instant) -> Self::Snapshot {
         let (subscribe_id, has_video, has_audio) = self
             .subscribe_info
             .get_cloned()
             .map_or((None, true, true), |(id, hv, ha)| (Some(id), hv, ha));
-        HlsSessionSnapshot {
+        CmafPackagerSnapshot {
             stream_id: self.stream_id.clone(),
             subscribe_id,
             has_video,

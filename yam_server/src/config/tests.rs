@@ -345,3 +345,43 @@ fn development_defaults_cover_udp_and_ignore_empty_otel_overrides() {
         .is_err()
     );
 }
+
+#[test]
+fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
+    let cfg = load(
+        &[
+            "--fmp4-fragment-mode",
+            "every-keyframe",
+            "--cmaf-window-segments",
+            "8",
+            "--cmaf-target-segment-duration-ms",
+            "4000",
+            "--cmaf-part-target-duration-ms",
+            "400",
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.httpfmp4_config.fragment_mode,
+        FragmentMode::EveryKeyframe
+    );
+    assert_eq!(cfg.cmaf_packager.window_segments, 8);
+    assert_eq!(
+        cfg.cmaf_packager.segmenter.target_segment_duration_ns,
+        4_000_000_000
+    );
+    assert_eq!(
+        cfg.cmaf_packager.segmenter.part_target_duration_ns,
+        400_000_000
+    );
+
+    for bad in [
+        ["--fmp4-fragment-mode", "invalid"].as_slice(),
+        ["--cmaf-window-segments", "1"].as_slice(),
+        ["--cmaf-target-segment-duration-ms", "100"].as_slice(),
+        ["--cmaf-part-target-duration-ms", "2500"].as_slice(),
+    ] {
+        assert!(load(bad, &[]).is_err(), "expected error for {:?}", bad);
+    }
+}

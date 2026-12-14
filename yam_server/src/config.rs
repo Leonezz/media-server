@@ -4,7 +4,11 @@ use std::{
     time::Duration,
 };
 
+use http_server::sessions::{
+    cmaf_packager::CmafPackagerConfig, httpfmp4::session::HttpFmp4SessionConfig,
+};
 use moq_server::config::{CertificateSource, MoqServerConfig};
+use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
 use observability::{OtlpConfig, OtlpEndpoint};
 use rtmp_server::config::RtmpSessionConfig;
 use webrtc_server::config::WebRtcServerConfig;
@@ -57,6 +61,8 @@ pub struct AppConfig {
     pub(crate) rtmp_server: Service<SocketAddr>,
     pub(crate) rtmp_session: RtmpSessionConfig,
     pub(crate) http_server: Service<SocketAddr>,
+    pub(crate) httpfmp4_config: HttpFmp4SessionConfig,
+    pub(crate) cmaf_packager: CmafPackagerConfig,
     pub(crate) rtsp_server: Service<SocketAddr>,
     pub(crate) webrtc_server: Service<WebRtcServerConfig>,
     pub(crate) moq_server: Service<MoqServerConfig>,
@@ -269,6 +275,8 @@ impl TryFrom<RawAppConfig> for AppConfig {
                     raw.get("http_server.port", 8000)?,
                 ),
             },
+            httpfmp4_config: raw.httpfmp4()?,
+            cmaf_packager: raw.cmaf_packager()?,
             rtsp_server: Service {
                 enable: raw.get("rtsp_server.enable", true)?,
                 config: SocketAddr::new(
@@ -290,6 +298,92 @@ impl TryFrom<RawAppConfig> for AppConfig {
 }
 
 impl RawAppConfig {
+    fn httpfmp4(&self) -> AppResult<HttpFmp4SessionConfig> {
+        let max_frag_ms: u64 = self.get("http_server.fmp4_max_fragment_duration_ms", 200)?;
+        if max_frag_ms == 0 {
+            return Err(self.error(
+                "http_server.fmp4_max_fragment_duration_ms",
+                "expected positive duration in milliseconds",
+            ));
+        }
+        let mode = match self.value("http_server.fmp4_fragment_mode") {
+            None => FragmentMode::LowLatency {
+                max_fragment_duration_ns: max_frag_ms.saturating_mul(1_000_000),
+                flush_on_video_frame: true,
+            },
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "low-latency" | "low_latency" => FragmentMode::LowLatency {
+                    max_fragment_duration_ns: max_frag_ms.saturating_mul(1_000_000),
+                    flush_on_video_frame: true,
+                },
+                "every-keyframe" | "every_keyframe" => FragmentMode::EveryKeyframe,
+                _ => {
+                    return Err(self.error(
+                        "http_server.fmp4_fragment_mode",
+                        "expected low-latency or every-keyframe",
+                    ));
+                }
+            },
+        };
+        Ok(HttpFmp4SessionConfig {
+            fragment_mode: mode,
+        })
+    }
+
+    fn cmaf_packager(&self) -> AppResult<CmafPackagerConfig> {
+        let defaults = CmafPackagerConfig::default();
+        let window_segments: usize =
+            self.get("http_server.cmaf_window_segments", defaults.window_segments)?;
+        if window_segments < 2 {
+            return Err(self.error(
+                "http_server.cmaf_window_segments",
+                "expected at least 2 segments in CMAF sliding window",
+            ));
+        }
+        let target_ms: u64 = self.get("http_server.cmaf_target_segment_duration_ms", 2000)?;
+        if target_ms < 500 {
+            return Err(self.error(
+                "http_server.cmaf_target_segment_duration_ms",
+                "expected target segment duration >= 500ms",
+            ));
+        }
+        let part_ms: u64 = self.get("http_server.cmaf_part_target_duration_ms", 250)?;
+        if part_ms < 50 || part_ms > target_ms {
+            return Err(self.error(
+                "http_server.cmaf_part_target_duration_ms",
+                "expected part target duration between 50ms and target segment duration",
+            ));
+        }
+        let idle_timeout_ms: u64 = self.get(
+            "http_server.cmaf_idle_timeout_ms",
+            defaults.idle_timeout.as_millis() as u64,
+        )?;
+        if idle_timeout_ms == 0 {
+            return Err(self.error(
+                "http_server.cmaf_idle_timeout_ms",
+                "expected positive CMAF idle timeout",
+            ));
+        }
+        let eos_grace_ms: u64 = self.get(
+            "http_server.cmaf_eos_grace_ms",
+            defaults.eos_grace.as_millis() as u64,
+        )?;
+        let target_ns = target_ms.saturating_mul(1_000_000);
+        let part_ns = part_ms.saturating_mul(1_000_000);
+        Ok(CmafPackagerConfig {
+            window_segments,
+            idle_timeout: Duration::from_millis(idle_timeout_ms),
+            eos_grace: Duration::from_millis(eos_grace_ms),
+            segmenter: CmafSegmenterConfig {
+                min_segment_duration_ns: (target_ns / 4).max(200_000_000),
+                target_segment_duration_ns: target_ns,
+                part_target_duration_ns: part_ns,
+                ..defaults.segmenter
+            },
+            ..defaults
+        })
+    }
+
     fn webrtc(&self, address: IpAddr) -> AppResult<WebRtcServerConfig> {
         let defaults = WebRtcServerConfig::default();
         let announced_ips = self

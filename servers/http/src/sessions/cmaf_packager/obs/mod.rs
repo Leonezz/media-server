@@ -1,5 +1,5 @@
 pub mod models;
 pub mod probe;
 
-pub use models::{HlsSessionNode, HlsSessionSnapshot};
-pub use probe::HlsSessionObs;
+pub use models::{CmafPackagerNode, CmafPackagerSnapshot};
+pub use probe::CmafPackagerObs;

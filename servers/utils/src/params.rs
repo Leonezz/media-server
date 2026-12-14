@@ -55,22 +55,15 @@ pub fn stream_from_url(url: &Url) -> Result<StreamIdentifier, ParamError> {
     StreamIdentifier::new(app, stream).map_err(|_| ParamError::Target)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HlsSkipMode {
-    Yes,
-    V2,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HlsQuery {
     pub msn: Option<u64>,
     pub part: Option<u32>,
-    pub skip: Option<HlsSkipMode>,
 }
 
 impl HlsQuery {
     pub fn has_ll_params(&self) -> bool {
-        self.msn.is_some() || self.part.is_some() || self.skip.is_some()
+        self.msn.is_some() || self.part.is_some()
     }
 }
 
@@ -79,6 +72,7 @@ enum Scope {
     Playback,
     Flv,
     Hls,
+    Dash,
     RtmpPlay,
     RtmpPublish,
 }
@@ -92,7 +86,6 @@ struct Params {
     token: Option<AuthCredential>,
     hls_msn: Option<u64>,
     hls_part: Option<u32>,
-    hls_skip: Option<HlsSkipMode>,
 }
 impl Params {
     fn parse(raw: Option<&str>, scope: Scope) -> Result<Self, ParamError> {
@@ -117,7 +110,7 @@ impl Params {
                         _ => return Err(ParamError::Invalid("tracks")),
                     });
                 }
-                "replayGops" if !matches!(scope, Scope::RtmpPublish | Scope::Hls) => {
+                "replayGops" if !matches!(scope, Scope::RtmpPublish | Scope::Hls | Scope::Dash) => {
                     if p.replay.is_some() {
                         return Err(ParamError::Duplicate("replayGops"));
                     }
@@ -174,16 +167,6 @@ impl Params {
                             .parse::<u32>()
                             .map_err(|_| ParamError::Invalid("_HLS_part"))?,
                     );
-                }
-                "_HLS_skip" if scope == Scope::Hls => {
-                    if p.hls_skip.is_some() {
-                        return Err(ParamError::Duplicate("_HLS_skip"));
-                    }
-                    p.hls_skip = Some(match value.as_str() {
-                        "YES" => HlsSkipMode::Yes,
-                        "v2" => HlsSkipMode::V2,
-                        _ => return Err(ParamError::Invalid("_HLS_skip")),
-                    });
                 }
                 "token" if matches!(scope, Scope::RtmpPlay | Scope::RtmpPublish) => {
                     if p.token.is_some() {
@@ -242,9 +225,12 @@ pub fn parse_hls(raw: Option<&str>) -> Result<(PlaybackOptions, HlsQuery), Param
     let query = HlsQuery {
         msn: p.hls_msn.take(),
         part: p.hls_part.take(),
-        skip: p.hls_skip.take(),
     };
     Ok((p.options()?, query))
+}
+
+pub fn parse_dash(raw: Option<&str>) -> Result<PlaybackOptions, ParamError> {
+    Params::parse(raw, Scope::Dash)?.options()
 }
 pub fn parse_rtmp(
     raw: Option<&str>,
@@ -359,16 +345,14 @@ mod tests {
     }
 
     #[test]
-    fn hls_params_validate_ll_hls_block_and_skip_queries() {
-        let (opts, q) =
-            parse_hls(Some("layer=high&_HLS_msn=12&_HLS_part=3&_HLS_skip=YES")).unwrap();
+    fn hls_and_dash_params_validate_queries() {
+        let (opts, q) = parse_hls(Some("layer=high&_HLS_msn=12&_HLS_part=3")).unwrap();
         assert_eq!(opts.preferred_layer(), Some("high"));
         assert_eq!(
             q,
             HlsQuery {
                 msn: Some(12),
                 part: Some(3),
-                skip: Some(HlsSkipMode::Yes),
             }
         );
         assert_eq!(
@@ -378,10 +362,20 @@ mod tests {
         for bad in [
             "_HLS_msn=-1",
             "_HLS_msn=1&_HLS_msn=2",
+            "_HLS_skip=YES",
             "_HLS_skip=NO",
             "replayGops=1",
         ] {
             assert!(parse_hls(Some(bad)).is_err(), "{bad}");
         }
+
+        let dash_opts = parse_dash(Some("layer=h&tracks=video")).unwrap();
+        assert_eq!(dash_opts.preferred_layer(), Some("h"));
+        assert_eq!(dash_opts.tracks(), TrackSelection::VideoOnly);
+        assert_eq!(
+            parse_dash(Some("replayGops=1")),
+            Err(ParamError::Unexpected)
+        );
+        assert_eq!(parse_dash(Some("_HLS_msn=1")), Err(ParamError::Unexpected));
     }
 }

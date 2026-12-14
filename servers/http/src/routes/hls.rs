@@ -9,12 +9,14 @@ use hls_formats::{
     playlist::MasterPlaylist,
     types::{Resolution, VariantStream},
 };
+use server_utils::auth::AuthError;
 use stream_center::stream_source::PlayProtocol;
-use stream_types::{LayerId, LayerSelection, PlaybackOptions};
+use stream_types::LayerId;
 
 use crate::{
-    errors::HttpServerResult, server::HttpServerContext,
-    sessions::cmaf_packager::errors::CmafPackagerError,
+    errors::HttpServerResult,
+    server::HttpServerContext,
+    sessions::cmaf_packager::{errors::CmafPackagerError, obs::CmafPackagerObs},
 };
 
 use super::media::{Hls, HlsAsset};
@@ -26,8 +28,10 @@ pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     hls: Hls,
 ) -> HttpServerResult<Response> {
-    let grant = hls.request.grant().clone();
-    let (_, intent, _) = hls.request.into_parts();
+    let request = hls.request;
+    let meta = request.meta().clone();
+    let grant = request.grant().clone();
+    let intent = request.payload().clone();
 
     match hls.asset {
         HlsAsset::MasterPlaylist => {
@@ -38,6 +42,7 @@ pub(crate) async fn serve(
                 .map_err(CmafPackagerError::from)?;
 
             let mut variants = Vec::new();
+            let mut any_auth_denied = false;
             if desc.track_ids.simulcast_rids.is_empty()
                 || intent.options.preferred_layer().is_some()
             {
@@ -47,6 +52,8 @@ pub(crate) async fn serve(
                         PlayProtocol::HLS,
                         &intent.stream,
                         &intent.options,
+                        &meta,
+                        &grant,
                         &ctx.stream_center,
                         &ctx.observability,
                     )
@@ -72,10 +79,20 @@ pub(crate) async fn serve(
                     let Ok(layer_id) = LayerId::new(rid.clone()) else {
                         continue;
                     };
-                    let Ok(layer_opts) = PlaybackOptions::new(
+                    let sub_grant = match request
+                        .authorize_sub_play(stream_types::LayerSelection::Fixed(layer_id.clone()))
+                    {
+                        Ok(g) => g,
+                        Err(AuthError::Forbidden { .. }) => {
+                            any_auth_denied = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    let Ok(layer_opts) = stream_types::PlaybackOptions::new(
                         intent.options.tracks(),
                         intent.options.replay(),
-                        LayerSelection::Fixed(layer_id),
+                        stream_types::LayerSelection::Fixed(layer_id),
                     ) else {
                         continue;
                     };
@@ -85,11 +102,13 @@ pub(crate) async fn serve(
                             PlayProtocol::HLS,
                             &intent.stream,
                             &layer_opts,
+                            &meta,
+                            &sub_grant,
                             &ctx.stream_center,
                             &ctx.observability,
                         )
                         .await
-                        && let Ok(init) = handle.get_init(&grant).await
+                        && let Ok(init) = handle.get_init(&sub_grant).await
                     {
                         variants.push(VariantStream {
                             bandwidth: handle.estimated_bandwidth_bps(),
@@ -108,6 +127,9 @@ pub(crate) async fn serve(
             }
 
             if variants.is_empty() {
+                if any_auth_denied {
+                    return Err(StatusCode::FORBIDDEN.into());
+                }
                 return Err(StatusCode::NOT_FOUND.into());
             }
 
@@ -117,12 +139,14 @@ pub(crate) async fn serve(
                 media: Vec::new(),
                 variants,
             };
+            let body = master.to_m3u8();
+            CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", body.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_M3U8),
                     (header::CACHE_CONTROL, "no-cache"),
                 ],
-                master.to_m3u8(),
+                body,
             )
                 .into_response())
         }
@@ -133,6 +157,8 @@ pub(crate) async fn serve(
                     PlayProtocol::HLS,
                     &intent.stream,
                     &intent.options,
+                    &meta,
+                    &grant,
                     &ctx.stream_center,
                     &ctx.observability,
                 )
@@ -141,12 +167,14 @@ pub(crate) async fn serve(
                 .wait_for_playlist(hls.query.msn, hls.query.part, &grant)
                 .await?;
             let playlist = handle.render_hls_media_playlist();
+            let body = playlist.to_m3u8();
+            CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", body.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_M3U8),
                     (header::CACHE_CONTROL, "no-cache"),
                 ],
-                playlist.to_m3u8(),
+                body,
             )
                 .into_response())
         }
@@ -157,11 +185,18 @@ pub(crate) async fn serve(
                     PlayProtocol::HLS,
                     &intent.stream,
                     &intent.options,
+                    &meta,
+                    &grant,
                     &ctx.stream_center,
                     &ctx.observability,
                 )
                 .await?;
             let init = handle.get_init(&grant).await?;
+            CmafPackagerObs::record_egress_bytes(
+                &ctx.observability,
+                "hls",
+                init.bytes.len() as u64,
+            );
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),
@@ -178,12 +213,15 @@ pub(crate) async fn serve(
                     PlayProtocol::HLS,
                     &intent.stream,
                     &intent.options,
+                    &meta,
+                    &grant,
                     &ctx.stream_center,
                     &ctx.observability,
                 )
                 .await?;
             handle.wait_ready(&grant).await?;
-            let bytes = handle.get_segment(msn)?;
+            let bytes = handle.get_segment(msn, &grant)?;
+            CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", bytes.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),
@@ -200,11 +238,14 @@ pub(crate) async fn serve(
                     PlayProtocol::HLS,
                     &intent.stream,
                     &intent.options,
+                    &meta,
+                    &grant,
                     &ctx.stream_center,
                     &ctx.observability,
                 )
                 .await?;
             let bytes = handle.get_part_blocking(msn, part, &grant).await?;
+            CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", bytes.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),

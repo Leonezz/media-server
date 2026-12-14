@@ -146,6 +146,22 @@ impl RawAppConfig {
         field("http_server.enable", None)?;
         field("http_server.address", None)?;
         field("http_server.port", cli.http_port.map(|v| v.to_string()))?;
+        field("http_server.fmp4_fragment_mode", cli.fmp4_fragment_mode)?;
+        field("http_server.fmp4_max_fragment_duration_ms", None)?;
+        field(
+            "http_server.cmaf_window_segments",
+            cli.cmaf_window_segments.map(|v| v.to_string()),
+        )?;
+        field(
+            "http_server.cmaf_target_segment_duration_ms",
+            cli.cmaf_target_segment_duration_ms.map(|v| v.to_string()),
+        )?;
+        field(
+            "http_server.cmaf_part_target_duration_ms",
+            cli.cmaf_part_target_duration_ms.map(|v| v.to_string()),
+        )?;
+        field("http_server.cmaf_idle_timeout_ms", None)?;
+        field("http_server.cmaf_eos_grace_ms", None)?;
         field("webrtc_server.enable", None)?;
         field(
             "webrtc_server.address",

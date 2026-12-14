@@ -1,4 +1,5 @@
 use super::*;
+use stream_types::{LayerId, LayerSelection};
 #[derive(Debug)]
 struct Policy;
 impl Authenticator for Policy {
@@ -420,9 +421,82 @@ async fn public_playback_allows_http_fmp4_play_and_denies_cmaf_ingest_publish() 
     let publish_denied = authorize(
         &allow_public,
         RequestMeta::new(AuthProtocol::CmafIngest, None, None),
-        PublishIntent { stream },
+        PublishIntent {
+            stream: stream.clone(),
+        },
         &AuthCredential::None,
     )
     .await;
     assert!(matches!(publish_denied, Err(AuthError::Forbidden { .. })));
+
+    // Auto -> Fixed sub-layer is permitted for HLS/DASH public playback, denied for WHEP.
+    let hls_auto = hls_play_ok.unwrap();
+    assert!(
+        hls_auto
+            .authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap()))
+            .is_ok()
+    );
+    let dash_auto = dash_play_ok.unwrap();
+    assert!(
+        dash_auto
+            .authorize_sub_play(LayerSelection::Fixed(LayerId::new("l".to_owned()).unwrap()))
+            .is_ok()
+    );
+
+    let whep_auto = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::Whep, None, None),
+        PlayIntent {
+            stream: stream.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        whep_auto.authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap())),
+        Err(AuthError::Forbidden { .. })
+    ));
+
+    // Custom policy restricting layer `h` still rejects unauthorized sub-layers.
+    #[derive(Debug)]
+    struct OnlyLowLayer;
+    impl Authenticator for OnlyLowLayer {
+        fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(async { Ok(Identity::authenticated("iss", "u")) })
+        }
+    }
+    impl AccessPolicy for OnlyLowLayer {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            let Action::Play(play) = input.action else {
+                return Ok(Decision::Deny);
+            };
+            match play.options.preferred_layer() {
+                None | Some("l") => Ok(Decision::Allow(Approval::default())),
+                Some(_) => Ok(Decision::Deny),
+            }
+        }
+    }
+    let layer_auth = AdmissionService::new(Arc::new(OnlyLowLayer), Arc::new(OnlyLowLayer));
+    let master_req = authorize(
+        &layer_auth,
+        RequestMeta::new(AuthProtocol::Hls, None, None),
+        PlayIntent {
+            stream,
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        master_req
+            .authorize_sub_play(LayerSelection::Fixed(LayerId::new("l".to_owned()).unwrap()))
+            .is_ok()
+    );
+    assert!(matches!(
+        master_req.authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap())),
+        Err(AuthError::Forbidden { .. })
+    ));
 }

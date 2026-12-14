@@ -44,6 +44,7 @@ fn router(auth: AdmissionService, bus: WebRtcSignaling, center: &StreamCenter) -
         auth,
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     })
 }
 
@@ -479,6 +480,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         auth,
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     });
     let fetch = |path| {
         app.clone()
@@ -611,6 +613,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         auth: public_auth,
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     });
     let denied_push = app
         .clone()
@@ -644,6 +647,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     });
     assert_eq!(
         dev_app
@@ -714,6 +718,7 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     });
 
     let wire = build_cmaf_vp8_aac_wire();
@@ -824,6 +829,7 @@ async fn hls_validation_auth_and_missing_stream() {
         auth: public_auth,
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     });
 
     assert_eq!(
@@ -908,6 +914,7 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
     });
 
     let sid = StreamIdentifier::new("live".into(), "hls_rt".into()).unwrap();
@@ -1168,8 +1175,8 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
     assert!(
         hub.list_nodes(None, true)
             .iter()
-            .any(|s| s.meta.kind == "hls_session"),
-        "expected hls_session observability node"
+            .any(|s| s.meta.kind == "cmaf_packager_session"),
+        "expected cmaf_packager_session observability node"
     );
 
     packager.shutdown();
@@ -1201,6 +1208,7 @@ async fn hls_simulcast_master_routes_layer_variants() {
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
     });
 
     let sid = StreamIdentifier::new("live".into(), "hls_sim".into()).unwrap();
@@ -1335,7 +1343,7 @@ async fn hls_simulcast_master_routes_layer_variants() {
     }
 
     pub_handle.close().await.unwrap();
-    packager.shutdown();
+    packager.shutdown_and_wait().await;
     center_task.abort();
 }
 
@@ -1359,6 +1367,7 @@ async fn dash_validation_auth_and_missing_stream() {
         auth: public_auth,
         client_ice_servers: Vec::new(),
         cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     });
 
     assert_eq!(
@@ -1442,6 +1451,7 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
     });
 
     let sid = StreamIdentifier::new("live".into(), "dash_rt".into()).unwrap();
@@ -1665,7 +1675,7 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
     let hls_nodes = hub
         .list_nodes(None, true)
         .into_iter()
-        .filter(|n| n.meta.kind == "hls_session")
+        .filter(|n| n.meta.kind == "cmaf_packager_session")
         .count();
     assert_eq!(hls_nodes, 1);
 
@@ -1698,6 +1708,7 @@ async fn dash_simulcast_manifest_routes_layer_representations() {
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
         cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
     });
 
     let sid = StreamIdentifier::new("live".into(), "dash_sim".into()).unwrap();
@@ -1822,6 +1833,164 @@ async fn dash_simulcast_manifest_routes_layer_representations() {
     }
 
     pub_handle.close().await.unwrap();
-    packager.shutdown();
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn hls_and_dash_enforce_head_405_query_scope_ended_empty_404_and_sublayer_auth() {
+    use codec_common::{
+        audio::AudioCodecCommon,
+        video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig},
+    };
+    use server_utils::auth::{
+        AccessPolicy, Approval, AuthFuture, AuthRequest, Authenticator, Decision, Identity,
+        PolicyInput,
+    };
+    use stream_center::{events::StreamTrackIds, gop::MediaFrame};
+
+    #[derive(Debug)]
+    struct DenyFixedLayers;
+    impl Authenticator for DenyFixedLayers {
+        fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(async { Ok(Identity::authenticated("iss", "viewer")) })
+        }
+    }
+    impl AccessPolicy for DenyFixedLayers {
+        fn evaluate(
+            &self,
+            input: PolicyInput<'_>,
+        ) -> Result<Decision, server_utils::auth::AuthError> {
+            match input.action {
+                server_utils::auth::Action::Play(play) => match play.options.preferred_layer() {
+                    None => Ok(Decision::Allow(Approval::default())),
+                    Some(_) => Ok(Decision::Deny),
+                },
+                _ => Ok(Decision::Allow(Approval::default())),
+            }
+        }
+    }
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = crate::sessions::cmaf_packager::CmafPackagerManager::default();
+    let deny_layers_auth = AdmissionService::new(
+        std::sync::Arc::new(DenyFixedLayers),
+        std::sync::Arc::new(DenyFixedLayers),
+    );
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: deny_layers_auth,
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
+    });
+
+    // 1. HEAD is rejected with 405 Method Not Allowed on HLS and DASH routes.
+    for path in ["/hls/v1/live/s/index.m3u8", "/dash/v1/live/s/manifest.mpd"] {
+        let resp = app
+            .clone()
+            .oneshot(request(Method::HEAD, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+    }
+
+    // 2. OPTIONS exposes GET, OPTIONS (without HEAD) for HLS and DASH.
+    let opts = app
+        .clone()
+        .oneshot(request(
+            Method::OPTIONS,
+            "/dash/v1/live/s/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        opts.headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok()),
+        Some("GET, OPTIONS")
+    );
+
+    // 3. DASH rejects `replayGops` with 400 Bad Request.
+    let dash_bad = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/s/manifest.mpd?replayGops=1",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dash_bad.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Publisher closes before producing any init -> 404 immediately instead of hanging until timeout.
+    let empty_sid = StreamIdentifier::new("live".into(), "empty_close".into()).unwrap();
+    let mut empty_req = PublishRequest::new(PublishProtocol::WebRTC, empty_sid);
+    empty_req.track_ids = StreamTrackIds {
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        ..Default::default()
+    };
+    let mut empty_pub = handle.publish(empty_req).await.unwrap();
+    empty_pub.ignore_control();
+    let empty_app = app.clone();
+    let fetch_task = tokio::spawn(async move {
+        empty_app
+            .oneshot(request(
+                Method::GET,
+                "/hls/v1/live/empty_close/index.m3u8",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    empty_pub.close().await.unwrap();
+    let empty_resp = tokio::time::timeout(std::time::Duration::from_secs(1), fetch_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::NOT_FOUND);
+
+    // 5. Simulcast master/manifest with all sub-layers denied by policy -> 403 Forbidden.
+    let sim_sid = StreamIdentifier::new("live".into(), "auth_sim".into()).unwrap();
+    let mut sim_req = PublishRequest::new(PublishProtocol::WebRTC, sim_sid);
+    sim_req.track_ids = StreamTrackIds {
+        simulcast_rids: vec!["h".to_owned(), "l".to_owned()],
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        announced_audio_codec: Some(AudioCodecCommon::AAC),
+        ..Default::default()
+    };
+    let mut sim_pub = handle.publish(sim_req).await.unwrap();
+    sim_pub.ignore_control();
+    sim_pub
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(Vp8VideoConfig::default())),
+            layer_id: Some("h".to_owned()),
+        })
+        .await
+        .unwrap();
+
+    for path in [
+        "/hls/v1/live/auth_sim/master.m3u8",
+        "/dash/v1/live/auth_sim/manifest.mpd",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(request(Method::GET, path, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    sim_pub.close().await.unwrap();
+    packager.shutdown_and_wait().await;
     center_task.abort();
 }

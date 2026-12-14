@@ -4,39 +4,48 @@ use observability::{NodeGuard, ObservabilityHub};
 use stream_center::events::SubscriptionId;
 use uuid::Uuid;
 
-use super::models::HlsSessionNode;
+use super::models::CmafPackagerNode;
 
-/// Per-stream CMAF packager observability probe for HLS / LL-HLS.
+/// Per-stream CMAF packager observability probe shared across HLS / LL-HLS / DASH / LL-DASH.
 #[derive(Debug)]
-pub struct HlsSessionObs {
+pub struct CmafPackagerObs {
+    protocol: &'static str,
     session_id: String,
     stream_key: String,
-    guard: Option<NodeGuard<HlsSessionNode>>,
+    guard: Option<NodeGuard<CmafPackagerNode>>,
 }
 
-impl HlsSessionObs {
+impl CmafPackagerObs {
     pub fn noop() -> Self {
         Self {
+            protocol: "cmaf",
             session_id: Uuid::now_v7().to_string(),
             stream_key: String::new(),
             guard: None,
         }
     }
 
-    pub fn register(hub: &ObservabilityHub, stream_key: String, layer: Option<String>) -> Self {
+    pub fn register(
+        hub: &ObservabilityHub,
+        protocol: &'static str,
+        stream_key: String,
+        layer: Option<String>,
+    ) -> Self {
         let session_id = Uuid::now_v7().to_string();
         let mut labels = BTreeMap::new();
         labels.insert("stream".to_owned(), stream_key.clone());
         labels.insert("role".to_owned(), "play".to_owned());
+        labels.insert("protocol".to_owned(), protocol.to_owned());
         if let Some(ref l) = layer {
             labels.insert("layer".to_owned(), l.clone());
         }
         let guard = hub.register(
             &session_id,
             labels,
-            HlsSessionNode::new(stream_key.clone(), layer),
+            CmafPackagerNode::new(stream_key.clone(), layer),
         );
         Self {
+            protocol,
             session_id,
             stream_key,
             guard: Some(guard),
@@ -44,12 +53,39 @@ impl HlsSessionObs {
     }
 
     #[inline]
-    pub fn on_request_status(status: axum::http::StatusCode) {
+    pub fn on_hls_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
+        if !hub.events().enabled() {
+            return;
+        }
         observability::counter!(
             "yams.hls.requests_total",
             "status" => status.as_str().to_owned()
         )
         .increment(1);
+    }
+
+    #[inline]
+    pub fn on_dash_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
+        if !hub.events().enabled() {
+            return;
+        }
+        observability::counter!(
+            "yams.dash.requests_total",
+            "status" => status.as_str().to_owned()
+        )
+        .increment(1);
+    }
+
+    #[inline]
+    pub fn record_egress_bytes(hub: &ObservabilityHub, protocol: &'static str, bytes: u64) {
+        if bytes == 0 || !hub.events().enabled() {
+            return;
+        }
+        observability::counter!(
+            "yams_transport_bytes_written_total",
+            "protocol" => protocol
+        )
+        .increment(bytes);
     }
 
     #[inline]
@@ -64,25 +100,29 @@ impl HlsSessionObs {
         has_video: bool,
         has_audio: bool,
     ) {
-        if let Some(ref obs) = self.guard {
-            obs.subscribe_info
-                .set((subscribe_id.to_string(), has_video, has_audio));
-            obs.activate("hls", "play", "hls.disconnected", Some(stream_key));
-        }
+        let Some(ref obs) = self.guard else {
+            return;
+        };
+        obs.subscribe_info
+            .set((subscribe_id.to_string(), has_video, has_audio));
+        obs.activate(
+            self.protocol,
+            "play",
+            "cmaf_packager.disconnected",
+            Some(stream_key),
+        );
         let stream_ref = if self.stream_key.is_empty() {
             stream_key
         } else {
             &self.stream_key
         };
         observability::obs_event!(
-            self.guard
-                .as_ref()
-                .map(NodeGuard::events)
-                .unwrap_or_default(),
+            obs.events(),
             Info,
-            "hls",
-            "hls.connected",
+            "cmaf_packager",
+            "cmaf_packager.connected",
             node = (self.session_id).to_string(),
+            protocol = (self.protocol).to_string(),
             stream = (stream_ref).to_string(),
             subscribe_id = (subscribe_id).to_string(),
         );
@@ -104,8 +144,6 @@ impl HlsSessionObs {
             obs.bytes_produced
                 .fetch_add(byte_len as u64, Ordering::Relaxed);
         }
-        observability::counter!("yams_transport_bytes_written_total", "protocol" => "hls")
-            .increment(byte_len as u64);
     }
 
     #[inline]

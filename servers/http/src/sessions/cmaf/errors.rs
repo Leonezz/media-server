@@ -16,6 +16,8 @@ pub enum CmafIngestSessionError {
     ReadIdleTimeout,
     #[error("CMAF ingest request body read failed: {0}")]
     BodyRead(String),
+    #[error("CMAF publish channel closed: {0}")]
+    PublishClosed(String),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("stream center error: {0:?}")]
