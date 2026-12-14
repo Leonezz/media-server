@@ -1,4 +1,4 @@
-//! End-to-end CMAF ingest push + HTTP-fMP4 pull integration tests against `http-server` + `StreamCenter`.
+//! End-to-end HTTP-fMP4 pull integration tests against `http-server` + `StreamCenter`.
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -26,10 +26,7 @@ use codec_h264::{
 };
 use futures::StreamExt;
 use http_server::server::HttpServer;
-use httpfmp4_client::{
-    client::{HttpFmp4Client, HttpFmp4ClientConfig},
-    errors::HttpFmp4ClientError,
-};
+use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use media_core::delivery::{DeliveryPolicy, QueueLimits};
 use stream_center::{
     events::PublishRequest,
@@ -151,40 +148,22 @@ fn sample_frames() -> Vec<MediaFrame> {
     ]
 }
 
-async fn run_cmaf_push_and_httpfmp4_pull_suite<B: HttpClientBackend>() {
+async fn run_pull_suite<B: HttpClientBackend>() {
     let env = TestHttpEnv::start().await;
-    let ingest_url = Url::parse(&format!("http://{}/cmaf/v1/live/cam", env.addr)).unwrap();
-    let pull_url = Url::parse(&format!("http://{}/fmp4/v1/live/cam.mp4", env.addr)).unwrap();
-
-    let (frame_tx, mut frame_rx) = mpsc::channel::<MediaFrame>(32);
-    let push_tap = MemoryTap::new();
-    let push_handle = tokio::spawn({
-        let url = ingest_url.clone();
-        let tap = push_tap.clone();
-        async move {
-            HttpFmp4Client::<B>::new(HttpFmp4ClientConfig::default())
-                .with_tap(tap)
-                .push(&url, &mut frame_rx, None)
-                .await
-        }
-    });
+    let sid = StreamIdentifier::new("live".into(), "cam".into()).unwrap();
+    let mut pub_handle = env
+        .center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    pub_handle.ignore_control();
 
     let all_frames = sample_frames();
     for frame in &all_frames[..4] {
-        frame_tx.send(frame.clone()).await.unwrap();
+        pub_handle.send(frame.clone()).await.unwrap();
     }
 
-    // Wait for stream registration in StreamCenter before pulling.
-    let sid = StreamIdentifier::new("live".into(), "cam".into()).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if env.center.describe(&sid).await.is_ok() {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
+    let pull_url = Url::parse(&format!("http://{}/fmp4/v1/live/cam.mp4", env.addr)).unwrap();
     let pull_tap = MemoryTap::new();
     let (mut sink, mut pulled_rx) = frame_channel(32);
     let pull_cfg = HttpFmp4ClientConfig {
@@ -208,21 +187,18 @@ async fn run_cmaf_push_and_httpfmp4_pull_suite<B: HttpClientBackend>() {
         }
     });
 
-    // Send remaining frames then cleanly close ingest.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     for frame in &all_frames[4..] {
-        frame_tx.send(frame.clone()).await.unwrap();
+        pub_handle.send(frame.clone()).await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
-    drop(frame_tx);
-
-    let push_rep = push_handle.await.unwrap().unwrap();
-    assert_eq!(push_rep.response_head.status, 200);
-    assert_eq!(push_rep.frames_published, 4);
-    assert!(push_rep.bytes_sent > 0);
+    pub_handle.close().await.unwrap();
 
     let pull_rep = pull_handle.await.unwrap().unwrap();
     assert_eq!(pull_rep.response_head.status, 200);
     assert!(pull_rep.frames_emitted > 0);
+    assert!(pull_rep.boxes_received > 0);
+    assert!(pull_rep.bytes_received > 0);
 
     let mut collected = Vec::new();
     while let Some(item) = pulled_rx.next().await {
@@ -239,16 +215,6 @@ async fn run_cmaf_push_and_httpfmp4_pull_suite<B: HttpClientBackend>() {
             .any(|f| matches!(f, MediaFrame::Audio { .. }))
     );
 
-    // Verify WireTap lineage & ISO BMFF box events on both Tx and Rx sides.
-    let push_events = push_tap.snapshot();
-    assert!(push_events.iter().any(|(_, ev)| matches!(
-        ev,
-        TapEvent::TransportUnit {
-            direction: TapDir::Tx,
-            kind: TapTransportKind::IsobmffBox { .. },
-            ..
-        }
-    )));
     let pull_events = pull_tap.snapshot();
     assert!(pull_events.iter().any(|(_, ev)| matches!(
         ev,
@@ -274,57 +240,28 @@ async fn run_cmaf_push_and_httpfmp4_pull_suite<B: HttpClientBackend>() {
 }
 
 #[tokio::test]
-async fn e2e_native_cmaf_push_and_httpfmp4_pull() {
-    run_cmaf_push_and_httpfmp4_pull_suite::<NativeHttp1Backend>().await;
+async fn e2e_native_httpfmp4_pull() {
+    run_pull_suite::<NativeHttp1Backend>().await;
 }
 
 #[cfg(feature = "hyper-client")]
 #[tokio::test]
-async fn e2e_hyper_cmaf_push_and_httpfmp4_pull() {
-    run_cmaf_push_and_httpfmp4_pull_suite::<client_utils::http::hyper_backend::HyperHttpBackend>()
-        .await;
+async fn e2e_hyper_httpfmp4_pull() {
+    run_pull_suite::<client_utils::http::hyper_backend::HyperHttpBackend>().await;
 }
 
 #[tokio::test]
-async fn e2e_conflict_409_and_stop_control() {
+async fn e2e_httpfmp4_pull_stop_control() {
     let env = TestHttpEnv::start().await;
-    let sid = StreamIdentifier::new("live".into(), "taken".into()).unwrap();
-    let _active = env
+    let sid = StreamIdentifier::new("live".into(), "stop_test".into()).unwrap();
+    let mut pub_handle = env
         .center
         .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
         .await
         .unwrap();
-
-    let ingest_url = Url::parse(&format!("http://{}/cmaf/v1/live/taken", env.addr)).unwrap();
-    let (frame_tx, mut frame_rx) = mpsc::channel::<MediaFrame>(16);
+    pub_handle.ignore_control();
     for frame in sample_frames() {
-        frame_tx.send(frame).await.unwrap();
-    }
-    drop(frame_tx);
-
-    let err = HttpFmp4Client::<NativeHttp1Backend>::default()
-        .push(&ingest_url, &mut frame_rx, None)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        HttpFmp4ClientError::UnexpectedHttpStatus { status: 409 }
-    ));
-
-    // Verify pull Stop control terminates active stream promptly.
-    let (live_tx, mut live_rx) = mpsc::channel::<MediaFrame>(16);
-    let url_live_push = Url::parse(&format!("http://{}/cmaf/v1/live/stop_test", env.addr)).unwrap();
-    let push_task = tokio::spawn(async move {
-        HttpFmp4Client::<NativeHttp1Backend>::default()
-            .push(&url_live_push, &mut live_rx, None)
-            .await
-    });
-    for frame in sample_frames() {
-        live_tx.send(frame).await.unwrap();
-    }
-    let stop_sid = StreamIdentifier::new("live".into(), "stop_test".into()).unwrap();
-    while env.center.describe(&stop_sid).await.is_err() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        pub_handle.send(frame).await.unwrap();
     }
 
     let url_live_pull =
@@ -336,11 +273,12 @@ async fn e2e_conflict_409_and_stop_control() {
             .pull(&url_live_pull, &mut sink, Some(&mut ctrl_rx))
             .await
     });
-    // Wait until at least one frame arrives, then send Stop.
+
     let first = tokio::time::timeout(Duration::from_secs(3), rx.next())
         .await
         .unwrap();
     assert!(first.is_some());
+
     ctrl_tx.send(ClientControl::Stop).await.unwrap();
     let rep = tokio::time::timeout(Duration::from_secs(3), pull_task)
         .await
@@ -348,6 +286,5 @@ async fn e2e_conflict_409_and_stop_control() {
         .unwrap()
         .unwrap();
     assert!(rep.frames_emitted > 0);
-    drop(live_tx);
-    let _ = push_task.await;
+    pub_handle.close().await.unwrap();
 }

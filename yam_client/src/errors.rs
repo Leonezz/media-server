@@ -19,6 +19,9 @@ pub enum ClientError {
     #[error("http-fmp4 client error: {0}")]
     HttpFmp4(#[from] httpfmp4_client::errors::HttpFmp4ClientError),
 
+    #[error("cmaf client error: {0}")]
+    Cmaf(#[from] cmaf_client::errors::CmafClientError),
+
     #[error("rtmp client error: {0}")]
     Rtmp(#[from] rtmp_client::errors::RtmpClientError),
 

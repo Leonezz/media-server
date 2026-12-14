@@ -535,7 +535,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             MediaBox, MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox,
             SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox,
             SampleToChunkBox, StscEntry, SttsEntry, SyncSampleBox, TimeToSampleBox, TrackBox,
-            TrackHeaderBox, VisualSampleEntryHeader,
+            TrackHeaderBox, VisualSampleEntryHeader, VisualSampleExtensions,
         },
         fourcc::FourCC,
         header::{FullBoxHeader, encode_box, encode_raw_box},
@@ -617,6 +617,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             tracks: vec![
                 TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 333),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -626,6 +627,8 @@ async fn e2e_mp4_input_push_and_pipe() {
                         },
                         hdlr: HandlerBox::video("Video"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: SampleTableBox {
                                 stsd: SampleDescriptionBox {
                                     full_header: FullBoxHeader::new(0, 0),
@@ -635,6 +638,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                                         avcc,
                                         pasp: None,
                                         btrt: None,
+                                        visual_ext: VisualSampleExtensions::default(),
                                     }],
                                 },
                                 stts: TimeToSampleBox {
@@ -665,12 +669,18 @@ async fn e2e_mp4_input_push_and_pipe() {
                                     full_header: FullBoxHeader::new(0, 0),
                                     sample_numbers: vec![NonZeroU32::new(1).unwrap()],
                                 }),
+                                sdtp: None,
+                                sbgp: Vec::new(),
+                                sgpd: Vec::new(),
                             },
                         },
                     },
+                    udta: None,
+                    meta: None,
                 },
                 TrackBox {
                     tkhd: TrackHeaderBox::default_audio(2, 300),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -680,6 +690,8 @@ async fn e2e_mp4_input_push_and_pipe() {
                         },
                         hdlr: HandlerBox::audio("Audio"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: SampleTableBox {
                                 stsd: SampleDescriptionBox {
                                     full_header: FullBoxHeader::new(0, 0),
@@ -687,6 +699,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                                         audio: AudioSampleEntryHeader::new(2, 48_000),
                                         dops,
                                         btrt: None,
+                                        chnl: None,
                                     }],
                                 },
                                 stts: TimeToSampleBox {
@@ -714,12 +727,20 @@ async fn e2e_mp4_input_push_and_pipe() {
                                     offsets: vec![a_chunk_off],
                                 },
                                 stss: None,
+                                sdtp: None,
+                                sbgp: Vec::new(),
+                                sgpd: Vec::new(),
                             },
                         },
                     },
+                    udta: None,
+                    meta: None,
                 },
             ],
             mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
         },
     )
     .unwrap();
@@ -864,6 +885,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             SampleTableBox, SampleToChunkBox, TfhdFlags, TimeToSampleBox, TrackBox,
             TrackExtendsBox, TrackFragmentBox, TrackFragmentDecodeTimeBox, TrackFragmentHeaderBox,
             TrackHeaderBox, TrackRunBox, TrunFlags, TrunSample, VisualSampleEntryHeader,
+            VisualSampleExtensions,
         },
         fourcc::FourCC,
         header::{FullBoxHeader, encode_box, encode_raw_box},
@@ -925,6 +947,9 @@ async fn e2e_fmp4_input_push_and_pipe() {
             offsets: Vec::new(),
         },
         stss: None,
+        sdtp: None,
+        sbgp: Vec::new(),
+        sgpd: Vec::new(),
     };
 
     let ftyp = encode_box(
@@ -948,6 +973,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             tracks: vec![
                 TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 0),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -957,18 +983,24 @@ async fn e2e_fmp4_input_push_and_pipe() {
                         },
                         hdlr: HandlerBox::video("Video"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: empty_stbl(SampleEntry::Avc {
                                 kind: AvcSampleEntryKind::Avc1,
                                 visual: VisualSampleEntryHeader::new(256, 144),
                                 avcc,
                                 pasp: None,
                                 btrt: None,
+                                visual_ext: VisualSampleExtensions::default(),
                             }),
                         },
                     },
+                    udta: None,
+                    meta: None,
                 },
                 TrackBox {
                     tkhd: TrackHeaderBox::default_audio(2, 0),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -978,13 +1010,18 @@ async fn e2e_fmp4_input_push_and_pipe() {
                         },
                         hdlr: HandlerBox::audio("Sound"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: empty_stbl(SampleEntry::Opus {
                                 audio: AudioSampleEntryHeader::new(2, 48_000),
                                 dops,
                                 btrt: None,
+                                chnl: None,
                             }),
                         },
                     },
+                    udta: None,
+                    meta: None,
                 },
             ],
             mvex: Some(MovieExtendsBox {
@@ -1010,7 +1047,12 @@ async fn e2e_fmp4_input_push_and_pipe() {
                         default_sample_flags: SampleFlags::keyframe(),
                     },
                 ],
+                leva: None,
+                treps: Vec::new(),
             }),
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
         },
     )
     .unwrap();
@@ -1087,6 +1129,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                         full_header: FullBoxHeader::new(0, 0),
                         sequence_number: seq,
                     },
+                    pssh: Vec::new(),
                     trafs: vec![
                         TrackFragmentBox {
                             tfhd: TrackFragmentHeaderBox {
@@ -1114,6 +1157,12 @@ async fn e2e_fmp4_input_push_and_pipe() {
                                 first_sample_flags: None,
                                 samples: v_trun_samples.clone(),
                             }],
+                            sdtp: None,
+                            sbgp: Vec::new(),
+                            sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                         TrackFragmentBox {
                             tfhd: TrackFragmentHeaderBox {
@@ -1139,6 +1188,12 @@ async fn e2e_fmp4_input_push_and_pipe() {
                                 first_sample_flags: None,
                                 samples: a_trun_samples.clone(),
                             }],
+                            sdtp: None,
+                            sbgp: Vec::new(),
+                            sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                     ],
                 },

@@ -4,7 +4,7 @@ use client_utils::{
     http::DefaultHttpBackend,
     sink::{ClientControl, SessionOptions},
 };
-use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
+use cmaf_client::client::{CmafClient, CmafClientConfig};
 use media_core::MediaFrame;
 use moq_client::{
     client::{MoqClient, MoqClientConfig},
@@ -311,7 +311,7 @@ pub fn spawn_protocol_push_sink(
             ProtocolKind::Cmaf => {
                 let mut http = build_http_config(&cfg.global)?;
                 http.connect_timeout = cfg.global.connect_timeout;
-                let client_cfg = HttpFmp4ClientConfig {
+                let client_cfg = CmafClientConfig {
                     session,
                     http,
                     write_stall_timeout: cfg.global.idle_timeout,
@@ -322,7 +322,7 @@ pub fn spawn_protocol_push_sink(
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
                 let stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
-                let report = HttpFmp4Client::<DefaultHttpBackend>::new(client_cfg)
+                let report = CmafClient::<DefaultHttpBackend>::new(client_cfg)
                     .with_tap(tap.clone())
                     .push(&url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;

@@ -16,8 +16,6 @@ pub enum HttpFmp4ClientError {
     UnexpectedHttpStatus { status: u16 },
     #[error("HTTP-fMP4 stream read idle timeout after {0:?}")]
     ReadIdleTimeout(Duration),
-    #[error("CMAF ingest write stall timeout after {0:?}")]
-    WriteStallTimeout(Duration),
     #[error("unexpected EOF in HTTP-fMP4 stream: {0}")]
     UnexpectedEof(&'static str),
 }
