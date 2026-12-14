@@ -1,9 +1,7 @@
-//! HTTP-fMP4 pull and CMAF ingest push session runtime introspection.
+//! HTTP-fMP4 pull session runtime introspection.
 
 mod models;
 mod probe;
 
-pub use models::{
-    CmafIngestSessionNode, CmafIngestSessionSnapshot, HttpFmp4SessionNode, HttpFmp4SessionSnapshot,
-};
-pub use probe::{CmafIngestSessionObs, HttpFmp4SessionObs};
+pub use models::{HttpFmp4SessionNode, HttpFmp4SessionSnapshot};
+pub use probe::HttpFmp4SessionObs;

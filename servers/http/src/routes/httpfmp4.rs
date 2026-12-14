@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::State,
-    http::{StatusCode, header},
+    http::header,
     response::{IntoResponse, Response},
 };
 
@@ -9,13 +9,12 @@ use crate::{
     errors::HttpServerResult,
     server::HttpServerContext,
     sessions::httpfmp4::{
-        ingest::CmafIngestSession,
-        obs::{CmafIngestSessionObs, HttpFmp4SessionObs},
+        obs::HttpFmp4SessionObs,
         session::{HttpFmp4Session, HttpFmp4SessionConfig},
     },
 };
 
-use super::media::{CmafIngest, Fmp4};
+use super::media::Fmp4;
 
 pub(crate) async fn serve_pull(
     State(ctx): State<HttpServerContext>,
@@ -34,18 +33,4 @@ pub(crate) async fn serve_pull(
         Body::from_stream(body.take_until(async move { grant.expired().await })),
     )
         .into_response())
-}
-
-pub(crate) async fn serve_ingest(
-    State(ctx): State<HttpServerContext>,
-    CmafIngest(request): CmafIngest,
-    body: Body,
-) -> HttpServerResult<Response> {
-    let obs =
-        CmafIngestSessionObs::register(&ctx.observability, request.payload().stream.to_string());
-    CmafIngestSession::new(ctx.stream_center, request)
-        .with_observability(obs)
-        .run(body)
-        .await?;
-    Ok(StatusCode::OK.into_response())
 }

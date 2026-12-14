@@ -10,14 +10,6 @@ pub enum HttpFmp4SessionError {
     Forbidden,
     #[error("no compatible tracks for HTTP-fMP4 playback")]
     NoCompatibleTracks,
-    #[error("invalid fMP4/CMAF stream: {0}")]
-    InvalidStream(String),
-    #[error("CMAF ingest initialization timed out waiting for moov")]
-    InitTimeout,
-    #[error("CMAF ingest read idle timeout")]
-    ReadIdleTimeout,
-    #[error("CMAF ingest request body read failed: {0}")]
-    BodyRead(String),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("stream center error: {0:?}")]

@@ -1,3 +1,4 @@
+pub mod cmaf;
 pub mod hello;
 pub mod httpflv;
 pub mod httpfmp4;

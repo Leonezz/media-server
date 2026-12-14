@@ -14,7 +14,7 @@ use stream_center::{
 use stream_types::EndpointInfo;
 
 use super::{
-    errors::{HttpFmp4SessionError, HttpFmp4SessionResult},
+    errors::{CmafIngestSessionError, CmafIngestSessionResult},
     obs::CmafIngestSessionObs,
 };
 
@@ -43,11 +43,11 @@ impl CmafIngestSession {
         self
     }
 
-    pub async fn run(self, body: Body) -> HttpFmp4SessionResult<()> {
+    pub async fn run(self, body: Body) -> CmafIngestSessionResult<()> {
         let mut obs = self.obs;
         let (meta, intent, grant) = self.request.into_parts();
         if meta.protocol != AuthProtocol::CmafIngest || grant.is_expired() {
-            return Err(HttpFmp4SessionError::Forbidden);
+            return Err(CmafIngestSessionError::Forbidden);
         }
 
         let stream_key = intent.stream.to_string();
@@ -66,11 +66,11 @@ impl CmafIngestSession {
                 biased;
                 _ = grant.expired() => {
                     obs.close(&stream_key, "grant_expired");
-                    return Err(HttpFmp4SessionError::Forbidden);
+                    return Err(CmafIngestSessionError::Forbidden);
                 }
                 _ = &mut init_deadline => {
                     obs.close(&stream_key, "init_timeout");
-                    return Err(HttpFmp4SessionError::InitTimeout);
+                    return Err(CmafIngestSessionError::InitTimeout);
                 }
                 next = data_stream.next() => {
                     match next {
@@ -79,7 +79,7 @@ impl CmafIngestSession {
                             obs.on_bytes_received(chunk.len() as u64);
                             if pre_init_bytes > MAX_PRE_INIT_BYTES {
                                 obs.close(&stream_key, "init_too_large");
-                                return Err(HttpFmp4SessionError::InvalidStream(
+                                return Err(CmafIngestSessionError::InvalidStream(
                                     "CMAF initialization header exceeded 1 MiB limit".into(),
                                 ));
                             }
@@ -90,11 +90,11 @@ impl CmafIngestSession {
                         }
                         Some(Err(err)) => {
                             obs.close(&stream_key, "body_error");
-                            return Err(HttpFmp4SessionError::BodyRead(err.to_string()));
+                            return Err(CmafIngestSessionError::BodyRead(err.to_string()));
                         }
                         None => {
                             obs.close(&stream_key, "eof_before_moov");
-                            return Err(HttpFmp4SessionError::InvalidStream(
+                            return Err(CmafIngestSessionError::InvalidStream(
                                 "CMAF ingest ended before receiving moov init segment".into(),
                             ));
                         }
@@ -106,10 +106,10 @@ impl CmafIngestSession {
         let info = demux
             .file_info()
             .cloned()
-            .ok_or_else(|| HttpFmp4SessionError::InvalidStream("missing moov".into()))?;
+            .ok_or_else(|| CmafIngestSessionError::InvalidStream("missing moov".into()))?;
         if info.video_codec.is_none() && info.audio_codec.is_none() {
             obs.close(&stream_key, "no_tracks");
-            return Err(HttpFmp4SessionError::InvalidStream(
+            return Err(CmafIngestSessionError::InvalidStream(
                 "CMAF stream contains neither video nor audio tracks".into(),
             ));
         }
@@ -141,12 +141,12 @@ impl CmafIngestSession {
                 biased;
                 _ = grant.expired() => {
                     obs.close(&stream_key, "grant_expired");
-                    return Err(HttpFmp4SessionError::Forbidden);
+                    return Err(CmafIngestSessionError::Forbidden);
                 }
                 res = publication.send(frame) => {
                     if let Err(err) = res {
                         obs.close(&stream_key, "stream_closed");
-                        return Err(HttpFmp4SessionError::InvalidStream(format!("publish channel closed: {err}")));
+                        return Err(CmafIngestSessionError::InvalidStream(format!("publish channel closed: {err}")));
                     }
                 }
             }
@@ -159,11 +159,11 @@ impl CmafIngestSession {
                 biased;
                 _ = grant.expired() => {
                     obs.close(&stream_key, "grant_expired");
-                    return Err(HttpFmp4SessionError::Forbidden);
+                    return Err(CmafIngestSessionError::Forbidden);
                 }
                 _ = &mut idle_deadline => {
                     obs.close(&stream_key, "read_idle_timeout");
-                    return Err(HttpFmp4SessionError::ReadIdleTimeout);
+                    return Err(CmafIngestSessionError::ReadIdleTimeout);
                 }
                 next = data_stream.next() => {
                     match next {
@@ -181,12 +181,12 @@ impl CmafIngestSession {
                                         biased;
                                         _ = grant.expired() => {
                                             obs.close(&stream_key, "grant_expired");
-                                            return Err(HttpFmp4SessionError::Forbidden);
+                                            return Err(CmafIngestSessionError::Forbidden);
                                         }
                                         res = publication.send(frame) => {
                                             if let Err(err) = res {
                                                 obs.close(&stream_key, "stream_closed");
-                                                return Err(HttpFmp4SessionError::InvalidStream(format!("publish channel closed: {err}")));
+                                                return Err(CmafIngestSessionError::InvalidStream(format!("publish channel closed: {err}")));
                                             }
                                         }
                                     }
@@ -195,7 +195,7 @@ impl CmafIngestSession {
                         }
                         Some(Err(err)) => {
                             obs.close(&stream_key, "body_error");
-                            return Err(HttpFmp4SessionError::BodyRead(err.to_string()));
+                            return Err(CmafIngestSessionError::BodyRead(err.to_string()));
                         }
                         None => {
                             if let Err(err) = demux.finish_eof() {

@@ -17,8 +17,8 @@ use crate::{
     errors::{HttpServerError, HttpServerResult},
     routes,
     sessions::{
-        httpflv::obs::HttpFlvSessionObs,
-        httpfmp4::obs::{CmafIngestSessionObs, HttpFmp4SessionObs},
+        cmaf::obs::CmafIngestSessionObs, httpflv::obs::HttpFlvSessionObs,
+        httpfmp4::obs::HttpFmp4SessionObs,
     },
 };
 
@@ -270,8 +270,8 @@ impl HttpServer {
             )
             .route(
                 "/cmaf/v1/{app}/{stream}",
-                post(routes::httpfmp4::serve_ingest)
-                    .put(routes::httpfmp4::serve_ingest)
+                post(routes::cmaf::serve_ingest)
+                    .put(routes::cmaf::serve_ingest)
                     .options(|| async { StatusCode::NO_CONTENT }),
             );
         let router = if context.signaling.is_some() {
