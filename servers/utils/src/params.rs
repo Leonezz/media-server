@@ -55,10 +55,30 @@ pub fn stream_from_url(url: &Url) -> Result<StreamIdentifier, ParamError> {
     StreamIdentifier::new(app, stream).map_err(|_| ParamError::Target)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HlsSkipMode {
+    Yes,
+    V2,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HlsQuery {
+    pub msn: Option<u64>,
+    pub part: Option<u32>,
+    pub skip: Option<HlsSkipMode>,
+}
+
+impl HlsQuery {
+    pub fn has_ll_params(&self) -> bool {
+        self.msn.is_some() || self.part.is_some() || self.skip.is_some()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Playback,
     Flv,
+    Hls,
     RtmpPlay,
     RtmpPublish,
 }
@@ -70,6 +90,9 @@ struct Params {
     layer: Option<LayerId>,
     flv: Option<FlvMode>,
     token: Option<AuthCredential>,
+    hls_msn: Option<u64>,
+    hls_part: Option<u32>,
+    hls_skip: Option<HlsSkipMode>,
 }
 impl Params {
     fn parse(raw: Option<&str>, scope: Scope) -> Result<Self, ParamError> {
@@ -94,7 +117,7 @@ impl Params {
                         _ => return Err(ParamError::Invalid("tracks")),
                     });
                 }
-                "replayGops" if scope != Scope::RtmpPublish => {
+                "replayGops" if !matches!(scope, Scope::RtmpPublish | Scope::Hls) => {
                     if p.replay.is_some() {
                         return Err(ParamError::Duplicate("replayGops"));
                     }
@@ -124,6 +147,42 @@ impl Params {
                         "standard" => FlvMode::Standard,
                         "enhanced-modex" => FlvMode::EnhancedModex,
                         _ => return Err(ParamError::Invalid("flv")),
+                    });
+                }
+                "_HLS_msn" if scope == Scope::Hls => {
+                    if p.hls_msn.is_some() {
+                        return Err(ParamError::Duplicate("_HLS_msn"));
+                    }
+                    if !value.bytes().all(|c| c.is_ascii_digit()) {
+                        return Err(ParamError::Invalid("_HLS_msn"));
+                    }
+                    p.hls_msn = Some(
+                        value
+                            .parse::<u64>()
+                            .map_err(|_| ParamError::Invalid("_HLS_msn"))?,
+                    );
+                }
+                "_HLS_part" if scope == Scope::Hls => {
+                    if p.hls_part.is_some() {
+                        return Err(ParamError::Duplicate("_HLS_part"));
+                    }
+                    if !value.bytes().all(|c| c.is_ascii_digit()) {
+                        return Err(ParamError::Invalid("_HLS_part"));
+                    }
+                    p.hls_part = Some(
+                        value
+                            .parse::<u32>()
+                            .map_err(|_| ParamError::Invalid("_HLS_part"))?,
+                    );
+                }
+                "_HLS_skip" if scope == Scope::Hls => {
+                    if p.hls_skip.is_some() {
+                        return Err(ParamError::Duplicate("_HLS_skip"));
+                    }
+                    p.hls_skip = Some(match value.as_str() {
+                        "YES" => HlsSkipMode::Yes,
+                        "v2" => HlsSkipMode::V2,
+                        _ => return Err(ParamError::Invalid("_HLS_skip")),
                     });
                 }
                 "token" if matches!(scope, Scope::RtmpPlay | Scope::RtmpPublish) => {
@@ -173,6 +232,19 @@ pub fn parse_flv(raw: Option<&str>) -> Result<(PlaybackOptions, FlvMode), ParamE
     let p = Params::parse(raw, Scope::Flv)?;
     let mode = p.flv.unwrap_or_default();
     Ok((p.options()?, mode))
+}
+
+pub fn parse_hls(raw: Option<&str>) -> Result<(PlaybackOptions, HlsQuery), ParamError> {
+    let mut p = Params::parse(raw, Scope::Hls)?;
+    if p.hls_part.is_some() && p.hls_msn.is_none() {
+        return Err(ParamError::Invalid("_HLS_part"));
+    }
+    let query = HlsQuery {
+        msn: p.hls_msn.take(),
+        part: p.hls_part.take(),
+        skip: p.hls_skip.take(),
+    };
+    Ok((p.options()?, query))
 }
 pub fn parse_rtmp(
     raw: Option<&str>,
@@ -284,5 +356,32 @@ mod tests {
         }
         let id = stream_from_url(&Url::parse("rtsp://localhost/%61pp/a%252Fb").unwrap()).unwrap();
         assert_eq!(id.to_string(), "app/a%2Fb");
+    }
+
+    #[test]
+    fn hls_params_validate_ll_hls_block_and_skip_queries() {
+        let (opts, q) =
+            parse_hls(Some("layer=high&_HLS_msn=12&_HLS_part=3&_HLS_skip=YES")).unwrap();
+        assert_eq!(opts.preferred_layer(), Some("high"));
+        assert_eq!(
+            q,
+            HlsQuery {
+                msn: Some(12),
+                part: Some(3),
+                skip: Some(HlsSkipMode::Yes),
+            }
+        );
+        assert_eq!(
+            parse_hls(Some("_HLS_part=1")),
+            Err(ParamError::Invalid("_HLS_part"))
+        );
+        for bad in [
+            "_HLS_msn=-1",
+            "_HLS_msn=1&_HLS_msn=2",
+            "_HLS_skip=NO",
+            "replayGops=1",
+        ] {
+            assert!(parse_hls(Some(bad)).is_err(), "{bad}");
+        }
     }
 }

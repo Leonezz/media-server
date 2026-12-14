@@ -8,8 +8,8 @@ use thiserror::Error;
 use webrtc_signaling::WebRtcSignalingError;
 
 use crate::sessions::{
-    cmaf::errors::CmafIngestSessionError, httpflv::errors::HttpFlvSessionError,
-    httpfmp4::errors::HttpFmp4SessionError,
+    cmaf::errors::CmafIngestSessionError, cmaf_packager::errors::CmafPackagerError,
+    httpflv::errors::HttpFlvSessionError, httpfmp4::errors::HttpFmp4SessionError,
 };
 
 #[derive(Error, Debug)]
@@ -108,6 +108,29 @@ impl From<CmafIngestSessionError> for HttpServerError {
             }
             E::InitTimeout | E::ReadIdleTimeout => StatusCode::REQUEST_TIMEOUT,
             E::Io(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+        .into()
+    }
+}
+
+impl From<CmafPackagerError> for HttpServerError {
+    fn from(value: CmafPackagerError) -> Self {
+        use CmafPackagerError as E;
+        match value {
+            E::Forbidden => StatusCode::FORBIDDEN,
+            E::StreamCenterError(StreamCenterError::StreamNotFound(_)) | E::NotFound => {
+                StatusCode::NOT_FOUND
+            }
+            E::StreamCenterError(StreamCenterError::Busy | StreamCenterError::Closed)
+            | E::InitTimeout
+            | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
+            E::StreamCenterError(StreamCenterError::InvalidLayer(_))
+            | E::Mp4AdapterError(_)
+            | E::BadRequest(_) => StatusCode::BAD_REQUEST,
+            E::NoCompatibleTracks | E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
+                StatusCode::NOT_ACCEPTABLE
+            }
+            E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
         .into()
     }

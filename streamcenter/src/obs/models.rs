@@ -104,6 +104,7 @@ pub fn play_protocol_label(p: &PlayProtocol) -> &str {
         PlayProtocol::RTMP => "rtmp",
         PlayProtocol::HTTPFLV => "httpflv",
         PlayProtocol::HTTPFMP4 => "httpfmp4",
+        PlayProtocol::HLS => "hls",
         PlayProtocol::RTSP => "rtsp",
         PlayProtocol::WebRTC => "webrtc",
         PlayProtocol::MoQ => "moq",

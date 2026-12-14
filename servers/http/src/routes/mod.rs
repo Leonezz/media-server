@@ -1,5 +1,6 @@
 pub mod cmaf;
 pub mod hello;
+pub mod hls;
 pub mod httpflv;
 pub mod httpfmp4;
 pub mod observability;

@@ -43,6 +43,7 @@ fn router(auth: AdmissionService, bus: WebRtcSignaling, center: &StreamCenter) -
         observability: ObservabilityHub::noop(),
         auth,
         client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
     })
 }
 
@@ -477,6 +478,7 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         observability: ObservabilityHub::noop(),
         auth,
         client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
     });
     let fetch = |path| {
         app.clone()
@@ -608,6 +610,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         observability: ObservabilityHub::noop(),
         auth: public_auth,
         client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
     });
     let denied_push = app
         .clone()
@@ -640,6 +643,7 @@ async fn httpfmp4_and_cmaf_ingest_auth_methods_and_conflict() {
         observability: ObservabilityHub::noop(),
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
     });
     assert_eq!(
         dev_app
@@ -709,6 +713,7 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
         observability: hub.clone(),
         auth: AdmissionService::local_development(),
         client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
     });
 
     let wire = build_cmaf_vp8_aac_wire();
@@ -796,5 +801,539 @@ async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
             .any(|s| s.meta.kind == "httpfmp4_session"),
         "expected httpfmp4_session archive"
     );
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn hls_validation_auth_and_missing_stream() {
+    let public_auth = AdmissionService::public_playback(vec![PlayIntent {
+        stream: StreamIdentifier::new("live".into(), "pubhls".into()).unwrap(),
+        options: Default::default(),
+    }])
+    .unwrap();
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle,
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: public_auth,
+        client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
+    });
+
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/hls/v1/live/pubhls/master.m3u8",
+                Body::empty()
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/hls/v1/live/other/master.m3u8",
+                Body::empty()
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for bad in [
+        "/hls/v1/live/pubhls/index.m3u8?_HLS_part=1",
+        "/hls/v1/live/pubhls/init.mp4?_HLS_msn=0",
+        "/hls/v1/live/pubhls/layers/h/master.m3u8",
+        "/hls/v1/live/pubhls/layers/h/index.m3u8?layer=l",
+        "/hls/v1/live/pubhls/unknown.txt",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(request(Method::GET, bad, Body::empty()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    };
+    use mp4_adapter::cmaf::CmafSegmenterConfig;
+    use stream_center::gop::MediaFrame;
+
+    use crate::sessions::cmaf_packager::{CmafPackagerConfig, CmafPackagerManager};
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let hub = ObservabilityHub::with_defaults();
+
+    let packager = CmafPackagerManager::new(CmafPackagerConfig {
+        segmenter: CmafSegmenterConfig {
+            min_segment_duration_ns: 400_000_000,
+            target_segment_duration_ns: 1_000_000_000,
+            part_target_duration_ns: 150_000_000,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: hub.clone(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+    });
+
+    let sid = StreamIdentifier::new("live".into(), "hls_rt".into()).unwrap();
+    let mut pub_handle = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    pub_handle.ignore_control();
+
+    let vcfg = VideoConfig::from(Vp8VideoConfig {
+        width: Some(320),
+        height: Some(180),
+        ..Vp8VideoConfig::default()
+    });
+    let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+    let afmt = acfg.audio_format().unwrap();
+    pub_handle
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    pub_handle
+        .send(MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(acfg),
+        })
+        .await
+        .unwrap();
+
+    async fn send_pair(pub_handle: &mut stream_center::events::Publication, ts_ns: u64, key: bool) {
+        let vf = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[
+                    0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                ]),
+            },
+        };
+        let af = MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ts_ns,
+            ),
+            payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+        };
+        pub_handle.send(vf).await.unwrap();
+        pub_handle.send(af).await.unwrap();
+    }
+
+    // Initial 300ms: triggers 1 part (at 200ms).
+    send_pair(&mut pub_handle, 0, true).await;
+    send_pair(&mut pub_handle, 200_000_000, false).await;
+
+    let master_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/hls_rt/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(master_resp.status(), StatusCode::OK);
+    let master_text = String::from_utf8(
+        to_bytes(master_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::HlsPlaylist::Master(master) =
+        hls_formats::parse_playlist(&master_text).unwrap()
+    else {
+        panic!("expected master playlist");
+    };
+    assert_eq!(master.variants.len(), 1);
+    assert_eq!(master.variants[0].uri, "index.m3u8");
+    assert_eq!(master.variants[0].codecs.as_deref(), Some("vp08,mp4a.40.2"));
+
+    let live_index = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/hls_rt/index.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(live_index.status(), StatusCode::OK);
+    let live_text = String::from_utf8(
+        to_bytes(live_index.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::HlsPlaylist::Media(live_media) =
+        hls_formats::parse_playlist(&live_text).unwrap()
+    else {
+        panic!("expected media playlist");
+    };
+    assert!(
+        live_media
+            .server_control
+            .is_some_and(|s| s.can_block_reload)
+    );
+    assert!(!live_media.end_list);
+    assert!(!live_media.preload_hints.is_empty());
+
+    // Start blocking playlist reload for msn=1, part=0 AND blocking preload part_1_0.m4s BEFORE segment 1 closes.
+    let reload_task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(request(
+                Method::GET,
+                "/hls/v1/live/hls_rt/index.m3u8?_HLS_msn=1&_HLS_part=0",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+        }
+    });
+    let preload_task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(request(
+                Method::GET,
+                "/hls/v1/live/hls_rt/part_1_0.m4s",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+        }
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // Keyframe at 500ms cuts segment 0; frames at 700ms emit part_1_0.m4s.
+    send_pair(&mut pub_handle, 500_000_000, true).await;
+    send_pair(&mut pub_handle, 700_000_000, false).await;
+
+    let reload_resp = tokio::time::timeout(std::time::Duration::from_secs(3), reload_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reload_resp.status(), StatusCode::OK);
+    let part_resp = tokio::time::timeout(std::time::Duration::from_secs(3), preload_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(part_resp.status(), StatusCode::OK);
+    assert!(
+        !to_bytes(part_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Finish publication -> final playlist has #EXT-X-ENDLIST and full seg_*.m4s demuxes cleanly.
+    pub_handle.close().await.unwrap();
+    let vod_like = {
+        let mut parsed = None;
+        for _ in 0..30 {
+            let final_index = app
+                .clone()
+                .oneshot(request(
+                    Method::GET,
+                    "/hls/v1/live/hls_rt/index.m3u8",
+                    Body::empty(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(final_index.status(), StatusCode::OK);
+            let final_text = String::from_utf8(
+                to_bytes(final_index.into_body(), 64 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            let hls_formats::HlsPlaylist::Media(media) =
+                hls_formats::parse_playlist(&final_text).unwrap()
+            else {
+                panic!("expected media playlist");
+            };
+            if media.end_list {
+                parsed = Some(media);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        parsed.expect("expected ENDLIST after publisher close")
+    };
+    assert!(vod_like.end_list);
+    assert!(vod_like.segments.len() >= 2);
+
+    let init_bytes = to_bytes(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/hls/v1/live/hls_rt/init.mp4",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+            .into_body(),
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let seg0_bytes = to_bytes(
+        app.clone()
+            .oneshot(request(
+                Method::GET,
+                "/hls/v1/live/hls_rt/seg_0.m4s",
+                Body::empty(),
+            ))
+            .await
+            .unwrap()
+            .into_body(),
+        1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let mut demux = mp4_adapter::live::Fmp4StreamDemuxEngine::new(
+        mp4_adapter::live::Fmp4StreamDemuxConfig::default(),
+    );
+    let mut out_frames = Vec::new();
+    demux.push_bytes(&init_bytes, &mut out_frames).unwrap();
+    demux.push_bytes(&seg0_bytes, &mut out_frames).unwrap();
+    demux.finish_eof().unwrap();
+    assert!(
+        out_frames
+            .iter()
+            .any(|f| matches!(f, MediaFrame::Video { .. }))
+    );
+    assert!(
+        out_frames
+            .iter()
+            .any(|f| matches!(f, MediaFrame::Audio { .. }))
+    );
+
+    assert!(
+        hub.list_nodes(None, true)
+            .iter()
+            .any(|s| s.meta.kind == "hls_session"),
+        "expected hls_session observability node"
+    );
+
+    packager.shutdown();
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn hls_simulcast_master_routes_layer_variants() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    };
+    use stream_center::{events::StreamTrackIds, gop::MediaFrame};
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = crate::sessions::cmaf_packager::CmafPackagerManager::default();
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+    });
+
+    let sid = StreamIdentifier::new("live".into(), "hls_sim".into()).unwrap();
+    let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid);
+    req.track_ids = StreamTrackIds {
+        simulcast_rids: vec!["h".to_owned(), "l".to_owned()],
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        announced_audio_codec: Some(AudioCodecCommon::AAC),
+        ..Default::default()
+    };
+    let mut pub_handle = handle.publish(req).await.unwrap();
+    pub_handle.ignore_control();
+
+    let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+    let afmt = acfg.audio_format().unwrap();
+    pub_handle
+        .send(MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(acfg),
+        })
+        .await
+        .unwrap();
+
+    for (rid, w, h) in [("h", 640u32, 360u32), ("l", 320u32, 180u32)] {
+        pub_handle
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                    width: Some(w),
+                    height: Some(h),
+                    ..Vp8VideoConfig::default()
+                })),
+                layer_id: Some(rid.to_owned()),
+            })
+            .await
+            .unwrap();
+    }
+
+    for (ts, is_key) in [
+        (0u64, true),
+        (150_000_000u64, false),
+        (300_000_000u64, false),
+        (360_000_000u64, false),
+    ] {
+        for rid in ["h", "l"] {
+            let mut info = VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if is_key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts),
+            );
+            info.layer_id = Some(rid.to_owned());
+            pub_handle
+                .send(MediaFrame::Video {
+                    frame_info: info,
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: Bytes::from_static(&[
+                            0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                        ]),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        pub_handle
+            .send(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ts,
+                ),
+                payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/hls_sim/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::HlsPlaylist::Master(master) = hls_formats::parse_playlist(&body).unwrap()
+    else {
+        panic!("expected master playlist");
+    };
+    let uris: Vec<&str> = master.variants.iter().map(|v| v.uri.as_str()).collect();
+    assert_eq!(uris, vec!["layers/h/index.m3u8", "layers/l/index.m3u8"]);
+
+    for uri in uris {
+        let layer_resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/hls/v1/live/hls_sim/{uri}"),
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(layer_resp.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            to_bytes(layer_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(matches!(
+            hls_formats::parse_playlist(&text).unwrap(),
+            hls_formats::HlsPlaylist::Media(_)
+        ));
+    }
+
+    pub_handle.close().await.unwrap();
+    packager.shutdown();
     center_task.abort();
 }

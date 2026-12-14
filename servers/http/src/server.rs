@@ -17,7 +17,9 @@ use crate::{
     errors::{HttpServerError, HttpServerResult},
     routes,
     sessions::{
-        cmaf::obs::CmafIngestSessionObs, httpflv::obs::HttpFlvSessionObs,
+        cmaf::obs::CmafIngestSessionObs,
+        cmaf_packager::{CmafPackagerManager, obs::HlsSessionObs},
+        httpflv::obs::HttpFlvSessionObs,
         httpfmp4::obs::HttpFmp4SessionObs,
     },
 };
@@ -31,6 +33,7 @@ pub struct HttpServerContext {
     pub observability: ObservabilityHub,
     pub auth: AdmissionService,
     pub client_ice_servers: Vec<IceServerConfig>,
+    pub cmaf_packager: CmafPackagerManager,
 }
 
 /// Per-listener limits are shared by all clones of the router. Requests
@@ -91,7 +94,11 @@ async fn limit_request(
         (&Method::PATCH, _) => capacity.control,
         (
             &Method::GET,
-            "/live_stream/v1/{app}/{stream}" | "/fmp4/v1/{app}/{stream}" | "/rest/v1/events/stream",
+            "/live_stream/v1/{app}/{stream}"
+            | "/fmp4/v1/{app}/{stream}"
+            | "/hls/v1/{app}/{stream}/{file}"
+            | "/hls/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/rest/v1/events/stream",
         ) => capacity.streams,
         _ => capacity.queries,
     };
@@ -159,6 +166,7 @@ impl HttpServer {
                 observability: ObservabilityHub::noop(),
                 auth,
                 client_ice_servers: Vec::new(),
+                cmaf_packager: CmafPackagerManager::default(),
             },
         })
     }
@@ -273,6 +281,14 @@ impl HttpServer {
                 post(routes::cmaf::serve_ingest)
                     .put(routes::cmaf::serve_ingest)
                     .options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/hls/v1/{app}/{stream}/{file}",
+                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/hls/v1/{app}/{stream}/layers/{layer}/{file}",
+                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
             );
         let router = if context.signaling.is_some() {
             router
@@ -314,53 +330,57 @@ impl HttpServer {
         use hyper_util::rt::{TokioIo, TokioTimer};
         use tower::ServiceExt;
 
+        let packager = self.context.cmaf_packager.clone();
         let app = Self::build_router(self.context);
-        server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
-            let app = app.clone();
-            async move {
-                let shutdown = stop.clone();
-                let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                    let app = app.clone();
-                    let stop = stop.clone();
-                    async move {
-                        let mut req = req.map(Body::new);
-                        req.extensions_mut().insert(ConnectInfo(peer));
-                        let response = tokio::select! {
-                            biased;
-                            _=stop.cancelled()=>StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                            response=app.oneshot(req)=>response?,
-                        };
-                        Ok::<_, std::convert::Infallible>(response.map(|body| {
-                            use http_body::Body as _;
-                            if body.size_hint().exact().is_some() {
-                                return body;
-                            }
-                            Body::from_stream(
-                                body.into_data_stream().take_until(stop.cancelled_owned()),
-                            )
-                        }))
+        let serve_result =
+            server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
+                let app = app.clone();
+                async move {
+                    let shutdown = stop.clone();
+                    let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let app = app.clone();
+                        let stop = stop.clone();
+                        async move {
+                            let mut req = req.map(Body::new);
+                            req.extensions_mut().insert(ConnectInfo(peer));
+                            let response = tokio::select! {
+                                biased;
+                                _=stop.cancelled()=>StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                                response=app.oneshot(req)=>response?,
+                            };
+                            Ok::<_, std::convert::Infallible>(response.map(|body| {
+                                use http_body::Body as _;
+                                if body.size_hint().exact().is_some() {
+                                    return body;
+                                }
+                                Body::from_stream(
+                                    body.into_data_stream().take_until(stop.cancelled_owned()),
+                                )
+                            }))
+                        }
+                    });
+                    let conn = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(std::time::Duration::from_secs(10))
+                        .max_buf_size(64 * 1024)
+                        .serve_connection(TokioIo::new(socket), service);
+                    tokio::pin!(conn);
+                    let result = tokio::select! {
+                        result=&mut conn=>result,
+                        _=shutdown.cancelled()=>{
+                            conn.as_mut().graceful_shutdown();
+                            conn.await
+                        }
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(%peer,closed=error.is_closed(),"HTTP connection ended");
                     }
-                });
-                let conn = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(std::time::Duration::from_secs(10))
-                    .max_buf_size(64 * 1024)
-                    .serve_connection(TokioIo::new(socket), service);
-                tokio::pin!(conn);
-                let result = tokio::select! {
-                    result=&mut conn=>result,
-                    _=shutdown.cancelled()=>{
-                        conn.as_mut().graceful_shutdown();
-                        conn.await
-                    }
-                };
-                if let Err(error) = result {
-                    tracing::debug!(%peer,closed=error.is_closed(),"HTTP connection ended");
                 }
-            }
-        })
-        .await
-        .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")))
+            })
+            .await
+            .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")));
+        packager.shutdown();
+        serve_result
     }
 }
 
@@ -377,7 +397,8 @@ async fn media_response(
     let flv = route.starts_with("/live_stream/");
     let fmp4 = route.starts_with("/fmp4/");
     let cmaf = route.starts_with("/cmaf/");
-    let media = flv || fmp4 || cmaf || route.starts_with("/webrtc/");
+    let hls = route.starts_with("/hls/");
+    let media = flv || fmp4 || cmaf || hls || route.starts_with("/webrtc/");
     if !media && !route.starts_with("/debug/") {
         let mut response = next.run(req).await;
         routes::observability::apply_obs_cors(response.headers_mut());
@@ -402,6 +423,8 @@ async fn media_response(
             HttpFmp4SessionObs::on_request_status(resp.status());
         } else if cmaf {
             CmafIngestSessionObs::on_request_status(resp.status());
+        } else if hls {
+            HlsSessionObs::on_request_status(resp.status());
         }
     }
     if media {
@@ -414,6 +437,8 @@ async fn media_response(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             HeaderValue::from_static(if flv || fmp4 {
                 "GET, OPTIONS"
+            } else if hls {
+                "GET, HEAD, OPTIONS"
             } else if cmaf {
                 "POST, PUT, OPTIONS"
             } else {

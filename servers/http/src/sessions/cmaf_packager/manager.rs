@@ -1,0 +1,702 @@
+//! Shared background CMAF segmenter lifecycle manager and LL-HLS blocking handle.
+//!
+//! Each active `(StreamIdentifier, Option<LayerId>, TrackSelection)` owns at most one
+//! background `StreamCenter` subscription + `CmafSegmenter` task whose outputs live in an
+//! in-memory sliding window (`CmafWindow`), reusable across HLS, LL-HLS, and future DASH.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use hls_formats::MediaPlaylist;
+use mp4_adapter::cmaf::{CmafEvent, CmafInitSegment, CmafSegmenter, CmafSegmenterConfig};
+use observability::ObservabilityHub;
+use server_utils::auth::Grant;
+use stream_center::{
+    errors::StreamCenterError,
+    events::{PublicationKey, SubscribeRequest},
+    gop::MediaFrame,
+    stream_center::StreamCenterHandle,
+    stream_source::PlayProtocol,
+};
+use stream_types::{PlaybackOptions, StreamIdentifier, TrackSelection};
+use tokio::sync::watch;
+use tokio_util::{bytes::Bytes, sync::CancellationToken};
+
+use super::{
+    errors::{CmafPackagerError, CmafPackagerResult},
+    obs::HlsSessionObs,
+    window::{CmafCursor, CmafWindow},
+};
+
+#[derive(Debug, Clone)]
+pub struct CmafPackagerConfig {
+    pub window_segments: usize,
+    pub idle_timeout: Duration,
+    pub eos_grace: Duration,
+    pub init_timeout: Duration,
+    pub block_timeout: Duration,
+    pub segmenter: CmafSegmenterConfig,
+}
+
+impl Default for CmafPackagerConfig {
+    fn default() -> Self {
+        Self {
+            window_segments: 6,
+            idle_timeout: Duration::from_secs(30),
+            eos_grace: Duration::from_secs(15),
+            init_timeout: Duration::from_secs(5),
+            block_timeout: Duration::from_secs(6),
+            segmenter: CmafSegmenterConfig::default(),
+        }
+    }
+}
+
+type PackagerKey = (StreamIdentifier, Option<String>, u8);
+
+fn track_key(tracks: TrackSelection) -> u8 {
+    match tracks {
+        TrackSelection::Auto => 0,
+        TrackSelection::AudioOnly => 1,
+        TrackSelection::VideoOnly => 2,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ManagedPackager {
+    publication_key: PublicationKey,
+    handle: Arc<CmafPackagerHandle>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CmafPackagerManager {
+    config: CmafPackagerConfig,
+    packagers: Arc<RwLock<HashMap<PackagerKey, ManagedPackager>>>,
+    shutdown: CancellationToken,
+}
+
+impl CmafPackagerManager {
+    pub fn new(config: CmafPackagerConfig) -> Self {
+        Self {
+            config,
+            packagers: Arc::new(RwLock::new(HashMap::new())),
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// Return the active CMAF packager for `(stream, options)`, lazily spawning one against the
+    /// live publication returned by `StreamCenter::describe` if none exists (or if replaced).
+    pub async fn get_or_start(
+        &self,
+        stream: &StreamIdentifier,
+        options: &PlaybackOptions,
+        center: &StreamCenterHandle,
+        obs_hub: &ObservabilityHub,
+    ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
+        let key: PackagerKey = (
+            stream.clone(),
+            options.preferred_layer().map(str::to_owned),
+            track_key(options.tracks()),
+        );
+        let desc = match center
+            .describe_layer(stream, options.preferred_layer())
+            .await
+        {
+            Ok(desc) => desc,
+            Err(err @ StreamCenterError::StreamNotFound(_)) => {
+                // Allow active / EOS-grace packager windows to serve `#EXT-X-ENDLIST` and
+                // trailing segments briefly after the publisher closes.
+                let guard = self.packagers.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.get(&key)
+                    && !existing.handle.is_failed()
+                {
+                    existing.handle.touch();
+                    return Ok(existing.handle.clone());
+                }
+                return Err(err.into());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let pub_key = desc.key();
+
+        {
+            let guard = self.packagers.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&key)
+                && existing.publication_key == pub_key
+                && !existing.handle.is_failed()
+            {
+                existing.handle.touch();
+                return Ok(existing.handle.clone());
+            }
+        }
+
+        let mut guard = self.packagers.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key)
+            && existing.publication_key == pub_key
+            && !existing.handle.is_failed()
+        {
+            existing.handle.touch();
+            return Ok(existing.handle.clone());
+        }
+
+        let (watch_tx, _) = watch::channel(CmafCursor::default());
+        let handle = Arc::new(CmafPackagerHandle {
+            config: self.config.clone(),
+            window: RwLock::new(CmafWindow::new(self.config.window_segments)),
+            watch_tx,
+            terminal_error: RwLock::new(None),
+            last_accessed_unix_ms: AtomicI64::new(now_unix_ms()),
+        });
+        handle.touch();
+
+        guard.insert(
+            key.clone(),
+            ManagedPackager {
+                publication_key: pub_key.clone(),
+                handle: handle.clone(),
+            },
+        );
+        drop(guard);
+
+        let packagers = self.packagers.clone();
+        let stop = self.shutdown.child_token();
+        let task_handle = handle.clone();
+        let center_clone = center.clone();
+        let options_clone = options.clone();
+        let obs = HlsSessionObs::register(
+            obs_hub,
+            stream.to_string(),
+            options.preferred_layer().map(str::to_owned),
+        );
+
+        tokio::spawn(async move {
+            run_packager_loop(
+                key,
+                pub_key,
+                options_clone,
+                center_clone,
+                obs,
+                task_handle,
+                packagers,
+                stop,
+            )
+            .await;
+        });
+
+        Ok(handle)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TerminalReason {
+    StreamNotFound,
+    NoCompatibleTracks,
+    Mp4Adapter(String),
+    StreamCenter,
+}
+
+impl TerminalReason {
+    fn to_error(&self) -> CmafPackagerError {
+        match self {
+            Self::StreamNotFound => CmafPackagerError::NotFound,
+            Self::NoCompatibleTracks => CmafPackagerError::NoCompatibleTracks,
+            Self::Mp4Adapter(msg) => CmafPackagerError::Mp4AdapterError(
+                mp4_adapter::errors::Mp4AdapterError::InvalidFragment(msg.clone()),
+            ),
+            Self::StreamCenter => CmafPackagerError::StreamCenterError(StreamCenterError::Closed),
+        }
+    }
+}
+
+pub struct CmafPackagerHandle {
+    config: CmafPackagerConfig,
+    window: RwLock<CmafWindow>,
+    watch_tx: watch::Sender<CmafCursor>,
+    terminal_error: RwLock<Option<TerminalReason>>,
+    last_accessed_unix_ms: AtomicI64,
+}
+
+impl std::fmt::Debug for CmafPackagerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmafPackagerHandle")
+            .field("cursor", &*self.watch_tx.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CmafPackagerHandle {
+    #[inline]
+    pub fn touch(&self) {
+        self.last_accessed_unix_ms
+            .store(now_unix_ms(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn last_accessed_age(&self) -> Duration {
+        let last = self.last_accessed_unix_ms.load(Ordering::Relaxed);
+        let diff_ms = now_unix_ms().saturating_sub(last).max(0) as u64;
+        Duration::from_millis(diff_ms)
+    }
+
+    #[inline]
+    pub fn is_failed(&self) -> bool {
+        self.watch_tx.borrow().failed
+    }
+
+    fn set_failed(&self, reason: TerminalReason) {
+        *self
+            .terminal_error
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+        let next = {
+            let mut win = self.window.write().unwrap_or_else(|e| e.into_inner());
+            win.mark_failed();
+            win.cursor
+        };
+        let _ = self.watch_tx.send(next);
+    }
+
+    fn terminal_or_default(&self) -> CmafPackagerError {
+        self.terminal_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(CmafPackagerError::NotFound, TerminalReason::to_error)
+    }
+
+    pub async fn wait_init_ready(&self, grant: &Grant) -> CmafPackagerResult<()> {
+        self.touch();
+        let mut rx = self.watch_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + self.config.init_timeout;
+        loop {
+            let c = *rx.borrow_and_update();
+            if c.failed {
+                return Err(self.terminal_or_default());
+            }
+            if c.init_ready {
+                return Ok(());
+            }
+            if c.ended {
+                return Err(CmafPackagerError::NotFound);
+            }
+            tokio::select! {
+                biased;
+                _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
+                _ = tokio::time::sleep_until(deadline) => return Err(CmafPackagerError::InitTimeout),
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(self.terminal_or_default());
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn wait_ready(&self, grant: &Grant) -> CmafPackagerResult<()> {
+        self.touch();
+        let mut rx = self.watch_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + self.config.init_timeout;
+        loop {
+            let c = *rx.borrow_and_update();
+            if c.failed {
+                return Err(self.terminal_or_default());
+            }
+            if c.init_ready && (c.latest_part.is_some() || c.latest_msn.is_some() || c.ended) {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
+                _ = tokio::time::sleep_until(deadline) => return Err(CmafPackagerError::InitTimeout),
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(self.terminal_or_default());
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn wait_for_playlist(
+        &self,
+        msn: Option<u64>,
+        part: Option<u32>,
+        grant: &Grant,
+    ) -> CmafPackagerResult<()> {
+        self.touch();
+        let Some(target_msn) = msn else {
+            return self.wait_ready(grant).await;
+        };
+
+        let mut rx = self.watch_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + self.config.block_timeout;
+        loop {
+            let c = *rx.borrow_and_update();
+            if c.failed {
+                return Err(self.terminal_or_default());
+            }
+            if c.ended && c.init_ready {
+                return Ok(());
+            }
+            let satisfied = c.init_ready
+                && match part {
+                    Some(target_part) => {
+                        c.current_msn > target_msn
+                            || c.latest_part.is_some_and(|(lm, lp)| {
+                                lm > target_msn || (lm == target_msn && lp >= target_part)
+                            })
+                    }
+                    None => {
+                        c.current_msn > target_msn
+                            || c.latest_msn.is_some_and(|lm| lm >= target_msn)
+                    }
+                };
+            if satisfied {
+                return Ok(());
+            }
+
+            tokio::select! {
+                biased;
+                _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
+                _ = tokio::time::sleep_until(deadline) => return Err(CmafPackagerError::BlockTimeout),
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(self.terminal_or_default());
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn get_init(&self, grant: &Grant) -> CmafPackagerResult<CmafInitSegment> {
+        self.touch();
+        self.wait_init_ready(grant).await?;
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .init
+            .clone()
+            .ok_or(CmafPackagerError::NotFound)
+    }
+
+    pub fn get_segment(&self, msn: u64) -> CmafPackagerResult<Bytes> {
+        self.touch();
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_segment_bytes(msn)
+            .ok_or(CmafPackagerError::NotFound)
+    }
+
+    pub async fn get_part_blocking(
+        &self,
+        msn: u64,
+        part_index: u32,
+        grant: &Grant,
+    ) -> CmafPackagerResult<Bytes> {
+        self.touch();
+        let mut rx = self.watch_tx.subscribe();
+        let deadline = tokio::time::Instant::now() + self.config.block_timeout;
+
+        loop {
+            if let Some(bytes) = self
+                .window
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_part_bytes(msn, part_index)
+            {
+                return Ok(bytes);
+            }
+            let c = *rx.borrow_and_update();
+            if c.failed {
+                return Err(self.terminal_or_default());
+            }
+            if c.ended || msn < c.current_msn {
+                return Err(CmafPackagerError::NotFound);
+            }
+            if let Some((lm, lp)) = c.latest_part
+                && lm == msn
+                && lp >= part_index
+            {
+                return Err(CmafPackagerError::NotFound);
+            }
+
+            tokio::select! {
+                biased;
+                _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
+                _ = tokio::time::sleep_until(deadline) => return Err(CmafPackagerError::BlockTimeout),
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(CmafPackagerError::NotFound);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn render_hls_media_playlist(&self) -> MediaPlaylist {
+        self.touch();
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .render_hls_media_playlist(
+                self.config.segmenter.part_target_duration_ns,
+                self.config.segmenter.target_segment_duration_ns,
+            )
+    }
+
+    pub fn init_info(&self) -> Option<CmafInitSegment> {
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .init
+            .clone()
+    }
+
+    pub fn estimated_bandwidth_bps(&self) -> u64 {
+        self.window
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .estimated_bandwidth_bps()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_packager_loop(
+    key: PackagerKey,
+    pub_key: PublicationKey,
+    options: PlaybackOptions,
+    center: StreamCenterHandle,
+    mut obs: HlsSessionObs,
+    handle: Arc<CmafPackagerHandle>,
+    packagers: Arc<RwLock<HashMap<PackagerKey, ManagedPackager>>>,
+    stop: CancellationToken,
+) {
+    let stream_key = key.0.to_string();
+    let request = SubscribeRequest::same_publication(PlayProtocol::HLS, pub_key, options.clone());
+    let mut subscription = match center.subscribe(request).await {
+        Ok(sub) => sub,
+        Err(StreamCenterError::StreamNotFound(_)) => {
+            handle.set_failed(TerminalReason::StreamNotFound);
+            remove_if_same(&packagers, &key, &handle);
+            obs.close(&stream_key, "stream_not_found");
+            return;
+        }
+        Err(_) => {
+            handle.set_failed(TerminalReason::StreamCenter);
+            remove_if_same(&packagers, &key, &handle);
+            obs.close(&stream_key, "subscribe_failed");
+            return;
+        }
+    };
+
+    let mut has_audio = options.tracks().audio() && subscription.has_audio();
+    let mut has_video = options.tracks().video() && subscription.has_video();
+    let mut audio = subscription.snapshot().audio.codec();
+    let mut video = subscription.snapshot().video.codec();
+
+    if has_video && let Err(error) = subscription.request_keyframe() {
+        tracing::debug!(%error, "HLS CMAF packager keyframe request was not delivered");
+    }
+
+    let mut pending = VecDeque::new();
+    let mut pending_bytes = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    while pending.len() < 32 && ((has_audio && audio.is_none()) || (has_video && video.is_none())) {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                remove_if_same(&packagers, &key, &handle);
+                obs.close(&stream_key, "shutdown");
+                return;
+            }
+            res = tokio::time::timeout_at(deadline, subscription.recv()) => {
+                let Ok(next) = res else { break };
+                let Some(frame) = (match next {
+                    Ok(v) => v,
+                    Err(_) => {
+                        handle.set_failed(TerminalReason::StreamCenter);
+                        remove_if_same(&packagers, &key, &handle);
+                        obs.close(&stream_key, "stream_error");
+                        return;
+                    }
+                }) else { break };
+                match &frame {
+                    MediaFrame::AudioConfig { config, .. } => audio = Some(config.as_ref().into()),
+                    MediaFrame::Audio { frame_info, .. } => audio = Some(frame_info.codec_id),
+                    MediaFrame::VideoConfig { config, .. } => video = Some(config.as_ref().into()),
+                    MediaFrame::Video { frame_info, .. } => video = Some(frame_info.codec_id),
+                    MediaFrame::Metadata { .. } => {}
+                }
+                pending_bytes += frame.retained_bytes();
+                if pending_bytes > 8 * 1024 * 1024 {
+                    break;
+                }
+                pending.push_back(frame);
+            }
+        }
+    }
+
+    has_audio &= audio.is_some();
+    has_video &= video.is_some();
+    if options.negotiate(has_audio, has_video).is_err() {
+        handle.set_failed(TerminalReason::NoCompatibleTracks);
+        remove_if_same(&packagers, &key, &handle);
+        obs.close(&stream_key, "no_compatible_tracks");
+        return;
+    }
+
+    let mut seg_cfg = handle.config.segmenter;
+    seg_cfg.expect_video = has_video;
+    seg_cfg.expect_audio = has_audio;
+
+    let mut segmenter = match CmafSegmenter::new(seg_cfg) {
+        Ok(s) => s,
+        Err(err) => {
+            handle.set_failed(TerminalReason::Mp4Adapter(err.to_string()));
+            remove_if_same(&packagers, &key, &handle);
+            obs.close(&stream_key, "segmenter_init_failed");
+            return;
+        }
+    };
+
+    obs.on_connected(&stream_key, subscription.id(), has_video, has_audio);
+
+    for frame in pending.drain(..) {
+        match segmenter.push_frame(&frame) {
+            Ok(events) => apply_events(&handle, &obs, events),
+            Err(err) => {
+                handle.set_failed(TerminalReason::Mp4Adapter(err.to_string()));
+                remove_if_same(&packagers, &key, &handle);
+                obs.close(&stream_key, "mux_error");
+                return;
+            }
+        }
+    }
+
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut close_reason = "eos";
+    let mut keep_after_eos = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                close_reason = "shutdown";
+                break;
+            }
+            _ = idle_tick.tick() => {
+                if handle.last_accessed_age() >= handle.config.idle_timeout {
+                    close_reason = "idle_timeout";
+                    break;
+                }
+            }
+            msg = subscription.recv() => {
+                match msg {
+                    Ok(Some(frame)) => {
+                        match segmenter.push_frame(&frame) {
+                            Ok(events) => apply_events(&handle, &obs, events),
+                            Err(err) => {
+                                handle.set_failed(TerminalReason::Mp4Adapter(err.to_string()));
+                                close_reason = "mux_error";
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        match segmenter.finish() {
+                            Ok(events) => {
+                                apply_events(&handle, &obs, events);
+                                let next = {
+                                    let mut win =
+                                        handle.window.write().unwrap_or_else(|e| e.into_inner());
+                                    win.mark_ended();
+                                    win.cursor
+                                };
+                                let _ = handle.watch_tx.send(next);
+                                keep_after_eos = true;
+                            }
+                            Err(err) => {
+                                handle.set_failed(TerminalReason::Mp4Adapter(err.to_string()));
+                                close_reason = "mux_eos_error";
+                            }
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        handle.set_failed(TerminalReason::StreamCenter);
+                        close_reason = "stream_error";
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if keep_after_eos {
+        tokio::select! {
+            _ = stop.cancelled() => { close_reason = "shutdown"; }
+            _ = tokio::time::sleep(handle.config.eos_grace) => {}
+        }
+    }
+
+    remove_if_same(&packagers, &key, &handle);
+    obs.close(&stream_key, close_reason);
+}
+
+fn apply_events(handle: &CmafPackagerHandle, obs: &HlsSessionObs, events: Vec<CmafEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    let next = {
+        let mut win = handle.window.write().unwrap_or_else(|e| e.into_inner());
+        for ev in events {
+            match ev {
+                CmafEvent::Init(init) => {
+                    obs.on_init_ready(init.bytes.len());
+                    win.set_init(init);
+                }
+                CmafEvent::Part(part) => {
+                    obs.on_part_produced(part.bytes.len());
+                    win.push_part(part);
+                }
+                CmafEvent::Segment(seg) => {
+                    obs.on_segment_produced();
+                    win.push_segment(seg);
+                }
+            }
+        }
+        win.cursor
+    };
+    let _ = handle.watch_tx.send(next);
+}
+
+fn remove_if_same(
+    packagers: &RwLock<HashMap<PackagerKey, ManagedPackager>>,
+    key: &PackagerKey,
+    handle: &Arc<CmafPackagerHandle>,
+) {
+    let mut guard = packagers.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(key)
+        && Arc::ptr_eq(&existing.handle, handle)
+    {
+        guard.remove(key);
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}

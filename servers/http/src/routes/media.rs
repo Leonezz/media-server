@@ -11,9 +11,9 @@ use server_utils::{
         AuthCredential, AuthProtocol, AuthorizedRequest, Intent, PlayIntent, PublishIntent,
         RequestMeta, ResourceAction, ResourceIntent, authorize,
     },
-    params::{FlvMode, ParamError, decode_segment, parse_flv, parse_playback},
+    params::{FlvMode, HlsQuery, ParamError, decode_segment, parse_flv, parse_hls, parse_playback},
 };
-use stream_types::StreamIdentifier;
+use stream_types::{LayerId, LayerSelection, PlaybackOptions, StreamIdentifier};
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
@@ -23,6 +23,22 @@ use crate::{
 pub(crate) struct Flv(pub AuthorizedRequest<PlayIntent>, pub FlvMode);
 pub(crate) struct Fmp4(pub AuthorizedRequest<PlayIntent>);
 pub(crate) struct CmafIngest(pub AuthorizedRequest<PublishIntent>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HlsAsset {
+    MasterPlaylist,
+    MediaPlaylist,
+    InitSegment,
+    MediaSegment(u64),
+    PartialSegment(u64, u32),
+}
+
+pub(crate) struct Hls {
+    pub request: AuthorizedRequest<PlayIntent>,
+    pub query: HlsQuery,
+    pub asset: HlsAsset,
+}
+
 pub(crate) struct Whip(pub AuthorizedRequest<PublishIntent>);
 pub(crate) struct Whep(pub AuthorizedRequest<PlayIntent>);
 pub(crate) struct Resource(pub AuthorizedRequest<ResourceIntent>);
@@ -128,6 +144,102 @@ impl FromRequestParts<HttpServerContext> for CmafIngest {
             )
             .await?,
         ))
+    }
+}
+
+fn parse_hls_asset(file: &str, has_layer_prefix: bool) -> Result<HlsAsset, ParamError> {
+    match file {
+        "master.m3u8" if !has_layer_prefix => Ok(HlsAsset::MasterPlaylist),
+        "index.m3u8" => Ok(HlsAsset::MediaPlaylist),
+        "init.mp4" => Ok(HlsAsset::InitSegment),
+        other => {
+            if let Some(num) = other
+                .strip_prefix("seg_")
+                .and_then(|s| s.strip_suffix(".m4s"))
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                let msn = num.parse::<u64>().map_err(|_| ParamError::Target)?;
+                return Ok(HlsAsset::MediaSegment(msn));
+            }
+            if let Some(rest) = other
+                .strip_prefix("part_")
+                .and_then(|s| s.strip_suffix(".m4s"))
+                && let Some((msn_s, part_s)) = rest.split_once('_')
+                && !msn_s.is_empty()
+                && !part_s.is_empty()
+                && msn_s.bytes().all(|b| b.is_ascii_digit())
+                && part_s.bytes().all(|b| b.is_ascii_digit())
+            {
+                let msn = msn_s.parse::<u64>().map_err(|_| ParamError::Target)?;
+                let part = part_s.parse::<u32>().map_err(|_| ParamError::Target)?;
+                return Ok(HlsAsset::PartialSegment(msn, part));
+            }
+            Err(ParamError::Target)
+        }
+    }
+}
+
+impl FromRequestParts<HttpServerContext> for Hls {
+    type Rejection = HttpServerError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        ctx: &HttpServerContext,
+    ) -> HttpServerResult<Self> {
+        let tail = parts
+            .uri
+            .path()
+            .strip_prefix("/hls/v1/")
+            .ok_or(ParamError::Target)?;
+        let segs: Vec<&str> = tail.split('/').collect();
+        let (raw_app, raw_stream, path_layer, raw_file) = match segs.as_slice() {
+            [app, stream, file] => (*app, *stream, None, *file),
+            [app, stream, "layers", layer, file] => (
+                *app,
+                *stream,
+                Some(
+                    LayerId::new(decode_segment(layer)?)
+                        .map_err(|_| ParamError::Invalid("layer"))?,
+                ),
+                *file,
+            ),
+            _ => return Err(ParamError::Target.into()),
+        };
+
+        let app = decode_segment(raw_app)?;
+        let stream_name = decode_segment(raw_stream)?;
+        let file = decode_segment(raw_file)?;
+        let stream = StreamIdentifier::new(app, stream_name).map_err(|_| ParamError::Target)?;
+        let asset = parse_hls_asset(&file, path_layer.is_some())?;
+
+        let (mut options, query) = parse_hls(parts.uri.query())?;
+        if asset != HlsAsset::MediaPlaylist && query.has_ll_params() {
+            return Err(ParamError::Unexpected.into());
+        }
+        if let Some(layer_id) = path_layer {
+            if options.preferred_layer().is_some() {
+                return Err(ParamError::Duplicate("layer").into());
+            }
+            options = PlaybackOptions::new(
+                options.tracks(),
+                options.replay(),
+                LayerSelection::Fixed(layer_id),
+            )
+            .map_err(|_| ParamError::Invalid("layer"))?;
+        }
+
+        let request = admit(
+            parts,
+            ctx,
+            AuthProtocol::Hls,
+            PlayIntent { stream, options },
+        )
+        .await?;
+        Ok(Self {
+            request,
+            query,
+            asset,
+        })
     }
 }
 

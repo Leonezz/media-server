@@ -34,6 +34,7 @@ pub enum AuthProtocol {
     Rtsp,
     HttpFlv,
     HttpFmp4,
+    Hls,
     CmafIngest,
     Whip,
     Whep,
