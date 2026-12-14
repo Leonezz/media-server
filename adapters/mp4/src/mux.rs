@@ -304,6 +304,46 @@ pub(crate) fn build_fmp4_init_segment(
     include_video: bool,
     include_audio: bool,
 ) -> Mp4AdapterResult<(Bytes, Option<u32>, Option<u32>)> {
+    build_fragmented_init_segment(
+        video_cfg,
+        audio_cfg,
+        include_video,
+        include_audio,
+        &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
+    )
+}
+
+pub(crate) fn build_cmaf_init_segment(
+    video_cfg: Option<&MuxVideoConfig>,
+    audio_cfg: Option<&MuxAudioConfig>,
+    include_video: bool,
+    include_audio: bool,
+) -> Mp4AdapterResult<(Bytes, Option<u32>, Option<u32>)> {
+    build_fragmented_init_segment(
+        video_cfg,
+        audio_cfg,
+        include_video,
+        include_audio,
+        &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41],
+    )
+}
+
+pub(crate) fn encode_styp_box() -> Mp4AdapterResult<Bytes> {
+    let styp = mp4_formats::boxes::SegmentTypeBox {
+        major_brand: FourCC::MSDH,
+        minor_version: 0,
+        compatible_brands: vec![FourCC::MSDH, FourCC::MSIX, FourCC::CMFC],
+    };
+    Ok(encode_box(FourCC::STYP, &styp)?)
+}
+
+fn build_fragmented_init_segment(
+    video_cfg: Option<&MuxVideoConfig>,
+    audio_cfg: Option<&MuxAudioConfig>,
+    include_video: bool,
+    include_audio: bool,
+    compatible_brands: &[FourCC],
+) -> Mp4AdapterResult<(Bytes, Option<u32>, Option<u32>)> {
     let mut tracks = Vec::new();
     let mut trexs = Vec::new();
     let mut next_track_id = 1u32;
@@ -392,7 +432,7 @@ pub(crate) fn build_fmp4_init_segment(
     let ftyp = FileTypeBox {
         major_brand: FourCC::ISO5,
         minor_version: 0x200,
-        compatible_brands: vec![FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
+        compatible_brands: compatible_brands.to_vec(),
     };
     let ftyp_bytes = encode_box(FourCC::FTYP, &ftyp)?;
 

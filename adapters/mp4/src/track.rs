@@ -521,3 +521,101 @@ pub fn encode_audio_sample_entry(
         }
     }
 }
+
+/// Format an RFC 6381 / MP4RA `CODECS` attribute token for a [`SampleEntry`] (e.g., `avc1.64001f`,
+/// `hvc1.1.6.L93.B0`, `av01.0.08M.08`, `vp09.00.31.08`, `mp4a.40.2`, `Opus`).
+pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
+    match entry {
+        SampleEntry::Avc { kind, avcc, .. } => {
+            if avcc.len() < 4 {
+                return None;
+            }
+            let prefix = match kind {
+                AvcSampleEntryKind::Avc1 => "avc1",
+                AvcSampleEntryKind::Avc3 => "avc3",
+            };
+            Some(format!(
+                "{prefix}.{:02x}{:02x}{:02x}",
+                avcc[1], avcc[2], avcc[3]
+            ))
+        }
+        SampleEntry::Hevc { kind, hvcc, .. } => {
+            if hvcc.len() < 13 {
+                return None;
+            }
+            let prefix = match kind {
+                HevcSampleEntryKind::Hvc1 => "hvc1",
+                HevcSampleEntryKind::Hev1 => "hev1",
+            };
+            let b1 = hvcc[1];
+            let space = match b1 >> 6 {
+                1 => "A",
+                2 => "B",
+                3 => "C",
+                _ => "",
+            };
+            let tier = if (b1 & 0x20) != 0 { 'H' } else { 'L' };
+            let profile_idc = b1 & 0x1F;
+            let compat = u32::from_be_bytes([hvcc[2], hvcc[3], hvcc[4], hvcc[5]]).reverse_bits();
+            let level_idc = hvcc[12];
+            let mut constraints = &hvcc[6..12];
+            while constraints.last() == Some(&0) && constraints.len() > 1 {
+                constraints = &constraints[..constraints.len() - 1];
+            }
+            let mut out = format!("{prefix}.{space}{profile_idc}.{compat:X}.{tier}{level_idc}");
+            for &byte in constraints {
+                use std::fmt::Write;
+                let _ = write!(out, ".{:02X}", byte);
+            }
+            Some(out)
+        }
+        SampleEntry::Av1 { av1c, .. } => {
+            if av1c.len() < 3 {
+                return None;
+            }
+            let profile = av1c[1] >> 5;
+            let level = av1c[1] & 0x1F;
+            let tier = if (av1c[2] & 0x80) != 0 { 'H' } else { 'M' };
+            let high_bitdepth = (av1c[2] & 0x40) != 0;
+            let twelve_bit = (av1c[2] & 0x20) != 0;
+            let bit_depth = if high_bitdepth && twelve_bit {
+                12
+            } else if high_bitdepth {
+                10
+            } else {
+                8
+            };
+            Some(format!("av01.{profile}.{level:02}{tier}.{bit_depth:02}"))
+        }
+        SampleEntry::Vp9 { vpcc, .. } => {
+            // SampleEntry::Vp9 stores 4-byte FullBoxHeader + VpCodecConfigurationRecord payload.
+            if vpcc.len() < 7 {
+                return None;
+            }
+            let profile = vpcc[4];
+            let level = vpcc[5];
+            let bit_depth = (vpcc[6] >> 4).max(8);
+            Some(format!("vp09.{profile:02}.{level:02}.{bit_depth:02}"))
+        }
+        SampleEntry::Vp8 { .. } => Some("vp08".to_owned()),
+        SampleEntry::Mp4a { esds, .. } => {
+            let aot = esds
+                .es_descriptor
+                .decoder_config
+                .as_ref()
+                .and_then(|dc| dc.decoder_specific_info.as_ref())
+                .and_then(|dsi| match dsi.first().copied() {
+                    Some(b) if (b >> 3) == 31 && dsi.len() >= 2 => {
+                        Some(32 + (((b & 0x07) << 3) | (dsi[1] >> 5)))
+                    }
+                    Some(b) => Some(b >> 3),
+                    None => None,
+                })
+                .filter(|&v| v > 0)
+                .unwrap_or(2);
+            Some(format!("mp4a.40.{aot}"))
+        }
+        SampleEntry::Opus { .. } => Some("Opus".to_owned()),
+        _ => None,
+    }
+}
