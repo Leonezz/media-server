@@ -228,6 +228,11 @@ pub fn parse_playlist(input: &str) -> HlsFormatResult<HlsPlaylist> {
                 independent_segments,
                 server_control,
                 part_inf,
+                init_map: if segments.is_empty() && current_init_dirty {
+                    current_init_map
+                } else {
+                    None
+                },
                 segments,
                 trailing_parts: pending_parts,
                 preload_hints,

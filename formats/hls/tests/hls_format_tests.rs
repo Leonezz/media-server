@@ -74,6 +74,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
             can_skip_until: Some(12.0),
         }),
         part_inf: Some(PartInf { part_target: 0.25 }),
+        init_map: None,
         segments: vec![
             MediaSegment {
                 sequence: 10,
@@ -177,4 +178,47 @@ fn rejects_missing_header_mixed_tags_and_dangling_extinf() {
         parse_playlist("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n"),
         Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
     ));
+}
+
+#[test]
+fn startup_ll_hls_playlist_preserves_init_map_before_first_completed_segment() {
+    let startup = MediaPlaylist {
+        version: Some(9),
+        target_duration: 2,
+        media_sequence: 0,
+        discontinuity_sequence: None,
+        playlist_type: None,
+        independent_segments: true,
+        server_control: Some(ServerControl {
+            can_block_reload: true,
+            part_hold_back: Some(0.75),
+            hold_back: None,
+            can_skip_until: None,
+        }),
+        part_inf: Some(PartInf { part_target: 0.25 }),
+        init_map: Some(InitMap {
+            uri: "init.mp4".to_owned(),
+            byte_range: None,
+        }),
+        segments: Vec::new(),
+        trailing_parts: vec![PartialSegment {
+            uri: "part_0_0.m4s".to_owned(),
+            duration: 0.25,
+            independent: true,
+            byte_range: None,
+            gap: false,
+        }],
+        preload_hints: vec![PreloadHint {
+            hint_type: PreloadHintType::Part,
+            uri: "part_0_1.m4s".to_owned(),
+            byte_range_start: None,
+            byte_range_length: None,
+        }],
+        rendition_reports: Vec::new(),
+        end_list: false,
+    };
+    let m3u8 = startup.to_m3u8();
+    assert!(m3u8.contains("#EXT-X-MAP:URI=\"init.mp4\""));
+    let parsed = parse_playlist(&m3u8).unwrap();
+    assert_eq!(parsed, HlsPlaylist::Media(startup));
 }

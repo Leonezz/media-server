@@ -1,7 +1,7 @@
 //! Top-level Master & Media playlist models for HLS and LL-HLS.
 
 use crate::types::{
-    MediaRendition, MediaSegment, PartInf, PartialSegment, PlaylistType, PreloadHint,
+    InitMap, MediaRendition, MediaSegment, PartInf, PartialSegment, PlaylistType, PreloadHint,
     RenditionReport, ServerControl, VariantStream,
 };
 use crate::writer;
@@ -30,6 +30,7 @@ pub struct MediaPlaylist {
     pub independent_segments: bool,
     pub server_control: Option<ServerControl>,
     pub part_inf: Option<PartInf>,
+    pub init_map: Option<InitMap>,
     pub segments: Vec<MediaSegment>,
     /// Partial segments belonging to the currently active (incomplete) segment
     /// following the last completed [`MediaSegment`].

@@ -97,6 +97,10 @@ pub fn render_media_playlist(media: &MediaPlaylist) -> String {
     }
 
     let mut active_map: Option<&InitMap> = None;
+    if let Some(ref map) = media.init_map {
+        write_init_map(&mut out, map);
+        active_map = Some(map);
+    }
     for seg in &media.segments {
         if let Some(ref map) = seg.init_map
             && active_map != Some(map)
