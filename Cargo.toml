@@ -159,6 +159,7 @@ codec-hevc = { path = "codec/hevc" }
 codec-av1 = { path = "codec/av1" }
 
 amf-formats = { path = "formats/amf" }
+dash-formats = { path = "formats/dash" }
 flv-formats = { path = "formats/flv" }
 hls-formats = { path = "formats/hls" }
 iana-formats = { path = "formats/iana" }

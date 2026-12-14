@@ -1,0 +1,15 @@
+[package]
+name = "dash-formats"
+description = "Strongly-typed ISO/IEC 23009-1 MPEG-DASH and Low-Latency DASH MPD parser and serializer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }
