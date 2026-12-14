@@ -11,6 +11,7 @@ use mp4_adapter::{
     demux::Mp4FileInfo,
     live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine},
 };
+use mp4_formats::fourcc::FourCC;
 use smallvec::SmallVec;
 use tokio_util::bytes::Bytes;
 
@@ -20,6 +21,7 @@ use crate::errors::HttpFmp4ClientResult;
 pub struct HttpFmp4DemuxEngine {
     demux: Fmp4StreamDemuxEngine,
     sequencer: TapSequencer,
+    pending_moof_unit: Option<TapUnitId>,
     boxes_received: u64,
     frames_emitted: u64,
     bytes_received: u64,
@@ -31,6 +33,7 @@ impl HttpFmp4DemuxEngine {
         Self {
             demux: Fmp4StreamDemuxEngine::new(config),
             sequencer: TapSequencer::new(),
+            pending_moof_unit: None,
             boxes_received: 0,
             frames_emitted: 0,
             bytes_received: 0,
@@ -73,47 +76,80 @@ impl HttpFmp4DemuxEngine {
 
         let sequencer = &mut self.sequencer;
         let boxes_received = &mut self.boxes_received;
-        let mut last_unit: Option<TapUnitId> = None;
-        self.demux
-            .push_bytes_with_boxes(chunk, &mut self.raw_frames, |fourcc, raw_box| {
+        let pending_moof_unit = &mut self.pending_moof_unit;
+        let mut frame_batches: SmallVec<[(SmallVec<[TapUnitId; 4]>, usize); 8]> = SmallVec::new();
+        self.demux.push_bytes_traced(
+            chunk,
+            &mut self.raw_frames,
+            |fourcc, raw_box, box_frames| {
                 *boxes_received += 1;
-                if T::ENABLED {
-                    let id = sequencer.next_unit_id();
-                    last_unit = Some(id);
+                if !T::ENABLED {
+                    return;
+                }
+                let id = sequencer.next_unit_id();
+                tap.on_event(
+                    now,
+                    TapEvent::TransportUnit {
+                        id,
+                        direction: TapDir::Rx,
+                        kind: TapTransportKind::IsobmffBox {
+                            box_type: *fourcc.as_bytes(),
+                        },
+                        payload: Bytes::copy_from_slice(raw_box),
+                    },
+                );
+                if fourcc == FourCC::MOOF {
+                    *pending_moof_unit = Some(id);
+                } else if fourcc == FourCC::MDAT {
+                    let moof = pending_moof_unit.take();
+                    if !box_frames.is_empty() {
+                        let mut units = SmallVec::new();
+                        if let Some(moof_id) = moof {
+                            units.push(moof_id);
+                        }
+                        units.push(id);
+                        frame_batches.push((units, box_frames.len()));
+                    }
+                } else if !box_frames.is_empty() {
+                    let mut units = SmallVec::new();
+                    units.push(id);
+                    frame_batches.push((units, box_frames.len()));
+                }
+            },
+        )?;
+
+        let mut drained = self.raw_frames.drain(..);
+        if T::ENABLED {
+            for (units, count) in frame_batches {
+                for _ in 0..count {
+                    let Some(mut frame) = drained.next() else {
+                        break;
+                    };
+                    frame.set_ingested_at(now);
+                    let frame_seq = self.sequencer.next_frame_seq();
+                    self.frames_emitted += 1;
+                    let is_keyframe = frame.is_video_key_frame() || frame.is_sequence_header();
                     tap.on_event(
                         now,
-                        TapEvent::TransportUnit {
-                            id,
-                            direction: TapDir::Rx,
-                            kind: TapTransportKind::IsobmffBox {
-                                box_type: *fourcc.as_bytes(),
-                            },
-                            payload: Bytes::copy_from_slice(raw_box),
-                        },
+                        TapEvent::Qos(TapQosEvent::FrameLineage {
+                            frame_seq,
+                            units: units.clone(),
+                            missing_fragments: 0,
+                            is_keyframe,
+                        }),
                     );
+                    out.push(SequencedMediaFrame {
+                        frame_seq,
+                        received_at: now,
+                        frame,
+                    });
                 }
-            })?;
-
-        for mut frame in self.raw_frames.drain(..) {
+            }
+        }
+        for mut frame in drained {
             frame.set_ingested_at(now);
             let frame_seq = self.sequencer.next_frame_seq();
             self.frames_emitted += 1;
-            if T::ENABLED {
-                let is_keyframe = frame.is_video_key_frame() || frame.is_sequence_header();
-                let mut units: SmallVec<[TapUnitId; 4]> = SmallVec::new();
-                if let Some(id) = last_unit {
-                    units.push(id);
-                }
-                tap.on_event(
-                    now,
-                    TapEvent::Qos(TapQosEvent::FrameLineage {
-                        frame_seq,
-                        units,
-                        missing_fragments: 0,
-                        is_keyframe,
-                    }),
-                );
-            }
             out.push(SequencedMediaFrame {
                 frame_seq,
                 received_at: now,
@@ -126,5 +162,122 @@ impl HttpFmp4DemuxEngine {
     pub fn finish_eof(&self) -> HttpFmp4ClientResult<()> {
         self.demux.finish_eof()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_h264::{
+        avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+    use wire_codec::WireDecode;
+
+    const SPS: &[u8] = &[
+        0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+    ];
+    const PPS: &[u8] = &[0x68, 0xCB, 0x83, 0xCB, 0x20];
+    const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+
+    #[derive(Default)]
+    struct CollectTap(Vec<TapEvent>);
+
+    impl WireTap for CollectTap {
+        const ENABLED: bool = true;
+        fn on_event(&mut self, _now: Instant, event: TapEvent) {
+            self.0.push(event);
+        }
+    }
+
+    #[test]
+    fn traced_demux_records_exact_moov_and_moof_mdat_frame_lineage() {
+        let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+        let pps = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+        let avcc = AvcDecoderConfigurationRecord::try_from((
+            &Sps::try_from(&sps).unwrap(),
+            &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+        ))
+        .unwrap();
+        let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
+
+        let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: true,
+            expect_audio: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut wire = Vec::new();
+        for f in [
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(avcc)),
+                layer_id: None,
+            },
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![idr],
+                },
+            },
+        ] {
+            if let Some(chunk) = mux.push_frame(&f).unwrap() {
+                wire.extend_from_slice(&chunk);
+            }
+        }
+        if let Some(tail) = mux.flush().unwrap() {
+            wire.extend_from_slice(&tail);
+        }
+
+        let mut engine = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut tap = CollectTap::default();
+        let mut out = Vec::new();
+        let now = Instant::now();
+        for piece in wire.chunks(7) {
+            engine.push_bytes(piece, now, &mut tap, &mut out).unwrap();
+        }
+        engine.finish_eof().unwrap();
+
+        let unit_kinds: std::collections::HashMap<TapUnitId, [u8; 4]> = tap
+            .0
+            .iter()
+            .filter_map(|e| match e {
+                TapEvent::TransportUnit {
+                    id,
+                    kind: TapTransportKind::IsobmffBox { box_type },
+                    ..
+                } => Some((*id, *box_type)),
+                _ => None,
+            })
+            .collect();
+        let lineages: Vec<Vec<[u8; 4]>> = tap
+            .0
+            .iter()
+            .filter_map(|e| match e {
+                TapEvent::Qos(TapQosEvent::FrameLineage { units, .. }) => {
+                    Some(units.iter().map(|id| unit_kinds[id]).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lineages.len(), out.len());
+        assert!(lineages.iter().any(|u| u.as_slice() == [*b"moov"]));
+        assert!(
+            lineages
+                .iter()
+                .any(|u| u.as_slice() == [*b"moof", *b"mdat"])
+        );
     }
 }

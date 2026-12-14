@@ -5,22 +5,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use client_utils::{
-    sink::SequencedMediaFrame,
-    tap::{TapDir, TapEvent, TapQosEvent, TapSequencer, TapTransportKind, TapUnitId, WireTap},
-};
+use client_utils::{sink::SequencedMediaFrame, tap::WireTap};
 use hls_formats::{
     parser::parse_playlist,
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
     types::{PreloadHintType, VariantStream},
 };
-use media_core::MediaFrame;
-use mp4_adapter::{
-    demux::Mp4FileInfo,
-    live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine},
-};
-use smallvec::SmallVec;
-use tokio_util::bytes::Bytes;
+use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
 
 use crate::errors::{HlsClientError, HlsClientResult};
@@ -44,9 +36,7 @@ pub enum HlsAction {
 pub struct HlsPullEngine {
     mode: HlsPullMode,
     preferred_layer: Option<String>,
-    demux: Fmp4StreamDemuxEngine,
-    sequencer: TapSequencer,
-    raw_frames: Vec<MediaFrame>,
+    demux: HttpFmp4DemuxEngine,
 
     media_url: Option<Url>,
     fetched_init_uri: Option<String>,
@@ -61,9 +51,6 @@ pub struct HlsPullEngine {
     playlists_fetched: u64,
     segments_fetched: u64,
     parts_fetched: u64,
-    boxes_received: u64,
-    frames_emitted: u64,
-    bytes_received: u64,
 }
 
 impl HlsPullEngine {
@@ -75,9 +62,7 @@ impl HlsPullEngine {
         Self {
             mode,
             preferred_layer,
-            demux: Fmp4StreamDemuxEngine::new(demux_config),
-            sequencer: TapSequencer::new(),
-            raw_frames: Vec::with_capacity(16),
+            demux: HttpFmp4DemuxEngine::new(demux_config),
             media_url: None,
             fetched_init_uri: None,
             consumed_segments: HashSet::new(),
@@ -90,9 +75,6 @@ impl HlsPullEngine {
             playlists_fetched: 0,
             segments_fetched: 0,
             parts_fetched: 0,
-            boxes_received: 0,
-            frames_emitted: 0,
-            bytes_received: 0,
         }
     }
 
@@ -114,15 +96,15 @@ impl HlsPullEngine {
     }
     #[inline]
     pub fn boxes_received(&self) -> u64 {
-        self.boxes_received
+        self.demux.boxes_received()
     }
     #[inline]
     pub fn frames_emitted(&self) -> u64 {
-        self.frames_emitted
+        self.demux.frames_emitted()
     }
     #[inline]
     pub fn bytes_received(&self) -> u64 {
-        self.bytes_received
+        self.demux.bytes_received()
     }
     #[inline]
     pub fn media_url(&self) -> Option<&Url> {
@@ -190,68 +172,33 @@ impl HlsPullEngine {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HlsClientResult<()> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        self.bytes_received += chunk.len() as u64;
-        self.raw_frames.clear();
-
-        let sequencer = &mut self.sequencer;
-        let boxes_received = &mut self.boxes_received;
-        let mut last_unit: Option<TapUnitId> = None;
         self.demux
-            .push_bytes_with_boxes(chunk, &mut self.raw_frames, |fourcc, raw_box| {
-                *boxes_received += 1;
-                if T::ENABLED {
-                    let id = sequencer.next_unit_id();
-                    last_unit = Some(id);
-                    tap.on_event(
-                        now,
-                        TapEvent::TransportUnit {
-                            id,
-                            direction: TapDir::Rx,
-                            kind: TapTransportKind::IsobmffBox {
-                                box_type: *fourcc.as_bytes(),
-                            },
-                            payload: Bytes::copy_from_slice(raw_box),
-                        },
-                    );
+            .push_bytes(chunk, now, tap, out)
+            .map_err(|err| match err {
+                httpfmp4_client::errors::HttpFmp4ClientError::Mp4Adapter(e) => {
+                    HlsClientError::Mp4Adapter(e)
                 }
-            })?;
-
-        for mut frame in self.raw_frames.drain(..) {
-            frame.set_ingested_at(now);
-            let frame_seq = self.sequencer.next_frame_seq();
-            self.frames_emitted += 1;
-            if T::ENABLED {
-                let is_keyframe = frame.is_video_key_frame() || frame.is_sequence_header();
-                let mut units = SmallVec::<[TapUnitId; 4]>::new();
-                if let Some(id) = last_unit {
-                    units.push(id);
+                httpfmp4_client::errors::HttpFmp4ClientError::ClientUtils(e) => {
+                    HlsClientError::ClientUtils(e)
                 }
-                tap.on_event(
-                    now,
-                    TapEvent::Qos(TapQosEvent::FrameLineage {
-                        frame_seq,
-                        units,
-                        missing_fragments: 0,
-                        is_keyframe,
-                    }),
-                );
-            }
-            out.push(SequencedMediaFrame {
-                frame_seq,
-                received_at: now,
-                frame,
-            });
-        }
-
-        Ok(())
+                other => HlsClientError::ClientUtils(
+                    client_utils::errors::ClientUtilsError::HttpProtocol(other.to_string()),
+                ),
+            })
     }
 
     pub fn finish_eof(&self) -> HlsClientResult<()> {
-        self.demux.finish_eof()?;
-        Ok(())
+        self.demux.finish_eof().map_err(|err| match err {
+            httpfmp4_client::errors::HttpFmp4ClientError::Mp4Adapter(e) => {
+                HlsClientError::Mp4Adapter(e)
+            }
+            httpfmp4_client::errors::HttpFmp4ClientError::ClientUtils(e) => {
+                HlsClientError::ClientUtils(e)
+            }
+            other => HlsClientError::ClientUtils(
+                client_utils::errors::ClientUtilsError::HttpProtocol(other.to_string()),
+            ),
+        })
     }
 
     fn select_variant<'a>(&self, master: &'a MasterPlaylist) -> HlsClientResult<&'a VariantStream> {
@@ -282,6 +229,11 @@ impl HlsPullEngine {
     ) -> HlsClientResult<()> {
         self.queue.clear();
         self.end_list_seen = media.end_list;
+        // Bound dedup state to the active playlist window so long-running live sessions do not grow unboundedly.
+        self.consumed_segments
+            .retain(|&seq| seq >= media.media_sequence);
+        self.consumed_parts
+            .retain(|&(msn, _)| msn >= media.media_sequence);
 
         let init_map = media
             .init_map
@@ -479,4 +431,54 @@ fn with_ll_hls_query(base: &Url, msn: u64, part: Option<u32>) -> Url {
         }
     }
     url
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hls_engine_selects_layer_and_prunes_consumed_window() {
+        let mut engine = HlsPullEngine::new(
+            HlsPullMode::AutoLowLatency,
+            Some("l".to_owned()),
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let master_url = Url::parse("http://127.0.0.1:8000/hls/v1/live/s/master.m3u8").unwrap();
+        let master_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"vp08\"\n\
+layers/h/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"vp08\"\n\
+layers/l/index.m3u8\n";
+        assert_eq!(
+            engine.ingest_playlist(&master_url, master_m3u8).unwrap(),
+            HlsAction::FetchPlaylist(
+                Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/l/index.m3u8").unwrap()
+            )
+        );
+
+        let media_url =
+            Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/l/index.m3u8").unwrap();
+        engine.note_segment_fetched(1);
+        engine.note_part_fetched(2, 0);
+        engine.note_segment_fetched(10);
+        let media_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXTINF:2.0,\n\
+seg_10.m4s\n";
+        let first = engine.ingest_playlist(&media_url, media_m3u8).unwrap();
+        assert_eq!(
+            first,
+            HlsAction::FetchInit(
+                Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/l/init.mp4").unwrap()
+            )
+        );
+        assert!(!engine.consumed_segments.contains(&1));
+        assert!(!engine.consumed_parts.contains(&(2, 0)));
+        assert!(engine.consumed_segments.contains(&10));
+    }
 }

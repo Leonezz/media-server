@@ -22,6 +22,7 @@ tokio-util = { workspace = true }
 url = { workspace = true }
 
 client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
+httpfmp4-client = { workspace = true, default-features = false }
 media-core = { workspace = true }
 mp4-adapter = { workspace = true }
 

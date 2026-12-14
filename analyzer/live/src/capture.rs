@@ -14,9 +14,21 @@ use client_utils::{
     },
 };
 use codec_common::video::VideoConfig;
+use dash_client::{
+    client::{DashClient, DashClientConfig},
+    errors::DashClientError,
+};
+use hls_client::{
+    client::{HlsClient, HlsClientConfig},
+    errors::HlsClientError,
+};
 use httpflv_client::{
     client::{HttpFlvClient, HttpFlvClientConfig},
     errors::HttpFlvClientError,
+};
+use httpfmp4_client::{
+    client::{HttpFmp4Client, HttpFmp4ClientConfig},
+    errors::HttpFmp4ClientError,
 };
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_client::errors::MoqClientError;
@@ -38,6 +50,9 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveProtocol {
     HttpFlv,
+    HttpFmp4,
+    Hls,
+    Dash,
     Rtmp,
     Rtsp,
     Moq,
@@ -46,8 +61,22 @@ pub enum LiveProtocol {
 impl LiveProtocol {
     pub fn from_url(raw: &str) -> LiveCaptureResult<(Self, InputFormat)> {
         let parsed = Url::parse(raw).map_err(|e| LiveCaptureError::InvalidUrl(e.to_string()))?;
+        let path = parsed.path().to_ascii_lowercase();
         match parsed.scheme().to_ascii_lowercase().as_str() {
-            "http" | "https" => Ok((Self::HttpFlv, InputFormat::Flv)),
+            "http" | "https" => {
+                if path.ends_with(".m3u8") || path.contains("/hls/") {
+                    Ok((Self::Hls, InputFormat::Unknown))
+                } else if path.ends_with(".mpd") || path.contains("/dash/") {
+                    Ok((Self::Dash, InputFormat::Unknown))
+                } else if path.contains("/fmp4/")
+                    || path.ends_with(".mp4")
+                    || path.ends_with(".m4s")
+                {
+                    Ok((Self::HttpFmp4, InputFormat::Unknown))
+                } else {
+                    Ok((Self::HttpFlv, InputFormat::Flv))
+                }
+            }
             "rtmp" | "rtmps" => Ok((Self::Rtmp, InputFormat::Unknown)),
             "rtsp" | "rtsps" => Ok((Self::Rtsp, InputFormat::Rtsp)),
             "moq" | "moqt" => Ok((Self::Moq, InputFormat::Unknown)),
@@ -482,6 +511,68 @@ impl LiveCaptureHandle {
                                 Err("HTTP-FLV protocol error".to_owned()),
                             other => Err(other.to_string()),
                         }),
+                    LiveProtocol::HttpFmp4 => HttpFmp4Client::<NativeHttp1Backend>::new(
+                        HttpFmp4ClientConfig {
+                            session: SessionOptions::ordered(),
+                            ..Default::default()
+                        },
+                    )
+                    .with_tap(tap)
+                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
+                    .await
+                    .map(|_| ())
+                    .or_else(|e| match e {
+                        HttpFmp4ClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                        HttpFmp4ClientError::UnexpectedHttpStatus { status, .. }
+                        | HttpFmp4ClientError::ClientUtils(ClientUtilsError::HttpStatus {
+                            status,
+                            ..
+                        }) => Err(format!("HTTP-fMP4 request returned HTTP {status}")),
+                        HttpFmp4ClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
+                            Err("HTTP-fMP4 protocol error".to_owned())
+                        }
+                        other => Err(other.to_string()),
+                    }),
+                    LiveProtocol::Hls => HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                        session: SessionOptions::ordered(),
+                        ..Default::default()
+                    })
+                    .with_tap(tap)
+                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
+                    .await
+                    .map(|_| ())
+                    .or_else(|e| match e {
+                        HlsClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                        HlsClientError::UnexpectedHttpStatus { status, .. }
+                        | HlsClientError::ClientUtils(ClientUtilsError::HttpStatus {
+                            status,
+                            ..
+                        }) => Err(format!("HLS request returned HTTP {status}")),
+                        HlsClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
+                            Err("HLS protocol error".to_owned())
+                        }
+                        other => Err(other.to_string()),
+                    }),
+                    LiveProtocol::Dash => DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+                        session: SessionOptions::ordered(),
+                        ..Default::default()
+                    })
+                    .with_tap(tap)
+                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
+                    .await
+                    .map(|_| ())
+                    .or_else(|e| match e {
+                        DashClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                        DashClientError::UnexpectedHttpStatus { status, .. }
+                        | DashClientError::ClientUtils(ClientUtilsError::HttpStatus {
+                            status,
+                            ..
+                        }) => Err(format!("DASH request returned HTTP {status}")),
+                        DashClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
+                            Err("DASH protocol error".to_owned())
+                        }
+                        other => Err(other.to_string()),
+                    }),
                     LiveProtocol::Rtmp => RtmpClient::new(RtmpClientConfig{session:SessionOptions::ordered(),..Default::default()})
                         .with_tap(tap)
                         .pull(&url, &mut sink, Some(&mut control_rx))
@@ -739,5 +830,25 @@ mod tests {
             );
             assert!(handle.snapshot_if_changed(revision).is_none());
         }
+    }
+
+    #[test]
+    fn from_url_detects_http_fmp4_hls_dash_and_httpflv() {
+        assert_eq!(
+            LiveProtocol::from_url("http://127.0.0.1:8000/fmp4/v1/live/demo").unwrap(),
+            (LiveProtocol::HttpFmp4, InputFormat::Unknown)
+        );
+        assert_eq!(
+            LiveProtocol::from_url("http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8").unwrap(),
+            (LiveProtocol::Hls, InputFormat::Unknown)
+        );
+        assert_eq!(
+            LiveProtocol::from_url("http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd").unwrap(),
+            (LiveProtocol::Dash, InputFormat::Unknown)
+        );
+        assert_eq!(
+            LiveProtocol::from_url("http://127.0.0.1:8000/live_stream/v1/live/demo.flv").unwrap(),
+            (LiveProtocol::HttpFlv, InputFormat::Flv)
+        );
     }
 }

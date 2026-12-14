@@ -27,6 +27,9 @@ fn stream_protocol(raw: &str) -> Option<LiveProtocol> {
 fn protocol_label(protocol: LiveProtocol) -> &'static str {
     match protocol {
         LiveProtocol::HttpFlv => "HTTP-FLV",
+        LiveProtocol::HttpFmp4 => "HTTP-fMP4",
+        LiveProtocol::Hls => "HLS",
+        LiveProtocol::Dash => "DASH",
         LiveProtocol::Rtmp => "RTMP",
         LiveProtocol::Rtsp => "RTSP",
         LiveProtocol::Moq => "MoQ",

@@ -154,10 +154,47 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
 
         let mut engine =
             HlsPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux);
-        let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut batch = Vec::with_capacity(16);
         let idle_timeout = self.config.read_idle_timeout;
-        let mut action = HlsAction::FetchPlaylist(url.clone());
+
+        // Bound initial playlist fetch & probe under `session.setup` so Cancel/Stop aborts setup promptly.
+        let initial_action = {
+            let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 1);
+            headers.push((
+                "Accept".to_owned(),
+                "application/vnd.apple.mpegurl, */*".to_owned(),
+            ));
+            headers.extend(self.config.extra_headers.iter().cloned());
+            let max_playlist_bytes = self.config.max_playlist_bytes;
+            let tap = shared_tap.clone();
+            let http = &http_client;
+            let (final_url, bytes) = session
+                .setup(&mut control_rx, async move {
+                    let (final_url, head, mut conn) = timeout(
+                        idle_timeout,
+                        http.execute_with_tap(url, HttpMethod::Get, headers, Bytes::new(), tap),
+                    )
+                    .await
+                    .map_err(|_| HlsClientError::ReadIdleTimeout(idle_timeout))??;
+                    if head.status != 200 {
+                        return Err(HlsClientError::UnexpectedHttpStatus {
+                            status: head.status,
+                        });
+                    }
+                    let body = timeout(idle_timeout, conn.collect_body(max_playlist_bytes))
+                        .await
+                        .map_err(|_| HlsClientError::ReadIdleTimeout(idle_timeout))??;
+                    Ok::<(Url, Bytes), HlsClientError>((final_url, body))
+                })
+                .await?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                HlsClientError::InvalidPlaylist("playlist response is not valid UTF-8")
+            })?;
+            engine.ingest_playlist(&final_url, text)?
+        };
+
+        let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
+        let mut action = initial_action;
 
         'outer: loop {
             if session.cancellation.is_cancelled() {

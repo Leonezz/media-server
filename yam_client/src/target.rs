@@ -82,17 +82,20 @@ pub fn detect_protocol(
             if path.ends_with(".flv") || path.contains("/live_stream/") {
                 return Ok(ProtocolKind::HttpFlv);
             }
-            if path.contains("/cmaf/") || path.ends_with("/cmaf") {
-                return Ok(ProtocolKind::Cmaf);
-            }
-            if path.contains("/hls/") || path.ends_with(".m3u8") {
+            if path.ends_with(".m3u8") || path.contains("/hls/") {
                 return Ok(ProtocolKind::Hls);
             }
-            if path.contains("/dash/") || path.ends_with(".mpd") {
+            if path.ends_with(".mpd") || path.contains("/dash/") {
                 return Ok(ProtocolKind::Dash);
             }
             if path.contains("/fmp4/") {
                 return Ok(ProtocolKind::Httpfmp4);
+            }
+            if path.contains("/cmaf/") || path.ends_with("/cmaf") {
+                return Ok(match direction {
+                    Direction::Push => ProtocolKind::Cmaf,
+                    Direction::Pull => ProtocolKind::Httpfmp4,
+                });
             }
             if path.ends_with(".mp4") || path.ends_with(".m4s") {
                 return Ok(match direction {
@@ -426,6 +429,33 @@ mod tests {
             )
             .unwrap(),
             ProtocolKind::Cmaf
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/cmaf/live/index.m3u8",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Hls
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/cmaf/live/manifest.mpd",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Dash
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/cmaf/v1/live/s",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Httpfmp4
         );
         assert_eq!(
             detect_protocol(

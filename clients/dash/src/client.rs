@@ -154,10 +154,43 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
 
         let mut engine =
             DashPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux);
-        let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut batch = Vec::with_capacity(16);
         let idle_timeout = self.config.read_idle_timeout;
-        let mut action = DashAction::FetchManifest(url.clone());
+
+        // Bound initial manifest fetch & probe under `session.setup` so Cancel/Stop aborts setup promptly.
+        let initial_action = {
+            let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 1);
+            headers.push(("Accept".to_owned(), "application/dash+xml, */*".to_owned()));
+            headers.extend(self.config.extra_headers.iter().cloned());
+            let max_manifest_bytes = self.config.max_manifest_bytes;
+            let tap = shared_tap.clone();
+            let http = &http_client;
+            let (final_url, bytes) = session
+                .setup(&mut control_rx, async move {
+                    let (final_url, head, mut conn) = timeout(
+                        idle_timeout,
+                        http.execute_with_tap(url, HttpMethod::Get, headers, Bytes::new(), tap),
+                    )
+                    .await
+                    .map_err(|_| DashClientError::ReadIdleTimeout(idle_timeout))??;
+                    if head.status != 200 {
+                        return Err(DashClientError::UnexpectedHttpStatus {
+                            status: head.status,
+                        });
+                    }
+                    let body = timeout(idle_timeout, conn.collect_body(max_manifest_bytes))
+                        .await
+                        .map_err(|_| DashClientError::ReadIdleTimeout(idle_timeout))??;
+                    Ok::<(Url, Bytes), DashClientError>((final_url, body))
+                })
+                .await?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| DashClientError::InvalidManifest("MPD response is not valid UTF-8"))?;
+            engine.ingest_manifest(&final_url, text)?
+        };
+
+        let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
+        let mut action = initial_action;
 
         'outer: loop {
             if session.cancellation.is_cancelled() {

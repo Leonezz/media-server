@@ -5,22 +5,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use client_utils::{
-    sink::SequencedMediaFrame,
-    tap::{TapDir, TapEvent, TapQosEvent, TapSequencer, TapTransportKind, TapUnitId, WireTap},
-};
+use client_utils::{sink::SequencedMediaFrame, tap::WireTap};
 use dash_formats::{
     mpd::Mpd,
     parser::parse_mpd,
     types::{AdaptationSet, ContentType, MpdType, Representation, SegmentTemplate},
 };
-use media_core::MediaFrame;
-use mp4_adapter::{
-    demux::Mp4FileInfo,
-    live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine},
-};
-use smallvec::SmallVec;
-use tokio_util::bytes::Bytes;
+use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
 
 use crate::errors::{DashClientError, DashClientResult};
@@ -50,9 +42,7 @@ pub enum DashAction {
 pub struct DashPullEngine {
     mode: DashPullMode,
     preferred_layer: Option<String>,
-    demux: Fmp4StreamDemuxEngine,
-    sequencer: TapSequencer,
-    raw_frames: Vec<MediaFrame>,
+    demux: HttpFmp4DemuxEngine,
 
     manifest_url: Option<Url>,
     fetched_init_url: Option<String>,
@@ -66,9 +56,6 @@ pub struct DashPullEngine {
     manifests_fetched: u64,
     segments_fetched: u64,
     chunks_received: u64,
-    boxes_received: u64,
-    frames_emitted: u64,
-    bytes_received: u64,
 }
 
 impl DashPullEngine {
@@ -80,9 +67,7 @@ impl DashPullEngine {
         Self {
             mode,
             preferred_layer,
-            demux: Fmp4StreamDemuxEngine::new(demux_config),
-            sequencer: TapSequencer::new(),
-            raw_frames: Vec::with_capacity(16),
+            demux: HttpFmp4DemuxEngine::new(demux_config),
             manifest_url: None,
             fetched_init_url: None,
             consumed_segments: HashSet::new(),
@@ -94,9 +79,6 @@ impl DashPullEngine {
             manifests_fetched: 0,
             segments_fetched: 0,
             chunks_received: 0,
-            boxes_received: 0,
-            frames_emitted: 0,
-            bytes_received: 0,
         }
     }
 
@@ -118,15 +100,15 @@ impl DashPullEngine {
     }
     #[inline]
     pub fn boxes_received(&self) -> u64 {
-        self.boxes_received
+        self.demux.boxes_received()
     }
     #[inline]
     pub fn frames_emitted(&self) -> u64 {
-        self.frames_emitted
+        self.demux.frames_emitted()
     }
     #[inline]
     pub fn bytes_received(&self) -> u64 {
-        self.bytes_received
+        self.demux.bytes_received()
     }
     #[inline]
     pub fn manifest_url(&self) -> Option<&Url> {
@@ -196,68 +178,33 @@ impl DashPullEngine {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> DashClientResult<()> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        self.bytes_received += chunk.len() as u64;
-        self.raw_frames.clear();
-
-        let sequencer = &mut self.sequencer;
-        let boxes_received = &mut self.boxes_received;
-        let mut last_unit: Option<TapUnitId> = None;
         self.demux
-            .push_bytes_with_boxes(chunk, &mut self.raw_frames, |fourcc, raw_box| {
-                *boxes_received += 1;
-                if T::ENABLED {
-                    let id = sequencer.next_unit_id();
-                    last_unit = Some(id);
-                    tap.on_event(
-                        now,
-                        TapEvent::TransportUnit {
-                            id,
-                            direction: TapDir::Rx,
-                            kind: TapTransportKind::IsobmffBox {
-                                box_type: *fourcc.as_bytes(),
-                            },
-                            payload: Bytes::copy_from_slice(raw_box),
-                        },
-                    );
+            .push_bytes(chunk, now, tap, out)
+            .map_err(|err| match err {
+                httpfmp4_client::errors::HttpFmp4ClientError::Mp4Adapter(e) => {
+                    DashClientError::Mp4Adapter(e)
                 }
-            })?;
-
-        for mut frame in self.raw_frames.drain(..) {
-            frame.set_ingested_at(now);
-            let frame_seq = self.sequencer.next_frame_seq();
-            self.frames_emitted += 1;
-            if T::ENABLED {
-                let is_keyframe = frame.is_video_key_frame() || frame.is_sequence_header();
-                let mut units = SmallVec::<[TapUnitId; 4]>::new();
-                if let Some(id) = last_unit {
-                    units.push(id);
+                httpfmp4_client::errors::HttpFmp4ClientError::ClientUtils(e) => {
+                    DashClientError::ClientUtils(e)
                 }
-                tap.on_event(
-                    now,
-                    TapEvent::Qos(TapQosEvent::FrameLineage {
-                        frame_seq,
-                        units,
-                        missing_fragments: 0,
-                        is_keyframe,
-                    }),
-                );
-            }
-            out.push(SequencedMediaFrame {
-                frame_seq,
-                received_at: now,
-                frame,
-            });
-        }
-
-        Ok(())
+                other => DashClientError::ClientUtils(
+                    client_utils::errors::ClientUtilsError::HttpProtocol(other.to_string()),
+                ),
+            })
     }
 
     pub fn finish_eof(&self) -> DashClientResult<()> {
-        self.demux.finish_eof()?;
-        Ok(())
+        self.demux.finish_eof().map_err(|err| match err {
+            httpfmp4_client::errors::HttpFmp4ClientError::Mp4Adapter(e) => {
+                DashClientError::Mp4Adapter(e)
+            }
+            httpfmp4_client::errors::HttpFmp4ClientError::ClientUtils(e) => {
+                DashClientError::ClientUtils(e)
+            }
+            other => DashClientError::ClientUtils(
+                client_utils::errors::ClientUtilsError::HttpProtocol(other.to_string()),
+            ),
+        })
     }
 
     fn select_representation<'a>(
@@ -350,6 +297,9 @@ impl DashPullEngine {
         self.reload_delay = Duration::from_secs_f64(min_update.clamp(0.15, 2.0));
 
         let mut available = expand_available_segments(mpd, tpl)?;
+        if let Some(&(min_msn, _)) = available.first() {
+            self.consumed_segments.retain(|&num| num >= min_msn);
+        }
         if is_live && !ll_cte && tpl.availability_time_complete == Some(false) {
             // In standard non-CTE mode, avoid blocking on the still-active trailing CTE segment.
             available.pop();
@@ -438,4 +388,50 @@ fn expand_available_segments(
         out.push((tpl.start_number + i, Some(i.saturating_mul(dur))));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dash_engine_selects_representation_and_prunes_consumed_window() {
+        let mut engine = DashPullEngine::new(
+            DashPullMode::AutoLowLatency,
+            Some("l".to_owned()),
+            Fmp4StreamDemuxConfig::default(),
+        );
+        engine.note_segment_fetched(1);
+        engine.note_segment_fetched(10);
+
+        let url = Url::parse("http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd").unwrap();
+        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT0.5S" availabilityStartTime="2026-01-01T00:00:00Z" minimumUpdatePeriod="PT0.5S">
+  <Period id="0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" initialization="init.mp4" media="seg_$Number$.m4s" startNumber="10" availabilityTimeComplete="false">
+        <SegmentTimeline>
+          <S t="10000" d="1000"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="h" bandwidth="2000000" codecs="vp08">
+        <BaseURL>layers/h/</BaseURL>
+      </Representation>
+      <Representation id="l" bandwidth="800000" codecs="vp08">
+        <BaseURL>layers/l/</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        let first = engine.ingest_manifest(&url, mpd).unwrap();
+        assert_eq!(
+            first,
+            DashAction::FetchInit(
+                Url::parse("http://127.0.0.1:8000/dash/v1/live/s/layers/l/init.mp4").unwrap()
+            )
+        );
+        assert!(!engine.consumed_segments.contains(&1));
+        assert!(engine.consumed_segments.contains(&10));
+    }
 }

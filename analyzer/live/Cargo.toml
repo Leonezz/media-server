@@ -16,7 +16,10 @@ tokio-util.workspace = true
 
 analyzer-core.workspace = true
 client-utils.workspace = true
+dash-client.workspace = true
+hls-client.workspace = true
 httpflv-client.workspace = true
+httpfmp4-client.workspace = true
 rtmp-client.workspace = true
 rtsp-client.workspace = true
 moq-client.workspace = true
