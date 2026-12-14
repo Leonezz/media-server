@@ -410,9 +410,12 @@ pub(crate) fn build_fmp4_init_segment(
                 fragment_duration: 0,
             }),
             trexs,
+            leva: None,
+            treps: Vec::new(),
         }),
         udta: None,
         meta: None,
+        pssh: Vec::new(),
     };
     let moov_bytes = encode_box(FourCC::MOOV, &moov)?;
 
@@ -432,6 +435,7 @@ pub(crate) fn encode_fmp4_fragment(
             full_header: FullBoxHeader::new(0, 0),
             sequence_number,
         },
+        pssh: Vec::new(),
         trafs: prepared.iter().map(|p| p.traf.clone()).collect(),
     };
     let dummy_bytes = encode_box(FourCC::MOOF, &dummy_moof)?;
@@ -456,6 +460,7 @@ pub(crate) fn encode_fmp4_fragment(
             full_header: FullBoxHeader::new(0, 0),
             sequence_number,
         },
+        pssh: Vec::new(),
         trafs: prepared.into_iter().map(|p| p.traf).collect(),
     };
     let moof_bytes = encode_box(FourCC::MOOF, &final_moof)?;
@@ -960,6 +965,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             mvex: None,
             udta: None,
             meta: None,
+            pssh: Vec::new(),
         };
         let moov_bytes = encode_box(FourCC::MOOV, &moov)?;
         self.writer.write_all(&moov_bytes)?;
@@ -1325,6 +1331,12 @@ pub(crate) fn prepare_track_fragment(
             first_sample_flags: None,
             samples: trun_samples,
         }],
+        sdtp: None,
+        sbgp: Vec::new(),
+        sgpd: Vec::new(),
+        saiz: Vec::new(),
+        saio: Vec::new(),
+        senc: None,
     };
     Ok((traf, payload_len))
 }

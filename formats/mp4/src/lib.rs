@@ -10,3 +10,4 @@ pub mod descriptors;
 pub mod errors;
 pub mod fourcc;
 pub mod header;
+pub mod mp4_box;

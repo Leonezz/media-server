@@ -26,7 +26,7 @@ use media_core::StreamMetadata;
 use mp4_formats::{
     boxes::{
         AudioSampleEntryHeader, AvcSampleEntryKind, HevcSampleEntryKind, SampleEntry,
-        VisualSampleEntryHeader,
+        VisualSampleEntryHeader, VisualSampleExtensions,
     },
     descriptors::EsdsBox,
     header::FullBoxHeader,
@@ -216,9 +216,9 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                 bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
             })
         }
-        SampleEntry::Unknown { format, .. } => Err(Mp4AdapterError::UnsupportedCodec(format!(
-            "unsupported sample entry '{format}'"
-        ))),
+        SampleEntry::Encrypted { format, .. } | SampleEntry::Unknown { format, .. } => Err(
+            Mp4AdapterError::UnsupportedCodec(format!("unsupported sample entry '{format}'")),
+        ),
     }
 }
 
@@ -377,6 +377,7 @@ pub fn encode_video_sample_entry(
                     avcc: avcc_bytes,
                     pasp: None,
                     btrt: None,
+                    visual_ext: VisualSampleExtensions::default(),
                 },
                 width,
                 height,
@@ -419,6 +420,7 @@ pub fn encode_video_sample_entry(
                     hvcc: hvcc_bytes,
                     pasp: None,
                     btrt: None,
+                    visual_ext: VisualSampleExtensions::default(),
                 },
                 width,
                 height,
@@ -433,6 +435,7 @@ pub fn encode_video_sample_entry(
                     av1c: av1c_bytes,
                     pasp: None,
                     btrt: None,
+                    visual_ext: VisualSampleExtensions::default(),
                 },
                 width,
                 height,
@@ -445,6 +448,7 @@ pub fn encode_video_sample_entry(
                 vpcc: encode_vpcc_fullbox(&cfg.vpcc)?,
                 pasp: None,
                 btrt: None,
+                visual_ext: VisualSampleExtensions::default(),
             },
             width,
             height,
@@ -456,6 +460,7 @@ pub fn encode_video_sample_entry(
                 vpcc: encode_vpcc_fullbox(&cfg.vpcc)?,
                 pasp: None,
                 btrt: None,
+                visual_ext: VisualSampleExtensions::default(),
             },
             width,
             height,
@@ -495,6 +500,7 @@ pub fn encode_audio_sample_entry(
                     audio,
                     esds,
                     btrt: None,
+                    chnl: None,
                 },
                 sample_rate_hz,
             ))
@@ -508,6 +514,7 @@ pub fn encode_audio_sample_entry(
                     audio: AudioSampleEntryHeader::new(channels, 48_000),
                     dops,
                     btrt: None,
+                    chnl: None,
                 },
                 48_000,
             ))

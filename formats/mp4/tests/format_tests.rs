@@ -4,22 +4,32 @@ use bytes::Bytes;
 use mp4_formats::{
     box_type::{BoxSpec, BoxType},
     boxes::{
-        AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, ChunkOffsetBox,
-        CompactSampleSizeBox, CompositionOffsetBox, CttsEntries, CttsEntryV0, CttsEntryV1,
+        AudioSampleEntryHeader, AvcSampleEntryKind, BitRateBox, ChannelLayoutBox, ChannelPosition,
+        ChunkOffsetBox, CleanApertureBox, ColourInformationBox, ColourType, CompactSampleSizeBox,
+        CompositionOffsetBox, ContentLightLevelBox, CttsEntries, CttsEntryV0, CttsEntryV1,
         DataEntryUrlBox, DataEntryUrnBox, DataInformationBox, DataReferenceBox, DataReferenceEntry,
-        EditBox, EditListBox, EditListEntry, FileTypeBox, FreeSpaceBox, HandlerBox, HandlerType,
-        HevcSampleEntryKind, HintMediaHeaderBox, MediaBox, MediaDataBox, MediaHeaderBox,
-        MediaHeaderVariant, MediaInformationBox, MetaBox, MovieBox, MovieExtendsBox,
-        MovieExtendsHeaderBox, MovieFragmentBox, MovieFragmentHeaderBox, MovieHeaderBox,
-        NullMediaHeaderBox, PixelAspectRatioBox, ProgressiveDownloadInfoBox,
-        ProgressiveDownloadInfoEntry, SampleDependencyFlags, SampleDependencyTypeBox,
-        SampleDescriptionBox, SampleEntry, SampleFlags, SampleGroupDescriptionBox,
+        EditBox, EditListBox, EditListEntry, EventMessageBox, FieldHandlingBox, FileTypeBox,
+        FreeSpaceBox, HandlerBox, HandlerType, HevcSampleEntryKind, HintMediaHeaderBox,
+        LevelAssignment, LevelAssignmentBox, LevelAssignmentKind, MasteringDisplayColourVolumeBox,
+        MediaBox, MediaDataBox, MediaHeaderBox, MediaHeaderVariant, MediaInformationBox, MetaBox,
+        MovieBox, MovieExtendsBox, MovieExtendsHeaderBox, MovieFragmentBox, MovieFragmentHeaderBox,
+        MovieFragmentRandomAccessBox, MovieFragmentRandomAccessOffsetBox, MovieHeaderBox,
+        NullMediaHeaderBox, OriginalFormatBox, PixelAspectRatioBox, ProducerReferenceTimeBox,
+        ProgressiveDownloadInfoBox, ProgressiveDownloadInfoEntry, ProtectionSchemeInfoBox,
+        ProtectionSystemSpecificHeaderBox, SampleAuxiliaryInformationOffsetsBox,
+        SampleAuxiliaryInformationSizesBox, SampleDependencyFlags, SampleDependencyTypeBox,
+        SampleDescriptionBox, SampleEncryptionBox, SampleEncryptionEntry,
+        SampleEncryptionSubsample, SampleEntry, SampleFlags, SampleGroupDescriptionBox,
         SampleGroupDescriptionEntry, SampleSizeBox, SampleSizeMode, SampleTableBox,
-        SampleToChunkBox, SampleToGroupBox, SampleToGroupEntry, SoundMediaHeaderBox, StscEntry,
-        SttsEntry, SubtitleMediaHeaderBox, SyncSampleBox, TfhdFlags, TimeToSampleBox, TrackBox,
-        TrackExtendsBox, TrackFragmentBox, TrackFragmentDecodeTimeBox, TrackFragmentHeaderBox,
+        SampleToChunkBox, SampleToGroupBox, SampleToGroupEntry, SchemeInformationBox,
+        SchemeTypeBox, SegmentIndexBox, SegmentIndexReference, SoundMediaHeaderBox, StscEntry,
+        SttsEntry, Subsegment, SubsegmentIndexBox, SubsegmentRange, SubtitleMediaHeaderBox,
+        SyncSampleBox, TfhdFlags, TimeToSampleBox, TrackBox, TrackEncryptionBox, TrackExtendsBox,
+        TrackExtensionPropertiesBox, TrackFragmentBox, TrackFragmentDecodeTimeBox,
+        TrackFragmentHeaderBox, TrackFragmentRandomAccessBox, TrackFragmentRandomAccessEntry,
         TrackHeaderBox, TrackReferenceBox, TrackReferenceTypeBox, TrackRunBox, TrunFlags,
         TrunSample, UserDataBox, VideoMediaHeaderBox, VisualSampleEntryHeader,
+        VisualSampleExtensions,
     },
     descriptors::{
         DecoderConfigDescriptor, DescriptorTag, EsDescriptor, EsdsBox, ObjectTypeIndication,
@@ -28,6 +38,7 @@ use mp4_formats::{
     errors::Mp4FormatError,
     fourcc::FourCC,
     header::{BoxHeader, FullBoxHeader, RawBox, encode_box, encode_raw_box, parse_child_boxes},
+    mp4_box::Mp4Box,
 };
 use wire_codec::{
     ByteReader, ByteWriter, DisplayHint, NodeStatus, SyntaxValue, WireDecode, WireEncode,
@@ -285,6 +296,7 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
             avcc: Bytes::from_static(&[1, 0x42, 0xC0, 0x1F, 0xFF, 0xE1, 0, 1, 0x67, 1, 0, 1, 0x68]),
             pasp,
             btrt,
+            visual_ext: VisualSampleExtensions::default(),
         },
         SampleEntry::Avc {
             kind: AvcSampleEntryKind::Avc3,
@@ -292,6 +304,7 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
             avcc: Bytes::from_static(&[1, 0x42, 0xC0, 0x1F, 0xFF, 0xE0, 0x00]),
             pasp: None,
             btrt: None,
+            visual_ext: VisualSampleExtensions::default(),
         },
         SampleEntry::Hevc {
             kind: HevcSampleEntryKind::Hvc1,
@@ -299,24 +312,28 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
             hvcc: Bytes::from_static(&[1, 2, 3, 4]),
             pasp: None,
             btrt,
+            visual_ext: VisualSampleExtensions::default(),
         },
         SampleEntry::Av1 {
             visual: visual.clone(),
             av1c: Bytes::from_static(&[0x81, 0x04, 0x0C, 0x00]),
             pasp: None,
             btrt: None,
+            visual_ext: VisualSampleExtensions::default(),
         },
         SampleEntry::Vp8 {
             visual: visual.clone(),
             vpcc: Bytes::from_static(&[1, 0, 0, 0, 0, 0, 0x08, 0, 0, 0, 0, 0]),
             pasp: None,
             btrt: None,
+            visual_ext: VisualSampleExtensions::default(),
         },
         SampleEntry::Vp9 {
             visual,
             vpcc: Bytes::from_static(&[1, 0, 0, 0, 0, 10, 0x08, 1, 1, 1, 0, 0]),
             pasp: None,
             btrt: None,
+            visual_ext: VisualSampleExtensions::default(),
         },
         SampleEntry::Mp4a {
             audio: AudioSampleEntryHeader::new(2, 48_000),
@@ -326,11 +343,13 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
                 128_000,
             ),
             btrt,
+            chnl: None,
         },
         SampleEntry::Opus {
             audio: AudioSampleEntryHeader::new(2, 48_000),
             dops: Bytes::from_static(&[0, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0, 0, 0]),
             btrt: None,
+            chnl: None,
         },
     ];
 
@@ -447,6 +466,7 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
         mvex: None,
         udta: None,
         meta: None,
+        pssh: Vec::new(),
     };
 
     let moov_box = encode_box(FourCC::MOOV, &moov).unwrap();
@@ -576,6 +596,7 @@ fn inspect_full_multi_track_moov_syntax_tree() {
             max_bitrate: 2_000_000,
             avg_bitrate: 1_500_000,
         }),
+        visual_ext: VisualSampleExtensions::default(),
     };
     let aac_entry = SampleEntry::Mp4a {
         audio: AudioSampleEntryHeader::new(2, 48_000),
@@ -585,6 +606,7 @@ fn inspect_full_multi_track_moov_syntax_tree() {
             128_000,
         ),
         btrt: None,
+        chnl: None,
     };
 
     let moov = MovieBox {
@@ -726,6 +748,7 @@ fn inspect_full_multi_track_moov_syntax_tree() {
         mvex: None,
         udta: None,
         meta: None,
+        pssh: Vec::new(),
     };
 
     let moov_bytes = moov.encode_to_bytes().unwrap();
@@ -874,6 +897,8 @@ fn fragment_sample_flags_mvex_and_moof_roundtrip_and_inspect() {
             default_sample_size: 512,
             default_sample_flags: SampleFlags::non_sync(),
         }],
+        leva: None,
+        treps: Vec::new(),
     };
     let mvex_wire = mvex.encode_to_bytes().unwrap();
     assert_eq!(MovieExtendsBox::decode_exact(mvex_wire).unwrap(), mvex);
@@ -954,10 +979,17 @@ fn fragment_sample_flags_mvex_and_moof_roundtrip_and_inspect() {
             full_header: FullBoxHeader::new(0, 0),
             sequence_number: 7,
         },
+        pssh: Vec::new(),
         trafs: vec![TrackFragmentBox {
             tfhd,
             tfdt: Some(tfdt),
             truns: vec![trun_v1],
+            sdtp: None,
+            sbgp: Vec::new(),
+            sgpd: Vec::new(),
+            saiz: Vec::new(),
+            saio: Vec::new(),
+            senc: None,
         }],
     };
     let moof_bytes = moof.encode_to_bytes().unwrap();
@@ -1221,4 +1253,361 @@ fn box_type_catalog_and_iso_core_boxes_roundtrip() {
     let meta_rep = MetaBox::inspect_bytes(meta.encode_to_bytes().unwrap());
     assert!(meta_rep.is_ok());
     assert_eq!(meta_rep.parsed.unwrap(), meta);
+}
+
+#[test]
+fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
+    // 1. Streaming boxes: sidx (v0 & v1), ssix, prft (v0 & v1), emsg (v0 & v1), mfra, leva, trep
+    for version in [0u8, 1u8] {
+        let sidx = SegmentIndexBox {
+            full_header: FullBoxHeader::new(version, 0),
+            reference_id: 1,
+            timescale: 90_000,
+            earliest_presentation_time: if version == 0 { 1000 } else { 0x1_0000_0001 },
+            first_offset: if version == 0 { 64 } else { 0x1_0000_0002 },
+            references: vec![SegmentIndexReference {
+                reference_type: false,
+                referenced_size: 4096,
+                subsegment_duration: 90_000,
+                starts_with_sap: true,
+                sap_type: 1,
+                sap_delta_time: 0,
+            }],
+        };
+        assert_eq!(
+            SegmentIndexBox::inspect_bytes(sidx.encode_to_bytes().unwrap())
+                .parsed
+                .unwrap(),
+            sidx
+        );
+
+        let prft = ProducerReferenceTimeBox {
+            full_header: FullBoxHeader::new(version, 0),
+            reference_track_id: 1,
+            ntp_timestamp: 0x0102_0304_0506_0708,
+            media_time: if version == 0 { 90_000 } else { 0x2_0000_0000 },
+        };
+        assert_eq!(
+            ProducerReferenceTimeBox::inspect_bytes(prft.encode_to_bytes().unwrap())
+                .parsed
+                .unwrap(),
+            prft
+        );
+
+        let emsg = EventMessageBox {
+            full_header: FullBoxHeader::new(version, 0),
+            scheme_id_uri: "urn:scte:scte35:2013:bin".to_owned(),
+            value: "1".to_owned(),
+            timescale: 90_000,
+            presentation_time: if version == 0 { 4500 } else { 0x1_0000_0000 },
+            event_duration: 180_000,
+            id: 99,
+            message_data: Bytes::from_static(b"\xFC\x30\x00"),
+        };
+        assert_eq!(
+            EventMessageBox::inspect_bytes(emsg.encode_to_bytes().unwrap())
+                .parsed
+                .unwrap(),
+            emsg
+        );
+    }
+
+    let ssix = SubsegmentIndexBox {
+        full_header: FullBoxHeader::new(0, 0),
+        subsegments: vec![Subsegment {
+            ranges: vec![SubsegmentRange {
+                level: 1,
+                range_size: 1024,
+            }],
+        }],
+    };
+    assert_eq!(
+        SubsegmentIndexBox::inspect_bytes(ssix.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        ssix
+    );
+
+    let mfra = MovieFragmentRandomAccessBox {
+        tfras: vec![TrackFragmentRandomAccessBox {
+            full_header: FullBoxHeader::new(1, 0),
+            track_id: 1,
+            length_size_of_traf_num: 1,
+            length_size_of_trun_num: 0,
+            length_size_of_sample_num: 2,
+            entries: vec![TrackFragmentRandomAccessEntry {
+                time: 0x1_0000_0000,
+                moof_offset: 0x2_0000_0000,
+                traf_number: 2,
+                trun_number: 1,
+                sample_number: 513,
+            }],
+        }],
+        mfro: Some(MovieFragmentRandomAccessOffsetBox {
+            full_header: FullBoxHeader::new(0, 0),
+            size: 128,
+        }),
+    };
+    assert_eq!(
+        MovieFragmentRandomAccessBox::inspect_bytes(mfra.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        mfra
+    );
+
+    let leva = LevelAssignmentBox {
+        full_header: FullBoxHeader::new(0, 0),
+        levels: vec![
+            LevelAssignment {
+                track_id: 1,
+                padding_flag: true,
+                kind: LevelAssignmentKind::SampleGroup {
+                    grouping_type: FourCC::ROLL,
+                },
+            },
+            LevelAssignment {
+                track_id: 2,
+                padding_flag: false,
+                kind: LevelAssignmentKind::TrackFraction,
+            },
+        ],
+    };
+    assert_eq!(
+        LevelAssignmentBox::inspect_bytes(leva.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        leva
+    );
+
+    let trep = TrackExtensionPropertiesBox {
+        full_header: FullBoxHeader::new(0, 0),
+        track_id: 1,
+        children: Vec::new(),
+    };
+    assert_eq!(
+        TrackExtensionPropertiesBox::inspect_bytes(trep.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        trep
+    );
+
+    // 2. Visual / HDR / Audio layout extensions inside SampleEntry
+    let avc_with_ext = SampleEntry::Avc {
+        kind: AvcSampleEntryKind::Avc1,
+        visual: VisualSampleEntryHeader::new(1920, 1080),
+        avcc: Bytes::from_static(&[1, 0x64, 0, 0x28, 0xFF, 0xE0, 0x00]),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions {
+            colr: Some(ColourInformationBox {
+                colour_type: ColourType::Nclx {
+                    colour_primaries: 9,
+                    transfer_characteristics: 16,
+                    matrix_coefficients: 9,
+                    full_range_flag: false,
+                },
+            }),
+            clap: Some(CleanApertureBox {
+                clean_aperture_width_n: 1920,
+                clean_aperture_width_d: 1,
+                clean_aperture_height_n: 1080,
+                clean_aperture_height_d: 1,
+                horiz_off_n: 0,
+                horiz_off_d: 1,
+                vert_off_n: 0,
+                vert_off_d: 1,
+            }),
+            clli: Some(ContentLightLevelBox {
+                max_content_light_level: 1000,
+                max_pic_average_light_level: 400,
+            }),
+            mdcv: Some(MasteringDisplayColourVolumeBox {
+                display_primaries: [(13250, 34500), (7500, 3000), (34000, 16000)],
+                white_point: (15635, 16450),
+                max_display_mastering_luminance: 10_000_000,
+                min_display_mastering_luminance: 50,
+            }),
+            fiel: Some(FieldHandlingBox {
+                field_count: 1,
+                field_ordering: 0,
+            }),
+        },
+    };
+    let opus_with_chnl = SampleEntry::Opus {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        dops: Bytes::from_static(&[0, 2, 0x01, 0x38, 0, 0, 0xBB, 0x80, 0, 0, 0]),
+        btrt: None,
+        chnl: Some(ChannelLayoutBox {
+            full_header: FullBoxHeader::new(0, 0),
+            stream_structure: 1,
+            defined_layout: Some(0),
+            positions: vec![
+                ChannelPosition {
+                    speaker_position: 0,
+                    azimuth: None,
+                    elevation: None,
+                },
+                ChannelPosition {
+                    speaker_position: 126,
+                    azimuth: Some(-30),
+                    elevation: Some(5),
+                },
+            ],
+            omitted_channels_map: None,
+            object_count: None,
+        }),
+    };
+    let ricc = ColourInformationBox {
+        colour_type: ColourType::RestrictedIcc(Bytes::from_static(b"icc_data")),
+    };
+    assert_eq!(
+        ColourInformationBox::inspect_bytes(ricc.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        ricc
+    );
+
+    // 3. CENC boxes: pssh, sinf(frma, schm, schi(tenc)), saiz, saio, senc, encv/enca
+    let pssh = ProtectionSystemSpecificHeaderBox {
+        full_header: FullBoxHeader::new(1, 0),
+        system_id: [0xED; 16],
+        key_ids: vec![[0x11; 16], [0x22; 16]],
+        data: Bytes::from_static(b"license-data"),
+    };
+    assert_eq!(
+        ProtectionSystemSpecificHeaderBox::inspect_bytes(pssh.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        pssh
+    );
+
+    let sinf = ProtectionSchemeInfoBox {
+        frma: OriginalFormatBox {
+            data_format: FourCC::AVC1,
+        },
+        schm: Some(SchemeTypeBox {
+            full_header: FullBoxHeader::new(0, 1),
+            scheme_type: FourCC::new(*b"cenc"),
+            scheme_version: 0x0001_0000,
+            scheme_uri: Some("https://drm.example".to_owned()),
+        }),
+        schi: Some(SchemeInformationBox {
+            tenc: Some(TrackEncryptionBox {
+                full_header: FullBoxHeader::new(1, 0),
+                default_crypt_byte_block: 1,
+                default_skip_byte_block: 9,
+                default_is_protected: 1,
+                default_per_sample_iv_size: 8,
+                default_kid: [0x33; 16],
+                default_constant_iv: None,
+            }),
+            children: Vec::new(),
+        }),
+        children: Vec::new(),
+    };
+    assert_eq!(
+        ProtectionSchemeInfoBox::inspect_bytes(sinf.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        sinf
+    );
+
+    let saiz = SampleAuxiliaryInformationSizesBox {
+        full_header: FullBoxHeader::new(0, 1),
+        aux_info_type: Some(FourCC::new(*b"cenc")),
+        aux_info_type_parameter: Some(0),
+        default_sample_info_size: 0,
+        sample_count: 2,
+        sample_info_sizes: vec![16, 22],
+    };
+    assert_eq!(
+        SampleAuxiliaryInformationSizesBox::inspect_bytes(saiz.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        saiz
+    );
+
+    let saio = SampleAuxiliaryInformationOffsetsBox {
+        full_header: FullBoxHeader::new(1, 0),
+        aux_info_type: None,
+        aux_info_type_parameter: None,
+        offsets: vec![0x1_0000_0100],
+    };
+    assert_eq!(
+        SampleAuxiliaryInformationOffsetsBox::inspect_bytes(saio.encode_to_bytes().unwrap())
+            .parsed
+            .unwrap(),
+        saio
+    );
+
+    let senc_entries = vec![SampleEncryptionEntry {
+        iv: Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8]),
+        subsamples: vec![SampleEncryptionSubsample {
+            bytes_of_clear_data: 12,
+            bytes_of_protected_data: 1024,
+        }],
+    }];
+    let senc = SampleEncryptionBox::from_entries(true, &senc_entries).unwrap();
+    let decoded_senc = SampleEncryptionBox::inspect_bytes(senc.encode_to_bytes().unwrap())
+        .parsed
+        .unwrap();
+    assert_eq!(decoded_senc, senc);
+    assert_eq!(decoded_senc.parse_entries(8).unwrap(), senc_entries);
+
+    let encv = SampleEntry::Encrypted {
+        format: FourCC::ENCV,
+        visual: Some(VisualSampleEntryHeader::new(1280, 720)),
+        audio: None,
+        sinf: sinf.clone(),
+        children: Vec::new(),
+    };
+    let enca = SampleEntry::Encrypted {
+        format: FourCC::ENCA,
+        visual: None,
+        audio: Some(AudioSampleEntryHeader::new(2, 48_000)),
+        sinf,
+        children: Vec::new(),
+    };
+    let stsd = SampleDescriptionBox {
+        full_header: FullBoxHeader::new(0, 0),
+        entries: vec![avc_with_ext, opus_with_chnl, encv, enca],
+    };
+    let stsd_rep = SampleDescriptionBox::inspect_bytes(stsd.encode_to_bytes().unwrap());
+    assert!(stsd_rep.is_ok());
+    assert_eq!(stsd_rep.parsed.unwrap(), stsd);
+
+    // 4. Mp4Box AST round-trip including Unknown UUID
+    let ast_boxes = vec![
+        Mp4Box::Ftyp(FileTypeBox {
+            major_brand: FourCC::CMFC,
+            minor_version: 0,
+            compatible_brands: vec![FourCC::ISO6, FourCC::CMFC],
+        }),
+        Mp4Box::Emsg(EventMessageBox {
+            full_header: FullBoxHeader::new(1, 0),
+            scheme_id_uri: "urn:example".to_owned(),
+            value: "v".to_owned(),
+            timescale: 1000,
+            presentation_time: 5000,
+            event_duration: 1000,
+            id: 7,
+            message_data: Bytes::from_static(b"hi"),
+        }),
+        Mp4Box::Pssh(pssh),
+        Mp4Box::Unknown(RawBox {
+            header: BoxHeader {
+                box_type: FourCC::UUID,
+                user_type: Some([0x99; 16]),
+                header_size: 24,
+                payload_size: Some(3),
+            },
+            payload: Bytes::from_static(b"abc"),
+        }),
+    ];
+    for node in &ast_boxes {
+        let encoded = node.encode_to_box_bytes().unwrap();
+        let rep = Mp4Box::inspect_bytes(encoded);
+        assert!(rep.is_ok(), "inspect failed for {:?}", node.box_type());
+        assert_eq!(rep.parsed.unwrap(), *node);
+    }
 }

@@ -8,10 +8,10 @@ use crate::{
     boxes::{
         DataInformationBox, EditListBox, HandlerBox, HandlerType, HintMediaHeaderBox,
         MediaHeaderBox, MediaHeaderVariant, MetaBox, MovieExtendsBox, MovieHeaderBox,
-        NullMediaHeaderBox, SampleDependencyTypeBox, SampleDescriptionBox,
-        SampleGroupDescriptionBox, SampleSizeBox, SampleToChunkBox, SampleToGroupBox,
-        SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox, TimeToSampleBox,
-        TrackHeaderBox, TrackReferenceBox, UserDataBox, VideoMediaHeaderBox,
+        NullMediaHeaderBox, ProtectionSystemSpecificHeaderBox, SampleDependencyTypeBox,
+        SampleDescriptionBox, SampleGroupDescriptionBox, SampleSizeBox, SampleToChunkBox,
+        SampleToGroupBox, SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox,
+        TimeToSampleBox, TrackHeaderBox, TrackReferenceBox, UserDataBox, VideoMediaHeaderBox,
         sample_table::{ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox},
     },
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -567,6 +567,7 @@ pub struct MovieBox {
     pub mvex: Option<MovieExtendsBox>,
     pub udta: Option<UserDataBox>,
     pub meta: Option<MetaBox>,
+    pub pssh: Vec<ProtectionSystemSpecificHeaderBox>,
 }
 
 impl MovieBox {
@@ -588,6 +589,7 @@ impl WireInspect for MovieBox {
         let mut mvex = None;
         let mut udta = None;
         let mut meta = None;
+        let mut pssh = Vec::new();
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
             if t == FourCC::MVHD && mvhd.is_none() {
@@ -611,6 +613,12 @@ impl WireInspect for MovieBox {
                 let parsed = sub.scope(f.meta, MetaBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 meta = Some(parsed);
+            } else if t == FourCC::PSSH {
+                let idx = pssh.len() as u32;
+                let parsed =
+                    sub.scope_indexed(f.pssh, idx, ProtectionSystemSpecificHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                pssh.push(parsed);
             } else {
                 sub.advance(f.unknown_box, sub.remaining())?;
             }
@@ -626,6 +634,7 @@ impl WireInspect for MovieBox {
             mvex,
             udta,
             meta,
+            pssh,
         })
     }
 }
@@ -655,6 +664,9 @@ impl WireEncode for MovieBox {
         }
         if let Some(meta) = &self.meta {
             writer.write_slice(&encode_box(FourCC::META, meta)?);
+        }
+        for box_pssh in &self.pssh {
+            writer.write_slice(&encode_box(FourCC::PSSH, box_pssh)?);
         }
         Ok(())
     }

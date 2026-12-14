@@ -43,7 +43,7 @@ use mp4_formats::{
         SampleSizeMode, SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry, SyncSampleBox,
         TfhdFlags, TimeToSampleBox, TrackBox, TrackExtendsBox, TrackFragmentBox,
         TrackFragmentDecodeTimeBox, TrackFragmentHeaderBox, TrackHeaderBox, TrackRunBox, TrunFlags,
-        TrunSample, VisualSampleEntryHeader,
+        TrunSample, VisualSampleEntryHeader, VisualSampleExtensions,
     },
     descriptors::EsdsBox,
     fourcc::FourCC,
@@ -132,11 +132,13 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
         avcc: avcc_bytes(),
         pasp: None,
         btrt: None,
+        visual_ext: VisualSampleExtensions::default(),
     };
     let a_entry = SampleEntry::Mp4a {
         audio: AudioSampleEntryHeader::new(2, 48_000),
         esds: EsdsBox::from_aac_audio_specific_config(1, Bytes::from_static(&[0x11, 0x90]), 96_000),
         btrt: None,
+        chnl: None,
     };
 
     // Video: timescale=30_000, step=1000 (33.33ms), ctts v1 sample 0 = -1000, sample 1 = +2000;
@@ -288,6 +290,7 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
             mvex: None,
             udta: None,
             meta: None,
+            pssh: Vec::new(),
         },
     )
     .unwrap();
@@ -405,6 +408,7 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                                             hvcc: hvcc_bytes(),
                                             pasp: None,
                                             btrt: None,
+                                            visual_ext: VisualSampleExtensions::default(),
                                         }],
                                     },
                                     stts: TimeToSampleBox {
@@ -461,6 +465,7 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                                             audio: AudioSampleEntryHeader::new(2, 48_000),
                                             dops: dops_bytes.clone(),
                                             btrt: None,
+                                            chnl: None,
                                         }],
                                     },
                                     stts: TimeToSampleBox {
@@ -501,6 +506,7 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                 mvex: None,
                 udta: None,
                 meta: None,
+                pssh: Vec::new(),
             },
         )
         .unwrap()
@@ -644,6 +650,7 @@ fn make_fmp4_fragment_default_base_moof(
                     full_header: FullBoxHeader::new(0, 0),
                     sequence_number: seq,
                 },
+                pssh: Vec::new(),
                 trafs: vec![
                     TrackFragmentBox {
                         tfhd: TrackFragmentHeaderBox {
@@ -676,6 +683,12 @@ fn make_fmp4_fragment_default_base_moof(
                             first_sample_flags: None,
                             samples: v_trun_samples.clone(),
                         }],
+                        sdtp: None,
+                        sbgp: Vec::new(),
+                        sgpd: Vec::new(),
+                        saiz: Vec::new(),
+                        saio: Vec::new(),
+                        senc: None,
                     },
                     TrackFragmentBox {
                         tfhd: TrackFragmentHeaderBox {
@@ -705,6 +718,12 @@ fn make_fmp4_fragment_default_base_moof(
                             first_sample_flags: None,
                             samples: a_trun_samples.clone(),
                         }],
+                        sdtp: None,
+                        sbgp: Vec::new(),
+                        sgpd: Vec::new(),
+                        saiz: Vec::new(),
+                        saio: Vec::new(),
+                        senc: None,
                     },
                 ],
             },
@@ -768,6 +787,7 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
                     avcc: avcc_bytes(),
                     pasp: None,
                     btrt: None,
+                    visual_ext: VisualSampleExtensions::default(),
                 }),
             },
         },
@@ -792,6 +812,7 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
                     audio: AudioSampleEntryHeader::new(2, 48_000),
                     dops: Bytes::from_static(&[0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 0]),
                     btrt: None,
+                    chnl: None,
                 }),
             },
         },
@@ -832,9 +853,12 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
                         default_sample_flags: SampleFlags::keyframe(),
                     },
                 ],
+                leva: None,
+                treps: Vec::new(),
             }),
             udta: None,
             meta: None,
+            pssh: Vec::new(),
         },
     )
     .unwrap();
@@ -937,6 +961,7 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                     avcc: avcc_bytes(),
                     pasp: None,
                     btrt: None,
+                    visual_ext: VisualSampleExtensions::default(),
                 }),
             },
         },
@@ -961,6 +986,7 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                     audio: AudioSampleEntryHeader::new(2, 48_000),
                     dops: Bytes::from_static(&[0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 0]),
                     btrt: None,
+                    chnl: None,
                 }),
             },
         },
@@ -997,9 +1023,12 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                         default_sample_flags: SampleFlags::keyframe(),
                     },
                 ],
+                leva: None,
+                treps: Vec::new(),
             }),
             udta: None,
             meta: None,
+            pssh: Vec::new(),
         },
     )
     .unwrap();
@@ -1022,6 +1051,7 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                     full_header: FullBoxHeader::new(0, 0),
                     sequence_number: 1,
                 },
+                pssh: Vec::new(),
                 trafs: vec![
                     TrackFragmentBox {
                         tfhd: TrackFragmentHeaderBox {
@@ -1049,6 +1079,12 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                                 composition_time_offset: None,
                             }],
                         }],
+                        sdtp: None,
+                        sbgp: Vec::new(),
+                        sgpd: Vec::new(),
+                        saiz: Vec::new(),
+                        saio: Vec::new(),
+                        senc: None,
                     },
                     TrackFragmentBox {
                         tfhd: TrackFragmentHeaderBox {
@@ -1079,6 +1115,12 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                                 composition_time_offset: None,
                             }],
                         }],
+                        sdtp: None,
+                        sbgp: Vec::new(),
+                        sgpd: Vec::new(),
+                        saiz: Vec::new(),
+                        saio: Vec::new(),
+                        senc: None,
                     },
                     TrackFragmentBox {
                         tfhd: TrackFragmentHeaderBox {
@@ -1106,6 +1148,12 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                                 composition_time_offset: None,
                             }],
                         }],
+                        sdtp: None,
+                        sbgp: Vec::new(),
+                        sgpd: Vec::new(),
+                        saiz: Vec::new(),
+                        saio: Vec::new(),
+                        senc: None,
                     },
                 ],
             },
@@ -1205,6 +1253,7 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                                         avcc: avcc_bytes(),
                                         pasp: None,
                                         btrt: None,
+                                        visual_ext: VisualSampleExtensions::default(),
                                     }],
                                 },
                                 stts: TimeToSampleBox {
@@ -1254,9 +1303,12 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                         default_sample_size: 0,
                         default_sample_flags: SampleFlags::non_sync(),
                     }],
+                    leva: None,
+                    treps: Vec::new(),
                 }),
                 udta: None,
                 meta: None,
+                pssh: Vec::new(),
             },
         )
         .unwrap()
@@ -1276,6 +1328,7 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                     full_header: FullBoxHeader::new(0, 0),
                     sequence_number: 1,
                 },
+                pssh: Vec::new(),
                 trafs: vec![TrackFragmentBox {
                     tfhd: TrackFragmentHeaderBox {
                         full_header: FullBoxHeader::new(0, TfhdFlags::DEFAULT_BASE_IS_MOOF),
@@ -1302,6 +1355,12 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                             composition_time_offset: None,
                         }],
                     }],
+                    sdtp: None,
+                    sbgp: Vec::new(),
+                    sgpd: Vec::new(),
+                    saiz: Vec::new(),
+                    saio: Vec::new(),
+                    senc: None,
                 }],
             },
         )

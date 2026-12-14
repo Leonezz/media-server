@@ -5,6 +5,14 @@ use wire_codec::{
 };
 
 use crate::{
+    boxes::{
+        LevelAssignmentBox, ProtectionSystemSpecificHeaderBox, SampleDependencyTypeBox,
+        SampleGroupDescriptionBox, SampleToGroupBox, TrackExtensionPropertiesBox,
+        cenc::{
+            SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox,
+            SampleEncryptionBox,
+        },
+    },
     errors::Mp4FormatError,
     fourcc::FourCC,
     header::{FullBoxHeader, decode_child_boxes, encode_box, finish_exact_sub},
@@ -261,6 +269,8 @@ impl WireEncode for TrackExtendsBox {
 pub struct MovieExtendsBox {
     pub mehd: Option<MovieExtendsHeaderBox>,
     pub trexs: Vec<TrackExtendsBox>,
+    pub leva: Option<LevelAssignmentBox>,
+    pub treps: Vec<TrackExtensionPropertiesBox>,
 }
 
 impl MovieExtendsBox {
@@ -277,6 +287,8 @@ impl WireInspect for MovieExtendsBox {
         let f = &Self::F;
         let mut mehd = None;
         let mut trexs = Vec::new();
+        let mut leva = None;
+        let mut treps = Vec::new();
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
             if t == FourCC::MEHD && mehd.is_none() {
@@ -288,12 +300,27 @@ impl WireInspect for MovieExtendsBox {
                 let parsed = sub.scope_indexed(f.trexs, idx, TrackExtendsBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 trexs.push(parsed);
+            } else if t == FourCC::LEVA && leva.is_none() {
+                let parsed = sub.scope(f.leva, LevelAssignmentBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                leva = Some(parsed);
+            } else if t == FourCC::TREP {
+                let idx = treps.len() as u32;
+                let parsed =
+                    sub.scope_indexed(f.treps, idx, TrackExtensionPropertiesBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                treps.push(parsed);
             } else {
                 sub.advance(f.unknown_box, sub.remaining())?;
             }
             Ok(())
         })?;
-        Ok(Self { mehd, trexs })
+        Ok(Self {
+            mehd,
+            trexs,
+            leva,
+            treps,
+        })
     }
 }
 
@@ -315,6 +342,12 @@ impl WireEncode for MovieExtendsBox {
         }
         for trex in &self.trexs {
             writer.write_slice(&encode_box(FourCC::TREX, trex)?);
+        }
+        if let Some(leva) = &self.leva {
+            writer.write_slice(&encode_box(FourCC::LEVA, leva)?);
+        }
+        for trep in &self.treps {
+            writer.write_slice(&encode_box(FourCC::TREP, trep)?);
         }
         Ok(())
     }
@@ -805,6 +838,12 @@ pub struct TrackFragmentBox {
     pub tfhd: TrackFragmentHeaderBox,
     pub tfdt: Option<TrackFragmentDecodeTimeBox>,
     pub truns: Vec<TrackRunBox>,
+    pub sdtp: Option<SampleDependencyTypeBox>,
+    pub sbgp: Vec<SampleToGroupBox>,
+    pub sgpd: Vec<SampleGroupDescriptionBox>,
+    pub saiz: Vec<SampleAuxiliaryInformationSizesBox>,
+    pub saio: Vec<SampleAuxiliaryInformationOffsetsBox>,
+    pub senc: Option<SampleEncryptionBox>,
 }
 
 impl WireInspect for TrackFragmentBox {
@@ -816,6 +855,12 @@ impl WireInspect for TrackFragmentBox {
         let mut tfhd = None;
         let mut tfdt = None;
         let mut truns = Vec::new();
+        let mut sdtp = None;
+        let mut sbgp = Vec::new();
+        let mut sgpd = Vec::new();
+        let mut saiz = Vec::new();
+        let mut saio = Vec::new();
+        let mut senc = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
             if t == FourCC::TFHD && tfhd.is_none() {
@@ -831,6 +876,43 @@ impl WireInspect for TrackFragmentBox {
                 let parsed = sub.scope_indexed(f.truns, idx, TrackRunBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 truns.push(parsed);
+            } else if t == FourCC::SDTP && sdtp.is_none() {
+                let parsed = sub.scope(f.sdtp, SampleDependencyTypeBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                sdtp = Some(parsed);
+            } else if t == FourCC::SBGP {
+                let idx = sbgp.len() as u32;
+                let parsed = sub.scope_indexed(f.sbgp, idx, SampleToGroupBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                sbgp.push(parsed);
+            } else if t == FourCC::SGPD {
+                let idx = sgpd.len() as u32;
+                let parsed =
+                    sub.scope_indexed(f.sgpd, idx, SampleGroupDescriptionBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                sgpd.push(parsed);
+            } else if t == FourCC::SAIZ {
+                let idx = saiz.len() as u32;
+                let parsed = sub.scope_indexed(
+                    f.saiz,
+                    idx,
+                    SampleAuxiliaryInformationSizesBox::decode_wire,
+                )?;
+                finish_exact_sub(sub)?;
+                saiz.push(parsed);
+            } else if t == FourCC::SAIO {
+                let idx = saio.len() as u32;
+                let parsed = sub.scope_indexed(
+                    f.saio,
+                    idx,
+                    SampleAuxiliaryInformationOffsetsBox::decode_wire,
+                )?;
+                finish_exact_sub(sub)?;
+                saio.push(parsed);
+            } else if t == FourCC::SENC && senc.is_none() {
+                let parsed = sub.scope(f.senc, SampleEncryptionBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                senc = Some(parsed);
             } else {
                 sub.advance(f.unknown_box, sub.remaining())?;
             }
@@ -840,7 +922,17 @@ impl WireInspect for TrackFragmentBox {
             parent: FourCC::TRAF,
             child: FourCC::TFHD,
         })?;
-        Ok(Self { tfhd, tfdt, truns })
+        Ok(Self {
+            tfhd,
+            tfdt,
+            truns,
+            sdtp,
+            sbgp,
+            sgpd,
+            saiz,
+            saio,
+            senc,
+        })
     }
 }
 
@@ -864,6 +956,24 @@ impl WireEncode for TrackFragmentBox {
         for trun in &self.truns {
             writer.write_slice(&encode_box(FourCC::TRUN, trun)?);
         }
+        if let Some(sdtp) = &self.sdtp {
+            writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
+        }
+        for sbgp in &self.sbgp {
+            writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
+        }
+        for sgpd in &self.sgpd {
+            writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
+        }
+        for saiz in &self.saiz {
+            writer.write_slice(&encode_box(FourCC::SAIZ, saiz)?);
+        }
+        for saio in &self.saio {
+            writer.write_slice(&encode_box(FourCC::SAIO, saio)?);
+        }
+        if let Some(senc) = &self.senc {
+            writer.write_slice(&encode_box(FourCC::SENC, senc)?);
+        }
         Ok(())
     }
 }
@@ -877,6 +987,7 @@ impl WireEncode for TrackFragmentBox {
 #[wire_transient(unknown_box)]
 pub struct MovieFragmentBox {
     pub mfhd: MovieFragmentHeaderBox,
+    pub pssh: Vec<ProtectionSystemSpecificHeaderBox>,
     pub trafs: Vec<TrackFragmentBox>,
 }
 
@@ -887,6 +998,7 @@ impl WireInspect for MovieFragmentBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut mfhd = None;
+        let mut pssh = Vec::new();
         let mut trafs = Vec::new();
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
@@ -894,6 +1006,12 @@ impl WireInspect for MovieFragmentBox {
                 let parsed = sub.scope(f.mfhd, MovieFragmentHeaderBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 mfhd = Some(parsed);
+            } else if t == FourCC::PSSH {
+                let idx = pssh.len() as u32;
+                let parsed =
+                    sub.scope_indexed(f.pssh, idx, ProtectionSystemSpecificHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                pssh.push(parsed);
             } else if t == FourCC::TRAF {
                 let idx = trafs.len() as u32;
                 let parsed = sub.scope_indexed(f.trafs, idx, TrackFragmentBox::decode_wire)?;
@@ -908,7 +1026,7 @@ impl WireInspect for MovieFragmentBox {
             parent: FourCC::MOOF,
             child: FourCC::MFHD,
         })?;
-        Ok(Self { mfhd, trafs })
+        Ok(Self { mfhd, pssh, trafs })
     }
 }
 
@@ -926,6 +1044,9 @@ impl WireEncode for MovieFragmentBox {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.write_slice(&encode_box(FourCC::MFHD, &self.mfhd)?);
+        for box_pssh in &self.pssh {
+            writer.write_slice(&encode_box(FourCC::PSSH, box_pssh)?);
+        }
         for traf in &self.trafs {
             writer.write_slice(&encode_box(FourCC::TRAF, traf)?);
         }
