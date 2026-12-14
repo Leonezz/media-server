@@ -342,12 +342,13 @@ pub fn spawn_protocol_push_sink(
                     })),
                 })
             }
-            ProtocolKind::HttpFlv | ProtocolKind::Httpfmp4 | ProtocolKind::Whep => {
-                Err(ClientError::InvalidArgument(format!(
-                    "{:?} is a playback protocol and cannot be used as a push sink",
-                    cfg.protocol
-                )))
-            }
+            ProtocolKind::HttpFlv
+            | ProtocolKind::Httpfmp4
+            | ProtocolKind::Hls
+            | ProtocolKind::Whep => Err(ClientError::InvalidArgument(format!(
+                "{:?} is a playback protocol and cannot be used as a push sink",
+                cfg.protocol
+            ))),
         }
     });
 

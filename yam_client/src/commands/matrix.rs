@@ -878,6 +878,12 @@ fn egress_endpoint(
             WhepModeChoice::ClientOffer,
             AudioCodecExpect::Opus,
         ),
+        MatrixEgress::Hls => (
+            ProtocolKind::Hls,
+            format!("{http_base}/hls/v1/live/{stream}/master.m3u8"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
         MatrixEgress::Rtmp => (
             ProtocolKind::Rtmp,
             format!("rtmp://{host}:{rtmp_port}/live/{stream}"),

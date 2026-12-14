@@ -29,6 +29,7 @@ pub enum ProtocolKind {
     Rtsp,
     HttpFlv,
     Httpfmp4,
+    Hls,
     Cmaf,
     Whip,
     Whep,
@@ -43,6 +44,7 @@ impl From<ProtocolChoice> for ProtocolKind {
             ProtocolChoice::Rtsp => Self::Rtsp,
             ProtocolChoice::Httpflv => Self::HttpFlv,
             ProtocolChoice::Httpfmp4 => Self::Httpfmp4,
+            ProtocolChoice::Hls => Self::Hls,
             ProtocolChoice::Cmaf => Self::Cmaf,
             ProtocolChoice::Whip => Self::Whip,
             ProtocolChoice::Whep => Self::Whep,
@@ -81,6 +83,9 @@ pub fn detect_protocol(
             if path.contains("/cmaf/") || path.ends_with("/cmaf") {
                 return Ok(ProtocolKind::Cmaf);
             }
+            if path.contains("/hls/") || path.ends_with(".m3u8") {
+                return Ok(ProtocolKind::Hls);
+            }
             if path.contains("/fmp4/") {
                 return Ok(ProtocolKind::Httpfmp4);
             }
@@ -104,7 +109,7 @@ pub fn detect_protocol(
                     "cannot infer push protocol from '{raw_url}'; pass --protocol whip, --protocol cmaf, or --protocol moq-wt"
                 ))),
                 Direction::Pull => Err(ClientError::InvalidArgument(format!(
-                    "cannot infer pull protocol from '{raw_url}'; pass --protocol httpflv, --protocol httpfmp4, --protocol whep, or --protocol moq-wt"
+                    "cannot infer pull protocol from '{raw_url}'; pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol whep, or --protocol moq-wt"
                 ))),
             }
         }
@@ -389,6 +394,15 @@ mod tests {
             )
             .unwrap(),
             ProtocolKind::Httpfmp4
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/hls/v1/live/s/master.m3u8",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Hls
         );
         assert_eq!(
             detect_protocol(

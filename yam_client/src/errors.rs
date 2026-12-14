@@ -22,6 +22,9 @@ pub enum ClientError {
     #[error("cmaf client error: {0}")]
     Cmaf(#[from] cmaf_client::errors::CmafClientError),
 
+    #[error("hls client error: {0}")]
+    Hls(#[from] hls_client::errors::HlsClientError),
+
     #[error("rtmp client error: {0}")]
     Rtmp(#[from] rtmp_client::errors::RtmpClientError),
 

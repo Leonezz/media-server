@@ -4,6 +4,7 @@ use client_utils::{
     http::DefaultHttpBackend,
     sink::{ClientControl, SessionOptions, TokioMpscMediaSink},
 };
+use hls_client::client::{HlsClient, HlsClientConfig};
 use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
 use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
 use moq_client::client::{MoqClient, MoqClientConfig, MoqControl};
@@ -139,6 +140,47 @@ pub fn spawn_protocol_pull_source(
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "status": report.response_head.status,
+                        "boxes_received": report.boxes_received,
+                        "final_url": report.final_url.as_str(),
+                    })),
+                })
+            }
+            ProtocolKind::Hls => {
+                let mut http = build_http_config(&cfg.global)?;
+                http.connect_timeout = cfg.global.connect_timeout;
+                let client_cfg = HlsClientConfig {
+                    session,
+                    http,
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    extra_headers: parse_headers(&cfg.global.headers)?,
+                    preferred_layer: cfg.layer.clone(),
+                    ..Default::default()
+                };
+                let url = Url::parse(&cfg.url)?;
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx,
+                    ClientControl::Stop,
+                );
+                let report = HlsClient::<DefaultHttpBackend>::new(client_cfg)
+                    .with_tap(tap.clone())
+                    .pull(&url, &mut sink, Some(&mut ctrl_rx))
+                    .await?;
+                stopper.abort();
+                tap.flush();
+                Ok(SourceReport {
+                    kind: "hls".into(),
+                    target: Some(cfg.url),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: report.bytes_received,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "playlists_fetched": report.playlists_fetched,
+                        "segments_fetched": report.segments_fetched,
+                        "parts_fetched": report.parts_fetched,
                         "boxes_received": report.boxes_received,
                         "final_url": report.final_url.as_str(),
                     })),

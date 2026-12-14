@@ -1705,3 +1705,114 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
     let _ = rtmp_push.await;
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_hls_pull_and_cross_protocol() {
+    let srv = TestServer::start().await;
+
+    // 1. CMAF ingest push -> HLS master.m3u8 pull + index.m3u8 pull.
+    let cmaf_url = format!("{}/cmaf/v1/live/e2e_cmaf_hls", srv.http_base());
+    let cmaf_push = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: cmaf_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(4)),
+            synthetic: SyntheticArgs {
+                gop: 15,
+                ..Default::default()
+            },
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_cmaf_hls").await;
+
+    let master_url = format!("{}/hls/v1/live/e2e_cmaf_hls/master.m3u8", srv.http_base());
+    let index_url = format!("{}/hls/v1/live/e2e_cmaf_hls/index.m3u8", srv.http_base());
+    let make_pull = |url: String| {
+        commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: url,
+                protocol: None,
+                output: None,
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: true,
+                duration: Some(Duration::from_millis(2000)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(AudioCodecExpect::Opus),
+                    min_video_frames: Some(5),
+                    min_audio_frames: Some(5),
+                    max_ttff_ms: Some(4000),
+                    check_monotonic_pts: false,
+                },
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        )
+    };
+    let (master_rep, index_rep) = timeout(Duration::from_secs(10), async {
+        tokio::join!(make_pull(master_url), make_pull(index_url))
+    })
+    .await
+    .unwrap();
+    assert_eq!(master_rep.unwrap().source.kind, "hls");
+    assert_eq!(index_rep.unwrap().source.kind, "hls");
+    let _ = cmaf_push.await;
+
+    // 2. Verify matrix integration for CMAF/RTMP ingest -> HLS egress.
+    let matrix_rep = timeout(
+        Duration::from_secs(20),
+        commands::matrix::execute(
+            GlobalOpts::default(),
+            MatrixArgs {
+                http: srv.http_base(),
+                rtmp_port: Some(srv.rtmp_port),
+                rtsp_port: Some(srv.rtsp_port),
+                moq_port: Some(srv.moq_port),
+                ingest: vec![MatrixIngest::Rtmp],
+                egress: vec![MatrixEgress::Hls],
+                include_advanced: false,
+                stream_prefix: "hls_mat".to_owned(),
+                case_duration: Duration::from_millis(1800),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(matrix_rep.total, 1);
+    assert_eq!(
+        matrix_rep.failed, 0,
+        "matrix failures: {:?}",
+        matrix_rep.cases
+    );
+
+    srv.shutdown().await;
+}
