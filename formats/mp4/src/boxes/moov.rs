@@ -6,14 +6,17 @@ use wire_codec::{
 
 use crate::{
     boxes::{
-        EditListBox, HandlerBox, HandlerType, MediaHeaderBox, MovieExtendsBox, MovieHeaderBox,
-        SampleDescriptionBox, SampleSizeBox, SampleToChunkBox, SyncSampleBox, TimeToSampleBox,
-        TrackHeaderBox,
+        DataInformationBox, EditListBox, HandlerBox, HandlerType, HintMediaHeaderBox,
+        MediaHeaderBox, MediaHeaderVariant, MetaBox, MovieExtendsBox, MovieHeaderBox,
+        NullMediaHeaderBox, SampleDependencyTypeBox, SampleDescriptionBox,
+        SampleGroupDescriptionBox, SampleSizeBox, SampleToChunkBox, SampleToGroupBox,
+        SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox, TimeToSampleBox,
+        TrackHeaderBox, TrackReferenceBox, UserDataBox, VideoMediaHeaderBox,
         sample_table::{ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox},
     },
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
-    header::{FullBoxHeader, decode_child_boxes, encode_box, encode_raw_box, finish_exact_sub},
+    header::{decode_child_boxes, encode_box, encode_raw_box, finish_exact_sub},
 };
 
 /// ISO/IEC 14496-12 §8.6.5 `EditBox` (`edts`).
@@ -86,6 +89,9 @@ pub struct SampleTableBox {
     pub stsz: SampleSizeBox,
     pub stco: ChunkOffsetBox,
     pub stss: Option<SyncSampleBox>,
+    pub sdtp: Option<SampleDependencyTypeBox>,
+    pub sbgp: Vec<SampleToGroupBox>,
+    pub sgpd: Vec<SampleGroupDescriptionBox>,
 }
 
 impl WireInspect for SampleTableBox {
@@ -101,6 +107,9 @@ impl WireInspect for SampleTableBox {
         let mut stsz = None;
         let mut stco = None;
         let mut stss = None;
+        let mut sdtp = None;
+        let mut sbgp = Vec::new();
+        let mut sgpd = Vec::new();
 
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
@@ -140,6 +149,21 @@ impl WireInspect for SampleTableBox {
                 let parsed = sub.scope(f.stss, SyncSampleBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 stss = Some(parsed);
+            } else if t == FourCC::SDTP && sdtp.is_none() {
+                let parsed = sub.scope(f.sdtp, SampleDependencyTypeBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                sdtp = Some(parsed);
+            } else if t == FourCC::SBGP {
+                let idx = sbgp.len() as u32;
+                let parsed = sub.scope_indexed(f.sbgp, idx, SampleToGroupBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                sbgp.push(parsed);
+            } else if t == FourCC::SGPD {
+                let idx = sgpd.len() as u32;
+                let parsed =
+                    sub.scope_indexed(f.sgpd, idx, SampleGroupDescriptionBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                sgpd.push(parsed);
             } else {
                 sub.advance(f.unknown_box, sub.remaining())?;
             }
@@ -175,6 +199,9 @@ impl WireInspect for SampleTableBox {
             stsz,
             stco,
             stss,
+            sdtp,
+            sbgp,
+            sgpd,
         })
     }
 }
@@ -217,6 +244,15 @@ impl WireEncode for SampleTableBox {
         if let Some(stss) = &self.stss {
             writer.write_slice(&encode_box(FourCC::STSS, stss)?);
         }
+        if let Some(sdtp) = &self.sdtp {
+            writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
+        }
+        for sbgp in &self.sbgp {
+            writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
+        }
+        for sgpd in &self.sgpd {
+            writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
+        }
         Ok(())
     }
 }
@@ -229,6 +265,8 @@ impl WireEncode for SampleTableBox {
 #[wire_scope(box_payload)]
 #[wire_transient(unknown_box)]
 pub struct MediaInformationBox {
+    pub media_header: Option<MediaHeaderVariant>,
+    pub dinf: Option<DataInformationBox>,
     pub stbl: SampleTableBox,
 }
 
@@ -238,9 +276,36 @@ impl WireInspect for MediaInformationBox {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
+        let mut media_header = None;
+        let mut dinf = None;
         let mut stbl = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
-            if hdr.box_type == FourCC::STBL && stbl.is_none() {
+            let t = hdr.box_type;
+            if t == FourCC::VMHD && media_header.is_none() {
+                let parsed = sub.scope(f.media_header, VideoMediaHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                media_header = Some(MediaHeaderVariant::Video(parsed));
+            } else if t == FourCC::SMHD && media_header.is_none() {
+                let parsed = sub.scope(f.media_header, SoundMediaHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                media_header = Some(MediaHeaderVariant::Sound(parsed));
+            } else if t == FourCC::NMHD && media_header.is_none() {
+                let parsed = sub.scope(f.media_header, NullMediaHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                media_header = Some(MediaHeaderVariant::Null(parsed));
+            } else if t == FourCC::STHD && media_header.is_none() {
+                let parsed = sub.scope(f.media_header, SubtitleMediaHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                media_header = Some(MediaHeaderVariant::Subtitle(parsed));
+            } else if t == FourCC::HMHD && media_header.is_none() {
+                let parsed = sub.scope(f.media_header, HintMediaHeaderBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                media_header = Some(MediaHeaderVariant::Hint(parsed));
+            } else if t == FourCC::DINF && dinf.is_none() {
+                let parsed = sub.scope(f.dinf, DataInformationBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                dinf = Some(parsed);
+            } else if t == FourCC::STBL && stbl.is_none() {
                 let parsed = sub.scope(f.stbl, SampleTableBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 stbl = Some(parsed);
@@ -253,7 +318,11 @@ impl WireInspect for MediaInformationBox {
             parent: FourCC::MINF,
             child: FourCC::STBL,
         })?;
-        Ok(Self { stbl })
+        Ok(Self {
+            media_header,
+            dinf,
+            stbl,
+        })
     }
 }
 
@@ -270,31 +339,28 @@ impl MediaInformationBox {
     fn encode_for_handler(&self, handler: HandlerType) -> Mp4FormatResult<Vec<u8>> {
         let mut buf = BytesMut::new();
         let mut w = ByteWriter::new(&mut buf);
-        match handler {
-            HandlerType::Video => {
-                // vmhd (FullBox flags=1 + 8 bytes graphicsmode/opcolor)
-                let mut vmhd = BytesMut::with_capacity(12);
-                FullBoxHeader::new(0, 1).encode(&mut ByteWriter::new(&mut vmhd))?;
-                vmhd.extend_from_slice(&[0u8; 8]);
-                w.write_slice(&encode_raw_box(FourCC::VMHD, &vmhd)?);
-            }
-            HandlerType::Audio => {
-                // smhd (FullBox + 4 bytes balance/reserved)
-                let mut smhd = BytesMut::with_capacity(8);
-                FullBoxHeader::new(0, 0).encode(&mut ByteWriter::new(&mut smhd))?;
-                smhd.extend_from_slice(&[0u8; 4]);
-                w.write_slice(&encode_raw_box(FourCC::SMHD, &smhd)?);
-            }
-            _ => {}
+        if let Some(mh) = &self.media_header {
+            w.write_slice(&mh.encode_box_bytes()?);
+        } else {
+            let default_mh = match handler {
+                HandlerType::Video => MediaHeaderVariant::Video(VideoMediaHeaderBox::default()),
+                HandlerType::Audio => MediaHeaderVariant::Sound(SoundMediaHeaderBox::default()),
+                HandlerType::Hint => MediaHeaderVariant::Hint(HintMediaHeaderBox::default()),
+                HandlerType::Meta | HandlerType::Other(_) => {
+                    MediaHeaderVariant::Null(NullMediaHeaderBox::default())
+                }
+            };
+            w.write_slice(&default_mh.encode_box_bytes()?);
         }
-        // dinf -> dref(url self-contained)
-        let dref_url = encode_raw_box(FourCC::new(*b"url "), &[0, 0, 0, 1])?;
-        let mut dref_body = BytesMut::with_capacity(8 + dref_url.len());
-        FullBoxHeader::new(0, 0).encode(&mut ByteWriter::new(&mut dref_body))?;
-        dref_body.extend_from_slice(&1u32.to_be_bytes());
-        dref_body.extend_from_slice(&dref_url);
-        let dinf_body = encode_raw_box(FourCC::new(*b"dref"), &dref_body)?;
-        w.write_slice(&encode_raw_box(FourCC::DINF, &dinf_body)?);
+        let default_dinf;
+        let dinf = match &self.dinf {
+            Some(d) => d,
+            None => {
+                default_dinf = DataInformationBox::self_contained();
+                &default_dinf
+            }
+        };
+        w.write_slice(&encode_box(FourCC::DINF, dinf)?);
         w.write_slice(&encode_box(FourCC::STBL, &self.stbl)?);
         Ok(buf.to_vec())
     }
@@ -387,8 +453,11 @@ impl WireEncode for MediaBox {
 #[wire_transient(unknown_box)]
 pub struct TrackBox {
     pub tkhd: TrackHeaderBox,
+    pub tref: Option<TrackReferenceBox>,
     pub edts: Option<EditBox>,
     pub mdia: MediaBox,
+    pub udta: Option<UserDataBox>,
+    pub meta: Option<MetaBox>,
 }
 
 impl WireInspect for TrackBox {
@@ -398,14 +467,21 @@ impl WireInspect for TrackBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let mut tkhd = None;
+        let mut tref = None;
         let mut edts = None;
         let mut mdia = None;
+        let mut udta = None;
+        let mut meta = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
             if t == FourCC::TKHD && tkhd.is_none() {
                 let parsed = sub.scope(f.tkhd, TrackHeaderBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 tkhd = Some(parsed);
+            } else if t == FourCC::TREF && tref.is_none() {
+                let parsed = sub.scope(f.tref, TrackReferenceBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                tref = Some(parsed);
             } else if t == FourCC::EDTS && edts.is_none() {
                 let parsed = sub.scope(f.edts, EditBox::decode_wire)?;
                 finish_exact_sub(sub)?;
@@ -414,6 +490,14 @@ impl WireInspect for TrackBox {
                 let parsed = sub.scope(f.mdia, MediaBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 mdia = Some(parsed);
+            } else if t == FourCC::UDTA && udta.is_none() {
+                let parsed = sub.scope(f.udta, UserDataBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                udta = Some(parsed);
+            } else if t == FourCC::META && meta.is_none() {
+                let parsed = sub.scope(f.meta, MetaBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                meta = Some(parsed);
             } else {
                 sub.advance(f.unknown_box, sub.remaining())?;
             }
@@ -427,7 +511,14 @@ impl WireInspect for TrackBox {
             parent: FourCC::TRAK,
             child: FourCC::MDIA,
         })?;
-        Ok(Self { tkhd, edts, mdia })
+        Ok(Self {
+            tkhd,
+            tref,
+            edts,
+            mdia,
+            udta,
+            meta,
+        })
     }
 }
 
@@ -445,10 +536,19 @@ impl WireEncode for TrackBox {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         writer.write_slice(&encode_box(FourCC::TKHD, &self.tkhd)?);
+        if let Some(tref) = &self.tref {
+            writer.write_slice(&encode_box(FourCC::TREF, tref)?);
+        }
         if let Some(edts) = &self.edts {
             writer.write_slice(&encode_box(FourCC::EDTS, edts)?);
         }
         writer.write_slice(&encode_box(FourCC::MDIA, &self.mdia)?);
+        if let Some(udta) = &self.udta {
+            writer.write_slice(&encode_box(FourCC::UDTA, udta)?);
+        }
+        if let Some(meta) = &self.meta {
+            writer.write_slice(&encode_box(FourCC::META, meta)?);
+        }
         Ok(())
     }
 }
@@ -465,6 +565,8 @@ pub struct MovieBox {
     pub tracks: Vec<TrackBox>,
     /// Strongly-typed `mvex` (`MovieExtendsBox`) when present (fragmented MP4 / CMAF).
     pub mvex: Option<MovieExtendsBox>,
+    pub udta: Option<UserDataBox>,
+    pub meta: Option<MetaBox>,
 }
 
 impl MovieBox {
@@ -484,6 +586,8 @@ impl WireInspect for MovieBox {
         let mut mvhd = None;
         let mut tracks = Vec::new();
         let mut mvex = None;
+        let mut udta = None;
+        let mut meta = None;
         decode_child_boxes(c, f.child_box, f.box_header, f.box_payload, |hdr, sub| {
             let t = hdr.box_type;
             if t == FourCC::MVHD && mvhd.is_none() {
@@ -499,6 +603,14 @@ impl WireInspect for MovieBox {
                 let parsed = sub.scope(f.mvex, MovieExtendsBox::decode_wire)?;
                 finish_exact_sub(sub)?;
                 mvex = Some(parsed);
+            } else if t == FourCC::UDTA && udta.is_none() {
+                let parsed = sub.scope(f.udta, UserDataBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                udta = Some(parsed);
+            } else if t == FourCC::META && meta.is_none() {
+                let parsed = sub.scope(f.meta, MetaBox::decode_wire)?;
+                finish_exact_sub(sub)?;
+                meta = Some(parsed);
             } else {
                 sub.advance(f.unknown_box, sub.remaining())?;
             }
@@ -508,7 +620,13 @@ impl WireInspect for MovieBox {
             parent: FourCC::MOOV,
             child: FourCC::MVHD,
         })?;
-        Ok(Self { mvhd, tracks, mvex })
+        Ok(Self {
+            mvhd,
+            tracks,
+            mvex,
+            udta,
+            meta,
+        })
     }
 }
 
@@ -531,6 +649,12 @@ impl WireEncode for MovieBox {
         }
         if let Some(mvex) = &self.mvex {
             writer.write_slice(&encode_box(FourCC::MVEX, mvex)?);
+        }
+        if let Some(udta) = &self.udta {
+            writer.write_slice(&encode_box(FourCC::UDTA, udta)?);
+        }
+        if let Some(meta) = &self.meta {
+            writer.write_slice(&encode_box(FourCC::META, meta)?);
         }
         Ok(())
     }

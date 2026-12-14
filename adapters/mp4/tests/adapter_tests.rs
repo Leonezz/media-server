@@ -143,6 +143,7 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
     // elst starts at media_time=1000 so sample 0 dts = -33.33ms -> normalized to >= 0!
     let v_track = TrackBox {
         tkhd: TrackHeaderBox::default_video(1, 640, 360, 200),
+        tref: None,
         edts: Some(EditBox {
             elst: EditListBox {
                 full_header: FullBoxHeader::new(0, 0),
@@ -162,6 +163,8 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
             },
             hdlr: HandlerBox::video("VideoHandler"),
             minf: MediaInformationBox {
+                media_header: None,
+                dinf: None,
                 stbl: SampleTableBox {
                     stsd: SampleDescriptionBox {
                         full_header: FullBoxHeader::new(0, 0),
@@ -207,14 +210,20 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
                         full_header: FullBoxHeader::new(0, 0),
                         sample_numbers: vec![NonZeroU32::new(1).unwrap()],
                     }),
+                    sdtp: None,
+                    sbgp: Vec::new(),
+                    sgpd: Vec::new(),
                 },
             },
         },
+        udta: None,
+        meta: None,
     };
 
     // Audio: timescale=48_000, step=1024 (~21.33ms), 2 samples
     let a_track = TrackBox {
         tkhd: TrackHeaderBox::default_audio(2, 200),
+        tref: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -224,6 +233,8 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
             },
             hdlr: HandlerBox::audio("AudioHandler"),
             minf: MediaInformationBox {
+                media_header: None,
+                dinf: None,
                 stbl: SampleTableBox {
                     stsd: SampleDescriptionBox {
                         full_header: FullBoxHeader::new(0, 0),
@@ -254,9 +265,14 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
                         offsets: vec![a_chunk0_off],
                     },
                     stss: None,
+                    sdtp: None,
+                    sbgp: Vec::new(),
+                    sgpd: Vec::new(),
                 },
             },
         },
+        udta: None,
+        meta: None,
     };
 
     let moov = encode_box(
@@ -270,6 +286,8 @@ fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
             },
             tracks: vec![v_track, a_track],
             mvex: None,
+            udta: None,
+            meta: None,
         },
     )
     .unwrap();
@@ -370,11 +388,14 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                 tracks: vec![
                     TrackBox {
                         tkhd: TrackHeaderBox::default_video(1, 640, 360, 100),
+                        tref: None,
                         edts: None,
                         mdia: MediaBox {
                             mdhd: MediaHeaderBox::default(),
                             hdlr: HandlerBox::video("Video"),
                             minf: MediaInformationBox {
+                                media_header: None,
+                                dinf: None,
                                 stbl: SampleTableBox {
                                     stsd: SampleDescriptionBox {
                                         full_header: FullBoxHeader::new(0, 0),
@@ -411,12 +432,18 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                                         offsets: vec![v_off],
                                     },
                                     stss: None, // absent => sync sample
+                                    sdtp: None,
+                                    sbgp: Vec::new(),
+                                    sgpd: Vec::new(),
                                 },
                             },
                         },
+                        udta: None,
+                        meta: None,
                     },
                     TrackBox {
                         tkhd: TrackHeaderBox::default_audio(2, 100),
+                        tref: None,
                         edts: None,
                         mdia: MediaBox {
                             mdhd: MediaHeaderBox {
@@ -425,6 +452,8 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                             },
                             hdlr: HandlerBox::audio("Audio"),
                             minf: MediaInformationBox {
+                                media_header: None,
+                                dinf: None,
                                 stbl: SampleTableBox {
                                     stsd: SampleDescriptionBox {
                                         full_header: FullBoxHeader::new(0, 0),
@@ -459,12 +488,19 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                                         offsets: vec![a_off],
                                     },
                                     stss: None,
+                                    sdtp: None,
+                                    sbgp: Vec::new(),
+                                    sgpd: Vec::new(),
                                 },
                             },
                         },
+                        udta: None,
+                        meta: None,
                     },
                 ],
                 mvex: None,
+                udta: None,
+                meta: None,
             },
         )
         .unwrap()
@@ -556,6 +592,9 @@ fn empty_stbl(entry: SampleEntry) -> SampleTableBox {
             offsets: Vec::new(),
         },
         stss: None,
+        sdtp: None,
+        sbgp: Vec::new(),
+        sgpd: Vec::new(),
     }
 }
 
@@ -701,6 +740,7 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
 
     let v_track = TrackBox {
         tkhd: TrackHeaderBox::default_video(1, 256, 144, 0),
+        tref: None,
         edts: Some(EditBox {
             elst: EditListBox {
                 full_header: FullBoxHeader::new(0, 0),
@@ -720,6 +760,8 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
             },
             hdlr: HandlerBox::video("Video"),
             minf: MediaInformationBox {
+                media_header: None,
+                dinf: None,
                 stbl: empty_stbl(SampleEntry::Avc {
                     kind: AvcSampleEntryKind::Avc1,
                     visual: VisualSampleEntryHeader::new(256, 144),
@@ -729,9 +771,12 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
                 }),
             },
         },
+        udta: None,
+        meta: None,
     };
     let a_track = TrackBox {
         tkhd: TrackHeaderBox::default_audio(2, 0),
+        tref: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -741,6 +786,8 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
             },
             hdlr: HandlerBox::audio("Sound"),
             minf: MediaInformationBox {
+                media_header: None,
+                dinf: None,
                 stbl: empty_stbl(SampleEntry::Opus {
                     audio: AudioSampleEntryHeader::new(2, 48_000),
                     dops: Bytes::from_static(&[0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 0]),
@@ -748,6 +795,8 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
                 }),
             },
         },
+        udta: None,
+        meta: None,
     };
 
     let moov = encode_box(
@@ -784,6 +833,8 @@ fn seekable_fmp4_multi_fragment_bframes_and_rewind() {
                     },
                 ],
             }),
+            udta: None,
+            meta: None,
         },
     )
     .unwrap();
@@ -868,6 +919,7 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
 
     let v_track = TrackBox {
         tkhd: TrackHeaderBox::default_video(2, 256, 144, 0),
+        tref: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -877,6 +929,8 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
             },
             hdlr: HandlerBox::video("Video"),
             minf: MediaInformationBox {
+                media_header: None,
+                dinf: None,
                 stbl: empty_stbl(SampleEntry::Avc {
                     kind: AvcSampleEntryKind::Avc1,
                     visual: VisualSampleEntryHeader::new(256, 144),
@@ -886,9 +940,12 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                 }),
             },
         },
+        udta: None,
+        meta: None,
     };
     let a_track = TrackBox {
         tkhd: TrackHeaderBox::default_audio(3, 0),
+        tref: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -898,6 +955,8 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
             },
             hdlr: HandlerBox::audio("Sound"),
             minf: MediaInformationBox {
+                media_header: None,
+                dinf: None,
                 stbl: empty_stbl(SampleEntry::Opus {
                     audio: AudioSampleEntryHeader::new(2, 48_000),
                     dops: Bytes::from_static(&[0, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 0]),
@@ -905,6 +964,8 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                 }),
             },
         },
+        udta: None,
+        meta: None,
     };
     let moov = encode_box(
         FourCC::MOOV,
@@ -937,6 +998,8 @@ fn non_seekable_fmp4_stream_with_prev_traf_end_and_unselected_track() {
                     },
                 ],
             }),
+            udta: None,
+            meta: None,
         },
     )
     .unwrap();
@@ -1121,6 +1184,7 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                 },
                 tracks: vec![TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 33),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -1130,6 +1194,8 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                         },
                         hdlr: HandlerBox::video("Video"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: SampleTableBox {
                                 stsd: SampleDescriptionBox {
                                     full_header: FullBoxHeader::new(0, 0),
@@ -1169,9 +1235,14 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                                     full_header: FullBoxHeader::new(0, 0),
                                     sample_numbers: vec![NonZeroU32::new(1).unwrap()],
                                 }),
+                                sdtp: None,
+                                sbgp: Vec::new(),
+                                sgpd: Vec::new(),
                             },
                         },
                     },
+                    udta: None,
+                    meta: None,
                 }],
                 mvex: Some(MovieExtendsBox {
                     mehd: None,
@@ -1184,6 +1255,8 @@ fn hybrid_mp4_with_stbl_samples_followed_by_moof_fragment() {
                         default_sample_flags: SampleFlags::non_sync(),
                     }],
                 }),
+                udta: None,
+                meta: None,
             },
         )
         .unwrap()

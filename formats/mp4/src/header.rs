@@ -258,6 +258,29 @@ pub struct RawBox {
     pub payload: Bytes,
 }
 
+impl RawBox {
+    /// Re-encode this raw box preserving its `box_type` and optional `uuid` `user_type`.
+    pub fn encode_to_bytes(&self) -> Mp4FormatResult<Bytes> {
+        let header = BoxHeader {
+            box_type: self.header.box_type,
+            user_type: self.header.user_type,
+            header_size: if self.header.user_type.is_some() {
+                24
+            } else {
+                8
+            },
+            payload_size: Some(self.payload.len() as u64),
+        };
+        let mut out = BytesMut::with_capacity(32 + self.payload.len());
+        {
+            let mut writer = ByteWriter::new(&mut out);
+            header.encode(&mut writer)?;
+            writer.write_slice(&self.payload);
+        }
+        Ok(out.freeze())
+    }
+}
+
 /// Decode sequential child boxes within a container cursor using scoped `sub_bytes`.
 pub(crate) fn decode_child_boxes<C, ScBox, ScHdr, ScPayload, F>(
     c: &mut C,

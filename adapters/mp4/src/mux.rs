@@ -275,6 +275,9 @@ pub(crate) fn empty_sample_table(entry: SampleEntry) -> SampleTableBox {
             offsets: Vec::new(),
         },
         stss: None,
+        sdtp: None,
+        sbgp: Vec::new(),
+        sgpd: Vec::new(),
     }
 }
 
@@ -318,6 +321,7 @@ pub(crate) fn build_fmp4_init_segment(
                 vcfg.height.min(u32::from(u16::MAX)) as u16,
                 0,
             ),
+            tref: None,
             edts: None,
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {
@@ -328,9 +332,13 @@ pub(crate) fn build_fmp4_init_segment(
                 },
                 hdlr: HandlerBox::video("VideoHandler"),
                 minf: MediaInformationBox {
+                    media_header: None,
+                    dinf: None,
                     stbl: empty_sample_table(vcfg.entry.clone()),
                 },
             },
+            udta: None,
+            meta: None,
         });
         trexs.push(TrackExtendsBox {
             full_header: FullBoxHeader::new(0, 0),
@@ -348,6 +356,7 @@ pub(crate) fn build_fmp4_init_segment(
         audio_track_id = Some(tid);
         tracks.push(TrackBox {
             tkhd: TrackHeaderBox::default_audio(tid, 0),
+            tref: None,
             edts: None,
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {
@@ -358,9 +367,13 @@ pub(crate) fn build_fmp4_init_segment(
                 },
                 hdlr: HandlerBox::audio("SoundHandler"),
                 minf: MediaInformationBox {
+                    media_header: None,
+                    dinf: None,
                     stbl: empty_sample_table(acfg.entry.clone()),
                 },
             },
+            udta: None,
+            meta: None,
         });
         trexs.push(TrackExtendsBox {
             full_header: FullBoxHeader::new(0, 0),
@@ -398,6 +411,8 @@ pub(crate) fn build_fmp4_init_segment(
             }),
             trexs,
         }),
+        udta: None,
+        meta: None,
     };
     let moov_bytes = encode_box(FourCC::MOOV, &moov)?;
 
@@ -799,11 +814,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             };
             tracks.push(TrackBox {
                 tkhd,
+                tref: None,
                 edts: build_edit_box(delay_movie_ticks, track_duration_movie),
                 mdia: MediaBox {
                     mdhd,
                     hdlr: HandlerBox::video("VideoHandler"),
                     minf: MediaInformationBox {
+                        media_header: None,
+                        dinf: None,
                         stbl: SampleTableBox {
                             stsd: SampleDescriptionBox {
                                 full_header: FullBoxHeader::new(0, 0),
@@ -828,9 +846,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                                 offsets,
                             },
                             stss,
+                            sdtp: None,
+                            sbgp: Vec::new(),
+                            sgpd: Vec::new(),
                         },
                     },
                 },
+                udta: None,
+                meta: None,
             });
             next_track_id += 1;
         }
@@ -880,11 +903,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             };
             tracks.push(TrackBox {
                 tkhd,
+                tref: None,
                 edts: build_edit_box(delay_movie_ticks, track_duration_movie),
                 mdia: MediaBox {
                     mdhd,
                     hdlr: HandlerBox::audio("SoundHandler"),
                     minf: MediaInformationBox {
+                        media_header: None,
+                        dinf: None,
                         stbl: SampleTableBox {
                             stsd: SampleDescriptionBox {
                                 full_header: FullBoxHeader::new(0, 0),
@@ -909,9 +935,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                                 offsets,
                             },
                             stss: None,
+                            sdtp: None,
+                            sbgp: Vec::new(),
+                            sgpd: Vec::new(),
                         },
                     },
                 },
+                udta: None,
+                meta: None,
             });
             next_track_id += 1;
         }
@@ -927,6 +958,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             mvhd,
             tracks,
             mvex: None,
+            udta: None,
+            meta: None,
         };
         let moov_bytes = encode_box(FourCC::MOOV, &moov)?;
         self.writer.write_all(&moov_bytes)?;
