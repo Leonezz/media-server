@@ -160,6 +160,7 @@ codec-av1 = { path = "codec/av1" }
 
 amf-formats = { path = "formats/amf" }
 flv-formats = { path = "formats/flv" }
+hls-formats = { path = "formats/hls" }
 iana-formats = { path = "formats/iana" }
 ice-formats = { path = "formats/ice" }
 moq-formats = { path = "formats/moq" }
