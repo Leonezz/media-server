@@ -56,7 +56,6 @@ pub(crate) struct Dash {
     pub request: AuthorizedRequest<PlayIntent>,
     pub asset: DashAsset,
     pub instance_id: Option<String>,
-    pub has_path_layer: bool,
 }
 
 pub(crate) fn encode_path_segment(raw: &str) -> String {
@@ -370,8 +369,7 @@ impl FromRequestParts<HttpServerContext> for Dash {
     ) -> HttpServerResult<Self> {
         let (stream, path_layer, instance_id, file) =
             parse_layered_asset_path(parts.uri.path(), "/dash/v1/")?;
-        let has_path_layer = path_layer.is_some();
-        let asset = parse_dash_asset(&file, has_path_layer, instance_id.is_some())?;
+        let asset = parse_dash_asset(&file, path_layer.is_some(), instance_id.is_some())?;
         let options = apply_path_layer(parse_dash(parts.uri.query())?, path_layer)?;
 
         let request = admit(
@@ -390,7 +388,6 @@ impl FromRequestParts<HttpServerContext> for Dash {
             request,
             asset,
             instance_id,
-            has_path_layer,
         })
     }
 }

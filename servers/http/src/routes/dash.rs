@@ -18,9 +18,6 @@ use dash_formats::{
         SegmentTemplate, ServiceDescription, UtcTiming,
     },
 };
-use server_utils::auth::AuthError;
-use stream_center::errors::StreamCenterError;
-use stream_types::{LayerId, LayerSelection};
 
 use crate::{
     errors::HttpServerResult,
@@ -30,154 +27,31 @@ use crate::{
     },
 };
 
-use super::media::{Dash, DashAsset, encode_path_segment, format_playback_query_suffix};
+use super::manifest::{collect_layers, instance_base};
+use super::media::{Dash, DashAsset, format_playback_query_suffix};
 
 const MIME_MPD: &str = "application/dash+xml";
 const MIME_MP4: &str = "video/mp4";
-
-fn record_simulcast_err(slot: &mut Option<CmafPackagerError>, err: CmafPackagerError) {
-    let is_not_found = matches!(
-        err,
-        CmafPackagerError::NotFound
-            | CmafPackagerError::StreamCenterError(
-                StreamCenterError::StreamNotFound(_) | StreamCenterError::InvalidLayer(_)
-            )
-    );
-    if slot.is_none() || !is_not_found {
-        *slot = Some(err);
-    }
-}
 
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     dash: Dash,
 ) -> HttpServerResult<Response> {
-    let _ = dash.has_path_layer;
     let request = dash.request;
-    let intent = request.payload().clone();
+    let intent = request.payload();
 
     match dash.asset {
         DashAsset::Manifest => {
-            let (target_pub, simulcast_rids) = match ctx
-                .stream_center
-                .describe_layer(&intent.stream, intent.options.preferred_layer())
-                .await
-            {
-                Ok(desc) => {
-                    let rids = if intent.options.preferred_layer().is_none()
-                        && intent.options.tracks().video()
-                    {
-                        desc.track_ids.simulcast_rids.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    (desc.key(), rids)
-                }
-                Err(err @ StreamCenterError::StreamNotFound(_)) => ctx
-                    .cmaf_packager
-                    .resolve_retained_manifest_layers(
-                        &intent.stream,
-                        intent.options.tracks(),
-                        intent.options.preferred_layer(),
-                    )
-                    .ok_or_else(|| CmafPackagerError::from(err))?,
-                Err(err) => return Err(CmafPackagerError::from(err).into()),
-            };
-
-            let mut snapshots = Vec::new();
-            let mut any_auth_denied = false;
-            let mut last_permitted_err: Option<CmafPackagerError> = None;
-
-            if !simulcast_rids.is_empty() {
-                for rid in &simulcast_rids {
-                    let Ok(layer_id) = LayerId::new(rid.clone()) else {
-                        continue;
-                    };
-                    let sub_request =
-                        match request.authorize_sub_play(LayerSelection::Fixed(layer_id)) {
-                            Ok(sub) => sub,
-                            Err(AuthError::Forbidden { .. }) => {
-                                any_auth_denied = true;
-                                continue;
-                            }
-                            Err(err) => return Err(err.into()),
-                        };
-                    let handle = match ctx
-                        .cmaf_packager
-                        .get_or_start_for_publication(
-                            &sub_request,
-                            Some(&target_pub),
-                            &ctx.stream_center,
-                            &ctx.observability,
-                        )
-                        .await
-                    {
-                        Ok(h) => h,
-                        Err(err) => {
-                            record_simulcast_err(&mut last_permitted_err, err);
-                            continue;
-                        }
-                    };
-                    match handle.wait_ready(sub_request.grant()).await {
-                        Ok(()) => {
-                            if let Some(snap) = handle.dash_snapshot() {
-                                let base_url = format!(
-                                    "layers/{}/instances/{}/",
-                                    encode_path_segment(rid),
-                                    handle.instance_id()
-                                );
-                                snapshots.push((rid.clone(), Some(base_url), snap));
-                            } else {
-                                record_simulcast_err(
-                                    &mut last_permitted_err,
-                                    CmafPackagerError::NotFound,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            record_simulcast_err(&mut last_permitted_err, err);
-                        }
-                    }
-                }
-            } else {
-                let handle = ctx
-                    .cmaf_packager
-                    .get_or_start_for_publication(
-                        &request,
-                        Some(&target_pub),
-                        &ctx.stream_center,
-                        &ctx.observability,
-                    )
-                    .await?;
-                handle.wait_ready(request.grant()).await?;
-                let snap = handle.dash_snapshot().ok_or(CmafPackagerError::NotFound)?;
-                let rep_id = intent
-                    .options
-                    .preferred_layer()
-                    .unwrap_or("main")
-                    .to_owned();
-                let instance_id = handle.instance_id();
-                let base_url = match intent.options.preferred_layer() {
-                    Some(layer) => Some(format!(
-                        "layers/{}/instances/{instance_id}/",
-                        encode_path_segment(layer)
-                    )),
-                    None => Some(format!("instances/{instance_id}/")),
-                };
-                snapshots.push((rep_id, base_url, snap));
-            }
-
-            if snapshots.is_empty() {
-                if let Some(err) = last_permitted_err {
-                    return Err(err.into());
-                }
-                if any_auth_denied {
-                    return Err(StatusCode::FORBIDDEN.into());
-                }
-                return Err(StatusCode::NOT_FOUND.into());
-            }
-
             let query_suffix = format_playback_query_suffix(intent.options.tracks(), None);
+            let snapshots = collect_layers(&ctx, request, |handle, authorized| async move {
+                let layer = authorized.payload().options.preferred_layer();
+                handle.wait_ready(authorized.grant()).await?;
+                let snapshot = handle.dash_snapshot().ok_or(CmafPackagerError::NotFound)?;
+                let base = instance_base(layer, handle.instance_id());
+                Ok((layer.unwrap_or("main").to_owned(), base, snapshot))
+            })
+            .await?;
+
             let mpd = build_mpd(snapshots, &query_suffix);
             let body = mpd.to_xml();
             CmafPackagerObs::record_egress_bytes(&ctx.observability, "dash", body.len() as u64);
@@ -253,10 +127,7 @@ pub(crate) async fn serve(
     }
 }
 
-fn build_mpd(
-    entries: Vec<(String, Option<String>, DashWindowSnapshot)>,
-    query_suffix: &str,
-) -> Mpd {
+fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &str) -> Mpd {
     let all_ended = entries.iter().all(|(_, _, s)| s.ended);
     let all_independent = entries.iter().all(|(_, _, s)| s.all_segments_independent);
     let any_video = entries.iter().any(|(_, _, s)| s.init.has_video);
@@ -310,7 +181,7 @@ fn build_mpd(
                 height: snap.init.video_dimensions.map(|(_, h)| h),
                 frame_rate: None,
                 audio_sampling_rate: None,
-                base_url,
+                base_url: Some(base_url),
                 segment_template: Some(SegmentTemplate {
                     timescale: 1000,
                     duration: None,

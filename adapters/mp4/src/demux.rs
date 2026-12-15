@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{Read, Seek, SeekFrom},
+    num::NonZeroU64,
 };
 
 use bytes::{Bytes, BytesMut};
@@ -704,7 +705,7 @@ pub(crate) fn build_audio_frame(
     sample: IndexedSample,
 ) -> MediaFrame {
     let dts_ns = u64::try_from(sample.dts_ns.max(0)).unwrap_or(0);
-    let frame_info = AudioFrameInfo::new(
+    let mut frame_info = AudioFrameInfo::new(
         a.codec,
         FrameType::CodedFrames,
         a.format.sample_rate,
@@ -712,6 +713,7 @@ pub(crate) fn build_audio_frame(
         a.format.channels,
         dts_ns,
     );
+    frame_info.duration_nano = NonZeroU64::new(sample.duration_ns);
     MediaFrame::Audio {
         frame_info,
         payload: raw,

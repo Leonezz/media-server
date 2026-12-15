@@ -103,7 +103,7 @@ impl fmt::Debug for PublicAttributes {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TrackSelection {
     #[default]
     Auto,

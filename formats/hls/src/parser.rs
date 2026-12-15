@@ -450,6 +450,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                 init_map,
                 segments,
                 trailing_init_map,
+                trailing_discontinuity: pending_discontinuity,
                 trailing_parts: pending_parts,
                 preload_hints,
                 rendition_reports,

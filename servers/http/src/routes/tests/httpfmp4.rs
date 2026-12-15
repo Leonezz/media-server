@@ -171,6 +171,7 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
     );
     win.push_segment(CmafSegment {
         msn: 0,
+        discontinuity: false,
         start_ns: 0,
         duration_ns: 2_000_000_000,
         independent: true,

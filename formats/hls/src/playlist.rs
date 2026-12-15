@@ -100,6 +100,8 @@ pub struct MediaPlaylist {
     /// Initialization map declared after the last completed [`MediaSegment`]
     /// (typically preceding [`Self::trailing_parts`] across a codec/init change).
     pub trailing_init_map: Option<InitMap>,
+    /// An EXT-X-DISCONTINUITY preceding the incomplete segment.
+    pub trailing_discontinuity: bool,
     /// Partial segments belonging to the currently active (incomplete) segment
     /// following the last completed [`MediaSegment`].
     pub trailing_parts: Vec<PartialSegment>,

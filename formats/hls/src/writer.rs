@@ -374,6 +374,9 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
     if let Some(ref map) = media.trailing_init_map {
         write_init_map(out, map)?;
     }
+    if media.trailing_discontinuity {
+        out.write_str("#EXT-X-DISCONTINUITY\n")?;
+    }
     for part in &media.trailing_parts {
         write_part(out, part)?;
     }

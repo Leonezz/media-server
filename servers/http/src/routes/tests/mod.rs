@@ -20,7 +20,9 @@ use server_utils::auth::{
     ResourceAction,
 };
 use stream_center::{
-    events::PublishRequest, gop::MediaFrame, stream_center::StreamCenter,
+    events::PublishRequest,
+    gop::MediaFrame,
+    stream_center::{StreamCenter, StreamCenterHandle},
     stream_source::PublishProtocol,
 };
 use stream_types::{
@@ -34,12 +36,48 @@ use webrtc_signaling::{
 use crate::{
     config::ServerProtocolsInfo,
     server::{HttpServer, HttpServerContext},
+    sessions::cmaf_packager::CmafPackagerManager,
 };
 
 mod cmaf_ingest;
 mod dash;
 mod hls;
 mod httpfmp4;
+
+fn spawn_center() -> (StreamCenterHandle, tokio::task::JoinHandle<()>) {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    (handle, task)
+}
+
+fn cmaf_app(handle: &StreamCenterHandle, packager: &CmafPackagerManager) -> Router {
+    cmaf_router(
+        handle,
+        packager.clone(),
+        AdmissionService::local_development(),
+        ObservabilityHub::noop(),
+    )
+}
+
+fn cmaf_router(
+    handle: &StreamCenterHandle,
+    cmaf_packager: CmafPackagerManager,
+    auth: AdmissionService,
+    observability: ObservabilityHub,
+) -> Router {
+    HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability,
+        auth,
+        client_ice_servers: Vec::new(),
+        cmaf_packager,
+        httpfmp4_config: Default::default(),
+    })
+}
 
 pub(super) fn router(
     auth: AdmissionService,

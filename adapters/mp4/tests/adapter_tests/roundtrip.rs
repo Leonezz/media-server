@@ -1,0 +1,405 @@
+use super::*;
+
+#[test]
+fn mux_and_demux_standard_mp4_h264_bframes_and_opus_roundtrip() {
+    let frames = build_h264_and_opus_test_frames();
+    let mut cursor = Cursor::new(Vec::new());
+    let mut muxer = Mp4Muxer::new(&mut cursor);
+    for frame in &frames {
+        muxer.write_frame(frame).unwrap();
+    }
+    let stats = muxer.finish().unwrap();
+    assert_eq!(stats.video_frames, 4);
+    assert_eq!(stats.audio_frames, 4);
+    assert_eq!(stats.fragments_written, 0);
+
+    let bytes = cursor.into_inner();
+    let mut demuxer = Mp4Demuxer::open(Cursor::new(bytes), Mp4DemuxConfig::default()).unwrap();
+    assert!(!demuxer.file_info().is_fragmented);
+    assert_eq!(demuxer.file_info().total_video_samples, 4);
+    assert_eq!(demuxer.file_info().total_audio_samples, 4);
+
+    let mut video_out = Vec::new();
+    let mut audio_out = 0usize;
+    let mut saw_vcfg = false;
+    let mut saw_acfg = false;
+    while let Some(frame) = demuxer.next_frame().unwrap() {
+        match frame {
+            MediaFrame::VideoConfig { config, .. } => {
+                assert!(matches!(*config, VideoConfig::H264(_)));
+                saw_vcfg = true;
+            }
+            MediaFrame::AudioConfig { config, .. } => {
+                assert!(matches!(*config, AudioConfig::Opus(_)));
+                saw_acfg = true;
+            }
+            MediaFrame::Video { frame_info, .. } => {
+                video_out.push((
+                    frame_info.frame_type,
+                    frame_info.timestamp.dts(),
+                    frame_info.timestamp.pts(),
+                ));
+            }
+            MediaFrame::Audio { .. } => {
+                audio_out += 1;
+            }
+            MediaFrame::Metadata { .. } => {}
+        }
+    }
+    assert!(saw_vcfg && saw_acfg);
+    assert_eq!(video_out.len(), 4);
+    assert_eq!(audio_out, 4);
+    assert_eq!(video_out[0].0, FrameType::KeyFrame);
+    assert!(video_out[0].2 > video_out[0].1); // CTS > 0 preserved
+    assert_eq!(video_out[1].0, FrameType::CodedFrames);
+    assert_eq!(video_out[2].0, FrameType::KeyFrame);
+}
+
+#[test]
+fn mux_and_demux_fmp4_non_seekable_roundtrip() {
+    let frames = build_h264_and_opus_test_frames();
+    let mut out = Vec::new();
+    let mut muxer = Fmp4Muxer::new(&mut out, Fmp4MuxConfig::default());
+    for frame in &frames {
+        muxer.write_frame(frame).unwrap();
+    }
+    let stats = muxer.finish().unwrap();
+    assert_eq!(stats.video_frames, 4);
+    assert_eq!(stats.audio_frames, 4);
+    assert_eq!(stats.fragments_written, 2);
+    assert!(!out.is_empty());
+
+    // Stream demuxer over sequential non-seekable reader.
+    let mut stream_demuxer =
+        Fmp4StreamDemuxer::open(Cursor::new(&out), Mp4DemuxConfig::default()).unwrap();
+    let mut stream_video = 0usize;
+    let mut stream_audio = 0usize;
+    while let Some(frame) = stream_demuxer.next_frame().unwrap() {
+        match frame {
+            MediaFrame::Video { .. } => stream_video += 1,
+            MediaFrame::Audio { .. } => stream_audio += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(stream_video, 4);
+    assert_eq!(stream_audio, 4);
+
+    // Seekable demuxer over the same fMP4 bytes.
+    let mut seek_demuxer = Mp4Demuxer::open(Cursor::new(&out), Mp4DemuxConfig::default()).unwrap();
+    assert!(seek_demuxer.file_info().is_fragmented);
+    let mut seek_video = 0usize;
+    let mut seek_audio = 0usize;
+    while let Some(frame) = seek_demuxer.next_frame().unwrap() {
+        match frame {
+            MediaFrame::Video { .. } => seek_video += 1,
+            MediaFrame::Audio { .. } => seek_audio += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(seek_video, 4);
+    assert_eq!(seek_audio, 4);
+}
+
+#[test]
+fn sans_io_live_fmp4_mux_and_byte_by_byte_demux_roundtrip() {
+    let frames = build_h264_and_opus_test_frames();
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig::default()).unwrap();
+
+    let mut wire = Vec::new();
+    for frame in &frames {
+        if let Some(chunk) = mux.push_frame(frame).unwrap() {
+            wire.extend_from_slice(&chunk);
+        }
+    }
+    if let Some(tail) = mux.flush().unwrap() {
+        wire.extend_from_slice(&tail);
+    }
+    assert!(mux.init_emitted());
+    assert!(mux.stats().fragments_written >= 2);
+
+    // Feed byte-by-byte plus auxiliary `styp` & `free` boxes into Sans-I/O demux engine.
+    let styp = encode_box(
+        FourCC::STYP,
+        &FileTypeBox {
+            major_brand: FourCC::MSDH,
+            minor_version: 0,
+            compatible_brands: vec![FourCC::MSDH, FourCC::ISO5],
+        },
+    )
+    .unwrap();
+    let free = encode_raw_box(FourCC::FREE, &[0u8; 8]).unwrap();
+    let mut full_wire = Vec::new();
+    full_wire.extend_from_slice(&wire);
+    full_wire.extend_from_slice(&styp);
+    full_wire.extend_from_slice(&free);
+
+    let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut out_frames = Vec::new();
+    let mut seen_boxes = Vec::new();
+    for byte in full_wire.chunks(1) {
+        demux
+            .push_bytes_with_boxes(byte, &mut out_frames, |fourcc, raw| {
+                seen_boxes.push((fourcc, raw.len()));
+            })
+            .unwrap();
+    }
+    demux.finish_eof().unwrap();
+
+    let info = demux.file_info().unwrap();
+    assert!(info.is_fragmented);
+    assert_eq!(info.video_codec, Some(VideoCodecCommon::AVC));
+    assert_eq!(info.audio_codec, Some(AudioCodecCommon::OPUS));
+    assert!(seen_boxes.iter().any(|(c, _)| *c == FourCC::FTYP));
+    assert!(seen_boxes.iter().any(|(c, _)| *c == FourCC::MOOV));
+    assert!(seen_boxes.iter().any(|(c, _)| *c == FourCC::MOOF));
+    assert!(seen_boxes.iter().any(|(c, _)| *c == FourCC::MDAT));
+
+    let v_count = out_frames
+        .iter()
+        .filter(|f| matches!(f, MediaFrame::Video { .. }))
+        .count();
+    let a_count = out_frames
+        .iter()
+        .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+        .count();
+    assert_eq!(v_count, 4);
+    assert_eq!(a_count, 4);
+
+    // Reject truncated trailing box and oversized box pre-allocation.
+    let mut trunc_demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut tmp = Vec::new();
+    trunc_demux
+        .push_bytes(&wire[..wire.len() - 3], &mut tmp)
+        .unwrap();
+    assert!(trunc_demux.finish_eof().is_err());
+
+    let small_cfg = Fmp4StreamDemuxConfig {
+        max_box_size: 64,
+        ..Default::default()
+    };
+    let mut capped = Fmp4StreamDemuxEngine::new(small_cfg);
+    assert!(capped.push_bytes(&wire[..40], &mut tmp).is_err());
+}
+
+#[test]
+fn rfc6381_codec_strings_cover_supported_sample_entries() {
+    use mp4_formats::{boxes::VisualSampleExtensions, descriptors::EsdsBox, header::FullBoxHeader};
+
+    let avc = SampleEntry::Avc {
+        kind: AvcSampleEntryKind::Avc1,
+        visual: VisualSampleEntryHeader::new(1280, 720),
+        avcc: Bytes::from_static(&[1, 0x64, 0x00, 0x1F, 0xFF, 0xE1]),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions::default(),
+    };
+    assert_eq!(rfc6381_codec_string(&avc).as_deref(), Some("avc1.64001f"));
+
+    let hevc = SampleEntry::Hevc {
+        kind: HevcSampleEntryKind::Hvc1,
+        visual: VisualSampleEntryHeader::new(1920, 1080),
+        hvcc: hvcc_bytes(),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions::default(),
+    };
+    let hevc_str = rfc6381_codec_string(&hevc).unwrap();
+    assert!(hevc_str.starts_with("hvc1."), "got {hevc_str}");
+
+    let av1 = SampleEntry::Av1 {
+        visual: VisualSampleEntryHeader::new(1280, 720),
+        av1c: Bytes::from_static(&[0x81, 0x08, 0x0C, 0x00]),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions::default(),
+    };
+    assert_eq!(rfc6381_codec_string(&av1).as_deref(), Some("av01.0.08M.08"));
+
+    let vp9 = SampleEntry::Vp9 {
+        visual: VisualSampleEntryHeader::new(1280, 720),
+        vpcc: Bytes::from_static(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x1F, 0x80]),
+        pasp: None,
+        btrt: None,
+        visual_ext: VisualSampleExtensions::default(),
+    };
+    assert_eq!(rfc6381_codec_string(&vp9).as_deref(), Some("vp09.00.31.08"));
+
+    let aac = SampleEntry::Mp4a {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        esds: EsdsBox::from_aac_audio_specific_config(
+            1,
+            Bytes::from_static(&[0x11, 0x90]),
+            128_000,
+        ),
+        btrt: None,
+        chnl: None,
+    };
+    assert_eq!(rfc6381_codec_string(&aac).as_deref(), Some("mp4a.40.2"));
+
+    let opus = SampleEntry::Opus {
+        audio: AudioSampleEntryHeader::new(2, 48_000),
+        dops: Bytes::new(),
+        btrt: None,
+        chnl: None,
+    };
+    assert_eq!(rfc6381_codec_string(&opus).as_deref(), Some("Opus"));
+    let _ = FullBoxHeader::new(0, 0);
+}
+
+#[test]
+fn cmaf_segmenter_parts_and_segments_demux_roundtrip() {
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let acfg = base[1].clone();
+    let idr_payload = match &base[2] {
+        MediaFrame::Video { payload, .. } => payload.clone(),
+        _ => unreachable!(),
+    };
+    let p_payload = base
+        .iter()
+        .find_map(|f| match f {
+            MediaFrame::Video {
+                frame_info,
+                payload,
+            } if frame_info.frame_type != FrameType::KeyFrame => Some(payload.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    let mut feed = vec![vcfg, acfg];
+    let step_ns = 100_000_000u64;
+    for idx in 0..14u64 {
+        let ts_ns = idx * step_ns;
+        let is_idr = idx % 6 == 0;
+        feed.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                if is_idr {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+            ),
+            payload: if is_idr {
+                idr_payload.clone()
+            } else {
+                p_payload.clone()
+            },
+        });
+        feed.push(MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ts_ns,
+            ),
+            payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x05]),
+        });
+    }
+
+    let mut segmenter = CmafSegmenter::new(CmafSegmenterConfig {
+        min_segment_duration_ns: 450_000_000,
+        target_segment_duration_ns: 1_000_000_000,
+        part_target_duration_ns: 180_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut init_seg = None;
+    let mut parts = Vec::new();
+    let mut segments = Vec::new();
+    for frame in &feed {
+        for ev in segmenter.push_frame(frame).unwrap() {
+            match ev {
+                CmafEvent::Init(i) => init_seg = Some(i),
+                CmafEvent::Part(p) => parts.push(p),
+                CmafEvent::Segment(s) => segments.push(s),
+            }
+        }
+    }
+    for ev in segmenter.finish().unwrap() {
+        match ev {
+            CmafEvent::Init(i) => init_seg = Some(i),
+            CmafEvent::Part(p) => parts.push(p),
+            CmafEvent::Segment(s) => segments.push(s),
+        }
+    }
+
+    let init = init_seg.expect("expected CMAF init segment");
+    assert!(init.has_video && init.has_audio);
+    assert_eq!(init.video_dimensions, Some((256, 240)));
+    assert!(
+        init.codecs_attr()
+            .as_deref()
+            .is_some_and(|c| c.starts_with("avc1.") && c.ends_with(",Opus"))
+    );
+    assert!(parts.len() >= 4);
+    assert!(segments.len() >= 2);
+    assert!(parts.iter().any(|p| p.independent));
+    assert!(parts.iter().any(|p| !p.independent));
+    assert_eq!(
+        segments.iter().map(|s| s.msn).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(segments[0].start_ns, 0);
+    assert!(
+        segments
+            .windows(2)
+            .all(|w| w[1].start_ns == w[0].start_ns + w[0].duration_ns)
+    );
+
+    // 1. Demux init + all low-latency parts
+    let mut parts_demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut out_part_frames = Vec::new();
+    parts_demux
+        .push_bytes(&init.bytes, &mut out_part_frames)
+        .unwrap();
+    for p in &parts {
+        parts_demux
+            .push_bytes(&p.bytes, &mut out_part_frames)
+            .unwrap();
+    }
+    parts_demux.finish_eof().unwrap();
+    let p_videos: Vec<u64> = out_part_frames
+        .iter()
+        .filter_map(|f| match f {
+            MediaFrame::Video { frame_info, .. } => Some(frame_info.timestamp.dts()),
+            _ => None,
+        })
+        .collect();
+    let p_audios = out_part_frames
+        .iter()
+        .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+        .count();
+    assert_eq!(p_videos.len(), 14);
+    assert_eq!(p_audios, 14);
+    assert!(p_videos.windows(2).all(|w| w[1] >= w[0]));
+
+    // 2. Demux init + all completed segments
+    let mut seg_demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut out_seg_frames = Vec::new();
+    seg_demux
+        .push_bytes(&init.bytes, &mut out_seg_frames)
+        .unwrap();
+    for s in &segments {
+        seg_demux.push_bytes(&s.bytes, &mut out_seg_frames).unwrap();
+    }
+    seg_demux.finish_eof().unwrap();
+    assert_eq!(
+        out_seg_frames
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .count(),
+        14
+    );
+    assert_eq!(
+        out_seg_frames
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+            .count(),
+        14
+    );
+}

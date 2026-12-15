@@ -8,6 +8,7 @@ pub mod observability;
 pub mod whep;
 pub mod whip;
 
+mod manifest;
 pub(crate) mod media;
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ pub mod errors;
 pub mod handle;
 pub mod manager;
 pub mod obs;
+mod registry;
 pub mod window;
 mod worker;
 

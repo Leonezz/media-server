@@ -1,0 +1,292 @@
+//! Synchronous publication and window ownership. The manager holds the write lock
+//! through worker registration, so an inserted window always has an owner.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
+
+use tokio_util::sync::CancellationToken;
+
+use server_utils::auth::PlayIntent;
+use stream_center::{errors::StreamCenterError, events::PublicationKey};
+use stream_types::{StreamIdentifier, TrackSelection};
+
+use super::{CmafPackagerConfig, CmafPackagerHandle, CmafPackagerResult};
+
+const MAX_RECENT_CHANGES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct PackagerKey {
+    pub(super) stream: StreamIdentifier,
+    layer: Option<String>,
+    tracks: TrackSelection,
+}
+
+impl From<&PlayIntent> for PackagerKey {
+    fn from(intent: &PlayIntent) -> Self {
+        Self {
+            stream: intent.stream.clone(),
+            layer: intent.options.preferred_layer().map(str::to_owned),
+            tracks: intent.options.tracks(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ManagedPackager {
+    key: PackagerKey,
+    publication: PublicationKey,
+    pub(super) handle: Arc<CmafPackagerHandle>,
+    pub(super) stop: CancellationToken,
+}
+
+impl ManagedPackager {
+    fn acquire(&self) -> Option<Arc<CmafPackagerHandle>> {
+        if self.handle.is_closed_or_failed() {
+            return None;
+        }
+        self.handle.touch();
+        Some(self.handle.clone())
+    }
+
+    pub(super) fn close(&self) {
+        self.handle.set_closed();
+        self.stop.cancel();
+    }
+}
+
+pub(super) enum Commit {
+    Retry,
+    Existing(Arc<CmafPackagerHandle>),
+    Inserted {
+        entry: Arc<ManagedPackager>,
+        evicted: Option<Arc<ManagedPackager>>,
+    },
+}
+
+#[derive(Debug)]
+struct Change {
+    key: PackagerKey,
+    publication_changed: bool,
+}
+
+/// A stream's active slots always belong to one publication. Superseded
+/// instances remain addressable only by exact instance or publication.
+#[derive(Debug, Default)]
+pub(super) struct PackagerRegistry {
+    active: HashMap<PackagerKey, Arc<ManagedPackager>>,
+    instances: HashMap<String, Arc<ManagedPackager>>,
+    revision: u64,
+    recent_changes: VecDeque<Change>,
+}
+
+impl PackagerRegistry {
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn record(&mut self, key: &PackagerKey, publication_changed: bool) {
+        self.revision = self.revision.wrapping_add(1);
+        if self.recent_changes.len() == MAX_RECENT_CHANGES {
+            self.recent_changes.pop_front();
+        }
+        self.recent_changes.push_back(Change {
+            key: key.clone(),
+            publication_changed,
+        });
+    }
+
+    // Only inspect changes made during describe_layer. If the history rolled
+    // over, re-describe instead of mistaking a removed slot for an untouched one.
+    fn changed_since(&self, key: &PackagerKey, observed: u64) -> bool {
+        let changes = self.revision.wrapping_sub(observed);
+        changes > self.recent_changes.len() as u64
+            || self
+                .recent_changes
+                .iter()
+                .rev()
+                .take(changes as usize)
+                .any(|change| {
+                    &change.key == key
+                        || (change.publication_changed && change.key.stream == key.stream)
+                })
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.instances
+            .values()
+            .filter(|m| !m.handle.is_closed_or_failed())
+            .count()
+    }
+
+    pub(super) fn drain(&mut self) -> Vec<Arc<ManagedPackager>> {
+        self.active.clear();
+        self.instances.drain().map(|(_, entry)| entry).collect()
+    }
+
+    pub(super) fn by_instance(
+        &self,
+        key: &PackagerKey,
+        id: &str,
+    ) -> Option<Arc<CmafPackagerHandle>> {
+        self.instances.get(id).filter(|m| &m.key == key)?.acquire()
+    }
+
+    pub(super) fn active(
+        &self,
+        key: &PackagerKey,
+        publication: Option<&PublicationKey>,
+    ) -> Option<Arc<CmafPackagerHandle>> {
+        self.active
+            .get(key)
+            .filter(|m| publication.is_none_or(|p| p == &m.publication))?
+            .acquire()
+    }
+
+    pub(super) fn retained(
+        &self,
+        key: &PackagerKey,
+        publication: &PublicationKey,
+    ) -> Option<Arc<CmafPackagerHandle>> {
+        self.active(key, Some(publication)).or_else(|| {
+            self.instances
+                .values()
+                .filter(|m| &m.key == key && &m.publication == publication)
+                .find_map(|m| m.acquire())
+        })
+    }
+
+    /// Only unqualified video manifests expand into fixed layers. An additional
+    /// auto-layer window never hides retained fixed layers from that publication.
+    pub(super) fn retained_layers(
+        &self,
+        stream: &StreamIdentifier,
+        tracks: TrackSelection,
+        layer: Option<&str>,
+    ) -> Option<(PublicationKey, Vec<String>)> {
+        let mut candidates = self
+            .active
+            .values()
+            .filter(|entry| {
+                &entry.key.stream == stream
+                    && entry.key.tracks == tracks
+                    && layer.is_none_or(|rid| entry.key.layer.as_deref() == Some(rid))
+                    && !entry.handle.is_closed_or_failed()
+            })
+            .peekable();
+        let publication = candidates.peek()?.publication.clone();
+        let mut layers = Vec::new();
+        if layer.is_none() && tracks.video() {
+            layers.extend(candidates.filter_map(|entry| entry.key.layer.clone()));
+            layers.sort_unstable();
+        }
+        Some((publication, layers))
+    }
+
+    pub(super) fn remove_finished_instance(
+        &mut self,
+        key: &PackagerKey,
+        handle: &Arc<CmafPackagerHandle>,
+    ) {
+        self.instances.remove(handle.instance_id());
+        if self
+            .active
+            .get(key)
+            .is_some_and(|m| Arc::ptr_eq(&m.handle, handle))
+        {
+            self.active.remove(key);
+            let last = !self.active.keys().any(|k| k.stream == key.stream);
+            self.record(key, last);
+        }
+    }
+
+    fn evict_reclaimable(&mut self) -> Option<Arc<ManagedPackager>> {
+        // Reclaim superseded windows before the least recently accessed EOS window.
+        let victim = self
+            .instances
+            .values()
+            .filter_map(|m| {
+                let superseded = !self.active.get(&m.key).is_some_and(|a| Arc::ptr_eq(a, m));
+                (superseded || m.handle.is_ended() || m.handle.is_closed_or_failed())
+                    .then(|| (m, (superseded, m.handle.last_accessed_age())))
+            })
+            .max_by_key(|(_, rank)| *rank)?
+            .0
+            .clone();
+        self.remove_finished_instance(&victim.key, &victim.handle);
+        Some(victim)
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        key: &PackagerKey,
+        publication: &PublicationKey,
+        observed: u64,
+        config: &CmafPackagerConfig,
+        shutdown: &CancellationToken,
+    ) -> CmafPackagerResult<Commit> {
+        if let Some(existing) = self.active(key, Some(publication)) {
+            return Ok(Commit::Existing(existing));
+        }
+        if self.changed_since(key, observed) {
+            return Ok(Commit::Retry);
+        }
+
+        let publication_changed = !self.active.values().any(|m| &m.publication == publication);
+        if publication_changed {
+            // All layers of the old publication become instance-only together.
+            self.active.retain(|k, _| k.stream != key.stream);
+        }
+        let evicted = if self.instances.len() >= config.max_packagers() {
+            Some(self.evict_reclaimable().ok_or(StreamCenterError::Busy)?)
+        } else {
+            None
+        };
+        let entry = Arc::new(ManagedPackager {
+            key: key.clone(),
+            publication: publication.clone(),
+            handle: Arc::new(CmafPackagerHandle::new(config.clone())),
+            stop: shutdown.child_token(),
+        });
+        self.record(key, publication_changed);
+        self.active.insert(key.clone(), entry.clone());
+        self.instances
+            .insert(entry.handle.instance_id().to_owned(), entry.clone());
+        Ok(Commit::Inserted { entry, evicted })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_descriptions_are_scoped_by_slot_and_publication_and_expire_with_history() {
+        let mut registry = PackagerRegistry::default();
+        let low = PackagerKey {
+            stream: StreamIdentifier::new("live".into(), "test".into()).unwrap(),
+            layer: Some("low".into()),
+            tracks: TrackSelection::VideoOnly,
+        };
+        let high = PackagerKey {
+            layer: Some("high".into()),
+            ..low.clone()
+        };
+        let first = registry.revision();
+        registry.record(&low, false);
+        assert!(registry.changed_since(&low, first));
+        assert!(!registry.changed_since(&high, first));
+        registry.record(&low, true);
+        assert!(registry.changed_since(&high, first));
+
+        let observed = registry.revision();
+        for _ in 0..MAX_RECENT_CHANGES {
+            registry.record(&low, false);
+        }
+        assert!(!registry.changed_since(&high, observed));
+        registry.record(&low, false);
+        assert!(registry.changed_since(&high, observed));
+        assert!(!registry.changed_since(&high, registry.revision()));
+    }
+}

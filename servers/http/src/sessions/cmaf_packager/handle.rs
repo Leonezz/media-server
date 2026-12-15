@@ -184,11 +184,6 @@ impl CmafPackagerHandle {
     }
 
     #[inline]
-    pub fn is_failed(&self) -> bool {
-        self.watch_tx.borrow().failed
-    }
-
-    #[inline]
     pub fn is_ended(&self) -> bool {
         let c = *self.watch_tx.borrow();
         c.ended && !c.closed && !c.failed
@@ -200,29 +195,13 @@ impl CmafPackagerHandle {
         c.closed || c.failed
     }
 
-    pub fn all_segments_independent(&self) -> bool {
-        self.window
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .all_segments_independent()
-    }
-
     /// Returns `true` only when every Media Segment that this variant's Media Playlist has
     /// emitted AND can ever emit in the future is guaranteed to be independently decodable
     /// (RFC 8216 §4.3.5.1 requirement for `#EXT-X-INDEPENDENT-SEGMENTS` on a Master Playlist).
     pub fn master_guarantees_independent_segments(&self) -> bool {
         let win = self.window.read().unwrap_or_else(|e| e.into_inner());
-        if !win.all_segments_independent() {
-            return false;
-        }
-        if win.cursor.ended {
-            return true;
-        }
-        if win.init.as_ref().is_some_and(|init| !init.has_video) {
-            return true;
-        }
-        let seg_cfg = self.config.segmenter();
-        seg_cfg.max_segment_duration_ns == 0 && seg_cfg.max_segment_bytes == usize::MAX
+        win.all_segments_independent()
+            && (win.cursor.ended || win.init.as_ref().is_some_and(|init| !init.has_video))
     }
 
     pub(super) fn set_failed(&self, reason: TerminalReason) {
@@ -270,7 +249,11 @@ impl CmafPackagerHandle {
             )
     }
 
-    pub async fn wait_init_ready(&self, grant: &Grant) -> CmafPackagerResult<()> {
+    async fn wait_for_initial_data(
+        &self,
+        grant: &Grant,
+        ready: fn(CmafCursor) -> bool,
+    ) -> CmafPackagerResult<()> {
         if grant.is_expired() {
             return Err(CmafPackagerError::Forbidden);
         }
@@ -283,7 +266,7 @@ impl CmafPackagerHandle {
             if c.failed {
                 return Err(self.terminal_or_default());
             }
-            if c.init_ready {
+            if ready(c) {
                 return Ok(());
             }
             if c.ended {
@@ -306,42 +289,8 @@ impl CmafPackagerHandle {
     }
 
     pub async fn wait_ready(&self, grant: &Grant) -> CmafPackagerResult<()> {
-        if grant.is_expired() {
-            return Err(CmafPackagerError::Forbidden);
-        }
-        self.touch();
-        let mut rx = self.watch_tx.subscribe();
-        let deadline = tokio::time::Instant::now().checked_add(self.config.init_timeout());
-        loop {
-            let _ = rx.borrow_and_update();
-            let c = self.window.read().unwrap_or_else(|e| e.into_inner()).cursor;
-            if c.failed {
-                return Err(self.terminal_or_default());
-            }
-            if c.init_ready && (c.latest_part.is_some() || c.latest_msn.is_some()) {
-                return Ok(());
-            }
-            if c.ended {
-                return if c.init_ready && (c.latest_part.is_some() || c.latest_msn.is_some()) {
-                    Ok(())
-                } else {
-                    Err(CmafPackagerError::NotFound)
-                };
-            }
-            if c.closed {
-                return Err(self.terminal_or_closed());
-            }
-            tokio::select! {
-                biased;
-                _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
-                _ = sleep_until_optional(deadline) => return Err(CmafPackagerError::InitTimeout),
-                changed = rx.changed() => {
-                    if changed.is_err() {
-                        return Err(self.terminal_or_default());
-                    }
-                }
-            }
-        }
+        self.wait_for_initial_data(grant, CmafCursor::media_ready)
+            .await
     }
 
     pub async fn wait_for_playlist(
@@ -353,10 +302,10 @@ impl CmafPackagerHandle {
         if grant.is_expired() {
             return Err(CmafPackagerError::Forbidden);
         }
-        self.touch();
         let Some(target_msn) = msn else {
             return self.wait_ready(grant).await;
         };
+        self.touch();
 
         let mut rx = self.watch_tx.subscribe();
         let deadline = tokio::time::Instant::now().checked_add(self.config.block_timeout());
@@ -367,7 +316,7 @@ impl CmafPackagerHandle {
                 return Err(self.terminal_or_default());
             }
             if c.ended {
-                return if c.init_ready && (c.latest_part.is_some() || c.latest_msn.is_some()) {
+                return if c.media_ready() {
                     Ok(())
                 } else {
                     Err(CmafPackagerError::NotFound)
@@ -412,8 +361,8 @@ impl CmafPackagerHandle {
     }
 
     pub async fn get_init(&self, grant: &Grant) -> CmafPackagerResult<CmafInitSegment> {
-        self.touch();
-        self.wait_init_ready(grant).await?;
+        self.wait_for_initial_data(grant, |cursor| cursor.init_ready)
+            .await?;
         self.window
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -510,14 +459,6 @@ impl CmafPackagerHandle {
             )
     }
 
-    pub fn init_info(&self) -> Option<CmafInitSegment> {
-        self.window
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .init
-            .clone()
-    }
-
     pub fn estimated_bandwidth_bps(&self) -> u64 {
         self.window
             .read()
@@ -532,7 +473,9 @@ impl CmafPackagerHandle {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .dash_snapshot(
-                seg_cfg.target_segment_duration_ns,
+                seg_cfg
+                    .target_segment_duration_ns
+                    .min(seg_cfg.max_segment_duration_ns),
                 seg_cfg.part_target_duration_ns,
             )
     }

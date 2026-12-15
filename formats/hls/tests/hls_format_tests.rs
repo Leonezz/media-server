@@ -128,6 +128,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
             },
         ],
         trailing_init_map: None,
+        trailing_discontinuity: false,
         trailing_parts: vec![PartialSegment {
             uri: "part_12_0.m4s".to_owned(),
             duration: 0.25,
@@ -208,6 +209,7 @@ fn startup_ll_hls_playlist_preserves_init_map_before_first_completed_segment() {
         }),
         segments: Vec::new(),
         trailing_init_map: None,
+        trailing_discontinuity: false,
         trailing_parts: vec![PartialSegment {
             uri: "part_0_0.m4s".to_owned(),
             duration: 0.25,
@@ -479,6 +481,7 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             parts: Vec::new(),
         }],
         trailing_init_map: None,
+        trailing_discontinuity: false,
         trailing_parts: Vec::new(),
         preload_hints: Vec::new(),
         rendition_reports: Vec::new(),
@@ -601,6 +604,7 @@ seg_20.m4s
             }),
             parts: Vec::new(),
         }],
+        trailing_discontinuity: true,
         trailing_init_map: Some(InitMap {
             uri: "init_v2.mp4".to_owned(),
             byte_range: None,
@@ -622,6 +626,7 @@ seg_20.m4s
         delta_m3u8
             .contains("#EXT-X-SKIP:SKIPPED-SEGMENTS=5,RECENTLY-REMOVED-DATERANGES=\"dr1\tdr2\"\n")
     );
+    assert!(delta_m3u8.contains("#EXT-X-DISCONTINUITY\n#EXT-X-PART:"));
     let reparsed_delta = MediaPlaylist::parse(&delta_m3u8).unwrap();
     assert_eq!(reparsed_delta, delta_media);
     let mut media_buf = bytes::BytesMut::new();

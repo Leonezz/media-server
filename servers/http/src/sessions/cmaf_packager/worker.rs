@@ -26,8 +26,8 @@ use crate::sessions::lookahead::{
 
 use super::{
     handle::{CmafPackagerHandle, TerminalReason},
-    manager::{MAX_RETAINED_SLOT_GENERATIONS, PackagerKey, PackagerRegistry},
     obs::CmafPackagerObs,
+    registry::{PackagerKey, PackagerRegistry},
 };
 
 const KEYFRAME_RECOVERY_PART_THRESHOLD: usize = 16;
@@ -46,7 +46,7 @@ impl Drop for PackagerLoopGuard {
     fn drop(&mut self) {
         self.handle.set_closed();
         let mut reg = self.registry.write().unwrap_or_else(|e| e.into_inner());
-        reg.remove_finished_instance(&self.key, &self.handle, MAX_RETAINED_SLOT_GENERATIONS);
+        reg.remove_finished_instance(&self.key, &self.handle);
         drop(reg);
         self.obs.close(&self.stream_key, self.close_reason);
     }
@@ -64,7 +64,7 @@ pub(super) async fn run_packager_loop(
     registry: Arc<RwLock<PackagerRegistry>>,
     stop: CancellationToken,
 ) {
-    let stream_key = key.0.to_string();
+    let stream_key = key.stream.to_string();
     let mut guard = PackagerLoopGuard {
         registry,
         key,
@@ -252,10 +252,7 @@ pub(super) async fn run_packager_loop(
                                         .write()
                                         .unwrap_or_else(|e| e.into_inner());
                                     win.mark_ended();
-                                    let has_media = win.cursor.init_ready
-                                        && (win.cursor.latest_msn.is_some()
-                                            || win.cursor.latest_part.is_some());
-                                    (win.cursor, has_media)
+                                    (win.cursor, win.cursor.media_ready())
                                 };
                                 guard.handle.notify_cursor(next);
                                 keep_after_eos = has_media_output
@@ -303,8 +300,7 @@ fn apply_events(
             .window()
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .current_parts
-            .len();
+            .active_part_count();
     }
     let (next, active_parts) = {
         let mut win = handle.window().write().unwrap_or_else(|e| e.into_inner());
@@ -324,7 +320,7 @@ fn apply_events(
                 }
             }
         }
-        (win.cursor, win.current_parts.len())
+        (win.cursor, win.active_part_count())
     };
     handle.notify_cursor(next);
     active_parts

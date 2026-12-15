@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use crate::{
     FrameType,
     errors::{CodecCommonError, CodecCommonResult},
@@ -238,6 +240,9 @@ pub struct AudioFrameInfo {
     pub frame_type: FrameType,
     pub format: AudioFormat,
     pub timestamp_nano: u64,
+    /// Presentation duration when explicitly known, e.g. a final packet with padding trimmed.
+    /// Otherwise the codec packet duration or the next timestamp determines the end.
+    pub duration_nano: Option<NonZeroU64>,
     pub ingested_at: std::time::Instant,
 }
 
@@ -259,6 +264,7 @@ impl AudioFrameInfo {
                 channels,
             },
             timestamp_nano,
+            duration_nano: None,
             ingested_at: std::time::Instant::now(),
         }
     }

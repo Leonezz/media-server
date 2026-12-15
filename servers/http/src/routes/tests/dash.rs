@@ -6,7 +6,6 @@ use axum::{
 };
 use chrono::DateTime;
 use futures::StreamExt;
-use tokio::sync::watch;
 use tower::ServiceExt;
 
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
@@ -29,18 +28,13 @@ use server_utils::auth::{
 use stream_center::{
     events::{PublishRequest, StreamTrackIds},
     gop::MediaFrame,
-    stream_center::StreamCenter,
     stream_source::PublishProtocol,
 };
 use stream_types::{PlaybackOptions, StreamIdentifier};
 
-use crate::{
-    config::ServerProtocolsInfo,
-    server::{HttpServer, HttpServerContext},
-    sessions::cmaf_packager::{CmafPackagerConfig, CmafPackagerManager, DashSegmentStream},
-};
+use crate::sessions::cmaf_packager::{CmafPackagerConfig, CmafPackagerManager, DashSegmentStream};
 
-use super::{extract_hls_instance_prefix, request};
+use super::{cmaf_app, cmaf_router, extract_hls_instance_prefix, request, spawn_center};
 
 #[tokio::test]
 async fn dash_validation_auth_and_missing_stream() {
@@ -49,21 +43,14 @@ async fn dash_validation_auth_and_missing_stream() {
         options: Default::default(),
     }])
     .unwrap();
-    let mut center = StreamCenter::new();
-    let handle = center.handle();
-    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let (handle, center_task) = spawn_center();
 
-    let app = HttpServer::build_router(HttpServerContext {
-        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
-        moq_cert_hashes_getter: None,
-        stream_center: handle,
-        signaling: None,
-        observability: ObservabilityHub::noop(),
-        auth: public_auth,
-        client_ice_servers: Vec::new(),
-        cmaf_packager: Default::default(),
-        httpfmp4_config: Default::default(),
-    });
+    let app = cmaf_router(
+        &handle,
+        Default::default(),
+        public_auth,
+        ObservabilityHub::noop(),
+    );
 
     assert_eq!(
         app.clone()
@@ -139,9 +126,7 @@ async fn dash_validation_auth_and_missing_stream() {
 
 #[tokio::test]
 async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
-    let mut center = StreamCenter::new();
-    let handle = center.handle();
-    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let (handle, center_task) = spawn_center();
     let hub = ObservabilityHub::with_defaults();
 
     let packager = CmafPackagerManager::new(
@@ -155,17 +140,12 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
             .build()
             .unwrap(),
     );
-    let app = HttpServer::build_router(HttpServerContext {
-        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
-        moq_cert_hashes_getter: None,
-        stream_center: handle.clone(),
-        signaling: None,
-        observability: hub.clone(),
-        auth: AdmissionService::local_development(),
-        client_ice_servers: Vec::new(),
-        cmaf_packager: packager.clone(),
-        httpfmp4_config: Default::default(),
-    });
+    let app = cmaf_router(
+        &handle,
+        packager.clone(),
+        AdmissionService::local_development(),
+        hub.clone(),
+    );
 
     let sid = StreamIdentifier::new("live".into(), "dash_rt".into()).unwrap();
     let mut pub_handle = handle
@@ -404,21 +384,9 @@ async fn dash_ll_dash_manifest_cte_and_completed_segment_roundtrip() {
 
 #[tokio::test]
 async fn dash_simulcast_manifest_routes_layer_representations() {
-    let mut center = StreamCenter::new();
-    let handle = center.handle();
-    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let (handle, center_task) = spawn_center();
     let packager = CmafPackagerManager::default();
-    let app = HttpServer::build_router(HttpServerContext {
-        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
-        moq_cert_hashes_getter: None,
-        stream_center: handle.clone(),
-        signaling: None,
-        observability: ObservabilityHub::noop(),
-        auth: AdmissionService::local_development(),
-        client_ice_servers: Vec::new(),
-        cmaf_packager: packager.clone(),
-        httpfmp4_config: Default::default(),
-    });
+    let app = cmaf_app(&handle, &packager);
 
     let sid = StreamIdentifier::new("live".into(), "dash_sim".into()).unwrap();
     let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid);
@@ -558,9 +526,7 @@ async fn dash_simulcast_manifest_routes_layer_representations() {
 
 #[tokio::test]
 async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() {
-    let mut center = StreamCenter::new();
-    let handle = center.handle();
-    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let (handle, center_task) = spawn_center();
 
     let packager = CmafPackagerManager::new(
         CmafPackagerConfig::builder()
@@ -574,17 +540,7 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
             .build()
             .unwrap(),
     );
-    let app = HttpServer::build_router(HttpServerContext {
-        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
-        moq_cert_hashes_getter: None,
-        stream_center: handle.clone(),
-        signaling: None,
-        observability: ObservabilityHub::noop(),
-        auth: AdmissionService::local_development(),
-        client_ice_servers: Vec::new(),
-        cmaf_packager: packager.clone(),
-        httpfmp4_config: Default::default(),
-    });
+    let app = cmaf_app(&handle, &packager);
 
     let sid = StreamIdentifier::new("live".into(), "ll_spec".into()).unwrap();
     let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid.clone());

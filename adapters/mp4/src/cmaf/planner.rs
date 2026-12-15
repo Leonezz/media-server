@@ -1,0 +1,106 @@
+//! Decide cuts before committing the next sample. Lookahead affects the old
+//! tail only on a continuous track. A real gap is represented by the next tfdt.
+use super::CmafSegmenter;
+use crate::mux::{PendingSample, Track};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cut {
+    Keep,
+    Part,
+    Segment { gap: bool },
+}
+
+impl CmafSegmenter {
+    pub(super) fn plan(&self, next: &PendingSample) -> Cut {
+        let mux = &self.mux;
+        let segment = &self.segment;
+        let cfg = &self.config;
+        let sample = &next.sample;
+        let dts = sample.dts_ns;
+        let first = if segment.parts.is_empty() {
+            let Some(first) = mux.first_ns() else {
+                return Cut::Keep;
+            };
+            first
+        } else {
+            mux.base_ns.unwrap_or(0).saturating_add(segment.start_ns)
+        };
+        let elapsed = dts.saturating_sub(first);
+        let projected = elapsed.saturating_add(next.track.step_ns());
+        let ceiling = cfg.max_segment_duration_ns > 0 && projected > cfg.max_segment_duration_ns;
+        let full = segment
+            .bytes
+            .saturating_add(mux.pending_bytes)
+            .saturating_add(sample.payload.len())
+            > cfg.max_segment_bytes;
+        let overrun = cfg.max_segment_duration_ns > 0 && elapsed > cfg.max_segment_duration_ns;
+        let gap = (next.gap || overrun) && !self.peer_covers(next);
+        if gap || ceiling || full {
+            return Cut::Segment { gap };
+        }
+        if !mux.ready() {
+            return Cut::Keep;
+        }
+        let part_due = mux.span_ns(dts) >= cfg.part_target_duration_ns;
+        match next.track {
+            Track::Video(_) => {
+                let has_video = !segment.parts.is_empty() || !mux.video.samples.is_empty();
+                let resume = mux.video_cadence.last_ns.is_some()
+                    && mux.video.samples.is_empty()
+                    && (!segment.parts.is_empty()
+                        || mux.audio.samples.first().is_some_and(|s| s.dts_ns < dts));
+                let recovery = segment.parts.first().is_some_and(|p| !p.independent) && elapsed > 0;
+                if sample.is_sync
+                    && (resume || recovery || (has_video && elapsed >= cfg.min_segment_duration_ns))
+                {
+                    Cut::Segment { gap: false }
+                } else if !mux.video.samples.is_empty() && (part_due || next.gap) {
+                    Cut::Part
+                } else {
+                    Cut::Keep
+                }
+            }
+            Track::Audio { .. } => {
+                if mux.video_cfg.is_none() && projected > cfg.target_segment_duration_ns {
+                    return Cut::Segment { gap: false };
+                }
+                // Before the first video sample, keep the initial audio with
+                // the first IDR, up to the same hard limits as every segment.
+                let silent = mux.video_cadence.last_ns.map_or(
+                    mux.video_cfg.is_none() || self.msn > 0,
+                    |last| {
+                        dts.saturating_sub(last)
+                            >= cfg.part_target_duration_ns.max(mux.video_cadence.step_ns())
+                    },
+                );
+                if (silent && part_due) || next.gap {
+                    Cut::Part
+                } else {
+                    Cut::Keep
+                }
+            }
+        }
+    }
+
+    fn peer_covers(&self, next: &PendingSample) -> bool {
+        let dts = next.sample.dts_ns;
+        if !self.segment.parts.is_empty()
+            && self
+                .mux
+                .base_ns
+                .unwrap_or(0)
+                .saturating_add(self.segment.end_ns)
+                >= dts
+        {
+            return true;
+        }
+        match next.track {
+            Track::Video(_) => self.mux.audio_end_ns().is_some_and(|end| end >= dts),
+            Track::Audio { .. } => {
+                self.mux.video_cadence.last_ns.is_some_and(|last| {
+                    last.saturating_add(self.mux.video_cadence.step_ns()) >= dts
+                })
+            }
+        }
+    }
+}
