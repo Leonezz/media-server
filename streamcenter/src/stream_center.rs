@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
 };
-use stream_types::StreamIdentifier;
+use stream_types::{LayerId, StreamIdentifier};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::{Id, JoinError, JoinSet},
@@ -336,6 +336,15 @@ impl StreamCenter {
         let stream_id = request.stream_id.clone();
         if self.streams.contains_key(&stream_id) {
             let _ = result_sender.send(Err(StreamCenterError::DuplicateStream(stream_id)));
+            return;
+        }
+        if let Some(rid) = request
+            .track_ids
+            .simulcast_rids
+            .iter()
+            .find(|rid| LayerId::validate(rid).is_err())
+        {
+            let _ = result_sender.send(Err(StreamCenterError::InvalidLayer(rid.clone())));
             return;
         }
         let Ok(quota) = acquire(&self.publications) else {

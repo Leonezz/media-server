@@ -144,8 +144,6 @@ impl HttpFmp4SessionObs {
             }
             obs.chunks_sent.inc();
             obs.tx_bytes.add_at(chunk_len, now);
-            observability::counter!("yams_transport_bytes_written_total", "protocol" => "httpfmp4")
-                .increment(chunk_len);
             if let Some(t0) = ingested_at {
                 obs.pipeline_latency
                     .record(now.saturating_duration_since(t0));

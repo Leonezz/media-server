@@ -150,6 +150,7 @@ impl FragmentMux {
                 Ok(Input::Sample(PendingSample {
                     track: Track::Video(cadence),
                     sample: BufferedSample {
+                        ingested_at: frame_info.ingested_at,
                         dts_ns,
                         pts_ns: frame_info.timestamp.pts(),
                         is_sync: frame_info.frame_type == FrameType::KeyFrame,
@@ -182,6 +183,7 @@ impl FragmentMux {
                 Ok(Input::Sample(PendingSample {
                     track: Track::Audio { step_ns },
                     sample: BufferedSample {
+                        ingested_at: frame_info.ingested_at,
                         dts_ns,
                         pts_ns: dts_ns,
                         is_sync: true,

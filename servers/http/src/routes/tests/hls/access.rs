@@ -70,6 +70,9 @@ async fn hls_validation_auth_and_missing_stream() {
         StatusCode::FORBIDDEN
     );
     for bad in [
+        "/hls/v1/live/pubhls/layers/%2E/index.m3u8",
+        "/dash/v1/live/pubhls/layers/%2E%2E/manifest.mpd",
+        "/hls/v1/live/pubhls/index.m3u8?layer=..",
         "/hls/v1/live/pubhls/index.m3u8?_HLS_part=1",
         "/hls/v1/live/pubhls/init.mp4?_HLS_msn=0",
         "/hls/v1/live/pubhls/instances/abc123/init.mp4?_HLS_msn=0",

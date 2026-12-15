@@ -325,7 +325,7 @@ impl CmafPackagerHandle {
             if c.closed {
                 return Err(self.terminal_or_closed());
             }
-            if c.init_ready && target_msn > c.current_msn.saturating_add(1) {
+            if target_msn > c.current_msn.saturating_add(1) {
                 return Err(CmafPackagerError::BadRequest(
                     "requested _HLS_msn is too far in the future",
                 ));
@@ -418,7 +418,7 @@ impl CmafPackagerHandle {
             if c.ended || c.closed || msn < c.current_msn {
                 return Err(CmafPackagerError::NotFound);
             }
-            if c.init_ready && msn > c.current_msn.saturating_add(1) {
+            if msn > c.current_msn.saturating_add(1) {
                 return Err(CmafPackagerError::NotFound);
             }
             if let Some((lm, lp)) = c.latest_part

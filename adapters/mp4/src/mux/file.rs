@@ -404,6 +404,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     return Ok(());
                 }
                 let sample = BufferedSample {
+                    ingested_at: frame_info.ingested_at,
                     dts_ns: frame_info.timestamp.dts(),
                     pts_ns: frame_info.timestamp.pts(),
                     is_sync: frame_info.frame_type == FrameType::KeyFrame,

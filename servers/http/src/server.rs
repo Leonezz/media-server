@@ -1,3 +1,5 @@
+mod egress;
+
 use std::sync::Arc;
 
 use axum::{
@@ -420,6 +422,7 @@ impl HttpServer {
             packager: packager.clone(),
             bridge_abort: shutdown_bridge.abort_handle(),
         };
+        let observe_writes = self.context.observability.is_active();
         let app = Self::build_router(self.context);
         let serve_result =
             server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
@@ -448,6 +451,7 @@ impl HttpServer {
                             }))
                         }
                     });
+                    let socket = egress::observe_socket(socket, observe_writes);
                     let conn = http1::Builder::new()
                         .timer(TokioTimer::new())
                         .header_read_timeout(std::time::Duration::from_secs(10))
@@ -508,17 +512,29 @@ async fn media_response(
     );
     let mut resp = next.run(req).instrument(span.clone()).await;
     span.record("http.status_code", resp.status().as_u16() as i64);
-    if !preflight {
-        if flv {
+    if !preflight && ctx.observability.is_active() {
+        let protocol = if flv {
             HttpFlvSessionObs::on_request_status(&ctx.observability, resp.status());
+            Some("httpflv")
         } else if fmp4 {
             HttpFmp4SessionObs::on_request_status(&ctx.observability, resp.status());
+            Some("httpfmp4")
         } else if cmaf {
             CmafIngestSessionObs::on_request_status(&ctx.observability, resp.status());
+            None
         } else if hls {
             CmafPackagerObs::on_hls_request_status(&ctx.observability, resp.status());
+            Some("hls")
         } else if dash {
             CmafPackagerObs::on_dash_request_status(&ctx.observability, resp.status());
+            Some("dash")
+        } else {
+            None
+        };
+        if resp.status().is_success()
+            && let Some(protocol) = protocol
+        {
+            resp = resp.map(|body| egress::observe_body(body, protocol));
         }
     }
     if media {

@@ -97,6 +97,7 @@ impl MuxAudioConfig {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BufferedSample {
+    pub(crate) ingested_at: std::time::Instant,
     pub(crate) dts_ns: u64,
     pub(crate) pts_ns: u64,
     pub(crate) is_sync: bool,

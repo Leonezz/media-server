@@ -19,7 +19,6 @@ use client_utils::{
 use media_core::MediaFrame;
 use mp4_adapter::live::Fmp4StreamMuxConfig;
 use tokio::sync::mpsc;
-use tokio_util::bytes::Bytes;
 use url::Url;
 
 use crate::{
@@ -153,6 +152,7 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
         let mut engine = CmafIngestMuxEngine::new(self.config.mux)?;
         let write_timeout = self.config.write_stall_timeout;
         let mut bytes_sent = 0u64;
+        let mut stop_at = None;
 
         loop {
             let deadline = engine.next_deadline();
@@ -167,6 +167,7 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
                 }
                 command = recv_control(&mut control_rx) => {
                     if command == Some(ClientControl::Stop) {
+                        stop_at = Some(tokio::time::Instant::now() + STOP_GRACE);
                         break;
                     }
                     continue;
@@ -186,37 +187,46 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
 
             if let Some(chunk) = chunk {
                 let chunk_len = chunk.len() as u64;
+                let writing = async {
+                    Ok(upload
+                        .write_progress()
+                        .timeout(write_timeout, upload.write_chunk(chunk))
+                        .await
+                        .map_err(|_| CmafClientError::WriteStallTimeout(write_timeout))??)
+                };
                 if let Some(early) =
-                    write_chunk_with_timeout(&mut upload, chunk, write_timeout, session).await?
+                    drive_upload(session, &mut control_rx, &mut stop_at, writing).await?
                 {
                     return Err(early_server_response_error(early.status, bytes_sent));
                 }
                 bytes_sent = bytes_sent.saturating_add(chunk_len);
+                if stop_at.is_some() {
+                    break;
+                }
             }
         }
 
-        let (response_head, _body) = session
-            .until_cancelled(async {
-                upload
-                    .write_progress()
-                    .timeout(write_timeout, async {
-                        if let Some(tail) = engine.flush(Instant::now(), &mut shared_tap)? {
-                            let tail_len = tail.len() as u64;
-                            if let Some(early) = upload.write_chunk(tail).await? {
-                                return Err(early_server_response_error(early.status, bytes_sent));
-                            }
-                            bytes_sent = bytes_sent.saturating_add(tail_len);
-                        }
-                        if let Some(early) = poll_early_response_once(&mut upload).await? {
+        let (response_head, _body) = drive_upload(session, &mut control_rx, &mut stop_at, async {
+            upload
+                .write_progress()
+                .timeout(write_timeout, async {
+                    if let Some(tail) = engine.flush(Instant::now(), &mut shared_tap)? {
+                        let tail_len = tail.len() as u64;
+                        if let Some(early) = upload.write_chunk(tail).await? {
                             return Err(early_server_response_error(early.status, bytes_sent));
                         }
-                        let (head, body) = upload.finish().await?;
-                        Ok::<_, CmafClientError>((head, body))
-                    })
-                    .await
-                    .map_err(|_| CmafClientError::WriteStallTimeout(write_timeout))?
-            })
-            .await?;
+                        bytes_sent = bytes_sent.saturating_add(tail_len);
+                    }
+                    if let Some(early) = poll_early_response_once(&mut upload).await? {
+                        return Err(early_server_response_error(early.status, bytes_sent));
+                    }
+                    let (head, body) = upload.finish().await?;
+                    Ok::<_, CmafClientError>((head, body))
+                })
+                .await
+                .map_err(|_| CmafClientError::WriteStallTimeout(write_timeout))?
+        })
+        .await?;
         if !(200..300).contains(&response_head.status) {
             return Err(CmafClientError::UnexpectedHttpStatus {
                 status: response_head.status,
@@ -255,20 +265,34 @@ async fn poll_early_response_once<U: HttpStreamingUpload>(
     .await
 }
 
-async fn write_chunk_with_timeout<U: HttpStreamingUpload>(
-    upload: &mut U,
-    chunk: Bytes,
-    stall_timeout: Duration,
+// A cooperative Stop lets a responsive peer confirm the final chunk.
+// A blocked body write and the final response share one absolute deadline.
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
+async fn drive_upload<T>(
     session: &SessionOptions,
-) -> CmafClientResult<Option<HttpResponseHead>> {
+    controls: &mut Option<&mut mpsc::Receiver<ClientControl>>,
+    stop_at: &mut Option<tokio::time::Instant>,
+    operation: impl Future<Output = CmafClientResult<T>>,
+) -> CmafClientResult<T> {
     session
         .until_cancelled(async {
-            let res = upload
-                .write_progress()
-                .timeout(stall_timeout, upload.write_chunk(chunk))
-                .await
-                .map_err(|_| CmafClientError::WriteStallTimeout(stall_timeout))??;
-            Ok(res)
+            tokio::pin!(operation);
+            loop {
+                if let Some(deadline) = *stop_at {
+                    return tokio::time::timeout_at(deadline, &mut operation)
+                        .await
+                        .map_err(|_| client_utils::errors::ClientUtilsError::Cancelled)?;
+                }
+                tokio::select! {
+                    result = &mut operation => return result,
+                    command = recv_control(controls) => {
+                        if command == Some(ClientControl::Stop) {
+                            *stop_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+                        }
+                    }
+                }
+            }
         })
         .await
 }
@@ -291,6 +315,41 @@ async fn recv_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_during_write_keeps_one_future_and_one_cleanup_deadline() {
+        let session = SessionOptions::default();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut controls = Some(&mut rx);
+        let mut stop_at = None;
+        let mut writes = 0;
+        drive_upload(&session, &mut controls, &mut stop_at, async {
+            writes += 1;
+            tx.send(ClientControl::Stop).await.unwrap();
+            while tx.capacity() < 2 {
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(writes, 1);
+        assert!(stop_at.is_some());
+        stop_at = Some(tokio::time::Instant::now());
+        let result = drive_upload::<()>(
+            &session,
+            &mut controls,
+            &mut stop_at,
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(CmafClientError::ClientUtils(
+                client_utils::errors::ClientUtilsError::Cancelled
+            ))
+        ));
+    }
 
     #[test]
     fn cmaf_push_report_debug_redacts_signed_url() {

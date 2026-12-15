@@ -300,6 +300,34 @@ fn fmp4_stream_mux_engine_flush_deadlines_for_low_latency_and_every_keyframe() {
         payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
     };
 
+    // The frame that triggers lookahead is not part of the preceding
+    // fragment, including when a future audio packet remains buffered.
+    let mut traced = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig::default()).unwrap();
+    traced.push_frame(&vcfg).unwrap();
+    traced.push_frame(&acfg).unwrap();
+    let now = Instant::now();
+    let mut first = mk_video(0, true);
+    first.set_ingested_at(now);
+    traced.push_frame(&first).unwrap();
+    let mut audio = mk_opus_audio(60_000_000);
+    audio.set_ingested_at(now + Duration::from_millis(2));
+    traced.push_frame(&audio).unwrap();
+    let mut next = mk_video(40_000_000, false);
+    next.set_ingested_at(now + Duration::from_millis(4));
+    let trace = traced.push_frame_traced(&next).unwrap();
+    let first_chunk = trace.all_chunks().find(|chunk| !chunk.is_init).unwrap();
+    assert_eq!(
+        (first_chunk.video_samples, first_chunk.audio_samples),
+        (1, 0)
+    );
+    assert_eq!(first_chunk.last_ingested_at, first.ingested_at());
+    let trailing = traced.finish_eof_traced().unwrap();
+    assert_eq!(
+        (trailing[0].video_samples, trailing[0].audio_samples),
+        (1, 1)
+    );
+    assert_eq!(trailing[0].last_ingested_at, next.ingested_at());
+
     // 1. LowLatency mode with max_fragment_duration_ns = 200ms:
     //    poll_flush_delay() is None when empty, Some(200ms) (NOT 50ms!) when audio/samples are pending,
     //    poll_deadline at +50ms does NOT flush, and poll_deadline / poll_timeout at +200ms flushes!

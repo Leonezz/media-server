@@ -81,18 +81,6 @@ impl CmafPackagerObs {
     }
 
     #[inline]
-    pub fn record_egress_bytes(hub: &ObservabilityHub, protocol: &'static str, bytes: u64) {
-        if bytes == 0 || !hub.is_active() {
-            return;
-        }
-        observability::counter!(
-            "yams_transport_bytes_written_total",
-            "protocol" => protocol
-        )
-        .increment(bytes);
-    }
-
-    #[inline]
     pub fn session_id(&self) -> &str {
         &self.session_id
     }

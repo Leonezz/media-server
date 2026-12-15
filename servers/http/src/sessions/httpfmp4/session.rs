@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     pin::Pin,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures::Stream;
@@ -12,7 +12,10 @@ use thiserror::Error;
 use tokio_util::bytes::Bytes;
 
 use mp4_adapter::{
-    live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode},
+    live::{
+        Fmp4EmittedChunk, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode,
+        combine_emitted_chunks,
+    },
     track::{supports_audio_codec, supports_video_codec},
 };
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
@@ -215,8 +218,6 @@ impl HttpFmp4Session {
             pending,
             stream_key,
             obs: self.obs,
-            last_ingested_at: None,
-            pending_has_video: false,
         })
     }
 }
@@ -229,8 +230,6 @@ pub struct HttpFmp4BodyStream {
     pending: VecDeque<MediaFrame>,
     stream_key: String,
     obs: HttpFmp4SessionObs,
-    last_ingested_at: Option<Instant>,
-    pending_has_video: bool,
 }
 
 impl HttpFmp4BodyStream {
@@ -240,6 +239,20 @@ impl HttpFmp4BodyStream {
         if self.subscription.take().is_some() {
             self.obs.close(&self.stream_key, reason);
         }
+    }
+
+    /// Read the samples the mux actually emitted. The frame that caused
+    /// a cut can already belong to a different fragment.
+    fn emit<'a>(&self, chunks: impl IntoIterator<Item = &'a Fmp4EmittedChunk>) -> Option<Bytes> {
+        let mut video = false;
+        let mut last = None;
+        let bytes = combine_emitted_chunks(chunks.into_iter().inspect(|chunk| {
+            video |= chunk.video_samples > 0;
+            last = last.max(chunk.last_ingested_at);
+        }))?;
+        self.obs
+            .on_chunk_flushed(bytes.len() as u64, self.engine.init_emitted(), last, video);
+        Some(bytes)
     }
 
     fn sync_flush_timer(&mut self) {
@@ -279,17 +292,14 @@ impl Stream for HttpFmp4BodyStream {
                 && timer.as_mut().poll(cx).is_ready()
             {
                 this.flush_due = None;
-                match this.engine.poll_timeout() {
+                match this
+                    .engine
+                    .poll_timeout_traced()
+                    .map(|chunks| this.emit(&chunks))
+                {
                     Ok(Some(chunk)) => {
                         this.first_buffered_at =
                             (this.engine.pending_samples() > 0).then(tokio::time::Instant::now);
-                        let has_video = std::mem::take(&mut this.pending_has_video);
-                        this.obs.on_chunk_flushed(
-                            chunk.len() as u64,
-                            this.engine.init_emitted(),
-                            this.last_ingested_at,
-                            has_video,
-                        );
                         return Poll::Ready(Some(Ok(chunk)));
                     }
                     Ok(None) => {
@@ -319,24 +329,11 @@ impl Stream for HttpFmp4BodyStream {
                     Ok(trace) => {
                         if trace.accepted {
                             this.obs.on_frame_observed(&frame);
-                            if let Some(t0) = frame.ingested_at() {
-                                this.last_ingested_at = Some(t0);
-                            }
-                            if frame.is_video() && !frame.is_sequence_header() {
-                                this.pending_has_video = true;
-                            }
                         }
-                        if let Some(chunk) = trace.combined_bytes() {
+                        if let Some(chunk) = this.emit(trace.all_chunks()) {
                             this.flush_due = None;
                             this.first_buffered_at =
                                 (this.engine.pending_samples() > 0).then(tokio::time::Instant::now);
-                            let has_video = std::mem::take(&mut this.pending_has_video);
-                            this.obs.on_chunk_flushed(
-                                chunk.len() as u64,
-                                this.engine.init_emitted(),
-                                this.last_ingested_at,
-                                has_video,
-                            );
                             return Poll::Ready(Some(Ok(chunk)));
                         }
                         if this.engine.pending_samples() > 0 {
@@ -365,21 +362,14 @@ impl Stream for HttpFmp4BodyStream {
                 Poll::Ready(Ok(None)) => {
                     this.flush_due = None;
                     this.first_buffered_at = None;
-                    let trailing = match this.engine.finish_eof() {
-                        Ok(chunk) => chunk,
+                    let trailing = match this.engine.finish_eof_traced() {
+                        Ok(chunks) => this.emit(&chunks),
                         Err(err) => {
                             this.teardown("mux_error");
                             return Poll::Ready(Some(Err(err.into())));
                         }
                     };
                     if let Some(chunk) = trailing {
-                        let has_video = std::mem::take(&mut this.pending_has_video);
-                        this.obs.on_chunk_flushed(
-                            chunk.len() as u64,
-                            this.engine.init_emitted(),
-                            this.last_ingested_at,
-                            has_video,
-                        );
                         this.teardown("stream_closed");
                         return Poll::Ready(Some(Ok(chunk)));
                     }

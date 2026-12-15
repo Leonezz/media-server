@@ -80,6 +80,9 @@ pub struct Fmp4EmittedChunk {
     pub video_samples: usize,
     /// Number of audio samples packaged inside this fragment (`0` when `is_init == true`).
     pub audio_samples: usize,
+    /// Ingest time of the most recent track tail in this chunk. A frame
+    /// that closed the preceding GOP cannot contribute to its latency.
+    pub last_ingested_at: Option<Instant>,
 }
 
 /// Detailed push trace returned by [`Fmp4StreamMuxEngine::push_frame_traced`].
@@ -111,18 +114,19 @@ impl Fmp4MuxPushTrace {
 
     /// Concatenate all emitted chunks into a single [`Bytes`] buffer, or `None` if nothing was emitted.
     pub fn combined_bytes(&self) -> Option<Bytes> {
-        combine_emitted_chunks(
-            self.chunks_before_frame
-                .iter()
-                .chain(self.chunks_after_frame.iter()),
-        )
+        combine_emitted_chunks(self.all_chunks())
     }
 }
 
-fn combine_emitted_chunks<'a>(
+/// Append chunks in wire order, sharing the original bytes for a single chunk.
+pub fn combine_emitted_chunks<'a>(
     chunks: impl IntoIterator<Item = &'a Fmp4EmittedChunk>,
 ) -> Option<Bytes> {
-    let list: Vec<&Fmp4EmittedChunk> = chunks.into_iter().collect();
+    let mut chunks = chunks.into_iter();
+    if matches!(chunks.size_hint().1, Some(0 | 1)) {
+        return chunks.next().map(|chunk| chunk.bytes.clone());
+    }
+    let list: Vec<&Fmp4EmittedChunk> = chunks.collect();
     match list.as_slice() {
         [] => None,
         [single] => Some(single.bytes.clone()),
@@ -186,6 +190,7 @@ impl Fmp4StreamMuxEngine {
                 bytes: self.mux.init(InitKind::Fmp4)?,
                 video_samples: 0,
                 audio_samples: 0,
+                last_ingested_at: None,
             });
         }
         for fragment in self.mux.flush(boundary)? {
@@ -194,6 +199,7 @@ impl Fmp4StreamMuxEngine {
                 bytes: fragment.bytes,
                 video_samples: fragment.video_samples,
                 audio_samples: fragment.audio_samples,
+                last_ingested_at: fragment.last_ingested_at,
             });
         }
         Ok(())

@@ -11,10 +11,7 @@ use hls_formats::{
     types::{Resolution, VariantStream},
 };
 
-use crate::{
-    errors::HttpServerResult, server::HttpServerContext,
-    sessions::cmaf_packager::obs::CmafPackagerObs,
-};
+use crate::{errors::HttpServerResult, server::HttpServerContext};
 
 use super::manifest::{collect_layers, instance_base};
 use super::media::{Hls, HlsAsset, format_playback_query_suffix};
@@ -57,7 +54,6 @@ pub(crate) async fn serve(
                 variants: layers.into_iter().map(|(variant, _)| variant).collect(),
             };
             let body = master.to_m3u8();
-            CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", body.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_M3U8),
@@ -91,7 +87,6 @@ pub(crate) async fn serve(
             let query_suffix = format_playback_query_suffix(intent.options.tracks(), query_layer);
             let playlist = handle.render_hls_media_playlist(&asset_prefix, &query_suffix);
             let body = playlist.to_m3u8();
-            CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", body.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_M3U8),
@@ -107,11 +102,6 @@ pub(crate) async fn serve(
             };
             let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
             let init = handle.get_init(request.grant()).await?;
-            CmafPackagerObs::record_egress_bytes(
-                &ctx.observability,
-                "hls",
-                init.bytes.len() as u64,
-            );
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),
@@ -128,7 +118,6 @@ pub(crate) async fn serve(
             let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
             handle.wait_ready(request.grant()).await?;
             let bytes = handle.get_segment(msn, request.grant())?;
-            CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", bytes.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),
@@ -144,7 +133,6 @@ pub(crate) async fn serve(
             };
             let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
             let bytes = handle.get_part_blocking(msn, part, request.grant()).await?;
-            CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", bytes.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),

@@ -1,6 +1,36 @@
 use super::*;
 
 #[tokio::test]
+async fn cold_blocking_reload_rejects_impossible_future_msn_before_init() {
+    let (handle, center_task) = spawn_center();
+    let packager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .block_timeout(Duration::from_millis(300))
+            .build()
+            .unwrap(),
+    );
+    let app = cmaf_app(&handle, &packager);
+    let sid = StreamIdentifier::new("live".into(), "cold".into()).unwrap();
+    let mut publication = handle
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    publication.ignore_control();
+    let response = app
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/cold/index.m3u8?_HLS_msn=999999&_HLS_part=0",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    publication.close().await.unwrap();
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
+#[tokio::test]
 async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
     let (handle, center_task) = spawn_center();
     let hub = ObservabilityHub::with_defaults();

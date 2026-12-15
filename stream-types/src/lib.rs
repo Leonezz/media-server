@@ -139,14 +139,21 @@ impl From<usize> for ReplayPolicy {
 pub struct LayerId(String);
 impl LayerId {
     pub fn new(id: String) -> Result<Self, InvalidStreamValue> {
-        if id.is_empty()
+        Self::validate(&id)?;
+        Ok(Self(id))
+    }
+
+    /// A layer can be referenced as a relative path component. Both
+    /// literal and percent-encoded dot segments disappear on URL resolution.
+    pub fn validate(id: &str) -> Result<(), InvalidStreamValue> {
+        if matches!(id, "" | "." | "..")
             || id.len() > 256
             || id.contains(char::is_whitespace)
             || id.contains(char::is_control)
         {
             return Err(InvalidStreamValue::Layer);
         }
-        Ok(Self(id))
+        Ok(())
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -246,6 +253,15 @@ impl PlaybackPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layer_names_cannot_be_relative_path_components() {
+        for name in [".", ".."] {
+            assert_eq!(LayerId::new(name.into()), Err(InvalidStreamValue::Layer));
+        }
+        for name in ["a.b", "h/l", "high+low", "%2E", "..."] {
+            assert_eq!(LayerId::new(name.into()).unwrap().as_str(), name);
+        }
+    }
     #[test]
     fn invalid_combinations_do_not_make_it_to_negotiation() {
         let fixed = LayerSelection::Fixed(LayerId::new("HD".into()).unwrap());

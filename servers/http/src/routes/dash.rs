@@ -9,7 +9,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, SecondsFormat};
-use futures::StreamExt;
 
 use dash_formats::{
     mpd::Mpd,
@@ -22,9 +21,7 @@ use dash_formats::{
 use crate::{
     errors::HttpServerResult,
     server::HttpServerContext,
-    sessions::cmaf_packager::{
-        DashSegmentStream, DashWindowSnapshot, errors::CmafPackagerError, obs::CmafPackagerObs,
-    },
+    sessions::cmaf_packager::{DashSegmentStream, DashWindowSnapshot, errors::CmafPackagerError},
 };
 
 use super::manifest::{collect_layers, instance_base};
@@ -56,7 +53,6 @@ pub(crate) async fn serve(
             let body = mpd
                 .try_to_xml()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            CmafPackagerObs::record_egress_bytes(&ctx.observability, "dash", body.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MPD),
@@ -72,11 +68,6 @@ pub(crate) async fn serve(
             };
             let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
             let init = handle.get_init(request.grant()).await?;
-            CmafPackagerObs::record_egress_bytes(
-                &ctx.observability,
-                "dash",
-                init.bytes.len() as u64,
-            );
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),
@@ -92,29 +83,16 @@ pub(crate) async fn serve(
             };
             let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
             match handle.open_dash_segment(msn, request.grant()).await? {
-                DashSegmentStream::Complete(bytes) => {
-                    CmafPackagerObs::record_egress_bytes(
-                        &ctx.observability,
-                        "dash",
-                        bytes.len() as u64,
-                    );
-                    Ok((
-                        [
-                            (header::CONTENT_TYPE, MIME_MP4),
-                            (header::CACHE_CONTROL, "private, no-store"),
-                        ],
-                        bytes,
-                    )
-                        .into_response())
-                }
+                DashSegmentStream::Complete(bytes) => Ok((
+                    [
+                        (header::CONTENT_TYPE, MIME_MP4),
+                        (header::CACHE_CONTROL, "private, no-store"),
+                    ],
+                    bytes,
+                )
+                    .into_response()),
                 DashSegmentStream::Chunked(chunk_stream) => {
-                    let hub = ctx.observability.clone();
-                    let body = Body::from_stream(chunk_stream.map(move |item| {
-                        if let Ok(ref bytes) = item {
-                            CmafPackagerObs::record_egress_bytes(&hub, "dash", bytes.len() as u64);
-                        }
-                        item
-                    }));
+                    let body = Body::from_stream(chunk_stream);
                     Ok((
                         [
                             (header::CONTENT_TYPE, MIME_MP4),

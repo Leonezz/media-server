@@ -96,6 +96,7 @@ impl Boundary {
 
 pub(crate) struct Fragment {
     pub(crate) bytes: Bytes,
+    pub(crate) last_ingested_at: Option<std::time::Instant>,
     pub(crate) video_samples: usize,
     pub(crate) audio_samples: usize,
     pub(crate) start_ns: u64,
@@ -286,6 +287,12 @@ impl FragmentMux {
             stats.bytes_written += bytes.len() as u64;
             fragments.push(Fragment {
                 bytes,
+                last_ingested_at: video
+                    .last()
+                    .into_iter()
+                    .chain(audio.last())
+                    .map(|s| s.ingested_at)
+                    .max(),
                 video_samples: video.len(),
                 audio_samples: audio.len(),
                 start_ns,

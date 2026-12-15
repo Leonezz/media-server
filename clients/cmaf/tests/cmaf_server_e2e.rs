@@ -443,6 +443,85 @@ async fn read_one_http_chunk(sock: &mut tokio::net::TcpStream, buf: &mut Vec<u8>
     }
 }
 
+async fn stop_interrupts_stalled_upload<B: HttpClientBackend>(block_write: bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/cmaf/v1/live/s",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut frames = many_sample_frames(8);
+    if block_write {
+        let sample = Bytes::from(vec![0x55; 3 * 1024 * 1024]);
+        for frame in &mut frames {
+            if let MediaFrame::Video {
+                payload: VideoFrameUnit::H264 { nal_units },
+                ..
+            } = frame
+            {
+                nal_units[0].body = sample.clone();
+            }
+        }
+    }
+    for frame in frames {
+        tx.send(frame).await.unwrap();
+    }
+    // Keep the source open for the blocked-write case, so EOF cannot
+    // start the final response wait before we send Stop.
+    let _open_source = block_write.then_some(tx);
+    let (ctrl, mut controls) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        CmafClient::<B>::default()
+            .push(&url, &mut rx, Some(&mut controls))
+            .await
+    });
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let (_, mut buf) = read_http_head(&mut socket).await;
+    socket
+        .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+        .await
+        .unwrap();
+    if block_write {
+        // Wait until the first large mdat is in flight, then stop reading.
+        socket.read_exact(&mut [0; 16 * 1024]).await.unwrap();
+    } else {
+        while read_one_http_chunk(&mut socket, &mut buf).await.is_some() {}
+    }
+    ctrl.send(ClientControl::Stop).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("Stop should interrupt a stalled upload")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CmafClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_stop_interrupts_write_and_final_response_wait() {
+    for blocked in [true, false] {
+        stop_interrupts_stalled_upload::<NativeHttp1Backend>(blocked).await;
+    }
+}
+
+#[cfg(feature = "hyper-client")]
+#[tokio::test]
+async fn hyper_stop_interrupts_write_and_final_response_wait() {
+    for blocked in [true, false] {
+        stop_interrupts_stalled_upload::<client_utils::http::hyper_backend::HyperHttpBackend>(
+            blocked,
+        )
+        .await;
+    }
+}
+
 async fn run_cmaf_early_2xx_and_completion_suite<B: HttpClientBackend>() {
     use std::sync::Arc;
     use tokio::{io::AsyncWriteExt, sync::Notify};

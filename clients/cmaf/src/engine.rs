@@ -7,12 +7,12 @@ use client_utils::tap::{
 };
 use media_core::MediaFrame;
 use mp4_adapter::{
-    live::{Fmp4EmittedChunk, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine},
+    live::{Fmp4EmittedChunk, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, combine_emitted_chunks},
     mux::Mp4MuxStats,
 };
 use mp4_formats::{fourcc::FourCC, header::BoxHeader};
 use smallvec::SmallVec;
-use tokio_util::bytes::{Bytes, BytesMut};
+use tokio_util::bytes::Bytes;
 use wire_codec::{ByteReader, WireDecode};
 
 use crate::errors::CmafClientResult;
@@ -23,8 +23,10 @@ pub struct CmafIngestMuxEngine {
     sequencer: TapSequencer,
     frames_published: u64,
     first_buffered_at: Option<Instant>,
-    pending_init_frames: Vec<(u64, bool)>,
-    pending_media_frames: VecDeque<(u64, bool)>,
+    // Only the last accepted config of each track is described by moov.
+    pending_init_frames: SmallVec<[(u64, bool); 2]>,
+    pending_video: VecDeque<(u64, bool)>,
+    pending_audio: VecDeque<u64>,
 }
 
 impl CmafIngestMuxEngine {
@@ -34,8 +36,9 @@ impl CmafIngestMuxEngine {
             sequencer: TapSequencer::new(),
             frames_published: 0,
             first_buffered_at: None,
-            pending_init_frames: Vec::new(),
-            pending_media_frames: VecDeque::new(),
+            pending_init_frames: SmallVec::new(),
+            pending_video: VecDeque::new(),
+            pending_audio: VecDeque::new(),
         })
     }
 
@@ -72,11 +75,15 @@ impl CmafIngestMuxEngine {
             }
             if T::ENABLED {
                 let seq = self.sequencer.next_frame_seq();
-                let is_keyframe = frame.is_video_key_frame() || frame.is_sequence_header();
                 if frame.is_sequence_header() {
-                    self.pending_init_frames.push((seq, is_keyframe));
+                    let video = frame.is_video();
+                    self.pending_init_frames.retain(|(_, v)| *v != video);
+                    self.pending_init_frames.push((seq, video));
+                } else if frame.is_video() {
+                    self.pending_video
+                        .push_back((seq, frame.is_video_key_frame()));
                 } else {
-                    self.pending_media_frames.push_back((seq, is_keyframe));
+                    self.pending_audio.push_back(seq);
                 }
             }
         }
@@ -103,7 +110,7 @@ impl CmafIngestMuxEngine {
         for chunk in &chunks {
             self.emit_tx_chunk(chunk, now, tap);
         }
-        Ok(combine_chunks(&chunks))
+        Ok(combine_emitted_chunks(&chunks))
     }
 
     fn emit_tx_chunk<T: WireTap>(&mut self, chunk: &Fmp4EmittedChunk, now: Instant, tap: &mut T) {
@@ -152,51 +159,43 @@ impl CmafIngestMuxEngine {
             pos += total_sz;
         }
 
+        let mut emit = |frame_seq, is_keyframe| {
+            if !units.is_empty() {
+                tap.on_event(
+                    now,
+                    TapEvent::Qos(TapQosEvent::FrameLineage {
+                        frame_seq,
+                        units: units.clone(),
+                        missing_fragments: 0,
+                        is_keyframe,
+                    }),
+                );
+            }
+        };
         if chunk.is_init {
-            for (frame_seq, is_keyframe) in self.pending_init_frames.drain(..) {
-                if !units.is_empty() {
-                    tap.on_event(
-                        now,
-                        TapEvent::Qos(TapQosEvent::FrameLineage {
-                            frame_seq,
-                            units: units.clone(),
-                            missing_fragments: 0,
-                            is_keyframe,
-                        }),
-                    );
-                }
+            for (seq, _) in self.pending_init_frames.drain(..) {
+                emit(seq, true);
             }
-        } else {
-            let count =
-                (chunk.video_samples + chunk.audio_samples).min(self.pending_media_frames.len());
-            for (frame_seq, is_keyframe) in self.pending_media_frames.drain(..count) {
-                if !units.is_empty() {
-                    tap.on_event(
-                        now,
-                        TapEvent::Qos(TapQosEvent::FrameLineage {
-                            frame_seq,
-                            units: units.clone(),
-                            missing_fragments: 0,
-                            is_keyframe,
-                        }),
-                    );
-                }
-            }
+            return;
         }
-    }
-}
 
-fn combine_chunks(chunks: &[Fmp4EmittedChunk]) -> Option<Bytes> {
-    match chunks {
-        [] => None,
-        [single] => Some(single.bytes.clone()),
-        many => {
-            let total: usize = many.iter().map(|c| c.bytes.len()).sum();
-            let mut buf = BytesMut::with_capacity(total);
-            for chunk in many {
-                buf.extend_from_slice(&chunk.bytes);
+        // Audio may arrive ahead of the video boundary. Only consume the
+        // actual quota of each track, merging in input order for the tap.
+        let mut audio = self
+            .pending_audio
+            .drain(..chunk.audio_samples.min(self.pending_audio.len()))
+            .peekable();
+        for (seq, keyframe) in self
+            .pending_video
+            .drain(..chunk.video_samples.min(self.pending_video.len()))
+        {
+            while let Some(earlier) = audio.next_if(|&a| a < seq) {
+                emit(earlier, false);
             }
-            Some(buf.freeze())
+            emit(seq, keyframe);
+        }
+        for seq in audio {
+            emit(seq, false);
         }
     }
 }
@@ -265,6 +264,104 @@ mod tests {
                 nal_units: vec![nal],
             },
         }
+    }
+
+    #[test]
+    fn only_the_last_configuration_of_each_track_is_attached_to_init() {
+        use codec_common::video::Vp8VideoConfig;
+        let mut mux = CmafIngestMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_audio: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let now = Instant::now();
+        let mut tap = CollectTap::default();
+        for i in 0..4096 {
+            let config = MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                layer_id: None,
+                config: Box::new(VideoConfig::Vp8(Vp8VideoConfig {
+                    width: Some(320 + 2 * (i % 2)),
+                    height: Some(180),
+                    ..Default::default()
+                })),
+            };
+            mux.push_frame(&config, now, &mut tap).unwrap();
+        }
+        assert_eq!(mux.pending_init_frames.len(), 1);
+        mux.push_frame(
+            &MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                layer_id: None,
+                config: Box::new(VideoConfig::from(build_avcc())),
+            },
+            now,
+            &mut tap,
+        )
+        .unwrap();
+        mux.push_frame(&video_frame(true, 0, None), now, &mut tap)
+            .unwrap();
+        mux.flush(now, &mut tap).unwrap();
+        let seqs: Vec<_> = tap
+            .0
+            .iter()
+            .filter_map(|e| match e {
+                TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, .. }) => Some(*frame_seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, vec![4096, 4097]);
+    }
+
+    #[test]
+    fn an_early_audio_sample_is_attributed_to_the_chunk_that_contains_it() {
+        use codec_common::audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
+            SampleRate,
+        };
+        let mut mux = CmafIngestMuxEngine::new(Fmp4StreamMuxConfig::default()).unwrap();
+        let now = Instant::now();
+        let mut tap = CollectTap::default();
+        let audio = AudioConfig::Opus(OpusConfig::default());
+        for frame in [
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                layer_id: None,
+                config: Box::new(VideoConfig::from(build_avcc())),
+            },
+            MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: audio.audio_format().unwrap(),
+                config: Box::new(audio),
+            },
+            MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    50_000_000,
+                ),
+                payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+            },
+            video_frame(true, 0, None),
+            video_frame(false, 40_000_000, None),
+        ] {
+            mux.push_frame(&frame, now, &mut tap).unwrap();
+        }
+        let lineages = |tap: &CollectTap| {
+            tap.0
+                .iter()
+                .filter_map(|e| match e {
+                    TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, .. }) => Some(*frame_seq),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lineages(&tap), vec![0, 1, 3]);
+        mux.flush(now, &mut tap).unwrap();
+        assert_eq!(lineages(&tap), vec![0, 1, 3, 2, 4]);
     }
 
     #[test]
@@ -469,7 +566,7 @@ mod tests {
         }
         assert_eq!(mux.frames_published(), 0);
         assert!(mux.pending_init_frames.is_empty());
-        assert!(mux.pending_media_frames.is_empty());
+        assert!(mux.pending_video.is_empty() && mux.pending_audio.is_empty());
 
         // Accepted VideoConfig (layer "h")
         let vcfg = MediaFrame::VideoConfig {
@@ -489,7 +586,7 @@ mod tests {
         assert!(mux.flush(now, &mut tap).unwrap().is_some());
         assert_eq!(mux.frames_published(), 1);
         assert!(mux.pending_init_frames.is_empty());
-        assert!(mux.pending_media_frames.is_empty());
+        assert!(mux.pending_video.is_empty() && mux.pending_audio.is_empty());
 
         // Periodic Metadata, duplicate VideoConfig, and unselected simulcast layer "l" frames:
         for _ in 0..50 {
@@ -508,7 +605,7 @@ mod tests {
         }
         assert_eq!(mux.frames_published(), 1);
         assert!(mux.pending_init_frames.is_empty());
-        assert!(mux.pending_media_frames.is_empty());
+        assert!(mux.pending_video.is_empty() && mux.pending_audio.is_empty());
 
         // Next valid frame on layer "h" gets frame_seq == 2 (after seq 0 VideoConfig & seq 1 IDR).
         assert!(
