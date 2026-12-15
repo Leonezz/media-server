@@ -7,8 +7,10 @@ use std::{
 };
 
 use client_utils::{
-    dial::{ConnectedStream, DialStage, Dialer, PendingWrite, TransportStream, write_step},
-    errors::ClientUtilsError,
+    dial::{
+        ConnectedStream, Dialer, PendingWrite, TransportStream, wait_deadline, wait_protocol_timer,
+        write_step,
+    },
     sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame},
     tap::WireTap,
 };
@@ -18,7 +20,7 @@ use rtp_session::clock::ClockAnchor;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
-    time::{sleep_until, timeout},
+    time::timeout,
 };
 
 use super::{
@@ -98,7 +100,7 @@ struct Session {
     fell_back: bool,
     pending: Option<SequencedMediaFrame>,
     play_started: Option<Instant>,
-    setup_deadline: Option<Instant>,
+    setup_deadline: Instant,
 }
 
 impl<T: WireTap> RtspClient<T> {
@@ -164,11 +166,11 @@ impl Session {
         tracks: Option<&RtspPublishTracks>,
         tap: &mut T,
     ) -> RtspClientResult<Self> {
-        let setup_deadline = Instant::now().checked_add(config.connect_timeout);
         let ConnectedStream {
             stream: tcp,
             local_addr,
             peer_addr,
+            setup_deadline,
         } = Dialer::new(config.connect_timeout, target.is_tls.then_some(&config.tls))
             .connect(&target.host, target.port, tap)
             .await?;
@@ -284,6 +286,7 @@ impl Session {
                 datagram.start();
             }
             let deadline = self.engine.poll_timeout();
+            let setup = (publishing && !self.engine.is_recording()).then_some(self.setup_deadline);
             let fallback = self.fallback_deadline(config);
             let can_publish = self.engine.is_recording()
                 && !flush.is_pending()
@@ -292,9 +295,6 @@ impl Session {
                 && !self.engine.has_pending_udp();
             tokio::select! {
                 _ = config.session.cancellation.cancelled() => break Exit::Complete,
-                _ = wait_deadline(self.setup_deadline), if publishing && !self.engine.is_recording() => {
-                    return Err(ClientUtilsError::DialTimeout(DialStage::Protocol).into());
-                }
                 _ = datagram.stalled(write_timeout), if datagram.is_pending() => {
                     return Err(RtspClientError::WriteStallTimeout(write_timeout));
                 }
@@ -322,7 +322,8 @@ impl Session {
                     _ => continue,
                 },
                 _ = wait_deadline(fallback) => break Exit::RetryOverTcp,
-                _ = wait_deadline(deadline) => {
+                timer = wait_protocol_timer(deadline, setup) => {
+                    timer?;
                     if let Some(kind) = self.engine.handle_timeout(Instant::now(), random_rtcp_jitter(), tap)? {
                         return Err(timeout_to_err(kind, &config.engine));
                     }
@@ -450,13 +451,6 @@ fn timeout_to_err(kind: RtspClientTimeout, cfg: &RtspClientEngineConfig) -> Rtsp
 
 fn random_rtcp_jitter() -> f64 {
     rand::rng().random_range(0.5f64..1.5f64)
-}
-
-async fn wait_deadline(deadline: Option<Instant>) {
-    match deadline {
-        Some(d) => sleep_until(d.into()).await,
-        None => std::future::pending().await,
-    }
 }
 
 async fn recv_control(

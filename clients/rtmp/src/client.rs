@@ -6,8 +6,10 @@ use std::{
 };
 
 use client_utils::{
-    dial::{ConnectedStream, DialStage, Dialer, PendingWrite, TransportStream, write_step},
-    errors::ClientUtilsError,
+    dial::{
+        ConnectedStream, Dialer, PendingWrite, TransportStream, wait_deadline, wait_protocol_timer,
+        write_step,
+    },
     sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink},
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
@@ -17,7 +19,6 @@ use rand::RngCore;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
-    time::sleep_until,
 };
 
 use crate::{
@@ -133,6 +134,7 @@ impl<T: WireTap> RtmpClient<T> {
             stream,
             local_addr,
             peer_addr,
+            ..
         } = session
             .setup(
                 &mut control_rx,
@@ -310,13 +312,12 @@ impl<T: WireTap> RtmpClient<T> {
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtmpClientResult<RtmpSessionReport> {
         let session = &self.config.session;
-        let setup = tokio::time::sleep(self.config.connect_timeout);
-        tokio::pin!(setup);
         let write_timeout = self.config.engine.write_timeout;
         let ConnectedStream {
             stream,
             local_addr,
             peer_addr,
+            setup_deadline,
         } = session
             .setup(
                 &mut control_rx,
@@ -356,11 +357,9 @@ impl<T: WireTap> RtmpClient<T> {
 
         loop {
             let deadline = engine.poll_timeout();
+            let setup = (!engine.is_publishing()).then_some(setup_deadline);
             let can_publish_frames = engine.is_publishing() && engine.out_buf().len() < 512 * 1024;
             tokio::select! {
-                _ = &mut setup, if !engine.is_publishing() => {
-                    return Err(ClientUtilsError::DialTimeout(DialStage::Protocol).into());
-                }
                 _ = flush.stalled(write_timeout), if flush.is_pending() && !engine.has_pending_outbound() => {
                     return Err(RtmpClientError::WriteStallTimeout(write_timeout));
                 }
@@ -384,7 +383,8 @@ impl<T: WireTap> RtmpClient<T> {
                         flush.start();
                     }
                 }
-                _ = wait_deadline(deadline) => {
+                timer = wait_protocol_timer(deadline, setup) => {
+                    timer?;
                     if let Some(kind) = engine.handle_timeout(Instant::now()) {
                         return Err(match kind {
                             RtmpClientTimeout::ReadIdle => {
@@ -431,7 +431,7 @@ impl<T: WireTap> RtmpClient<T> {
                     match maybe_frame {
                         Some(frame) => {
                             engine.push_media_frame(Instant::now(), &frame, &mut self.tap)?;
-                                }
+                        }
                         None => {
                             // Upstream media source finished cleanly -> send FCUnpublish + deleteStream
                             engine.initiate_close(Instant::now(), &mut self.tap)?;
@@ -512,13 +512,6 @@ fn current_epoch_ms() -> u32 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u32
-}
-
-async fn wait_deadline(deadline: Option<Instant>) {
-    match deadline {
-        Some(d) => sleep_until(d.into()).await,
-        None => std::future::pending().await,
-    }
 }
 
 async fn recv_control(

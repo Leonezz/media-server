@@ -543,6 +543,10 @@ fn write_short_avc_movie(in_mp4: &Path) {
 async fn short_input_eof_does_not_replace_protocol_setup_with_write_idle_timeout() {
     use std::time::Duration;
 
+    use client_utils::{dial::DialStage, errors::ClientUtilsError};
+    use rtmp_client::errors::RtmpClientError;
+    use rtsp_client::errors::RtspClientError;
+
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("short.mp4");
     write_short_avc_movie(&input);
@@ -579,17 +583,20 @@ async fn short_input_eof_does_not_replace_protocol_setup_with_write_idle_timeout
             .expect("setup must still time out")
             .unwrap()
             .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ClientError::Rtmp(_) | ClientError::Rtsp(_) | ClientError::WebRtc(_)
+        match (scheme, &err) {
+            ("rtmp", ClientError::Rtmp(RtmpClientError::ClientUtils(cause)))
+            | ("rtsp", ClientError::Rtsp(RtspClientError::ClientUtils(cause))) => {
+                assert!(matches!(
+                    cause,
+                    ClientUtilsError::DialTimeout(DialStage::Protocol)
+                ));
+            }
+            ("http", ClientError::WebRtc(_)) => assert!(
+                err.to_string().contains("timeout") || err.to_string().contains("timed out"),
+                "{err}"
             ),
-            "{scheme}: {err}"
-        );
-        assert!(
-            err.to_string().contains("timeout") || err.to_string().contains("timed out"),
-            "{scheme}: {err}"
-        );
+            _ => panic!("wrong setup error for {scheme}: {err}"),
+        }
     }
 }
 

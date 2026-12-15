@@ -72,7 +72,7 @@ pub fn spawn_protocol_push_sink(
                     tls: build_tls_config(&cfg.global)?,
                     ..Default::default()
                 };
-                client_cfg.engine.read_timeout=cfg.global.connect_timeout;
+                client_cfg.engine.read_timeout = cfg.global.connect_timeout;
                 client_cfg.engine.write_timeout = cfg.global.idle_timeout;
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
                 let _stopper =
@@ -103,7 +103,7 @@ pub fn spawn_protocol_push_sink(
                 };
                 client_cfg.engine.transport = map_rtsp_transport(cfg.rtsp_transport);
                 client_cfg.engine.auth = build_client_auth(&cfg.global)?;
-                client_cfg.engine.read_timeout=cfg.global.connect_timeout;
+                client_cfg.engine.read_timeout = cfg.global.connect_timeout;
                 client_cfg.engine.write_timeout = cfg.global.idle_timeout;
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
                 let _stopper =
@@ -135,7 +135,7 @@ pub fn spawn_protocol_push_sink(
                     ice_servers,
                     transport_policy: map_ice_policy(cfg.ice_policy),
                     ice_timeout: cfg.global.connect_timeout,
-                    write_timeout:cfg.global.idle_timeout,
+                    write_timeout: cfg.global.idle_timeout,
                     ..Default::default()
                 };
                 let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
@@ -240,7 +240,7 @@ pub fn spawn_protocol_push_sink(
                 })
             }
             ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
-                let discovered=tokio::select!{
+                let discovered = tokio::select! {
                     _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
                     result = tokio::time::timeout(cfg.global.connect_timeout, discover_moq_hashes(&cfg.global)) =>
                         result.map_err(|_| ClientError::Timeout("discovering MoQ certificate"))??,
