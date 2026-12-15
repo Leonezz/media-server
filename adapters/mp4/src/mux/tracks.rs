@@ -51,21 +51,16 @@ pub(crate) enum Input {
 pub(crate) struct PendingSample {
     pub(crate) track: Track,
     pub(crate) sample: BufferedSample,
-    pub(crate) gap: bool,
+}
+
+pub(super) struct AudioTail {
+    end_ns: u64,
+    step_ns: u64,
 }
 
 impl FragmentMux {
     pub(crate) fn audio_end_ns(&self) -> Option<u64> {
-        let cfg = self.audio_cfg.as_ref()?;
-        let sample = self.audio.samples.last()?;
-        let ticks = sample
-            .intrinsic_duration_ticks
-            .unwrap_or(cfg.default_sample_ticks);
-        Some(
-            sample
-                .dts_ns
-                .saturating_add(rescale_ticks_to_ns(u64::from(ticks), cfg.timescale)),
-        )
+        self.audio_tail.as_ref().map(|tail| tail.end_ns)
     }
 
     pub(crate) fn ready(&self) -> bool {
@@ -158,10 +153,10 @@ impl FragmentMux {
                         dts_ns,
                         pts_ns: frame_info.timestamp.pts(),
                         is_sync: frame_info.frame_type == FrameType::KeyFrame,
+                        gap_before: gap,
                         intrinsic_duration_ticks: None,
                         payload: encode_video_sample_payload(payload)?,
                     },
-                    gap,
                 }))
             }
             MediaFrame::Audio {
@@ -174,26 +169,20 @@ impl FragmentMux {
                 let dts_ns = frame_info.timestamp_nano;
                 let ticks = cfg.sample_ticks(frame_info, payload);
                 let step_ns = rescale_ticks_to_ns(u64::from(ticks), cfg.timescale);
-                let gap = self.audio.samples.last().is_some_and(|last| {
-                    let previous = rescale_ticks_to_ns(
-                        u64::from(
-                            last.intrinsic_duration_ticks
-                                .unwrap_or(cfg.default_sample_ticks),
-                        ),
-                        cfg.timescale,
-                    );
-                    dts_ns.saturating_sub(last.dts_ns) >= previous * 2
-                });
+                let gap = self
+                    .audio_tail
+                    .as_ref()
+                    .is_some_and(|tail| dts_ns.saturating_sub(tail.end_ns) >= tail.step_ns);
                 Ok(Input::Sample(PendingSample {
                     track: Track::Audio { step_ns },
                     sample: BufferedSample {
                         dts_ns,
                         pts_ns: dts_ns,
                         is_sync: true,
+                        gap_before: gap,
                         intrinsic_duration_ticks: Some(ticks),
                         payload: payload.clone(),
                     },
-                    gap,
                 }))
             }
             _ => Ok(Input::Ignored),
@@ -211,11 +200,18 @@ impl FragmentMux {
 
     pub(crate) fn push(&mut self, pending: PendingSample) {
         self.pending_bytes += pending.sample.payload.len();
-        if let Track::Video(cadence) = pending.track {
-            self.video_cadence = cadence;
-            self.video.samples.push(pending.sample);
-        } else {
-            self.audio.samples.push(pending.sample);
+        match pending.track {
+            Track::Video(cadence) => {
+                self.video_cadence = cadence;
+                self.video.samples.push(pending.sample);
+            }
+            Track::Audio { step_ns } => {
+                self.audio_tail = Some(AudioTail {
+                    end_ns: pending.sample.dts_ns.saturating_add(step_ns),
+                    step_ns,
+                });
+                self.audio.samples.push(pending.sample);
+            }
         }
     }
 }

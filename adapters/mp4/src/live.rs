@@ -188,7 +188,7 @@ impl Fmp4StreamMuxEngine {
                 audio_samples: 0,
             });
         }
-        if let Some(fragment) = self.mux.flush(boundary)? {
+        for fragment in self.mux.flush(boundary)? {
             chunks.push(Fmp4EmittedChunk {
                 is_init: false,
                 bytes: fragment.bytes,

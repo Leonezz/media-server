@@ -407,6 +407,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     dts_ns: frame_info.timestamp.dts(),
                     pts_ns: frame_info.timestamp.pts(),
                     is_sync: frame_info.frame_type == FrameType::KeyFrame,
+                    gap_before: false,
                     intrinsic_duration_ticks: None,
                     payload: encode_video_sample_payload(payload)?,
                 };

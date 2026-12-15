@@ -41,6 +41,7 @@ pub(crate) struct FragmentMux {
     pub(crate) video: TrackBuffer,
     pub(crate) audio: TrackBuffer,
     pub(crate) video_cadence: Cadence,
+    pub(super) audio_tail: Option<super::tracks::AudioTail>,
     pub(crate) pending_bytes: usize,
     pub(crate) base_ns: Option<u64>,
     pub(crate) stats: Mp4MuxStats,
@@ -55,7 +56,7 @@ pub(crate) struct Boundary {
 
 impl Boundary {
     pub(crate) fn before(pending: &PendingSample) -> Self {
-        let next = (!pending.gap).then_some(pending.sample.dts_ns);
+        let next = (!pending.sample.gap_before).then_some(pending.sample.dts_ns);
         match pending.track {
             Track::Video(_) => Self {
                 next_video: next,
@@ -104,6 +105,7 @@ impl FragmentMux {
             video: TrackBuffer::default(),
             audio: TrackBuffer::default(),
             video_cadence: Cadence::default(),
+            audio_tail: None,
             pending_bytes: 0,
             base_ns: None,
             stats: Mp4MuxStats::default(),
@@ -143,7 +145,7 @@ impl FragmentMux {
         if self.pending_samples() == 0 {
             return false;
         }
-        if next.gap
+        if sample.gap_before
             || self.pending_bytes.saturating_add(sample.payload.len()) > max_bytes
             || (max_duration_ns > 0 && self.span_ns(sample.dts_ns) >= max_duration_ns)
         {
@@ -179,9 +181,9 @@ impl FragmentMux {
         Ok(bytes)
     }
 
-    pub(crate) fn flush(&mut self, boundary: Boundary) -> Mp4AdapterResult<Option<Fragment>> {
+    pub(crate) fn flush(&mut self, boundary: Boundary) -> Mp4AdapterResult<Vec<Fragment>> {
         let Some(first_ns) = self.first_ns() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let base = self.base_ns.unwrap_or(first_ns);
         let video_samples = self.video.samples.len();
@@ -190,82 +192,100 @@ impl FragmentMux {
             .map_or(self.audio.samples.len(), |cut| {
                 self.audio.samples.partition_point(|s| s.dts_ns < cut)
             });
-        if video_samples + audio_samples == 0 {
-            return Ok(None);
-        }
+        let next_audio = match self.audio.samples.get(audio_samples) {
+            Some(next) => (!next.gap_before).then_some(next.dts_ns),
+            None => boundary.next_audio,
+        };
 
-        let mut payload = BytesMut::new();
-        let mut prepared = Vec::with_capacity(2);
-        let mut start_ns = u64::MAX;
-        let mut end_ns = 0;
+        // A track can have a hole while waiting for its peer's configuration
+        // or next DTS. Each continuous run needs its own tfdt. Prepare every
+        // moof before advancing either track or consuming any payload.
+        let mut videos = self.video.samples.chunk_by(|_, s| !s.gap_before).peekable();
+        let mut audios = self.audio.samples[..audio_samples]
+            .chunk_by(|_, s| !s.gap_before)
+            .peekable();
         let mut video_cursor = self.video.next_dts_ticks;
         let mut audio_cursor = self.audio.next_dts_ticks;
-        if video_samples > 0 {
-            let video = prepare_track_fragment(
-                TrackSpec {
-                    track_id: self.video_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
-                    timescale: VIDEO_TIMESCALE,
-                    default_step_ticks: self.video_cadence.step_ticks(VIDEO_TIMESCALE),
-                },
-                base,
-                boundary.next_video,
-                &self.video.samples,
-                video_cursor,
-                &mut payload,
-            )?;
-            video_cursor = video.next_dts_ticks;
-            start_ns = video.start_ns;
-            end_ns = video.end_ns;
-            prepared.push(video.prepared);
+        let mut fragments = Vec::new();
+        let mut payload_bytes = 0;
+        let mut stats = self.stats;
+        loop {
+            let video = videos.next().unwrap_or_default();
+            let audio = audios.next().unwrap_or_default();
+            if video.is_empty() && audio.is_empty() {
+                break;
+            }
+            let mut payload = BytesMut::new();
+            let mut prepared = Vec::with_capacity(2);
+            let mut start_ns = u64::MAX;
+            let mut end_ns = 0;
+            if !video.is_empty() {
+                let track = prepare_track_fragment(
+                    TrackSpec {
+                        track_id: self.video_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
+                        timescale: VIDEO_TIMESCALE,
+                        default_step_ticks: self.video_cadence.step_ticks(VIDEO_TIMESCALE),
+                    },
+                    base,
+                    boundary.next_video.filter(|_| videos.peek().is_none()),
+                    video,
+                    video_cursor,
+                    &mut payload,
+                )?;
+                video_cursor = track.next_dts_ticks;
+                start_ns = track.start_ns;
+                end_ns = track.end_ns;
+                prepared.push(track.prepared);
+            }
+            if !audio.is_empty() {
+                let cfg = self
+                    .audio_cfg
+                    .as_ref()
+                    .ok_or(Mp4AdapterError::NoSupportedTracks)?;
+                let track = prepare_track_fragment(
+                    TrackSpec {
+                        track_id: self.audio_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
+                        timescale: cfg.timescale,
+                        default_step_ticks: cfg.default_sample_ticks,
+                    },
+                    base,
+                    next_audio.filter(|_| audios.peek().is_none()),
+                    audio,
+                    audio_cursor,
+                    &mut payload,
+                )?;
+                audio_cursor = track.next_dts_ticks;
+                start_ns = start_ns.min(track.start_ns);
+                end_ns = end_ns.max(track.end_ns);
+                prepared.push(track.prepared);
+            }
+            let sequence = u32::try_from(stats.fragments_written + 1).map_err(|_| {
+                Mp4AdapterError::InvalidFragment("fragment sequence exhausted".into())
+            })?;
+            let bytes = encode_fmp4_fragment(sequence, prepared, &payload)?;
+            payload_bytes += payload.len();
+            stats.fragments_written += 1;
+            stats.bytes_written += bytes.len() as u64;
+            fragments.push(Fragment {
+                bytes,
+                video_samples: video.len(),
+                audio_samples: audio.len(),
+                start_ns,
+                end_ns,
+            });
         }
-        if audio_samples > 0 {
-            let cfg = self
-                .audio_cfg
-                .as_ref()
-                .ok_or(Mp4AdapterError::NoSupportedTracks)?;
-            let next = self
-                .audio
-                .samples
-                .get(audio_samples)
-                .map(|s| s.dts_ns)
-                .or(boundary.next_audio);
-            let audio = prepare_track_fragment(
-                TrackSpec {
-                    track_id: self.audio_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
-                    timescale: cfg.timescale,
-                    default_step_ticks: cfg.default_sample_ticks,
-                },
-                base,
-                next,
-                &self.audio.samples[..audio_samples],
-                audio_cursor,
-                &mut payload,
-            )?;
-            audio_cursor = audio.next_dts_ticks;
-            start_ns = start_ns.min(audio.start_ns);
-            end_ns = end_ns.max(audio.end_ns);
-            prepared.push(audio.prepared);
+        if !fragments.is_empty() {
+            self.base_ns = Some(base);
+            self.video.next_dts_ticks = video_cursor;
+            self.audio.next_dts_ticks = audio_cursor;
+            self.video.samples.clear();
+            self.audio.samples.drain(..audio_samples);
+            self.pending_bytes -= payload_bytes;
+            stats.video_frames += video_samples as u64;
+            stats.audio_frames += audio_samples as u64;
+            self.stats = stats;
         }
-        let sequence = u32::try_from(self.stats.fragments_written + 1)
-            .map_err(|_| Mp4AdapterError::InvalidFragment("fragment sequence exhausted".into()))?;
-        let bytes = encode_fmp4_fragment(sequence, prepared, &payload)?;
-        self.base_ns = Some(base);
-        self.video.next_dts_ticks = video_cursor;
-        self.audio.next_dts_ticks = audio_cursor;
-        self.video.samples.clear();
-        self.audio.samples.drain(..audio_samples);
-        self.pending_bytes -= payload.len();
-        self.stats.bytes_written += bytes.len() as u64;
-        self.stats.fragments_written += 1;
-        self.stats.video_frames += video_samples as u64;
-        self.stats.audio_frames += audio_samples as u64;
-        Ok(Some(Fragment {
-            bytes,
-            video_samples,
-            audio_samples,
-            start_ns,
-            end_ns,
-        }))
+        Ok(fragments)
     }
 }
 

@@ -34,12 +34,13 @@ impl CmafSegmenter {
             .saturating_add(sample.payload.len())
             > cfg.max_segment_bytes;
         let overrun = cfg.max_segment_duration_ns > 0 && elapsed > cfg.max_segment_duration_ns;
-        let gap = (next.gap || overrun) && !self.peer_covers(next);
+        // A soft boundary on one track must not freeze track membership.
+        if !mux.ready() && !ceiling && !full {
+            return Cut::Keep;
+        }
+        let gap = (sample.gap_before || overrun) && !self.peer_covers(next);
         if gap || ceiling || full {
             return Cut::Segment { gap };
-        }
-        if !mux.ready() {
-            return Cut::Keep;
         }
         let part_due = mux.span_ns(dts) >= cfg.part_target_duration_ns;
         match next.track {
@@ -54,7 +55,7 @@ impl CmafSegmenter {
                     && (resume || recovery || (has_video && elapsed >= cfg.min_segment_duration_ns))
                 {
                     Cut::Segment { gap: false }
-                } else if !mux.video.samples.is_empty() && (part_due || next.gap) {
+                } else if !mux.video.samples.is_empty() && (part_due || sample.gap_before) {
                     Cut::Part
                 } else {
                     Cut::Keep
@@ -73,7 +74,9 @@ impl CmafSegmenter {
                             >= cfg.part_target_duration_ns.max(mux.video_cadence.step_ns())
                     },
                 );
-                if (silent && part_due) || next.gap {
+                // A local audio gap starts a new audio run. Let the next
+                // video DTS bound the pending video tail while it is active.
+                if silent && (part_due || sample.gap_before) {
                     Cut::Part
                 } else {
                     Cut::Keep

@@ -1,7 +1,7 @@
 //! Shared Sans-I/O CMAF (ISO/IEC 23000-19) segmenter & low-latency part builder.
 //!
 //! Produces an immutable initialization segment (`ftyp` + `moov`/`mvex`), sub-second chunked
-//! [`CmafPart`]s (`[styp][moof][mdat]` + raw `[moof][mdat]`), and complete GOP-aligned
+//! [`CmafPart`]s (`[styp]` plus one or more `[moof][mdat]` pairs), and complete GOP-aligned
 //! [`CmafSegment`]s (`[styp]` + concatenated `[moof][mdat]` parts) usable simultaneously by
 //! HLS/LL-HLS and MPEG-DASH/LL-DASH packagers without duplicate muxing.
 
@@ -91,9 +91,9 @@ pub struct CmafPart {
     pub part_index: u32,
     pub duration_ns: u64,
     pub independent: bool,
-    /// `[moof][mdat]` without leading `styp` (used directly inside full `CmafSegment` or LL-DASH CTE).
+    /// `[moof][mdat]` pairs without leading `styp` (used inside a segment or LL-DASH CTE).
     pub raw_moof_mdat: Bytes,
-    /// Standalone `[styp][moof][mdat]` byte sequence for independent LL-HLS part fetches.
+    /// Standalone part with a leading `styp` for LL-HLS part fetches.
     pub bytes: Bytes,
 }
 
@@ -203,8 +203,22 @@ impl CmafSegmenter {
         self.ensure_init(events)?;
         let independent = self.mux.video_cfg.is_none()
             || self.mux.video.samples.first().is_some_and(|s| s.is_sync);
-        let Some(fragment) = self.mux.flush(boundary)? else {
+        let mut fragments = self.mux.flush(boundary)?;
+        let Some(first) = fragments.first() else {
             return Ok(());
+        };
+        let first_ns = first.start_ns;
+        let end_ns = fragments.iter().map(|f| f.end_ns).max().expect("nonempty");
+        // A local gap can require an extra tfdt without advancing the
+        // presentation clock twice. Publish the runs together as one part.
+        let raw = if fragments.len() == 1 {
+            fragments.pop().unwrap().bytes
+        } else {
+            let mut out = BytesMut::with_capacity(fragments.iter().map(|f| f.bytes.len()).sum());
+            for fragment in fragments {
+                out.extend_from_slice(&fragment.bytes);
+            }
+            out.freeze()
         };
         let segment = &mut self.segment;
         let part_index = segment.parts.len() as u32;
@@ -212,24 +226,24 @@ impl CmafSegmenter {
             // Track clocks have different resolutions. Only a break selected by
             // the planner can start a new timeline, never a rounding difference.
             segment.start_ns = if segment.discontinuity {
-                fragment.start_ns
+                first_ns
             } else {
-                self.previous_end_ns.unwrap_or(fragment.start_ns)
+                self.previous_end_ns.unwrap_or(first_ns)
             };
             segment.end_ns = segment.start_ns;
         }
         let start_ns = segment.end_ns;
-        segment.end_ns = segment.end_ns.max(fragment.end_ns);
+        segment.end_ns = segment.end_ns.max(end_ns);
         let duration_ns = segment.end_ns - start_ns;
-        let bytes = merge_init_and_segment(&self.styp, &fragment.bytes);
+        let bytes = merge_init_and_segment(&self.styp, &raw);
         segment.parts.push(CmafPartMeta {
             part_index,
             duration_ns,
             independent,
             size_bytes: bytes.len(),
         });
-        segment.bytes += fragment.bytes.len();
-        segment.chunks.push(fragment.bytes.clone());
+        segment.bytes += raw.len();
+        segment.chunks.push(raw.clone());
         events.push(CmafEvent::Part(CmafPart {
             msn: self.msn,
             part_index,
@@ -237,7 +251,7 @@ impl CmafSegmenter {
             discontinuity: part_index == 0 && segment.discontinuity,
             duration_ns,
             independent,
-            raw_moof_mdat: fragment.bytes,
+            raw_moof_mdat: raw,
             bytes,
         }));
         Ok(())
@@ -277,8 +291,8 @@ impl CmafSegmenter {
                 let cut = self.plan(&next);
                 // A modest VFR delay may cross the hard ceiling even when the
                 // cadence alone would accept it as continuous lookahead.
-                if cut == (Cut::Segment { gap: true }) && !next.gap {
-                    next.gap = true;
+                if cut == (Cut::Segment { gap: true }) && !next.sample.gap_before {
+                    next.sample.gap_before = true;
                     if let Track::Video(cadence) = &mut next.track {
                         *cadence = self.mux.video_cadence;
                         cadence.last_ns = Some(next.sample.dts_ns);

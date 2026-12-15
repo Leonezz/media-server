@@ -56,10 +56,12 @@ pub struct CmafWindow {
     window_segments: usize,
     part_window_segments: u64,
     latched_hls_target_duration: OnceLock<u64>,
+    dash_anchor: OnceLock<i64>,
+    evicted_end_ms: u64,
     discontinuity_sequence: u64,
     max_observed_part_ns: u64,
     pub(super) styp_bytes: Bytes,
-    availability_start_unix_ms: i64,
+    estimated_start_unix_ms: i64,
     pub(super) init: Option<CmafInitSegment>,
     segments: VecDeque<CmafSegment>,
     part_cache: BTreeMap<(u64, u32), CmafPart>,
@@ -72,6 +74,14 @@ const fn ns_to_ms_round(ns: u64) -> u64 {
     ns.saturating_add(500_000) / 1_000_000
 }
 
+/// Project absolute endpoints onto the MPD timescale. When a sub-millisecond
+/// segment needs a whole tick, carry its end forward even after eviction.
+fn dash_interval(start_ns: u64, end_ns: u64, floor_ms: u64, min_ms: u64) -> (u64, u64) {
+    let start = ns_to_ms_round(start_ns).max(floor_ms);
+    let end = ns_to_ms_round(end_ns).max(start.saturating_add(min_ms));
+    (start, end)
+}
+
 impl CmafWindow {
     pub fn new(window_segments: usize) -> Self {
         debug_assert!((2..=128).contains(&window_segments));
@@ -79,10 +89,12 @@ impl CmafWindow {
             window_segments,
             part_window_segments: 3,
             latched_hls_target_duration: OnceLock::new(),
+            dash_anchor: OnceLock::new(),
+            evicted_end_ms: 0,
             discontinuity_sequence: 0,
             max_observed_part_ns: 0,
             styp_bytes: encode_styp_box().unwrap_or_default(),
-            availability_start_unix_ms: now_unix_ms(),
+            estimated_start_unix_ms: now_unix_ms(),
             init: None,
             segments: VecDeque::new(),
             part_cache: BTreeMap::new(),
@@ -93,7 +105,7 @@ impl CmafWindow {
 
     pub fn set_init(&mut self, init: CmafInitSegment) {
         if self.segments.is_empty() && self.active_part_count() == 0 {
-            self.availability_start_unix_ms = now_unix_ms();
+            self.estimated_start_unix_ms = now_unix_ms();
         }
         self.init = Some(init);
         self.cursor.init_ready = true;
@@ -114,9 +126,12 @@ impl CmafWindow {
     }
 
     fn observe_end(&mut self, end_ns: u64) {
+        if self.dash_anchor.get().is_some() {
+            return;
+        }
         let elapsed_ms = i64::try_from(ns_to_ms_round(end_ns)).unwrap_or(i64::MAX);
-        self.availability_start_unix_ms = self
-            .availability_start_unix_ms
+        self.estimated_start_unix_ms = self
+            .estimated_start_unix_ms
             .min(now_unix_ms().saturating_sub(elapsed_ms));
     }
 
@@ -137,9 +152,15 @@ impl CmafWindow {
         self.observe_end(seg.start_ns.saturating_add(seg.duration_ns));
         self.segments.push_back(seg);
         while self.segments.len() > self.window_segments {
-            if self.segments.pop_front().is_some_and(|s| s.discontinuity) {
-                self.discontinuity_sequence += 1;
-            }
+            let old = self.segments.pop_front().expect("window is over capacity");
+            self.discontinuity_sequence += u64::from(old.discontinuity);
+            self.evicted_end_ms = dash_interval(
+                old.start_ns,
+                old.start_ns.saturating_add(old.duration_ns),
+                self.evicted_end_ms,
+                1,
+            )
+            .1;
         }
         self.cursor.latest_msn = Some(msn);
         self.cursor.current_msn = msn + 1;
@@ -234,12 +255,13 @@ impl CmafWindow {
 
         // Round absolute boundaries once. A gap belongs to neither adjacent segment.
         let mut timeline = Vec::with_capacity(self.segments.len() + 1);
+        let mut floor_ms = self.evicted_end_ms;
         let mut append = |start_ns, end_ns, minimum_ms| {
-            let start = ns_to_ms_round(start_ns);
-            let elapsed = ns_to_ms_round(end_ns).saturating_sub(start);
+            let (start, end) = dash_interval(start_ns, end_ns, floor_ms, minimum_ms);
+            floor_ms = end;
             timeline.push(SegmentTimelineEntry {
                 t: Some(start),
-                d: elapsed.max(minimum_ms),
+                d: end - start,
                 r: None,
             });
         };
@@ -269,7 +291,9 @@ impl CmafWindow {
         Some(DashWindowSnapshot {
             init,
             bandwidth_bps: self.estimated_bandwidth_bps(),
-            availability_start_unix_ms: self.availability_start_unix_ms,
+            availability_start_unix_ms: *self
+                .dash_anchor
+                .get_or_init(|| self.estimated_start_unix_ms),
             start_number,
             timeline,
             all_segments_independent: self.all_segments_independent(),
@@ -305,7 +329,22 @@ impl CmafWindow {
             } else {
                 configured_max_seg_ns
             };
-            ceiling_ns.div_ceil(1_000_000_000).max(1)
+            // Waiting for the second track can produce a longer first
+            // audio-only segment than the steady-state target.
+            let active_ns = self
+                .active_parts()
+                .fold(0u64, |sum, part| sum.saturating_add(part.duration_ns));
+            let longest = self
+                .segments
+                .iter()
+                .map(|s| s.duration_ns)
+                .max()
+                .unwrap_or(0);
+            ceiling_ns
+                .max(active_ns)
+                .max(longest)
+                .div_ceil(1_000_000_000)
+                .max(1)
         });
         let part_target = ((max_part_ns as f64) / 1_000_000_000.0).max(0.05);
         let part_hold_back = part_target * 3.0;
@@ -440,6 +479,72 @@ fn now_unix_ms() -> i64 {
 mod tests {
     use super::*;
 
+    fn audio_window() -> CmafWindow {
+        let mut window = CmafWindow::new(2);
+        window.set_init(CmafInitSegment {
+            bytes: Bytes::new(),
+            video_codec_rfc6381: None,
+            audio_codec_rfc6381: Some("opus".into()),
+            video_dimensions: None,
+            has_video: false,
+            has_audio: true,
+        });
+        window
+    }
+
+    fn segment(msn: u64, start_ns: u64, duration_ns: u64) -> CmafSegment {
+        CmafSegment {
+            msn,
+            start_ns,
+            duration_ns,
+            discontinuity: false,
+            independent: true,
+            parts: Vec::new(),
+            bytes: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn dash_anchor_is_stable_when_media_jumps_ahead_of_wall_time() {
+        let mut window = audio_window();
+        let snapshot = |w: &CmafWindow| w.dash_snapshot(2_000_000_000, 250_000_000).unwrap();
+        window.push_segment(segment(0, 0, 1_000_000_000));
+        let first = snapshot(&window);
+        window.push_segment(segment(1, 11_000_000_000, 1_000_000_000));
+        let next = snapshot(&window);
+        assert_eq!(
+            first.availability_start_unix_ms,
+            next.availability_start_unix_ms
+        );
+        assert_eq!(next.timeline[1].t, Some(11_000));
+    }
+
+    #[test]
+    fn dash_submillisecond_segments_do_not_overlap_or_move_on_eviction() {
+        let mut window = audio_window();
+        for msn in 0..4 {
+            window.push_segment(segment(msn, msn * 300_000, 300_000));
+            let snap = window.dash_snapshot(2_000_000_000, 250_000_000).unwrap();
+            for (idx, entry) in snap.timeline.iter().enumerate() {
+                assert_eq!(entry.t, Some(snap.start_number + idx as u64));
+                assert_eq!(entry.d, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn hls_audio_fallback_includes_long_first_segment_in_latched_target() {
+        let mut window = audio_window();
+        let render = |w: &CmafWindow| {
+            w.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "")
+        };
+        window.push_segment(segment(0, 0, 64 * 40_000_000));
+        assert_eq!(render(&window).target_duration, 3);
+        window.push_segment(segment(1, 2_560_000_000, 2_000_000_000));
+        window.push_segment(segment(2, 4_560_000_000, 2_000_000_000));
+        assert_eq!(render(&window).target_duration, 3);
+    }
+
     #[test]
     fn gap_survives_active_part_finalization_and_sliding_window_eviction() {
         let mut window = CmafWindow::new(2);
@@ -452,13 +557,8 @@ mod tests {
             has_audio: false,
         });
         let segment = |msn, start_ns, duration_ns| CmafSegment {
-            msn,
-            start_ns,
-            duration_ns,
             discontinuity: msn == 1,
-            independent: true,
-            parts: Vec::new(),
-            bytes: Bytes::new(),
+            ..segment(msn, start_ns, duration_ns)
         };
         let hls = |win: &CmafWindow| {
             win.render_hls_media_playlist(200_000_000, 500_000_000, 2_000_000_000, "", "")

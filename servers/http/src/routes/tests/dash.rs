@@ -784,9 +784,13 @@ async fn ll_hls_rfc_blocking_rules_dash_mpd_compliance_and_cte_eviction_error() 
     let aset = &dyn_mpd.periods[0].adaptation_sets[0];
     assert_eq!(aset.content_type, Some(ContentType::Muxed));
     assert_eq!(aset.segment_alignment, Some(true));
-    let ast = DateTime::parse_from_rfc3339(dyn_mpd.availability_start_time.as_deref().unwrap())
-        .unwrap()
-        .timestamp_millis();
+    let ast_text = dyn_mpd.availability_start_time.as_deref().unwrap();
+    let ast = DateTime::parse_from_rfc3339(ast_text).unwrap();
+    assert_eq!(
+        ast.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        ast_text
+    );
+    let ast = ast.timestamp_millis();
     let pub_time = DateTime::parse_from_rfc3339(dyn_mpd.publish_time.as_deref().unwrap())
         .unwrap()
         .timestamp_millis();

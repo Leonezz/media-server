@@ -100,6 +100,8 @@ pub(crate) struct BufferedSample {
     pub(crate) dts_ns: u64,
     pub(crate) pts_ns: u64,
     pub(crate) is_sync: bool,
+    /// A missing interval cannot be expressed by stretching the previous trun.
+    pub(crate) gap_before: bool,
     pub(crate) intrinsic_duration_ticks: Option<u32>,
     pub(crate) payload: Bytes,
 }
@@ -154,7 +156,7 @@ impl<W: Write> Fmp4Muxer<W> {
             let init = self.mux.init(InitKind::Fmp4)?;
             self.writer.write_all(&init)?;
         }
-        if let Some(fragment) = self.mux.flush(boundary)? {
+        for fragment in self.mux.flush(boundary)? {
             self.writer.write_all(&fragment.bytes)?;
             self.writer.flush()?;
         }

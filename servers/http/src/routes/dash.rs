@@ -274,7 +274,7 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
 fn format_iso_utc(unix_ms: i64) -> String {
     DateTime::from_timestamp_millis(unix_ms)
         .unwrap_or(DateTime::UNIX_EPOCH)
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn now_unix_ms() -> i64 {
