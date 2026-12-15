@@ -103,7 +103,8 @@ fn nalu_4byte_normalization_and_parameter_set_validation_across_all_muxers() {
         })
         .unwrap();
         live_mux.push_frame(&cfg_frame).unwrap();
-        let live_chunk = live_mux.push_frame(&pre_cfg_frame).unwrap().unwrap();
+        assert!(live_mux.push_frame(&pre_cfg_frame).unwrap().is_none());
+        let live_chunk = live_mux.finish_eof().unwrap().unwrap();
         let live_boxes = extract_top_level_boxes(&live_chunk);
         let (_, live_mdat) = live_boxes.iter().find(|(t, _)| *t == FourCC::MDAT).unwrap();
         assert_eq!(&live_mdat[..4], &512u32.to_be_bytes());
@@ -460,7 +461,8 @@ fn fmp4_track_plan_late_audio_late_video_and_pre_init_config_update() {
     .unwrap();
     assert!(pre_live.push_frame_traced(&vcfg).unwrap().accepted);
     assert!(pre_live.push_frame_traced(&vcfg_updated).unwrap().accepted);
-    assert!(pre_live.push_frame(&mk_video_idr(0)).unwrap().is_some());
+    assert!(pre_live.push_frame(&mk_video_idr(0)).unwrap().is_none());
+    assert!(pre_live.poll_timeout().unwrap().is_some());
 
     let mut pre_cmaf = CmafSegmenter::new(CmafSegmenterConfig {
         expect_video: true,

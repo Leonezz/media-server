@@ -21,7 +21,7 @@ pub use demux::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine};
 pub enum FragmentMode {
     /// Emit a fragment starting at each video keyframe (or ~2s for audio-only streams).
     EveryKeyframe,
-    /// Low-latency CMAF chunked mode: flush on every video frame (when `flush_on_video_frame`)
+    /// Low-latency CMAF chunked mode: close the previous frame on each video DTS (when `flush_on_video_frame`)
     /// or as soon as buffered samples reach `max_fragment_duration_ns`.
     LowLatency {
         max_fragment_duration_ns: u64,
@@ -199,16 +199,13 @@ impl Fmp4StreamMuxEngine {
         Ok(())
     }
 
-    fn low_latency_due(&self, video: bool, dts_ns: u64) -> bool {
+    fn low_latency_due(&self, dts_ns: u64) -> bool {
         match self.config.fragment_mode {
             FragmentMode::EveryKeyframe => false,
             FragmentMode::LowLatency {
                 max_fragment_duration_ns,
-                flush_on_video_frame,
-            } => {
-                (video && flush_on_video_frame)
-                    || self.mux.span_ns(dts_ns) >= max_fragment_duration_ns
-            }
+                ..
+            } => self.mux.span_ns(dts_ns) >= max_fragment_duration_ns,
         }
     }
 
@@ -225,7 +222,7 @@ impl Fmp4StreamMuxEngine {
                     .max();
                 latest.is_some_and(|dts_ns| {
                     self.mux.pending_bytes >= self.config.max_fragment_bytes
-                        || self.low_latency_due(!self.mux.video.samples.is_empty(), dts_ns)
+                        || self.low_latency_due(dts_ns)
                 })
             }
             Input::Sample(next) => {
@@ -236,28 +233,42 @@ impl Fmp4StreamMuxEngine {
                         ..
                     } => (None, max_fragment_duration_ns),
                 };
-                if self.mux.ready()
-                    && self.mux.should_split(
-                        &next,
-                        keyframe_min_ns,
-                        audio_target_ns,
-                        self.config.max_fragment_duration_ns,
-                        self.config.max_fragment_bytes,
-                    )
-                {
-                    self.emit_pending_chunks(
-                        Boundary::before(&next),
-                        &mut trace.chunks_before_frame,
-                    )?;
-                }
                 let video = matches!(next.track, Track::Video(_));
+                let close_video = video
+                    && !self.mux.video.samples.is_empty()
+                    && matches!(
+                        self.config.fragment_mode,
+                        FragmentMode::LowLatency {
+                            flush_on_video_frame: true,
+                            ..
+                        }
+                    );
+                if self.mux.ready()
+                    && (close_video
+                        || self.mux.should_split(
+                            &next,
+                            keyframe_min_ns,
+                            audio_target_ns,
+                            self.config.max_fragment_duration_ns,
+                            self.config.max_fragment_bytes,
+                        ))
+                {
+                    // A packet already at the next video DTS belongs to
+                    // the next chunk. Keep its native audio duration.
+                    let boundary = if close_video {
+                        Boundary::video_cut(&next)
+                    } else {
+                        Boundary::before(&next)
+                    };
+                    self.emit_pending_chunks(boundary, &mut trace.chunks_before_frame)?;
+                }
                 let dts_ns = next.sample.dts_ns;
                 self.mux.push(next);
                 let fallback = !video
                     && !self.init_emitted()
                     && self.config.expect_video
                     && self.mux.video_cfg.is_none();
-                fallback || self.low_latency_due(video, dts_ns)
+                fallback || self.low_latency_due(dts_ns)
             }
         };
         trace.accepted = true;

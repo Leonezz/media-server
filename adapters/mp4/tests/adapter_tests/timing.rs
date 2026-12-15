@@ -250,7 +250,7 @@ fn sixty_fps_single_frame_flush_and_aac_1024_tfdt_continuity() {
 
     // 60fps video tfdts MUST advance by 1500 ticks (0, 1500, 3000, 4500, 6000, 7500), never clamped to 3000!
     assert_eq!(video_tfdts, vec![0, 1_500, 3_000, 4_500, 6_000, 7_500]);
-    assert!(video_durs[1..].iter().all(|&d| d == 1_500));
+    assert_eq!(video_durs, vec![1_500; 6]);
 
     // AAC 48kHz audio tfdts MUST be strictly continuous with 1024-tick steps (zero 64-tick gaps)!
     assert_eq!(audio_segments.len(), 5);

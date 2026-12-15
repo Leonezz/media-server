@@ -22,6 +22,7 @@ pub struct CmafIngestMuxEngine {
     mux: Fmp4StreamMuxEngine,
     sequencer: TapSequencer,
     frames_published: u64,
+    first_buffered_at: Option<Instant>,
     pending_init_frames: Vec<(u64, bool)>,
     pending_media_frames: VecDeque<(u64, bool)>,
 }
@@ -32,6 +33,7 @@ impl CmafIngestMuxEngine {
             mux: Fmp4StreamMuxEngine::new(config)?,
             sequencer: TapSequencer::new(),
             frames_published: 0,
+            first_buffered_at: None,
             pending_init_frames: Vec::new(),
             pending_media_frames: VecDeque::new(),
         })
@@ -54,6 +56,11 @@ impl CmafIngestMuxEngine {
         tap: &mut T,
     ) -> CmafClientResult<Option<Bytes>> {
         let trace = self.mux.push_frame_traced(frame)?;
+        if self.mux.pending_samples() == 0 {
+            self.first_buffered_at = None;
+        } else if !trace.chunks_before_frame.is_empty() || self.first_buffered_at.is_none() {
+            self.first_buffered_at = Some(now);
+        }
 
         for chunk in &trace.chunks_before_frame {
             self.emit_tx_chunk(chunk, now, tap);
@@ -81,12 +88,18 @@ impl CmafIngestMuxEngine {
         Ok(trace.combined_bytes())
     }
 
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.first_buffered_at
+            .and_then(|at| self.mux.next_deadline(at))
+    }
+
     pub fn flush<T: WireTap>(
         &mut self,
         now: Instant,
         tap: &mut T,
     ) -> CmafClientResult<Option<Bytes>> {
         let chunks = self.mux.flush_traced()?;
+        self.first_buffered_at = None;
         for chunk in &chunks {
             self.emit_tx_chunk(chunk, now, tap);
         }
@@ -275,11 +288,17 @@ mod tests {
             &mut tap,
         )
         .unwrap();
-        let out = mux
-            .push_frame(&video_frame(true, 0, None), now, &mut tap)
-            .unwrap()
-            .unwrap();
-        mux.flush(now, &mut tap).unwrap();
+        assert!(
+            mux.push_frame(&video_frame(true, 0, None), now, &mut tap)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            mux.next_deadline(),
+            Some(now + std::time::Duration::from_millis(200))
+        );
+        let out = mux.flush(now, &mut tap).unwrap().unwrap();
+        assert_eq!(mux.next_deadline(), None);
 
         let tx_boxes: Vec<(TapUnitId, [u8; 4], Bytes)> = tap
             .0
@@ -461,12 +480,13 @@ mod tests {
         mux.push_frame(&vcfg, now, &mut tap).unwrap();
         assert_eq!(mux.pending_init_frames.len(), 1);
 
-        // Accepted keyframe on layer "h" -> emits init + fragment
+        // The initial keyframe awaits lookahead or the explicit flush.
         assert!(
             mux.push_frame(&video_frame(true, 20_000_000, Some("h")), now, &mut tap)
                 .unwrap()
-                .is_some()
+                .is_none()
         );
+        assert!(mux.flush(now, &mut tap).unwrap().is_some());
         assert_eq!(mux.frames_published(), 1);
         assert!(mux.pending_init_frames.is_empty());
         assert!(mux.pending_media_frames.is_empty());
@@ -494,8 +514,9 @@ mod tests {
         assert!(
             mux.push_frame(&video_frame(false, 50_000_000, Some("h")), now, &mut tap)
                 .unwrap()
-                .is_some()
+                .is_none()
         );
+        assert!(mux.flush(now, &mut tap).unwrap().is_some());
         assert_eq!(mux.frames_published(), 2);
         let seqs: Vec<u64> = tap
             .0

@@ -166,7 +166,13 @@ impl FragmentMux {
                 let Some(cfg) = &self.audio_cfg else {
                     return self.unconfigured_sample("audio");
                 };
-                let dts_ns = frame_info.timestamp_nano;
+                // Audio has no composition offset. A repeated or late input must
+                // advance by the packet duration on both clocks, including the
+                // clock used to detect the next gap.
+                let dts_ns = frame_info
+                    .timestamp_nano
+                    .max(self.base_ns.unwrap_or_default())
+                    .max(self.audio_end_ns().unwrap_or_default());
                 let ticks = cfg.sample_ticks(frame_info, payload);
                 let step_ns = rescale_ticks_to_ns(u64::from(ticks), cfg.timescale);
                 let gap = self

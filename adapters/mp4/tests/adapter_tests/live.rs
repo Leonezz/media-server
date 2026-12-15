@@ -10,7 +10,8 @@ fn fmp4_stream_demux_traced_rollback_boundary_max_samples_reinit_and_empty_moof(
     })
     .unwrap();
     mux.push_frame(&frames[0]).unwrap();
-    let init_and_frag1 = mux.push_frame(&frames[2]).unwrap().unwrap();
+    assert!(mux.push_frame(&frames[2]).unwrap().is_none());
+    let init_and_frag1 = mux.finish_eof().unwrap().unwrap();
     let top_boxes = extract_top_level_boxes(&init_and_frag1);
     let ftyp_box = encode_raw_box(FourCC::FTYP, &top_boxes[0].1).unwrap();
     let moov_box = encode_raw_box(FourCC::MOOV, &top_boxes[1].1).unwrap();

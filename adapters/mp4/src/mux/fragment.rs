@@ -52,6 +52,8 @@ pub(crate) struct Boundary {
     next_video: Option<u64>,
     next_audio: Option<u64>,
     audio_before: Option<u64>,
+    startup_prefix: Option<usize>,
+    floor_ns: u64,
 }
 
 impl Boundary {
@@ -76,6 +78,19 @@ impl Boundary {
             audio_before: Some(pending.sample.dts_ns),
             ..Self::before(pending)
         }
+    }
+
+    /// The first complete run buffered while waiting for track selection.
+    pub(crate) fn startup_cut(count: usize) -> Self {
+        Self {
+            startup_prefix: Some(count),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn not_before(mut self, floor_ns: u64) -> Self {
+        self.floor_ns = floor_ns;
+        self
     }
 }
 
@@ -186,10 +201,11 @@ impl FragmentMux {
             return Ok(Vec::new());
         };
         let base = self.base_ns.unwrap_or(first_ns);
-        let video_samples = self.video.samples.len();
+        let prefix = boundary.startup_prefix.unwrap_or(usize::MAX);
+        let video_samples = self.video.samples.len().min(prefix);
         let audio_samples = boundary
             .audio_before
-            .map_or(self.audio.samples.len(), |cut| {
+            .map_or(self.audio.samples.len().min(prefix), |cut| {
                 self.audio.samples.partition_point(|s| s.dts_ns < cut)
             });
         let next_audio = match self.audio.samples.get(audio_samples) {
@@ -200,7 +216,9 @@ impl FragmentMux {
         // A track can have a hole while waiting for its peer's configuration
         // or next DTS. Each continuous run needs its own tfdt. Prepare every
         // moof before advancing either track or consuming any payload.
-        let mut videos = self.video.samples.chunk_by(|_, s| !s.gap_before).peekable();
+        let mut videos = self.video.samples[..video_samples]
+            .chunk_by(|_, s| !s.gap_before)
+            .peekable();
         let mut audios = self.audio.samples[..audio_samples]
             .chunk_by(|_, s| !s.gap_before)
             .peekable();
@@ -229,7 +247,7 @@ impl FragmentMux {
                     base,
                     boundary.next_video.filter(|_| videos.peek().is_none()),
                     video,
-                    video_cursor,
+                    video_cursor.max(rescale_ns_to_ticks(boundary.floor_ns, VIDEO_TIMESCALE)),
                     &mut payload,
                 )?;
                 video_cursor = track.next_dts_ticks;
@@ -251,7 +269,7 @@ impl FragmentMux {
                     base,
                     next_audio.filter(|_| audios.peek().is_none()),
                     audio,
-                    audio_cursor,
+                    audio_cursor.max(rescale_ns_to_ticks(boundary.floor_ns, cfg.timescale)),
                     &mut payload,
                 )?;
                 audio_cursor = track.next_dts_ticks;
@@ -278,7 +296,7 @@ impl FragmentMux {
             self.base_ns = Some(base);
             self.video.next_dts_ticks = video_cursor;
             self.audio.next_dts_ticks = audio_cursor;
-            self.video.samples.clear();
+            self.video.samples.drain(..video_samples);
             self.audio.samples.drain(..audio_samples);
             self.pending_bytes -= payload_bytes;
             stats.video_frames += video_samples as u64;
@@ -310,34 +328,38 @@ fn prepare_track_fragment(
     } = spec;
     let mut sample_points = Vec::with_capacity(samples.len());
     for sample in samples {
-        let mut dts = rescale_ns_to_ticks(sample.dts_ns.saturating_sub(base_ns), timescale);
-        if dts < cursor {
-            dts = cursor;
-        }
-        cursor = dts;
-        let rel_pts_ns = i128::from(sample.pts_ns) - i128::from(base_ns);
-        let pts = rescale_signed_ns_to_ticks(rel_pts_ns, timescale);
+        let dts = rescale_ns_to_ticks(sample.dts_ns.saturating_sub(base_ns), timescale).max(cursor);
+        // A cut on the other track may already have committed the input DTS.
+        // Move presentation and decode times together, preserving signed CTS.
+        let offset = rescale_signed_ns_to_ticks(
+            i128::from(sample.pts_ns) - i128::from(sample.dts_ns),
+            timescale,
+        );
+        let pts = i64::try_from(dts)
+            .ok()
+            .and_then(|t| t.checked_add(offset))
+            .ok_or_else(|| {
+                Mp4AdapterError::InvalidFragment("presentation timestamp overflow".into())
+            })?;
+        cursor = dts
+            .checked_add(u64::from(sample.intrinsic_duration_ticks.unwrap_or(1)))
+            .ok_or_else(|| Mp4AdapterError::InvalidFragment("decode timestamp overflow".into()))?;
         sample_points.push((dts, pts, sample.intrinsic_duration_ticks));
     }
 
     let tfdt_base_ticks = sample_points[0].0;
-    let last_sample_dts = sample_points.last().expect("non-empty").0;
-    let last_intrinsic = sample_points.last().expect("non-empty").2;
     let next_dts_ticks = next_dts_ns
-        .map(|ns| rescale_ns_to_ticks(ns.saturating_sub(base_ns), timescale).max(last_sample_dts));
+        .map(|ns| rescale_ns_to_ticks(ns.saturating_sub(base_ns), timescale))
+        .filter(|&next| next >= cursor);
     let SampleTimings {
         durations,
         ctts: ctts_info,
         total_duration,
     } = compute_sample_timings(&sample_points, default_step_ticks.max(1), next_dts_ticks);
 
-    let end_ticks = tfdt_base_ticks.saturating_add(total_duration);
-    // A predicted video tail must not clamp a subsequently received real timestamp.
-    let next_dts_ticks = if next_dts_ticks.is_some() || last_intrinsic.is_some() {
-        end_ticks
-    } else {
-        last_sample_dts
-    };
+    let end_ticks = tfdt_base_ticks
+        .checked_add(total_duration)
+        .ok_or_else(|| Mp4AdapterError::InvalidFragment("fragment duration overflow".into()))?;
 
     let mut payload_len = 0usize;
     let mut trun_samples = Vec::with_capacity(samples.len());
@@ -396,7 +418,7 @@ fn prepare_track_fragment(
     };
     Ok(TrackFragment {
         prepared: PreparedTraf { traf, payload_len },
-        next_dts_ticks,
+        next_dts_ticks: end_ticks,
         start_ns: rescale_ticks_to_ns(tfdt_base_ticks, timescale),
         end_ns: rescale_ticks_to_ns(end_ticks, timescale),
     })

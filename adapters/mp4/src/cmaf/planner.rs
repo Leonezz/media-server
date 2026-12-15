@@ -17,6 +17,34 @@ impl CmafSegmenter {
         let cfg = &self.config;
         let sample = &next.sample;
         let dts = sample.dts_ns;
+        let full = segment
+            .bytes
+            .saturating_add(mux.pending_bytes)
+            .saturating_add(sample.payload.len())
+            > cfg.max_segment_bytes;
+        // Until both configurations arrive only one track can be buffered.
+        // A timestamp hole does not use any of its media-duration budget.
+        if !mux.ready() && !full {
+            let run_start = mux
+                .video
+                .samples
+                .iter()
+                .chain(&mux.audio.samples)
+                .rev()
+                .find(|s| s.gap_before)
+                .map(|s| s.dts_ns)
+                .or_else(|| mux.first_ns());
+            if sample.gap_before
+                || cfg.max_segment_duration_ns == 0
+                || run_start.is_none_or(|start| {
+                    dts.saturating_sub(start)
+                        .saturating_add(next.track.step_ns())
+                        <= cfg.max_segment_duration_ns
+                })
+            {
+                return Cut::Keep;
+            }
+        }
         let first = if segment.parts.is_empty() {
             let Some(first) = mux.first_ns() else {
                 return Cut::Keep;
@@ -28,16 +56,7 @@ impl CmafSegmenter {
         let elapsed = dts.saturating_sub(first);
         let projected = elapsed.saturating_add(next.track.step_ns());
         let ceiling = cfg.max_segment_duration_ns > 0 && projected > cfg.max_segment_duration_ns;
-        let full = segment
-            .bytes
-            .saturating_add(mux.pending_bytes)
-            .saturating_add(sample.payload.len())
-            > cfg.max_segment_bytes;
         let overrun = cfg.max_segment_duration_ns > 0 && elapsed > cfg.max_segment_duration_ns;
-        // A soft boundary on one track must not freeze track membership.
-        if !mux.ready() && !ceiling && !full {
-            return Cut::Keep;
-        }
         let gap = (sample.gap_before || overrun) && !self.peer_covers(next);
         if gap || ceiling || full {
             return Cut::Segment { gap };

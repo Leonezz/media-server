@@ -155,7 +155,8 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
         let mut bytes_sent = 0u64;
 
         loop {
-            let next_frame = tokio::select! {
+            let deadline = engine.next_deadline();
+            let chunk = tokio::select! {
                 biased;
                 _ = session.cancellation.cancelled() => {
                     return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
@@ -170,14 +171,20 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
                     }
                     continue;
                 }
-                frame = frame_rx.recv() => frame,
+                _ = async {
+                    if let Some(at) = deadline {
+                        tokio::time::sleep_until(at.into()).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => engine.flush(Instant::now(), &mut shared_tap)?,
+                frame = frame_rx.recv() => {
+                    let Some(frame) = frame else { break };
+                    engine.push_frame(&frame, Instant::now(), &mut shared_tap)?
+                }
             };
 
-            let Some(frame) = next_frame else {
-                break;
-            };
-
-            if let Some(chunk) = engine.push_frame(&frame, Instant::now(), &mut shared_tap)? {
+            if let Some(chunk) = chunk {
                 let chunk_len = chunk.len() as u64;
                 if let Some(early) =
                     write_chunk_with_timeout(&mut upload, chunk, write_timeout, session).await?

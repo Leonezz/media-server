@@ -239,3 +239,136 @@ fn cmaf_local_audio_gap_waits_for_video_lookahead_before_early_idr() {
     );
     assert_eq!(samples(&segments[1].bytes, 2), [(1200 * 48, 960)]);
 }
+
+#[test]
+fn startup_holes_do_not_freeze_tracks_or_inflate_part_duration() {
+    let base = build_h264_and_opus_test_frames();
+    for resume in [5_000, 11_000] {
+        let mut mux = CmafSegmenter::new(Default::default()).unwrap();
+        for f in [&base[1], &at(&base[3], 0), &at(&base[3], resume)] {
+            assert!(mux.push_frame(f).unwrap().is_empty());
+        }
+        let mut events = mux.push_frame(&base[0]).unwrap();
+        assert!(matches!(&events[0], CmafEvent::Init(i) if i.has_video && i.has_audio));
+        for (index, offset) in [(2, 0), (5, 40), (5, 280)] {
+            events.extend(mux.push_frame(&at(&base[index], resume + offset)).unwrap());
+        }
+        events.extend(mux.finish().unwrap());
+        let segments = completed(events);
+        assert_eq!(segments[0].duration_ns, 20_000_000);
+        assert_eq!(segments[1].start_ns, resume * 1_000_000);
+        assert!(segments[1].discontinuity);
+        assert!(
+            segments
+                .iter()
+                .flat_map(|s| &s.parts)
+                .all(|p| p.duration_ns < 500_000_000)
+        );
+        assert_eq!(samples(&segments[1].bytes, 2)[0], (resume * 48, 960));
+    }
+}
+
+#[test]
+fn late_tracks_cannot_reopen_published_intervals() {
+    let base = build_h264_and_opus_test_frames();
+    for frames in [
+        [(2, 0), (5, 40)]
+            .into_iter()
+            .chain((0..=300).step_by(20).map(|ms| (3, ms)))
+            .chain([(5, 80), (5, 160)])
+            .collect::<Vec<_>>(),
+        vec![(2, 1000), (5, 1040), (2, 1300), (3, 500)],
+    ] {
+        let mut mux = CmafSegmenter::new(Default::default()).unwrap();
+        let mut events = vec![];
+        for frame in &base[..2] {
+            events.extend(mux.push_frame(frame).unwrap());
+        }
+        for (idx, ms) in &frames {
+            events.extend(mux.push_frame(&at(&base[*idx], *ms)).unwrap());
+        }
+        events.extend(mux.finish().unwrap());
+        let mut end = 0;
+        let mut count = 0;
+        for part in events.iter().filter_map(|e| match e {
+            CmafEvent::Part(p) => Some(p),
+            _ => None,
+        }) {
+            assert!(part.start_ns >= end && part.duration_ns > 0);
+            for (track, scale) in [(1, 90_000_u64), (2, 48_000)] {
+                for (dts, dur) in samples(&part.bytes, track) {
+                    assert!(dur > 0);
+                    assert!(dts * 1_000_000_000 + 500_000_000 >= part.start_ns * scale);
+                    count += 1;
+                }
+            }
+            end = part.start_ns + part.duration_ns;
+        }
+        assert_eq!(count, frames.len());
+        completed(events);
+    }
+}
+
+#[test]
+fn audio_rollback_and_duplicates_preserve_packet_lengths_without_false_gaps() {
+    let base = build_h264_and_opus_test_frames();
+    for second in [500, 1000] {
+        let mut mux = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_video: false,
+            ..Default::default()
+        })
+        .unwrap();
+        mux.push_frame(&base[1]).unwrap();
+        let mut events = vec![];
+        for ms in [1000, second, 1040] {
+            events.extend(mux.push_frame(&at(&base[3], ms)).unwrap());
+        }
+        events.extend(mux.finish().unwrap());
+        let out = completed(events);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            samples(&out[0].bytes, 1),
+            [(0, 960), (960, 960), (1920, 960)]
+        );
+        for (kind, raw) in extract_top_level_boxes(&out[0].bytes) {
+            if kind == FourCC::MOOF {
+                let moof = MovieFragmentBox::decode_exact(raw).unwrap();
+                assert!(
+                    moof.trafs[0].truns[0]
+                        .samples
+                        .iter()
+                        .all(|s| s.composition_time_offset.unwrap_or_default() == 0)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn frame_flush_uses_real_next_dts_for_quantized_video() {
+    let base = build_h264_and_opus_test_frames();
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    mux.push_frame(&base[0]).unwrap();
+    let timestamps = [0, 33, 67, 100, 133, 167, 200];
+    let mut encoded = vec![];
+    for ms in timestamps {
+        if let Some(chunk) = mux
+            .push_frame(&at(&base[if ms == 0 { 2 } else { 5 }], ms))
+            .unwrap()
+        {
+            encoded.extend(samples(&chunk, 1));
+        }
+    }
+    if let Some(chunk) = mux.flush().unwrap() {
+        encoded.extend(samples(&chunk, 1));
+    }
+    assert_eq!(encoded.len(), timestamps.len());
+    for (pair, ms) in encoded.windows(2).zip(timestamps) {
+        assert_eq!(pair[0].0, ms * 90);
+        assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
+    }
+}
