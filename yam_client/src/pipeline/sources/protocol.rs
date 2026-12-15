@@ -27,7 +27,7 @@ use crate::{
         TimedLayerSwitch, WhepModeChoice,
     },
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSourceHandle, SourceReport},
+    pipeline::{MediaSourceHandle, SourceReport, spawn_cancel_bridge},
     tap::ClientTap,
     target::{
         ProtocolKind, build_http_config, build_moq_cert_verification, build_tls_config,
@@ -63,6 +63,8 @@ pub fn spawn_protocol_pull_source(
 ) -> ClientResult<MediaSourceHandle> {
     let (frame_tx, frame_rx) = mpsc::channel(128);
 
+    let stop = cancel.child_token();
+    let cancel = stop.clone();
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let hard_cancel = CancellationToken::new();
@@ -97,7 +99,7 @@ pub fn spawn_protocol_pull_source(
                 let url = Url::parse(&cfg.url)?;
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx,
@@ -107,7 +109,6 @@ pub fn spawn_protocol_pull_source(
                     .with_tap(tap.clone())
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
                 tap.flush();
                 Ok(SourceReport {
                     kind: "httpflv".into(),
@@ -135,7 +136,7 @@ pub fn spawn_protocol_pull_source(
                 let url = Url::parse(&cfg.url)?;
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx,
@@ -145,7 +146,6 @@ pub fn spawn_protocol_pull_source(
                     .with_tap(tap.clone())
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
                 tap.flush();
                 Ok(SourceReport {
                     kind: "httpfmp4".into(),
@@ -175,7 +175,7 @@ pub fn spawn_protocol_pull_source(
                 let url = Url::parse(&cfg.url)?;
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx.clone(),
@@ -186,7 +186,6 @@ pub fn spawn_protocol_pull_source(
                     .with_tap(tap.clone())
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await;
-                stopper.abort();
                 for t in sched {
                     t.abort();
                 }
@@ -222,7 +221,7 @@ pub fn spawn_protocol_pull_source(
                 let url = Url::parse(&cfg.url)?;
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx.clone(),
@@ -233,7 +232,6 @@ pub fn spawn_protocol_pull_source(
                     .with_tap(tap.clone())
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await;
-                stopper.abort();
                 for t in sched {
                     t.abort();
                 }
@@ -264,7 +262,7 @@ pub fn spawn_protocol_pull_source(
                 client_cfg.engine.read_timeout = cfg.global.idle_timeout;
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx,
@@ -274,7 +272,6 @@ pub fn spawn_protocol_pull_source(
                     .with_tap(tap.clone())
                     .pull(&cfg.url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
                 tap.flush();
                 Ok(SourceReport {
                     kind: "rtmp".into(),
@@ -301,7 +298,7 @@ pub fn spawn_protocol_pull_source(
 
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx.clone(),
@@ -318,7 +315,6 @@ pub fn spawn_protocol_pull_source(
                     .with_tap(tap.clone())
                     .pull(&cfg.url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
                 if let Some(t) = kf_task {
                     t.abort();
                 }
@@ -351,7 +347,7 @@ pub fn spawn_protocol_pull_source(
                 };
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, ctrl_rx) = mpsc::channel::<WebRtcControl>(16);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx.clone(),
@@ -362,7 +358,6 @@ pub fn spawn_protocol_pull_source(
                     .with_tap(tap.clone())
                     .pull_with_webrtc_control(&cfg.url, &mut sink, Some(ctrl_rx))
                     .await;
-                stopper.abort();
                 for t in sched {
                     t.abort();
                 }
@@ -434,7 +429,7 @@ pub fn spawn_protocol_pull_source(
 
                 let sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, ctrl_rx) = mpsc::channel::<MoqControl>(16);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx.clone(),
@@ -444,7 +439,6 @@ pub fn spawn_protocol_pull_source(
                 let res = client
                     .pull_with_moq_control(&cfg.url, sink, Some(ctrl_rx))
                     .await;
-                stopper.abort();
                 for t in sched {
                     t.abort();
                 }
@@ -470,23 +464,10 @@ pub fn spawn_protocol_pull_source(
     });
 
     Ok(MediaSourceHandle {
+        stop,
         rx: frame_rx,
         task,
         keyframe_tx: None,
-    })
-}
-
-fn spawn_cancel_bridge<C: Send + 'static>(
-    cancel: CancellationToken,
-    hard_cancel: CancellationToken,
-    tx: mpsc::Sender<C>,
-    stop_cmd: C,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        cancel.cancelled().await;
-        let _ = tx.send(stop_cmd).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        hard_cancel.cancel();
     })
 }
 

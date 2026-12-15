@@ -113,6 +113,8 @@ pub fn spawn_mp4_source(
     };
 
     let (tx, rx) = mpsc::channel(64);
+    let stop = cancel.child_token();
+    let cancel = stop.clone();
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let mut total_emitted = 0u64;
@@ -239,6 +241,7 @@ pub fn spawn_mp4_source(
     });
 
     Ok(MediaSourceHandle {
+        stop,
         rx,
         task,
         keyframe_tx: None,

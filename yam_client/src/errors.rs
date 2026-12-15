@@ -10,6 +10,12 @@ pub enum ClientError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 
+    #[error("recording publication failed: {source}. Rollback errors: {}", .failures.join(", "))]
+    RecordingRollback {
+        source: io::Error,
+        failures: Vec<String>,
+    },
+
     #[error("invalid URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
 

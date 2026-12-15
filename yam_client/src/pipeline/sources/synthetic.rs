@@ -282,6 +282,8 @@ pub fn spawn_synthetic_source(
     let (tx, rx) = mpsc::channel(64);
     let (keyframe_tx, mut keyframe_rx) = mpsc::unbounded_channel::<Option<String>>();
 
+    let stop = cancel.child_token();
+    let cancel = stop.clone();
     let task = tokio::task::spawn_blocking(move || -> ClientResult<SourceReport> {
         let started = Instant::now();
         let mut frames_emitted = 0u64;
@@ -413,6 +415,7 @@ pub fn spawn_synthetic_source(
     });
 
     Ok(MediaSourceHandle {
+        stop,
         rx,
         task,
         keyframe_tx: Some(keyframe_tx),

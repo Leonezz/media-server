@@ -1,17 +1,16 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{FileInputFormat, FileOutputFormat, GlobalOpts, OutputFormat, PipeArgs},
+    cli::{FileInputFormat, GlobalOpts, OutputFormat, PipeArgs},
     commands::spawn_ctrl_c_cancel,
-    errors::{ClientError, ClientResult},
+    errors::ClientResult,
     pipeline::{
         PipelineReport, run_fanout_pump,
         sinks::{
-            flv::spawn_flv_file_sink,
-            mp4::{detect_output_format, spawn_fmp4_sink, spawn_mp4_file_sink},
             protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+            recording::{FileOutput, validate_targets},
             stats::spawn_stats_sink,
         },
         sources::{
@@ -30,14 +29,37 @@ fn is_url(s: &str) -> bool {
 }
 
 pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<PipelineReport> {
-    if args.outputs.iter().filter(|o| o.as_str() == "-").count() > 1 {
-        return Err(ClientError::InvalidArgument(
-            "duplicate stdout output '-o -' is not allowed".to_owned(),
-        ));
+    enum Output<'a> {
+        Stats(&'static str),
+        Push(&'a str, crate::target::ProtocolKind),
+        Recording(FileOutput),
     }
+    let outputs = args
+        .outputs
+        .iter()
+        .map(|s| {
+            Ok(match s.as_str() {
+                "stats" => Output::Stats("stats"),
+                "discard" => Output::Stats("discard"),
+                url if is_url(url) => Output::Push(
+                    url,
+                    detect_protocol(url, args.out_protocol, Direction::Push)?,
+                ),
+                path => Output::Recording(FileOutput::plan(Path::new(path), args.out_format)?),
+            })
+        })
+        .collect::<ClientResult<Vec<_>>>()?;
+    validate_targets(
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                Output::Recording(file) => Some(file.path()),
+                _ => None,
+            })
+            .chain(global.tap_out.as_deref()),
+    )?;
 
     let cancel = CancellationToken::new();
-    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
     let tap = ClientTap::from_path(global.tap_out.as_deref())?;
 
     let source = if args.input == "synthetic" {
@@ -60,10 +82,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             ice_restart_rebind: false,
             moq_underlay: args.moq_underlay,
             moq_fetch: None,
-            ordered: args
-                .outputs
-                .iter()
-                .any(|o| o != "stats" && o != "discard" && !is_url(o)),
+            ordered: outputs.iter().any(|o| matches!(o, Output::Recording(_))),
         };
         spawn_protocol_pull_source(cfg, tap.clone(), cancel.clone())?
     } else {
@@ -93,44 +112,31 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         }
     };
 
-    let mut sinks = Vec::with_capacity(args.outputs.len());
-    for output in &args.outputs {
-        if output == "stats" || output == "discard" {
-            sinks.push(spawn_stats_sink(if output == "discard" {
-                "discard"
-            } else {
-                "stats"
-            }));
-        } else if is_url(output) {
-            let protocol = detect_protocol(output, args.out_protocol, Direction::Push)?;
-            let push_cfg = ProtocolPushConfig {
-                url: output.clone(),
-                protocol,
-                global: global.clone(),
-                rtsp_transport: args.rtsp_transport,
-                ice_policy: args.ice_policy,
-                ice_servers: args.ice_servers.clone(),
-                ice_restart_after: None,
-                ice_restart_rebind: false,
-                simulcast: args.synthetic.simulcast.clone(),
-                moq_underlay: args.moq_underlay,
-                moq_publish_mode: args.moq_publish_mode,
-                keyframe_tx: source.keyframe_tx.clone(),
-            };
-            sinks.push(spawn_protocol_push_sink(
-                push_cfg,
-                tap.clone(),
-                cancel.clone(),
-            ));
-        } else {
-            let sink = match detect_output_format(output, args.out_format)? {
-                FileOutputFormat::Flv => spawn_flv_file_sink(PathBuf::from(output), args.flv_mode),
-                FileOutputFormat::Mp4 => spawn_mp4_file_sink(PathBuf::from(output), cancel.clone()),
-                FileOutputFormat::Fmp4 => spawn_fmp4_sink(output.clone(), cancel.clone()),
-            };
-            sinks.push(sink);
-        }
-    }
+    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
+    let sinks = outputs
+        .into_iter()
+        .map(|output| match output {
+            Output::Stats(kind) => spawn_stats_sink(kind),
+            Output::Recording(file) => file.spawn(args.flv_mode, cancel.clone()),
+            Output::Push(url, protocol) => {
+                let push_cfg = ProtocolPushConfig {
+                    url: url.to_owned(),
+                    protocol,
+                    global: global.clone(),
+                    rtsp_transport: args.rtsp_transport,
+                    ice_policy: args.ice_policy,
+                    ice_servers: args.ice_servers.clone(),
+                    ice_restart_after: None,
+                    ice_restart_rebind: false,
+                    simulcast: args.synthetic.simulcast.clone(),
+                    moq_underlay: args.moq_underlay,
+                    moq_publish_mode: args.moq_publish_mode,
+                    keyframe_tx: source.keyframe_tx.clone(),
+                };
+                spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone())
+            }
+        })
+        .collect();
 
     let report = run_fanout_pump(source, sinks, args.duration, args.max_frames, cancel).await;
     ctrl_c.abort();
@@ -219,6 +225,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, ClientError::InvalidArgument(_)));
+        assert!(matches!(
+            err,
+            crate::errors::ClientError::InvalidArgument(_)
+        ));
     }
 }

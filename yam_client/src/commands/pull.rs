@@ -1,14 +1,13 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{FileOutputFormat, GlobalOpts, OutputFormat, PullArgs},
+    cli::{GlobalOpts, OutputFormat, PullArgs},
     commands::spawn_ctrl_c_cancel,
     errors::{ClientError, ClientResult},
     pipeline::{
         PipelineReport, run_fanout_pump,
         sinks::{
-            flv::spawn_flv_file_sink,
-            mp4::{detect_output_format, spawn_fmp4_sink, spawn_mp4_file_sink},
+            recording::{FileOutput, validate_targets},
             stats::{evaluate_assertions, spawn_stats_sink},
         },
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
@@ -19,8 +18,17 @@ use crate::{
 
 pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<PipelineReport> {
     let protocol = detect_protocol(&args.source, args.protocol, Direction::Pull)?;
+    let file = args
+        .output
+        .as_deref()
+        .map(|path| FileOutput::plan(path, args.out_format))
+        .transpose()?;
+    validate_targets(
+        file.iter()
+            .map(FileOutput::path)
+            .chain(global.tap_out.as_deref()),
+    )?;
     let cancel = CancellationToken::new();
-    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
     let tap = ClientTap::from_path(global.tap_out.as_deref())?;
 
     let pull_cfg = ProtocolPullConfig {
@@ -48,16 +56,10 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
     } else {
         "stats"
     })];
-    if let Some(path) = &args.output {
-        let target = path.to_string_lossy();
-        let sink = match detect_output_format(&target, args.out_format)? {
-            FileOutputFormat::Flv => spawn_flv_file_sink(path.clone(), args.flv_mode),
-            FileOutputFormat::Mp4 => spawn_mp4_file_sink(path.clone(), cancel.clone()),
-            FileOutputFormat::Fmp4 => spawn_fmp4_sink(target.into_owned(), cancel.clone()),
-        };
-        sinks.push(sink);
+    if let Some(file) = file {
+        sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
-
+    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
     let timeout_guard = args.timeout.map(|t| {
         let c = cancel.clone();
         tokio::spawn(async move {

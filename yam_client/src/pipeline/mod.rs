@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 
 use media_core::MediaFrame;
 use serde::Serialize;
-use tokio::{
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-};
-use tokio_util::sync::CancellationToken;
+use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use crate::{errors::ClientResult, pipeline::sinks::stats::StatsSnapshot};
+use crate::errors::{ClientError, ClientResult};
+use sinks::{
+    recording::{PreparedRecording, publish_recordings},
+    stats::StatsSnapshot,
+};
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SourceReport {
@@ -46,220 +47,302 @@ pub struct PipelineReport {
 }
 
 pub struct MediaSourceHandle {
+    // Duration and frame limits stop workers through child tokens. External cancellation
+    // must remain observable until all sinks have finished and files commit.
+    stop: CancellationToken,
     pub rx: mpsc::Receiver<MediaFrame>,
     pub task: JoinHandle<ClientResult<SourceReport>>,
     pub keyframe_tx: Option<mpsc::UnboundedSender<Option<String>>>,
 }
 
-/// Two-phase publication decision delivered by [`run_fanout_pump`] to file sinks after upstream
-/// and all sibling sink outcomes have been verified. File sinks default to aborting (deleting
-/// temporary files and preserving any pre-existing target file) unless [`Self::Publish`] is
-/// explicitly received.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SinkCommit {
-    Publish,
-    Abort,
-}
-
-/// Two-phase commit channels for transactional file sinks:
-/// 1. The sink finalizes and `sync_all`s its temporary `.yams-tmp-*` file and sends `true` on
-///    `prepared_tx` (or `false` / drops on error) without touching the destination path.
-/// 2. [`run_fanout_pump`] awaits `source`, all non-transactional sinks (e.g. HTTP/CMAF/RTMP push),
-///    and all `prepared_rx` votes before sending [`SinkCommit::Publish`] or [`SinkCommit::Abort`].
-pub struct SinkTwoPhase {
-    pub prepared_rx: oneshot::Receiver<bool>,
-    pub commit_tx: oneshot::Sender<SinkCommit>,
+pub(crate) enum SinkCompletion {
+    Complete(SinkReport),
+    Prepared(PreparedRecording, SinkReport),
 }
 
 pub struct MediaSinkHandle {
     pub tx: mpsc::Sender<MediaFrame>,
-    pub two_phase: Option<SinkTwoPhase>,
-    pub task: JoinHandle<ClientResult<SinkReport>>,
+    task: JoinHandle<ClientResult<SinkCompletion>>,
+    // File and stats sinks drain on EOF. A connecting transport may not yet read frames.
+    drain_timeout: Option<Duration>,
+}
+
+impl MediaSinkHandle {
+    async fn finish(mut self, cancel: &CancellationToken) -> ClientResult<SinkCompletion> {
+        drop(self.tx);
+        let Some(limit) = self.drain_timeout else {
+            return join_result(self.task.await);
+        };
+        // Closing the channel requests normal EOF, including the final upload
+        // response. Only an actual cancellation or expired budget sends Stop.
+        let timed_out = tokio::select! {
+            result = &mut self.task => return join_result(result),
+            () = cancel.cancelled() => false,
+            () = tokio::time::sleep(limit) => true,
+        };
+        if timed_out {
+            cancel.cancel();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), &mut self.task).await;
+        match result {
+            Ok(outcome) if !timed_out => join_result(outcome),
+            Ok(_) => Err(ClientError::Timeout("waiting for network output")),
+            Err(_) => {
+                self.task.abort();
+                let _ = self.task.await;
+                Err(ClientError::Timeout("stopping network output"))
+            }
+        }
+    }
+}
+
+fn spawn_cancel_bridge<C: Send + 'static>(
+    cancel: CancellationToken,
+    hard_cancel: CancellationToken,
+    tx: mpsc::Sender<C>,
+    stop_cmd: C,
+) -> AbortOnDropHandle<()> {
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        cancel.cancelled().await;
+        // A full control channel must not prevent escalation.
+        let _ = tx.try_send(stop_cmd);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        hard_cancel.cancel();
+    }))
+}
+
+fn join_result<T>(res: Result<ClientResult<T>, tokio::task::JoinError>) -> ClientResult<T> {
+    res.map_err(|e| ClientError::Encoder(format!("pipeline task failed: {e}")))?
+}
+
+async fn finish_sinks(
+    completed: Vec<SinkCompletion>,
+    cancel: CancellationToken,
+) -> ClientResult<Vec<SinkReport>> {
+    let mut files = Vec::new();
+    let reports = completed
+        .into_iter()
+        .map(|output| match output {
+            SinkCompletion::Complete(report) => report,
+            SinkCompletion::Prepared(file, report) => {
+                files.push(file);
+                report
+            }
+        })
+        .collect();
+    if !files.is_empty() {
+        join_result(tokio::task::spawn_blocking(move || publish_recordings(files, &cancel)).await)?;
+    }
+    Ok(reports)
 }
 
 pub async fn run_fanout_pump(
     mut source: MediaSourceHandle,
-    mut sinks: Vec<MediaSinkHandle>,
+    sinks: Vec<MediaSinkHandle>,
     duration: Option<Duration>,
     max_frames: Option<u64>,
     cancel: CancellationToken,
 ) -> ClientResult<PipelineReport> {
     let started = Instant::now();
     let deadline = duration.and_then(|d| tokio::time::Instant::now().checked_add(d));
-    let mut frames_forwarded = 0u64;
-    let mut reached_stop_point = false;
-    let mut interrupted_by_external_cancel = false;
-    let mut aborted_by_sink_error = false;
-
-    loop {
-        if let Some(limit) = max_frames
-            && frames_forwarded >= limit
-        {
-            reached_stop_point = true;
-            cancel.cancel();
+    let limit = async {
+        match deadline {
+            Some(dl) => tokio::time::sleep_until(dl).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(limit);
+    let mut frames_forwarded = 0;
+    let mut reached_limit = false;
+    let mut sink_closed = false;
+    let mut permits = Vec::with_capacity(sinks.len());
+    'forward: while !sinks.is_empty() {
+        if max_frames.is_some_and(|max| frames_forwarded >= max) {
+            reached_limit = true;
             break;
         }
-        if sinks.is_empty() {
-            cancel.cancel();
-            break;
-        }
-
-        let sleep_deadline = async {
-            match deadline {
-                Some(dl) => tokio::time::sleep_until(dl).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-
         let frame = tokio::select! {
-            _ = cancel.cancelled() => {
-                interrupted_by_external_cancel = true;
+            _ = cancel.cancelled() => break,
+            _ = &mut limit => {
+                reached_limit = true;
                 break;
             }
-            _ = sleep_deadline => {
-                reached_stop_point = true;
-                cancel.cancel();
-                break;
-            }
-            maybe = source.rx.recv() => match maybe {
+            frame = source.rx.recv() => match frame {
                 Some(frame) => frame,
                 None => break,
             }
         };
-
-        let is_media_frame = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
-        let mut active_sinks = Vec::with_capacity(sinks.len());
-        let last_idx = sinks.len().saturating_sub(1);
-        let mut opt_frame = Some(frame);
-        let mut iter = sinks.into_iter().enumerate();
-        while let Some((idx, sink)) = iter.next() {
-            let to_send = if idx == last_idx {
-                opt_frame.take().unwrap()
-            } else {
-                opt_frame.as_ref().unwrap().clone()
+        let media = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
+        // Reserve before delivery so a deadline cannot split one frame across outputs.
+        for sink in &sinks {
+            let permit = tokio::select! {
+                _ = cancel.cancelled() => break 'forward,
+                _ = &mut limit => {
+                    reached_limit = true;
+                    break 'forward;
+                }
+                permit = sink.tx.reserve() => permit,
             };
-            if sink.tx.send(to_send).await.is_ok() {
-                active_sinks.push(sink);
-            } else {
-                aborted_by_sink_error = true;
-                active_sinks.push(sink);
-                for (_, remaining) in iter {
-                    active_sinks.push(remaining);
-                }
-                cancel.cancel();
-                break;
+            let Ok(permit) = permit else {
+                sink_closed = true;
+                break 'forward;
+            };
+            permits.push(permit);
+        }
+        if let Some(last) = permits.pop() {
+            for permit in permits.drain(..) {
+                permit.send(frame.clone());
             }
+            last.send(frame);
         }
-        sinks = active_sinks;
-        if aborted_by_sink_error {
-            break;
-        }
-        if is_media_frame {
-            frames_forwarded += 1;
-        }
+        frames_forwarded += u64::from(media);
     }
-
-    // 1. Signal frame-stream EOF to all sinks and close source receiver so both sides finish
-    //    draining in-flight media frames without blocking on channel backpressure.
+    drop(permits);
+    if reached_limit || sink_closed || sinks.is_empty() {
+        source.stop.cancel();
+    }
+    if sink_closed {
+        cancel.cancel();
+    }
     source.rx.close();
-    let total_sinks = sinks.len();
-    let mut non_tx_tasks = Vec::new();
-    let mut tx_sinks = Vec::new();
-    for (idx, sink) in sinks.into_iter().enumerate() {
-        drop(sink.tx);
-        match sink.two_phase {
-            Some(tp) => tx_sinks.push((idx, tp, sink.task)),
-            None => non_tx_tasks.push((idx, sink.task)),
-        }
+    let tasks = sinks.into_iter().map(|sink| sink.finish(&cancel));
+    // Join everything even on error. Dropping a prepared output only removes its own temporary file.
+    let (source_result, results) = tokio::join!(source.task, futures::future::join_all(tasks));
+    let source = join_result(source_result)?;
+    let completed = results.into_iter().collect::<ClientResult<Vec<_>>>()?;
+    if sink_closed {
+        return Err(ClientError::Encoder("sink closed during delivery".into()));
     }
-
-    // 2. Phase 1: await upstream source completion, all non-transactional sinks (e.g. CMAF/RTMP/WHIP
-    //    network uploads whose final status may fail after all frames were queued), and every
-    //    transactional file sink's temporary-file `prepare` vote BEFORE replacing any target file.
-    let source_res = source
-        .task
-        .await
-        .map_err(|e| crate::errors::ClientError::Encoder(format!("source task panicked: {e}")))?;
-
-    let mut ordered_results: Vec<Option<ClientResult<SinkReport>>> =
-        (0..total_sinks).map(|_| None).collect();
-    let mut any_sink_failed = false;
-
-    for (idx, task) in non_tx_tasks {
-        let res = match task.await {
-            Ok(inner) => inner,
-            Err(e) => Err(crate::errors::ClientError::Encoder(format!(
-                "sink task panicked: {e}"
-            ))),
-        };
-        if res.is_err() {
-            any_sink_failed = true;
-        }
-        ordered_results[idx] = Some(res);
-    }
-
-    let mut pending_commits = Vec::with_capacity(tx_sinks.len());
-    for (idx, tp, task) in tx_sinks {
-        let prepared_ok = matches!(tp.prepared_rx.await, Ok(true));
-        if !prepared_ok {
-            any_sink_failed = true;
-        }
-        pending_commits.push((idx, tp.commit_tx, task));
-    }
-
-    // 3. Phase 2: broadcast atomic Publish vs Abort decision to all prepared file sinks, then
-    //    await every file sink task so temporary files are guaranteed renamed or removed.
-    let allow_publish = source_res.is_ok()
-        && !aborted_by_sink_error
-        && !any_sink_failed
-        && (!interrupted_by_external_cancel || reached_stop_point);
-    let decision = if allow_publish {
-        SinkCommit::Publish
-    } else {
-        SinkCommit::Abort
-    };
-    for (_, commit_tx, _) in &mut pending_commits {
-        // Move out via Option isn't needed if we consume pending_commits in two passes or split vecs
-        let _ = commit_tx;
-    }
-    let mut file_tasks = Vec::with_capacity(pending_commits.len());
-    for (idx, commit_tx, task) in pending_commits {
-        let _ = commit_tx.send(decision);
-        file_tasks.push((idx, task));
-    }
-
-    for (idx, task) in file_tasks {
-        let res = match task.await {
-            Ok(inner) => inner,
-            Err(e) => Err(crate::errors::ClientError::Encoder(format!(
-                "sink task panicked: {e}"
-            ))),
-        };
-        ordered_results[idx] = Some(res);
-    }
-
-    let mut sink_reports = Vec::with_capacity(total_sinks);
-    let mut first_sink_err = None;
-    for slot in ordered_results {
-        match slot.expect("every sink slot populated") {
-            Ok(rep) => sink_reports.push(rep),
-            Err(err) => {
-                if first_sink_err.is_none() {
-                    first_sink_err = Some(err);
-                }
-            }
-        }
-    }
-
-    let source_report = source_res?;
-    if let Some(err) = first_sink_err {
-        return Err(err);
-    }
-
+    let sinks = finish_sinks(completed, cancel).await?;
     Ok(PipelineReport {
-        source: source_report,
-        sinks: sink_reports,
+        source,
+        sinks,
         frames_forwarded,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cli::SyntheticArgs,
+        pipeline::{
+            sinks::{mp4::spawn_mp4_file_sink, stats::spawn_stats_sink},
+            sources::synthetic::spawn_synthetic_source,
+        },
+    };
+
+    #[tokio::test]
+    async fn cancellation_after_eof_before_last_sink_finishes_preserves_recording() {
+        cancel_during_drain(None).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_frame_limit_still_preserves_recording() {
+        cancel_during_drain(Some(2)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limit_stops_a_connecting_sink_even_when_its_control_queue_is_full() {
+        let cancel = CancellationToken::new();
+        let hard_cancel = CancellationToken::new();
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
+        ctrl_tx.try_send(()).unwrap();
+        let _bridge = spawn_cancel_bridge(cancel.clone(), hard_cancel.clone(), ctrl_tx, ());
+        let (tx, _rx) = mpsc::channel(1);
+        let sink = MediaSinkHandle {
+            tx,
+            drain_timeout: Some(Duration::from_millis(200)),
+            task: tokio::spawn(async move {
+                hard_cancel.cancelled().await;
+                Err(client_utils::errors::ClientUtilsError::Cancelled.into())
+            }),
+        };
+        let (_tx, rx) = mpsc::channel(1);
+        let source = MediaSourceHandle {
+            rx,
+            stop: cancel.child_token(),
+            keyframe_tx: None,
+            task: tokio::spawn(async { Ok(SourceReport::default()) }),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_fanout_pump(
+                source,
+                vec![sink],
+                Some(Duration::from_millis(100)),
+                None,
+                cancel.clone(),
+            ),
+        )
+        .await
+        .expect("network shutdown must be bounded");
+        assert!(matches!(result, Err(ClientError::Timeout(_))));
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reaching_frame_limit_allows_network_confirmation_within_the_idle_budget() {
+        let cancel = CancellationToken::new();
+        let (_tx, rx) = mpsc::channel(1);
+        let source = MediaSourceHandle {
+            rx,
+            stop: cancel.child_token(),
+            keyframe_tx: None,
+            task: tokio::spawn(async { Ok(SourceReport::default()) }),
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        let sink = MediaSinkHandle {
+            tx,
+            drain_timeout: Some(Duration::from_secs(15)),
+            task: tokio::spawn(async move {
+                assert!(rx.recv().await.is_none());
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(SinkCompletion::Complete(SinkReport::default()))
+            }),
+        };
+        run_fanout_pump(source, vec![sink], None, Some(0), cancel.clone())
+            .await
+            .unwrap();
+        assert!(!cancel.is_cancelled());
+    }
+
+    async fn cancel_during_drain(max_frames: Option<u64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.mp4");
+        std::fs::write(&path, b"old").unwrap();
+        let cancel = CancellationToken::new();
+        let recording = spawn_mp4_file_sink(path.clone(), cancel.clone());
+        let input_stop = CancellationToken::new();
+        let mut source =
+            spawn_synthetic_source(SyntheticArgs::default(), input_stop.clone()).unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        for _ in 0..6 {
+            tx.send(source.rx.recv().await.unwrap()).await.unwrap();
+        }
+        input_stop.cancel();
+        drop(source.rx);
+        source.task.await.unwrap().unwrap();
+        drop(tx);
+        let source = MediaSourceHandle {
+            stop: cancel.child_token(),
+            rx,
+            keyframe_tx: None,
+            task: tokio::spawn(async { Ok(SourceReport::default()) }),
+        };
+        // A sibling only finishes after the pump has closed all senders.
+        let mut sibling = spawn_stats_sink("stats");
+        let external = cancel.clone();
+        sibling.task = tokio::spawn(async move {
+            let result = sibling.task.await.unwrap();
+            external.cancel();
+            result
+        });
+        let result =
+            run_fanout_pump(source, vec![recording, sibling], None, max_frames, cancel).await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

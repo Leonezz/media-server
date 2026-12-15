@@ -19,11 +19,13 @@ opus = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
+same-file = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 url = { workspace = true }
 
@@ -60,7 +62,6 @@ rtmp-server = { workspace = true }
 rtsp-server = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 turn-server = { workspace = true }
 webrtc-server = { workspace = true }

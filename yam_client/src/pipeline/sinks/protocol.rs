@@ -25,7 +25,7 @@ use crate::{
         SimulcastSpec,
     },
     errors::ClientError,
-    pipeline::{MediaSinkHandle, SinkReport},
+    pipeline::{MediaSinkHandle, SinkCompletion, SinkReport, spawn_cancel_bridge},
     tap::ClientTap,
     target::{
         ProtocolKind, build_client_auth, build_http_config, build_moq_cert_verification,
@@ -56,6 +56,7 @@ pub fn spawn_protocol_push_sink(
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
     let (frame_tx, mut frame_rx) = mpsc::channel::<MediaFrame>(128);
+    let drain_timeout = Some(cfg.global.idle_timeout);
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let hard_cancel = CancellationToken::new();
@@ -74,13 +75,12 @@ pub fn spawn_protocol_push_sink(
                 };
                 client_cfg.engine.write_timeout = cfg.global.idle_timeout;
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
-                let stopper =
+                let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = RtmpClient::new(client_cfg)
                     .with_tap(tap.clone())
                     .push(&cfg.url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
                 tap.flush();
                 Ok(SinkReport {
                     kind: "rtmp-push".into(),
@@ -106,13 +106,12 @@ pub fn spawn_protocol_push_sink(
                 client_cfg.engine.auth = build_client_auth(&cfg.global)?;
                 client_cfg.engine.write_timeout = cfg.global.idle_timeout;
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
-                let stopper =
+                let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = RtspClient::new(client_cfg)
                     .with_tap(tap.clone())
                     .push(&cfg.url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
                 tap.flush();
                 Ok(SinkReport {
                     kind: "rtsp-push".into(),
@@ -142,7 +141,7 @@ pub fn spawn_protocol_push_sink(
                 let client =
                     WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap.clone());
                 let (ctrl_tx, ctrl_rx) = mpsc::channel::<WebRtcControl>(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel,
                     ctrl_tx.clone(),
@@ -191,7 +190,6 @@ pub fn spawn_protocol_push_sink(
                     let res = client
                         .push_with_spec(&cfg.url, spec, frame_rx, Some(ctrl_rx))
                         .await;
-                    stopper.abort();
                     if let Some(t) = restart_task {
                         t.abort();
                     }
@@ -212,7 +210,6 @@ pub fn spawn_protocol_push_sink(
                         let res = client
                             .push_with_spec(&cfg.url, spec, frame_rx, Some(ctrl_rx))
                             .await;
-                        stopper.abort();
                         if let Some(t) = restart_task {
                             t.abort();
                         }
@@ -231,7 +228,6 @@ pub fn spawn_protocol_push_sink(
                             }
                         });
                         let res = client.push(&cfg.url, frame_rx, Some(c_rx)).await;
-                        stopper.abort();
                         forwarder.abort();
                         tap.flush();
                         res?;
@@ -270,7 +266,7 @@ pub fn spawn_protocol_push_sink(
                     ..Default::default()
                 };
                 let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
-                let stopper =
+                let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let (kf_notify_tx, mut kf_notify_rx) = mpsc::unbounded_channel();
                 let kf_bridge = cfg.keyframe_tx.clone().map(|upstream| {
@@ -289,7 +285,6 @@ pub fn spawn_protocol_push_sink(
                         Some(kf_notify_tx),
                     )
                     .await;
-                stopper.abort();
                 if let Some(t) = kf_bridge {
                     t.abort();
                 }
@@ -320,13 +315,12 @@ pub fn spawn_protocol_push_sink(
                 };
                 let url = Url::parse(&cfg.url)?;
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
-                let stopper =
+                let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = CmafClient::<DefaultHttpBackend>::new(client_cfg)
                     .with_tap(tap.clone())
                     .push(&url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
                 tap.flush();
                 Ok(SinkReport {
                     kind: "cmaf-push".into(),
@@ -351,27 +345,12 @@ pub fn spawn_protocol_push_sink(
                 cfg.protocol
             ))),
         }
+        .map(SinkCompletion::Complete)
     });
 
     MediaSinkHandle {
         tx: frame_tx,
-        two_phase: None,
         task,
+        drain_timeout,
     }
-}
-
-fn spawn_cancel_bridge<C: Send + 'static>(
-    cancel: CancellationToken,
-    hard_cancel: CancellationToken,
-    tx: mpsc::Sender<C>,
-    stop_cmd: C,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        cancel.cancelled().await;
-        // Let EOF on frame_rx close cleanly first, then escalate to Stop and hard cancel.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = tx.send(stop_cmd).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        hard_cancel.cancel();
-    })
 }

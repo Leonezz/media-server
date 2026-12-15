@@ -744,3 +744,56 @@ async fn pipe_steady_1fps_h264_preserves_4s_duration_in_mp4_and_fmp4() {
     }
     assert_eq!(total_fmp4_ticks, 360_000);
 }
+
+#[tokio::test]
+async fn invalid_or_duplicate_file_targets_fail_before_starting_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("old.mp4");
+    let blocked = dir.path().join("blocked.mp4");
+    fs::write(&existing, b"old").unwrap();
+    fs::create_dir(&blocked).unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    for other in [blocked, existing.clone(), dir.path().join("sub/../old.mp4")] {
+        let args = default_pipe_args(
+            dir.path().join("missing.mp4").display().to_string(),
+            vec![existing.display().to_string(), other.display().to_string()],
+        );
+        let err = commands::pipe::execute(GlobalOpts::default(), args)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, yam_client::errors::ClientError::InvalidArgument(_)),
+            "{err}"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"old");
+        assert_no_temp_files(dir.path());
+    }
+}
+
+#[tokio::test]
+async fn tap_cannot_truncate_a_recording_through_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("old.mp4");
+    let alias = dir.path().join("tap.jsonl");
+    fs::write(&existing, b"original").unwrap();
+    fs::hard_link(&existing, &alias).unwrap();
+    let global = GlobalOpts {
+        tap_out: Some(alias),
+        ..Default::default()
+    };
+    let args = default_pipe_args("synthetic".into(), vec![existing.display().to_string()]);
+    assert!(matches!(
+        commands::pipe::execute(global.clone(), args).await,
+        Err(ClientError::InvalidArgument(_))
+    ));
+    let args = default_pull_args(
+        "http://127.0.0.1:1/test.m3u8".into(),
+        Some(existing.clone()),
+    );
+    assert!(matches!(
+        commands::pull::execute(global, args).await,
+        Err(ClientError::InvalidArgument(_))
+    ));
+    assert_eq!(fs::read(existing).unwrap(), b"original");
+    assert_no_temp_files(dir.path());
+}
