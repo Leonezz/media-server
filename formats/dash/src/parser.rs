@@ -1,8 +1,8 @@
 //! Single-source ISO/IEC 23009-1 MPEG-DASH MPD XML cursor parser backed by `wire_codec::TextCursor`.
 
 use wire_codec::{
-    FieldSpec, InspectLabel, TextCursor, TextInspect,
-    xml::{StartTag, XmlReader, unescape},
+    FieldSpec, InspectLabel, ScopeTarget, TextCursor, TextInspect,
+    xml::{Attribute, StartTag, XmlReader},
 };
 
 use crate::{
@@ -66,55 +66,52 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
             "xmlns" => {}
             _ if attr.name.starts_with("xmlns:") => {}
             "type" => {
-                mpd_type = Some(c.try_map_str(Mpd::F.mpd_type, attr.value, MpdType::parse)?)
+                mpd_type =
+                    Some(c.try_map_str(Mpd::F.mpd_type, attr.raw, |_| MpdType::parse(&attr.value))?)
             }
             "profiles" => {
-                profiles = Some(record_unescaped_str(c, Mpd::F.profiles, attr.value)?);
+                profiles = Some(record_attribute(c, Mpd::F.profiles, attr)?);
             }
             "minBufferTime" => {
-                min_buffer_time = Some(c.scope_str(Mpd::F.min_buffer_time, attr.value, |sc| {
-                    IsoDuration::decode_from_cursor(sc, attr.value)
-                })?);
+                min_buffer_time = Some(parse_duration_cursor(c, Mpd::F.min_buffer_time, attr)?);
             }
             "mediaPresentationDuration" => {
-                media_presentation_duration = Some(c.scope_str(
+                media_presentation_duration = Some(parse_duration_cursor(
+                    c,
                     Mpd::F.media_presentation_duration,
-                    attr.value,
-                    |sc| IsoDuration::decode_from_cursor(sc, attr.value),
+                    attr,
                 )?);
             }
             "availabilityStartTime" => {
-                availability_start_time = Some(record_unescaped_str(
-                    c,
-                    Mpd::F.availability_start_time,
-                    attr.value,
-                )?);
+                availability_start_time =
+                    Some(record_attribute(c, Mpd::F.availability_start_time, attr)?);
             }
             "publishTime" => {
-                publish_time = Some(record_unescaped_str(c, Mpd::F.publish_time, attr.value)?);
+                publish_time = Some(record_attribute(c, Mpd::F.publish_time, attr)?);
             }
             "minimumUpdatePeriod" => {
-                minimum_update_period =
-                    Some(c.scope_str(Mpd::F.minimum_update_period, attr.value, |sc| {
-                        IsoDuration::decode_from_cursor(sc, attr.value)
-                    })?);
+                minimum_update_period = Some(parse_duration_cursor(
+                    c,
+                    Mpd::F.minimum_update_period,
+                    attr,
+                )?);
             }
             "timeShiftBufferDepth" => {
-                time_shift_buffer_depth = Some(c.scope_str(
+                time_shift_buffer_depth = Some(parse_duration_cursor(
+                    c,
                     Mpd::F.time_shift_buffer_depth,
-                    attr.value,
-                    |sc| IsoDuration::decode_from_cursor(sc, attr.value),
+                    attr,
                 )?);
             }
             "suggestedPresentationDelay" => {
-                suggested_presentation_delay = Some(c.scope_str(
+                suggested_presentation_delay = Some(parse_duration_cursor(
+                    c,
                     Mpd::F.suggested_presentation_delay,
-                    attr.value,
-                    |sc| IsoDuration::decode_from_cursor(sc, attr.value),
+                    attr,
                 )?);
             }
             _ => {
-                c.record_str_indexed(Mpd::F.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(Mpd::F.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -177,11 +174,7 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
         }
     }
 
-    if xml.next_child(c, Mpd::F.unknown_element)?.is_some() {
-        return Err(DashFormatError::InvalidXml(
-            "unexpected element after </MPD>".into(),
-        ));
-    }
+    xml.finish(c, Mpd::F.unknown_element)?;
 
     Ok(Mpd {
         mpd_type: mpd_type.unwrap_or(MpdType::Static),
@@ -219,9 +212,9 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "id" => id = Some(record_unescaped_str(c, f.id, attr.value)?),
+            "id" => id = Some(record_attribute(c, f.id, attr)?),
             _ => {
-                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -253,13 +246,11 @@ fn decode_latency_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "target" => {
-                lat.target_ms = Some(parse_u64_cursor(c, f.target_ms, attr.value, "target")?)
-            }
-            "min" => lat.min_ms = Some(parse_u64_cursor(c, f.min_ms, attr.value, "min")?),
-            "max" => lat.max_ms = Some(parse_u64_cursor(c, f.max_ms, attr.value, "max")?),
+            "target" => lat.target_ms = Some(parse_uint_cursor(c, f.target_ms, attr, "target")?),
+            "min" => lat.min_ms = Some(parse_uint_cursor(c, f.min_ms, attr, "min")?),
+            "max" => lat.max_ms = Some(parse_uint_cursor(c, f.max_ms, attr, "max")?),
             _ => {
-                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -282,11 +273,11 @@ fn decode_utc_timing_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "schemeIdUri" => {
-                scheme_id_uri = Some(record_unescaped_str(c, f.scheme_id_uri, attr.value)?);
+                scheme_id_uri = Some(record_attribute(c, f.scheme_id_uri, attr)?);
             }
-            "value" => value = Some(record_unescaped_str(c, f.value, attr.value)?),
+            "value" => value = Some(record_attribute(c, f.value, attr)?),
             _ => {
-                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -319,19 +310,15 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "id" => id = Some(record_unescaped_str(c, f.id, attr.value)?),
+            "id" => id = Some(record_attribute(c, f.id, attr)?),
             "start" => {
-                start = Some(c.scope_str(f.start, attr.value, |sc| {
-                    IsoDuration::decode_from_cursor(sc, attr.value)
-                })?);
+                start = Some(parse_duration_cursor(c, f.start, attr)?);
             }
             "duration" => {
-                duration = Some(c.scope_str(f.duration, attr.value, |sc| {
-                    IsoDuration::decode_from_cursor(sc, attr.value)
-                })?);
+                duration = Some(parse_duration_cursor(c, f.duration, attr)?);
             }
             _ => {
-                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -394,33 +381,33 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "id" => id = Some(parse_u32_cursor(c, f.id, attr.value, "AdaptationSet id")?),
+            "id" => id = Some(parse_uint_cursor(c, f.id, attr, "AdaptationSet id")?),
             "contentType" => {
-                content_type = Some(c.try_map_str(f.content_type, attr.value, |s| {
-                    Ok::<_, DashFormatError>(ContentType::parse(&unescape(s)?))
+                content_type = Some(c.try_map_str(f.content_type, attr.raw, |_| {
+                    Ok::<_, DashFormatError>(ContentType::parse(&attr.value))
                 })?);
             }
-            "mimeType" => mime_type = Some(record_unescaped_str(c, f.mime_type, attr.value)?),
-            "codecs" => codecs = Some(record_unescaped_str(c, f.codecs, attr.value)?),
+            "mimeType" => mime_type = Some(record_attribute(c, f.mime_type, attr)?),
+            "codecs" => codecs = Some(record_attribute(c, f.codecs, attr)?),
             "segmentAlignment" => {
                 segment_alignment = Some(parse_bool_cursor(
                     c,
                     f.segment_alignment,
-                    attr.value,
+                    attr,
                     "segmentAlignment",
                 )?);
             }
             "startWithSAP" => {
-                start_with_sap = Some(parse_u8_cursor(
+                start_with_sap = Some(parse_uint_cursor(
                     c,
                     f.start_with_sap,
-                    attr.value,
+                    attr,
                     "startWithSAP",
                 )?);
             }
-            "lang" => lang = Some(record_unescaped_str(c, f.lang, attr.value)?),
+            "lang" => lang = Some(record_attribute(c, f.lang, attr)?),
             _ => {
-                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -496,24 +483,24 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "id" => id = Some(record_unescaped_str(c, f.id, attr.value)?),
+            "id" => id = Some(record_attribute(c, f.id, attr)?),
             "bandwidth" => {
-                bandwidth = Some(parse_u64_cursor(c, f.bandwidth, attr.value, "bandwidth")?);
+                bandwidth = Some(parse_uint_cursor(c, f.bandwidth, attr, "bandwidth")?);
             }
-            "codecs" => codecs = Some(record_unescaped_str(c, f.codecs, attr.value)?),
-            "mimeType" => mime_type = Some(record_unescaped_str(c, f.mime_type, attr.value)?),
-            "width" => width = Some(parse_u32_cursor(c, f.width, attr.value, "width")?),
-            "height" => height = Some(parse_u32_cursor(c, f.height, attr.value, "height")?),
-            "frameRate" => frame_rate = Some(record_unescaped_str(c, f.frame_rate, attr.value)?),
+            "codecs" => codecs = Some(record_attribute(c, f.codecs, attr)?),
+            "mimeType" => mime_type = Some(record_attribute(c, f.mime_type, attr)?),
+            "width" => width = Some(parse_uint_cursor(c, f.width, attr, "width")?),
+            "height" => height = Some(parse_uint_cursor(c, f.height, attr, "height")?),
+            "frameRate" => frame_rate = Some(record_attribute(c, f.frame_rate, attr)?),
             "audioSamplingRate" => {
                 audio_sampling_rate = Some(parse_audio_sampling_rate_cursor(
                     c,
                     f.audio_sampling_rate,
-                    attr.value,
+                    attr,
                 )?);
             }
             _ => {
-                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -585,13 +572,14 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "timescale" => {
-                timescale = c.try_map_uint_str(f.timescale, attr.value, |s| {
-                    let v = s
-                        .parse::<u64>()
-                        .map_err(|e| DashFormatError::InvalidNumber {
-                            context: "timescale",
-                            detail: e.to_string(),
-                        })?;
+                timescale = c.try_map_uint_str(f.timescale, attr.raw, |_| {
+                    let v =
+                        attr.value
+                            .parse::<u64>()
+                            .map_err(|e| DashFormatError::InvalidNumber {
+                                context: "timescale",
+                                detail: e.to_string(),
+                            })?;
                     if v == 0 {
                         return Err(DashFormatError::InvalidNumber {
                             context: "timescale",
@@ -601,19 +589,19 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                     Ok((v, v))
                 })?;
             }
-            "duration" => duration = Some(parse_u64_cursor(c, f.duration, attr.value, "duration")?),
+            "duration" => duration = Some(parse_uint_cursor(c, f.duration, attr, "duration")?),
             "startNumber" => {
-                start_number = parse_u64_cursor(c, f.start_number, attr.value, "startNumber")?;
+                start_number = parse_uint_cursor(c, f.start_number, attr, "startNumber")?;
             }
             "initialization" => {
-                initialization = Some(record_unescaped_str(c, f.initialization, attr.value)?);
+                initialization = Some(record_attribute(c, f.initialization, attr)?);
             }
-            "media" => media = Some(record_unescaped_str(c, f.media, attr.value)?),
+            "media" => media = Some(record_attribute(c, f.media, attr)?),
             "presentationTimeOffset" => {
-                presentation_time_offset = Some(parse_u64_cursor(
+                presentation_time_offset = Some(parse_uint_cursor(
                     c,
                     f.presentation_time_offset,
-                    attr.value,
+                    attr,
                     "presentationTimeOffset",
                 )?);
             }
@@ -621,7 +609,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                 availability_time_offset = Some(parse_f64_cursor(
                     c,
                     f.availability_time_offset,
-                    attr.value,
+                    attr,
                     "availabilityTimeOffset",
                 )?);
             }
@@ -629,12 +617,12 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                 availability_time_complete = Some(parse_bool_cursor(
                     c,
                     f.availability_time_complete,
-                    attr.value,
+                    attr,
                     "availabilityTimeComplete",
                 )?);
             }
             _ => {
-                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -696,20 +684,22 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "t" => t = Some(parse_u64_cursor(c, f.t, attr.value, "S@t")?),
-            "d" => d = Some(parse_u64_cursor(c, f.d, attr.value, "S@d")?),
+            "t" => t = Some(parse_uint_cursor(c, f.t, attr, "S@t")?),
+            "d" => d = Some(parse_uint_cursor(c, f.d, attr, "S@d")?),
             "r" => {
-                r = Some(
-                    c.parse_int_str(f.r, attr.value, |e: std::num::ParseIntError| {
-                        DashFormatError::InvalidNumber {
-                            context: "S@r",
-                            detail: e.to_string(),
-                        }
-                    })?,
-                );
+                r = Some(c.try_map_int_str(f.r, attr.raw, |_| {
+                    let value =
+                        attr.value
+                            .parse::<i64>()
+                            .map_err(|e| DashFormatError::InvalidNumber {
+                                context: "S@r",
+                                detail: e.to_string(),
+                            })?;
+                    Ok::<_, DashFormatError>((value, value))
+                })?);
             }
             _ => {
-                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.value);
+                c.record_str_indexed(f.unknown_attribute, unknown_attr_idx, attr.raw);
                 unknown_attr_idx += 1;
             }
         }
@@ -754,13 +744,23 @@ fn read_base_url_cursor<'a, C: TextCursor<'a>>(
     }
 }
 
-fn record_unescaped_str<'a, C: TextCursor<'a>>(
+fn parse_duration_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: impl ScopeTarget,
+    attr: &Attribute<'a>,
+) -> DashFormatResult<IsoDuration> {
+    c.scope_str(field, attr.raw, |sc| {
+        IsoDuration::decode_from_cursor(sc, attr.raw, &attr.value)
+    })
+}
+
+fn record_attribute<'a, C: TextCursor<'a>>(
     c: &mut C,
     field: FieldSpec,
-    raw: &'a str,
+    attr: &Attribute<'a>,
 ) -> DashFormatResult<String> {
-    let TextLabel(s) = c.try_map_str(field, raw, |slice| {
-        Ok::<_, DashFormatError>(TextLabel(unescape(slice)?.into_owned()))
+    let TextLabel(s) = c.try_map_str(field, attr.raw, |_| {
+        Ok::<_, DashFormatError>(TextLabel(attr.value.to_string()))
     })?;
     Ok(s)
 }
@@ -768,11 +768,10 @@ fn record_unescaped_str<'a, C: TextCursor<'a>>(
 fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     field: FieldSpec,
-    raw: &'a str,
+    attr: &Attribute<'a>,
 ) -> DashFormatResult<u32> {
-    c.try_map_uint_str(field, raw, |s| {
-        let unescaped = unescape(s)?;
-        let tokens: Vec<&str> = unescaped.split_ascii_whitespace().collect();
+    c.try_map_uint_str(field, attr.raw, |s| {
+        let tokens: Vec<&str> = attr.value.split_ascii_whitespace().collect();
         if tokens.is_empty() || tokens.len() > 2 {
             return Err(DashFormatError::InvalidNumber {
                 context: "audioSamplingRate",
@@ -799,56 +798,37 @@ fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(
     })
 }
 
-fn parse_u8_cursor<'a, C: TextCursor<'a>>(
+fn parse_uint_cursor<'a, C, N>(
     c: &mut C,
     field: FieldSpec,
-    raw: &'a str,
+    attr: &Attribute<'a>,
     context: &'static str,
-) -> DashFormatResult<u8> {
-    c.parse_uint_str(field, raw, |e: std::num::ParseIntError| {
-        DashFormatError::InvalidNumber {
-            context,
-            detail: e.to_string(),
-        }
-    })
-}
-
-fn parse_u32_cursor<'a, C: TextCursor<'a>>(
-    c: &mut C,
-    field: FieldSpec,
-    raw: &'a str,
-    context: &'static str,
-) -> DashFormatResult<u32> {
-    c.parse_uint_str(field, raw, |e: std::num::ParseIntError| {
-        DashFormatError::InvalidNumber {
-            context,
-            detail: e.to_string(),
-        }
-    })
-}
-
-fn parse_u64_cursor<'a, C: TextCursor<'a>>(
-    c: &mut C,
-    field: FieldSpec,
-    raw: &'a str,
-    context: &'static str,
-) -> DashFormatResult<u64> {
-    c.parse_uint_str(field, raw, |e: std::num::ParseIntError| {
-        DashFormatError::InvalidNumber {
-            context,
-            detail: e.to_string(),
-        }
+) -> DashFormatResult<N>
+where
+    C: TextCursor<'a>,
+    N: Copy + Into<u64> + InspectLabel + std::str::FromStr<Err = std::num::ParseIntError>,
+{
+    c.try_map_uint_str(field, attr.raw, |_| {
+        let value = attr
+            .value
+            .parse::<N>()
+            .map_err(|e| DashFormatError::InvalidNumber {
+                context,
+                detail: e.to_string(),
+            })?;
+        Ok((value.into(), value))
     })
 }
 
 fn parse_f64_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     field: FieldSpec,
-    raw: &'a str,
+    attr: &Attribute<'a>,
     context: &'static str,
 ) -> DashFormatResult<f64> {
-    c.try_map_float_str(field, raw, |s| {
-        let val = s
+    c.try_map_float_str(field, attr.raw, |s| {
+        let val = attr
+            .value
             .parse::<f64>()
             .map_err(|e| DashFormatError::InvalidNumber {
                 context,
@@ -867,10 +847,10 @@ fn parse_f64_cursor<'a, C: TextCursor<'a>>(
 fn parse_bool_cursor<'a, C: TextCursor<'a>>(
     c: &mut C,
     field: FieldSpec,
-    raw: &'a str,
+    attr: &Attribute<'a>,
     name: &str,
 ) -> DashFormatResult<bool> {
-    c.try_map_str(field, raw, |s| match s.trim() {
+    c.try_map_str(field, attr.raw, |_| match attr.value.trim() {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
         other => Err(DashFormatError::InvalidAttribute {

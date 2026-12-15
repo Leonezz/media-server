@@ -34,6 +34,7 @@ jobs:
             fi
           }
           check_deps wire-codec 'tokio|tokio-util|stream-center|quick-xml' --no-default-features
+          cargo test -p wire-codec --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test -p wire-codec --no-default-features --features xml
           check_deps webrtc-signaling 'stream-center|webrtc-server|http-server|axum|hyper'

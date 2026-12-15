@@ -265,11 +265,10 @@ impl SyntaxTreeBuilder {
             return;
         }
         // Failed reads may describe more bytes than they committed.
-        let end = if failed_status == Some(NodeStatus::Truncated) {
-            self.tree
-                .nodes
-                .last()
-                .map_or(end, |node| end.max(node.span.end))
+        let end = if failed_status.is_some() {
+            self.tree.nodes[scope_id.index() + 1..]
+                .iter()
+                .fold(end, |end, child| end.max(child.span.end))
         } else {
             end
         };

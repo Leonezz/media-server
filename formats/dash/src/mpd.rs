@@ -1,14 +1,11 @@
 //! Top-level ISO/IEC 23009-1 MPEG-DASH Media Presentation Description (`MPD`) model.
 
-use std::{
-    fmt::{self, Write as _},
-    str::FromStr,
-};
+use std::str::FromStr;
 
 use bytes::Buf;
 use wire_codec::{
-    BitSpan, ByteReader, ByteWriter, InspectReport, InspectTextReader, NodeStatus, StructSchema,
-    SyntaxDiagnostic, TextCursor, TextInspect, WireDecode, WireEncode, WireSchema,
+    BitSpan, ByteReader, ByteWriter, InspectReport, InspectTextReader, NodeStatus, PlainTextReader,
+    StructSchema, SyntaxDiagnostic, TextCursor, TextInspect, WireDecode, WireEncode, WireSchema,
 };
 
 use crate::{
@@ -53,11 +50,6 @@ impl Mpd {
     }
 
     pub fn try_to_xml(&self) -> DashFormatResult<String> {
-        self.validate()?;
-        Ok(writer::render_mpd(self))
-    }
-
-    pub fn to_xml(&self) -> String {
         writer::render_mpd(self)
     }
 }
@@ -107,14 +99,11 @@ impl WireDecode for Mpd {
     type Error = DashFormatError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        let text = reader.read_utf8(reader.remaining())?;
-        Self::parse(&text)
-    }
-}
-
-impl fmt::Display for Mpd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writer::write_mpd(f, self)
+        let text = reader.fork().read_utf8(reader.remaining())?;
+        let mut cursor = PlainTextReader::new(&text);
+        let result = Self::decode_text(&mut cursor);
+        reader.advance(cursor.current_offset())?;
+        result
     }
 }
 
@@ -123,7 +112,6 @@ impl WireEncode for Mpd {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         self.validate()?;
-        write!(writer, "{self}")?;
-        Ok(())
+        writer.transaction(|out| writer::write_mpd(out, self).map_err(DashFormatError::from))
     }
 }

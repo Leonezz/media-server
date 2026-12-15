@@ -167,13 +167,14 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
     Ok(())
 }
 
-pub fn render_mpd(mpd: &Mpd) -> String {
+pub fn render_mpd(mpd: &Mpd) -> DashFormatResult<String> {
+    validate_mpd(mpd)?;
     let mut out = String::new();
-    let _ = write_mpd(&mut out, mpd);
-    out
+    write_mpd(&mut out, mpd)?;
+    Ok(out)
 }
 
-pub fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
+pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
     out.write_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
     write!(
         out,

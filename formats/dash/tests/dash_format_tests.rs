@@ -80,7 +80,7 @@ fn static_vod_mpd_roundtrip() {
         }],
     };
 
-    let xml = mpd.to_xml();
+    let xml = mpd.try_to_xml().unwrap();
     let parsed = parse_mpd(&xml).unwrap();
     assert_eq!(parsed, mpd);
 }
@@ -191,7 +191,7 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
         }],
     };
 
-    let xml = mpd.to_xml();
+    let xml = mpd.try_to_xml().unwrap();
     let parsed = parse_mpd(&xml).unwrap();
     assert_eq!(parsed, mpd);
 }
@@ -491,6 +491,15 @@ fn dash_review_regressions_safe_xml_cdata_entities_templates_and_validation() {
     let mut bad_ctrl_mpd = mpd.clone();
     bad_ctrl_mpd.profiles = "urn:bad\0profile".to_owned();
     assert!(bad_ctrl_mpd.validate().is_err());
+    assert!(bad_ctrl_mpd.try_to_xml().is_err());
+    assert!(dash_formats::writer::render_mpd(&bad_ctrl_mpd).is_err());
+    let mut prefix = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(
+        bad_ctrl_mpd
+            .encode(&mut ByteWriter::new(&mut prefix))
+            .is_err()
+    );
+    assert_eq!(prefix.as_ref(), b"prefix");
 
     let mut bad_ato_mpd = mpd;
     bad_ato_mpd.periods[0].adaptation_sets[0].representations[0]
@@ -589,11 +598,135 @@ fn xml_element_nesting_depth_enforces_max_across_parse_and_inspect() {
 }
 
 #[test]
+fn xml_rejection_stops_all_cursors_at_the_offending_token_and_covers_it_in_ancestors() {
+    use wire_codec::{ByteReader, InspectTextReader, PlainTextReader, TextCursor};
+
+    let root = "<MPD profiles='p' minBufferTime='PT1S'>";
+    for (before, bad, after) in [
+        (
+            "\u{feff}".to_owned(),
+            "\u{feff}",
+            "<MPD profiles='p' minBufferTime='PT1S'/>   ",
+        ),
+        (
+            String::new(),
+            "\u{a0}",
+            "<MPD profiles='p' minBufferTime='PT1S'/>",
+        ),
+        (
+            String::new(),
+            "text",
+            "<MPD profiles='p' minBufferTime='PT1S'/>",
+        ),
+        (root.to_owned(), "杂散", "</MPD>"),
+        (format!("{root}<Period>"), "</Wrong>", "</MPD>"),
+        (
+            format!("{root}<Period><BaseURL>"),
+            "<bad/>",
+            "</BaseURL></Period></MPD>",
+        ),
+        (format!("{root}</MPD>"), "<Extra/>", "\n"),
+        (format!("{root}</MPD>"), "\u{3000}", ""),
+    ] {
+        let xml = format!("{before}{bad}{after}");
+        let mut plain = PlainTextReader::new(&xml);
+        let mut inspect = InspectTextReader::new_root(Mpd::SCHEMA.root, &xml);
+        let mut bytes = ByteReader::from_slice(xml.as_bytes());
+        let err = Mpd::decode_text(&mut plain).unwrap_err().to_string();
+        let result = Mpd::decode_text(&mut inspect);
+        assert_eq!(result.as_ref().unwrap_err().to_string(), err, "{xml}");
+        assert_eq!(
+            Mpd::decode(&mut bytes).unwrap_err().to_string(),
+            err,
+            "{xml}"
+        );
+        assert_eq!(plain.current_offset(), before.len(), "{xml}");
+        assert_eq!(inspect.current_offset(), before.len(), "{xml}");
+        assert_eq!(bytes.remaining(), bad.len() + after.len(), "{xml}");
+        let report = inspect.finish(result);
+        let diag = &report.tree.diagnostics[0];
+        assert_eq!(
+            diag.span.byte_range(),
+            before.len()..before.len() + bad.len(),
+            "{xml}"
+        );
+        for node in &report.tree.nodes {
+            if let Some(parent) = node.parent {
+                let scope = report.tree.nodes[parent.index()].span;
+                assert!(
+                    scope.start <= node.span.start && node.span.end <= scope.end,
+                    "{xml}: {node:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn xml_attribute_references_decode_typed_values_and_keep_their_source_ranges() {
+    let xml = r#"<MPD profiles="p" type="st&#97;tic" minBufferTime="PT&#49;S">
+      <Period start="PT&#48;S">
+        <AdaptationSet id="&#55;" segmentAlignment="tr&#117;e" startWithSAP="&#49;">
+          <Representation id="X" bandwidth="&#49;000000" width="&#54;40">
+            <SegmentTemplate timescale="&#49;000" startNumber="&#50;" media="$Number$.m4s"
+                availabilityTimeComplete="&#49;" availabilityTimeOffset="&#48;.25">
+              <SegmentTimeline><S t="&#48;" d="&#49;000" r="&#45;1"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let plain = parse_mpd(xml).unwrap();
+    let report = Mpd::inspect_text(xml);
+    assert_eq!(report.parsed.unwrap(), plain);
+    assert_eq!(plain.mpd_type, MpdType::Static);
+    assert_eq!(plain.min_buffer_time.as_secs_f64(), 1.0);
+    let aset = &plain.periods[0].adaptation_sets[0];
+    assert_eq!(aset.id, Some(7));
+    assert_eq!(aset.segment_alignment, Some(true));
+    assert_eq!(aset.start_with_sap, Some(1));
+    let rep = &aset.representations[0];
+    assert_eq!(rep.bandwidth, 1_000_000);
+    assert_eq!(rep.width, Some(640));
+    let template = rep.segment_template.as_ref().unwrap();
+    assert_eq!(template.start_number, 2);
+    assert_eq!(template.timescale, 1000);
+    assert_eq!(template.availability_time_complete, Some(true));
+    assert_eq!(template.availability_time_offset, Some(0.25));
+    assert_eq!(template.timeline[0].r, Some(-1));
+    for (path, raw) in [
+        ("mpd_type", "st&#97;tic"),
+        ("min_buffer_time.seconds", "PT&#49;S"),
+        (
+            "period[0].adaptation_sets[0].representations[0].bandwidth",
+            "&#49;000000",
+        ),
+    ] {
+        let field = report.tree.find_by_path(path).unwrap();
+        assert_eq!(&xml[field.span.byte_range()], raw);
+    }
+    let invalid = xml.replace("&#49;000000", "&#120;000000");
+    let report = Mpd::inspect_text(&invalid);
+    assert!(matches!(
+        report.parsed,
+        Err(DashFormatError::InvalidNumber { .. })
+    ));
+    assert_eq!(
+        &invalid[report.tree.diagnostics[0].span.byte_range()],
+        "&#120;000000"
+    );
+}
+
+#[test]
 fn xml_cursor_keeps_raw_utf8_ranges_while_decoding_escaped_values() {
     let xml = "\u{feff}<?xml version='1.0'?><!--开头--><d:MPD xmlns:d='urn:mpeg:dash:schema:mpd:2011' profiles='x&amp;y' minBufferTime='PT1S'><d:Period id='甲&amp;乙'><BaseURL>前<![CDATA[<a>]]>&amp;&#x4E2D;</BaseURL><Extra value='a>b'><Extra/>text</Extra></d:Period></d:MPD>";
     let report = Mpd::inspect_text(xml);
     let parsed = parse_mpd(xml).unwrap();
     assert_eq!(report.parsed.unwrap(), parsed);
+    assert_eq!(
+        Mpd::decode_exact(bytes::Bytes::from_static(xml.as_bytes())).unwrap(),
+        parsed
+    );
     assert_eq!(parsed.profiles, "x&y");
     assert_eq!(parsed.periods[0].base_url.as_deref(), Some("前<a>&中"));
     for (path, expected) in [

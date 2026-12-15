@@ -32,7 +32,9 @@ fn invalid(error: impl fmt::Display) -> XmlError {
 pub struct Attribute<'a> {
     pub name: &'a str,
     /// Exact unquoted slice in the original document, including entity references.
-    pub value: &'a str,
+    pub raw: &'a str,
+    /// Value for semantic parsing. Borrowed when no references need expansion.
+    pub value: Cow<'a, str>,
 }
 
 pub struct StartTag<'a> {
@@ -144,8 +146,11 @@ fn start_tag<'a>(event: BytesStart<'_>, raw: &'a str, self_closing: bool) -> Res
         if value.contains('<') {
             return Err(invalid("unescaped '<' in attribute"));
         }
-        unescape(value)?;
-        attrs.push(Attribute { name, value });
+        attrs.push(Attribute {
+            name,
+            raw: value,
+            value: unescape(value)?,
+        });
     }
     Ok(StartTag {
         name,
@@ -160,6 +165,10 @@ enum Token<'a> {
     End,
     Text(Cow<'a, str>),
     Eof,
+}
+
+fn xml_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
 }
 
 pub struct XmlReader<'a> {
@@ -196,15 +205,31 @@ impl<'a> XmlReader<'a> {
     }
 
     /// The failing token remains unconsumed on both the plain and inspect paths.
+    /// Token errors are terminal. Recreate the reader to parse a different document.
     pub fn remaining(&self) -> &'a str {
         &self.input[self.position..]
     }
 
-    fn next(
+    /// Commit only after both the XML grammar and the caller's content model
+    /// accept the token. Comments and processing instructions are transparent.
+    fn next<T>(
         &mut self,
         c: &mut impl TextCursor<'a>,
         field: FieldSpec,
-    ) -> Result<(usize, Token<'a>)> {
+        mut accept: impl FnMut(usize, Token<'a>) -> Result<Option<T>>,
+    ) -> Result<T> {
+        // quick-xml has already read a rejected event. Resuming from its next
+        // event would pair that event with the rejected token's source range.
+        if self.reader.buffer_position() as usize != self.position {
+            return Err(invalid("cannot resume after a rejected XML token"));
+        }
+        // quick-xml would strip another BOM without including its bytes in
+        // buffer_position(). The optional document BOM was handled in new().
+        if self.position == 0 && self.input.starts_with('\u{feff}') {
+            let bom = &self.input[..'\u{feff}'.len_utf8()];
+            c.try_map_str::<(), _, _>(field, bom, |_| Err(invalid("duplicate UTF-8 BOM")))?;
+            unreachable!()
+        }
         loop {
             let start = self.position;
             let event = self.reader.read_event();
@@ -213,17 +238,22 @@ impl<'a> XmlReader<'a> {
                 .input
                 .get(start..end)
                 .ok_or_else(|| invalid("invalid token boundary"))?;
-            let token = self.decode_event(c, event, raw);
-            let token = match token {
-                Ok(token) => token,
+            let value = self
+                .decode_event(c, event, raw)
+                .and_then(|token| match token {
+                    Some(token) => accept(start, token),
+                    None => Ok(None),
+                });
+            let value = match value {
+                Ok(value) => value,
                 Err(err) => {
                     c.try_map_str::<(), _, _>(field, raw, |_| Err(err))?;
                     unreachable!()
                 }
             };
             self.position = end;
-            if let Some(token) = token {
-                return Ok((start, token));
+            if let Some(value) = value {
+                return Ok(value);
             }
         }
     }
@@ -265,6 +295,9 @@ impl<'a> XmlReader<'a> {
             Event::CData(_) | Event::GeneralRef(_) if self.depth == 0 => {
                 return Err(invalid("character data outside the document element"));
             }
+            Event::Text(_) if self.depth == 0 && !raw.chars().all(xml_space) => {
+                return Err(invalid("text outside the document element"));
+            }
             Event::Text(_) if raw.contains("]]>") => {
                 return Err(invalid("CDATA terminator in text"));
             }
@@ -295,16 +328,22 @@ impl<'a> XmlReader<'a> {
         c: &mut impl TextCursor<'a>,
         field: FieldSpec,
     ) -> Result<Option<StartTag<'a>>> {
-        loop {
-            match self.next(c, field)?.1 {
-                Token::Start(tag) => return Ok(Some(tag)),
-                Token::End | Token::Eof => return Ok(None),
-                Token::Text(s) if s.trim().is_empty() => {}
-                Token::Text(_) => {
-                    return Err(invalid("unexpected character data between elements"));
-                }
-            }
-        }
+        self.next(c, field, |_, token| match token {
+            Token::Start(tag) => Ok(Some(Some(tag))),
+            Token::End | Token::Eof => Ok(Some(None)),
+            Token::Text(s) if s.chars().all(xml_space) => Ok(None),
+            Token::Text(_) => Err(invalid("unexpected character data between elements")),
+        })
+    }
+
+    /// After the root element only XML whitespace, comments and processing
+    /// instructions are allowed.
+    pub fn finish(&mut self, c: &mut impl TextCursor<'a>, field: FieldSpec) -> Result<()> {
+        self.next(c, field, |_, token| match token {
+            Token::Eof => Ok(Some(())),
+            Token::Text(s) if s.chars().all(xml_space) => Ok(None),
+            _ => Err(invalid("unexpected content after the document element")),
+        })
     }
 
     fn current_start(&self, tag: &StartTag<'_>) -> std::result::Result<usize, WireCodecError> {
@@ -327,7 +366,7 @@ impl<'a> XmlReader<'a> {
         if !tag.self_closing {
             let depth = self.depth;
             while self.depth >= depth {
-                self.next(c, field)?;
+                self.next(c, field, |_, _| Ok(Some(())))?;
             }
         }
         Ok(&self.input[start..self.position])
@@ -340,18 +379,18 @@ impl<'a> XmlReader<'a> {
     ) -> Result<(&'a str, String)> {
         let start = self.position;
         let mut value = String::new();
-        loop {
-            let (offset, token) = self.next(c, field)?;
-            match token {
-                Token::Text(text) => value.push_str(&text),
-                Token::End => {
-                    return Ok((self.input[start..offset].trim(), value.trim().to_owned()));
-                }
-                Token::Start(_) | Token::Eof => {
-                    return Err(invalid("expected text and a closing tag"));
-                }
+        let end = self.next(c, field, |offset, token| match token {
+            Token::Text(text) => {
+                value.push_str(&text);
+                Ok(None)
             }
-        }
+            Token::End => Ok(Some(offset)),
+            Token::Start(_) | Token::Eof => Err(invalid("expected text and a closing tag")),
+        })?;
+        Ok((
+            self.input[start..end].trim_matches(xml_space),
+            value.trim_matches(xml_space).to_owned(),
+        ))
     }
 
     /// The end of the element is known only after decoding its children. Record it
@@ -394,13 +433,27 @@ mod tests {
         let mut cursor = PlainTextReader::new(input);
         let _root = xml.next_child(&mut cursor, field).unwrap().unwrap();
         let child = xml.next_child(&mut cursor, field).unwrap().unwrap();
-        assert_eq!(child.attrs[0].value, "&amp;");
+        assert_eq!(child.attrs[0].raw, "&amp;");
+        assert_eq!(child.attrs[0].value, "&");
         assert_eq!(
             xml.skip(&mut cursor, &child, field).unwrap(),
             "<x a='&amp;'><x/></x>"
         );
         assert!(xml.skip(&mut cursor, &child, field).is_err());
         assert_eq!(xml.remaining(), "<end/></root>");
+    }
+
+    #[test]
+    fn rejected_child_does_not_let_a_subsequent_read_skip_ahead() {
+        let input = "<root>text<next/></root>";
+        let field = XmlTest::F.token;
+        let mut xml = XmlReader::new(input, 3, field, field);
+        let mut cursor = PlainTextReader::new(input);
+        xml.next_child(&mut cursor, field).unwrap().unwrap();
+        for _ in 0..2 {
+            assert!(xml.next_child(&mut cursor, field).is_err());
+            assert_eq!(xml.remaining(), "text<next/></root>");
+        }
     }
 
     #[test]

@@ -98,12 +98,13 @@ impl IsoDuration {
         self.seconds
     }
 
-    pub fn decode_from_cursor<'a, C: TextCursor<'a>>(
+    pub(crate) fn decode_from_cursor<'a, C: TextCursor<'a>>(
         c: &mut C,
         raw: &'a str,
+        value: &str,
     ) -> DashFormatResult<Self> {
-        let secs = c.try_map_float_str(Self::F.seconds, raw, |s| {
-            let parsed = parse_iso8601_duration(s)?;
+        let secs = c.try_map_float_str(Self::F.seconds, raw, |_| {
+            let parsed = parse_iso8601_duration(value)?;
             Ok::<_, DashFormatError>((parsed, parsed))
         })?;
         Ok(Self { seconds: secs })
@@ -128,7 +129,7 @@ impl TextInspect for IsoDuration {
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         let raw = cursor.remaining_str().trim();
-        Self::decode_from_cursor(cursor, raw)
+        Self::decode_from_cursor(cursor, raw, raw)
     }
 }
 

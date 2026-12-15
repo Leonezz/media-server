@@ -53,7 +53,9 @@ pub(crate) async fn serve(
             .await?;
 
             let mpd = build_mpd(snapshots, &query_suffix);
-            let body = mpd.to_xml();
+            let body = mpd
+                .try_to_xml()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             CmafPackagerObs::record_egress_bytes(&ctx.observability, "dash", body.len() as u64);
             Ok((
                 [
