@@ -3,24 +3,31 @@ use super::*;
 #[tokio::test]
 async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playlist_and_init_order()
 {
-    check_layer_switch(false).await;
+    check_layer_switch(false, true).await;
 }
 
 #[tokio::test]
 async fn e2e_ll_hls_switch_skips_dependent_part_and_resumes_on_new_layer_keyframe() {
-    check_layer_switch(true).await;
+    check_layer_switch(true, false).await;
 }
 
-async fn check_layer_switch(partial: bool) {
+#[tokio::test]
+async fn e2e_ll_hls_ordered_keeps_old_layer_until_next_independent_part() {
+    check_layer_switch(true, true).await;
+}
+
+async fn check_layer_switch(partial: bool, ordered: bool) {
     use std::sync::{Arc, Mutex};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         sync::Notify,
     };
 
-    let (init_mp4, segments) = build_video_only_fmp4_segments(&[(5, 640, 30), (5, 640, 30)]);
+    let (init_mp4, segments) =
+        build_video_only_fmp4_segments(&[(5, 640, 30), (5, 640, 30), (5, 640, 30)]);
     let seg_0 = segments[0].clone();
-    let seg_1 = segments[1].clone();
+    let dep = segments[1].clone();
+    let seg_1 = segments[if partial { 2 } else { 1 }].clone();
 
     let low_seg_started = Arc::new(Notify::new());
     let release_low_seg = Arc::new(Notify::new());
@@ -37,6 +44,7 @@ async fn check_layer_switch(partial: bool) {
             let init = init_mp4.clone();
             let s0 = seg_0.clone();
             let s1 = seg_1.clone();
+            let dependent = dep.clone();
             let started = started_srv.clone();
             let release = release_srv.clone();
             let log = log_srv.clone();
@@ -96,7 +104,13 @@ async fn check_layer_switch(partial: bool) {
                         release.notified().await;
                         let _ = sock.write_all(&s0[16..]).await;
                     } else if path.ends_with("/dependent.m4s") {
-                        panic!("requested dependent part after layer switch");
+                        assert!(ordered && path == "/layers/low/dependent.m4s");
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            dependent.len()
+                        );
+                        sock.write_all(hdr.as_bytes()).await.unwrap();
+                        sock.write_all(&dependent).await.unwrap();
                     } else if path.ends_with("/seg_0.m4s") {
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
@@ -120,7 +134,7 @@ async fn check_layer_switch(partial: bool) {
     let url = Url::parse(&format!("http://{addr}/master.m3u8")).unwrap();
     let cfg = HlsClientConfig {
         preferred_layer: Some("low".into()),
-        session: if partial {
+        session: if !ordered {
             SessionOptions::default()
         } else {
             SessionOptions::ordered()
@@ -161,27 +175,31 @@ async fn check_layer_switch(partial: bool) {
             video_frames += 1;
         }
     }
-    assert_eq!(video_frames, 10);
+    assert_eq!(video_frames, if partial && ordered { 15 } else { 10 });
     if partial {
-        assert_eq!(rep.parts_fetched, 2);
-        assert_eq!(rep.parts_skipped, 1);
+        assert_eq!(rep.parts_fetched, if ordered { 3 } else { 2 });
+        assert_eq!(rep.parts_skipped, u64::from(!ordered));
     } else {
         assert_eq!(rep.segments_fetched, 2);
     }
 
     let observed = request_log.lock().unwrap().clone();
-    assert_eq!(
-        observed,
-        vec![
-            "/master.m3u8",
+    let mut expected = vec![
+        "/master.m3u8",
+        "/layers/low/index.m3u8",
+        "/layers/low/init.mp4",
+        "/layers/low/seg_0.m4s",
+        "/layers/high/index.m3u8",
+    ];
+    if partial && ordered {
+        expected.extend([
             "/layers/low/index.m3u8",
-            "/layers/low/init.mp4",
-            "/layers/low/seg_0.m4s",
+            "/layers/low/dependent.m4s",
             "/layers/high/index.m3u8",
-            "/layers/high/init.mp4",
-            "/layers/high/seg_1.m4s",
-        ]
-    );
+        ]);
+    }
+    expected.extend(["/layers/high/init.mp4", "/layers/high/seg_1.m4s"]);
+    assert_eq!(observed, expected);
 }
 
 #[tokio::test]

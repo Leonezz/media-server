@@ -8,7 +8,7 @@ use dash_formats::{
 use super::{MAX_DYNAMIC_WINDOW_SEGMENTS, MAX_MANIFEST_EXPANDED_SEGMENTS};
 use crate::errors::{DashClientError, DashClientResult};
 
-fn effective_period_start_secs(mpd: &Mpd, period_idx: usize) -> f64 {
+pub(super) fn effective_period_start_secs(mpd: &Mpd, period_idx: usize) -> f64 {
     let mut acc = 0.0f64;
     for (idx, p) in mpd.periods.iter().enumerate() {
         if let Some(start) = p.start {
@@ -53,7 +53,7 @@ pub(super) fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-fn period_elapsed_secs(mpd: &Mpd, period_idx: usize, now_unix_ms: i64) -> Option<f64> {
+pub(super) fn period_elapsed_secs(mpd: &Mpd, period_idx: usize, now_unix_ms: i64) -> Option<f64> {
     let ast_ms = mpd
         .availability_start_time
         .as_deref()
@@ -73,9 +73,12 @@ fn period_elapsed_secs(mpd: &Mpd, period_idx: usize, now_unix_ms: i64) -> Option
 /// Availability offsets permit early requests, never an early Period change.
 pub(super) fn period_closed(mpd: &Mpd, period_idx: usize, now_unix_ms: i64) -> bool {
     mpd.mpd_type != MpdType::Dynamic
-        || period_elapsed_secs(mpd, period_idx, now_unix_ms)
-            .zip(period_bound_duration_secs(mpd, period_idx))
-            .is_some_and(|(elapsed, duration)| elapsed >= duration)
+        || period_bound_duration_secs(mpd, period_idx).is_some_and(|duration| {
+            period_elapsed_secs(mpd, period_idx, now_unix_ms)
+                .map_or(period_idx + 1 < mpd.periods.len(), |elapsed| {
+                    elapsed >= duration
+                })
+        })
 }
 
 const TWO_POW_64_F64: f64 = 18_446_744_073_709_551_616.0;
@@ -164,6 +167,7 @@ fn resolve_timeline_entry_count(
             // ISO/IEC 23009-1 §5.3.9.6.1: negative `@r` (typically `r="-1"`) repeats `d`
             // up to the next `<S t="...">` start time, Period end, or current live edge.
             let next_t = tpl.timeline.get(idx + 1).and_then(|n| n.t);
+            let mut closed_tail = false;
             let end_ticks = if let Some(nt) = next_t {
                 if nt < t0 {
                     return Err(DashClientError::InvalidManifest(
@@ -203,6 +207,7 @@ fn resolve_timeline_entry_count(
                     }
                     None => None,
                 };
+                closed_tail = period_end.is_some_and(|end| live_end.is_none_or(|edge| edge >= end));
                 match (period_end, live_end) {
                     (Some(pe), Some(le)) => Some(pe.min(le)),
                     (Some(pe), None) => Some(pe),
@@ -213,11 +218,21 @@ fn resolve_timeline_entry_count(
                 }
             };
             Ok(match end_ticks {
+                Some(end_t) if closed_tail && end_t > t0 => (end_t - t0).div_ceil(entry.d),
                 Some(end_t) if end_t > t0 => (end_t - t0) / entry.d,
                 _ => 0,
             })
         }
     }
+}
+
+/// Availability is a moving window. A published or inferable tail survives
+/// clipping and deferral of the active CTE segment until Period settlement.
+#[derive(Default)]
+pub(super) struct SegmentWindow {
+    pub(super) available: Vec<(u64, Option<u64>)>,
+    pub(super) declared_through: Option<u64>,
+    pub(super) covers_period: bool,
 }
 
 pub(super) fn expand_available_segments(
@@ -228,7 +243,7 @@ pub(super) fn expand_available_segments(
     last_consumed: Option<u64>,
     now_unix_ms: i64,
     remaining_budget: &mut usize,
-) -> DashClientResult<Vec<(u64, Option<u64>)>> {
+) -> DashClientResult<SegmentWindow> {
     if tpl.timescale == 0 {
         return Err(DashClientError::InvalidManifest(
             "<SegmentTemplate> timescale must be non-zero",
@@ -292,10 +307,40 @@ pub(super) fn expand_available_segments(
             timeline_end_ticks = timeline_end_ticks.max(next_cur_t);
         }
 
+        let period_end = period_dur
+            .map(|dur| {
+                let ticks = checked_secs_to_ticks_round(dur, timescale)?;
+                pto.checked_add(ticks)
+                    .ok_or(DashClientError::InvalidManifest(
+                        "Period end exceeds the segment timestamp range",
+                    ))
+            })
+            .transpose()?;
+        let covers_period = period_end.is_none_or(|end| timeline_end_ticks >= end);
+        let mut declared_through = (scan_num > tpl.start_number).then(|| scan_num - 1);
+        // An open-ended S declares repeats up to the known Period end even
+        // while only its current prefix is fetchable.
+        if let Some(end) = period_end
+            && end > timeline_end_ticks
+            && let Some(last) = tpl.timeline.last()
+            && last.r.is_some_and(|r| r < 0)
+        {
+            let missing = (end - timeline_end_ticks).div_ceil(last.d);
+            declared_through = Some(scan_num.checked_add(missing - 1).ok_or(
+                DashClientError::InvalidManifest("Period segment number overflow"),
+            )?);
+        }
         let window_start_ticks = if is_live {
             if let Some(tsbd) = mpd.time_shift_buffer_depth {
                 let tsbd_ticks = checked_secs_to_ticks_ceil(tsbd.as_secs_f64(), timescale)?;
-                Some(timeline_end_ticks.saturating_sub(tsbd_ticks))
+                let mut edge = timeline_end_ticks;
+                if let Some(elapsed) = live_elapsed
+                    && period_dur.is_some_and(|d| elapsed >= d)
+                {
+                    edge = edge
+                        .max(pto.saturating_add(checked_secs_to_ticks_floor(elapsed, timescale)?));
+                }
+                Some(edge.saturating_sub(tsbd_ticks))
             } else {
                 None
             }
@@ -340,7 +385,11 @@ pub(super) fn expand_available_segments(
             num = next_num;
             cur_t = Some(next_cur_t);
         }
-        return Ok(out);
+        return Ok(SegmentWindow {
+            available: out,
+            declared_through,
+            covers_period,
+        });
     }
 
     if tpl.duration == Some(0) {
@@ -349,15 +398,27 @@ pub(super) fn expand_available_segments(
         ));
     }
     let Some(dur) = tpl.duration else {
-        return Ok(Vec::new());
+        return Ok(SegmentWindow::default());
     };
     let seg_dur_secs = (dur as f64) / timescale_f;
 
-    if is_live {
+    let mut window = SegmentWindow {
+        covers_period: true,
+        ..Default::default()
+    };
+    if let Some(duration) = period_dur {
+        let count = checked_secs_to_ticks_ceil(duration, timescale)?
+            .div_ceil(dur)
+            .max(1);
+        window.declared_through = Some(tpl.start_number.checked_add(count - 1).ok_or(
+            DashClientError::InvalidManifest("Period segment number overflow"),
+        )?);
+    }
+    if is_live && (live_elapsed.is_some() || !period_closed(mpd, period_idx, now_unix_ms)) {
         if let Some(elapsed) = live_elapsed {
             let complete = period_dur.is_some_and(|end| elapsed >= end);
             if elapsed < seg_dur_secs && !complete {
-                return Ok(Vec::new());
+                return Ok(window);
             }
             let elapsed_ticks = checked_secs_to_ticks_floor(elapsed, timescale)?;
             let mut avail_count = elapsed_ticks / dur;
@@ -372,7 +433,7 @@ pub(super) fn expand_available_segments(
                 };
             }
             if avail_count == 0 {
-                return Ok(Vec::new());
+                return Ok(window);
             }
             let latest_k = avail_count - 1;
             let tsbd_first_k = if let Some(tsbd) = mpd.time_shift_buffer_depth {
@@ -386,7 +447,10 @@ pub(super) fn expand_available_segments(
                 .filter(|&last| last >= tpl.start_number)
                 .map(|last| (last - tpl.start_number).min(latest_k))
                 .unwrap_or(0);
-            let first_k = tsbd_first_k.max(consumed_first_k).min(latest_k);
+            let first_k = tsbd_first_k.max(consumed_first_k);
+            if first_k > latest_k {
+                return Ok(window);
+            }
 
             let _ =
                 tpl.start_number
@@ -411,15 +475,18 @@ pub(super) fn expand_available_segments(
             for k in first_k..=latest_k {
                 out.push((tpl.start_number + k, Some(pto + k * dur)));
             }
-            return Ok(out);
+            window.available = out;
+            return Ok(window);
         }
         let _ = consume_expansion_budget(remaining_budget, 1)?;
-        return Ok(vec![(tpl.start_number, Some(pto))]);
+        window.available.push((tpl.start_number, Some(pto)));
+        return Ok(window);
     }
 
     let Some(total_secs) = period_dur else {
         let _ = consume_expansion_budget(remaining_budget, 1)?;
-        return Ok(vec![(tpl.start_number, Some(pto))]);
+        window.available.push((tpl.start_number, Some(pto)));
+        return Ok(window);
     };
     let total_ticks = checked_secs_to_ticks_ceil(total_secs, timescale)?;
     let count = total_ticks.div_ceil(dur).max(1);
@@ -445,5 +512,6 @@ pub(super) fn expand_available_segments(
     for i in 0..count {
         out.push((tpl.start_number + i, Some(pto + i * dur)));
     }
-    Ok(out)
+    window.available = out;
+    Ok(window)
 }

@@ -130,6 +130,14 @@ impl<S: FrameSink> DeliveryDriver<S> {
             self.feedback = q.waiting_for_keyframe() && (!waiting || self.feedback);
         }
     }
+    pub fn require_video_keyframe(&mut self) {
+        if let Queue::Live(q) = &mut self.queue {
+            let waiting = q.waiting_for_keyframe();
+            q.require_video_keyframe(tokio::time::Instant::now().into_std());
+            self.feedback = q.waiting_for_keyframe() && (!waiting || self.feedback);
+        }
+    }
+
     pub fn offer(&mut self, item: SequencedMediaFrame) -> ClientUtilsResult<()> {
         let now = tokio::time::Instant::now().into_std();
         match &mut self.queue {

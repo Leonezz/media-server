@@ -203,6 +203,16 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         }
     }
 
+    /// A gap or stream restart invalidates inter-frame dependencies even
+    /// when the next decoder configuration compares equal to the old one.
+    pub fn require_video_keyframe(&mut self, now: Instant) {
+        if self.video && self.decodable {
+            self.generation += 1;
+            self.decodable = false;
+        }
+        self.wait_for_keyframe(now);
+    }
+
     pub fn wait_for_keyframe(&mut self, now: Instant) {
         if self.video && !self.decodable {
             self.waiting_until
@@ -619,6 +629,22 @@ mod tests {
         assert_eq!(q.deadline(), Some(end));
         assert_eq!(q.expire(end), Err(DeliveryError::RecoveryTimeout));
     }
+    #[test]
+    fn decoder_restart_with_unchanged_config_has_one_recovery_deadline() {
+        let now = Instant::now();
+        let mut q = queue(10, true);
+        q.offer(header(320, "low"), now).unwrap();
+        q.offer(video(0, true, "low"), now).unwrap();
+        while q.pop_front().is_some() {}
+        q.require_video_keyframe(now);
+        let end = q.deadline().unwrap();
+        q.require_video_keyframe(now + Duration::from_secs(1));
+        assert_eq!(q.deadline(), Some(end));
+        assert_eq!(q.expire(end), Err(DeliveryError::RecoveryTimeout));
+        q.set_video_track(false, end);
+        assert_eq!(q.deadline(), None);
+    }
+
     #[test]
     fn negotiated_video_wait_survives_audio_and_clears_on_keyframe_or_withdrawal() {
         let now = Instant::now();

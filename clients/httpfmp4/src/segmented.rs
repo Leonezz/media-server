@@ -15,8 +15,8 @@ use tokio::sync::mpsc::{self, error::TryRecvError};
 
 mod driver;
 pub use driver::{
-    ManifestFetchOutcome, SegmentKind, SegmentStreamOutcome, SegmentedConfig, SegmentedDriver,
-    TrackInput,
+    ManifestFetchOutcome, MediaProgress, SegmentContinuation, SegmentKind, SegmentStreamOutcome,
+    SegmentedConfig, SegmentedDriver, TrackInput,
 };
 
 /// Maximum byte slice fed into [`crate::engine::HttpFmp4DemuxEngine`] in one synchronous step.
@@ -25,6 +25,14 @@ pub const DEMUX_CHUNK_STEP_BYTES: usize = 16 * 1024;
 /// Maximum decoded [`SequencedMediaFrame`]s offered to [`DeliveryDriver`] before pumping the sink
 /// and cooperatively yielding to consumer tasks.
 pub const DELIVERY_BATCH_FRAMES: usize = 8;
+
+/// Validate manifest-provided delays before committing a reload plan. Keep
+/// timeouts representable on platforms using signed nanosecond clocks.
+pub fn reload_duration(seconds: f64) -> Option<std::time::Duration> {
+    let delay = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+    i64::try_from(delay.as_nanos()).ok()?;
+    Some(delay)
+}
 
 /// Protocol-neutral byte range (`Range: bytes=offset-(offset+length-1)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

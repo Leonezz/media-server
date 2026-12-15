@@ -41,6 +41,162 @@ fn take_segment(engine: &mut DashPullEngine, expected: &str) {
 }
 
 #[test]
+fn eviction_settles_the_whole_period_including_unavailable_and_deferred_segments() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    for (size, explicit) in [(10, false), (3, true)] {
+        for ordered in [false, true] {
+            for anonymous in [false, true] {
+                let mut xml = live_periods(size, true, 60, explicit);
+                let mut next = live_periods(size, false, 60, explicit);
+                if explicit {
+                    xml=xml.replacen("duration=\"1\"","timescale=\"1\"",1)
+                        .replacen("availabilityTimeComplete=\"false\"/>",r#"availabilityTimeComplete="false"><SegmentTimeline><S t="0" d="1" r="2"/></SegmentTimeline></SegmentTemplate>"#,1);
+                }
+                if anonymous {
+                    xml = xml.replace("id=\"p0\" ", "").replace("id=\"p1\" ", "");
+                    next = next.replace("id=\"p1\" ", "");
+                }
+                let mut engine =
+                    DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+                        .with_require_complete(ordered);
+                engine.schedule_manifest_at(&url, &xml, 2800).unwrap();
+                take_segment(&mut engine, "/p0-1.m4s");
+                take_segment(&mut engine, "/p0-2.m4s");
+                let result = engine.schedule_manifest_at(&url, &next, (size as i64 + 3) * 1000);
+                if ordered {
+                    assert!(matches!(
+                        result,
+                        Err(DashClientError::MissingSegment { number: 3 })
+                    ));
+                } else {
+                    result.unwrap();
+                    assert_eq!(engine.segments_skipped(), size - 2);
+                    assert!(engine.primary.awaiting_video_keyframe);
+                    take_segment(&mut engine, "/p1-1.m4s");
+                    engine
+                        .schedule_manifest_at(&url, &next, (size as i64 + 3) * 1000)
+                        .unwrap();
+                    assert_eq!(engine.segments_skipped(), size - 2);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn period_transition_waits_for_the_declared_timeline_and_works_without_ast() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let xml = live_periods(3,true,60,false)
+        .replacen("duration=\"1\"","timescale=\"1\" presentationTimeOffset=\"5\"",1)
+        .replacen("availabilityTimeComplete=\"true\"/>",r#"availabilityTimeComplete="true"><SegmentTimeline><S t="5" d="1" r="1"/></SegmentTimeline></SegmentTemplate>"#,1);
+    for ast in [true, false] {
+        let mpd = if ast {
+            xml.clone()
+        } else {
+            xml.replace("availabilityStartTime=\"1970-01-01T00:00:00Z\"", "")
+        };
+        let mut engine =
+            DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+                .with_require_complete(true);
+        engine.schedule_manifest_at(&url, &mpd, 2100).unwrap();
+        take_segment(&mut engine, "/p0-1.m4s");
+        take_segment(&mut engine, "/p0-2.m4s");
+        engine.schedule_manifest_at(&url, &mpd, 4500).unwrap();
+        assert!(matches!(
+            engine.next_action().unwrap(),
+            DashAction::WaitThenReload { .. }
+        ));
+        engine
+            .schedule_manifest_at(&url, &mpd.replace(" r=\"1\"", " r=\"2\""), 4500)
+            .unwrap();
+        take_segment(&mut engine, "/p0-3.m4s");
+        take_segment(&mut engine, "/p1-1.m4s");
+    }
+}
+
+#[test]
+fn open_repeat_counts_a_short_last_segment_only_at_the_period_end() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let xml = live_periods(3,true,60,false)
+        .replacen("duration=\"1\"","timescale=\"1\"",1)
+        .replacen("availabilityTimeComplete=\"true\"/>",r#"availabilityTimeComplete="true"><SegmentTimeline><S t="0" d="2" r="-1"/></SegmentTimeline></SegmentTemplate>"#,1);
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
+    take_segment(&mut engine, "/p0-1.m4s");
+    assert!(matches!(
+        engine.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+    engine.schedule_manifest_at(&url, &xml, 4500).unwrap();
+    take_segment(&mut engine, "/p0-2.m4s");
+    take_segment(&mut engine, "/p1-1.m4s");
+}
+
+#[test]
+fn first_live_media_joins_current_period_even_after_an_empty_manifest() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    for saw_empty in [false, true] {
+        for ordered in [false, true] {
+            for depth in [4, 60] {
+                let mut engine =
+                    DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+                        .with_require_complete(ordered);
+                if saw_empty {
+                    engine
+                        .schedule_manifest_at(&url, &live_periods(2, true, depth, false), 500)
+                        .unwrap();
+                    assert!(matches!(
+                        engine.next_action().unwrap(),
+                        DashAction::WaitThenReload { .. }
+                    ));
+                }
+                engine
+                    .schedule_manifest_at(&url, &live_periods(2, !saw_empty, depth, false), 17500)
+                    .unwrap();
+                take_segment(&mut engine, "/p1-14.m4s");
+                take_segment(&mut engine, "/p1-15.m4s");
+                assert_eq!(engine.segments_skipped(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn switching_representation_requires_random_access_in_both_policies() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let xml = live_periods(10, true, 60, false);
+    for ordered in [true, false] {
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(ordered);
+        engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
+        take_segment(&mut engine, "/p0-1.m4s");
+        engine.set_preferred_layer(Some("high".into())).unwrap();
+        engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
+        assert!(engine.primary.awaiting_video_keyframe);
+        assert_eq!(engine.primary.next_expected_number, Some(2));
+    }
+}
+
+#[test]
+fn manifest_reload_must_fit_a_timer() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    let xml = live_periods(3, true, 60, false).replace(
+        "<MPD ",
+        r#"<MPD minimumUpdatePeriod="PT18446744073709551615S" "#,
+    );
+    assert!(matches!(
+        engine.schedule_manifest_at(&url, &xml, 2500),
+        Err(DashClientError::InvalidManifest(_))
+    ));
+}
+
+#[test]
 fn future_period_does_not_end_the_current_live_period_on_queue_exhaustion_or_reload() {
     let url = Url::parse("https://example.org/manifest.mpd").unwrap();
     let xml = live_periods(10, true, 60, false);

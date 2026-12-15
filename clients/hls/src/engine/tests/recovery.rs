@@ -25,7 +25,10 @@ fn switching_mid_segment_keeps_random_access_barriers() {
             panic!()
         };
         engine.schedule_playlist_for(role, &url, &first).unwrap();
-        assert!(matches!(engine.next_action(), HlsAction::FetchInit { .. }));
+        let HlsAction::FetchInit { init, .. } = engine.next_action() else {
+            panic!()
+        };
+        engine.note_init_fetched(role, init);
         assert!(matches!(
             engine.next_action(),
             HlsAction::FetchPart {
@@ -42,15 +45,32 @@ fn switching_mid_segment_keeps_random_access_barriers() {
         let high = format!(
             "{first}#EXT-X-PART:DURATION=0.5,URI=\"1.m4s\",INDEPENDENT=NO\n#EXT-X-PART:DURATION=0.5,URI=\"2.m4s\",INDEPENDENT=YES\n"
         );
-        let result = engine.schedule_playlist_for(role, &url, &high);
+        engine.schedule_playlist_for(role, &url, &high).unwrap();
         if ordered {
-            assert!(matches!(
-                result,
-                Err(HlsClientError::MissingPart { msn: 10, part: 1 })
-            ));
+            let HlsAction::FetchPlaylist { url: old, .. } = engine.next_action() else {
+                panic!("old layer must supply the dependent part")
+            };
+            assert!(old.path().contains("/low/"));
+            engine.schedule_playlist_for(role, &old, &high).unwrap();
+            assert!(
+                matches!(engine.next_action(), HlsAction::FetchPart{part:1,url,..} if url.path().contains("/low/"))
+            );
+            engine.note_part_fetched(role, 10, 1);
+            let HlsAction::FetchPlaylist { url: candidate, .. } = engine.next_action() else {
+                panic!("switch after the previous part commits")
+            };
+            assert_eq!(candidate, url);
+            engine
+                .schedule_playlist_for(role, &candidate, &high)
+                .unwrap();
+            assert!(
+                matches!(engine.next_action(), HlsAction::FetchInit{init,..} if init.url.path().contains("/high/"))
+            );
+            assert!(
+                matches!(engine.next_action(), HlsAction::FetchPart{part:2,url,..} if url.path().contains("/high/"))
+            );
             assert_eq!(engine.parts_skipped(), 0);
         } else {
-            result.unwrap();
             assert!(matches!(engine.next_action(), HlsAction::FetchInit { .. }));
             assert!(matches!(
                 engine.next_action(),
@@ -63,6 +83,150 @@ fn switching_mid_segment_keeps_random_access_barriers() {
             assert!(engine.primary.awaiting_video_keyframe);
             assert_eq!(engine.parts_skipped(), 1);
         }
+    }
+}
+
+#[test]
+fn partial_segment_promoted_to_full_is_finished_before_the_next_msn() {
+    let role = HlsTrackRole::Primary;
+    let url = Url::parse("https://example.org/index.m3u8").unwrap();
+    let first = format!(
+        "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-PART:DURATION=0.5,URI=\"0.m4s\",INDEPENDENT=YES\n"
+    );
+    for ordered in [true, false] {
+        for trailer in [
+            "",
+            "#EXT-X-PART:DURATION=0.5,URI=\"12.0.m4s\",INDEPENDENT=YES\n",
+        ] {
+            let mut engine =
+                HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default())
+                    .with_require_complete(ordered);
+            engine.schedule_playlist_for(role, &url, &first).unwrap();
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::FetchPart {
+                    msn: 10,
+                    part: 0,
+                    ..
+                }
+            ));
+            engine.note_part_fetched(role, 10, 0);
+            let full = format!(
+                "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:1.5,\n10.m4s\n#EXTINF:1,\n11.m4s\n{trailer}#EXT-X-ENDLIST\n"
+            );
+            engine.schedule_playlist_for(role, &url, &full).unwrap();
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::FetchSegment { msn: 10, .. }
+            ));
+            engine.note_segment_fetched(role, 10);
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::FetchSegment { msn: 11, .. }
+            ));
+            assert_eq!(engine.parts_skipped(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_later_gap_does_not_commit_over_an_earlier_part_retry() {
+    let role = HlsTrackRole::Primary;
+    let url = Url::parse("https://example.org/index.m3u8").unwrap();
+    let playlist = format!(
+        "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-PART:DURATION=0.5,URI=\"0.m4s\",INDEPENDENT=YES\n#EXT-X-PART:DURATION=0.5,URI=\"1.m4s\",GAP=YES\n#EXT-X-PART:DURATION=0.5,URI=\"2.m4s\",INDEPENDENT=YES\n#EXTINF:1.5,\n10.m4s\n#EXT-X-ENDLIST\n"
+    );
+    let mut engine = HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default());
+    for attempt in 0..2 {
+        engine.schedule_playlist_for(role, &url, &playlist).unwrap();
+        assert!(matches!(
+            engine.next_action(),
+            HlsAction::FetchPart {
+                msn: 10,
+                part: 0,
+                ..
+            }
+        ));
+        if attempt == 0 {
+            engine.schedule_missing_part(role, 10, 0).unwrap();
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::WaitThenReload { .. }
+            ));
+        } else {
+            engine.note_part_fetched(role, 10, 0);
+        }
+    }
+    assert!(matches!(
+        engine.next_action(),
+        HlsAction::FetchPart {
+            msn: 10,
+            part: 2,
+            ..
+        }
+    ));
+    engine.note_part_fetched(role, 10, 2);
+    assert!(matches!(engine.next_action(), HlsAction::Finished));
+    assert_eq!(engine.parts_skipped(), 1);
+}
+
+#[test]
+fn discontinuity_requires_independent_access_and_ambiguous_delta_reloads_full_once() {
+    let role = HlsTrackRole::Primary;
+    let url = Url::parse("https://example.org/index.m3u8").unwrap();
+    let mut engine = HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default());
+    let head = format!("{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.mp4\"\n");
+    let initial = format!("{head}#EXTINF:1,\n10.m4s\n");
+    engine.schedule_playlist_for(role, &url, &initial).unwrap();
+    let HlsAction::FetchInit { init, .. } = engine.next_action() else {
+        panic!()
+    };
+    engine.note_init_fetched(role, init);
+    engine.note_segment_fetched(role, 10);
+    let next = format!(
+        "{initial}#EXT-X-DISCONTINUITY\n#EXT-X-PART:DURATION=0.5,URI=\"11.0.m4s\"\n#EXT-X-PART:DURATION=0.5,URI=\"11.1.m4s\",INDEPENDENT=YES\n#EXTINF:1,\n11.m4s\n"
+    );
+    engine.schedule_playlist_for(role, &url, &next).unwrap();
+    let HlsAction::FetchInit { init, .. } = engine.next_action() else {
+        panic!()
+    };
+    assert_eq!(init.discontinuity_sequence, 1);
+    engine.note_init_fetched(role, init);
+    assert!(matches!(
+        engine.next_action(),
+        HlsAction::FetchPart {
+            msn: 11,
+            part: 1,
+            ..
+        }
+    ));
+    assert!(engine.primary.awaiting_video_keyframe);
+    engine.note_part_fetched(role, 11, 1);
+    let delta = format!("{head}#EXT-X-SKIP:SKIPPED-SEGMENTS=2\n#EXTINF:1,\n12.m4s\n");
+    engine.schedule_playlist_for(role, &url, &delta).unwrap();
+    assert!(matches!(
+        engine.next_action(),
+        HlsAction::FetchPlaylist { .. }
+    ));
+    engine
+        .schedule_playlist_for(role, &url, &format!("{next}#EXTINF:1,\n12.m4s\n"))
+        .unwrap();
+    assert!(matches!(
+        engine.next_action(),
+        HlsAction::FetchSegment { msn: 12, .. }
+    ));
+}
+
+#[test]
+fn reload_delays_must_fit_a_timer() {
+    let role = HlsTrackRole::Primary;
+    let url = Url::parse("https://example.org/index.m3u8").unwrap();
+    for playlist in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:18446744073709551615\n#EXTINF:1,\n10.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-PART-INF:PART-TARGET=1e30\n#EXT-X-PART:DURATION=0.5,URI=\"11.0.m4s\",INDEPENDENT=YES\n",
+    ] {
+        let mut engine = HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default());
+        assert!(engine.schedule_playlist_for(role, &url, playlist).is_err());
     }
 }
 

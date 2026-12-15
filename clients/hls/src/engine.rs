@@ -11,7 +11,10 @@ use hls_formats::{
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
     types::{ByteRange, MediaRendition, MediaType, VariantStream},
 };
-use httpfmp4_client::{engine::HttpFmp4DemuxEngine, segmented::TrackInput};
+use httpfmp4_client::{
+    engine::HttpFmp4DemuxEngine,
+    segmented::{MediaProgress, SegmentContinuation, TrackInput},
+};
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
 
@@ -19,8 +22,11 @@ use crate::errors::{HlsClientError, HlsClientResult};
 
 mod playlist;
 mod segments;
+mod switch;
 
-const MIN_RELOAD_FLOOR_SECS: f64 = 0.15;
+use switch::PendingVariant;
+
+const MIN_RELOAD_DELAY: Duration = Duration::from_millis(150);
 const MISSING_RETRY_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +95,30 @@ impl HlsAction {
     }
 }
 
+/// Skip a part at its position in playback order. A failed request ahead
+/// of it can still invalidate the entire plan.
+enum Step {
+    Request(HlsAction),
+    Part {
+        role: HlsTrackRole,
+        msn: u64,
+        part: u32,
+        url: Url,
+        byte_range: Option<ByteRange>,
+        independent: bool,
+        gap: bool,
+    },
+}
+
+impl Step {
+    fn role(&self) -> Option<HlsTrackRole> {
+        match self {
+            Self::Request(action) => action.role(),
+            Self::Part { role, .. } => Some(*role),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlaylistProgress {
     trailing_msn: u64,
@@ -103,12 +133,19 @@ enum PendingReload {
     Delayed { delay: Duration, url: Url },
 }
 
+pub(crate) enum MediaRequest {
+    Init,
+    Part(u64),
+    Full(u64),
+}
+
 struct HlsTrackState {
     role: HlsTrackRole,
     demux: HttpFmp4DemuxEngine,
     media_url: Option<Url>,
     last_media: Option<(Url, MediaPlaylist)>,
     committed_init: Option<HlsInit>,
+    partial: Option<(u64, MediaProgress)>,
     consumed_segments: HashSet<u64>,
     consumed_parts: HashSet<(u64, u32)>,
     last_consumed_msn: Option<u64>,
@@ -121,7 +158,7 @@ struct HlsTrackState {
     last_progress: Option<PlaylistProgress>,
     pending_reload: Option<PendingReload>,
     target_duration: u64,
-    part_target: Option<f64>,
+    reload_interval: Duration,
     blocking_reload_disabled: bool,
     reloaded_for_skip: bool,
     end_list_seen: bool,
@@ -138,6 +175,7 @@ impl HlsTrackState {
             media_url: None,
             last_media: None,
             committed_init: None,
+            partial: None,
             consumed_segments: HashSet::new(),
             consumed_parts: HashSet::new(),
             last_consumed_msn: None,
@@ -150,7 +188,7 @@ impl HlsTrackState {
             last_progress: None,
             pending_reload: None,
             target_duration: 2,
-            part_target: None,
+            reload_interval: Duration::from_secs(2),
             blocking_reload_disabled: false,
             reloaded_for_skip: false,
             end_list_seen: false,
@@ -160,12 +198,16 @@ impl HlsTrackState {
         }
     }
 
-    fn require_random_access(&mut self) {
-        let video = self.role == HlsTrackRole::Primary
+    fn may_have_video(&self) -> bool {
+        self.role == HlsTrackRole::Primary
             && self
                 .demux
                 .file_info()
-                .is_none_or(|info| info.video_codec.is_some());
+                .is_none_or(|info| info.video_codec.is_some())
+    }
+
+    fn require_random_access(&mut self) {
+        let video = self.may_have_video();
         self.awaiting_independent_part = video;
         self.awaiting_video_keyframe = video;
     }
@@ -174,6 +216,7 @@ impl HlsTrackState {
         self.media_url = Some(url);
         self.last_media = None;
         self.committed_init = None;
+        self.partial = None;
         self.missing_segment_attempts.clear();
         self.missing_part_attempts.clear();
         self.last_progress = None;
@@ -181,7 +224,10 @@ impl HlsTrackState {
         self.blocking_reload_disabled = false;
         self.end_list_seen = false;
         self.reloaded_for_skip = false;
-        self.require_random_access();
+        // A new primary may have different tracks. Only its own moov can
+        // establish that a random access point is unnecessary.
+        self.awaiting_independent_part = self.role == HlsTrackRole::Primary;
+        self.awaiting_video_keyframe = self.awaiting_independent_part;
     }
 
     #[inline]
@@ -213,6 +259,9 @@ impl HlsTrackState {
     }
 
     fn mark_segment_consumed(&mut self, msn: u64) {
+        if self.partial.is_some_and(|(m, _)| m <= msn) {
+            self.partial = None;
+        }
         self.consumed_segments.insert(msn);
         self.advance_consumed_watermark_to(msn);
     }
@@ -244,13 +293,6 @@ impl HlsTrackState {
         }
     }
 
-    fn has_consumed_any_part_of(&self, msn: u64) -> bool {
-        self.consumed_parts.iter().any(|&(m, _)| m == msn)
-            || self
-                .last_consumed_part
-                .is_some_and(|(pm, pp)| pm > msn || (pm == msn && pp < u32::MAX))
-    }
-
     fn is_segment_fully_consumed(&self, msn: u64) -> bool {
         self.consumed_segments.contains(&msn)
             || self.last_consumed_msn.is_some_and(|last| msn <= last)
@@ -260,11 +302,7 @@ impl HlsTrackState {
     }
 
     fn unchanged_backoff_delay(&self) -> Duration {
-        let secs = match self.part_target {
-            Some(pt) if pt > 0.0 => (pt / 2.0).max(MIN_RELOAD_FLOOR_SECS),
-            _ => (self.target_duration.max(1) as f64 / 2.0).max(MIN_RELOAD_FLOOR_SECS),
-        };
-        Duration::from_secs_f64(secs)
+        (self.reload_interval / 2).max(MIN_RELOAD_DELAY)
     }
 }
 
@@ -280,7 +318,8 @@ pub struct HlsPullEngine {
     primary: HlsTrackState,
     audio: Option<HlsTrackState>,
     last_reloaded_role: Option<HlsTrackRole>,
-    queue: VecDeque<HlsAction>,
+    pending_variant: Option<PendingVariant>,
+    queue: VecDeque<Step>,
 
     playlists_fetched: u64,
     segments_fetched: u64,
@@ -306,6 +345,7 @@ impl HlsPullEngine {
             master: None,
             audio: None,
             last_reloaded_role: None,
+            pending_variant: None,
             queue: VecDeque::new(),
             playlists_fetched: 0,
             segments_fetched: 0,
@@ -324,7 +364,11 @@ impl HlsPullEngine {
     /// Push a driver-resumed reload or retry action to the front of the engine queue so per-track
     /// state remains owned by [`HlsPullEngine`] across concurrent layer switches.
     pub(crate) fn enqueue_front(&mut self, action: HlsAction) {
-        self.queue.push_front(action);
+        self.queue.push_front(Step::Request(action));
+    }
+
+    fn enqueue_back(&mut self, action: HlsAction) {
+        self.queue.push_back(Step::Request(action));
     }
 
     #[inline]
@@ -428,104 +472,11 @@ impl HlsPullEngine {
         track.blocking_reload_disabled = true;
         track.pending_reload = None;
         if let Some(base) = track.media_url.clone() {
-            self.queue.push_front(HlsAction::FetchPlaylist {
+            self.enqueue_front(HlsAction::FetchPlaylist {
                 role,
                 url: strip_hls_query(&base),
             });
         }
-    }
-
-    /// Switch preferred variant/simulcast layer on master-playlist streams (`ClientControl::SelectLayer`).
-    /// Returns `true` if a variant switch was scheduled immediately.
-    pub fn set_preferred_layer(&mut self, layer: Option<String>) -> bool {
-        if self.preferred_layer == layer {
-            return false;
-        }
-        self.preferred_layer = layer;
-        let (Some(master), Some(master_url)) = (self.master.clone(), self.master_url.clone())
-        else {
-            return false;
-        };
-        let Ok((new_primary, new_audio)) = self.resolve_master_targets(&master_url, &master) else {
-            return false;
-        };
-
-        let mut switched = false;
-        if self.primary.media_url.as_ref() != Some(&new_primary) {
-            self.primary.switch_variant(new_primary.clone());
-            self.queue
-                .retain(|a| a.role() != Some(HlsTrackRole::Primary));
-            self.queue.push_front(HlsAction::FetchPlaylist {
-                role: HlsTrackRole::Primary,
-                url: new_primary,
-            });
-            switched = true;
-        }
-
-        match new_audio {
-            Some(audio_url) => {
-                let needs_fetch = self
-                    .audio
-                    .as_ref()
-                    .and_then(|a| a.media_url.as_ref())
-                    .is_none_or(|cur| cur != &audio_url);
-                if needs_fetch {
-                    let audio_track = self.audio.get_or_insert_with(|| {
-                        HlsTrackState::new(HlsTrackRole::Audio, self.demux_config.clone())
-                    });
-                    audio_track.switch_variant(audio_url.clone());
-                    self.queue.retain(|a| a.role() != Some(HlsTrackRole::Audio));
-                    self.queue.push_back(HlsAction::FetchPlaylist {
-                        role: HlsTrackRole::Audio,
-                        url: audio_url,
-                    });
-                    switched = true;
-                } else if self
-                    .audio
-                    .as_ref()
-                    .is_some_and(|a| a.committed_init.is_none() && a.last_media.is_some())
-                {
-                    let has_audio_media_without_init = !self.queue.iter().any(|a| {
-                        matches!(
-                            a,
-                            HlsAction::FetchInit {
-                                role: HlsTrackRole::Audio,
-                                ..
-                            }
-                        )
-                    }) && self.queue.iter().any(|a| {
-                        matches!(
-                            a,
-                            HlsAction::FetchSegment {
-                                role: HlsTrackRole::Audio,
-                                ..
-                            } | HlsAction::FetchPart {
-                                role: HlsTrackRole::Audio,
-                                ..
-                            }
-                        )
-                    });
-                    if has_audio_media_without_init
-                        && let Some((saved_url, saved_media)) =
-                            self.audio.as_ref().and_then(|a| a.last_media.clone())
-                    {
-                        let _ = self.schedule_media_playlist(
-                            HlsTrackRole::Audio,
-                            &saved_url,
-                            &saved_media,
-                        );
-                    }
-                }
-            }
-            None if self.audio.is_some() => {
-                self.audio = None;
-                self.queue.retain(|a| a.role() != Some(HlsTrackRole::Audio));
-                switched = true;
-            }
-            None => {}
-        }
-
-        switched
     }
 
     /// Parse a fetched `.m3u8` response for a specific [`HlsTrackRole`] and schedule next steps
@@ -549,7 +500,7 @@ impl HlsPullEngine {
                 self.master = Some(master);
                 self.primary.media_url = Some(primary_url.clone());
                 self.queue.clear();
-                self.queue.push_back(HlsAction::FetchPlaylist {
+                self.enqueue_back(HlsAction::FetchPlaylist {
                     role: HlsTrackRole::Primary,
                     url: primary_url,
                 });
@@ -558,7 +509,7 @@ impl HlsPullEngine {
                         HlsTrackState::new(HlsTrackRole::Audio, self.demux_config.clone());
                     a_track.media_url = Some(a_url.clone());
                     self.audio = Some(a_track);
-                    self.queue.push_back(HlsAction::FetchPlaylist {
+                    self.enqueue_back(HlsAction::FetchPlaylist {
                         role: HlsTrackRole::Audio,
                         url: a_url,
                     });
@@ -567,12 +518,48 @@ impl HlsPullEngine {
                 }
                 Ok(())
             }
-            HlsPlaylist::Media(media) => self.schedule_media_playlist(role, fetched_url, &media),
+            HlsPlaylist::Media(media) => {
+                if role == HlsTrackRole::Primary && !self.accept_variant(&media) {
+                    return Ok(());
+                }
+                self.schedule_media_playlist(role, fetched_url, &media)
+            }
         }
     }
 
     pub fn next_action(&mut self) -> HlsAction {
-        if let Some(next) = self.queue.pop_front() {
+        while let Some(step) = self.queue.pop_front() {
+            let next = match step {
+                Step::Part {
+                    role,
+                    msn,
+                    part,
+                    url,
+                    byte_range,
+                    independent,
+                    gap,
+                } => {
+                    let ordered = self.require_complete;
+                    let Some(track) = self.track_mut(role) else {
+                        continue;
+                    };
+                    if gap || (!ordered && track.awaiting_independent_part && !independent) {
+                        track.missing_part_attempts.remove(&(msn, part));
+                        track.mark_part_consumed(msn, part);
+                        track.require_random_access();
+                        self.parts_skipped += 1;
+                        continue;
+                    }
+                    HlsAction::FetchPart {
+                        role,
+                        msn,
+                        part,
+                        url,
+                        byte_range,
+                    }
+                }
+                Step::Request(action) => action,
+            };
             if matches!(
                 next,
                 HlsAction::FetchPlaylist { .. } | HlsAction::WaitThenReload { .. }
@@ -633,6 +620,20 @@ impl HlsPullEngine {
 
     pub fn note_init_fetched(&mut self, role: HlsTrackRole, init: HlsInit) {
         if let Some(track) = self.track_mut(role) {
+            if track
+                .committed_init
+                .as_ref()
+                .is_some_and(|prev| prev.discontinuity_sequence != init.discontinuity_sequence)
+            {
+                track.require_random_access();
+            }
+            if !track.may_have_video() {
+                track.awaiting_independent_part = false;
+                track.awaiting_video_keyframe = false;
+            }
+            if track.committed_init.as_ref() != Some(&init) {
+                track.partial = None;
+            }
             track.committed_init = Some(init);
         }
     }
@@ -641,8 +642,11 @@ impl HlsPullEngine {
         self.segments_fetched += 1;
         if let Some(track) = self.track_mut(role) {
             track.missing_segment_attempts.remove(&msn);
+            track.missing_part_attempts.retain(|&(m, _), _| m != msn);
             track.mark_segment_consumed(msn);
+            track.awaiting_independent_part = false;
         }
+        self.recheck_variant(role);
     }
 
     pub fn note_part_fetched(&mut self, role: HlsTrackRole, msn: u64, part: u32) {
@@ -650,7 +654,9 @@ impl HlsPullEngine {
         if let Some(track) = self.track_mut(role) {
             track.missing_part_attempts.remove(&(msn, part));
             track.mark_part_consumed(msn, part);
+            track.awaiting_independent_part = false;
         }
+        self.recheck_variant(role);
     }
 
     /// Record a missing full segment (`404` or empty body) for `role` and enqueue its per-track
@@ -714,7 +720,7 @@ impl HlsPullEngine {
         if attempts < 2 {
             self.queue.retain(|a| a.role() != Some(role));
             if let Some(base) = media_base {
-                self.queue.push_front(HlsAction::WaitThenReload {
+                self.enqueue_front(HlsAction::WaitThenReload {
                     role,
                     delay: MISSING_RETRY_DELAY,
                     url: strip_hls_query(&base),
@@ -752,7 +758,7 @@ impl HlsPullEngine {
             track.pending_reload = None;
         }
         if let Some(base) = media_base {
-            self.queue.push_front(HlsAction::WaitThenReload {
+            self.enqueue_front(HlsAction::WaitThenReload {
                 role,
                 delay: backoff_delay,
                 url: strip_hls_query(&base),
@@ -761,7 +767,11 @@ impl HlsPullEngine {
         Ok(())
     }
 
-    pub(crate) fn track_input(&mut self, role: HlsTrackRole) -> TrackInput<'_> {
+    pub(crate) fn track_input(
+        &mut self,
+        role: HlsTrackRole,
+        request: MediaRequest,
+    ) -> TrackInput<'_> {
         let track = match role {
             HlsTrackRole::Primary => &mut self.primary,
             HlsTrackRole::Audio => self
@@ -769,7 +779,26 @@ impl HlsPullEngine {
                 .as_mut()
                 .expect("only selected audio tracks have scheduled requests"),
         };
+        let continuation = match request {
+            MediaRequest::Init => SegmentContinuation::Fresh,
+            MediaRequest::Part(msn) => {
+                if track.partial.is_some_and(|(m, _)| m != msn) {
+                    track.partial = None;
+                }
+                let (_, progress) = track.partial.get_or_insert((msn, MediaProgress::default()));
+                SegmentContinuation::Partial(progress)
+            }
+            MediaRequest::Full(msn) => track
+                .partial
+                .filter(|(m, _)| *m == msn)
+                .map_or(SegmentContinuation::Fresh, |(_, p)| {
+                    SegmentContinuation::Resume(p)
+                }),
+        };
         TrackInput {
+            primary: role == HlsTrackRole::Primary,
+            require_complete: self.require_complete,
+            continuation,
             demux: &mut track.demux,
             sequencer: &mut self.sequencer,
             awaiting_video_keyframe: &mut track.awaiting_video_keyframe,

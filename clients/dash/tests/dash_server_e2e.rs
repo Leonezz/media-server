@@ -187,7 +187,24 @@ async fn run_dash_pull_suite<B: HttpClientBackend>(low_latency: bool) {
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Keep the publication dynamic until the client has actually received
+    // its first manifest, even on a heavily loaded executor.
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while !pull_tap.snapshot().iter().any(|(_, ev)| {
+            matches!(
+                ev,
+                TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                    direction: TapDir::Rx,
+                    status_code: Some(200),
+                    ..
+                })
+            )
+        }) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial dynamic MPD");
     let later = build_frames(&[600, 750, 900, 1200, 1350]);
     for frame in later.into_iter().skip(2) {
         pub_handle.send(frame).await.unwrap();

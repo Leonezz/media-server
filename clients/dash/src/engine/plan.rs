@@ -19,15 +19,19 @@ impl DashPullEngine {
         mpd: &Mpd,
         now_unix_ms: i64,
         preferred_layer: Option<&str>,
-    ) -> DashClientResult<()> {
+    ) -> DashClientResult<Option<usize>> {
         if mpd.periods.is_empty() {
             return Err(DashClientError::EmptyManifest);
         }
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
+        let mut join_period = None;
+        if let Some(update) = mpd.minimum_update_period {
+            reload_delay(update.as_secs_f64())?;
+        }
         for (period_idx, period) in mpd.periods.iter().enumerate() {
             let (primary, audio) = select_representations_for(period, preferred_layer)?;
-            for (aset, rep) in std::iter::once(primary).chain(audio) {
+            for (idx, (aset, rep)) in std::iter::once(primary).chain(audio).enumerate() {
                 let tpl = rep
                     .segment_template
                     .as_ref()
@@ -37,7 +41,7 @@ impl DashPullEngine {
                 let ll = self.mode == DashPullMode::AutoLowLatency
                     && is_live
                     && tpl.availability_time_complete == Some(false);
-                expand_available_segments(
+                let window = expand_available_segments(
                     mpd,
                     period_idx,
                     tpl,
@@ -46,9 +50,22 @@ impl DashPullEngine {
                     now_unix_ms,
                     &mut remaining_budget,
                 )?;
+                if idx == 0
+                    && is_live
+                    && !self.primary.initial_sync_done
+                    && super::timeline::period_elapsed_secs(mpd, period_idx, now_unix_ms)
+                        .is_some_and(|elapsed| elapsed >= 0.0)
+                {
+                    let deferred = !ll
+                        && tpl.availability_time_complete == Some(false)
+                        && !super::timeline::period_closed(mpd, period_idx, now_unix_ms);
+                    if window.available.len() > usize::from(deferred) {
+                        join_period = Some(period_idx);
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(join_period)
     }
     pub(super) fn schedule_current_period(
         &mut self,
@@ -85,14 +102,15 @@ impl DashPullEngine {
             });
             Some(context.track(DashTrackRole::Audio, track, audio)?)
         } else {
-            if let Some(track) = self.audio.as_mut()
-                && let Some((number, count)) = track.outstanding()
-            {
-                if require_complete {
-                    return Err(DashClientError::MissingSegment { number });
+            if let Some(track) = self.audio.as_mut() {
+                if let Some((number, count)) = track.outstanding() {
+                    if require_complete {
+                        return Err(DashClientError::MissingSegment { number });
+                    }
+                    self.segments_skipped = self.segments_skipped.saturating_add(count);
                 }
-                self.segments_skipped = self.segments_skipped.saturating_add(count);
                 track.reset_for_new_period();
+                track.covers_period = true;
             }
             None
         };
@@ -112,7 +130,7 @@ impl DashPullEngine {
             .map(|d| d.as_secs_f64())
             .unwrap_or(default_reload)
             .max(MIN_RELOAD_FLOOR_SECS);
-        self.reload_delay = Duration::from_secs_f64(reload_secs);
+        self.reload_delay = reload_delay(reload_secs)?;
 
         // Queue any required `FetchInit` actions before media segments.
         if let Some(init_url) = primary_plan.init_url {
@@ -185,6 +203,12 @@ impl DashPullEngine {
 }
 
 type Selection<'a> = (&'a AdaptationSet, &'a Representation);
+
+fn reload_delay(seconds: f64) -> DashClientResult<Duration> {
+    httpfmp4_client::segmented::reload_duration(seconds).ok_or(DashClientError::InvalidManifest(
+        "reload delay exceeds the timer range",
+    ))
+}
 
 fn select_representations_for<'a>(
     period: &'a Period,
@@ -300,7 +324,7 @@ impl PeriodPlan<'_> {
             && tpl.availability_time_complete == Some(false);
 
         let target_seg_secs = estimate_target_seg_secs(tpl);
-        let mut available = expand_available_segments(
+        let window = expand_available_segments(
             mpd,
             period_idx,
             tpl,
@@ -310,7 +334,20 @@ impl PeriodPlan<'_> {
             remaining_budget,
         )?;
 
+        let mut available = window.available;
         let has_video = !is_pure_audio_aset(aset);
+        track.covers_period = window.covers_period;
+        track.declared_through = track.declared_through.max(window.declared_through);
+        if role == DashTrackRole::Primary
+            && has_video
+            && track
+                .representation
+                .as_ref()
+                .is_some_and(|old| old != &rep.id)
+        {
+            track.awaiting_video_keyframe = true;
+        }
+        track.representation = Some(rep.id.clone());
 
         if track.initial_sync_done {
             // A continuation starts at the template's own first number.
@@ -421,8 +458,7 @@ impl PeriodPlan<'_> {
             {
                 let seg_url = join_preserving_query(&base, &media_rel)?;
                 track.next_expected_number.get_or_insert(*number);
-                track.scheduled_through =
-                    Some(track.scheduled_through.map_or(*number, |n| n.max(*number)));
+                track.declared_through = track.declared_through.max(Some(*number));
                 let chunked = active && ll_cte && abs_idx == last_idx;
                 segments.push(DashAction::FetchSegment {
                     role,

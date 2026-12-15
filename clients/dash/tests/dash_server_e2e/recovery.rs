@@ -316,12 +316,12 @@ async fn evicted_period_settles_missing_segment_before_entering_next_period() {
                     "/manifest.mpd" => {
                         assert!(reloads == 0 || missing_requested);
                         let kind = if reloads < 2 { "dynamic" } else { "static" };
-                        let first = if reloads == 0 { FIRST } else { "" };
+                        let period = if reloads == 0 { FIRST } else { SECOND };
                         reloads += 1;
                         (
                             200,
                             Bytes::from(format!(
-                                r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="{kind}" availabilityStartTime="2020-01-01T00:00:00Z" mediaPresentationDuration="PT4S" minimumUpdatePeriod="PT0.2S" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S">{first}{SECOND}</MPD>"#
+                                r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="{kind}" availabilityStartTime="2020-01-01T00:00:00Z" mediaPresentationDuration="PT4S" minimumUpdatePeriod="PT0.2S" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S">{period}</MPD>"#
                             )),
                         )
                     }

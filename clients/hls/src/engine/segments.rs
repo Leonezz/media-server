@@ -1,5 +1,5 @@
 //! Resolve maps, byte ranges, and media requests in playback order.
-use super::{HlsAction, HlsInit, HlsTrackRole, HlsTrackState, resolve_hls_url};
+use super::{HlsAction, HlsInit, HlsTrackRole, HlsTrackState, Step, resolve_hls_url};
 use crate::errors::{HlsClientError, HlsClientResult};
 use hls_formats::{
     playlist::MediaPlaylist,
@@ -113,15 +113,15 @@ impl<'a> SegmentPlan<'a> {
         planned: &mut Option<HlsInit>,
         role: HlsTrackRole,
         map: &Option<HlsInit>,
-        out: &mut Vec<HlsAction>,
+        out: &mut Vec<Step>,
     ) {
         if let Some(init) = map
             && planned.as_ref() != Some(init)
         {
-            out.push(HlsAction::FetchInit {
+            out.push(Step::Request(HlsAction::FetchInit {
                 role,
                 init: init.clone(),
-            });
+            }));
             *planned = Some(init.clone());
         }
     }
@@ -131,8 +131,7 @@ impl<'a> SegmentPlan<'a> {
         track: &mut HlsTrackState,
         media: &MediaPlaylist,
         trailing_msn: u64,
-        skipped_dependent_parts: &mut u64,
-        out: &mut Vec<HlsAction>,
+        out: &mut Vec<Step>,
     ) -> HlsClientResult<()> {
         let base_url = self.base_url;
         #[derive(Clone)]
@@ -229,18 +228,15 @@ impl<'a> SegmentPlan<'a> {
                     byte_range,
                     map,
                 } => {
-                    if !track.is_segment_fully_consumed(*msn)
-                        && !track.has_consumed_any_part_of(*msn)
-                    {
+                    if !track.is_segment_fully_consumed(*msn) {
                         track.next_expected_msn.get_or_insert(*msn);
-                        track.awaiting_independent_part = false;
                         Self::push_init(&mut self.planned_init, track.role, map, out);
-                        out.push(HlsAction::FetchSegment {
+                        out.push(Step::Request(HlsAction::FetchSegment {
                             role: track.role,
                             url: url.clone(),
                             msn: *msn,
                             byte_range: *byte_range,
-                        });
+                        }));
                     }
                 }
                 LlItem::Part {
@@ -259,28 +255,25 @@ impl<'a> SegmentPlan<'a> {
                     if !is_newer || track.consumed_parts.contains(&(*msn, *part)) {
                         continue;
                     }
-                    if *gap || (track.awaiting_independent_part && !*independent) {
-                        if self.require_complete {
-                            return Err(HlsClientError::MissingPart {
-                                msn: *msn,
-                                part: *part,
-                            });
-                        }
-                        track.require_random_access();
-                        track.mark_part_consumed(*msn, *part);
-                        *skipped_dependent_parts += 1;
-                        continue;
+                    if *gap && self.require_complete {
+                        return Err(HlsClientError::MissingPart {
+                            msn: *msn,
+                            part: *part,
+                        });
                     }
                     track.next_expected_msn.get_or_insert(*msn);
                     track.next_expected_part.get_or_insert((*msn, *part));
-                    track.awaiting_independent_part = false;
-                    Self::push_init(&mut self.planned_init, track.role, map, out);
-                    out.push(HlsAction::FetchPart {
+                    if !*gap {
+                        Self::push_init(&mut self.planned_init, track.role, map, out);
+                    }
+                    out.push(Step::Part {
                         role: track.role,
                         url: url.clone(),
                         msn: *msn,
                         part: *part,
                         byte_range: *byte_range,
+                        independent: *independent,
+                        gap: *gap,
                     });
                 }
             }
@@ -293,7 +286,7 @@ impl<'a> SegmentPlan<'a> {
         &mut self,
         track: &mut HlsTrackState,
         media: &MediaPlaylist,
-        out: &mut Vec<HlsAction>,
+        out: &mut Vec<Step>,
     ) -> HlsClientResult<()> {
         let base_url = self.base_url;
         let start_idx = if !track.initial_sync_done && !media.end_list && media.segments.len() > 2 {
@@ -309,17 +302,15 @@ impl<'a> SegmentPlan<'a> {
             if idx < start_idx {
                 continue;
             }
-            if !track.is_segment_fully_consumed(seg.sequence)
-                && !track.has_consumed_any_part_of(seg.sequence)
-            {
+            if !track.is_segment_fully_consumed(seg.sequence) {
                 track.next_expected_msn.get_or_insert(seg.sequence);
                 Self::push_init(&mut self.planned_init, track.role, &self.active_map, out);
-                out.push(HlsAction::FetchSegment {
+                out.push(Step::Request(HlsAction::FetchSegment {
                     role: track.role,
                     url: resolve_hls_url(base_url, &seg.uri)?,
                     msn: seg.sequence,
                     byte_range: seg_br,
-                });
+                }));
             }
         }
         Ok(())

@@ -21,7 +21,10 @@ use media_core::delivery::DeliveryPolicy;
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 
 use crate::{
-    engine::{HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, has_ll_hls_blocking_query},
+    engine::{
+        HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, MediaRequest,
+        has_ll_hls_blocking_query,
+    },
     errors::{HlsClientError, HlsClientResult},
 };
 
@@ -230,7 +233,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 &init.url,
                                 init.byte_range.map(to_byte_slice_range),
                                 SegmentKind::Initialization,
-                                engine.track_input(role),
+                                engine.track_input(role, MediaRequest::Init),
                             )
                             .await?
                         {
@@ -253,7 +256,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 &url,
                                 byte_range.map(to_byte_slice_range),
                                 SegmentKind::Media,
-                                engine.track_input(role),
+                                engine.track_input(role, MediaRequest::Full(msn)),
                             )
                             .await?
                         {
@@ -278,7 +281,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 &url,
                                 byte_range.map(to_byte_slice_range),
                                 SegmentKind::Media,
-                                engine.track_input(role),
+                                engine.track_input(role, MediaRequest::Part(msn)),
                             )
                             .await?
                         {

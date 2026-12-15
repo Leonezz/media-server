@@ -1,6 +1,81 @@
 use super::*;
 
 #[tokio::test]
+async fn promoted_segment_delivers_only_the_unseen_tail() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (init, parts) = build_video_only_fmp4_segments(&[(3, 640, 30), (4, 640, 30), (2, 640, 30)]);
+    let full = [parts[0].as_ref(), parts[1].as_ref()].concat();
+    for session in [SessionOptions::ordered(), SessionOptions::default()] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{addr}/index.m3u8")).unwrap();
+        let server = async {
+            let mut reload = false;
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let mut len = 0;
+                while !request[..len].ends_with(b"\r\n\r\n") {
+                    let count = sock.read(&mut request[len..]).await.unwrap();
+                    assert!(count > 0);
+                    len += count;
+                }
+                let target = std::str::from_utf8(&request[..len])
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap();
+                let body: &[u8]=match target {
+                    "/index.m3u8" if !reload => {
+                        reload=true;
+                        b"#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n#EXT-X-PART-INF:PART-TARGET=0.1\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-PART:DURATION=0.1,URI=\"part.m4s\",INDEPENDENT=YES\n"
+                    }
+                    "/index.m3u8" => b"#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:0.233,\nfull.m4s\n#EXTINF:0.067,\nnext.m4s\n#EXT-X-ENDLIST\n",
+                    "/init.mp4"=> &init,
+                    "/part.m4s"=> &parts[0],
+                    "/full.m4s"=> &full,
+                    "/next.m4s"=> &parts[2],
+                    _=>panic!("unexpected request {target}"),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(body).await.unwrap();
+                if target == "/next.m4s" {
+                    break;
+                }
+            }
+        };
+        let pull = async {
+            let (mut sink, mut rx) = frame_channel(32);
+            let client = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                session,
+                ..Default::default()
+            });
+            let report = client.pull_into_sink(&url, &mut sink).await.unwrap();
+            drop(sink);
+            assert_eq!((report.parts_fetched, report.segments_fetched), (1, 2));
+            let mut times = Vec::new();
+            while let Some(item) = rx.next().await {
+                if matches!(item.frame, MediaFrame::Video { .. }) {
+                    times.push(item.frame.get_decode_timestamp_ns());
+                }
+            }
+            assert_eq!(times.len(), 9, "{times:?}");
+            assert!(times.windows(2).all(|pair| pair[0] < pair[1]), "{times:?}");
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(server, pull);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn e2e_hls_endlist_missing_middle_segment_and_missing_part_ordered_vs_live() {
     use hls_client::errors::HlsClientError;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

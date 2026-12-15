@@ -61,9 +61,10 @@ struct DashTrackState {
     consumed_segments: HashSet<u64>,
     last_consumed_number: Option<u64>,
     next_expected_number: Option<u64>,
-    // Each Representation schedules a contiguous sequence. Keep its end
-    // independently of the action queue, which a reload or switch may clear.
-    scheduled_through: Option<u64>,
+    // The queue contains only the currently fetchable subset.
+    declared_through: Option<u64>,
+    covers_period: bool,
+    representation: Option<String>,
     missing_attempts: HashMap<u64, u8>,
     initial_sync_done: bool,
     awaiting_video_keyframe: bool,
@@ -77,7 +78,9 @@ impl DashTrackState {
             consumed_segments: HashSet::new(),
             last_consumed_number: None,
             next_expected_number: None,
-            scheduled_through: None,
+            declared_through: None,
+            covers_period: false,
+            representation: None,
             missing_attempts: HashMap::new(),
             initial_sync_done: false,
             awaiting_video_keyframe: false,
@@ -87,7 +90,7 @@ impl DashTrackState {
     /// First outstanding number and count, including requests not yet issued.
     fn outstanding(&self) -> Option<(u64, u64)> {
         let first = self.next_expected_number?;
-        let last = self.scheduled_through?;
+        let last = self.declared_through?;
         if first > last || self.last_consumed_number == Some(u64::MAX) {
             return None;
         }
@@ -100,10 +103,11 @@ impl DashTrackState {
         self.consumed_segments.clear();
         self.last_consumed_number = None;
         self.next_expected_number = None;
-        self.scheduled_through = None;
+        self.declared_through = None;
+        self.covers_period = false;
+        self.representation = None;
         self.missing_attempts.clear();
-        // Tail alignment is only for joining a session, not for its next Period.
-        self.initial_sync_done = true;
+        // An empty Period (or its init alone) does not finish initial sync.
     }
 
     fn mark_segment_consumed(&mut self, number: u64) {
@@ -303,7 +307,7 @@ impl DashPullEngine {
             let prev_period_id = self.active_period_id.clone();
             let prev_budget = self.mpd_remaining_budget;
 
-            if let Err(err) = self.schedule_mpd(&url, &mpd, now_ms) {
+            if let Err(err) = self.schedule_mpd(&url, &mpd, now_ms, None) {
                 self.preferred_layer = prev_layer;
                 self.primary.committed_init_url = prev_init;
                 self.queue = prev_queue;
@@ -335,11 +339,12 @@ impl DashPullEngine {
     ) -> DashClientResult<()> {
         self.manifests_fetched += 1;
         let mpd = parse_mpd(body)?;
-        self.validate_mpd_for_layer(&mpd, now_unix_ms, self.preferred_layer.as_deref())?;
+        let join =
+            self.validate_mpd_for_layer(&mpd, now_unix_ms, self.preferred_layer.as_deref())?;
         if self.manifest_url.is_none() {
             self.manifest_url = Some(fetched_url.clone());
         }
-        self.schedule_mpd(fetched_url, &mpd, now_unix_ms)?;
+        self.schedule_mpd(fetched_url, &mpd, now_unix_ms, join)?;
         self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
         Ok(())
     }
@@ -439,7 +444,7 @@ impl DashPullEngine {
         self.segments_skipped += 1;
         if self.static_seen {
             if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
-                self.schedule_mpd(&url, &mpd, now_ms)?;
+                self.schedule_mpd(&url, &mpd, now_ms, None)?;
                 return Ok(());
             }
             self.queue.clear();
@@ -464,6 +469,9 @@ impl DashPullEngine {
                 .expect("only selected audio tracks have scheduled requests"),
         };
         TrackInput {
+            primary: role == DashTrackRole::Primary,
+            require_complete: self.require_complete,
+            continuation: httpfmp4_client::segmented::SegmentContinuation::Fresh,
             demux: &mut track.demux,
             sequencer: &mut self.sequencer,
             awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
@@ -505,6 +513,9 @@ impl DashPullEngine {
     fn can_advance(&self, mpd: &Mpd, now_ms: i64) -> bool {
         self.active_period_idx + 1 < mpd.periods.len()
             && timeline::period_closed(mpd, self.active_period_idx, now_ms)
+            && (self.static_seen
+                || (self.primary.covers_period
+                    && self.audio.as_ref().is_none_or(|track| track.covers_period)))
             && !self.has_pending_retry()
     }
 
@@ -526,28 +537,30 @@ impl DashPullEngine {
         Ok(())
     }
 
-    fn sync_active_period(&mut self, mpd: &Mpd) -> DashClientResult<()> {
+    fn sync_active_period(&mut self, mpd: &Mpd, join: Option<usize>) -> DashClientResult<()> {
         if mpd.periods.is_empty() {
             return Err(DashClientError::EmptyManifest);
         }
-        if let Some(ref cur_id) = self.active_period_id {
-            if let Some(found_idx) = mpd
-                .periods
-                .iter()
-                .position(|p| p.id.as_deref() == Some(cur_id.as_str()))
-            {
-                self.active_period_idx = found_idx;
-            } else {
-                // Previous period was evicted from sliding-window dynamic MPD; reset to earliest period.
-                self.advance_to_period(mpd, 0)?;
-            }
-        } else {
-            if self.active_period_idx >= mpd.periods.len() {
-                self.active_period_idx = 0;
-            }
+        let Some((_, previous, _)) = &self.last_mpd else {
+            self.active_period_idx = join.unwrap_or(0);
             self.active_period_id = mpd.periods[self.active_period_idx].id.clone();
+            return Ok(());
+        };
+        let found = if let Some(id) = &self.active_period_id {
+            mpd.periods.iter().position(|p| p.id.as_ref() == Some(id))
+        } else {
+            let start = timeline::effective_period_start_secs(previous, self.active_period_idx);
+            mpd.periods.iter().enumerate().position(|(idx, p)| {
+                p.id.is_none() && timeline::effective_period_start_secs(mpd, idx) == start
+            })
+        };
+        if let Some(idx) = found
+            && join.is_none_or(|desired| desired == idx)
+        {
+            self.active_period_idx = idx;
+            return Ok(());
         }
-        Ok(())
+        self.advance_to_period(mpd, join.unwrap_or(0))
     }
 
     fn schedule_mpd(
@@ -555,10 +568,11 @@ impl DashPullEngine {
         fetched_url: &Url,
         mpd: &Mpd,
         now_unix_ms: i64,
+        join: Option<usize>,
     ) -> DashClientResult<()> {
         self.queue.clear();
         self.static_seen = mpd.mpd_type != MpdType::Dynamic;
-        self.sync_active_period(mpd)?;
+        self.sync_active_period(mpd, join)?;
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
 
         loop {

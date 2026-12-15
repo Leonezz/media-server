@@ -1,11 +1,11 @@
 //! Reconcile each playlist window with committed segment and part progress.
 use super::{
-    HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MIN_RELOAD_FLOOR_SECS,
-    PendingReload, PlaylistProgress, segments::SegmentPlan, strip_hls_query, with_ll_hls_query,
+    HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MIN_RELOAD_DELAY, PendingReload,
+    PlaylistProgress, Step, segments::SegmentPlan, strip_hls_query, with_ll_hls_query,
 };
 use crate::errors::{HlsClientError, HlsClientResult};
 use hls_formats::{playlist::MediaPlaylist, types::PreloadHintType};
-use std::time::Duration;
+use httpfmp4_client::segmented::reload_duration;
 use url::Url;
 
 impl HlsPullEngine {
@@ -17,9 +17,16 @@ impl HlsPullEngine {
     ) -> HlsClientResult<()> {
         let mode = self.mode;
         let require_complete = self.require_complete;
+        let use_ll = mode == HlsPullMode::AutoLowLatency
+            && (!media.trailing_parts.is_empty()
+                || media.segments.iter().any(|s| !s.parts.is_empty()));
+        let too_long = || HlsClientError::InvalidPlaylist("reload delay exceeds the timer range");
+        let target = reload_duration(media.target_duration.max(1) as f64).ok_or_else(too_long)?;
+        let part =
+            reload_duration(media.part_inf.map_or(0.5, |p| p.part_target)).ok_or_else(too_long)?;
         let mut newly_skipped_segments = 0u64;
         let mut newly_skipped_parts = 0u64;
-        let schedule_res: HlsClientResult<Option<Vec<HlsAction>>> = (|| {
+        let schedule_res: HlsClientResult<Option<Vec<Step>>> = (|| {
             let Some(track) = self.track_mut(role) else {
                 return Ok(None);
             };
@@ -30,10 +37,10 @@ impl HlsPullEngine {
             track.last_media = Some((fetched_url.clone(), media.clone()));
 
             // Remove any previously queued actions for this role before re-planning from the playlist.
-            let mut new_actions: Vec<HlsAction> = Vec::new();
+            let mut new_actions: Vec<Step> = Vec::new();
             track.end_list_seen = media.end_list;
             track.target_duration = media.target_duration.max(1);
-            track.part_target = media.part_inf.map(|p| p.part_target);
+            track.reload_interval = if use_ll { part } else { target };
 
             let min_window_msn = media.segments.first().map_or(media.media_sequence, |s| {
                 s.sequence.min(media.media_sequence)
@@ -59,7 +66,15 @@ impl HlsPullEngine {
                         .first()
                         .and_then(|s| s.init_map.as_ref())
                         .is_none();
-                if (missed_unconsumed || missing_init) && !track.reloaded_for_skip {
+                let ambiguous_discontinuity = track.committed_init.as_ref().is_some_and(|init| {
+                    init.discontinuity_sequence > media.discontinuity_sequence.unwrap_or_default()
+                });
+                if missed_unconsumed || missing_init || ambiguous_discontinuity {
+                    if track.reloaded_for_skip {
+                        return Err(HlsClientError::InvalidPlaylist(
+                            "full playlist required to resolve EXT-X-SKIP",
+                        ));
+                    }
                     track.reloaded_for_skip = true;
                     let reload_url = track
                         .media_url
@@ -86,6 +101,14 @@ impl HlsPullEngine {
             // Detect uncompleted segments or partial segments that slid out of the reloaded
             // playlist window BEFORE pruning retry state!
             if track.initial_sync_done {
+                // A whole segment can replace the part that was being retried.
+                // Transfer the work before deciding that the part was evicted.
+                track.missing_part_attempts.retain(|&(msn, _), _| {
+                    !media
+                        .segments
+                        .iter()
+                        .any(|s| s.sequence == msn && s.parts.is_empty())
+                });
                 let mut evicted_parts: Vec<(u64, u32)> = track
                     .missing_part_attempts
                     .keys()
@@ -114,18 +137,18 @@ impl HlsPullEngine {
                 if let Some((pm, pp)) = track.next_expected_part
                     && pm < first_present_msn
                 {
-                    if let Some(&cnt) = track.known_segment_part_counts.get(&pm)
-                        && pp < cnt
-                    {
-                        if require_complete {
-                            return Err(HlsClientError::MissingPart { msn: pm, part: pp });
-                        }
-                        newly_skipped_parts += u64::from(cnt - pp);
-                        track.consumed_segments.insert(pm);
-                        track.require_random_access();
-                    } else if pp > 0 {
-                        track.consumed_segments.insert(pm);
+                    // A trailing part list is not proof that the segment ended.
+                    // A complete list would already have advanced the watermark.
+                    if require_complete {
+                        return Err(HlsClientError::MissingPart { msn: pm, part: pp });
                     }
+                    let remaining = track
+                        .known_segment_part_counts
+                        .get(&pm)
+                        .map_or(1, |cnt| cnt.saturating_sub(pp));
+                    newly_skipped_parts += u64::from(remaining);
+                    track.mark_segment_consumed(pm);
+                    track.require_random_access();
                 }
 
                 let accounted_floor = match (
@@ -227,19 +250,9 @@ impl HlsPullEngine {
             let advanced = track.last_progress != Some(current_progress);
             track.last_progress = Some(current_progress);
 
-            let use_ll = mode == HlsPullMode::AutoLowLatency
-                && (!media.trailing_parts.is_empty()
-                    || media.segments.iter().any(|s| !s.parts.is_empty()));
-
             let mut plan = SegmentPlan::new(fetched_url, media, track, require_complete)?;
             if use_ll {
-                plan.schedule_ll_track(
-                    track,
-                    media,
-                    trailing_msn,
-                    &mut newly_skipped_parts,
-                    &mut new_actions,
-                )?;
+                plan.schedule_ll_track(track, media, trailing_msn, &mut new_actions)?;
             } else {
                 plan.schedule_standard_track(track, media, &mut new_actions)?;
             }
@@ -258,7 +271,6 @@ impl HlsPullEngine {
                     track,
                     base,
                     media,
-                    use_ll,
                     advanced,
                     queued_media_count,
                 ));
@@ -283,7 +295,7 @@ impl HlsPullEngine {
     }
 }
 
-fn compute_trailing_msn(media: &MediaPlaylist) -> u64 {
+pub(super) fn compute_trailing_msn(media: &MediaPlaylist) -> u64 {
     match media.segments.last() {
         Some(last) => last.sequence.saturating_add(1),
         None => media
@@ -308,7 +320,6 @@ fn build_reload_plan(
     track: &HlsTrackState,
     base: &Url,
     media: &MediaPlaylist,
-    use_ll: bool,
     advanced: bool,
     queued_media_count: usize,
 ) -> PendingReload {
@@ -349,17 +360,14 @@ fn build_reload_plan(
 
     // RFC 8216 §6.3.4: wait target_duration when playlist advanced, or target_duration / 2 when
     // unchanged (or part_target / (part_target / 2) for non-blocking LL-HLS partial playlists).
-    let delay_secs = if use_ll {
-        let pt = media.part_inf.map_or(0.5, |p| p.part_target);
-        if advanced { pt } else { pt / 2.0 }
+    let delay = if advanced {
+        track.reload_interval.max(MIN_RELOAD_DELAY)
     } else {
-        let td = media.target_duration.max(1) as f64;
-        if advanced { td } else { td / 2.0 }
-    }
-    .max(MIN_RELOAD_FLOOR_SECS);
+        track.unchanged_backoff_delay()
+    };
 
     PendingReload::Delayed {
-        delay: Duration::from_secs_f64(delay_secs),
+        delay,
         url: strip_hls_query(base),
     }
 }

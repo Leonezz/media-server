@@ -61,9 +61,55 @@ pub enum SegmentStreamOutcome {
     Stopped,
 }
 
+/// A complete fragment may repackage the samples of several previously
+/// streamed chunks. Compare decode times per track, never interleaved order
+/// or presentation times (which can go backwards).
+#[derive(Clone, Copy, Default)]
+pub struct MediaProgress {
+    audio: Option<u64>,
+    video: Option<u64>,
+}
+
+impl MediaProgress {
+    fn position(&mut self, frame: &MediaFrame) -> Option<&mut Option<u64>> {
+        match frame {
+            MediaFrame::Audio { .. } => Some(&mut self.audio),
+            MediaFrame::Video { .. } => Some(&mut self.video),
+            _ => None,
+        }
+    }
+}
+
+pub enum SegmentContinuation<'a> {
+    Fresh,
+    Partial(&'a mut MediaProgress),
+    Resume(MediaProgress),
+}
+
+impl SegmentContinuation<'_> {
+    fn include(&mut self, frame: &MediaFrame) -> bool {
+        let dts = frame.get_decode_timestamp_ns();
+        match self {
+            Self::Fresh => true,
+            Self::Partial(progress) => {
+                if let Some(last) = progress.position(frame) {
+                    *last = (*last).max(Some(dts));
+                }
+                true
+            }
+            Self::Resume(progress) => progress
+                .position(frame)
+                .is_none_or(|last| last.is_none_or(|t| dts > t)),
+        }
+    }
+}
+
 /// Borrow the selected track for exactly one response. Track selection and
 /// recovery policy stay with its protocol engine.
 pub struct TrackInput<'a> {
+    pub primary: bool,
+    pub require_complete: bool,
+    pub continuation: SegmentContinuation<'a>,
     pub demux: &'a mut HttpFmp4DemuxEngine,
     pub sequencer: &'a mut TapSequencer,
     pub awaiting_video_keyframe: &'a mut bool,
@@ -79,30 +125,42 @@ impl TrackInput<'_> {
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
         let initial = out.len();
+        let init_before = self.demux.init_boxes_received();
         self.demux
             .push_bytes_with_sequencer(bytes, now, self.sequencer, tap, out)?;
-        if *self.awaiting_video_keyframe {
-            if self
+        if self.demux.init_boxes_received() > init_before
+            && self
                 .demux
                 .file_info()
                 .is_some_and(|info| info.video_codec.is_none())
-            {
-                *self.awaiting_video_keyframe = false;
-            } else {
-                let mut index = 0;
-                out.retain(|item| {
-                    index += 1;
-                    if index <= initial || !*self.awaiting_video_keyframe {
-                        return true;
-                    }
-                    if item.frame.is_video_key_frame() {
-                        *self.awaiting_video_keyframe = false;
-                        return true;
-                    }
-                    item.frame.is_sequence_header()
-                        || matches!(item.frame, MediaFrame::Metadata { .. })
-                });
+        {
+            *self.awaiting_video_keyframe = false;
+        }
+        let mut index = 0;
+        let mut dependent = false;
+        out.retain(|item| {
+            index += 1;
+            if index <= initial {
+                return true;
             }
+            if !self.continuation.include(&item.frame) {
+                return false;
+            }
+            if !*self.awaiting_video_keyframe || !matches!(item.frame, MediaFrame::Video { .. }) {
+                return true;
+            }
+            if item.frame.is_video_key_frame() {
+                *self.awaiting_video_keyframe = false;
+                return true;
+            }
+            dependent = true;
+            false
+        });
+        if dependent && self.require_complete {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "dependent video at a required random access boundary".into(),
+            )
+            .into());
         }
         Ok(())
     }
@@ -164,8 +222,13 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
     /// Return any unexpired delay when a layer control interrupts a pending reload.
     pub async fn wait_reload(&mut self, delay: Duration) -> ClientUtilsResult<Option<Duration>> {
         let start = Instant::now();
+        let deadline = tokio::time::Instant::now()
+            .checked_add(delay)
+            .ok_or_else(|| {
+                ClientUtilsError::HttpProtocol("manifest reload exceeds the timer range".into())
+            })?;
         match wait_with_delivery(
-            tokio::time::sleep(delay),
+            tokio::time::sleep_until(deadline),
             true,
             &mut self.delivery,
             self.config.session,
@@ -328,7 +391,9 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             });
         }
         let mut raw_body_bytes = 0usize;
-        let mut video_announced = false;
+        if input.primary && *input.awaiting_video_keyframe && kind == SegmentKind::Media {
+            self.delivery.require_video_keyframe();
+        }
         loop {
             let Wait::Done(next) = wait_with_delivery(
                 timeout(idle, conn.next_body_chunk()),
@@ -380,15 +445,16 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
 
             for piece in effective_slice.chunks(DEMUX_CHUNK_STEP_BYTES) {
                 self.batch.clear();
+                let previous_init = input.demux.init_boxes_received();
                 input.push(piece, Instant::now(), &mut self.tap, &mut self.batch)?;
-                if !video_announced
-                    && input
-                        .demux
-                        .file_info()
-                        .is_some_and(|i| i.video_codec.is_some())
+                if input.primary
+                    && input.demux.init_boxes_received() > previous_init
+                    && let Some(info) = input.demux.file_info()
                 {
-                    self.delivery.set_video_track(true);
-                    video_announced = true;
+                    self.delivery.set_video_track(info.video_codec.is_some());
+                    if *input.awaiting_video_keyframe {
+                        self.delivery.require_video_keyframe();
+                    }
                 }
                 if !self.batch.is_empty()
                     && !offer_frames_bounded(
