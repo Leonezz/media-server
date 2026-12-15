@@ -1,0 +1,709 @@
+use super::*;
+
+#[tokio::test]
+async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playlist_and_init_order()
+{
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Notify,
+    };
+
+    let (init_mp4, segments) = build_video_only_fmp4_segments(&[(5, 640, 30), (5, 640, 30)]);
+    let seg_0 = segments[0].clone();
+    let seg_1 = segments[1].clone();
+
+    let low_seg_started = Arc::new(Notify::new());
+    let release_low_seg = Arc::new(Notify::new());
+    let request_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let started_srv = low_seg_started.clone();
+    let release_srv = release_low_seg.clone();
+    let log_srv = request_log.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let init = init_mp4.clone();
+            let s0 = seg_0.clone();
+            let s1 = seg_1.clone();
+            let started = started_srv.clone();
+            let release = release_srv.clone();
+            let log = log_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    log.lock().unwrap().push(path.clone());
+
+                    if path == "/master.m3u8" {
+                        let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nlayers/high/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nlayers/low/index.m3u8\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if path == "/layers/low/index.m3u8" || path == "/layers/high/index.m3u8"
+                    {
+                        let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nseg_0.m4s\n#EXTINF:1.0,\nseg_1.m4s\n#EXT-X-ENDLIST\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if path.ends_with("/init.mp4") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            init.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&init).await;
+                    } else if path == "/layers/low/seg_0.m4s" {
+                        // Hold low seg_0 open while SelectLayer("high") is delivered!
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            s0.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&s0[..16]).await;
+                        started.notify_one();
+                        release.notified().await;
+                        let _ = sock.write_all(&s0[16..]).await;
+                    } else if path.ends_with("/seg_0.m4s") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            s0.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&s0).await;
+                    } else if path.ends_with("/seg_1.m4s") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            s1.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&s1).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://{addr}/master.m3u8")).unwrap();
+    let cfg = HlsClientConfig {
+        preferred_layer: Some("low".into()),
+        session: SessionOptions::ordered(),
+        ..Default::default()
+    };
+    let (mut sink, mut rx) = frame_channel(64);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+
+    let pull_task = tokio::spawn(async move {
+        let res = HlsClient::<NativeHttp1Backend>::new(cfg)
+            .pull(&url, &mut sink, Some(&mut ctrl_rx))
+            .await;
+        drop(sink);
+        res
+    });
+
+    low_seg_started.notified().await;
+    ctrl_tx
+        .send(ClientControl::SelectLayer("high".into()))
+        .await
+        .unwrap();
+    // Give the in-flight segment reader a moment to dequeue SelectLayer before releasing low seg_0.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    release_low_seg.notify_one();
+
+    let rep = tokio::time::timeout(Duration::from_secs(4), pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut video_frames = 0usize;
+    while let Some(item) = rx.next().await {
+        if matches!(item.frame, MediaFrame::Video { .. }) {
+            video_frames += 1;
+        }
+    }
+    assert_eq!(video_frames, 10);
+    assert_eq!(rep.segments_fetched, 2);
+
+    let observed = request_log.lock().unwrap().clone();
+    assert_eq!(
+        observed,
+        vec![
+            "/master.m3u8",
+            "/layers/low/index.m3u8",
+            "/layers/low/init.mp4",
+            "/layers/low/seg_0.m4s",
+            "/layers/high/index.m3u8",
+            "/layers/high/init.mp4",
+            "/layers/high/seg_1.m4s",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn e2e_hls_shared_separate_audio_rendition_layer_switch_executes_audio_init_once_before_audio_segments()
+ {
+    use mp4_adapter::cmaf::{CmafEvent, CmafSegmenter, CmafSegmenterConfig};
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Notify,
+    };
+
+    let (video_init, video_segs) = build_video_only_fmp4_segments(&[
+        (30, 640, 30),
+        (30, 640, 30),
+        (30, 640, 30),
+        (30, 640, 30),
+    ]);
+
+    // Build a standalone Opus audio-only CMAF init + 4 audio segments (50 frames each = 200 audio frames).
+    let (audio_init, audio_segs) = {
+        let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_video: false,
+            expect_audio: true,
+            target_segment_duration_ns: 1_000_000_000,
+            part_target_duration_ns: 250_000_000,
+            max_segment_duration_ns: 2_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let acfg = AudioConfig::Opus(OpusConfig::default());
+        let afmt = acfg.audio_format().unwrap();
+        let mut evs = seg
+            .push_frame(&MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: afmt,
+                config: Box::new(acfg),
+            })
+            .unwrap();
+        for idx in 0..200u64 {
+            evs.extend(
+                seg.push_frame(&MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::KeyFrame,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        idx * 20_000_000,
+                    ),
+                    payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+                })
+                .unwrap(),
+            );
+        }
+        evs.extend(seg.finish().unwrap());
+        let mut init = Bytes::new();
+        let mut segs = Vec::new();
+        for ev in evs {
+            match ev {
+                CmafEvent::Init(i) => init = i.bytes,
+                CmafEvent::Segment(s) => segs.push(s.bytes),
+                CmafEvent::Part(_) => {}
+            }
+        }
+        assert_eq!(segs.len(), 4);
+        (init, segs)
+    };
+
+    // Pause during `low/s3.m4s` (right before `audio/init.mp4` would be popped from the action queue!)
+    // and inject `ClientControl::SelectLayer("high")`.
+    let low_s3_started = Arc::new(Notify::new());
+    let release_low_s3 = Arc::new(Notify::new());
+    let request_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let started_srv = low_s3_started.clone();
+    let release_srv = release_low_s3.clone();
+    let log_srv = request_log.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let v_init = video_init.clone();
+            let v_segs = video_segs.clone();
+            let a_init = audio_init.clone();
+            let a_segs = audio_segs.clone();
+            let started = started_srv.clone();
+            let release = release_srv.clone();
+            let log = log_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    log.lock().unwrap().push(path.clone());
+
+                    if path == "/master.m3u8" {
+                        let body = "#EXTM3U\n#EXT-X-VERSION:7\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/index.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aud\"\nlayers/high/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO=\"aud\"\nlayers/low/index.m3u8\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if matches!(
+                        path.as_str(),
+                        "/layers/low/index.m3u8" | "/layers/high/index.m3u8" | "/audio/index.m3u8"
+                    ) {
+                        let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\ns0.m4s\n#EXTINF:1.0,\ns1.m4s\n#EXTINF:1.0,\ns2.m4s\n#EXTINF:1.0,\ns3.m4s\n#EXT-X-ENDLIST\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if path == "/layers/low/init.mp4" || path == "/layers/high/init.mp4" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            v_init.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&v_init).await;
+                    } else if path == "/audio/init.mp4" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\n\r\n",
+                            a_init.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&a_init).await;
+                    } else if path == "/layers/low/s3.m4s" {
+                        let b = &v_segs[3];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            b.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&b[..16]).await;
+                        started.notify_one();
+                        release.notified().await;
+                        let _ = sock.write_all(&b[16..]).await;
+                    } else if let Some(idx_str) = path
+                        .strip_prefix("/layers/low/s")
+                        .or_else(|| path.strip_prefix("/layers/high/s"))
+                        .and_then(|s| s.strip_suffix(".m4s"))
+                        && let Ok(idx) = idx_str.parse::<usize>()
+                        && idx < 4
+                    {
+                        let b = &v_segs[idx];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            b.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(b).await;
+                    } else if let Some(idx_str) = path
+                        .strip_prefix("/audio/s")
+                        .and_then(|s| s.strip_suffix(".m4s"))
+                        && let Ok(idx) = idx_str.parse::<usize>()
+                        && idx < 4
+                    {
+                        let b = &a_segs[idx];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\n\r\n",
+                            b.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(b).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://{addr}/master.m3u8")).unwrap();
+    let cfg = HlsClientConfig {
+        preferred_layer: Some("low".into()),
+        session: SessionOptions::ordered(),
+        ..Default::default()
+    };
+    let (mut sink, mut rx) = frame_channel(256);
+    let consumer = tokio::spawn(async move {
+        let mut video = 0usize;
+        let mut audio = 0usize;
+        while let Some(item) = rx.next().await {
+            match item.frame {
+                MediaFrame::Video { .. } => video += 1,
+                MediaFrame::Audio { .. } => audio += 1,
+                _ => {}
+            }
+        }
+        (video, audio)
+    });
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+    let pull_task = tokio::spawn(async move {
+        let res = HlsClient::<NativeHttp1Backend>::new(cfg)
+            .pull(&url, &mut sink, Some(&mut ctrl_rx))
+            .await;
+        drop(sink);
+        res
+    });
+
+    low_s3_started.notified().await;
+    ctrl_tx
+        .send(ClientControl::SelectLayer("high".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    release_low_s3.notify_one();
+
+    let rep = tokio::time::timeout(Duration::from_secs(5), pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("layer switch with shared separate audio rendition must not drop audio/init.mp4");
+    let (video_frames, audio_frames) = consumer.await.unwrap();
+    assert_eq!(video_frames, 120);
+    assert_eq!(audio_frames, 200);
+    assert_eq!(rep.segments_fetched, 8);
+
+    let observed = request_log.lock().unwrap().clone();
+    let audio_init_positions: Vec<usize> = observed
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| (p == "/audio/init.mp4").then_some(i))
+        .collect();
+    let first_audio_seg_pos = observed
+        .iter()
+        .position(|p| p == "/audio/s0.m4s")
+        .expect("expected /audio/s0.m4s request");
+    assert_eq!(
+        audio_init_positions.len(),
+        1,
+        "expected /audio/init.mp4 to execute exactly once, observed: {observed:?}"
+    );
+    assert!(
+        audio_init_positions[0] < first_audio_seg_pos,
+        "/audio/init.mp4 must execute before /audio/s0.m4s, observed: {observed:?}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_hls_shared_audio_rendition_preserves_404_retry_across_layer_switch() {
+    use codec_common::{
+        FrameType,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
+            SampleRate,
+        },
+    };
+    use hls_client::errors::HlsClientError;
+    use mp4_adapter::cmaf::{CmafEvent, CmafSegmenter, CmafSegmenterConfig};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Notify,
+    };
+
+    let (video_init, video_segs) = build_video_only_fmp4_segments(&[
+        (30, 640, 30),
+        (30, 640, 30),
+        (30, 640, 30),
+        (30, 640, 30),
+    ]);
+    let (audio_init, audio_segs) = {
+        let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_video: false,
+            expect_audio: true,
+            target_segment_duration_ns: 1_000_000_000,
+            part_target_duration_ns: 250_000_000,
+            max_segment_duration_ns: 2_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let acfg = AudioConfig::Opus(OpusConfig::default());
+        let afmt = acfg.audio_format().unwrap();
+        let mut evs = seg
+            .push_frame(&MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: afmt,
+                config: Box::new(acfg),
+            })
+            .unwrap();
+        for idx in 0..200u64 {
+            evs.extend(
+                seg.push_frame(&MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::OPUS,
+                        FrameType::KeyFrame,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        idx * 20_000_000,
+                    ),
+                    payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+                })
+                .unwrap(),
+            );
+        }
+        evs.extend(seg.finish().unwrap());
+        let mut init = Bytes::new();
+        let mut segs = Vec::new();
+        for ev in evs {
+            match ev {
+                CmafEvent::Init(i) => init = i.bytes,
+                CmafEvent::Segment(s) => segs.push(s.bytes),
+                CmafEvent::Part(_) => {}
+            }
+        }
+        assert_eq!(segs.len(), 4);
+        (init, segs)
+    };
+
+    async fn run_case(
+        video_init: Bytes,
+        video_segs: Vec<Bytes>,
+        audio_init: Bytes,
+        audio_segs: Vec<Bytes>,
+        session: SessionOptions,
+        fail_attempts_on_a_s1: usize,
+    ) -> Result<(usize, usize, usize), HlsClientError> {
+        let a_s1_hits = Arc::new(AtomicUsize::new(0));
+        let a_s1_first_started = Arc::new(Notify::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = a_s1_hits.clone();
+        let started_srv = a_s1_first_started.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let v_init = video_init.clone();
+                let v_segs = video_segs.clone();
+                let a_init = audio_init.clone();
+                let a_segs = audio_segs.clone();
+                let hits = hits_srv.clone();
+                let started = started_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_owned();
+
+                        if path == "/master.m3u8" {
+                            let body = "#EXTM3U\n#EXT-X-VERSION:7\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/index.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"aud\"\nlayers/high/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=500000,AUDIO=\"aud\"\nlayers/low/index.m3u8\n";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        } else if matches!(
+                            path.as_str(),
+                            "/layers/low/index.m3u8"
+                                | "/layers/high/index.m3u8"
+                                | "/audio/index.m3u8"
+                        ) {
+                            let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\ns0.m4s\n#EXTINF:1.0,\ns1.m4s\n#EXTINF:1.0,\ns2.m4s\n#EXTINF:1.0,\ns3.m4s\n#EXT-X-ENDLIST\n";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        } else if path == "/layers/low/init.mp4" || path == "/layers/high/init.mp4"
+                        {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                                v_init.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&v_init).await;
+                        } else if path == "/audio/init.mp4" {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\n\r\n",
+                                a_init.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&a_init).await;
+                        } else if path == "/audio/s1.m4s" {
+                            let prev = hits.fetch_add(1, Ordering::SeqCst);
+                            if prev == 0 {
+                                started.notify_one();
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            if prev < fail_attempts_on_a_s1 {
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await;
+                            } else {
+                                let b = &a_segs[1];
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\n\r\n",
+                                    b.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(b).await;
+                            }
+                        } else if let Some(idx_str) = path
+                            .strip_prefix("/layers/low/s")
+                            .or_else(|| path.strip_prefix("/layers/high/s"))
+                            .and_then(|s| s.strip_suffix(".m4s"))
+                            && let Ok(idx) = idx_str.parse::<usize>()
+                            && idx < 4
+                        {
+                            let b = &v_segs[idx];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                                b.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(b).await;
+                        } else if let Some(idx_str) = path
+                            .strip_prefix("/audio/s")
+                            .and_then(|s| s.strip_suffix(".m4s"))
+                            && let Ok(idx) = idx_str.parse::<usize>()
+                            && idx < 4
+                        {
+                            let b = &a_segs[idx];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: {}\r\n\r\n",
+                                b.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(b).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = Url::parse(&format!("http://{addr}/master.m3u8")).unwrap();
+        let cfg = HlsClientConfig {
+            preferred_layer: Some("low".into()),
+            session,
+            ..Default::default()
+        };
+        let (mut sink, mut rx) = frame_channel(512);
+        let consumer = tokio::spawn(async move {
+            let mut video = 0usize;
+            let mut audio = 0usize;
+            while let Some(item) = rx.next().await {
+                match item.frame {
+                    MediaFrame::Video { .. } => video += 1,
+                    MediaFrame::Audio { .. } => audio += 1,
+                    _ => {}
+                }
+            }
+            (video, audio)
+        });
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+        let pull_task = tokio::spawn(async move {
+            let res = HlsClient::<NativeHttp1Backend>::new(cfg)
+                .pull(&url, &mut sink, Some(&mut ctrl_rx))
+                .await;
+            drop(sink);
+            res
+        });
+
+        // Switch `low -> high` while `/audio/s1.m4s` is mid-flight before returning its first 404!
+        tokio::time::timeout(Duration::from_secs(3), a_s1_first_started.notified())
+            .await
+            .expect("timed out waiting for first /audio/s1.m4s request");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        ctrl_tx
+            .send(ClientControl::SelectLayer("high".into()))
+            .await
+            .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(5), pull_task)
+            .await
+            .unwrap()
+            .unwrap()?;
+        let (video, audio) = consumer.await.unwrap();
+        let _ = res;
+        Ok((video, audio, a_s1_hits.load(Ordering::SeqCst)))
+    }
+
+    // 1. Ordered + transient first 404 on shared audio during layer switch: retries A/s1 and delivers full 120v + 200a!
+    let (ord_v, ord_a, ord_hits) = run_case(
+        video_init.clone(),
+        video_segs.clone(),
+        audio_init.clone(),
+        audio_segs.clone(),
+        SessionOptions::ordered(),
+        1,
+    )
+    .await
+    .expect("Ordered must retry shared audio 404 across layer switch");
+    assert_eq!(ord_v, 120);
+    assert_eq!(ord_a, 200);
+    assert!(
+        ord_hits >= 2,
+        "expected retry of /audio/s1.m4s, got {ord_hits} hits"
+    );
+
+    // 2. Live + transient first 404 on shared audio during layer switch: retries A/s1 and delivers full 120v + 200a!
+    let (live_v, live_a, live_hits) = run_case(
+        video_init.clone(),
+        video_segs.clone(),
+        audio_init.clone(),
+        audio_segs.clone(),
+        SessionOptions::default(),
+        1,
+    )
+    .await
+    .expect("Live must retry shared audio 404 across layer switch");
+    assert_eq!(live_v, 120);
+    assert_eq!(live_a, 200);
+    assert!(
+        live_hits >= 2,
+        "expected retry of /audio/s1.m4s, got {live_hits} hits"
+    );
+
+    // 3. Ordered + persistent 404 on shared audio during layer switch: MUST fail with MissingSegment(1), never exit 0!
+    let persistent_err = run_case(
+        video_init,
+        video_segs,
+        audio_init,
+        audio_segs,
+        SessionOptions::ordered(),
+        usize::MAX,
+    )
+    .await
+    .expect_err("Ordered must never exit 0 when shared audio has unresolved missing segment");
+    assert!(
+        matches!(persistent_err, HlsClientError::MissingSegment { msn: 1 }),
+        "expected MissingSegment {{ msn: 1 }}, got {persistent_err:?}"
+    );
+}

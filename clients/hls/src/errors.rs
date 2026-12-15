@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use httpfmp4_client::errors::HttpFmp4ClientError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -29,3 +30,19 @@ pub enum HlsClientError {
 }
 
 pub type HlsClientResult<T> = Result<T, HlsClientError>;
+
+impl From<HttpFmp4ClientError> for HlsClientError {
+    fn from(err: HttpFmp4ClientError) -> Self {
+        match err {
+            HttpFmp4ClientError::ClientUtils(e) => Self::ClientUtils(e),
+            HttpFmp4ClientError::Mp4Adapter(e) => Self::Mp4Adapter(e),
+            HttpFmp4ClientError::Mp4Format(e) => {
+                Self::Mp4Adapter(mp4_adapter::errors::Mp4AdapterError::Format(e))
+            }
+            HttpFmp4ClientError::UnexpectedHttpStatus { status } => {
+                Self::UnexpectedHttpStatus { status }
+            }
+            HttpFmp4ClientError::ReadIdleTimeout(d) => Self::ReadIdleTimeout(d),
+        }
+    }
+}

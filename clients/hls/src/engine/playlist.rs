@@ -1,0 +1,374 @@
+//! Reconcile each playlist window with committed segment and part progress.
+use super::{
+    HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MIN_RELOAD_FLOOR_SECS,
+    PendingReload, PlaylistProgress, segments::SegmentPlan, strip_hls_query, with_ll_hls_query,
+};
+use crate::errors::{HlsClientError, HlsClientResult};
+use hls_formats::{playlist::MediaPlaylist, types::PreloadHintType};
+use std::time::Duration;
+use url::Url;
+
+impl HlsPullEngine {
+    pub(super) fn schedule_media_playlist(
+        &mut self,
+        role: HlsTrackRole,
+        fetched_url: &Url,
+        media: &MediaPlaylist,
+    ) -> HlsClientResult<()> {
+        let mode = self.mode;
+        let require_complete = self.require_complete;
+        let mut newly_skipped_segments = 0u64;
+        let mut newly_skipped_parts = 0u64;
+        let schedule_res: HlsClientResult<Option<Vec<HlsAction>>> = (|| {
+            let Some(track) = self.track_mut(role) else {
+                return Ok(None);
+            };
+            let cleaned_base = strip_hls_query(fetched_url);
+            if track.media_url.is_none() {
+                track.media_url = Some(cleaned_base.clone());
+            }
+            track.last_media = Some((fetched_url.clone(), media.clone()));
+
+            // Remove any previously queued actions for this role before re-planning from the playlist.
+            let mut new_actions: Vec<HlsAction> = Vec::new();
+            track.end_list_seen = media.end_list;
+            track.target_duration = media.target_duration.max(1);
+            track.part_target = media.part_inf.map(|p| p.part_target);
+
+            let min_window_msn = media.segments.first().map_or(media.media_sequence, |s| {
+                s.sequence.min(media.media_sequence)
+            });
+            let trailing_msn = compute_trailing_msn(media);
+            let first_present_msn = media.segments.first().map_or(trailing_msn, |s| s.sequence);
+
+            // If a server returned an `#EXT-X-SKIP` delta playlist that omitted the `#EXT-X-MAP` we still
+            // need or skipped past unconsumed segments, perform one full non-skip playlist reload
+            // BEFORE evaluating missing/evicted segments or pruning retry records.
+            if media.skip.is_some() {
+                let missed_unconsumed = track.initial_sync_done
+                    && (track
+                        .next_expected_msn
+                        .is_some_and(|exp| exp < first_present_msn)
+                        || track
+                            .last_consumed_msn
+                            .is_some_and(|last| last.saturating_add(1) < first_present_msn));
+                let missing_init = track.committed_init.is_none()
+                    && media.init_map.is_none()
+                    && media
+                        .segments
+                        .first()
+                        .and_then(|s| s.init_map.as_ref())
+                        .is_none();
+                if (missed_unconsumed || missing_init) && !track.reloaded_for_skip {
+                    track.reloaded_for_skip = true;
+                    let reload_url = track
+                        .media_url
+                        .clone()
+                        .unwrap_or_else(|| cleaned_base.clone());
+                    track.pending_reload =
+                        Some(PendingReload::Immediate(strip_hls_query(&reload_url)));
+                    return Ok(Some(Vec::new()));
+                }
+            } else {
+                track.reloaded_for_skip = false;
+            }
+
+            for seg in &media.segments {
+                if !seg.parts.is_empty() {
+                    let cnt = seg.parts.len() as u32;
+                    track.known_segment_part_counts.insert(seg.sequence, cnt);
+                    if track.next_expected_part == Some((seg.sequence, cnt)) {
+                        track.mark_segment_consumed(seg.sequence);
+                    }
+                }
+            }
+
+            let has_video = track
+                .demux
+                .file_info()
+                .is_some_and(|i| i.video_codec.is_some());
+
+            // Detect uncompleted segments or partial segments that slid out of the reloaded
+            // playlist window BEFORE pruning retry state!
+            if track.initial_sync_done {
+                let mut evicted_parts: Vec<(u64, u32)> = track
+                    .missing_part_attempts
+                    .keys()
+                    .copied()
+                    .filter(|&(pm, pp)| !playlist_contains_part(media, trailing_msn, pm, pp))
+                    .collect();
+                evicted_parts.sort_unstable();
+                for (pm, pp) in evicted_parts {
+                    if require_complete {
+                        return Err(HlsClientError::MissingPart { msn: pm, part: pp });
+                    }
+                    track.missing_part_attempts.remove(&(pm, pp));
+                    track.mark_part_consumed(pm, pp);
+                    newly_skipped_parts += 1;
+                    track.awaiting_independent_part = true;
+                    track.awaiting_video_keyframe = has_video;
+                }
+
+                let mut evicted_segs: Vec<u64> = track
+                    .missing_segment_attempts
+                    .keys()
+                    .copied()
+                    .filter(|&m| !media.segments.iter().any(|s| s.sequence == m))
+                    .collect();
+                evicted_segs.sort_unstable();
+
+                if let Some((pm, pp)) = track.next_expected_part
+                    && pm < first_present_msn
+                {
+                    if let Some(&cnt) = track.known_segment_part_counts.get(&pm)
+                        && pp < cnt
+                    {
+                        if require_complete {
+                            return Err(HlsClientError::MissingPart { msn: pm, part: pp });
+                        }
+                        newly_skipped_parts += u64::from(cnt - pp);
+                        track.consumed_segments.insert(pm);
+                        track.awaiting_independent_part = true;
+                        track.awaiting_video_keyframe = has_video;
+                    } else if pp > 0 {
+                        track.consumed_segments.insert(pm);
+                    }
+                }
+
+                let accounted_floor = match (
+                    track.last_consumed_msn,
+                    track.last_consumed_part.map(|(pm, _)| pm),
+                ) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let gap_start = track
+                    .next_expected_msn
+                    .map(|exp_msn| match accounted_floor {
+                        Some(floor) => exp_msn.max(floor.saturating_add(1)),
+                        None => exp_msn,
+                    });
+
+                if require_complete {
+                    let mut earliest_missing = evicted_segs.first().copied();
+                    if let Some(start) = gap_start
+                        && start < first_present_msn
+                    {
+                        let mut accounted_above: Vec<u64> = track
+                            .consumed_segments
+                            .iter()
+                            .copied()
+                            .chain(track.consumed_parts.iter().map(|&(pm, _)| pm))
+                            .filter(|&m| m >= start && m < first_present_msn)
+                            .collect();
+                        accounted_above.sort_unstable();
+                        accounted_above.dedup();
+                        if (accounted_above.len() as u64) < (first_present_msn - start) {
+                            let mut candidate = start;
+                            for &acc in &accounted_above {
+                                if acc == candidate {
+                                    candidate += 1;
+                                } else if acc > candidate {
+                                    break;
+                                }
+                            }
+                            earliest_missing =
+                                Some(earliest_missing.map_or(candidate, |e| e.min(candidate)));
+                        }
+                    }
+                    if let Some(msn) = earliest_missing {
+                        return Err(HlsClientError::MissingSegment { msn });
+                    }
+                } else {
+                    for m in evicted_segs {
+                        track.missing_segment_attempts.remove(&m);
+                        track.consumed_segments.insert(m);
+                        newly_skipped_segments += 1;
+                        track.awaiting_independent_part = true;
+                        track.awaiting_video_keyframe = has_video;
+                    }
+                    if let Some(start) = gap_start
+                        && start < first_present_msn
+                    {
+                        let mut accounted_above: Vec<u64> = track
+                            .consumed_segments
+                            .iter()
+                            .copied()
+                            .chain(track.consumed_parts.iter().map(|&(pm, _)| pm))
+                            .filter(|&m| m >= start && m < first_present_msn)
+                            .collect();
+                        accounted_above.sort_unstable();
+                        accounted_above.dedup();
+                        let skipped_in_gap = (first_present_msn - start)
+                            .saturating_sub(accounted_above.len() as u64);
+                        if skipped_in_gap > 0 {
+                            newly_skipped_segments += skipped_in_gap;
+                            track.awaiting_independent_part = true;
+                            track.awaiting_video_keyframe = has_video;
+                        }
+                        track.advance_consumed_watermark_to(first_present_msn - 1);
+                    }
+                }
+            }
+
+            track.consumed_segments.retain(|&seq| seq >= min_window_msn);
+            track
+                .consumed_parts
+                .retain(|&(msn, _)| msn >= min_window_msn);
+            track
+                .known_segment_part_counts
+                .retain(|&seq, _| seq >= min_window_msn);
+            track
+                .missing_segment_attempts
+                .retain(|&seq, _| seq >= min_window_msn);
+            track
+                .missing_part_attempts
+                .retain(|&(msn, _), _| msn >= min_window_msn);
+
+            let current_progress = PlaylistProgress {
+                trailing_msn,
+                trailing_parts_len: media.trailing_parts.len(),
+                last_seg_parts_len: media.segments.last().map_or(0, |s| s.parts.len()),
+                end_list: media.end_list,
+            };
+            let advanced = track.last_progress != Some(current_progress);
+            track.last_progress = Some(current_progress);
+
+            let use_ll = mode == HlsPullMode::AutoLowLatency
+                && (!media.trailing_parts.is_empty()
+                    || media.segments.iter().any(|s| !s.parts.is_empty()));
+
+            let mut plan = SegmentPlan::new(fetched_url, media, track)?;
+            if use_ll {
+                plan.schedule_ll_track(
+                    track,
+                    media,
+                    trailing_msn,
+                    &mut newly_skipped_parts,
+                    &mut new_actions,
+                )?;
+            } else {
+                plan.schedule_standard_track(track, media, &mut new_actions)?;
+            }
+
+            let queued_media_count = new_actions.len();
+            if !media.segments.is_empty() || !media.trailing_parts.is_empty() || media.end_list {
+                track.initial_sync_done = true;
+            }
+
+            if media.end_list {
+                track.pending_reload = None;
+            } else {
+                let base = track.media_url.as_ref().unwrap_or(&cleaned_base);
+                track.pending_reload = Some(build_reload_plan(
+                    mode,
+                    track,
+                    base,
+                    media,
+                    use_ll,
+                    advanced,
+                    queued_media_count,
+                ));
+            }
+            Ok(Some(new_actions))
+        })();
+
+        self.segments_skipped += newly_skipped_segments;
+        self.parts_skipped += newly_skipped_parts;
+        match schedule_res {
+            Ok(Some(new_actions)) => {
+                self.queue.retain(|a| a.role() != Some(role));
+                self.queue.extend(new_actions);
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => {
+                self.queue.retain(|a| a.role() != Some(role));
+                Err(err)
+            }
+        }
+    }
+}
+
+fn compute_trailing_msn(media: &MediaPlaylist) -> u64 {
+    match media.segments.last() {
+        Some(last) => last.sequence.saturating_add(1),
+        None => media
+            .media_sequence
+            .saturating_add(media.skip.as_ref().map_or(0, |s| s.skipped_segments)),
+    }
+}
+
+fn playlist_contains_part(media: &MediaPlaylist, trailing_msn: u64, msn: u64, part: u32) -> bool {
+    if msn == trailing_msn {
+        return (part as usize) < media.trailing_parts.len();
+    }
+    media
+        .segments
+        .iter()
+        .find(|s| s.sequence == msn)
+        .is_some_and(|s| (part as usize) < s.parts.len())
+}
+
+fn build_reload_plan(
+    mode: HlsPullMode,
+    track: &HlsTrackState,
+    base: &Url,
+    media: &MediaPlaylist,
+    use_ll: bool,
+    advanced: bool,
+    queued_media_count: usize,
+) -> PendingReload {
+    let can_block = mode == HlsPullMode::AutoLowLatency
+        && !track.blocking_reload_disabled
+        && media.server_control.is_some_and(|sc| sc.can_block_reload);
+    let has_parts = media.part_inf.is_some()
+        || !media.trailing_parts.is_empty()
+        || media.segments.iter().any(|s| !s.parts.is_empty())
+        || media
+            .preload_hints
+            .iter()
+            .any(|h| h.hint_type == PreloadHintType::Part);
+
+    let blocking_url = if can_block {
+        let part_param = has_parts.then_some(media.trailing_parts.len() as u32);
+        Some(with_ll_hls_query(
+            base,
+            compute_trailing_msn(media),
+            part_param,
+        ))
+    } else {
+        None
+    };
+
+    // Never emit a zero-delay playlist reload when the playlist neither advanced nor queued any
+    // media work (protects against servers that ignore `_HLS_msn` or return an unchanged snapshot).
+    if !advanced && queued_media_count == 0 {
+        return PendingReload::Delayed {
+            delay: track.unchanged_backoff_delay(),
+            url: blocking_url.unwrap_or_else(|| strip_hls_query(base)),
+        };
+    }
+
+    if let Some(url) = blocking_url {
+        return PendingReload::Immediate(url);
+    }
+
+    // RFC 8216 §6.3.4: wait target_duration when playlist advanced, or target_duration / 2 when
+    // unchanged (or part_target / (part_target / 2) for non-blocking LL-HLS partial playlists).
+    let delay_secs = if use_ll {
+        let pt = media.part_inf.map_or(0.5, |p| p.part_target);
+        if advanced { pt } else { pt / 2.0 }
+    } else {
+        let td = media.target_duration.max(1) as f64;
+        if advanced { td } else { td / 2.0 }
+    }
+    .max(MIN_RELOAD_FLOOR_SECS);
+
+    PendingReload::Delayed {
+        delay: Duration::from_secs_f64(delay_secs),
+        url: strip_hls_query(base),
+    }
+}
