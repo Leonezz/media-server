@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use analyzer_app::InspectorDataMode;
 use analyzer_app::StageDataKind;
@@ -43,7 +40,7 @@ pub trait StagePresenter: Send + Sync {
 /// Context passed into any injected [`InspectorPresenter`] for the bitstream view's data/wire pane.
 pub struct InspectorRenderContext<'a> {
     pub services: &'a AppServices,
-    pub view: &'a InspectView,
+    pub view: &'a Arc<InspectView>,
     pub bytes: analyzer_app::ByteProjection,
     pub columns: usize,
     pub ascii: bool,
@@ -57,7 +54,6 @@ pub struct InspectorRenderContext<'a> {
     pub selected_byte: Option<usize>,
     /// Local byte to reveal on this paint only.
     pub reveal_byte: Option<usize>,
-    pub ebsp_set: &'a HashSet<u32>,
 }
 
 /// Extension point for rendering the bitstream view's byte/text view (`HexAscii`, `RawText`).

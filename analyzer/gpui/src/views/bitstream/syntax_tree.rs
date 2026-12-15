@@ -132,16 +132,8 @@ impl BitstreamView {
             .children(self.comparison.as_ref().map(path::comparison_strip))
             .child(self.outline_rows(view, visible_nodes, cx));
 
-        let ebsp_set: HashSet<u32> = view.tree.ebsp_escapes.iter().copied().collect();
-        let right_pane = self.render_right_data_pane(
-            view,
-            data_mode,
-            selected_node,
-            reveal_byte,
-            &ebsp_set,
-            window,
-            cx,
-        );
+        let right_pane =
+            self.render_right_data_pane(view, data_mode, selected_node, reveal_byte, window, cx);
         let tab = self.services.engine.read(cx).active_tab();
         let damage = tab.damaged_length();
         let err_msg = damage

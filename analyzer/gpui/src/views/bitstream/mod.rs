@@ -5,10 +5,7 @@ mod syntax_row;
 mod syntax_tree;
 use syntax_row::render_syntax_row;
 
-use std::{
-    collections::HashSet,
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 
 use analyzer_app::{
     AppCommand, ByteDomain, InspectorDataMode, InspectorTab, ScrollRequest, ScrollTarget,

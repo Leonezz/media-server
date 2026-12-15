@@ -1,14 +1,12 @@
 use super::*;
 
 impl BitstreamView {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_right_data_pane(
         &mut self,
-        view: &InspectView,
+        view: &Arc<InspectView>,
         data_mode: InspectorDataMode,
         selected_node: Option<&SyntaxNode>,
         reveal_byte: Option<usize>,
-        ebsp_set: &HashSet<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -68,7 +66,6 @@ impl BitstreamView {
                         .selection
                         .selected_byte_offset,
                     reveal_byte,
-                    ebsp_set,
                 };
                 p.render(&ctx, window, cx)
             }

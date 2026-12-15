@@ -1,4 +1,4 @@
-use std::{collections::HashSet, ops::Range, sync::Arc};
+use std::ops::Range;
 
 use analyzer_app::{AppCommand, ByteProjection};
 use analyzer_core::InspectView;
@@ -67,7 +67,6 @@ impl InspectorPresenter for HexAsciiPresenter {
         };
         let m = crate::design::metrics();
         let show_columns = room_for_ruler(ctx.pane_height, m.row, m.toolbar, slices.len() > 1);
-        let ebsp_set = Arc::new(ctx.ebsp_set.clone());
         let services = ctx.services.clone();
         let mono_font = cx.theme().mono_font_family.clone();
 
@@ -146,7 +145,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                             colors::field_dim(),
                             colors::text_primary(),
                         ))
-                        .when(!ebsp_set.is_empty(), |el| {
+                        .when(!view.tree.ebsp_escapes.is_empty(), |el| {
                             el.child(legend_chip(
                                 "0x03 EBSP",
                                 colors::escape_dim(),
@@ -188,7 +187,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                     .child(
                         uniform_list("hex-ascii-virtual", row_count, {
                             let projection = projection.clone();
-                            let ebsp_set = ebsp_set.clone();
+                            let view = view.clone();
                             let services = services.clone();
                             move |range, _window, _cx| {
                                 range
@@ -200,7 +199,7 @@ impl InspectorPresenter for HexAsciiPresenter {
                                             ascii,
                                             highlight_bytes.as_ref(),
                                             cursor,
-                                            &ebsp_set,
+                                            &view.tree.ebsp_escapes,
                                             &services,
                                         )
                                         .into_any_element()
@@ -240,6 +239,12 @@ fn room_for_ruler(
 
 const FRAGMENTS_PER_PAGE: usize = 4;
 
+fn fragment_range(count: usize, page: usize) -> Range<usize> {
+    let last_page = count.saturating_sub(1) / FRAGMENTS_PER_PAGE;
+    let first = page.min(last_page) * FRAGMENTS_PER_PAGE;
+    first..first.saturating_add(FRAGMENTS_PER_PAGE).min(count)
+}
+
 fn fragment_page(ranges: &[Range<usize>], cursor: Option<usize>) -> usize {
     cursor
         .and_then(|offset| {
@@ -271,8 +276,7 @@ fn fragment_bar(
         ranges.len()
     );
     let page = window.use_keyed_state(key, cx, |_, _| fragment_page(ranges, cursor));
-    let first = *page.read(cx) * FRAGMENTS_PER_PAGE;
-    let end = (first + FRAGMENTS_PER_PAGE).min(ranges.len());
+    let Range { start: first, end } = fragment_range(ranges.len(), *page.read(cx));
     let mut bar = div()
         .id("wire-fragments")
         .w_full()
@@ -298,6 +302,7 @@ fn fragment_bar(
     if ranges.len() > FRAGMENTS_PER_PAGE {
         use gpui::assets::IconName;
         use gpui_kit::component::Disableable as _;
+        let last_page = (ranges.len() - 1) / FRAGMENTS_PER_PAGE;
         let button = |forward: bool| {
             let page = page.clone();
             let (icon, name, off) = if forward {
@@ -310,9 +315,9 @@ fn fragment_bar(
                 .on_click(move |_, _, cx| {
                     page.update(cx, |page, cx| {
                         *page = if forward {
-                            *page + 1
+                            page.saturating_add(1).min(last_page)
                         } else {
-                            page.saturating_sub(1)
+                            (*page).min(last_page).saturating_sub(1)
                         };
                         cx.notify();
                     })
@@ -428,7 +433,7 @@ fn render_hex_row(
     show_ascii: bool,
     highlight: Option<&Range<usize>>,
     cursor: Option<usize>,
-    ebsp_set: &HashSet<u32>,
+    ebsp_escapes: &[u32],
     services: &AppServices,
 ) -> impl IntoElement + use<> {
     let start = row_idx * columns;
@@ -448,7 +453,7 @@ fn render_hex_row(
         let absolute = index;
         let local = projection.to_local(index);
         let picked = local.is_some() && local == cursor;
-        let (bg, fg) = if local.is_some_and(|i| ebsp_set.contains(&(i as u32))) {
+        let (bg, fg) = if local.is_some_and(|i| is_escape(ebsp_escapes, i)) {
             (colors::escape_dim(), colors::escape())
         } else if picked {
             (colors::field(), colors::bg_panel())
@@ -622,11 +627,7 @@ fn render_bit_magnifier(
                     let address = projection
                         .to_display(offset)
                         .map_or_else(|| "—".into(), |a| format!("{a:04X}"));
-                    let escape = view
-                        .tree
-                        .ebsp_escapes
-                        .binary_search(&(offset as u32))
-                        .is_ok();
+                    let escape = is_escape(&view.tree.ebsp_escapes, offset);
                     div()
                         .flex_none()
                         .flex()
@@ -705,6 +706,10 @@ fn render_bit_magnifier(
         )
 }
 
+fn is_escape(escapes: &[u32], offset: usize) -> bool {
+    u32::try_from(offset).is_ok_and(|i| escapes.binary_search(&i).is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,6 +732,19 @@ mod tests {
         assert_eq!(fragment_page(&ranges, Some(132)), 1);
         assert_eq!(fragment_page(&ranges, Some(134)), 0);
         assert_eq!(fragment_page(&ranges, Some(173)), 2);
+        assert_eq!(fragment_range(6, 2), 4..6);
+        assert_eq!(fragment_range(8, usize::MAX), 4..8);
+        assert_eq!(fragment_range(10, 2), 8..10);
+    }
+
+    #[test]
+    fn hex_and_magnifier_share_the_sorted_escape_offsets() {
+        let offsets = [1, 5, 12];
+        assert!(is_escape(&offsets, 5));
+        assert!(!is_escape(&offsets, 4));
+        assert!(!is_escape(&[], 0));
+        #[cfg(target_pointer_width = "64")]
+        assert!(!is_escape(&offsets, (1usize << 32) + 1));
     }
 
     #[test]
