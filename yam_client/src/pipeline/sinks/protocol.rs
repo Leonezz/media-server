@@ -56,9 +56,6 @@ pub fn spawn_protocol_push_sink(
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
     let (frame_tx, mut frame_rx) = mpsc::channel::<MediaFrame>(128);
-    // CMAF bounds setup, partial HTTP writes and the final response itself.
-    // A single chunk can span many idle intervals while bytes keep moving.
-    let drain_timeout = (cfg.protocol != ProtocolKind::Cmaf).then_some(cfg.global.idle_timeout);
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let hard_cancel = CancellationToken::new();
@@ -75,6 +72,7 @@ pub fn spawn_protocol_push_sink(
                     tls: build_tls_config(&cfg.global)?,
                     ..Default::default()
                 };
+                client_cfg.engine.read_timeout=cfg.global.connect_timeout;
                 client_cfg.engine.write_timeout = cfg.global.idle_timeout;
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
                 let _stopper =
@@ -105,6 +103,7 @@ pub fn spawn_protocol_push_sink(
                 };
                 client_cfg.engine.transport = map_rtsp_transport(cfg.rtsp_transport);
                 client_cfg.engine.auth = build_client_auth(&cfg.global)?;
+                client_cfg.engine.read_timeout=cfg.global.connect_timeout;
                 client_cfg.engine.write_timeout = cfg.global.idle_timeout;
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
                 let _stopper =
@@ -135,7 +134,8 @@ pub fn spawn_protocol_push_sink(
                     http,
                     ice_servers,
                     transport_policy: map_ice_policy(cfg.ice_policy),
-                    ice_timeout: cfg.global.idle_timeout,
+                    ice_timeout: cfg.global.connect_timeout,
+                    write_timeout:cfg.global.idle_timeout,
                     ..Default::default()
                 };
                 let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
@@ -240,7 +240,11 @@ pub fn spawn_protocol_push_sink(
                 })
             }
             ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
-                let discovered = discover_moq_hashes(&cfg.global).await?;
+                let discovered=tokio::select!{
+                    _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
+                    result = tokio::time::timeout(cfg.global.connect_timeout, discover_moq_hashes(&cfg.global)) =>
+                        result.map_err(|_| ClientError::Timeout("discovering MoQ certificate"))??,
+                };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
                 let publish_mode = match cfg.moq_publish_mode {
                     MoqPublishModeChoice::Publish => MoqPublishMode::PublishTracks,
@@ -345,6 +349,6 @@ pub fn spawn_protocol_push_sink(
     MediaSinkHandle {
         tx: frame_tx,
         task,
-        drain_timeout,
+        network: true,
     }
 }

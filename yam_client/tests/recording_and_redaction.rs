@@ -494,12 +494,147 @@ fn default_pipe_args(input: String, outputs: Vec<String>) -> PipeArgs {
     }
 }
 
+fn write_short_avc_movie(in_mp4: &Path) {
+    use mp4_adapter::mux::Mp4Muxer;
+    use std::io::Cursor;
+    let sps = NalUnit::decode_exact(Bytes::from_static(SPS_NALU)).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(PPS_NALU)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((
+        &Sps::try_from(&sps).unwrap(),
+        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+    ))
+    .unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(IDR_NALU)).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(NON_IDR_NALU)).unwrap();
+
+    let mut cursor = Cursor::new(Vec::new());
+    let mut muxer = Mp4Muxer::new(&mut cursor);
+    muxer
+        .write_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(avcc)),
+            layer_id: None,
+        })
+        .unwrap();
+    for idx in 0..30u64 {
+        let is_key = idx == 0;
+        muxer
+            .write_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    if is_key {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(idx * 40_000_000),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![if is_key { idr.clone() } else { pframe.clone() }],
+                },
+            })
+            .unwrap();
+    }
+    muxer.finish().unwrap();
+    fs::write(in_mp4, cursor.into_inner()).unwrap();
+}
+
+#[tokio::test]
+async fn short_input_eof_does_not_replace_protocol_setup_with_write_idle_timeout() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("short.mp4");
+    write_short_avc_movie(&input);
+    for scheme in ["rtmp", "rtsp", "http"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = if scheme == "http" {
+            "/whip/live/s"
+        } else {
+            "/live/s"
+        };
+        let output = format!("{scheme}://{}{path}", listener.local_addr().unwrap());
+        let mut args = default_pipe_args(input.display().to_string(), vec![output]);
+        args.max_frames = Some(8);
+        let global = GlobalOpts {
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let mut pipe = tokio::spawn(commands::pipe::execute(global, args));
+        let (mut peer, _) = tokio::select! {
+            result = listener.accept() => result.unwrap(),
+            result = &mut pipe => panic!("{scheme} failed before connection: {result:?}"),
+        };
+        // The peer sees the first request but withholds the handshake reply.
+        assert!(peer.read(&mut [0; 4096]).await.unwrap() > 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), &mut pipe)
+                .await
+                .is_err(),
+            "{scheme}: premature cancellation after source EOF"
+        );
+        let err = tokio::time::timeout(Duration::from_secs(5), pipe)
+            .await
+            .expect("setup must still time out")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Rtmp(_) | ClientError::Rtsp(_) | ClientError::WebRtc(_)
+            ),
+            "{scheme}: {err}"
+        );
+        assert!(
+            err.to_string().contains("timeout") || err.to_string().contains("timed out"),
+            "{scheme}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tap_out_is_rejected_before_matrix_or_turn_setup() {
+    use clap::Parser;
+    use yam_client::cli::ClientCli;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("capture.jsonl");
+    fs::write(&file, b"previous").unwrap();
+    let file = file.to_str().unwrap();
+    for args in [
+        [
+            "yam_client",
+            "matrix",
+            "--tap-out",
+            file,
+            "--http",
+            "invalid",
+        ],
+        [
+            "yam_client",
+            "--tap-out",
+            file,
+            "turn",
+            "invalid",
+            "--count=1",
+        ],
+    ] {
+        let err = yam_client::run(ClientCli::try_parse_from(args).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::InvalidArgument(reason) if reason.contains("--tap-out")),
+            "{err}"
+        );
+        assert_eq!(fs::read(file).unwrap(), b"previous");
+        assert_no_temp_files(dir.path());
+    }
+}
+
 #[tokio::test]
 async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_existing_file_atomically()
  {
-    use mp4_adapter::mux::Mp4Muxer;
     use std::{
-        io::Cursor,
         sync::{
             Arc, Mutex,
             atomic::{AtomicU16, Ordering},
@@ -509,48 +644,7 @@ async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_
 
     let dir = tempfile::tempdir().unwrap();
     let in_mp4 = dir.path().join("in.mp4");
-    {
-        let sps = NalUnit::decode_exact(Bytes::from_static(SPS_NALU)).unwrap();
-        let pps = NalUnit::decode_exact(Bytes::from_static(PPS_NALU)).unwrap();
-        let avcc = AvcDecoderConfigurationRecord::try_from((
-            &Sps::try_from(&sps).unwrap(),
-            &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
-        ))
-        .unwrap();
-        let idr = NalUnit::decode_exact(Bytes::from_static(IDR_NALU)).unwrap();
-        let pframe = NalUnit::decode_exact(Bytes::from_static(NON_IDR_NALU)).unwrap();
-
-        let mut cursor = Cursor::new(Vec::new());
-        let mut muxer = Mp4Muxer::new(&mut cursor);
-        muxer
-            .write_frame(&MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::from(avcc)),
-                layer_id: None,
-            })
-            .unwrap();
-        for idx in 0..30u64 {
-            let is_key = idx == 0;
-            muxer
-                .write_frame(&MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::AVC,
-                        if is_key {
-                            FrameType::KeyFrame
-                        } else {
-                            FrameType::CodedFrames
-                        },
-                        MediaFrameTimestamp::with_timestamp_nano(idx * 40_000_000),
-                    ),
-                    payload: VideoFrameUnit::H264 {
-                        nal_units: vec![if is_key { idr.clone() } else { pframe.clone() }],
-                    },
-                })
-                .unwrap();
-        }
-        muxer.finish().unwrap();
-        fs::write(&in_mp4, cursor.into_inner()).unwrap();
-    }
+    write_short_avc_movie(&in_mp4);
 
     let out_mp4 = dir.path().join("out.mp4");
     let sentinel = b"SENTINEL_PRE_EXISTING_MP4_BEFORE_UPLOAD";

@@ -128,7 +128,7 @@ pub fn spawn_fmp4_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHan
     MediaSinkHandle {
         tx,
         task,
-        drain_timeout: None,
+        network: false,
     }
 }
 

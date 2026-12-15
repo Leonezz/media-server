@@ -277,7 +277,7 @@ pub(super) fn spawn_recording(
     MediaSinkHandle {
         tx,
         task,
-        drain_timeout: None,
+        network: false,
     }
 }
 

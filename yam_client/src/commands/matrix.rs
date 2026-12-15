@@ -50,6 +50,7 @@ pub struct MatrixReport {
 }
 
 pub async fn execute(mut global: GlobalOpts, args: MatrixArgs) -> ClientResult<MatrixReport> {
+    super::reject_tap_out(&global, "matrix")?;
     let http_url = Url::parse(&args.http)?;
     let host = http_url
         .host_str()

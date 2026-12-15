@@ -66,48 +66,27 @@ pub(crate) enum SinkCompletion {
 pub struct MediaSinkHandle {
     pub tx: mpsc::Sender<MediaFrame>,
     task: JoinHandle<ClientResult<SinkCompletion>>,
-    // File and stats sinks drain on EOF. A connecting transport may not yet read frames.
-    drain_timeout: Option<Duration>,
+    // Local sinks own temporary files. Network sessions have a bounded
+    // escalation path after explicit cancellation.
+    network: bool,
 }
 
 impl MediaSinkHandle {
     async fn finish(mut self, cancel: &CancellationToken) -> ClientResult<SinkCompletion> {
-        let Some(limit) = self.drain_timeout else {
-            drop(self.tx);
+        // EOF is immediate. Only the protocol can distinguish negotiation,
+        // a partially written frame and an outstanding acknowledgement.
+        drop(self.tx);
+        if !self.network {
             return join_result(self.task.await);
-        };
-        // The pump is now the only sender and will never enqueue again.
-        // One more free slot means the protocol consumed another queued frame.
-        // Protocol drivers own transport write stalls. After closing the
-        // channel, allow a separate idle interval for the final acknowledgement.
-        let idle = async move {
-            loop {
-                let free = self.tx.capacity();
-                if free == self.tx.max_capacity() {
-                    break;
-                }
-                match tokio::time::timeout(limit, self.tx.reserve_many(free + 1)).await {
-                    Ok(Ok(permits)) => drop(permits),
-                    Ok(Err(_)) => break,
-                    Err(_) => return,
-                }
-            }
-            drop(self.tx);
-            tokio::time::sleep(limit).await;
-        };
-        let timed_out = tokio::select! {
-            biased;
-            result = &mut self.task => return join_result(result),
-            () = cancel.cancelled() => false,
-            () = idle => true,
-        };
-        if timed_out {
-            cancel.cancel();
         }
-        let result = tokio::time::timeout(Duration::from_secs(3), &mut self.task).await;
-        match result {
-            Ok(outcome) if !timed_out => join_result(outcome),
-            Ok(_) => Err(ClientError::Timeout("waiting for network output")),
+        tokio::select! {
+            biased;
+            result=&mut self.task=> return join_result(result),
+            ()=cancel.cancelled()=>{}
+        }
+        // Leave the cancel bridge time to send Stop and signal hard cancellation.
+        match tokio::time::timeout(Duration::from_secs(3), &mut self.task).await {
+            Ok(outcome) => join_result(outcome),
             Err(_) => {
                 self.task.abort();
                 let _ = self.task.await;
@@ -291,7 +270,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn limit_stops_a_connecting_sink_even_when_its_control_queue_is_full() {
+    async fn explicit_cancellation_stops_a_connecting_sink_even_when_its_control_queue_is_full() {
         let cancel = CancellationToken::new();
         let hard_cancel = CancellationToken::new();
         let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
@@ -300,37 +279,26 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         let sink = MediaSinkHandle {
             tx,
-            drain_timeout: Some(Duration::from_millis(200)),
+            network: true,
             task: tokio::spawn(async move {
                 hard_cancel.cancelled().await;
                 Err(client_utils::errors::ClientUtilsError::Cancelled.into())
             }),
         };
-        let (_tx, rx) = mpsc::channel(1);
-        let source = MediaSourceHandle {
-            rx,
-            stop: cancel.child_token(),
-            keyframe_tx: None,
-            task: tokio::spawn(async { Ok(SourceReport::default()) }),
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(3),
-            run_fanout_pump(
-                source,
-                vec![sink],
-                Some(Duration::from_millis(100)),
-                None,
-                cancel.clone(),
-            ),
-        )
-        .await
-        .expect("network shutdown must be bounded");
-        assert!(matches!(result, Err(ClientError::Timeout(_))));
-        assert!(cancel.is_cancelled());
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), sink.finish(&cancel))
+            .await
+            .expect("network shutdown must be bounded");
+        assert!(matches!(
+            result,
+            Err(ClientError::ClientUtils(
+                client_utils::errors::ClientUtilsError::Cancelled
+            ))
+        ));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn network_drain_renews_idle_budget_on_each_frame_then_waits_for_eof_ack() {
+    async fn network_eof_closes_input_immediately_and_waits_for_protocol_completion() {
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(4);
         for timestamp_nano in 0..4 {
@@ -342,8 +310,9 @@ mod tests {
         }
         let sink = MediaSinkHandle {
             tx,
-            drain_timeout: Some(Duration::from_secs(1)),
+            network: true,
             task: tokio::spawn(async move {
+                assert!(rx.is_closed());
                 for _ in 0..4 {
                     tokio::time::sleep(Duration::from_millis(750)).await;
                     assert!(rx.recv().await.is_some());
@@ -358,36 +327,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn network_drain_still_times_out_when_the_next_frame_is_never_read() {
+    async fn cancellation_aborts_and_reaps_an_unresponsive_protocol() {
         let cancel = CancellationToken::new();
-        let (tx, mut rx) = mpsc::channel(2);
-        for timestamp_nano in 0..2 {
-            tx.try_send(MediaFrame::Metadata {
-                timestamp_nano,
-                metadata: Default::default(),
-            })
-            .unwrap();
-        }
-        let stopped = cancel.clone();
+        let (tx, rx) = mpsc::channel(1);
+        let observer = tx.clone();
         let sink = MediaSinkHandle {
             tx,
-            drain_timeout: Some(Duration::from_secs(1)),
+            network: true,
             task: tokio::spawn(async move {
-                rx.recv().await.unwrap();
-                stopped.cancelled().await;
-                drop(rx);
-                Ok(SinkCompletion::Complete(SinkReport::default()))
+                let _rx = rx;
+                std::future::pending().await
             }),
         };
+        cancel.cancel();
         assert!(matches!(
             sink.finish(&cancel).await,
-            Err(ClientError::Timeout(_))
+            Err(ClientError::Timeout("stopping network output"))
         ));
-        assert!(cancel.is_cancelled());
+        assert!(observer.is_closed());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reaching_frame_limit_allows_network_confirmation_within_the_idle_budget() {
+    async fn reaching_frame_limit_allows_network_confirmation() {
         let cancel = CancellationToken::new();
         let (_tx, rx) = mpsc::channel(1);
         let source = MediaSourceHandle {
@@ -399,7 +360,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let sink = MediaSinkHandle {
             tx,
-            drain_timeout: Some(Duration::from_secs(15)),
+            network: true,
             task: tokio::spawn(async move {
                 assert!(rx.recv().await.is_none());
                 tokio::time::sleep(Duration::from_secs(3)).await;

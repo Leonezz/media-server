@@ -14,3 +14,15 @@ pub(crate) fn spawn_ctrl_c_cancel(cancel: CancellationToken) -> JoinHandle<()> {
         }
     })
 }
+
+fn reject_tap_out(
+    global: &crate::cli::GlobalOpts,
+    command: &str,
+) -> crate::errors::ClientResult<()> {
+    if global.tap_out.is_some() {
+        return Err(crate::errors::ClientError::InvalidArgument(format!(
+            "--tap-out is not supported by {command}"
+        )));
+    }
+    Ok(())
+}
