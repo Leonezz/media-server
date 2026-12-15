@@ -6,7 +6,8 @@ use std::{
 };
 
 use client_utils::{
-    dial::{ConnectedStream, Dialer, TransportStream, write_step},
+    dial::{ConnectedStream, DialStage, Dialer, PendingWrite, TransportStream, write_step},
+    errors::ClientUtilsError,
     sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink},
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
@@ -309,6 +310,9 @@ impl<T: WireTap> RtmpClient<T> {
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtmpClientResult<RtmpSessionReport> {
         let session = &self.config.session;
+        let setup = tokio::time::sleep(self.config.connect_timeout);
+        tokio::pin!(setup);
+        let write_timeout = self.config.engine.write_timeout;
         let ConnectedStream {
             stream,
             local_addr,
@@ -324,7 +328,7 @@ impl<T: WireTap> RtmpClient<T> {
             )
             .await?;
         let (mut reader, mut transport) = tokio::io::split(stream);
-        let mut flush_pending = false;
+        let mut flush = PendingWrite::default();
 
         let (c1_entropy, c2_entropy) = generate_handshake_entropy();
         let mut engine = RtmpClientEngine::new(
@@ -354,8 +358,14 @@ impl<T: WireTap> RtmpClient<T> {
             let deadline = engine.poll_timeout();
             let can_publish_frames = engine.is_publishing() && engine.out_buf().len() < 512 * 1024;
             tokio::select! {
-                _=session.cancellation.cancelled()=> {
-                    engine.initiate_close(Instant::now(),&mut self.tap)?;
+                _ = &mut setup, if !engine.is_publishing() => {
+                    return Err(ClientUtilsError::DialTimeout(DialStage::Protocol).into());
+                }
+                _ = flush.stalled(write_timeout), if flush.is_pending() && !engine.has_pending_outbound() => {
+                    return Err(RtmpClientError::WriteStallTimeout(write_timeout));
+                }
+                _ = session.cancellation.cancelled() => {
+                    engine.initiate_close(Instant::now(), &mut self.tap)?;
                     let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
                     break;
                 }
@@ -366,10 +376,13 @@ impl<T: WireTap> RtmpClient<T> {
                         break;
                     }
                 }
-                result=write_step(&mut transport,engine.out_buf()),if engine.has_pending_outbound()||flush_pending=>{
-                    let written=result?;
-                    flush_pending=written.is_some();
-                    if let Some(n)=written{engine.on_outbound_written(Instant::now(),n);}
+                result = write_step(&mut transport, engine.out_buf()), if engine.has_pending_outbound() || flush.is_pending() => {
+                    let written = result?;
+                    flush.complete();
+                    if let Some(n) = written {
+                        engine.on_outbound_written(Instant::now(), n);
+                        flush.start();
+                    }
                 }
                 _ = wait_deadline(deadline) => {
                     if let Some(kind) = engine.handle_timeout(Instant::now()) {
@@ -422,7 +435,7 @@ impl<T: WireTap> RtmpClient<T> {
                         None => {
                             // Upstream media source finished cleanly -> send FCUnpublish + deleteStream
                             engine.initiate_close(Instant::now(), &mut self.tap)?;
-                            session.until_cancelled(finish(&mut engine,&mut transport)).await?;
+                            session.until_cancelled(drain_outbound(&mut engine, &mut transport, write_timeout)).await?;
                             break;
                         }
                     }
@@ -449,21 +462,40 @@ async fn finish(
     engine: &mut RtmpClientEngine,
     transport: &mut tokio::io::WriteHalf<TransportStream>,
 ) -> RtmpClientResult<()> {
+    // Explicit Stop is bounded even if the peer is making slow progress.
     let limit = Duration::from_secs(2);
-    tokio::time::timeout(limit, async {
-        while engine.has_pending_outbound() {
-            let written = transport.write(engine.out_buf()).await?;
-            if written == 0 {
-                return Err(RtmpClientError::UnexpectedEof("socket write returned 0"));
-            }
-            engine.on_outbound_written(Instant::now(), written);
-        }
-        transport.flush().await?;
+    tokio::time::timeout(limit, drain_outbound(engine, transport, limit))
+        .await
+        .map_err(|_| RtmpClientError::WriteStallTimeout(limit))?
+}
+
+async fn drain_outbound(
+    engine: &mut RtmpClientEngine,
+    transport: &mut (impl tokio::io::AsyncWrite + Unpin),
+    idle: Duration,
+) -> RtmpClientResult<()> {
+    // At source EOF one last large frame may still be queued. Each positive
+    // short write advances the same engine cursor and earns a fresh interval.
+    loop {
+        let next = write_step(transport, engine.out_buf());
+        let written = if idle.is_zero() {
+            next.await?
+        } else {
+            tokio::time::timeout(idle, next)
+                .await
+                .map_err(|_| RtmpClientError::WriteStallTimeout(idle))??
+        };
+        let Some(n) = written else { break };
+        engine.on_outbound_written(Instant::now(), n);
+    }
+    if idle.is_zero() {
         transport.shutdown().await?;
-        Ok(())
-    })
-    .await
-    .map_err(|_| RtmpClientError::WriteStallTimeout(limit))?
+    } else {
+        tokio::time::timeout(idle, transport.shutdown())
+            .await
+            .map_err(|_| RtmpClientError::WriteStallTimeout(idle))??;
+    }
+    Ok(())
 }
 
 fn generate_handshake_entropy() -> ([u8; 1528], [u8; 1528]) {
@@ -501,5 +533,51 @@ async fn recv_control(
             }
         },
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn final_write_renews_on_partial_progress_and_fails_on_a_stall() {
+        for stalled in [false, true] {
+            let mut engine = RtmpClientEngine::new(
+                RtmpTargetUrl::parse("rtmp://localhost/live/short").unwrap(),
+                RtmpClientMode::publish_live(),
+                RtmpClientEngineConfig::default(),
+                Instant::now(),
+            );
+            engine
+                .step(Instant::now(), 0, &[0; 1528], &[0; 1528], &mut NoopTap)
+                .unwrap();
+            let expected = engine.out_buf().to_vec();
+            assert!(expected.len() > 1024);
+            let (mut writer, mut peer) = tokio::io::duplex(256);
+            let start = tokio::time::Instant::now();
+            let read = async {
+                if stalled {
+                    return;
+                }
+                for chunk in expected.chunks(256) {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let mut bytes = vec![0; chunk.len()];
+                    peer.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(bytes, chunk);
+                }
+            };
+            let (result, ()) = tokio::join!(
+                drain_outbound(&mut engine, &mut writer, Duration::from_secs(1)),
+                read
+            );
+            if stalled {
+                assert!(matches!(result, Err(RtmpClientError::WriteStallTimeout(_))));
+                assert_eq!(engine.out_buf(), &expected[256..]);
+            } else {
+                result.unwrap();
+                assert!(start.elapsed() > Duration::from_secs(2));
+                assert!(engine.out_buf().is_empty());
+            }
+        }
     }
 }

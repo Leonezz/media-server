@@ -7,7 +7,8 @@ use std::{
 };
 
 use client_utils::{
-    dial::{ConnectedStream, Dialer, TransportStream, write_step},
+    dial::{ConnectedStream, DialStage, Dialer, PendingWrite, TransportStream, write_step},
+    errors::ClientUtilsError,
     sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame},
     tap::WireTap,
 };
@@ -97,6 +98,7 @@ struct Session {
     fell_back: bool,
     pending: Option<SequencedMediaFrame>,
     play_started: Option<Instant>,
+    setup_deadline: Option<Instant>,
 }
 
 impl<T: WireTap> RtspClient<T> {
@@ -162,6 +164,7 @@ impl Session {
         tracks: Option<&RtspPublishTracks>,
         tap: &mut T,
     ) -> RtspClientResult<Self> {
+        let setup_deadline = Instant::now().checked_add(config.connect_timeout);
         let ConnectedStream {
             stream: tcp,
             local_addr,
@@ -200,6 +203,7 @@ impl Session {
             fell_back: false,
             pending: None,
             play_started: None,
+            setup_deadline,
         })
     }
 
@@ -248,7 +252,9 @@ impl Session {
         let mut tcp_scratch = vec![0u8; if publishing { 8192 } else { 16384 }];
         let mut udp_scratch = vec![0u8; 2048];
 
-        let mut flush_pending = false;
+        let mut flush = PendingWrite::default();
+        let mut datagram = PendingWrite::default();
+        let write_timeout = config.engine.write_timeout;
         let mut tcp_eof = false;
         let exit = loop {
             if config.session.cancellation.is_cancelled() {
@@ -274,24 +280,39 @@ impl Session {
                 return Ok(Exit::Complete);
             }
 
+            if self.engine.has_pending_udp() {
+                datagram.start();
+            }
             let deadline = self.engine.poll_timeout();
             let fallback = self.fallback_deadline(config);
             let can_publish = self.engine.is_recording()
+                && !flush.is_pending()
                 && !self.engine.has_pending_sample()
                 && !self.engine.has_pending_outbound()
                 && !self.engine.has_pending_udp();
             tokio::select! {
                 _ = config.session.cancellation.cancelled() => break Exit::Complete,
-                result = write_step(&mut self.tcp, self.engine.out_buf()), if self.engine.has_pending_outbound() || flush_pending => {
+                _ = wait_deadline(self.setup_deadline), if publishing && !self.engine.is_recording() => {
+                    return Err(ClientUtilsError::DialTimeout(DialStage::Protocol).into());
+                }
+                _ = datagram.stalled(write_timeout), if datagram.is_pending() => {
+                    return Err(RtspClientError::WriteStallTimeout(write_timeout));
+                }
+                _ = flush.stalled(write_timeout), if flush.is_pending() && !self.engine.has_pending_outbound() => {
+                    return Err(RtspClientError::WriteStallTimeout(write_timeout));
+                }
+                result = write_step(&mut self.tcp, self.engine.out_buf()), if self.engine.has_pending_outbound() || flush.is_pending() => {
                     let written = result?;
-                    flush_pending = written.is_some();
+                    flush.complete();
                     if let Some(n) = written {
                         self.engine.on_outbound_written(Instant::now(), n);
+                        flush.start();
                     }
                 }
                 sent = self.udp.send(self.engine.pending_udp()), if self.engine.has_pending_udp() => {
                     sent?;
                     self.engine.pop_outbound_udp();
+                    datagram.complete();
                 }
                 ctrl = recv_control(controls) => match ctrl {
                     ClientControl::Stop => break Exit::Complete,

@@ -25,6 +25,7 @@ pub enum DialStage {
     Connect,
     Configure,
     Tls,
+    Protocol,
 }
 
 pub struct ConnectedStream {
@@ -151,6 +152,28 @@ impl AsyncWrite for TransportStream {
             Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
+    }
+}
+
+/// Deadline for an outstanding transport operation outside the engine
+/// (e.g. a TLS flush or UDP send). Polling it again never renews the budget.
+#[derive(Default)]
+pub struct PendingWrite(Option<tokio::time::Instant>);
+impl PendingWrite {
+    pub fn start(&mut self) {
+        self.0.get_or_insert_with(tokio::time::Instant::now);
+    }
+    pub fn complete(&mut self) {
+        self.0 = None;
+    }
+    pub fn is_pending(&self) -> bool {
+        self.0.is_some()
+    }
+    pub async fn stalled(&self, limit: Duration) {
+        match self.0.and_then(|since| since.checked_add(limit)) {
+            Some(deadline) if !limit.is_zero() => tokio::time::sleep_until(deadline).await,
+            _ => std::future::pending().await,
+        };
     }
 }
 
