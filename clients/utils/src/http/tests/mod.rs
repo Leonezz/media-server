@@ -292,3 +292,266 @@ async fn test_native_streaming_chunked_upload() {
 async fn test_hyper_streaming_chunked_upload() {
     run_streaming_upload_suite::<hyper_backend::HyperHttpBackend>().await;
 }
+
+async fn read_request_head_from_socket(sock: &mut tokio::net::TcpStream) -> String {
+    let mut raw = Vec::new();
+    loop {
+        let mut b = [0u8; 512];
+        let n = sock.read(&mut b).await.unwrap();
+        assert!(n > 0, "unexpected EOF before request headers");
+        raw.extend_from_slice(&b[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            return String::from_utf8_lossy(&raw[..pos + 4]).into_owned();
+        }
+    }
+}
+
+async fn run_streaming_upload_expect_redirect_auth_and_early_reject_suite<B: HttpClientBackend>() {
+    // 1. 307 Redirect -> 401 Basic Challenge -> 100 Continue -> chunked body -> 200 OK
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        // Attempt 1: 307 Temporary Redirect before body
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let h1 = read_request_head_from_socket(&mut s1).await;
+        assert!(h1.starts_with("POST /cmaf/start HTTP/1.1\r\n"));
+        assert!(h1.to_ascii_lowercase().contains("expect: 100-continue"));
+        s1.write_all(
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /cmaf/v1/live/cam\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        drop(s1);
+
+        // Attempt 2: 401 Basic Challenge before body
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let h2 = read_request_head_from_socket(&mut s2).await;
+        assert!(h2.starts_with("POST /cmaf/v1/live/cam HTTP/1.1\r\n"));
+        assert!(!h2.to_ascii_lowercase().contains("authorization:"));
+        s2.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cmaf\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        drop(s2);
+
+        // Attempt 3: Authenticated -> 100 Continue -> receive chunks -> 201 Created
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let h3 = read_request_head_from_socket(&mut s3).await;
+        assert!(h3.starts_with("POST /cmaf/v1/live/cam HTTP/1.1\r\n"));
+        assert!(h3.contains("Authorization: Basic "));
+        s3.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .unwrap();
+        // Now read the chunked body after 100 Continue
+        let mut rest = Vec::new();
+        let mut body = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            while rest[pos..].windows(2).position(|w| w == b"\r\n").is_none() {
+                let mut b = [0u8; 512];
+                let n = s3.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                rest.extend_from_slice(&b[..n]);
+            }
+            let crlf = pos + rest[pos..].windows(2).position(|w| w == b"\r\n").unwrap();
+            let size =
+                usize::from_str_radix(std::str::from_utf8(&rest[pos..crlf]).unwrap().trim(), 16)
+                    .unwrap();
+            pos = crlf + 2;
+            if size == 0 {
+                while rest.len() < pos + 2 {
+                    let mut b = [0u8; 512];
+                    let n = s3.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    rest.extend_from_slice(&b[..n]);
+                }
+                break;
+            }
+            while rest.len() < pos + size + 2 {
+                let mut b = [0u8; 512];
+                let n = s3.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                rest.extend_from_slice(&b[..n]);
+            }
+            body.extend_from_slice(&rest[pos..pos + size]);
+            pos += size + 2;
+        }
+        assert_eq!(&body, b"moov+moof+mdat");
+        s3.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 4\r\n\r\nlive")
+            .await
+            .unwrap();
+    });
+
+    let start_url = Url::parse(&format!("http://{addr}/cmaf/start")).unwrap();
+    let cfg = HttpClientConfig {
+        auth: Some(ClientAuth::UsernamePassword {
+            username: "pub".into(),
+            password: "secret".into(),
+        }),
+        ..Default::default()
+    };
+    let client = HttpClient::<B>::new(cfg, &start_url).unwrap();
+    let tap = Arc::new(Mutex::new(MemoryTap::new()));
+    let (final_url, mut upload) = client
+        .start_streaming_upload_with_tap(&start_url, HttpMethod::Post, Vec::new(), tap)
+        .await
+        .unwrap();
+    assert_eq!(final_url.path(), "/cmaf/v1/live/cam");
+    assert!(upload.early_response().is_none());
+    assert!(
+        upload
+            .write_chunk(Bytes::from_static(b"moov+"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        upload
+            .write_chunk(Bytes::from_static(b"moof+mdat"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (head, body) = upload.finish().await.unwrap();
+    assert_eq!(head.status, 201);
+    assert_eq!(&body[..], b"live");
+    server.await.unwrap();
+
+    // 2. Immediate 403 Forbidden before 100 Continue -> exposed immediately via early_response()
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = tokio::spawn(async move {
+        let (mut sock, _) = listener2.accept().await.unwrap();
+        let _ = read_request_head_from_socket(&mut sock).await;
+        sock.write_all(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied",
+        )
+        .await
+        .unwrap();
+    });
+    let url2 = Url::parse(&format!("http://{addr2}/cmaf/v1/live/forbidden")).unwrap();
+    let client2 = HttpClient::<B>::new(HttpClientConfig::default(), &url2).unwrap();
+    let (_, mut upload2) = client2
+        .start_streaming_upload_with_tap(
+            &url2,
+            HttpMethod::Post,
+            Vec::new(),
+            Arc::new(Mutex::new(MemoryTap::new())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload2.early_response().map(|h| h.status), Some(403));
+    assert_eq!(
+        upload2
+            .write_chunk(Bytes::from_static(b"ignored"))
+            .await
+            .unwrap()
+            .map(|h| h.status),
+        Some(403)
+    );
+    let (head2, body2) = upload2.finish().await.unwrap();
+    assert_eq!(head2.status, 403);
+    assert_eq!(&body2[..], b"denied");
+    server2.await.unwrap();
+
+    // 3. Mid-stream 409 Conflict after 100 Continue + first chunk (server rejects WITHOUT draining
+    //    subsequent chunks and WITHOUT immediately closing, then closes): write_chunk & finish must
+    //    harvest 409 on both backends without waiting for BrokenPipe or losing 409 behind conn_err!
+    for close_immediately in [false, true] {
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let server3 = tokio::spawn(async move {
+            let (mut sock, _) = listener3.accept().await.unwrap();
+            let _ = read_request_head_from_socket(&mut sock).await;
+            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .unwrap();
+            // Read the first chunk (`ftyp+moov`), then reject with 409 Conflict.
+            let mut buf = [0u8; 256];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            sock.write_all(
+                b"HTTP/1.1 409 Conflict\r\nContent-Length: 8\r\nConnection: close\r\n\r\nconflict",
+            )
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            if !close_immediately {
+                // Keep socket open briefly to verify client detects 409 via readable response
+                // polling without needing BrokenPipe!
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+        });
+
+        let url3 = Url::parse(&format!("http://{addr3}/cmaf/v1/live/taken")).unwrap();
+        let client3 = HttpClient::<B>::new(HttpClientConfig::default(), &url3).unwrap();
+        let (_, mut upload3) = client3
+            .start_streaming_upload_with_tap(
+                &url3,
+                HttpMethod::Post,
+                Vec::new(),
+                Arc::new(Mutex::new(MemoryTap::new())),
+            )
+            .await
+            .unwrap();
+
+        let mut saw_status = None;
+        for _ in 0..8 {
+            if let Some(early) = upload3
+                .write_chunk(Bytes::from_static(b"fragment-bytes"))
+                .await
+                .unwrap()
+            {
+                saw_status = Some(early.status);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (final_head, final_body) = upload3.finish().await.unwrap();
+        assert_eq!(saw_status.unwrap_or(final_head.status), 409);
+        assert_eq!(final_head.status, 409);
+        assert_eq!(&final_body[..], b"conflict");
+        server3.await.unwrap();
+    }
+
+    // 4. Truncated response body on finish() must propagate error on BOTH backends.
+    let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr4 = listener4.local_addr().unwrap();
+    let server4 = tokio::spawn(async move {
+        let (mut sock, _) = listener4.accept().await.unwrap();
+        let _ = read_request_head_from_socket(&mut sock).await;
+        sock.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 50\r\n\r\nshort")
+            .await
+            .unwrap();
+    });
+    let url4 = Url::parse(&format!("http://{addr4}/cmaf/v1/live/trunc")).unwrap();
+    let client4 = HttpClient::<B>::new(HttpClientConfig::default(), &url4).unwrap();
+    let (_, upload4) = client4
+        .start_streaming_upload_with_tap(
+            &url4,
+            HttpMethod::Post,
+            Vec::new(),
+            Arc::new(Mutex::new(MemoryTap::new())),
+        )
+        .await
+        .unwrap();
+    assert!(upload4.finish().await.is_err());
+    server4.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_native_streaming_upload_expect_redirect_auth_and_early_reject() {
+    run_streaming_upload_expect_redirect_auth_and_early_reject_suite::<native::NativeHttp1Backend>(
+    )
+    .await;
+}
+
+#[cfg(feature = "hyper-client")]
+#[tokio::test]
+async fn test_hyper_streaming_upload_expect_redirect_auth_and_early_reject() {
+    run_streaming_upload_expect_redirect_auth_and_early_reject_suite::<
+        hyper_backend::HyperHttpBackend,
+    >()
+    .await;
+}

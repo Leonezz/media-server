@@ -1,16 +1,17 @@
+use std::sync::Arc;
+
 use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     routing::{delete, get, patch, post},
 };
 use futures::StreamExt;
+use tokio::sync::{Semaphore, watch};
+use tokio_util::sync::CancellationToken;
+
 use ice_formats::IceServerConfig;
 use observability::ObservabilityHub;
 use server_utils::auth::AdmissionService;
-use std::sync::Arc;
 use stream_center::stream_center::StreamCenterHandle;
-use tokio::sync::Semaphore;
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{DynamicCertHashesGetter, ServerProtocolsInfo},
@@ -124,7 +125,7 @@ async fn limit_request(
     let response = next.run(req).await;
     if !streaming
         || !response.status().is_success()
-        || response.body().size_hint().exact() == Some(0)
+        || response.body().size_hint().exact().is_some()
     {
         return Ok(response);
     }
@@ -369,15 +370,18 @@ impl HttpServer {
         use hyper_util::rt::{TokioIo, TokioTimer};
         use tower::ServiceExt;
 
-        struct PackagerShutdownGuard(CmafPackagerManager);
+        struct PackagerShutdownGuard {
+            packager: CmafPackagerManager,
+            bridge_abort: tokio::task::AbortHandle,
+        }
         impl Drop for PackagerShutdownGuard {
             fn drop(&mut self) {
-                self.0.shutdown();
+                self.bridge_abort.abort();
+                self.packager.shutdown();
             }
         }
 
         let packager = self.context.cmaf_packager.clone();
-        let _packager_guard = PackagerShutdownGuard(packager.clone());
         let shutdown_bridge = tokio::spawn({
             let shutdown = shutdown.clone();
             let packager = packager.clone();
@@ -386,6 +390,10 @@ impl HttpServer {
                 packager.shutdown();
             }
         });
+        let _packager_guard = PackagerShutdownGuard {
+            packager: packager.clone(),
+            bridge_abort: shutdown_bridge.abort_handle(),
+        };
         let app = Self::build_router(self.context);
         let serve_result =
             server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
@@ -476,11 +484,11 @@ async fn media_response(
     span.record("http.status_code", resp.status().as_u16() as i64);
     if !preflight {
         if flv {
-            HttpFlvSessionObs::on_request_status(resp.status());
+            HttpFlvSessionObs::on_request_status(&ctx.observability, resp.status());
         } else if fmp4 {
-            HttpFmp4SessionObs::on_request_status(resp.status());
+            HttpFmp4SessionObs::on_request_status(&ctx.observability, resp.status());
         } else if cmaf {
-            CmafIngestSessionObs::on_request_status(resp.status());
+            CmafIngestSessionObs::on_request_status(&ctx.observability, resp.status());
         } else if hls {
             CmafPackagerObs::on_hls_request_status(&ctx.observability, resp.status());
         } else if dash {
@@ -701,5 +709,209 @@ mod tests {
             .await
             .expect("SSE connection survived HTTP task cancellation")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dash_finite_responses_release_stream_permits_while_chunked_cte_holds_lease() {
+        use axum::{body::Body, http::Request};
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            audio::{
+                AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat,
+                SampleRate,
+            },
+            video::{
+                VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig,
+            },
+        };
+        use mp4_adapter::cmaf::CmafSegmenterConfig;
+        use stream_center::{
+            events::PublishRequest, gop::MediaFrame, stream_source::PublishProtocol,
+        };
+        use stream_types::StreamIdentifier;
+        use tokio_util::bytes::Bytes;
+        use tower::ServiceExt;
+
+        let mut center = stream_center::stream_center::StreamCenter::new();
+        let handle = center.handle();
+        let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+
+        let packager = CmafPackagerManager::new(CmafPackagerConfig {
+            segmenter: CmafSegmenterConfig {
+                min_segment_duration_ns: 300_000_000,
+                target_segment_duration_ns: 1_000_000_000,
+                part_target_duration_ns: 150_000_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let ctx = HttpServerContext {
+            protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+            moq_cert_hashes_getter: None,
+            stream_center: handle.clone(),
+            signaling: None,
+            observability: ObservabilityHub::noop(),
+            auth: AdmissionService::local_development(),
+            client_ice_servers: Vec::new(),
+            cmaf_packager: packager.clone(),
+            httpfmp4_config: HttpFmp4SessionConfig::default(),
+        };
+        let limits = Capacity::new(1, 1);
+        let router = HttpServer::router_with_capacity(ctx, limits.clone()).layer(axum::Extension(
+            axum::extract::ConnectInfo("127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap()),
+        ));
+
+        let sid = StreamIdentifier::new("live".into(), "lease_dash".into()).unwrap();
+        let mut pub_handle = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+            .await
+            .unwrap();
+        pub_handle.ignore_control();
+
+        let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+        let afmt = acfg.audio_format().unwrap();
+        pub_handle
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                    width: Some(320),
+                    height: Some(180),
+                    ..Default::default()
+                })),
+                layer_id: None,
+            })
+            .await
+            .unwrap();
+        pub_handle
+            .send(MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: afmt,
+                config: Box::new(acfg),
+            })
+            .await
+            .unwrap();
+
+        async fn send_pair(pub_handle: &stream_center::events::Publication, ts: u64, key: bool) {
+            let vf = MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    if key {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(ts),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: Bytes::from_static(&[
+                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                    ]),
+                },
+            };
+            let af = MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ts,
+                ),
+                payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+            };
+            pub_handle.send(vf).await.unwrap();
+            pub_handle.send(af).await.unwrap();
+        }
+
+        // Initial GOP starts `seg_0` with one part when `manifest.mpd` spawns the packager.
+        send_pair(&pub_handle, 0, true).await;
+        send_pair(&pub_handle, 200_000_000, false).await;
+
+        let mpd_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/dash/v1/live/lease_dash/manifest.mpd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mpd_resp.status(), StatusCode::OK);
+        assert_eq!(limits.streams.available_permits(), 1);
+
+        // Next keyframe after `manifest.mpd` finalizes `seg_0` (`Complete`) and opens `seg_1` (`Chunked`).
+        send_pair(&pub_handle, 500_000_000, true).await;
+        send_pair(&pub_handle, 700_000_000, false).await;
+        send_pair(&pub_handle, 850_000_000, false).await;
+
+        for _ in 0..50 {
+            let check = router
+                .clone()
+                .oneshot(
+                    Request::get("/dash/v1/live/lease_dash/seg_0.m4s")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if check.status() == StatusCode::OK && limits.streams.available_permits() == 1 {
+                break;
+            }
+            drop(check);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let init_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/dash/v1/live/lease_dash/init.mp4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        assert_eq!(limits.streams.available_permits(), 1);
+
+        let complete_seg_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/dash/v1/live/lease_dash/seg_0.m4s")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(complete_seg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            limits.streams.available_permits(),
+            1,
+            "completed DASH segment must not hold stream slot"
+        );
+        drop((mpd_resp, init_resp, complete_seg_resp));
+
+        // Active chunked CTE segment (`seg_1.m4s`) holds the single stream slot until dropped.
+        let cte_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/dash/v1/live/lease_dash/seg_1.m4s")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cte_resp.status(), StatusCode::OK);
+        assert_eq!(
+            limits.streams.available_permits(),
+            0,
+            "chunked LL-DASH CTE response must hold stream slot"
+        );
+        drop(cte_resp);
+        assert_eq!(limits.streams.available_permits(), 1);
+
+        pub_handle.close().await.unwrap();
+        packager.shutdown_and_wait().await;
+        center_task.abort();
     }
 }

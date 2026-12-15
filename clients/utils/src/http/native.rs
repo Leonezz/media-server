@@ -2,12 +2,18 @@
 //! (`NativeHttp1Backend`).
 
 use std::{
+    fmt::Write as _,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::bytes::{Buf as _, Bytes, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_util::{
+    bytes::{Buf as _, Bytes, BytesMut},
+    io::poll_read_buf,
+};
 
 use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
@@ -564,13 +570,24 @@ impl HttpClientBackend for NativeHttp1Backend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Upload<T>> {
+        let deadline = tokio::time::Instant::now() + connect_timeout;
         let mut conn = Self::connect(endpoint, tls_cfg, connect_timeout, tap).await?;
         conn.out_buf.clear();
         let raw_req_head = conn
             .codec
             .encode_chunked_request_head(&req_head, &mut conn.out_buf);
-        conn.stream.write_all(&conn.out_buf).await?;
-        conn.stream.flush().await?;
+        tokio::time::timeout_at(deadline, async {
+            conn.stream.write_all(&conn.out_buf).await?;
+            conn.stream.flush().await
+        })
+        .await
+        .map_err(|_| {
+            ClientUtilsError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP/1.1 upload header flush timed out",
+            ))
+        })??;
+        conn.out_buf.clear();
         if T::ENABLED
             && let Ok(mut guard) = conn.tap.lock()
         {
@@ -585,17 +602,207 @@ impl HttpClientBackend for NativeHttp1Backend {
         }
         Ok(NativeHttp1Upload {
             conn,
+            write_pos: 0,
+            needs_flush: false,
+            write_failed: false,
+            saw_continue: false,
             early_response: None,
         })
     }
 }
 
+enum DrainOutcome {
+    Flushed,
+    EarlyResponse(HttpResponseHead),
+    PeerWriteClosed(std::io::Error),
+}
+
+#[inline]
+fn is_peer_close_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
 pub struct NativeHttp1Upload<T: WireTap> {
     conn: NativeHttp1Connection<T>,
+    write_pos: usize,
+    needs_flush: bool,
+    write_failed: bool,
+    saw_continue: bool,
     early_response: Option<HttpResponseHead>,
 }
 
 impl<T: WireTap> NativeHttp1Upload<T> {
+    /// Returns `true` if staged chunk bytes or a stream flush are still pending in the write cursor.
+    pub fn has_pending_write(&self) -> bool {
+        self.write_pos < self.conn.out_buf.len() || self.needs_flush
+    }
+
+    fn poll_incoming_heads(
+        &mut self,
+        cx: &mut Context<'_>,
+        fail_on_eof: bool,
+    ) -> Poll<ClientUtilsResult<Option<HttpResponseHead>>> {
+        loop {
+            match self
+                .conn
+                .codec
+                .decode_step_tapped(&mut self.conn.in_buf, &mut self.conn.tap)?
+            {
+                Http1DecodeOutput::Informational { head, raw_head } => {
+                    if T::ENABLED
+                        && let Ok(mut guard) = self.conn.tap.lock()
+                    {
+                        guard.on_event(
+                            Instant::now(),
+                            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                                direction: TapDir::Rx,
+                                status_code: Some(head.status),
+                                raw_head,
+                            }),
+                        );
+                    }
+                    if head.status == 100 {
+                        self.saw_continue = true;
+                    }
+                }
+                Http1DecodeOutput::ResponseHead {
+                    head,
+                    raw_head,
+                    body_complete,
+                } => {
+                    if T::ENABLED
+                        && let Ok(mut guard) = self.conn.tap.lock()
+                    {
+                        guard.on_event(
+                            Instant::now(),
+                            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                                direction: TapDir::Rx,
+                                status_code: Some(head.status),
+                                raw_head,
+                            }),
+                        );
+                    }
+                    self.conn.body_finished = body_complete;
+                    self.early_response = Some(head.clone());
+                    return Poll::Ready(Ok(Some(head)));
+                }
+                Http1DecodeOutput::NeedMoreData => {
+                    match poll_read_buf(Pin::new(&mut self.conn.stream), cx, &mut self.conn.in_buf)
+                    {
+                        Poll::Ready(Ok(0)) => {
+                            if fail_on_eof {
+                                tap_failed_response_head(&mut self.conn.tap, &self.conn.in_buf);
+                                return Poll::Ready(Err(ClientUtilsError::HttpProtocol(
+                                    "EOF while waiting for HTTP/1.1 upload response headers".into(),
+                                )));
+                            }
+                            return Poll::Ready(Ok(None));
+                        }
+                        Poll::Ready(Ok(_)) => continue,
+                        Poll::Ready(Err(err)) => {
+                            if fail_on_eof {
+                                tap_failed_response_head(&mut self.conn.tap, &self.conn.in_buf);
+                                return Poll::Ready(Err(err.into()));
+                            }
+                            return Poll::Ready(Ok(None));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                _ => {
+                    return Poll::Ready(Err(ClientUtilsError::HttpProtocol(
+                        "unexpected codec state while reading upload response headers".into(),
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn drain_out_buf(&mut self) -> ClientUtilsResult<Option<HttpResponseHead>> {
+        let outcome: DrainOutcome =
+            std::future::poll_fn(|cx| -> Poll<ClientUtilsResult<DrainOutcome>> {
+                if let Poll::Ready(res) = self.poll_incoming_heads(cx, false)
+                    && let Some(head) = res?
+                {
+                    return Poll::Ready(Ok(DrainOutcome::EarlyResponse(head)));
+                }
+
+                while self.write_pos < self.conn.out_buf.len() {
+                    let remaining = &self.conn.out_buf[self.write_pos..];
+                    match Pin::new(&mut self.conn.stream).poll_write(cx, remaining) {
+                        Poll::Ready(Ok(0)) => {
+                            self.write_failed = true;
+                            return Poll::Ready(Err(std::io::Error::new(
+                                std::io::ErrorKind::WriteZero,
+                                "write zero bytes to HTTP/1.1 upload stream",
+                            )
+                            .into()));
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            let accepted = n.min(remaining.len());
+                            self.write_pos += accepted;
+                            self.needs_flush = true;
+                            if self.write_pos >= self.conn.out_buf.len() {
+                                self.conn.out_buf.clear();
+                                self.write_pos = 0;
+                            }
+                        }
+                        Poll::Ready(Err(err)) => {
+                            self.write_failed = true;
+                            if is_peer_close_io_error(&err) {
+                                return Poll::Ready(Ok(DrainOutcome::PeerWriteClosed(err)));
+                            }
+                            return Poll::Ready(Err(err.into()));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+
+                if self.needs_flush {
+                    match Pin::new(&mut self.conn.stream).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => {
+                            self.needs_flush = false;
+                        }
+                        Poll::Ready(Err(err)) => {
+                            self.write_failed = true;
+                            if is_peer_close_io_error(&err) {
+                                return Poll::Ready(Ok(DrainOutcome::PeerWriteClosed(err)));
+                            }
+                            return Poll::Ready(Err(err.into()));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+
+                if let Poll::Ready(res) = self.poll_incoming_heads(cx, false)
+                    && let Some(head) = res?
+                {
+                    return Poll::Ready(Ok(DrainOutcome::EarlyResponse(head)));
+                }
+
+                Poll::Ready(Ok(DrainOutcome::Flushed))
+            })
+            .await?;
+
+        match outcome {
+            DrainOutcome::Flushed => Ok(None),
+            DrainOutcome::EarlyResponse(head) => Ok(Some(head)),
+            DrainOutcome::PeerWriteClosed(err) => {
+                if let Ok(head) = self.read_response_head().await {
+                    self.early_response = Some(head.clone());
+                    Ok(Some(head))
+                } else {
+                    Err(err.into())
+                }
+            }
+        }
+    }
+
     async fn read_response_head(&mut self) -> ClientUtilsResult<HttpResponseHead> {
         loop {
             match self
@@ -615,6 +822,9 @@ impl<T: WireTap> NativeHttp1Upload<T> {
                                 raw_head,
                             }),
                         );
+                    }
+                    if head.status == 100 {
+                        self.saw_continue = true;
                     }
                 }
                 Http1DecodeOutput::ResponseHead {
@@ -664,56 +874,79 @@ impl<T: WireTap> NativeHttp1Upload<T> {
 }
 
 impl<T: WireTap> HttpStreamingUpload for NativeHttp1Upload<T> {
+    fn early_response(&self) -> Option<&HttpResponseHead> {
+        self.early_response.as_ref()
+    }
+
+    async fn poll_continue_or_response(
+        &mut self,
+        wait_timeout: Duration,
+    ) -> ClientUtilsResult<Option<HttpResponseHead>> {
+        if let Some(head) = &self.early_response {
+            return Ok(Some(head.clone()));
+        }
+        if self.saw_continue {
+            return Ok(None);
+        }
+        match tokio::time::timeout(
+            wait_timeout,
+            std::future::poll_fn(|cx| match self.poll_incoming_heads(cx, true) {
+                Poll::Ready(res) => Poll::Ready(res),
+                Poll::Pending if self.saw_continue => Poll::Ready(Ok(None)),
+                Poll::Pending => Poll::Pending,
+            }),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Ok(None),
+        }
+    }
+
     async fn write_chunk(&mut self, chunk: Bytes) -> ClientUtilsResult<Option<HttpResponseHead>> {
         if let Some(head) = &self.early_response {
             return Ok(Some(head.clone()));
         }
-        if chunk.is_empty() {
+        if self.write_failed {
+            return Err(ClientUtilsError::HttpProtocol(
+                "cannot write chunk after HTTP/1.1 upload stream error".into(),
+            ));
+        }
+        if chunk.is_empty() && !self.has_pending_write() {
             return Ok(None);
         }
 
-        let chunk_hdr = format!("{:X}\r\n", chunk.len());
-        let io_res = async {
-            self.conn.stream.write_all(chunk_hdr.as_bytes()).await?;
-            self.conn.stream.write_all(&chunk).await?;
-            self.conn.stream.write_all(b"\r\n").await?;
-            self.conn.stream.flush().await
-        }
-        .await;
-
-        if let Err(err) = io_res {
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-            ) && let Ok(head) = self.read_response_head().await
-            {
-                self.early_response = Some(head.clone());
-                return Ok(Some(head));
+        if !chunk.is_empty() {
+            if self.write_pos > 0 {
+                self.conn.out_buf.advance(self.write_pos);
+                self.write_pos = 0;
             }
-            return Err(err.into());
+            let _ = write!(&mut self.conn.out_buf, "{:X}\r\n", chunk.len());
+            self.conn.out_buf.extend_from_slice(&chunk);
+            self.conn.out_buf.extend_from_slice(b"\r\n");
         }
-        Ok(None)
+
+        self.drain_out_buf().await
     }
 
     async fn finish(mut self) -> ClientUtilsResult<(HttpResponseHead, Bytes)> {
         if let Some(head) = self.early_response.take() {
-            let body = self.conn.collect_body(64 * 1024).await.unwrap_or_default();
+            let body = self.conn.collect_body(64 * 1024).await?;
             return Ok((head, body));
         }
 
-        if let Err(err) = self.conn.stream.write_all(b"0\r\n\r\n").await
-            && !matches!(
-                err.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-            )
-        {
-            return Err(err.into());
+        if !self.write_failed {
+            if self.write_pos > 0 {
+                self.conn.out_buf.advance(self.write_pos);
+                self.write_pos = 0;
+            }
+            self.conn.out_buf.extend_from_slice(b"0\r\n\r\n");
+            if let Some(head) = self.drain_out_buf().await? {
+                let body = self.conn.collect_body(64 * 1024).await?;
+                return Ok((head, body));
+            }
         }
-        let _ = self.conn.stream.flush().await;
+
         let head = self.read_response_head().await?;
         let body = self.conn.collect_body(64 * 1024).await?;
         Ok((head, body))

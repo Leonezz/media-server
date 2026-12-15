@@ -1,11 +1,34 @@
 use std::{collections::BTreeMap, time::Instant};
 
+use uuid::Uuid;
+
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub};
 use stream_center::{events::PublicationKey, gop::MediaFrame};
-use uuid::Uuid;
 
 use super::models::CmafIngestSessionNode;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PublishedFrameMeta {
+    VideoConfig(VideoCodecCommon),
+    VideoSample(VideoCodecCommon),
+    AudioConfig(AudioCodecCommon),
+    AudioSample(AudioCodecCommon),
+    Other,
+}
+
+impl PublishedFrameMeta {
+    #[inline]
+    pub(crate) fn from_frame(frame: &MediaFrame) -> Self {
+        match frame {
+            MediaFrame::VideoConfig { config, .. } => Self::VideoConfig(config.as_ref().into()),
+            MediaFrame::Video { frame_info, .. } => Self::VideoSample(frame_info.codec_id),
+            MediaFrame::AudioConfig { config, .. } => Self::AudioConfig(config.as_ref().into()),
+            MediaFrame::Audio { frame_info, .. } => Self::AudioSample(frame_info.codec_id),
+            MediaFrame::Metadata { .. } => Self::Other,
+        }
+    }
+}
 
 /// Per-session domain probe for CMAF HTTP ingest push sessions.
 #[derive(Debug)]
@@ -25,6 +48,9 @@ impl CmafIngestSessionObs {
     }
 
     pub fn register(hub: &ObservabilityHub, stream_key: String) -> Self {
+        if !hub.is_active() {
+            return Self::noop();
+        }
         let session_id = Uuid::now_v7().to_string();
         let mut labels = BTreeMap::new();
         labels.insert("stream".to_owned(), stream_key.clone());
@@ -42,7 +68,10 @@ impl CmafIngestSessionObs {
     }
 
     #[inline]
-    pub fn on_request_status(status: axum::http::StatusCode) {
+    pub fn on_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
+        if !hub.is_active() {
+            return;
+        }
         observability::counter!(
             "yams.cmaf_ingest.requests_total",
             "status" => status.as_str().to_owned()
@@ -88,31 +117,32 @@ impl CmafIngestSessionObs {
 
     #[inline]
     pub fn on_frame_published(&self, frame: &MediaFrame) {
+        self.on_frame_published_meta(PublishedFrameMeta::from_frame(frame));
+    }
+
+    #[inline]
+    pub(crate) fn on_frame_published_meta(&self, meta: PublishedFrameMeta) {
         if let Some(ref obs) = self.guard {
-            match frame {
-                MediaFrame::VideoConfig { config, .. } => {
-                    let c: VideoCodecCommon = config.as_ref().into();
+            match meta {
+                PublishedFrameMeta::VideoConfig(c) => {
                     obs.video_codec.set(c.get_codec_name().to_owned());
                 }
-                MediaFrame::Video { frame_info, .. } => {
+                PublishedFrameMeta::VideoSample(c) => {
                     obs.video_frames.inc();
                     if obs.video_codec.get_cloned().is_none() {
-                        obs.video_codec
-                            .set(frame_info.codec_id.get_codec_name().to_owned());
+                        obs.video_codec.set(c.get_codec_name().to_owned());
                     }
                 }
-                MediaFrame::AudioConfig { config, .. } => {
-                    let c: AudioCodecCommon = config.as_ref().into();
+                PublishedFrameMeta::AudioConfig(c) => {
                     obs.audio_codec.set(c.get_codec_name().to_owned());
                 }
-                MediaFrame::Audio { frame_info, .. } => {
+                PublishedFrameMeta::AudioSample(c) => {
                     obs.audio_frames.inc();
                     if obs.audio_codec.get_cloned().is_none() {
-                        obs.audio_codec
-                            .set(frame_info.codec_id.get_codec_name().to_owned());
+                        obs.audio_codec.set(c.get_codec_name().to_owned());
                     }
                 }
-                MediaFrame::Metadata { .. } => {}
+                PublishedFrameMeta::Other => {}
             }
         }
     }

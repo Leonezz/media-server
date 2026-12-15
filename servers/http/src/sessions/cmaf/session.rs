@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use axum::body::Body;
 use futures::StreamExt;
+
 use mp4_adapter::live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine};
-use server_utils::auth::{AuthProtocol, AuthorizedRequest, PublishIntent};
+use server_utils::auth::{AuthProtocol, AuthorizedRequest, Grant, PublishIntent};
 use stream_center::{
-    events::{PublishRequest, StreamTrackIds},
+    events::{Publication, PublishError, PublishRequest, StreamTrackIds},
+    gop::MediaFrame,
     stream_center::StreamCenterHandle,
     stream_source::PublishProtocol,
 };
@@ -15,10 +17,14 @@ use stream_types::EndpointInfo;
 
 use super::{
     errors::{CmafIngestSessionError, CmafIngestSessionResult},
-    obs::CmafIngestSessionObs,
+    obs::{CmafIngestSessionObs, PublishedFrameMeta},
 };
 
 const MAX_PRE_INIT_BYTES: usize = 1024 * 1024;
+const MAX_INGEST_BOX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INGEST_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INGEST_SAMPLES_PER_FRAGMENT: usize = 4096;
+const MAX_UNPRODUCTIVE_BYTES: usize = 16 * 1024 * 1024;
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -53,7 +59,13 @@ impl CmafIngestSession {
 
         let stream_key = intent.stream.to_string();
         let mut data_stream = body.into_data_stream();
-        let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig {
+            max_box_size: MAX_INGEST_BOX_BYTES,
+            max_buffer_bytes: MAX_INGEST_BUFFER_BYTES,
+            max_samples_per_fragment: MAX_INGEST_SAMPLES_PER_FRAGMENT,
+            allow_reinit_moov: false,
+            ..Fmp4StreamDemuxConfig::default()
+        });
         let mut pending_frames = Vec::new();
         let mut pre_init_bytes = 0usize;
 
@@ -137,24 +149,12 @@ impl CmafIngestSession {
         obs.on_connected(&stream_key, publication.key());
 
         for frame in pending_frames.drain(..) {
-            obs.on_frame_published(&frame);
-            tokio::select! {
-                biased;
-                _ = grant.expired() => {
-                    obs.close(&stream_key, "grant_expired");
-                    return Err(CmafIngestSessionError::Forbidden);
-                }
-                res = publication.send(frame) => {
-                    if let Err(err) = res {
-                        obs.close(&stream_key, "stream_closed");
-                        return Err(CmafIngestSessionError::PublishClosed(err.to_string()));
-                    }
-                }
-            }
+            publish_one_frame(&publication, &grant, &mut obs, &stream_key, frame).await?;
         }
 
         // Phase 3: Stream subsequent `[moof][mdat]` fragments until clean EOF, error, or expiry.
         let mut idle_deadline = Box::pin(tokio::time::sleep(READ_IDLE_TIMEOUT));
+        let mut bytes_since_last_frame = 0usize;
         loop {
             tokio::select! {
                 biased;
@@ -170,27 +170,33 @@ impl CmafIngestSession {
                     match next {
                         Some(Ok(chunk)) => {
                             if !chunk.is_empty() {
-                                idle_deadline = Box::pin(tokio::time::sleep(READ_IDLE_TIMEOUT));
                                 obs.on_bytes_received(chunk.len() as u64);
+                                bytes_since_last_frame =
+                                    bytes_since_last_frame.saturating_add(chunk.len());
                                 if let Err(err) = demux.push_bytes(&chunk, &mut pending_frames) {
                                     obs.close(&stream_key, "demux_error");
                                     return Err(err.into());
                                 }
-                                for frame in pending_frames.drain(..) {
-                                    obs.on_frame_published(&frame);
-                                    tokio::select! {
-                                        biased;
-                                        _ = grant.expired() => {
-                                            obs.close(&stream_key, "grant_expired");
-                                            return Err(CmafIngestSessionError::Forbidden);
-                                        }
-                                        res = publication.send(frame) => {
-                                            if let Err(err) = res {
-                                                obs.close(&stream_key, "stream_closed");
-                                                return Err(CmafIngestSessionError::PublishClosed(err.to_string()));
-                                            }
-                                        }
+                                if !pending_frames.is_empty() {
+                                    bytes_since_last_frame = 0;
+                                    idle_deadline =
+                                        Box::pin(tokio::time::sleep(READ_IDLE_TIMEOUT));
+                                    for frame in pending_frames.drain(..) {
+                                        publish_one_frame(
+                                            &publication,
+                                            &grant,
+                                            &mut obs,
+                                            &stream_key,
+                                            frame,
+                                        )
+                                        .await?;
                                     }
+                                } else if bytes_since_last_frame > MAX_UNPRODUCTIVE_BYTES {
+                                    obs.close(&stream_key, "unproductive_bytes_limit");
+                                    return Err(CmafIngestSessionError::InvalidStream(
+                                        "CMAF ingest exceeded 16 MiB without producing a media frame"
+                                            .into(),
+                                    ));
                                 }
                             }
                         }
@@ -211,6 +217,39 @@ impl CmafIngestSession {
                             return Ok(());
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+async fn publish_one_frame(
+    publication: &Publication,
+    grant: &Grant,
+    obs: &mut CmafIngestSessionObs,
+    stream_key: &str,
+    frame: MediaFrame,
+) -> CmafIngestSessionResult<()> {
+    let frame_meta = PublishedFrameMeta::from_frame(&frame);
+    tokio::select! {
+        biased;
+        _ = grant.expired() => {
+            obs.close(stream_key, "grant_expired");
+            Err(CmafIngestSessionError::Forbidden)
+        }
+        res = publication.send(frame) => {
+            match res {
+                Ok(()) => {
+                    obs.on_frame_published_meta(frame_meta);
+                    Ok(())
+                }
+                Err(PublishError::FrameTooLarge(rejected)) => {
+                    obs.close(stream_key, "frame_too_large");
+                    Err(CmafIngestSessionError::FrameTooLarge(rejected.retained_bytes()))
+                }
+                Err(err) => {
+                    obs.close(stream_key, "stream_closed");
+                    Err(CmafIngestSessionError::PublishClosed(err.to_string()))
                 }
             }
         }

@@ -1,15 +1,19 @@
 //! Sans-I/O MPEG-DASH & LL-DASH CTE pull scheduler + fMP4/CMAF demux engine with `WireTap`.
 
 use std::{
-    collections::{HashSet, VecDeque},
-    time::{Duration, Instant},
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use client_utils::{sink::SequencedMediaFrame, tap::WireTap};
+use chrono::DateTime;
+use client_utils::{
+    sink::SequencedMediaFrame,
+    tap::{TapSequencer, WireTap},
+};
 use dash_formats::{
     mpd::Mpd,
     parser::parse_mpd,
-    types::{AdaptationSet, ContentType, MpdType, Representation, SegmentTemplate},
+    types::{AdaptationSet, ContentType, MpdType, Period, Representation, SegmentTemplate},
 };
 use httpfmp4_client::engine::HttpFmp4DemuxEngine;
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
@@ -17,17 +21,32 @@ use url::Url;
 
 use crate::errors::{DashClientError, DashClientResult};
 
+const MIN_RELOAD_FLOOR_SECS: f64 = 0.15;
+const MISSING_RETRY_DELAY: Duration = Duration::from_millis(200);
+const MAX_DYNAMIC_WINDOW_SEGMENTS: u64 = 256;
+const MAX_STATIC_TIMELINE_SEGMENTS: u64 = 100_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashPullMode {
     AutoLowLatency,
     StandardSegments,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DashTrackRole {
+    Primary,
+    Audio,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DashAction {
     FetchManifest(Url),
-    FetchInit(Url),
+    FetchInit {
+        role: DashTrackRole,
+        url: Url,
+    },
     FetchSegment {
+        role: DashTrackRole,
         url: Url,
         number: u64,
         chunked: bool,
@@ -39,18 +58,69 @@ pub enum DashAction {
     Finished,
 }
 
+impl DashAction {
+    #[inline]
+    pub fn role(&self) -> Option<DashTrackRole> {
+        match self {
+            Self::FetchInit { role, .. } | Self::FetchSegment { role, .. } => Some(*role),
+            Self::FetchManifest(_) | Self::WaitThenReload { .. } | Self::Finished => None,
+        }
+    }
+}
+
+struct DashTrackState {
+    demux: HttpFmp4DemuxEngine,
+    committed_init_url: Option<Url>,
+    consumed_segments: HashSet<u64>,
+    last_consumed_number: Option<u64>,
+    missing_attempts: HashMap<u64, u8>,
+    initial_sync_done: bool,
+}
+
+impl DashTrackState {
+    fn new(demux_config: Fmp4StreamDemuxConfig) -> Self {
+        Self {
+            demux: HttpFmp4DemuxEngine::new(demux_config),
+            committed_init_url: None,
+            consumed_segments: HashSet::new(),
+            last_consumed_number: None,
+            missing_attempts: HashMap::new(),
+            initial_sync_done: false,
+        }
+    }
+
+    fn reset_for_new_period(&mut self) {
+        self.committed_init_url = None;
+        self.consumed_segments.clear();
+        self.last_consumed_number = None;
+        self.missing_attempts.clear();
+        self.initial_sync_done = false;
+    }
+
+    fn mark_segment_consumed(&mut self, number: u64) {
+        self.consumed_segments.insert(number);
+        self.last_consumed_number =
+            Some(self.last_consumed_number.map_or(number, |p| p.max(number)));
+    }
+}
+
 pub struct DashPullEngine {
     mode: DashPullMode,
     preferred_layer: Option<String>,
-    demux: HttpFmp4DemuxEngine,
+    demux_config: Fmp4StreamDemuxConfig,
+    sequencer: TapSequencer,
+
+    primary: DashTrackState,
+    audio: Option<DashTrackState>,
 
     manifest_url: Option<Url>,
-    fetched_init_url: Option<String>,
-    consumed_segments: HashSet<u64>,
-    last_consumed_number: Option<u64>,
+    last_mpd: Option<(Url, Mpd, i64)>,
+    active_period_idx: usize,
+    active_period_id: Option<String>,
+
     queue: VecDeque<DashAction>,
     static_seen: bool,
-    initial_sync_done: bool,
+    layer_switch_pending: bool,
     reload_delay: Duration,
 
     manifests_fetched: u64,
@@ -67,14 +137,17 @@ impl DashPullEngine {
         Self {
             mode,
             preferred_layer,
-            demux: HttpFmp4DemuxEngine::new(demux_config),
+            demux_config: demux_config.clone(),
+            sequencer: TapSequencer::new(),
+            primary: DashTrackState::new(demux_config),
+            audio: None,
             manifest_url: None,
-            fetched_init_url: None,
-            consumed_segments: HashSet::new(),
-            last_consumed_number: None,
+            last_mpd: None,
+            active_period_idx: 0,
+            active_period_id: None,
             queue: VecDeque::new(),
             static_seen: false,
-            initial_sync_done: false,
+            layer_switch_pending: false,
             reload_delay: Duration::from_millis(250),
             manifests_fetched: 0,
             segments_fetched: 0,
@@ -84,55 +157,158 @@ impl DashPullEngine {
 
     #[inline]
     pub fn file_info(&self) -> Option<&Mp4FileInfo> {
-        self.demux.file_info()
+        self.primary.demux.file_info()
     }
+
+    pub fn combined_file_info(&self) -> Option<Mp4FileInfo> {
+        match (
+            self.primary.demux.file_info(),
+            self.audio.as_ref().and_then(|a| a.demux.file_info()),
+        ) {
+            (Some(p), Some(a)) => {
+                let mut merged = p.clone();
+                if merged.video_codec.is_none() {
+                    merged.video_codec = a.video_codec;
+                    merged.video_track_id = a.video_track_id;
+                    merged.width = a.width;
+                    merged.height = a.height;
+                }
+                if merged.audio_codec.is_none() {
+                    merged.audio_codec = a.audio_codec;
+                    merged.audio_track_id = a.audio_track_id;
+                    merged.sample_rate = a.sample_rate;
+                    merged.channels = a.channels;
+                }
+                merged.is_fragmented |= a.is_fragmented;
+                Some(merged)
+            }
+            (Some(p), None) => Some(p.clone()),
+            (None, Some(a)) => Some(a.clone()),
+            (None, None) => None,
+        }
+    }
+
     #[inline]
     pub fn manifests_fetched(&self) -> u64 {
         self.manifests_fetched
     }
+
     #[inline]
     pub fn segments_fetched(&self) -> u64 {
         self.segments_fetched
     }
+
     #[inline]
     pub fn chunks_received(&self) -> u64 {
         self.chunks_received
     }
+
     #[inline]
     pub fn boxes_received(&self) -> u64 {
-        self.demux.boxes_received()
+        self.primary.demux.boxes_received()
+            + self.audio.as_ref().map_or(0, |a| a.demux.boxes_received())
     }
+
     #[inline]
     pub fn frames_emitted(&self) -> u64 {
-        self.demux.frames_emitted()
+        self.primary.demux.frames_emitted()
+            + self.audio.as_ref().map_or(0, |a| a.demux.frames_emitted())
     }
+
     #[inline]
     pub fn bytes_received(&self) -> u64 {
-        self.demux.bytes_received()
+        self.primary.demux.bytes_received()
+            + self.audio.as_ref().map_or(0, |a| a.demux.bytes_received())
     }
+
     #[inline]
     pub fn manifest_url(&self) -> Option<&Url> {
         self.manifest_url.as_ref()
     }
 
-    /// Parse a fetched `.mpd` XML document and schedule the next fetch steps.
+    #[inline]
+    pub fn is_at_box_boundary(&self, role: DashTrackRole) -> bool {
+        match role {
+            DashTrackRole::Primary => self.primary.demux.is_at_box_boundary(),
+            DashTrackRole::Audio => self
+                .audio
+                .as_ref()
+                .is_none_or(|a| a.demux.is_at_box_boundary()),
+        }
+    }
+
+    /// Update the preferred Representation ID / layer (`ClientControl::SelectLayer`).
+    /// Returns `true` if the preference changed and a manifest refresh / re-selection was queued.
+    pub fn set_preferred_layer(&mut self, layer: Option<String>) -> bool {
+        let normalized = layer.filter(|s| !s.is_empty());
+        if self.preferred_layer == normalized {
+            return false;
+        }
+        self.preferred_layer = normalized;
+        self.queue.clear();
+        if self.static_seen
+            && let Some((url, mpd, now_ms)) = self.last_mpd.clone()
+            && self.schedule_mpd(&url, &mpd, now_ms).is_ok()
+        {
+            self.layer_switch_pending = true;
+            return true;
+        }
+        if let Some(ref url) = self.manifest_url {
+            self.queue.push_back(DashAction::FetchManifest(url.clone()));
+            self.layer_switch_pending = true;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub fn take_layer_switch_pending(&mut self) -> bool {
+        std::mem::replace(&mut self.layer_switch_pending, false)
+    }
+
+    /// Parse a fetched `.mpd` XML document using the current system wall-clock time.
     pub fn ingest_manifest(
         &mut self,
         fetched_url: &Url,
         body: &str,
+    ) -> DashClientResult<DashAction> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        self.ingest_manifest_at(fetched_url, body, now_ms)
+    }
+
+    /// Parse a fetched `.mpd` XML document at an explicit wall-clock `now_unix_ms` timestamp
+    /// (pure Sans-I/O entrypoint for deterministic live segment availability calculation).
+    pub fn ingest_manifest_at(
+        &mut self,
+        fetched_url: &Url,
+        body: &str,
+        now_unix_ms: i64,
     ) -> DashClientResult<DashAction> {
         self.manifests_fetched += 1;
         if self.manifest_url.is_none() {
             self.manifest_url = Some(fetched_url.clone());
         }
         let mpd = parse_mpd(body)?;
-        self.schedule_mpd(fetched_url, &mpd)?;
+        self.last_mpd = Some((fetched_url.clone(), mpd.clone(), now_unix_ms));
+        self.schedule_mpd(fetched_url, &mpd, now_unix_ms)?;
         Ok(self.next_action())
     }
 
     pub fn next_action(&mut self) -> DashAction {
         if let Some(next) = self.queue.pop_front() {
             return next;
+        }
+        if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
+            while self.active_period_idx + 1 < mpd.periods.len() {
+                self.advance_to_period(&mpd, self.active_period_idx + 1);
+                if self.schedule_current_period(&url, &mpd, now_ms).is_ok()
+                    && let Some(next) = self.queue.pop_front()
+                {
+                    return next;
+                }
+            }
         }
         if self.static_seen {
             return DashAction::Finished;
@@ -146,15 +322,19 @@ impl DashPullEngine {
         }
     }
 
-    pub fn note_init_fetched(&mut self, bytes_len: usize) {
+    pub fn note_init_fetched(&mut self, role: DashTrackRole, url: &Url, bytes_len: usize) {
         let _ = bytes_len;
+        if let Some(track) = self.track_mut(role) {
+            track.committed_init_url = Some(url.clone());
+        }
     }
 
-    pub fn note_segment_fetched(&mut self, number: u64) {
+    pub fn note_segment_fetched(&mut self, role: DashTrackRole, number: u64) {
         self.segments_fetched += 1;
-        self.consumed_segments.insert(number);
-        self.last_consumed_number =
-            Some(self.last_consumed_number.map_or(number, |p| p.max(number)));
+        if let Some(track) = self.track_mut(role) {
+            track.missing_attempts.remove(&number);
+            track.mark_segment_consumed(number);
+        }
     }
 
     pub fn note_chunk_received(&mut self) {
@@ -162,11 +342,30 @@ impl DashPullEngine {
     }
 
     /// Recover gracefully when a segment returns HTTP 404 due to sliding-window eviction
-    /// or early GOP transition: clear queued stale fetches and re-fetch manifest immediately.
-    pub fn handle_missing_segment(&mut self) -> DashAction {
+    /// or early live-edge poll: back off via `WaitThenReload` (never zero-delay spin-looping!)
+    /// and skip permanently missing segments on repeated 404s.
+    pub fn handle_missing_segment(&mut self, role: DashTrackRole, number: u64) -> DashAction {
         self.queue.clear();
+        let mut repeated = false;
+        if let Some(track) = self.track_mut(role) {
+            let count = track.missing_attempts.entry(number).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count >= 2 {
+                repeated = true;
+                track.missing_attempts.remove(&number);
+                track.mark_segment_consumed(number);
+            }
+        }
+        let delay = if repeated {
+            self.reload_delay.max(MISSING_RETRY_DELAY)
+        } else {
+            MISSING_RETRY_DELAY
+        };
         match &self.manifest_url {
-            Some(url) => DashAction::FetchManifest(url.clone()),
+            Some(url) => DashAction::WaitThenReload {
+                delay,
+                url: url.clone(),
+            },
             None => DashAction::Finished,
         }
     }
@@ -178,197 +377,641 @@ impl DashPullEngine {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> DashClientResult<()> {
-        self.demux
-            .push_bytes(chunk, now, tap, out)
-            .map_err(|err| match err {
-                httpfmp4_client::errors::HttpFmp4ClientError::Mp4Adapter(e) => {
-                    DashClientError::Mp4Adapter(e)
-                }
-                httpfmp4_client::errors::HttpFmp4ClientError::ClientUtils(e) => {
-                    DashClientError::ClientUtils(e)
-                }
-                other => DashClientError::ClientUtils(
-                    client_utils::errors::ClientUtilsError::HttpProtocol(other.to_string()),
-                ),
-            })
+        self.push_media_bytes_for(DashTrackRole::Primary, chunk, now, tap, out)
+    }
+
+    pub fn push_media_bytes_for<T: WireTap>(
+        &mut self,
+        role: DashTrackRole,
+        chunk: &[u8],
+        now: Instant,
+        tap: &mut T,
+        out: &mut Vec<SequencedMediaFrame>,
+    ) -> DashClientResult<()> {
+        let res = match role {
+            DashTrackRole::Primary => self.primary.demux.push_bytes_with_sequencer(
+                chunk,
+                now,
+                &mut self.sequencer,
+                tap,
+                out,
+            ),
+            DashTrackRole::Audio => {
+                let cfg = self.demux_config.clone();
+                let audio = self.audio.get_or_insert_with(|| DashTrackState::new(cfg));
+                audio
+                    .demux
+                    .push_bytes_with_sequencer(chunk, now, &mut self.sequencer, tap, out)
+            }
+        };
+        res.map_err(map_httpfmp4_err)
     }
 
     pub fn finish_eof(&self) -> DashClientResult<()> {
-        self.demux.finish_eof().map_err(|err| match err {
-            httpfmp4_client::errors::HttpFmp4ClientError::Mp4Adapter(e) => {
-                DashClientError::Mp4Adapter(e)
-            }
-            httpfmp4_client::errors::HttpFmp4ClientError::ClientUtils(e) => {
-                DashClientError::ClientUtils(e)
-            }
-            other => DashClientError::ClientUtils(
-                client_utils::errors::ClientUtilsError::HttpProtocol(other.to_string()),
-            ),
-        })
+        self.primary.demux.finish_eof().map_err(map_httpfmp4_err)?;
+        if let Some(ref audio) = self.audio {
+            audio.demux.finish_eof().map_err(map_httpfmp4_err)?;
+        }
+        Ok(())
     }
 
-    fn select_representation<'a>(
-        &self,
-        mpd: &'a Mpd,
-    ) -> DashClientResult<(Option<&'a str>, &'a AdaptationSet, &'a Representation)> {
-        let period = mpd.periods.first().ok_or(DashClientError::EmptyManifest)?;
-        let aset = period
-            .adaptation_sets
-            .iter()
-            .find(|a| {
-                matches!(
-                    a.content_type,
-                    Some(ContentType::Video) | Some(ContentType::Muxed)
-                ) || a
-                    .mime_type
-                    .as_deref()
-                    .is_some_and(|m| m.starts_with("video/"))
-            })
-            .or_else(|| period.adaptation_sets.first())
-            .ok_or(DashClientError::EmptyManifest)?;
-        if aset.representations.is_empty() {
+    fn track_mut(&mut self, role: DashTrackRole) -> Option<&mut DashTrackState> {
+        match role {
+            DashTrackRole::Primary => Some(&mut self.primary),
+            DashTrackRole::Audio => self.audio.as_mut(),
+        }
+    }
+
+    fn advance_to_period(&mut self, mpd: &Mpd, next_idx: usize) {
+        self.active_period_idx = next_idx;
+        self.active_period_id = mpd.periods.get(next_idx).and_then(|p| p.id.clone());
+        self.primary.reset_for_new_period();
+        if let Some(ref mut audio) = self.audio {
+            audio.reset_for_new_period();
+        }
+    }
+
+    fn sync_active_period(&mut self, mpd: &Mpd) -> DashClientResult<()> {
+        if mpd.periods.is_empty() {
             return Err(DashClientError::EmptyManifest);
         }
-
-        let rep = if let Some(ref wanted) = self.preferred_layer {
-            let needle = format!("layers/{wanted}/");
-            aset.representations
+        if let Some(ref cur_id) = self.active_period_id {
+            if let Some(found_idx) = mpd
+                .periods
                 .iter()
-                .find(|r| {
-                    r.id == *wanted
-                        || r.base_url
-                            .as_deref()
-                            .is_some_and(|u| u.contains(&needle) || u == *wanted)
-                })
-                .or_else(|| aset.representations.iter().max_by_key(|r| r.bandwidth))
-                .unwrap_or(&aset.representations[0])
+                .position(|p| p.id.as_deref() == Some(cur_id.as_str()))
+            {
+                self.active_period_idx = found_idx;
+            } else {
+                // Previous period was evicted from sliding-window dynamic MPD; reset to earliest period.
+                self.advance_to_period(mpd, 0);
+            }
         } else {
-            aset.representations
-                .iter()
-                .max_by_key(|r| r.bandwidth)
-                .unwrap_or(&aset.representations[0])
-        };
-        Ok((period.base_url.as_deref(), aset, rep))
+            if self.active_period_idx >= mpd.periods.len() {
+                self.active_period_idx = 0;
+            }
+            self.active_period_id = mpd.periods[self.active_period_idx].id.clone();
+        }
+        Ok(())
     }
 
-    fn schedule_mpd(&mut self, fetched_url: &Url, mpd: &Mpd) -> DashClientResult<()> {
+    fn schedule_mpd(
+        &mut self,
+        fetched_url: &Url,
+        mpd: &Mpd,
+        now_unix_ms: i64,
+    ) -> DashClientResult<()> {
         self.queue.clear();
+        self.static_seen = mpd.mpd_type != MpdType::Dynamic;
+        self.sync_active_period(mpd)?;
+
+        loop {
+            self.schedule_current_period(fetched_url, mpd, now_unix_ms)?;
+            if !self.queue.is_empty() || self.active_period_idx + 1 >= mpd.periods.len() {
+                break;
+            }
+            // Current period has 0 unconsumed segments and a subsequent Period is present in the MPD.
+            self.advance_to_period(mpd, self.active_period_idx + 1);
+        }
+        Ok(())
+    }
+
+    fn schedule_current_period(
+        &mut self,
+        fetched_url: &Url,
+        mpd: &Mpd,
+        now_unix_ms: i64,
+    ) -> DashClientResult<()> {
         let is_live = mpd.mpd_type == MpdType::Dynamic;
-        self.static_seen = !is_live;
+        let period_idx = self.active_period_idx;
+        let period = mpd
+            .periods
+            .get(period_idx)
+            .ok_or(DashClientError::EmptyManifest)?;
 
-        let (period_base, aset, rep) = self.select_representation(mpd)?;
-        let mut base = fetched_url.clone();
-        if let Some(ref b) = mpd.base_url {
-            base = base.join(b)?;
-        }
-        if let Some(b) = period_base {
-            base = base.join(b)?;
-        }
-        if let Some(ref b) = aset.base_url {
-            base = base.join(b)?;
-        }
-        if let Some(ref b) = rep.base_url {
-            base = base.join(b)?;
+        let (primary_aset, primary_rep, audio_pair) = self.select_representations(period)?;
+        if audio_pair.is_some() && self.audio.is_none() {
+            self.audio = Some(DashTrackState::new(self.demux_config.clone()));
         }
 
-        let tpl = rep
-            .segment_template
-            .as_ref()
-            .or(aset.segment_template.as_ref())
-            .ok_or(DashClientError::MissingSegmentTemplate)?;
+        let primary_plan = plan_track_actions(
+            DashTrackRole::Primary,
+            self.mode,
+            &mut self.primary,
+            fetched_url,
+            mpd,
+            period_idx,
+            primary_aset,
+            primary_rep,
+            now_unix_ms,
+        )?;
 
-        if let Some(init_rel) = tpl.resolve_initialization(&rep.id)? {
-            let init_url = base.join(&init_rel)?;
-            if self.fetched_init_url.as_deref() != Some(init_url.as_str()) {
-                self.queue
-                    .push_back(DashAction::FetchInit(init_url.clone()));
-                self.fetched_init_url = Some(init_url.into());
-            }
-        }
-
-        let ll_cte = self.mode == DashPullMode::AutoLowLatency
-            && is_live
-            && tpl.availability_time_complete == Some(false);
-
-        let min_update = mpd
-            .minimum_update_period
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(if ll_cte { 0.25 } else { 0.75 });
-        self.reload_delay = Duration::from_secs_f64(min_update.clamp(0.15, 2.0));
-
-        let mut available = expand_available_segments(mpd, tpl)?;
-        if let Some(&(min_msn, _)) = available.first() {
-            self.consumed_segments.retain(|&num| num >= min_msn);
-        }
-        if is_live && !ll_cte && tpl.availability_time_complete == Some(false) {
-            // In standard non-CTE mode, avoid blocking on the still-active trailing CTE segment.
-            available.pop();
-        }
-
-        let start_idx = if !self.initial_sync_done && is_live {
-            if ll_cte {
-                available.len().saturating_sub(1)
-            } else {
-                available.len().saturating_sub(2)
-            }
+        let audio_plan = if let Some((audio_aset, audio_rep)) = audio_pair {
+            let audio_state = self
+                .audio
+                .as_mut()
+                .expect("audio state initialized when audio AdaptationSet is selected");
+            Some(plan_track_actions(
+                DashTrackRole::Audio,
+                self.mode,
+                audio_state,
+                fetched_url,
+                mpd,
+                period_idx,
+                audio_aset,
+                audio_rep,
+                now_unix_ms,
+            )?)
         } else {
-            0
+            None
         };
 
-        let last_idx = available.len().saturating_sub(1);
-        for (offset, (number, seg_time)) in available[start_idx..].iter().enumerate() {
-            let abs_idx = start_idx + offset;
-            let is_newer = self.last_consumed_number.is_none_or(|last| *number > last);
-            if is_newer
-                && !self.consumed_segments.contains(number)
-                && let Some(media_rel) = tpl.resolve_media(&rep.id, *number, *seg_time)?
-            {
-                let seg_url = base.join(&media_rel)?;
-                let chunked = ll_cte && abs_idx == last_idx;
-                self.queue.push_back(DashAction::FetchSegment {
-                    url: seg_url,
-                    number: *number,
-                    chunked,
-                });
+        let any_ll_cte = primary_plan.ll_cte || audio_plan.as_ref().is_some_and(|plan| plan.ll_cte);
+        let default_reload = if any_ll_cte {
+            0.25
+        } else {
+            (primary_plan.target_seg_secs / 2.0).max(0.25)
+        };
+        let reload_secs = mpd
+            .minimum_update_period
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(default_reload)
+            .max(MIN_RELOAD_FLOOR_SECS);
+        self.reload_delay = Duration::from_secs_f64(reload_secs);
+
+        // Queue any required `FetchInit` actions before media segments.
+        if let Some(init_url) = primary_plan.init_url {
+            self.queue.push_back(DashAction::FetchInit {
+                role: DashTrackRole::Primary,
+                url: init_url,
+            });
+        }
+        if let Some(ref ap) = audio_plan
+            && let Some(ref init_url) = ap.init_url
+        {
+            self.queue.push_back(DashAction::FetchInit {
+                role: DashTrackRole::Audio,
+                url: init_url.clone(),
+            });
+        }
+
+        // Interleave non-CTE primary & audio segments in lockstep so A/V timestamps stay aligned,
+        // then append any trailing CTE segment(s).
+        match audio_plan {
+            None => {
+                for seg in primary_plan.segments {
+                    self.queue.push_back(seg);
+                }
+            }
+            Some(ap) => {
+                let mut p_iter = primary_plan.segments.into_iter().peekable();
+                let mut a_iter = ap.segments.into_iter().peekable();
+                let mut trailing_cte = Vec::new();
+                while p_iter.peek().is_some() || a_iter.peek().is_some() {
+                    if let Some(seg) = p_iter.next() {
+                        if matches!(seg, DashAction::FetchSegment { chunked: true, .. }) {
+                            trailing_cte.push(seg);
+                        } else {
+                            self.queue.push_back(seg);
+                        }
+                    }
+                    if let Some(seg) = a_iter.next() {
+                        if matches!(seg, DashAction::FetchSegment { chunked: true, .. }) {
+                            trailing_cte.push(seg);
+                        } else {
+                            self.queue.push_back(seg);
+                        }
+                    }
+                }
+                for seg in trailing_cte {
+                    self.queue.push_back(seg);
+                }
             }
         }
 
-        if self.static_seen {
+        let is_last_period = period_idx + 1 >= mpd.periods.len();
+        if self.static_seen && is_last_period && !self.queue.is_empty() {
             self.queue.push_back(DashAction::Finished);
-        } else if let Some(ref base_manifest) = self.manifest_url
-            && ll_cte
+        } else if is_live
+            && any_ll_cte
+            && let Some(ref base_manifest) = self.manifest_url
             && self
                 .queue
                 .back()
                 .is_some_and(|a| matches!(a, DashAction::FetchSegment { chunked: true, .. }))
         {
-            // Once an active CTE segment completes at EOF, immediately refresh the MPD for next msn.
+            // Once an active CTE segment completes at EOF, refresh the MPD once for the next msn.
             self.queue
                 .push_back(DashAction::FetchManifest(base_manifest.clone()));
         }
 
-        self.initial_sync_done = true;
         Ok(())
     }
+
+    #[allow(clippy::type_complexity)]
+    fn select_representations<'a>(
+        &self,
+        period: &'a Period,
+    ) -> DashClientResult<(
+        &'a AdaptationSet,
+        &'a Representation,
+        Option<(&'a AdaptationSet, &'a Representation)>,
+    )> {
+        let primary_aset = period
+            .adaptation_sets
+            .iter()
+            .find(|a| !a.representations.is_empty() && (is_muxed_aset(a) || is_video_aset(a)))
+            .or_else(|| {
+                period
+                    .adaptation_sets
+                    .iter()
+                    .find(|a| !a.representations.is_empty() && is_audio_aset(a))
+            })
+            .or_else(|| {
+                period
+                    .adaptation_sets
+                    .iter()
+                    .find(|a| !a.representations.is_empty())
+            })
+            .ok_or(DashClientError::EmptyManifest)?;
+
+        let primary_rep = pick_representation(primary_aset, self.preferred_layer.as_deref());
+
+        let audio_pair = if !is_muxed_aset(primary_aset) && !is_pure_audio_aset(primary_aset) {
+            period
+                .adaptation_sets
+                .iter()
+                .find(|a| {
+                    !std::ptr::eq(*a, primary_aset)
+                        && !a.representations.is_empty()
+                        && is_audio_aset(a)
+                })
+                .map(|aset| (aset, pick_representation(aset, None)))
+        } else {
+            None
+        };
+
+        Ok((primary_aset, primary_rep, audio_pair))
+    }
+}
+
+struct TrackSchedulePlan {
+    init_url: Option<Url>,
+    segments: Vec<DashAction>,
+    ll_cte: bool,
+    target_seg_secs: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_track_actions(
+    role: DashTrackRole,
+    mode: DashPullMode,
+    track: &mut DashTrackState,
+    fetched_url: &Url,
+    mpd: &Mpd,
+    period_idx: usize,
+    aset: &AdaptationSet,
+    rep: &Representation,
+    now_unix_ms: i64,
+) -> DashClientResult<TrackSchedulePlan> {
+    let is_live = mpd.mpd_type == MpdType::Dynamic;
+    let period = &mpd.periods[period_idx];
+
+    let mut base = fetched_url.clone();
+    if let Some(ref b) = mpd.base_url {
+        base = join_preserving_query(&base, b)?;
+    }
+    if let Some(ref b) = period.base_url {
+        base = join_preserving_query(&base, b)?;
+    }
+    if let Some(ref b) = aset.base_url {
+        base = join_preserving_query(&base, b)?;
+    }
+    if let Some(ref b) = rep.base_url {
+        base = join_preserving_query(&base, b)?;
+    }
+
+    let tpl = rep
+        .segment_template
+        .as_ref()
+        .or(aset.segment_template.as_ref())
+        .ok_or(DashClientError::MissingSegmentTemplate)?;
+
+    let init_url =
+        if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
+            let resolved = join_preserving_query(&base, &init_rel)?;
+            if track.committed_init_url.as_ref() != Some(&resolved) {
+                Some(resolved)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let ll_cte = mode == DashPullMode::AutoLowLatency
+        && is_live
+        && tpl.availability_time_complete == Some(false);
+
+    let target_seg_secs = estimate_target_seg_secs(tpl);
+    let mut available = expand_available_segments(
+        mpd,
+        period_idx,
+        tpl,
+        ll_cte,
+        track.last_consumed_number,
+        now_unix_ms,
+    )?;
+
+    if let Some(&(min_msn, _)) = available.first() {
+        track.consumed_segments.retain(|&num| num >= min_msn);
+        track.missing_attempts.retain(|&num, _| num >= min_msn);
+    }
+
+    if is_live && !ll_cte && tpl.availability_time_complete == Some(false) {
+        // In standard non-CTE mode, avoid blocking on the still-active trailing CTE segment.
+        available.pop();
+    }
+
+    let start_idx = if !track.initial_sync_done && is_live {
+        if ll_cte {
+            available.len().saturating_sub(1)
+        } else {
+            available.len().saturating_sub(2)
+        }
+    } else {
+        0
+    };
+
+    let mut segments = Vec::new();
+    let last_idx = available.len().saturating_sub(1);
+    for (offset, (number, seg_time)) in available[start_idx..].iter().enumerate() {
+        let abs_idx = start_idx + offset;
+        let is_newer = track.last_consumed_number.is_none_or(|last| *number > last);
+        if is_newer
+            && !track.consumed_segments.contains(number)
+            && let Some(media_rel) =
+                tpl.resolve_media(&rep.id, Some(rep.bandwidth), *number, *seg_time)?
+        {
+            let seg_url = join_preserving_query(&base, &media_rel)?;
+            let chunked = ll_cte && abs_idx == last_idx;
+            segments.push(DashAction::FetchSegment {
+                role,
+                url: seg_url,
+                number: *number,
+                chunked,
+            });
+        }
+    }
+
+    track.initial_sync_done = true;
+    Ok(TrackSchedulePlan {
+        init_url,
+        segments,
+        ll_cte,
+        target_seg_secs,
+    })
+}
+
+fn is_muxed_aset(a: &AdaptationSet) -> bool {
+    matches!(a.content_type, Some(ContentType::Muxed))
+}
+
+fn is_video_aset(a: &AdaptationSet) -> bool {
+    matches!(a.content_type, Some(ContentType::Video))
+        || a.mime_type
+            .as_deref()
+            .is_some_and(|m| m.starts_with("video/"))
+        || a.representations.iter().any(|r| {
+            r.mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("video/"))
+                || r.width.is_some()
+                || r.height.is_some()
+        })
+}
+
+fn is_audio_aset(a: &AdaptationSet) -> bool {
+    matches!(a.content_type, Some(ContentType::Audio))
+        || a.mime_type
+            .as_deref()
+            .is_some_and(|m| m.starts_with("audio/"))
+        || a.representations.iter().any(|r| {
+            r.mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("audio/"))
+                || r.audio_sampling_rate.is_some()
+        })
+}
+
+fn is_pure_audio_aset(a: &AdaptationSet) -> bool {
+    is_audio_aset(a) && !is_video_aset(a) && !is_muxed_aset(a)
+}
+
+fn pick_representation<'a>(aset: &'a AdaptationSet, preferred: Option<&str>) -> &'a Representation {
+    if let Some(wanted) = preferred {
+        let needle = format!("layers/{wanted}/");
+        aset.representations
+            .iter()
+            .find(|r| {
+                r.id == wanted
+                    || r.base_url
+                        .as_deref()
+                        .is_some_and(|u| u.contains(&needle) || u == wanted)
+            })
+            .or_else(|| aset.representations.iter().max_by_key(|r| r.bandwidth))
+            .unwrap_or(&aset.representations[0])
+    } else {
+        aset.representations
+            .iter()
+            .max_by_key(|r| r.bandwidth)
+            .unwrap_or(&aset.representations[0])
+    }
+}
+
+fn estimate_target_seg_secs(tpl: &SegmentTemplate) -> f64 {
+    let ts = tpl.timescale.max(1) as f64;
+    if let Some(dur) = tpl.duration.filter(|&d| d > 0) {
+        return ((dur as f64) / ts).max(0.1);
+    }
+    if let Some(last) = tpl.timeline.last().filter(|e| e.d > 0) {
+        return ((last.d as f64) / ts).max(0.1);
+    }
+    2.0
+}
+
+fn effective_period_start_secs(mpd: &Mpd, period_idx: usize) -> f64 {
+    let mut acc = 0.0f64;
+    for (idx, p) in mpd.periods.iter().enumerate() {
+        if let Some(start) = p.start {
+            acc = start.as_secs_f64();
+        }
+        if idx == period_idx {
+            return acc;
+        }
+        if let Some(dur) = p.duration {
+            acc += dur.as_secs_f64();
+        }
+    }
+    acc
+}
+
+fn period_bound_duration_secs(mpd: &Mpd, period_idx: usize) -> Option<f64> {
+    let period = mpd.periods.get(period_idx)?;
+    if let Some(dur) = period.duration {
+        return Some(dur.as_secs_f64());
+    }
+    let start_secs = effective_period_start_secs(mpd, period_idx);
+    if let Some(next_p) = mpd.periods.get(period_idx + 1)
+        && let Some(next_start) = next_p.start
+    {
+        let diff = next_start.as_secs_f64() - start_secs;
+        if diff > 0.0 {
+            return Some(diff);
+        }
+    }
+    if let Some(total) = mpd.media_presentation_duration {
+        let diff = total.as_secs_f64() - start_secs;
+        if diff > 0.0 {
+            return Some(diff);
+        }
+    }
+    None
+}
+
+fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+fn live_period_elapsed_secs(
+    mpd: &Mpd,
+    period_idx: usize,
+    tpl: &SegmentTemplate,
+    ll_cte: bool,
+    now_unix_ms: i64,
+) -> Option<f64> {
+    let ast_ms = mpd
+        .availability_start_time
+        .as_deref()
+        .and_then(parse_rfc3339_ms)?;
+    let ref_ms = if now_unix_ms > 0 {
+        now_unix_ms
+    } else {
+        mpd.publish_time
+            .as_deref()
+            .and_then(parse_rfc3339_ms)
+            .unwrap_or(ast_ms)
+    };
+    let period_start = effective_period_start_secs(mpd, period_idx);
+    let ato = if ll_cte {
+        tpl.availability_time_offset.unwrap_or(0.0).max(0.0)
+    } else {
+        0.0
+    };
+    let elapsed = ((ref_ms - ast_ms) as f64) / 1000.0 - period_start + ato;
+    Some(elapsed)
 }
 
 fn expand_available_segments(
     mpd: &Mpd,
+    period_idx: usize,
     tpl: &SegmentTemplate,
+    ll_cte: bool,
+    last_consumed: Option<u64>,
+    now_unix_ms: i64,
 ) -> DashClientResult<Vec<(u64, Option<u64>)>> {
+    let is_live = mpd.mpd_type == MpdType::Dynamic;
+    let timescale = tpl.timescale.max(1);
+    let timescale_f = timescale as f64;
+    let pto = tpl.presentation_time_offset.unwrap_or(0);
+    let period_dur = period_bound_duration_secs(mpd, period_idx);
+    let live_elapsed = if is_live {
+        live_period_elapsed_secs(mpd, period_idx, tpl, ll_cte, now_unix_ms)
+    } else {
+        None
+    };
+
     if !tpl.timeline.is_empty() {
         let mut out = Vec::with_capacity(tpl.timeline.len());
         let mut num = tpl.start_number;
-        let mut cur_t = None;
-        for entry in &tpl.timeline {
-            let t0 = entry.t.or(cur_t).unwrap_or(0);
-            let repeat = entry.r.unwrap_or(0).max(0) as u64;
-            for i in 0..=repeat {
+        let mut cur_t: Option<u64> = None;
+        let first_t0 = tpl.timeline[0].t.unwrap_or(pto);
+
+        for (idx, entry) in tpl.timeline.iter().enumerate() {
+            if entry.d == 0 {
+                return Err(DashClientError::InvalidManifest(
+                    "<SegmentTimeline> <S> entry has zero duration `d`",
+                ));
+            }
+            let t0 = entry.t.or(cur_t).unwrap_or(pto);
+            let count = match entry.r {
+                None | Some(0) => 1u64,
+                Some(r) if r > 0 => (r as u64).min(MAX_STATIC_TIMELINE_SEGMENTS) + 1,
+                Some(_) => {
+                    // ISO/IEC 23009-1 §5.3.9.6.1: negative `@r` (typically `r="-1"`) repeats `d`
+                    // up to the next `<S t="...">` start time, Period end, or current live edge.
+                    let next_t = tpl.timeline.get(idx + 1).and_then(|n| n.t);
+                    let end_ticks = if let Some(nt) = next_t {
+                        Some(nt)
+                    } else {
+                        let period_end = period_dur.map(|p_dur| {
+                            let dur_ticks = (p_dur * timescale_f).round().max(0.0) as u64;
+                            let base_t = if first_t0 <= pto.saturating_add(dur_ticks) {
+                                pto
+                            } else {
+                                first_t0
+                            };
+                            base_t.saturating_add(dur_ticks)
+                        });
+                        let live_end = live_elapsed.map(|el| {
+                            let el_ticks = (el.max(0.0) * timescale_f).floor() as u64;
+                            pto.saturating_add(el_ticks)
+                        });
+                        match (period_end, live_end) {
+                            (Some(pe), Some(le)) => Some(pe.min(le)),
+                            (Some(pe), None) => Some(pe),
+                            (None, Some(le)) => Some(le),
+                            (None, None) => Some(t0.saturating_add(entry.d)),
+                        }
+                    };
+                    match end_ticks {
+                        Some(end_t) if end_t > t0 => (end_t - t0) / entry.d,
+                        _ => 0,
+                    }
+                }
+            };
+
+            if count == 0 {
+                cur_t = Some(t0);
+                continue;
+            }
+
+            let skip = if is_live
+                && idx + 1 == tpl.timeline.len()
+                && count > MAX_DYNAMIC_WINDOW_SEGMENTS
+            {
+                let tsbd_keep = mpd
+                    .time_shift_buffer_depth
+                    .map(|d| {
+                        let seg_secs = (entry.d as f64) / timescale_f;
+                        ((d.as_secs_f64() / seg_secs).ceil().max(1.0) as u64)
+                            .min(MAX_DYNAMIC_WINDOW_SEGMENTS)
+                    })
+                    .unwrap_or(MAX_DYNAMIC_WINDOW_SEGMENTS);
+                count.saturating_sub(tsbd_keep)
+            } else {
+                0
+            };
+
+            num = num.saturating_add(skip);
+            for i in skip..count {
                 let seg_t = t0.saturating_add(i.saturating_mul(entry.d));
                 out.push((num, Some(seg_t)));
                 num = num.saturating_add(1);
             }
-            cur_t = Some(t0.saturating_add((repeat + 1).saturating_mul(entry.d)));
+            cur_t = Some(t0.saturating_add(count.saturating_mul(entry.d)));
         }
         return Ok(out);
     }
@@ -376,23 +1019,156 @@ fn expand_available_segments(
     let Some(dur) = tpl.duration.filter(|&d| d > 0) else {
         return Ok(Vec::new());
     };
-    let Some(total_dur) = mpd.media_presentation_duration else {
-        return Ok(vec![(tpl.start_number, Some(0))]);
+    let seg_dur_secs = (dur as f64) / timescale_f;
+
+    if is_live {
+        if let Some(elapsed) = live_elapsed {
+            if elapsed < seg_dur_secs {
+                return Ok(Vec::new());
+            }
+            let mut avail_count = (elapsed / seg_dur_secs).floor().max(0.0) as u64;
+            if let Some(p_dur) = period_dur {
+                let max_period_count =
+                    ((p_dur * timescale_f) / (dur as f64)).ceil().max(1.0) as u64;
+                avail_count = avail_count.min(max_period_count);
+            }
+            if avail_count == 0 {
+                return Ok(Vec::new());
+            }
+            let latest_k = avail_count - 1;
+            let tsbd_first_k = mpd
+                .time_shift_buffer_depth
+                .map(|tsbd| {
+                    let min_elapsed = (elapsed - tsbd.as_secs_f64()).max(0.0);
+                    (min_elapsed / seg_dur_secs).floor() as u64
+                })
+                .unwrap_or_else(|| latest_k.saturating_sub(MAX_DYNAMIC_WINDOW_SEGMENTS - 1));
+            let consumed_first_k = last_consumed
+                .filter(|&last| last >= tpl.start_number)
+                .map(|last| (last - tpl.start_number).min(latest_k))
+                .unwrap_or(0);
+            let window_cap_first_k = latest_k.saturating_sub(MAX_DYNAMIC_WINDOW_SEGMENTS - 1);
+            let first_k = tsbd_first_k
+                .max(consumed_first_k)
+                .max(window_cap_first_k)
+                .min(latest_k);
+
+            let mut out = Vec::with_capacity((latest_k - first_k + 1) as usize);
+            for k in first_k..=latest_k {
+                out.push((
+                    tpl.start_number.saturating_add(k),
+                    Some(pto.saturating_add(k.saturating_mul(dur))),
+                ));
+            }
+            return Ok(out);
+        }
+        // Fallback if a dynamic MPD omits `availabilityStartTime`.
+        return Ok(vec![(tpl.start_number, Some(pto))]);
+    }
+
+    let Some(total_secs) = period_dur else {
+        return Ok(vec![(tpl.start_number, Some(pto))]);
     };
-    let timescale = tpl.timescale.max(1) as f64;
-    let count = ((total_dur.as_secs_f64() * timescale) / (dur as f64))
+    let count = ((total_secs * timescale_f) / (dur as f64))
         .ceil()
-        .max(1.0) as u64;
+        .max(1.0)
+        .min(MAX_STATIC_TIMELINE_SEGMENTS as f64) as u64;
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count {
-        out.push((tpl.start_number + i, Some(i.saturating_mul(dur))));
+        out.push((
+            tpl.start_number.saturating_add(i),
+            Some(pto.saturating_add(i.saturating_mul(dur))),
+        ));
     }
     Ok(out)
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host() == b.host()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn join_preserving_query(base: &Url, rel: &str) -> DashClientResult<Url> {
+    let mut joined = base.join(rel)?;
+    if base.query().is_none() || !same_origin(base, &joined) {
+        return Ok(joined);
+    }
+    let existing_keys: HashSet<String> =
+        joined.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    let inherited: Vec<(String, String)> = base
+        .query_pairs()
+        .filter(|(k, _)| !existing_keys.contains(k.as_ref()))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if !inherited.is_empty() {
+        let mut pairs: Vec<(String, String)> = joined
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        pairs.extend(inherited);
+        let mut qp = joined.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    Ok(joined)
+}
+
+fn map_httpfmp4_err(err: httpfmp4_client::errors::HttpFmp4ClientError) -> DashClientError {
+    match err {
+        httpfmp4_client::errors::HttpFmp4ClientError::Mp4Adapter(e) => {
+            DashClientError::Mp4Adapter(e)
+        }
+        httpfmp4_client::errors::HttpFmp4ClientError::ClientUtils(e) => {
+            DashClientError::ClientUtils(e)
+        }
+        other => DashClientError::ClientUtils(
+            client_utils::errors::ClientUtilsError::HttpProtocol(other.to_string()),
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use client_utils::tap::{TapEvent, TapQosEvent, TapTransportKind, TapUnitId};
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
+            SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_h264::{
+        avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+        nalu::NalUnit,
+        pps::Pps,
+        sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    };
+    use media_core::MediaFrame;
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+    use tokio_util::bytes::Bytes;
+    use wire_codec::WireDecode;
+
+    const SPS: &[u8] = &[
+        0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x01, 0x01, 0xFB, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10,
+        0x00, 0x00, 0x03, 0x03, 0xC0, 0xF1, 0x42, 0x99, 0x60,
+    ];
+    const PPS: &[u8] = &[0x68, 0xCB, 0x83, 0xCB, 0x20];
+    const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+
+    #[derive(Default)]
+    struct CollectTap(Vec<TapEvent>);
+
+    impl WireTap for CollectTap {
+        const ENABLED: bool = true;
+        fn on_event(&mut self, _now: Instant, event: TapEvent) {
+            self.0.push(event);
+        }
+    }
 
     #[test]
     fn dash_engine_selects_representation_and_prunes_consumed_window() {
@@ -401,12 +1177,13 @@ mod tests {
             Some("l".to_owned()),
             Fmp4StreamDemuxConfig::default(),
         );
-        engine.note_segment_fetched(1);
-        engine.note_segment_fetched(10);
+        engine.note_segment_fetched(DashTrackRole::Primary, 1);
+        engine.note_segment_fetched(DashTrackRole::Primary, 10);
 
-        let url = Url::parse("http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd").unwrap();
+        let url =
+            Url::parse("http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd?token=abc").unwrap();
         let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
-<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT0.5S" availabilityStartTime="2026-01-01T00:00:00Z" minimumUpdatePeriod="PT0.5S">
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT0.5S" availabilityStartTime="2026-01-01T00:00:00Z" minimumUpdatePeriod="PT5S">
   <Period id="0" start="PT0S">
     <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
       <SegmentTemplate timescale="1000" initialization="init.mp4" media="seg_$Number$.m4s" startNumber="10" availabilityTimeComplete="false">
@@ -425,13 +1202,425 @@ mod tests {
 </MPD>"#;
 
         let first = engine.ingest_manifest(&url, mpd).unwrap();
+        let expected_init =
+            Url::parse("http://127.0.0.1:8000/dash/v1/live/s/layers/l/init.mp4?token=abc").unwrap();
         assert_eq!(
             first,
-            DashAction::FetchInit(
-                Url::parse("http://127.0.0.1:8000/dash/v1/live/s/layers/l/init.mp4").unwrap()
-            )
+            DashAction::FetchInit {
+                role: DashTrackRole::Primary,
+                url: expected_init.clone(),
+            }
         );
-        assert!(!engine.consumed_segments.contains(&1));
-        assert!(engine.consumed_segments.contains(&10));
+        assert!(!engine.primary.consumed_segments.contains(&1));
+        assert!(engine.primary.consumed_segments.contains(&10));
+        // `minimumUpdatePeriod="PT5S"` is respected without clamping down to 2.0s!
+        assert_eq!(engine.reload_delay, Duration::from_secs(5));
+        // `committed_init_url` is NOT committed until `note_init_fetched` succeeds!
+        assert!(engine.primary.committed_init_url.is_none());
+        engine.note_init_fetched(DashTrackRole::Primary, &expected_init, 128);
+        assert_eq!(
+            engine.primary.committed_init_url.as_ref(),
+            Some(&expected_init)
+        );
+    }
+
+    #[test]
+    fn dash_engine_dynamic_number_template_advances_across_wall_clock() {
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let url = Url::parse("http://127.0.0.1:8000/live/manifest.mpd?token=t1").unwrap();
+        // availabilityStartTime = 2026-01-01T00:00:00Z = 1_767_225_600_000 ms
+        let ast_ms = parse_rfc3339_ms("2026-01-01T00:00:00Z").unwrap();
+        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT2S" availabilityStartTime="2026-01-01T00:00:00Z" timeShiftBufferDepth="PT10S" minimumUpdatePeriod="PT2S">
+  <Period id="p0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1500000" codecs="avc1.42c01e"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        // At AST + 6.5s: segments 1 ([0,2s)), 2 ([2,4s)), 3 ([4,6s)) are complete; initial sync picks last 2 (#2, #3).
+        let a0 = engine
+            .ingest_manifest_at(&url, mpd, ast_ms + 6_500)
+            .unwrap();
+        let init_url = Url::parse("http://127.0.0.1:8000/live/init.mp4?token=t1").unwrap();
+        assert_eq!(
+            a0,
+            DashAction::FetchInit {
+                role: DashTrackRole::Primary,
+                url: init_url.clone(),
+            }
+        );
+        engine.note_init_fetched(DashTrackRole::Primary, &init_url, 100);
+
+        let s2 = engine.next_action();
+        assert_eq!(
+            s2,
+            DashAction::FetchSegment {
+                role: DashTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/live/seg_2.m4s?token=t1").unwrap(),
+                number: 2,
+                chunked: false,
+            }
+        );
+        engine.note_segment_fetched(DashTrackRole::Primary, 2);
+
+        let s3 = engine.next_action();
+        assert_eq!(
+            s3,
+            DashAction::FetchSegment {
+                role: DashTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/live/seg_3.m4s?token=t1").unwrap(),
+                number: 3,
+                chunked: false,
+            }
+        );
+        engine.note_segment_fetched(DashTrackRole::Primary, 3);
+        assert!(matches!(
+            engine.next_action(),
+            DashAction::WaitThenReload { .. }
+        ));
+
+        // At AST + 10.5s: segments #4 and #5 are now available!
+        let s4 = engine
+            .ingest_manifest_at(&url, mpd, ast_ms + 10_500)
+            .unwrap();
+        assert_eq!(
+            s4,
+            DashAction::FetchSegment {
+                role: DashTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/live/seg_4.m4s?token=t1").unwrap(),
+                number: 4,
+                chunked: false,
+            }
+        );
+        engine.note_segment_fetched(DashTrackRole::Primary, 4);
+        let s5 = engine.next_action();
+        assert_eq!(
+            s5,
+            DashAction::FetchSegment {
+                role: DashTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/live/seg_5.m4s?token=t1").unwrap(),
+                number: 5,
+                chunked: false,
+            }
+        );
+    }
+
+    #[test]
+    fn dash_engine_expands_negative_repeat_timeline_and_multi_period() {
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let url = Url::parse("http://127.0.0.1:8000/vod/manifest.mpd").unwrap();
+        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT2S" mediaPresentationDuration="PT10S">
+  <Period id="p0" start="PT0S" duration="PT6S">
+    <BaseURL>p0/</BaseURL>
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$_$Time$.m4s">
+        <SegmentTimeline>
+          <S t="0" d="1000" r="-1"/>
+          <S t="4000" d="2000" r="0"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+  <Period id="p1" start="PT6S" duration="PT4S">
+    <BaseURL>p1/</BaseURL>
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s">
+        <SegmentTimeline>
+          <S t="0" d="2000" r="-1"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        // Period 0: <S t="0" d="1000" r="-1"/> repeats up to next @t=4000 -> 4 segments (0,1000,2000,3000), plus 1 segment at 4000 = 5 segments.
+        let mut action = engine.ingest_manifest_at(&url, mpd, 0).unwrap();
+        let mut fetched_urls = Vec::new();
+        while action != DashAction::Finished {
+            match action {
+                DashAction::FetchInit { role, url: u } => {
+                    fetched_urls.push(u.path().to_owned());
+                    engine.note_init_fetched(role, &u, 64);
+                }
+                DashAction::FetchSegment {
+                    role,
+                    url: u,
+                    number,
+                    ..
+                } => {
+                    fetched_urls.push(u.path().to_owned());
+                    engine.note_segment_fetched(role, number);
+                }
+                other => panic!("unexpected action in static multi-period MPD: {other:?}"),
+            }
+            action = engine.next_action();
+        }
+
+        assert_eq!(
+            fetched_urls,
+            vec![
+                "/vod/p0/init.mp4",
+                "/vod/p0/seg_1_0.m4s",
+                "/vod/p0/seg_2_1000.m4s",
+                "/vod/p0/seg_3_2000.m4s",
+                "/vod/p0/seg_4_3000.m4s",
+                "/vod/p0/seg_5_4000.m4s",
+                "/vod/p1/init.mp4",
+                "/vod/p1/seg_1.m4s",
+                "/vod/p1/seg_2.m4s",
+            ]
+        );
+    }
+
+    #[test]
+    fn dash_engine_demuxes_separate_video_and_audio_adaptation_sets_without_moov_clobber() {
+        // Build separate video-only fMP4 (init + 1 segment) and audio-only fMP4 (init + 1 segment).
+        let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+        let pps = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+        let avcc = AvcDecoderConfigurationRecord::try_from((
+            &Sps::try_from(&sps).unwrap(),
+            &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+        ))
+        .unwrap();
+        let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
+
+        let mut vmux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: true,
+            expect_audio: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            vmux.push_frame_traced(&MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(avcc)),
+                layer_id: None,
+            })
+            .unwrap()
+            .into_chunks()
+            .is_empty()
+        );
+        let mut v_chunks = vmux
+            .push_frame_traced(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![idr],
+                },
+            })
+            .unwrap()
+            .into_chunks();
+        v_chunks.extend(vmux.flush_traced().unwrap());
+        let v_init = v_chunks.iter().find(|c| c.is_init).unwrap().bytes.clone();
+        let v_seg: Vec<u8> = v_chunks
+            .iter()
+            .filter(|c| !c.is_init)
+            .flat_map(|c| c.bytes.iter().copied())
+            .collect();
+
+        let acfg = AudioConfig::Opus(OpusConfig::default());
+        let afmt = acfg.audio_format().unwrap();
+        let mut amux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: false,
+            expect_audio: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            amux.push_frame_traced(&MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: afmt,
+                config: Box::new(acfg),
+            })
+            .unwrap()
+            .into_chunks()
+            .is_empty()
+        );
+        let mut a_chunks = amux
+            .push_frame_traced(&MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    0,
+                ),
+                payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+            })
+            .unwrap()
+            .into_chunks();
+        a_chunks.extend(amux.flush_traced().unwrap());
+        let a_init = a_chunks.iter().find(|c| c.is_init).unwrap().bytes.clone();
+        let a_seg: Vec<u8> = a_chunks
+            .iter()
+            .filter(|c| !c.is_init)
+            .flat_map(|c| c.bytes.iter().copied())
+            .collect();
+
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let url = Url::parse("http://127.0.0.1:8000/cmaf/manifest.mpd").unwrap();
+        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT2S" mediaPresentationDuration="PT2S">
+  <Period id="0">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="v_init.mp4" media="v_seg_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1500000" codecs="avc1.42c01e"/>
+    </AdaptationSet>
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="a_init.mp4" media="a_seg_$Number$.m4s"/>
+      <Representation id="a0" bandwidth="128000" codecs="opus"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        let mut tap = CollectTap::default();
+        let mut out = Vec::new();
+        let now = Instant::now();
+
+        let mut action = engine.ingest_manifest_at(&url, mpd, 0).unwrap();
+        while action != DashAction::Finished {
+            match action {
+                DashAction::FetchInit { role, url: u } => {
+                    let payload = match role {
+                        DashTrackRole::Primary => &v_init,
+                        DashTrackRole::Audio => &a_init,
+                    };
+                    engine
+                        .push_media_bytes_for(role, payload, now, &mut tap, &mut out)
+                        .unwrap();
+                    assert!(engine.is_at_box_boundary(role));
+                    engine.note_init_fetched(role, &u, payload.len());
+                }
+                DashAction::FetchSegment { role, number, .. } => {
+                    let payload = match role {
+                        DashTrackRole::Primary => &v_seg,
+                        DashTrackRole::Audio => &a_seg,
+                    };
+                    engine
+                        .push_media_bytes_for(role, payload, now, &mut tap, &mut out)
+                        .unwrap();
+                    assert!(engine.is_at_box_boundary(role));
+                    engine.note_segment_fetched(role, number);
+                }
+                other => panic!("unexpected action: {other:?}"),
+            }
+            action = engine.next_action();
+        }
+        engine.finish_eof().unwrap();
+
+        let info = engine.combined_file_info().unwrap();
+        assert_eq!(info.video_codec, Some(VideoCodecCommon::AVC));
+        assert_eq!(info.audio_codec, Some(AudioCodecCommon::OPUS));
+        assert!(
+            out.iter()
+                .any(|f| matches!(f.frame, MediaFrame::Video { .. }))
+        );
+        assert!(
+            out.iter()
+                .any(|f| matches!(f.frame, MediaFrame::Audio { .. }))
+        );
+
+        // Verify session-monotonic frame_seq and TapUnitId across both tracks!
+        let seqs: Vec<u64> = out.iter().map(|f| f.frame_seq).collect();
+        assert_eq!(seqs, (0..out.len() as u64).collect::<Vec<_>>());
+        let unit_ids: Vec<TapUnitId> = tap
+            .0
+            .iter()
+            .filter_map(|ev| match ev {
+                TapEvent::TransportUnit {
+                    id,
+                    kind: TapTransportKind::IsobmffBox { .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for pair in unit_ids.windows(2) {
+            assert!(pair[0].0 < pair[1].0);
+        }
+        let lineage_seqs: Vec<u64> = tap
+            .0
+            .iter()
+            .filter_map(|ev| match ev {
+                TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, .. }) => Some(*frame_seq),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lineage_seqs, seqs);
+    }
+
+    #[test]
+    fn dash_engine_missing_segment_backs_off_and_skips_repeated_404() {
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let url = Url::parse("http://127.0.0.1:8000/live/manifest.mpd").unwrap();
+        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT2S" availabilityStartTime="2026-01-01T00:00:00Z" minimumUpdatePeriod="PT1S">
+  <Period id="0">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="10" initialization="init.mp4" media="seg_$Number$.m4s">
+        <SegmentTimeline>
+          <S t="0" d="1000" r="1"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        let init = engine.ingest_manifest_at(&url, mpd, 0).unwrap();
+        let DashAction::FetchInit { role, url: init_u } = init else {
+            panic!("expected FetchInit");
+        };
+        engine.note_init_fetched(role, &init_u, 64);
+
+        let DashAction::FetchSegment { number, .. } = engine.next_action() else {
+            panic!("expected FetchSegment 10");
+        };
+        assert_eq!(number, 10);
+
+        // First 404 backs off via WaitThenReload (not zero-delay FetchManifest!).
+        let backoff1 = engine.handle_missing_segment(DashTrackRole::Primary, 10);
+        assert!(
+            matches!(backoff1, DashAction::WaitThenReload { delay, .. } if delay >= Duration::from_millis(150))
+        );
+
+        // Reloading unchanged MPD retries segment 10 once; second 404 marks segment 10 skipped!
+        let retry10 = engine.ingest_manifest_at(&url, mpd, 0).unwrap();
+        assert!(matches!(
+            retry10,
+            DashAction::FetchSegment { number: 10, .. }
+        ));
+        let backoff2 = engine.handle_missing_segment(DashTrackRole::Primary, 10);
+        assert!(matches!(backoff2, DashAction::WaitThenReload { .. }));
+
+        // Next reload skips permanently missing segment 10 and moves on to segment 11!
+        let next = engine.ingest_manifest_at(&url, mpd, 0).unwrap();
+        assert!(matches!(next, DashAction::FetchSegment { number: 11, .. }));
     }
 }

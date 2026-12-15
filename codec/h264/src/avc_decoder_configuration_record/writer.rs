@@ -57,6 +57,12 @@ impl WireEncode for AvcDecoderConfigurationRecord {
             writer.try_with_u16_be_len(|w| nalu.encode(w))?;
         }
         if let Some(sps_ext_related) = &self.sps_ext_related {
+            if ![100, 110, 122, 144, 244].contains(&self.avc_profile_indication) {
+                return Err(H264CodecError::SyntaxError(format!(
+                    "sps_ext_related is not permitted for avc_profile_indication {}",
+                    self.avc_profile_indication
+                )));
+            }
             sps_ext_related.encode(writer)?;
         }
         Ok(())

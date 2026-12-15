@@ -7,8 +7,8 @@ use std::{
 
 use bytes::Buf;
 use wire_codec::{
-    ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, WireDecode, WireEncode,
-    WireSchema,
+    BitSpan, ByteReader, ByteWriter, InspectReport, InspectTextReader, NodeStatus, StructSchema,
+    SyntaxDiagnostic, TextCursor, TextInspect, WireDecode, WireEncode, WireSchema,
 };
 
 use crate::{
@@ -48,6 +48,15 @@ impl Mpd {
         <Self as TextInspect>::parse_text(input)
     }
 
+    pub fn validate(&self) -> DashFormatResult<()> {
+        writer::validate_mpd(self)
+    }
+
+    pub fn try_to_xml(&self) -> DashFormatResult<String> {
+        self.validate()?;
+        Ok(writer::render_mpd(self))
+    }
+
     pub fn to_xml(&self) -> String {
         writer::render_mpd(self)
     }
@@ -67,6 +76,30 @@ impl TextInspect for Mpd {
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         parser::decode_mpd_cursor(cursor)
+    }
+
+    fn inspect_text(text: &str) -> InspectReport<Self, Self::Error> {
+        let mut cursor = InspectTextReader::new_root(Self::SCHEMA.root, text);
+        let parsed = Self::decode_text(&mut cursor);
+        let mut report = cursor.finish(parsed);
+        if let Err(ref err) = report.parsed
+            && report.tree.diagnostics.is_empty()
+            && let Some(root) = report.tree.nodes.first_mut()
+        {
+            root.status = NodeStatus::Invalid;
+            let root_id = root.id;
+            let span = if root.span.effective_bits > 0 {
+                root.span
+            } else {
+                BitSpan::from_byte_range(0, text.len())
+            };
+            report.tree.diagnostics.push(SyntaxDiagnostic {
+                node_id: root_id,
+                span,
+                message: err.to_string(),
+            });
+        }
+        report
     }
 }
 
@@ -89,6 +122,7 @@ impl WireEncode for Mpd {
     type Error = DashFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        self.validate()?;
         write!(writer, "{self}")?;
         Ok(())
     }

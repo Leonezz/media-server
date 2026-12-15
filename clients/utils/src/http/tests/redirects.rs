@@ -57,27 +57,50 @@ impl HttpClientBackend for ScriptedBackend {
     }
 
     async fn start_streaming_upload<T: WireTap>(
-        _endpoint: &HttpEndpoint,
-        _req_head: HttpRequest,
+        endpoint: &HttpEndpoint,
+        req_head: HttpRequest,
         _tls_cfg: &ClientTlsConfig,
         _connect_timeout: Duration,
         _tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Upload<T>> {
-        Err(ClientUtilsError::HttpProtocol(
-            "ScriptedBackend does not script streaming uploads".into(),
-        ))
+        let early = SCRIPT.with(|script| {
+            let mut script = script.borrow_mut();
+            script.connections.push(endpoint.clone());
+            let id = script.connections.len() - 1;
+            script.requests.push((id, req_head));
+            script.responses.pop_front()
+        });
+        Ok(ScriptedUpload {
+            early: early.and_then(|(head, _)| (head.status != 100).then_some(head)),
+        })
     }
 }
 
-struct ScriptedUpload;
+struct ScriptedUpload {
+    early: Option<HttpResponseHead>,
+}
 
 impl HttpStreamingUpload for ScriptedUpload {
+    fn early_response(&self) -> Option<&HttpResponseHead> {
+        self.early.as_ref()
+    }
+
+    async fn poll_continue_or_response(
+        &mut self,
+        _wait_timeout: Duration,
+    ) -> ClientUtilsResult<Option<HttpResponseHead>> {
+        Ok(self.early.clone())
+    }
+
     async fn write_chunk(&mut self, _chunk: Bytes) -> ClientUtilsResult<Option<HttpResponseHead>> {
-        Err(ClientUtilsError::HttpProtocol("unsupported".into()))
+        Ok(self.early.clone())
     }
 
     async fn finish(self) -> ClientUtilsResult<(HttpResponseHead, Bytes)> {
-        Err(ClientUtilsError::HttpProtocol("unsupported".into()))
+        match self.early {
+            Some(head) => Ok((head, Bytes::new())),
+            None => Ok(response(200, &[])),
+        }
     }
 }
 
@@ -416,4 +439,72 @@ async fn retry_reconnects_after_close_or_failed_drain() {
         .unwrap();
         assert_eq!(script.connections.len(), 2);
     }
+}
+
+#[tokio::test]
+async fn streaming_upload_follows_307_308_and_digest_and_rejects_cross_origin() {
+    let url = Url::parse("https://origin.example/cmaf/start").unwrap();
+    let script = RefCell::new(Script {
+        responses: VecDeque::from([
+            response(308, &[("Location", "/cmaf/v1/live/s")]),
+            response(
+                401,
+                &[(
+                    "WWW-Authenticate",
+                    r#"Digest realm="r", nonce="n1", algorithm=SHA-256, qop="auth""#,
+                )],
+            ),
+            response(100, &[]),
+        ]),
+        ..Default::default()
+    });
+    SCRIPT
+        .scope(script, async {
+            let client = HttpClient::<ScriptedBackend>::new(credentials(), &url).unwrap();
+            let (final_url, upload) = client
+                .start_streaming_upload_with_tap(
+                    &url,
+                    HttpMethod::Post,
+                    Vec::new(),
+                    Arc::new(Mutex::new(NoopTap)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(final_url.as_str(), "https://origin.example/cmaf/v1/live/s");
+            assert!(upload.early_response().is_none());
+            let script = SCRIPT.with(RefCell::take);
+            assert_eq!(script.requests.len(), 3);
+            assert_eq!(script.requests[0].1.target, "/cmaf/start");
+            assert_eq!(
+                header(&script.requests[0].1, "Expect"),
+                Some("100-continue")
+            );
+            assert_eq!(script.requests[1].1.target, "/cmaf/v1/live/s");
+            assert!(
+                header(&script.requests[2].1, "Authorization")
+                    .unwrap()
+                    .contains("uri=\"/cmaf/v1/live/s\"")
+            );
+        })
+        .await;
+
+    // Cross-origin 307 redirect during upload negotiation must be rejected before dialing.
+    let bad_script = RefCell::new(Script {
+        responses: VecDeque::from([response(307, &[("Location", "https://evil.example/cmaf")])]),
+        ..Default::default()
+    });
+    SCRIPT
+        .scope(bad_script, async {
+            let client = HttpClient::<ScriptedBackend>::new(credentials(), &url).unwrap();
+            let err = client
+                .start_streaming_upload_with_tap(
+                    &url,
+                    HttpMethod::Post,
+                    Vec::new(),
+                    Arc::new(Mutex::new(NoopTap)),
+                )
+                .await;
+            assert!(matches!(err, Err(ClientUtilsError::InvalidUrl(_))));
+        })
+        .await;
 }

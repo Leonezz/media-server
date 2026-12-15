@@ -1,8 +1,9 @@
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
+use uuid::Uuid;
+
 use observability::{NodeGuard, ObservabilityHub};
 use stream_center::events::SubscriptionId;
-use uuid::Uuid;
 
 use super::models::CmafPackagerNode;
 
@@ -31,6 +32,9 @@ impl CmafPackagerObs {
         stream_key: String,
         layer: Option<String>,
     ) -> Self {
+        if !hub.is_active() {
+            return Self::noop();
+        }
         let session_id = Uuid::now_v7().to_string();
         let mut labels = BTreeMap::new();
         labels.insert("stream".to_owned(), stream_key.clone());
@@ -54,7 +58,7 @@ impl CmafPackagerObs {
 
     #[inline]
     pub fn on_hls_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
-        if !hub.events().enabled() {
+        if !hub.is_active() {
             return;
         }
         observability::counter!(
@@ -66,7 +70,7 @@ impl CmafPackagerObs {
 
     #[inline]
     pub fn on_dash_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
-        if !hub.events().enabled() {
+        if !hub.is_active() {
             return;
         }
         observability::counter!(
@@ -78,7 +82,7 @@ impl CmafPackagerObs {
 
     #[inline]
     pub fn record_egress_bytes(hub: &ObservabilityHub, protocol: &'static str, bytes: u64) {
-        if bytes == 0 || !hub.events().enabled() {
+        if bytes == 0 || !hub.is_active() {
             return;
         }
         observability::counter!(
@@ -106,7 +110,7 @@ impl CmafPackagerObs {
         obs.subscribe_info
             .set((subscribe_id.to_string(), has_video, has_audio));
         obs.activate(
-            self.protocol,
+            "cmaf_packager",
             "play",
             "cmaf_packager.disconnected",
             Some(stream_key),

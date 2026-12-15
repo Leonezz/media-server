@@ -6,6 +6,7 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::{HeaderMap, HeaderName, Method, StatusCode, header, request::Parts},
 };
+
 use server_utils::{
     auth::{
         AuthCredential, AuthProtocol, AuthorizedRequest, Intent, PlayIntent, PublishIntent,
@@ -16,7 +17,7 @@ use server_utils::{
         parse_playback,
     },
 };
-use stream_types::{LayerId, LayerSelection, PlaybackOptions, StreamIdentifier};
+use stream_types::{LayerId, LayerSelection, PlaybackOptions, StreamIdentifier, TrackSelection};
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
@@ -40,6 +41,7 @@ pub(crate) struct Hls {
     pub request: AuthorizedRequest<PlayIntent>,
     pub query: HlsQuery,
     pub asset: HlsAsset,
+    pub has_path_layer: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +54,40 @@ pub(crate) enum DashAsset {
 pub(crate) struct Dash {
     pub request: AuthorizedRequest<PlayIntent>,
     pub asset: DashAsset,
+    pub has_path_layer: bool,
+}
+
+pub(crate) fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+pub(crate) fn format_playback_query_suffix(
+    tracks: TrackSelection,
+    query_layer: Option<&str>,
+) -> String {
+    let mut params = Vec::with_capacity(2);
+    match tracks {
+        TrackSelection::Auto => {}
+        TrackSelection::AudioOnly => params.push("tracks=audio".to_owned()),
+        TrackSelection::VideoOnly => params.push("tracks=video".to_owned()),
+    }
+    if let Some(layer) = query_layer {
+        params.push(format!("layer={}", encode_path_segment(layer)));
+    }
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", params.join("&"))
+    }
 }
 
 pub(crate) struct Whip(pub AuthorizedRequest<PublishIntent>);
@@ -257,7 +293,8 @@ impl FromRequestParts<HttpServerContext> for Hls {
         ctx: &HttpServerContext,
     ) -> HttpServerResult<Self> {
         let (stream, path_layer, file) = parse_layered_asset_path(parts.uri.path(), "/hls/v1/")?;
-        let asset = parse_hls_asset(&file, path_layer.is_some())?;
+        let has_path_layer = path_layer.is_some();
+        let asset = parse_hls_asset(&file, has_path_layer)?;
 
         let (options, query) = parse_hls(parts.uri.query())?;
         if asset != HlsAsset::MediaPlaylist && query.has_ll_params() {
@@ -276,6 +313,7 @@ impl FromRequestParts<HttpServerContext> for Hls {
             request,
             query,
             asset,
+            has_path_layer,
         })
     }
 }
@@ -287,7 +325,8 @@ impl FromRequestParts<HttpServerContext> for Dash {
         ctx: &HttpServerContext,
     ) -> HttpServerResult<Self> {
         let (stream, path_layer, file) = parse_layered_asset_path(parts.uri.path(), "/dash/v1/")?;
-        let asset = parse_dash_asset(&file, path_layer.is_some())?;
+        let has_path_layer = path_layer.is_some();
+        let asset = parse_dash_asset(&file, has_path_layer)?;
         let options = apply_path_layer(parse_dash(parts.uri.query())?, path_layer)?;
 
         let request = admit(
@@ -297,7 +336,11 @@ impl FromRequestParts<HttpServerContext> for Dash {
             PlayIntent { stream, options },
         )
         .await?;
-        Ok(Self { request, asset })
+        Ok(Self {
+            request,
+            asset,
+            has_path_layer,
+        })
     }
 }
 

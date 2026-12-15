@@ -148,6 +148,33 @@ pub(crate) fn format_decimal(val: f64) -> String {
     }
 }
 
+pub(crate) const fn is_valid_xml_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Option<f64> {
+    if num_str.is_empty() {
+        return None;
+    }
+    if let Some((int_part, frac_part)) = num_str.split_once('.') {
+        if !allow_fraction
+            || int_part.is_empty()
+            || frac_part.is_empty()
+            || !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+    } else if !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = num_str.parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
+}
+
 fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
     let s = raw.trim();
     let Some(rest) = s.strip_prefix('P') else {
@@ -172,26 +199,23 @@ fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
 
     if !date_part.is_empty() {
         let mut num_start = 0usize;
+        let mut last_rank = 0u8;
         for (i, ch) in date_part.char_indices() {
             if ch.is_ascii_digit() || ch == '.' {
                 continue;
             }
-            if i == num_start {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
-            }
-            let val: f64 = date_part[num_start..i]
-                .parse()
-                .map_err(|_| DashFormatError::InvalidDuration(raw.to_owned()))?;
-            if !val.is_finite() || val < 0.0 {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
-            }
-            let factor = match ch {
-                'Y' => 365.0 * 86_400.0,
-                'M' => 30.0 * 86_400.0,
-                'W' => 7.0 * 86_400.0,
-                'D' => 86_400.0,
+            let (rank, factor) = match ch {
+                'Y' => (1u8, 365.0 * 86_400.0),
+                'M' => (2u8, 30.0 * 86_400.0),
+                'D' => (3u8, 86_400.0),
                 _ => return Err(DashFormatError::InvalidDuration(raw.to_owned())),
             };
+            if rank <= last_rank {
+                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+            }
+            let val = parse_unsigned_digits_f64(&date_part[num_start..i], false)
+                .ok_or_else(|| DashFormatError::InvalidDuration(raw.to_owned()))?;
+            last_rank = rank;
             total_secs += val * factor;
             saw_component = true;
             num_start = i + ch.len_utf8();
@@ -203,25 +227,23 @@ fn parse_iso8601_duration(raw: &str) -> DashFormatResult<f64> {
 
     if let Some(t) = time_part {
         let mut num_start = 0usize;
+        let mut last_rank = 0u8;
         for (i, ch) in t.char_indices() {
             if ch.is_ascii_digit() || ch == '.' {
                 continue;
             }
-            if i == num_start {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
-            }
-            let val: f64 = t[num_start..i]
-                .parse()
-                .map_err(|_| DashFormatError::InvalidDuration(raw.to_owned()))?;
-            if !val.is_finite() || val < 0.0 {
-                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
-            }
-            let factor = match ch {
-                'H' => 3_600.0,
-                'M' => 60.0,
-                'S' => 1.0,
+            let (rank, factor, allow_frac) = match ch {
+                'H' => (1u8, 3_600.0, false),
+                'M' => (2u8, 60.0, false),
+                'S' => (3u8, 1.0, true),
                 _ => return Err(DashFormatError::InvalidDuration(raw.to_owned())),
             };
+            if rank <= last_rank {
+                return Err(DashFormatError::InvalidDuration(raw.to_owned()));
+            }
+            let val = parse_unsigned_digits_f64(&t[num_start..i], allow_frac)
+                .ok_or_else(|| DashFormatError::InvalidDuration(raw.to_owned()))?;
+            last_rank = rank;
             total_secs += val * factor;
             saw_component = true;
             num_start = i + ch.len_utf8();
@@ -276,7 +298,7 @@ pub struct SegmentTimelineEntry {
     pub r: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, WireSchema)]
+#[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(name = "dash_segment_template")]
 #[wire_transient(unknown_attribute)]
 #[wire_transient(unknown_element)]
@@ -294,32 +316,54 @@ pub struct SegmentTemplate {
     pub timeline: Vec<SegmentTimelineEntry>,
 }
 
+impl Default for SegmentTemplate {
+    fn default() -> Self {
+        Self {
+            timescale: 1,
+            duration: None,
+            start_number: 1,
+            initialization: None,
+            media: None,
+            presentation_time_offset: None,
+            availability_time_offset: None,
+            availability_time_complete: None,
+            timeline: Vec::new(),
+        }
+    }
+}
+
 impl SegmentTemplate {
-    pub fn resolve_initialization(&self, rep_id: &str) -> DashFormatResult<Option<String>> {
+    pub fn resolve_initialization(
+        &self,
+        rep_id: &str,
+        bandwidth: Option<u64>,
+    ) -> DashFormatResult<Option<String>> {
         self.initialization
             .as_deref()
-            .map(|tpl| expand_segment_template(tpl, rep_id, Some(self.start_number), None))
+            .map(|tpl| expand_segment_template(tpl, rep_id, bandwidth, None, None))
             .transpose()
     }
 
     pub fn resolve_media(
         &self,
         rep_id: &str,
+        bandwidth: Option<u64>,
         number: u64,
         time: Option<u64>,
     ) -> DashFormatResult<Option<String>> {
         self.media
             .as_deref()
-            .map(|tpl| expand_segment_template(tpl, rep_id, Some(number), time))
+            .map(|tpl| expand_segment_template(tpl, rep_id, bandwidth, Some(number), time))
             .transpose()
     }
 }
 
 /// Expand ISO/IEC 23009-1 §5.3.9.4.4 `SegmentTemplate` URL identifiers
-/// (`$RepresentationID$`, `$Number$`, `$Number%0Nd$`, `$Time$`, `$Time%0Nd$`, `$$`).
+/// (`$RepresentationID$`, `$Bandwidth$`, `$Number$`, `$Time$`, `%0[width][diuxXo]`, `$$`).
 pub fn expand_segment_template(
     template: &str,
     rep_id: &str,
+    bandwidth: Option<u64>,
     number: Option<u64>,
     time: Option<u64>,
 ) -> DashFormatResult<String> {
@@ -345,7 +389,20 @@ pub fn expand_segment_template(
             out.push_str(rep_id);
             continue;
         }
-        if let Some(fmt_spec) = token.strip_prefix("Number") {
+        if let Some(fmt_spec) = token.strip_prefix("Bandwidth")
+            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
+        {
+            let bw = bandwidth.ok_or_else(|| {
+                DashFormatError::InvalidTemplate(format!(
+                    "`$Bandwidth$` requested without representation bandwidth in `{template}`"
+                ))
+            })?;
+            format_template_u64(&mut out, bw, fmt_spec, template)?;
+            continue;
+        }
+        if let Some(fmt_spec) = token.strip_prefix("Number")
+            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
+        {
             let num = number.ok_or_else(|| {
                 DashFormatError::InvalidTemplate(format!(
                     "`$Number$` requested without segment number in `{template}`"
@@ -354,7 +411,9 @@ pub fn expand_segment_template(
             format_template_u64(&mut out, num, fmt_spec, template)?;
             continue;
         }
-        if let Some(fmt_spec) = token.strip_prefix("Time") {
+        if let Some(fmt_spec) = token.strip_prefix("Time")
+            && (fmt_spec.is_empty() || fmt_spec.starts_with('%'))
+        {
             let t = time.ok_or_else(|| {
                 DashFormatError::InvalidTemplate(format!(
                     "`$Time$` requested without segment time in `{template}`"
@@ -371,6 +430,8 @@ pub fn expand_segment_template(
     Ok(out)
 }
 
+const MAX_TEMPLATE_FORMAT_WIDTH: usize = 64;
+
 fn format_template_u64(
     out: &mut String,
     val: u64,
@@ -382,28 +443,59 @@ fn format_template_u64(
         let _ = write!(out, "{val}");
         return Ok(());
     }
-    if let Some(width_str) = fmt_spec
-        .strip_prefix("%0")
-        .and_then(|s| s.strip_suffix('d'))
-        && !width_str.is_empty()
-        && let Ok(width) = width_str.parse::<usize>()
-    {
-        let _ = write!(out, "{val:0width$}");
-        return Ok(());
+    let Some(after_pct) = fmt_spec.strip_prefix('%') else {
+        return Err(DashFormatError::InvalidTemplate(format!(
+            "unsupported format specifier `{fmt_spec}` in `{template}`"
+        )));
+    };
+    if after_pct.is_empty() {
+        return Err(DashFormatError::InvalidTemplate(format!(
+            "incomplete format specifier `{fmt_spec}` in `{template}`"
+        )));
     }
-    if let Some(width_str) = fmt_spec.strip_prefix('%').and_then(|s| s.strip_suffix('d')) {
-        if width_str.is_empty() {
-            let _ = write!(out, "{val}");
-            return Ok(());
+    let conv = after_pct.as_bytes()[after_pct.len() - 1] as char;
+    if !matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X' | 'o') {
+        return Err(DashFormatError::InvalidTemplate(format!(
+            "unsupported format specifier `{fmt_spec}` in `{template}`"
+        )));
+    }
+    let width_part = &after_pct[..after_pct.len() - 1];
+    let width = if width_part.is_empty() {
+        0usize
+    } else {
+        if !width_part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DashFormatError::InvalidTemplate(format!(
+                "invalid format width `{fmt_spec}` in `{template}`"
+            )));
         }
-        if let Ok(width) = width_str.parse::<usize>() {
+        let parsed = width_part.parse::<usize>().map_err(|_| {
+            DashFormatError::InvalidTemplate(format!(
+                "format width overflow `{fmt_spec}` in `{template}`"
+            ))
+        })?;
+        if parsed > MAX_TEMPLATE_FORMAT_WIDTH {
+            return Err(DashFormatError::InvalidTemplate(format!(
+                "format width {parsed} exceeds max {MAX_TEMPLATE_FORMAT_WIDTH} in `{template}`"
+            )));
+        }
+        parsed
+    };
+    match conv {
+        'd' | 'i' | 'u' => {
             let _ = write!(out, "{val:0width$}");
-            return Ok(());
         }
+        'x' => {
+            let _ = write!(out, "{val:0width$x}");
+        }
+        'X' => {
+            let _ = write!(out, "{val:0width$X}");
+        }
+        'o' => {
+            let _ = write!(out, "{val:0width$o}");
+        }
+        _ => unreachable!(),
     }
-    Err(DashFormatError::InvalidTemplate(format!(
-        "unsupported format specifier `{fmt_spec}` in `{template}`"
-    )))
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]

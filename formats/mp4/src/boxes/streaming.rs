@@ -18,40 +18,81 @@ fn read_nul_utf8<C: ByteCursor>(
     box_type: FourCC,
     field_name: &'static str,
 ) -> Mp4FormatResult<String> {
-    let mut bytes = Vec::new();
-    while c.has_remaining() {
-        let b = c.u8(field)?;
-        if b == 0 {
-            let s = String::from_utf8_lossy(&bytes).into_owned();
-            c.annotate_field(field, || (SyntaxValue::Text(Cow::Owned(s.clone())), None));
-            return Ok(s);
-        }
-        bytes.push(b);
+    let rem = c.remaining();
+    if rem == 0 {
+        return Err(Mp4FormatError::InvalidField {
+            box_type,
+            field: field_name,
+            reason: "unterminated NUL string".to_owned(),
+        });
     }
-    Err(Mp4FormatError::InvalidField {
-        box_type,
-        field: field_name,
-        reason: "unterminated NUL string".to_owned(),
-    })
+    let mut stack_buf = [0u8; 256];
+    let n = c.peek_up_to(&mut stack_buf);
+    let nul_pos = if let Some(pos) = stack_buf[..n].iter().position(|&b| b == 0) {
+        Some(pos)
+    } else if rem > n {
+        let mut heap_buf = vec![0u8; rem];
+        let peeked = c.peek_up_to(&mut heap_buf);
+        heap_buf[..peeked].iter().position(|&b| b == 0)
+    } else {
+        None
+    };
+    let Some(nul_pos) = nul_pos else {
+        return Err(Mp4FormatError::InvalidField {
+            box_type,
+            field: field_name,
+            reason: "unterminated NUL string".to_owned(),
+        });
+    };
+    let raw = c.bytes(field, nul_pos + 1)?;
+    let s = std::str::from_utf8(&raw[..nul_pos])
+        .map_err(|e| Mp4FormatError::InvalidField {
+            box_type,
+            field: field_name,
+            reason: format!("invalid UTF-8 NUL string: {e}"),
+        })?
+        .to_owned();
+    c.annotate_field(field, || (SyntaxValue::Text(Cow::Owned(s.clone())), None));
+    Ok(s)
 }
 
 fn read_be_uint<C: ByteCursor>(
     c: &mut C,
     field: wire_codec::FieldSpec,
-    idx: u32,
     byte_len: usize,
 ) -> Mp4FormatResult<u32> {
-    let mut val = 0u32;
-    for _ in 0..byte_len {
-        let b = c.u8_indexed(field, idx)?;
-        val = (val << 8) | u32::from(b);
-    }
-    Ok(val)
+    Ok(match byte_len {
+        1 => u32::from(c.u8(field)?),
+        2 => u32::from(c.u16_be(field)?),
+        3 => c.u24_be(field)?,
+        4 => c.u32_be(field)?,
+        _ => {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::TFRA,
+                field: "length_size",
+                reason: format!("invalid integer byte length {byte_len}"),
+            });
+        }
+    })
 }
 
-fn write_be_uint(writer: &mut ByteWriter<'_>, val: u32, byte_len: usize) {
+fn write_be_uint(
+    writer: &mut ByteWriter<'_>,
+    val: u32,
+    byte_len: usize,
+    field_name: &'static str,
+) -> Mp4FormatResult<()> {
+    let max_val = (1u64 << (byte_len * 8)) - 1;
+    if u64::from(val) > max_val {
+        return Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::TFRA,
+            field: field_name,
+            reason: format!("value {val} exceeds {byte_len}-byte integer max {max_val}"),
+        });
+    }
     let bytes = val.to_be_bytes();
     writer.write_slice(&bytes[4 - byte_len..4]);
+    Ok(())
 }
 
 /// Entry inside `SegmentIndexBox` (`sidx`).
@@ -515,27 +556,60 @@ impl WireEncode for EventMessageBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
-        let version =
-            u8::from(self.full_header.version >= 1 || self.presentation_time > u64::from(u32::MAX));
-        FullBoxHeader::new(version, self.full_header.flags).encode(writer)?;
-        if version == 0 {
-            writer.write_slice(self.scheme_id_uri.as_bytes());
-            writer.write_u8(0);
-            writer.write_slice(self.value.as_bytes());
-            writer.write_u8(0);
-            writer.write_u32_be(self.timescale);
-            writer.write_u32_be(self.presentation_time as u32);
-            writer.write_u32_be(self.event_duration);
-            writer.write_u32_be(self.id);
-        } else {
-            writer.write_u32_be(self.timescale);
-            writer.write_u64_be(self.presentation_time);
-            writer.write_u32_be(self.event_duration);
-            writer.write_u32_be(self.id);
-            writer.write_slice(self.scheme_id_uri.as_bytes());
-            writer.write_u8(0);
-            writer.write_slice(self.value.as_bytes());
-            writer.write_u8(0);
+        if self.scheme_id_uri.contains('\0') {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::EMSG,
+                field: "scheme_id_uri",
+                reason: "scheme_id_uri must not contain embedded NUL".to_owned(),
+            });
+        }
+        if self.value.contains('\0') {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::EMSG,
+                field: "value",
+                reason: "value must not contain embedded NUL".to_owned(),
+            });
+        }
+        let version = self.full_header.version;
+        match version {
+            0 => {
+                let delta = u32::try_from(self.presentation_time).map_err(|_| {
+                    Mp4FormatError::InvalidField {
+                        box_type: FourCC::EMSG,
+                        field: "presentation_time",
+                        reason: format!(
+                            "emsg v0 presentation_time_delta {} exceeds u32::MAX",
+                            self.presentation_time
+                        ),
+                    }
+                })?;
+                FullBoxHeader::new(0, self.full_header.flags).encode(writer)?;
+                writer.write_slice(self.scheme_id_uri.as_bytes());
+                writer.write_u8(0);
+                writer.write_slice(self.value.as_bytes());
+                writer.write_u8(0);
+                writer.write_u32_be(self.timescale);
+                writer.write_u32_be(delta);
+                writer.write_u32_be(self.event_duration);
+                writer.write_u32_be(self.id);
+            }
+            1 => {
+                FullBoxHeader::new(1, self.full_header.flags).encode(writer)?;
+                writer.write_u32_be(self.timescale);
+                writer.write_u64_be(self.presentation_time);
+                writer.write_u32_be(self.event_duration);
+                writer.write_u32_be(self.id);
+                writer.write_slice(self.scheme_id_uri.as_bytes());
+                writer.write_u8(0);
+                writer.write_slice(self.value.as_bytes());
+                writer.write_u8(0);
+            }
+            v => {
+                return Err(Mp4FormatError::UnsupportedVersion {
+                    box_type: FourCC::EMSG,
+                    version: v,
+                });
+            }
         }
         writer.write_slice(&self.message_data);
         Ok(())
@@ -580,9 +654,9 @@ impl WireInspectWith<TfraDecodeCtx> for TrackFragmentRandomAccessEntry {
                 });
             }
         };
-        let traf_number = read_be_uint(c, f.traf_number, 0, ctx.traf_bytes)?;
-        let trun_number = read_be_uint(c, f.trun_number, 0, ctx.trun_bytes)?;
-        let sample_number = read_be_uint(c, f.sample_number, 0, ctx.sample_bytes)?;
+        let traf_number = read_be_uint(c, f.traf_number, ctx.traf_bytes)?;
+        let trun_number = read_be_uint(c, f.trun_number, ctx.trun_bytes)?;
+        let sample_number = read_be_uint(c, f.sample_number, ctx.sample_bytes)?;
         Ok(Self {
             time,
             moof_offset,
@@ -596,7 +670,8 @@ impl WireInspectWith<TfraDecodeCtx> for TrackFragmentRandomAccessEntry {
 /// ISO/IEC 14496-12 §8.8.10 `TrackFragmentRandomAccessBox` (`tfra` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "tfra")]
-#[wire_transient(length_sizes)]
+#[wire_scope(length_sizes)]
+#[wire_transient(reserved)]
 #[wire_transient(number_of_entry)]
 pub struct TrackFragmentRandomAccessBox {
     pub full_header: FullBoxHeader,
@@ -621,10 +696,14 @@ impl WireInspect for TrackFragmentRandomAccessBox {
             });
         }
         let track_id = c.u32_be(f.track_id)?;
-        let sizes = c.u32_be(f.length_sizes)?;
-        let length_size_of_traf_num = ((sizes >> 4) & 0x03) as u8;
-        let length_size_of_trun_num = ((sizes >> 2) & 0x03) as u8;
-        let length_size_of_sample_num = (sizes & 0x03) as u8;
+        let (length_size_of_traf_num, length_size_of_trun_num, length_size_of_sample_num) =
+            c.msb_fields::<4, _, _, Mp4FormatError, _>(f.length_sizes, |b| {
+                let _ = b.u32_bits(f.reserved, 26)?;
+                let traf = b.u8_bits(f.length_size_of_traf_num, 2)?;
+                let trun = b.u8_bits(f.length_size_of_trun_num, 2)?;
+                let sample = b.u8_bits(f.length_size_of_sample_num, 2)?;
+                Ok((traf, trun, sample))
+            })?;
         let count = c.u32_be(f.number_of_entry)? as usize;
 
         let ctx = TfraDecodeCtx {
@@ -677,6 +756,12 @@ impl WireEncode for TrackFragmentRandomAccessBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version > 1 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::TFRA,
+                version: self.full_header.version,
+            });
+        }
         if self.length_size_of_traf_num > 3
             || self.length_size_of_trun_num > 3
             || self.length_size_of_sample_num > 3
@@ -713,9 +798,9 @@ impl WireEncode for TrackFragmentRandomAccessBox {
                 writer.write_u64_be(e.time);
                 writer.write_u64_be(e.moof_offset);
             }
-            write_be_uint(writer, e.traf_number, traf_len);
-            write_be_uint(writer, e.trun_number, trun_len);
-            write_be_uint(writer, e.sample_number, sample_len);
+            write_be_uint(writer, e.traf_number, traf_len, "traf_number")?;
+            write_be_uint(writer, e.trun_number, trun_len, "trun_number")?;
+            write_be_uint(writer, e.sample_number, sample_len, "sample_number")?;
         }
         Ok(())
     }
@@ -760,6 +845,12 @@ impl WireEncode for MovieFragmentRandomAccessOffsetBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version != 0 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::MFRO,
+                version: self.full_header.version,
+            });
+        }
         self.full_header.encode(writer)?;
         writer.write_u32_be(self.size);
         Ok(())
@@ -820,11 +911,30 @@ impl WireEncode for MovieFragmentRandomAccessBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let mut encoded_tfras = Vec::with_capacity(self.tfras.len());
+        let mut tfras_len = 0usize;
         for tfra in &self.tfras {
-            writer.write_slice(&encode_box(FourCC::TFRA, tfra)?);
+            let encoded = encode_box(FourCC::TFRA, tfra)?;
+            tfras_len = tfras_len
+                .checked_add(encoded.len())
+                .ok_or(Mp4FormatError::SizeOverflow("mfra tfras size"))?;
+            encoded_tfras.push(encoded);
+        }
+        for encoded in &encoded_tfras {
+            writer.write_slice(encoded);
         }
         if let Some(mfro) = &self.mfro {
-            writer.write_slice(&encode_box(FourCC::MFRO, mfro)?);
+            // Enclosing `mfra` box size = 8-byte `mfra` header + all `tfra` boxes + 16-byte `mfro` box.
+            let total_mfra_bytes = 8usize
+                .checked_add(tfras_len)
+                .and_then(|v| v.checked_add(16))
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or(Mp4FormatError::SizeOverflow("mfra total size"))?;
+            let resolved_mfro = MovieFragmentRandomAccessOffsetBox {
+                full_header: mfro.full_header,
+                size: total_mfra_bytes,
+            };
+            writer.write_slice(&encode_box(FourCC::MFRO, &resolved_mfro)?);
         }
         Ok(())
     }
@@ -886,7 +996,19 @@ impl WireInspect for LevelAssignment {
         let (padding_flag, assignment_type) =
             c.msb_fields::<1, _, _, Mp4FormatError, _>(f.flags_byte, |b| {
                 let padding_flag = b.bit(f.padding_flag)?;
-                let assignment_type = b.u8_bits(f.assignment_type, 7)?;
+                let assignment_type = b.try_map_bits(f.assignment_type, 7, |v| {
+                    let v = v as u8;
+                    if v > 4 {
+                        return Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::LEVA,
+                            field: "assignment_type",
+                            reason: format!(
+                                "unsupported leva assignment_type {v} (expected 0..=4)"
+                            ),
+                        });
+                    }
+                    Ok(v)
+                })?;
                 Ok((padding_flag, assignment_type))
             })?;
         let kind = match assignment_type {
@@ -902,7 +1024,13 @@ impl WireInspect for LevelAssignment {
             4 => LevelAssignmentKind::SubTrack {
                 sub_track_id: c.u32_be(f.sub_track_id)?,
             },
-            other => LevelAssignmentKind::Other(other),
+            other => {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::LEVA,
+                    field: "assignment_type",
+                    reason: format!("unsupported leva assignment_type {other}"),
+                });
+            }
         };
         Ok(Self {
             track_id,
@@ -959,6 +1087,22 @@ impl WireEncode for LevelAssignmentBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version != 0 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::LEVA,
+                version: self.full_header.version,
+            });
+        }
+        for level in &self.levels {
+            let at = level.kind.assignment_type();
+            if matches!(level.kind, LevelAssignmentKind::Other(_)) || at > 4 {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::LEVA,
+                    field: "assignment_type",
+                    reason: format!("unsupported leva assignment_type {at} (expected 0..=4)"),
+                });
+            }
+        }
         let count = u8::try_from(self.levels.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("leva level count"))?;
         self.full_header.encode(writer)?;
@@ -981,9 +1125,14 @@ impl WireEncode for LevelAssignmentBox {
                 LevelAssignmentKind::SubTrack { sub_track_id } => {
                     writer.write_u32_be(sub_track_id);
                 }
-                LevelAssignmentKind::TrackFraction
-                | LevelAssignmentKind::IndependentTrack
-                | LevelAssignmentKind::Other(_) => {}
+                LevelAssignmentKind::TrackFraction | LevelAssignmentKind::IndependentTrack => {}
+                LevelAssignmentKind::Other(other) => {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::LEVA,
+                        field: "assignment_type",
+                        reason: format!("unsupported leva assignment_type {other}"),
+                    });
+                }
             }
         }
         Ok(())

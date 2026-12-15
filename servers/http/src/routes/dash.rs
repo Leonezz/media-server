@@ -9,6 +9,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, SecondsFormat};
+use futures::StreamExt;
+
 use dash_formats::{
     mpd::Mpd,
     types::{
@@ -16,7 +18,6 @@ use dash_formats::{
         SegmentTemplate, ServiceDescription, UtcTiming,
     },
 };
-use futures::StreamExt;
 use server_utils::auth::AuthError;
 use stream_center::{errors::StreamCenterError, stream_source::PlayProtocol};
 use stream_types::{LayerId, LayerSelection, PlaybackOptions};
@@ -29,15 +30,29 @@ use crate::{
     },
 };
 
-use super::media::{Dash, DashAsset};
+use super::media::{Dash, DashAsset, encode_path_segment, format_playback_query_suffix};
 
 const MIME_MPD: &str = "application/dash+xml";
 const MIME_MP4: &str = "video/mp4";
+
+fn record_simulcast_err(slot: &mut Option<CmafPackagerError>, err: CmafPackagerError) {
+    let is_not_found = matches!(
+        err,
+        CmafPackagerError::NotFound
+            | CmafPackagerError::StreamCenterError(
+                StreamCenterError::StreamNotFound(_) | StreamCenterError::InvalidLayer(_)
+            )
+    );
+    if slot.is_none() || !is_not_found {
+        *slot = Some(err);
+    }
+}
 
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     dash: Dash,
 ) -> HttpServerResult<Response> {
+    let _ = dash.has_path_layer;
     let request = dash.request;
     let meta = request.meta().clone();
     let grant = request.grant().clone();
@@ -55,13 +70,30 @@ pub(crate) async fn serve(
                 Err(err) => return Err(CmafPackagerError::from(err).into()),
             };
 
+            let simulcast_rids: Vec<String> =
+                if intent.options.preferred_layer().is_none() && intent.options.tracks().video() {
+                    if let Some(ref d) = desc {
+                        d.track_ids.simulcast_rids.clone()
+                    } else {
+                        let cached = ctx
+                            .cmaf_packager
+                            .active_layers_for_stream(&intent.stream, intent.options.tracks());
+                        if !cached.is_empty() && cached.iter().all(Option::is_some) {
+                            cached.into_iter().flatten().collect()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+
             let mut snapshots = Vec::new();
             let mut any_auth_denied = false;
-            if let Some(ref d) = desc
-                && !d.track_ids.simulcast_rids.is_empty()
-                && intent.options.preferred_layer().is_none()
-            {
-                for rid in &d.track_ids.simulcast_rids {
+            let mut last_permitted_err: Option<CmafPackagerError> = None;
+
+            if !simulcast_rids.is_empty() {
+                for rid in &simulcast_rids {
                     let Ok(layer_id) = LayerId::new(rid.clone()) else {
                         continue;
                     };
@@ -81,7 +113,7 @@ pub(crate) async fn serve(
                     ) else {
                         continue;
                     };
-                    if let Ok(handle) = ctx
+                    let handle = match ctx
                         .cmaf_packager
                         .get_or_start(
                             PlayProtocol::DASH,
@@ -93,10 +125,31 @@ pub(crate) async fn serve(
                             &ctx.observability,
                         )
                         .await
-                        && handle.wait_ready(&sub_grant).await.is_ok()
-                        && let Some(snap) = handle.dash_snapshot()
                     {
-                        snapshots.push((rid.clone(), Some(format!("layers/{rid}/")), snap));
+                        Ok(h) => h,
+                        Err(err) => {
+                            record_simulcast_err(&mut last_permitted_err, err);
+                            continue;
+                        }
+                    };
+                    match handle.wait_ready(&sub_grant).await {
+                        Ok(()) => {
+                            if let Some(snap) = handle.dash_snapshot() {
+                                snapshots.push((
+                                    rid.clone(),
+                                    Some(format!("layers/{}/", encode_path_segment(rid))),
+                                    snap,
+                                ));
+                            } else {
+                                record_simulcast_err(
+                                    &mut last_permitted_err,
+                                    CmafPackagerError::NotFound,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            record_simulcast_err(&mut last_permitted_err, err);
+                        }
                     }
                 }
             } else {
@@ -122,24 +175,28 @@ pub(crate) async fn serve(
                 let base_url = intent
                     .options
                     .preferred_layer()
-                    .map(|layer| format!("layers/{layer}/"));
+                    .map(|layer| format!("layers/{}/", encode_path_segment(layer)));
                 snapshots.push((rep_id, base_url, snap));
             }
 
             if snapshots.is_empty() {
+                if let Some(err) = last_permitted_err {
+                    return Err(err.into());
+                }
                 if any_auth_denied {
                     return Err(StatusCode::FORBIDDEN.into());
                 }
                 return Err(StatusCode::NOT_FOUND.into());
             }
 
-            let mpd = build_mpd(snapshots);
+            let query_suffix = format_playback_query_suffix(intent.options.tracks(), None);
+            let mpd = build_mpd(snapshots, &query_suffix);
             let body = mpd.to_xml();
             CmafPackagerObs::record_egress_bytes(&ctx.observability, "dash", body.len() as u64);
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MPD),
-                    (header::CACHE_CONTROL, "no-cache"),
+                    (header::CACHE_CONTROL, "private, no-cache, no-store"),
                 ],
                 body,
             )
@@ -167,7 +224,7 @@ pub(crate) async fn serve(
             Ok((
                 [
                     (header::CONTENT_TYPE, MIME_MP4),
-                    (header::CACHE_CONTROL, "public, max-age=3600"),
+                    (header::CACHE_CONTROL, "private, no-store"),
                 ],
                 init.bytes,
             )
@@ -196,7 +253,7 @@ pub(crate) async fn serve(
                     Ok((
                         [
                             (header::CONTENT_TYPE, MIME_MP4),
-                            (header::CACHE_CONTROL, "public, max-age=60"),
+                            (header::CACHE_CONTROL, "private, no-store"),
                         ],
                         bytes,
                     )
@@ -213,7 +270,7 @@ pub(crate) async fn serve(
                     Ok((
                         [
                             (header::CONTENT_TYPE, MIME_MP4),
-                            (header::CACHE_CONTROL, "no-cache"),
+                            (header::CACHE_CONTROL, "private, no-store"),
                         ],
                         body,
                     )
@@ -230,9 +287,11 @@ fn build_mpd(
         Option<String>,
         crate::sessions::cmaf_packager::window::DashWindowSnapshot,
     )>,
+    query_suffix: &str,
 ) -> Mpd {
     let all_ended = entries.iter().all(|(_, _, s)| s.ended);
     let any_video = entries.iter().any(|(_, _, s)| s.init.has_video);
+    let any_audio = entries.iter().any(|(_, _, s)| s.init.has_audio);
     let ast_ms = entries
         .iter()
         .map(|(_, _, s)| s.availability_start_unix_ms)
@@ -254,14 +313,9 @@ fn build_mpd(
         .iter()
         .map(|(_, _, s)| s.window_duration_ms)
         .max()
-        .unwrap_or(target_seg_ms);
-    let total_duration_ms = entries
-        .iter()
-        .map(|(_, _, s)| s.total_duration_ms)
-        .max()
-        .unwrap_or(target_seg_ms);
+        .unwrap_or(1);
 
-    let representations = entries
+    let representations: Vec<Representation> = entries
         .into_iter()
         .map(|(id, base_url, snap)| {
             let live = !snap.ended;
@@ -272,6 +326,11 @@ fn build_mpd(
                 "video/mp4"
             } else {
                 "audio/mp4"
+            };
+            let pto = if all_ended {
+                snap.timeline.first().and_then(|e| e.t).filter(|&t| t > 0)
+            } else {
+                None
             };
             Representation {
                 id,
@@ -287,9 +346,9 @@ fn build_mpd(
                     timescale: 1000,
                     duration: None,
                     start_number: snap.start_number,
-                    initialization: Some("init.mp4".to_owned()),
-                    media: Some("seg_$Number$.m4s".to_owned()),
-                    presentation_time_offset: None,
+                    initialization: Some(format!("init.mp4{query_suffix}")),
+                    media: Some(format!("seg_$Number$.m4s{query_suffix}")),
+                    presentation_time_offset: pto,
                     availability_time_offset: ato,
                     availability_time_complete: live.then_some(false),
                     timeline: snap.timeline,
@@ -298,16 +357,24 @@ fn build_mpd(
         })
         .collect();
 
+    let segment_alignment = Some(representations.len() <= 1);
+    let content_type = match (any_video, any_audio) {
+        (true, true) => ContentType::Muxed,
+        (true, false) => ContentType::Video,
+        (false, _) => ContentType::Audio,
+    };
+    let profiles = if any_video && any_audio {
+        "urn:mpeg:dash:profile:isoff-live:2011".to_owned()
+    } else {
+        "urn:mpeg:dash:profile:isoff-live:2011,urn:mpeg:dash:profile:cmaf:2019".to_owned()
+    };
+
     let adaptation_set = AdaptationSet {
         id: Some(0),
-        content_type: Some(if any_video {
-            ContentType::Video
-        } else {
-            ContentType::Audio
-        }),
+        content_type: Some(content_type),
         mime_type: Some(if any_video { "video/mp4" } else { "audio/mp4" }.to_owned()),
         codecs: None,
-        segment_alignment: Some(true),
+        segment_alignment,
         start_with_sap: Some(1),
         lang: None,
         base_url: None,
@@ -321,11 +388,10 @@ fn build_mpd(
         } else {
             MpdType::Dynamic
         },
-        profiles: "urn:mpeg:dash:profile:isoff-live:2011,urn:mpeg:dash:profile:cmaf:2019"
-            .to_owned(),
+        profiles,
         min_buffer_time: IsoDuration::from_millis(part_target_ms.max(250)),
         media_presentation_duration: all_ended
-            .then(|| IsoDuration::from_millis(total_duration_ms.max(target_seg_ms))),
+            .then(|| IsoDuration::from_millis(window_duration_ms.max(1))),
         availability_start_time: (!all_ended).then(|| format_iso_utc(ast_ms)),
         publish_time: (!all_ended).then(|| format_iso_utc(now_ms)),
         minimum_update_period: (!all_ended)

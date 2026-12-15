@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "yam_client",
     version,
-    about = "Unified multi-protocol media testing CLI for YAMS (RTMP, RTSP, HTTP-FLV, WebRTC WHIP/WHEP, MoQ, TURN)"
+    about = "Unified multi-protocol media testing CLI for YAMS (RTMP, RTSP, HTTP-FLV, HTTP-fMP4, CMAF, HLS, DASH, WebRTC WHIP/WHEP, MoQ, TURN)"
 )]
 pub struct ClientCli {
     #[command(flatten)]
@@ -65,6 +65,10 @@ pub struct GlobalOpts {
     /// Idle / read timeout (e.g. `15s`)
     #[arg(long, global = true, value_parser = parse_duration, default_value = "15s")]
     pub idle_timeout: Duration,
+
+    /// Disable Low-Latency HLS (LL-HLS parts/blocking reload) and LL-DASH CTE mode, pulling standard full segments
+    #[arg(long, global = true)]
+    pub no_low_latency: bool,
 }
 
 impl Default for GlobalOpts {
@@ -82,6 +86,7 @@ impl Default for GlobalOpts {
             insecure: false,
             connect_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(15),
+            no_low_latency: false,
         }
     }
 }
@@ -94,11 +99,11 @@ pub enum OutputFormat {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Push a synthetic or FLV media source to RTMP, RTSP, WHIP, or MoQ
+    /// Push a synthetic, FLV, or MP4/fMP4 media source to RTMP, RTSP, CMAF, WHIP, or MoQ
     Push(PushArgs),
-    /// Pull media from HTTP-FLV, RTMP, RTSP, WHEP, or MoQ with assertions and optional FLV capture
+    /// Pull media from HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
     Pull(PullArgs),
-    /// Connect any input source (synthetic, FLV/stdin, or live pull URL) to one or more output sinks
+    /// Connect any input source (synthetic, FLV/MP4/stdin, or live pull URL) to one or more output sinks
     Pipe(PipeArgs),
     /// Run a cross-protocol ingest x egress verification matrix against a YAMS server
     Matrix(MatrixArgs),
@@ -287,7 +292,7 @@ impl Default for SyntheticArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct PushArgs {
-    /// Target ingest URL (`rtmp://`, `rtsp://`, `http(s)://.../whip/...`, `moqt://`, `https://.../moq`)
+    /// Target ingest URL (`rtmp://`, `rtsp://`, `http(s)://.../cmaf/...`, `http(s)://.../whip/...`, `moqt://`, `https://.../moq`)
     pub target: String,
 
     /// Override target protocol detection
@@ -383,7 +388,7 @@ pub struct PullAssertions {
 
 #[derive(Debug, Clone, Args)]
 pub struct PullArgs {
-    /// Source playback URL (`http(s)://.../*.flv`, `rtmp://`, `rtsp://`, `http(s)://.../whep/...`, `moqt://`, `https://.../moq`)
+    /// Source playback URL (`http(s)://.../*.{flv,mp4,fmp4,m3u8,mpd}`, `rtmp://`, `rtsp://`, `http(s)://.../whep/...`, `moqt://`, `https://.../moq`)
     pub source: String,
 
     /// Override source protocol detection
@@ -958,5 +963,14 @@ mod tests {
         };
         assert_eq!(fpi.input, "-");
         assert_eq!(fpi.in_format, Some(FileInputFormat::Mp4));
+
+        let hls_std = ClientCli::try_parse_from([
+            "yam_client",
+            "pull",
+            "http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8",
+            "--no-low-latency",
+        ])
+        .unwrap();
+        assert!(hls_std.global.no_low_latency);
     }
 }

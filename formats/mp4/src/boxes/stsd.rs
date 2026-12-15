@@ -774,12 +774,35 @@ impl SampleEntry {
                 }
             }
             Self::Encrypted {
+                format,
                 visual,
                 audio,
                 sinf,
                 children,
-                ..
             } => {
+                if *format == FourCC::ENCV {
+                    if visual.is_none() || audio.is_some() {
+                        return Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::ENCV,
+                            field: "visual",
+                            reason: "encv requires visual header and no audio header".to_owned(),
+                        });
+                    }
+                } else if *format == FourCC::ENCA {
+                    if audio.is_none() || visual.is_some() {
+                        return Err(Mp4FormatError::InvalidField {
+                            box_type: FourCC::ENCA,
+                            field: "audio",
+                            reason: "enca requires audio header and no visual header".to_owned(),
+                        });
+                    }
+                } else {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: *format,
+                        field: "format",
+                        reason: "encrypted sample entry format must be 'encv' or 'enca'".to_owned(),
+                    });
+                }
                 let mut w = ByteWriter::new(&mut body);
                 if let Some(v) = visual {
                     v.encode(&mut w)?;
@@ -900,6 +923,16 @@ impl WireInspect for SampleDescriptionBox {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
         let entry_count = c.u32_be(f.entry_count)? as usize;
+        let min_bytes = entry_count
+            .checked_mul(16)
+            .ok_or(Mp4FormatError::SizeOverflow("stsd entries"))?;
+        if c.remaining() < min_bytes {
+            return Err(Mp4FormatError::BoxTruncated {
+                box_type: FourCC::STSD,
+                expected: min_bytes as u64,
+                actual: c.remaining() as u64,
+            });
+        }
         let mut entries = Vec::with_capacity(entry_count);
         decode_child_boxes(c, f.entries, f.box_header, f.box_payload, |hdr, sub| {
             if entries.len() < entry_count {

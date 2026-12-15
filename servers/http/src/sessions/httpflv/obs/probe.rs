@@ -1,9 +1,10 @@
 use std::{collections::BTreeMap, sync::atomic::Ordering, time::Instant};
 
+use uuid::Uuid;
+
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::{NodeGuard, ObservabilityHub};
 use stream_center::{events::SubscriptionId, gop::MediaFrame};
-use uuid::Uuid;
 
 use super::models::HttpFlvSessionNode;
 
@@ -25,6 +26,9 @@ impl HttpFlvSessionObs {
     }
 
     pub fn register(hub: &ObservabilityHub, stream_key: String, chunk_size: u32) -> Self {
+        if !hub.is_active() {
+            return Self::noop();
+        }
         let session_id = Uuid::now_v7().to_string();
         let mut labels = BTreeMap::new();
         labels.insert("stream".to_owned(), stream_key.clone());
@@ -42,7 +46,10 @@ impl HttpFlvSessionObs {
     }
 
     #[inline]
-    pub fn on_request_status(status: axum::http::StatusCode) {
+    pub fn on_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
+        if !hub.is_active() {
+            return;
+        }
         observability::counter!("yams.httpflv.requests_total", "status" => status.as_str().to_owned()).increment(1);
     }
 

@@ -4,8 +4,9 @@ use media_core::MediaFrame;
 use mp4_formats::{
     boxes::{FileTypeBox, MovieBox, MovieFragmentBox, TrackExtendsBox},
     fourcc::FourCC,
+    header::BoxHeader,
 };
-use wire_codec::WireDecode;
+use wire_codec::{ByteReader, WireDecode};
 
 use crate::{
     demux::{
@@ -15,17 +16,18 @@ use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::{FragmentSample, FragmentTrackKind, resolve_moof_samples},
     mux::{
-        BufferedSample, DEFAULT_FRAGMENT_DURATION_NS, DEFAULT_VIDEO_STEP_TICKS,
-        FragmentTrackBuffer, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig, PreparedTraf,
-        VIDEO_TIMESCALE, build_fmp4_init_segment, encode_fmp4_fragment,
-        encode_video_sample_payload, prepare_track_fragment,
+        BufferedSample, DEFAULT_FRAGMENT_DURATION_NS, DEFAULT_MAX_FRAGMENT_BYTES,
+        DEFAULT_MAX_FRAGMENT_DURATION_NS, DEFAULT_VIDEO_STEP_TICKS, FragmentTrackBuffer,
+        Mp4MuxStats, MuxAudioConfig, MuxVideoConfig, PreparedTraf, VIDEO_TIMESCALE,
+        audio_sample_intrinsic_ticks, build_fmp4_init_segment, build_mux_audio_config,
+        encode_fmp4_fragment, encode_video_sample_payload, prepare_track_fragment,
     },
-    track::encode_audio_sample_entry,
     track::encode_video_sample_entry,
 };
 
 const DEFAULT_MAX_LIVE_BOX_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_LIVE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_SAMPLES_PER_FRAGMENT: usize = 65_536;
 
 /// Controls how [`Fmp4StreamMuxEngine`] groups samples into `[moof][mdat]` fragments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,10 @@ pub struct Fmp4StreamMuxConfig {
     pub max_pending_frames: usize,
     /// Maximum payload bytes held before emitting the initialization segment.
     pub max_pending_bytes: usize,
+    /// Hard upper bound on fragment duration (nanoseconds) before force-cutting a non-keyframe fragment.
+    pub max_fragment_duration_ns: u64,
+    /// Hard upper bound on buffered payload bytes per fragment before force-cutting.
+    pub max_fragment_bytes: usize,
 }
 
 impl Default for Fmp4StreamMuxConfig {
@@ -70,6 +76,76 @@ impl Default for Fmp4StreamMuxConfig {
             fragment_mode: FragmentMode::default(),
             max_pending_frames: 64,
             max_pending_bytes: 8 * 1024 * 1024,
+            max_fragment_duration_ns: DEFAULT_MAX_FRAGMENT_DURATION_NS,
+            max_fragment_bytes: DEFAULT_MAX_FRAGMENT_BYTES,
+        }
+    }
+}
+
+/// Single self-contained ISO BMFF chunk emitted by [`Fmp4StreamMuxEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fmp4EmittedChunk {
+    /// `true` for the `[ftyp][moov]` initialization segment, `false` for a `[moof][mdat]` fragment.
+    pub is_init: bool,
+    /// Encoded `[ftyp][moov]` or single `[moof][mdat]` bytes.
+    pub bytes: Bytes,
+    /// Number of video samples packaged inside this fragment (`0` when `is_init == true`).
+    pub video_samples: usize,
+    /// Number of audio samples packaged inside this fragment (`0` when `is_init == true`).
+    pub audio_samples: usize,
+}
+
+/// Detailed push trace returned by [`Fmp4StreamMuxEngine::push_frame_traced`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fmp4MuxPushTrace {
+    /// Whether `frame` was accepted into the muxer rather than ignored (e.g. disabled track,
+    /// unselected simulcast layer, missing config, duplicate config, or metadata).
+    pub accepted: bool,
+    /// Chunks flushed *before* `frame` was buffered (e.g. closing the previous GOP right before a new IDR).
+    pub chunks_before_frame: Vec<Fmp4EmittedChunk>,
+    /// Chunks flushed *after* `frame` was buffered/applied (including `frame` itself when it is a sample).
+    pub chunks_after_frame: Vec<Fmp4EmittedChunk>,
+}
+
+impl Fmp4MuxPushTrace {
+    /// Iterate over all emitted chunks in wire emission order.
+    pub fn all_chunks(&self) -> impl Iterator<Item = &Fmp4EmittedChunk> {
+        self.chunks_before_frame
+            .iter()
+            .chain(self.chunks_after_frame.iter())
+    }
+
+    /// Consume the trace and return all emitted chunks in wire emission order.
+    pub fn into_chunks(mut self) -> Vec<Fmp4EmittedChunk> {
+        self.chunks_before_frame
+            .append(&mut self.chunks_after_frame);
+        self.chunks_before_frame
+    }
+
+    /// Concatenate all emitted chunks into a single [`Bytes`] buffer, or `None` if nothing was emitted.
+    pub fn combined_bytes(&self) -> Option<Bytes> {
+        combine_emitted_chunks(
+            self.chunks_before_frame
+                .iter()
+                .chain(self.chunks_after_frame.iter()),
+        )
+    }
+}
+
+fn combine_emitted_chunks<'a>(
+    chunks: impl IntoIterator<Item = &'a Fmp4EmittedChunk>,
+) -> Option<Bytes> {
+    let list: Vec<&Fmp4EmittedChunk> = chunks.into_iter().collect();
+    match list.as_slice() {
+        [] => None,
+        [single] => Some(single.bytes.clone()),
+        many => {
+            let total: usize = many.iter().map(|c| c.bytes.len()).sum();
+            let mut buf = BytesMut::with_capacity(total);
+            for chunk in many {
+                buf.extend_from_slice(&chunk.bytes);
+            }
+            Some(buf.freeze())
         }
     }
 }
@@ -169,34 +245,61 @@ impl Fmp4StreamMuxEngine {
         frame_dts_ns > first.dts_ns
     }
 
-    fn should_flush_audio_only(&self, frame_dts_ns: u64) -> bool {
-        if self.video_cfg.is_some() || self.config.expect_video && !self.init_emitted {
+    fn should_force_flush_video(&self, frame_dts_ns: u64, next_sample_bytes: usize) -> bool {
+        if self.pending_samples() == 0 {
             return false;
         }
+        if self.pending_bytes.saturating_add(next_sample_bytes) > self.config.max_fragment_bytes {
+            return true;
+        }
+        let Some(first) = self.video_buf.samples.first() else {
+            return false;
+        };
+        frame_dts_ns.saturating_sub(first.dts_ns) >= self.config.max_fragment_duration_ns
+    }
+
+    fn should_flush_audio_only(&self, frame_dts_ns: u64, next_sample_bytes: usize) -> bool {
         let Some(first) = self.audio_buf.samples.first() else {
             return false;
         };
+        if self.pending_bytes.saturating_add(next_sample_bytes) > self.config.max_fragment_bytes {
+            return true;
+        }
+        if self.video_cfg.is_some() {
+            return false;
+        }
+        // Only evaluated when `self.ready_for_init()` is true: if `expect_video` was true but
+        // `VideoConfig` never arrived within `max_pending_frames`/`max_pending_bytes`, initialize
+        // audio-only immediately instead of buffering forever.
+        if self.config.expect_video && !self.init_emitted {
+            return true;
+        }
         let threshold = match self.config.fragment_mode {
             FragmentMode::EveryKeyframe => DEFAULT_FRAGMENT_DURATION_NS,
             FragmentMode::LowLatency {
                 max_fragment_duration_ns,
                 ..
             } => max_fragment_duration_ns,
-        };
+        }
+        .min(self.config.max_fragment_duration_ns);
         frame_dts_ns.saturating_sub(first.dts_ns) >= threshold
     }
 
-    fn emit_pending(&mut self) -> Mp4AdapterResult<Option<Bytes>> {
+    fn emit_pending_chunks(
+        &mut self,
+        next_video_dts_ns: Option<u64>,
+        next_audio_dts_ns: Option<u64>,
+        out_chunks: &mut Vec<Fmp4EmittedChunk>,
+    ) -> Mp4AdapterResult<()> {
         if self.video_buf.samples.is_empty() && self.audio_buf.samples.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
 
-        let mut out = BytesMut::new();
         if !self.init_emitted {
             let include_video = self.config.expect_video && self.video_cfg.is_some();
             let include_audio = self.config.expect_audio && self.audio_cfg.is_some();
             if !include_video && !include_audio {
-                return Ok(None);
+                return Ok(());
             }
             let (init_bytes, vtid, atid) = build_fmp4_init_segment(
                 self.video_cfg.as_ref(),
@@ -206,8 +309,14 @@ impl Fmp4StreamMuxEngine {
             )?;
             self.video_track_id = vtid;
             self.audio_track_id = atid;
-            out.extend_from_slice(&init_bytes);
             self.init_emitted = true;
+            self.stats.bytes_written += init_bytes.len() as u64;
+            out_chunks.push(Fmp4EmittedChunk {
+                is_init: true,
+                bytes: init_bytes,
+                video_samples: 0,
+                audio_samples: 0,
+            });
         }
 
         if self.base_dts_ns.is_none() {
@@ -222,6 +331,8 @@ impl Fmp4StreamMuxEngine {
 
         let mut prepared: Vec<PreparedTraf> = Vec::with_capacity(2);
         let mut mdat_payload = BytesMut::new();
+        let mut video_sample_count = 0usize;
+        let mut audio_sample_count = 0usize;
 
         if let Some(track_id) = self.video_track_id
             && !self.video_buf.samples.is_empty()
@@ -231,10 +342,12 @@ impl Fmp4StreamMuxEngine {
                 VIDEO_TIMESCALE,
                 DEFAULT_VIDEO_STEP_TICKS,
                 base_ns,
+                next_video_dts_ns,
                 &mut self.video_buf,
                 &mut mdat_payload,
             )?;
-            self.stats.video_frames += traf.truns[0].samples.len() as u64;
+            video_sample_count = traf.truns[0].samples.len();
+            self.stats.video_frames += video_sample_count as u64;
             prepared.push(PreparedTraf { traf, payload_len });
         } else {
             self.video_buf.samples.clear();
@@ -243,17 +356,20 @@ impl Fmp4StreamMuxEngine {
         if let Some(track_id) = self.audio_track_id
             && !self.audio_buf.samples.is_empty()
         {
-            let timescale = self.audio_cfg.as_ref().map_or(48_000, |c| c.timescale);
-            let default_step = (timescale / 50).max(1);
+            let (timescale, default_step) = self.audio_cfg.as_ref().map_or((48_000, 960), |c| {
+                (c.timescale, c.default_sample_ticks.max(1))
+            });
             let (traf, payload_len) = prepare_track_fragment(
                 track_id,
                 timescale,
                 default_step,
                 base_ns,
+                next_audio_dts_ns,
                 &mut self.audio_buf,
                 &mut mdat_payload,
             )?;
-            self.stats.audio_frames += traf.truns[0].samples.len() as u64;
+            audio_sample_count = traf.truns[0].samples.len();
+            self.stats.audio_frames += audio_sample_count as u64;
             prepared.push(PreparedTraf { traf, payload_len });
         } else {
             self.audio_buf.samples.clear();
@@ -262,44 +378,65 @@ impl Fmp4StreamMuxEngine {
         self.pending_bytes = 0;
 
         if prepared.is_empty() {
-            return if out.is_empty() {
-                Ok(None)
-            } else {
-                self.stats.bytes_written += out.len() as u64;
-                Ok(Some(out.freeze()))
-            };
+            return Ok(());
         }
 
         self.fragment_seq += 1;
         let frag = encode_fmp4_fragment(self.fragment_seq, prepared, &mdat_payload)?;
-        out.extend_from_slice(&frag);
-        self.stats.bytes_written += out.len() as u64;
+        self.stats.bytes_written += frag.len() as u64;
         self.stats.fragments_written += 1;
-        Ok(Some(out.freeze()))
+        out_chunks.push(Fmp4EmittedChunk {
+            is_init: false,
+            bytes: frag,
+            video_samples: video_sample_count,
+            audio_samples: audio_sample_count,
+        });
+        Ok(())
     }
 
-    /// Push one [`MediaFrame`] into the engine, returning initialization/fragment bytes when ready.
-    pub fn push_frame(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<Option<Bytes>> {
+    /// Push one [`MediaFrame`] into the engine, returning detailed acceptance status and individual
+    /// emitted `[ftyp][moov]` / `[moof][mdat]` chunks with exact per-fragment sample counts.
+    pub fn push_frame_traced(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<Fmp4MuxPushTrace> {
+        let mut trace = Fmp4MuxPushTrace::default();
         match frame {
             MediaFrame::VideoConfig {
                 config, layer_id, ..
             } => {
-                if !self.config.expect_video || self.init_emitted {
-                    return Ok(None);
+                if !self.config.expect_video {
+                    return Ok(trace);
                 }
                 if let Some(existing) = &self.video_cfg
                     && existing.selected_layer.as_deref() != layer_id.as_deref()
                 {
-                    return Ok(None);
+                    return Ok(trace);
                 }
-                let (entry, width, height, nalu_len_bytes) = encode_video_sample_entry(config)?;
+                let (entry, width, height, _) = encode_video_sample_entry(config)?;
+                if self.init_emitted {
+                    if self
+                        .video_cfg
+                        .as_ref()
+                        .is_some_and(|existing| existing.entry == entry)
+                        && self.video_track_id.is_some()
+                    {
+                        return Ok(trace);
+                    }
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "incompatible mid-stream VideoConfig reconfiguration after fMP4 initialization"
+                            .to_owned(),
+                    ));
+                }
+                if self.video_cfg.as_ref().is_some_and(|existing| {
+                    existing.entry == entry && existing.width == width && existing.height == height
+                }) {
+                    return Ok(trace);
+                }
                 self.video_cfg = Some(MuxVideoConfig {
                     entry,
                     width,
                     height,
-                    nalu_len_bytes,
                     selected_layer: layer_id.clone(),
                 });
+                trace.accepted = true;
                 if self.ready_for_init()
                     && self.pending_samples() > 0
                     && matches!(
@@ -311,16 +448,34 @@ impl Fmp4StreamMuxEngine {
                     )
                     && !self.video_buf.samples.is_empty()
                 {
-                    return self.emit_pending();
+                    self.emit_pending_chunks(None, None, &mut trace.chunks_after_frame)?;
                 }
-                Ok(None)
+                Ok(trace)
             }
             MediaFrame::AudioConfig { config, .. } => {
-                if !self.config.expect_audio || self.init_emitted {
-                    return Ok(None);
+                if !self.config.expect_audio {
+                    return Ok(trace);
                 }
-                let (entry, timescale) = encode_audio_sample_entry(2, config)?;
-                self.audio_cfg = Some(MuxAudioConfig { entry, timescale });
+                let acfg = build_mux_audio_config(config)?;
+                if self.init_emitted {
+                    if self.audio_cfg.as_ref().is_some_and(|existing| {
+                        existing.entry == acfg.entry && existing.timescale == acfg.timescale
+                    }) && self.audio_track_id.is_some()
+                    {
+                        return Ok(trace);
+                    }
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "incompatible mid-stream AudioConfig reconfiguration after fMP4 initialization"
+                            .to_owned(),
+                    ));
+                }
+                if self.audio_cfg.as_ref().is_some_and(|existing| {
+                    existing.entry == acfg.entry && existing.timescale == acfg.timescale
+                }) {
+                    return Ok(trace);
+                }
+                self.audio_cfg = Some(acfg);
+                trace.accepted = true;
                 if self.ready_for_init()
                     && self.pending_samples() > 0
                     && matches!(
@@ -332,47 +487,45 @@ impl Fmp4StreamMuxEngine {
                     )
                     && !self.video_buf.samples.is_empty()
                 {
-                    return self.emit_pending();
+                    self.emit_pending_chunks(None, None, &mut trace.chunks_after_frame)?;
                 }
-                Ok(None)
+                Ok(trace)
             }
             MediaFrame::Video {
                 frame_info,
                 payload,
             } => {
                 if !self.config.expect_video {
-                    return Ok(None);
+                    return Ok(trace);
                 }
-                let (selected_layer, nalu_len_bytes) = {
-                    let Some(cfg) = &self.video_cfg else {
-                        return Ok(None);
-                    };
-                    (cfg.selected_layer.clone(), cfg.nalu_len_bytes)
+                let Some(cfg) = &self.video_cfg else {
+                    return Ok(trace);
                 };
                 if self.init_emitted && self.video_track_id.is_none() {
-                    return Ok(None);
+                    return Ok(trace);
                 }
-                if selected_layer.as_deref() != frame_info.layer_id.as_deref() {
-                    return Ok(None);
+                if cfg.selected_layer.as_deref() != frame_info.layer_id.as_deref() {
+                    return Ok(trace);
                 }
 
                 let is_sync = frame_info.frame_type == FrameType::KeyFrame;
                 let dts_ns = frame_info.timestamp.dts();
-                let mut emitted = None;
-                if is_sync
-                    && self.ready_for_init()
-                    && self.should_flush_before_video_keyframe(dts_ns)
+                let encoded = encode_video_sample_payload(payload)?;
+                if self.ready_for_init()
+                    && ((is_sync && self.should_flush_before_video_keyframe(dts_ns))
+                        || self.should_force_flush_video(dts_ns, encoded.len()))
                 {
-                    emitted = self.emit_pending()?;
+                    self.emit_pending_chunks(Some(dts_ns), None, &mut trace.chunks_before_frame)?;
                 }
 
-                let encoded = encode_video_sample_payload(payload, nalu_len_bytes)?;
+                trace.accepted = true;
                 self.pending_bytes += encoded.len();
                 self.video_buf.first_dts_ns.get_or_insert(dts_ns);
                 self.video_buf.samples.push(BufferedSample {
                     dts_ns,
                     pts_ns: frame_info.timestamp.pts(),
                     is_sync,
+                    intrinsic_duration_ticks: None,
                     payload: encoded,
                 });
 
@@ -387,73 +540,78 @@ impl Fmp4StreamMuxEngine {
                                 || self.buffer_span_ns(dts_ns) >= max_fragment_duration_ns
                         }
                     };
-                    if should_flush && let Some(next_chunk) = self.emit_pending()? {
-                        emitted = match emitted {
-                            Some(prev) => {
-                                let mut combined =
-                                    BytesMut::with_capacity(prev.len() + next_chunk.len());
-                                combined.extend_from_slice(&prev);
-                                combined.extend_from_slice(&next_chunk);
-                                Some(combined.freeze())
-                            }
-                            None => Some(next_chunk),
-                        };
+                    if should_flush {
+                        self.emit_pending_chunks(None, None, &mut trace.chunks_after_frame)?;
                     }
                 }
-                Ok(emitted)
+                Ok(trace)
             }
             MediaFrame::Audio {
                 frame_info,
                 payload,
             } => {
-                if !self.config.expect_audio || self.audio_cfg.is_none() {
-                    return Ok(None);
+                if !self.config.expect_audio {
+                    return Ok(trace);
                 }
+                let Some(acfg) = &self.audio_cfg else {
+                    return Ok(trace);
+                };
                 if self.init_emitted && self.audio_track_id.is_none() {
-                    return Ok(None);
+                    return Ok(trace);
                 }
+                let intrinsic = audio_sample_intrinsic_ticks(acfg, payload);
                 let dts_ns = frame_info.timestamp_nano;
-                let mut emitted = None;
-                if self.ready_for_init() && self.should_flush_audio_only(dts_ns) {
-                    emitted = self.emit_pending()?;
+                if self.ready_for_init() && self.should_flush_audio_only(dts_ns, payload.len()) {
+                    self.emit_pending_chunks(None, Some(dts_ns), &mut trace.chunks_before_frame)?;
                 }
+
+                trace.accepted = true;
                 self.pending_bytes += payload.len();
                 self.audio_buf.first_dts_ns.get_or_insert(dts_ns);
                 self.audio_buf.samples.push(BufferedSample {
                     dts_ns,
                     pts_ns: dts_ns,
                     is_sync: true,
+                    intrinsic_duration_ticks: intrinsic,
                     payload: payload.clone(),
                 });
 
-                if self.ready_for_init()
-                    && let FragmentMode::LowLatency {
-                        max_fragment_duration_ns,
-                        ..
-                    } = self.config.fragment_mode
-                    && self.buffer_span_ns(dts_ns) >= max_fragment_duration_ns
-                    && let Some(next_chunk) = self.emit_pending()?
-                {
-                    emitted = match emitted {
-                        Some(prev) => {
-                            let mut combined =
-                                BytesMut::with_capacity(prev.len() + next_chunk.len());
-                            combined.extend_from_slice(&prev);
-                            combined.extend_from_slice(&next_chunk);
-                            Some(combined.freeze())
-                        }
-                        None => Some(next_chunk),
-                    };
+                if self.ready_for_init() {
+                    let fallback_audio_init =
+                        !self.init_emitted && self.config.expect_video && self.video_cfg.is_none();
+                    let low_latency_ready = matches!(
+                        self.config.fragment_mode,
+                        FragmentMode::LowLatency {
+                            max_fragment_duration_ns,
+                            ..
+                        } if self.buffer_span_ns(dts_ns) >= max_fragment_duration_ns
+                    );
+                    if fallback_audio_init || low_latency_ready {
+                        self.emit_pending_chunks(None, None, &mut trace.chunks_after_frame)?;
+                    }
                 }
-                Ok(emitted)
+                Ok(trace)
             }
-            MediaFrame::Metadata { .. } => Ok(None),
+            MediaFrame::Metadata { .. } => Ok(trace),
         }
+    }
+
+    /// Push one [`MediaFrame`] into the engine, returning initialization/fragment bytes when ready.
+    pub fn push_frame(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<Option<Bytes>> {
+        Ok(self.push_frame_traced(frame)?.combined_bytes())
+    }
+
+    /// Force flush any buffered samples as discrete `[ftyp][moov]` / `[moof][mdat]` chunks.
+    pub fn flush_traced(&mut self) -> Mp4AdapterResult<Vec<Fmp4EmittedChunk>> {
+        let mut chunks = Vec::new();
+        self.emit_pending_chunks(None, None, &mut chunks)?;
+        Ok(chunks)
     }
 
     /// Force flush any buffered samples (emitting `ftyp+moov` beforehand if not yet emitted).
     pub fn flush(&mut self) -> Mp4AdapterResult<Option<Bytes>> {
-        self.emit_pending()
+        let chunks = self.flush_traced()?;
+        Ok(combine_emitted_chunks(&chunks))
     }
 }
 
@@ -463,6 +621,10 @@ pub struct Fmp4StreamDemuxConfig {
     pub demux: Mp4DemuxConfig,
     pub max_box_size: usize,
     pub max_buffer_bytes: usize,
+    /// Maximum total samples permitted across all `trun`s inside a single `moof` fragment.
+    pub max_samples_per_fragment: usize,
+    /// Whether a subsequent `moov` initialization box may re-initialize track state mid-stream.
+    pub allow_reinit_moov: bool,
 }
 
 impl Default for Fmp4StreamDemuxConfig {
@@ -471,6 +633,8 @@ impl Default for Fmp4StreamDemuxConfig {
             demux: Mp4DemuxConfig::default(),
             max_box_size: DEFAULT_MAX_LIVE_BOX_BYTES,
             max_buffer_bytes: DEFAULT_MAX_LIVE_BUFFER_BYTES,
+            max_samples_per_fragment: DEFAULT_MAX_SAMPLES_PER_FRAGMENT,
+            allow_reinit_moov: true,
         }
     }
 }
@@ -492,6 +656,7 @@ pub struct Fmp4StreamDemuxEngine {
     timeline_shift_ns: Option<i128>,
     pending_moof: Option<PendingMoof>,
     awaiting_mdat: bool,
+    allow_optional_empty_mdat: bool,
 }
 
 impl Fmp4StreamDemuxEngine {
@@ -508,6 +673,7 @@ impl Fmp4StreamDemuxEngine {
             timeline_shift_ns: None,
             pending_moof: None,
             awaiting_mdat: false,
+            allow_optional_empty_mdat: false,
         }
     }
 
@@ -524,6 +690,12 @@ impl Fmp4StreamDemuxEngine {
     #[inline]
     pub fn bytes_consumed(&self) -> u64 {
         self.bytes_consumed
+    }
+
+    /// Returns `true` when no partial box bytes remain buffered and no `moof` is waiting for its `mdat`.
+    #[inline]
+    pub fn is_at_box_boundary(&self) -> bool {
+        self.buf.is_empty() && !self.awaiting_mdat
     }
 
     /// Feed an arbitrary byte slice into the demuxer, appending decoded frames to `out`.
@@ -547,13 +719,17 @@ impl Fmp4StreamDemuxEngine {
         F: FnMut(FourCC, &[u8]),
     {
         self.push_bytes_traced(chunk, out, |box_type, raw_box, _frames| {
-            on_box(box_type, raw_box);
+            on_box(box_type, raw_box.as_ref());
         })
     }
 
     /// Feed an arbitrary byte slice into the demuxer, invoking
     /// `on_box(fourcc, raw_box_bytes, emitted_frames)` for each complete top-level ISO BMFF box
     /// encountered along with the exact slice of frames produced by handling that box.
+    ///
+    /// If handling a box fails mid-processing (for example mid-`mdat`), any partial frames emitted
+    /// by that box are rolled back from `out` and `on_box(box_type, &raw_box, &[])` is invoked
+    /// before returning the error.
     pub fn push_bytes_traced<F>(
         &mut self,
         chunk: &[u8],
@@ -561,7 +737,7 @@ impl Fmp4StreamDemuxEngine {
         mut on_box: F,
     ) -> Mp4AdapterResult<usize>
     where
-        F: FnMut(FourCC, &[u8], &[MediaFrame]),
+        F: FnMut(FourCC, &Bytes, &[MediaFrame]),
     {
         if self
             .buf
@@ -590,8 +766,16 @@ impl Fmp4StreamDemuxEngine {
             let payload = raw_box.slice(header_size..total_size);
             let payload_start = box_start + header_size as u64;
             let box_frame_start = out.len();
-            self.handle_box(box_type, box_start, payload_start, payload, out)?;
-            on_box(box_type, &raw_box, &out[box_frame_start..]);
+            match self.handle_box(box_type, box_start, payload_start, payload, out) {
+                Ok(()) => {
+                    on_box(box_type, &raw_box, &out[box_frame_start..]);
+                }
+                Err(err) => {
+                    out.truncate(box_frame_start);
+                    on_box(box_type, &raw_box, &[]);
+                    return Err(err);
+                }
+            }
         }
 
         Ok(out.len() - start_out)
@@ -671,20 +855,35 @@ impl Fmp4StreamDemuxEngine {
         out: &mut Vec<MediaFrame>,
     ) -> Mp4AdapterResult<()> {
         if box_type == FourCC::FTYP || box_type == FourCC::STYP {
-            if self.pending_moof.is_some() || self.awaiting_mdat {
+            self.allow_optional_empty_mdat = false;
+            let reinit_ftyp_allowed = box_type == FourCC::FTYP
+                && self.file_info.is_some()
+                && self.config.allow_reinit_moov;
+            if (self.pending_moof.is_some() || self.awaiting_mdat) && !reinit_ftyp_allowed {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered ftyp/styp before fragment mdat".into(),
                 ));
             }
             let parsed = FileTypeBox::decode_exact(payload)?;
-            if self.ftyp_brand.is_none() {
+            if box_type == FourCC::FTYP || self.ftyp_brand.is_none() {
                 self.ftyp_brand = Some(parsed.major_brand.to_string());
             }
             return Ok(());
         }
 
         if box_type == FourCC::MOOV {
-            if self.pending_moof.is_some() || self.awaiting_mdat {
+            self.allow_optional_empty_mdat = false;
+            if self.file_info.is_some() {
+                if !self.config.allow_reinit_moov {
+                    return Err(Mp4AdapterError::InvalidFragment(
+                        "duplicate initialization moov box is disallowed by allow_reinit_moov=false"
+                            .into(),
+                    ));
+                }
+                self.pending_moof = None;
+                self.awaiting_mdat = false;
+                self.timeline_shift_ns = None;
+            } else if self.pending_moof.is_some() || self.awaiting_mdat {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered moov before fragment mdat".into(),
                 ));
@@ -738,6 +937,7 @@ impl Fmp4StreamDemuxEngine {
         }
 
         if box_type == FourCC::MOOF {
+            self.allow_optional_empty_mdat = false;
             if self.file_info.is_none() {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered moof before initialization moov in stream".into(),
@@ -748,7 +948,13 @@ impl Fmp4StreamDemuxEngine {
                     "encountered next moof before mdat for previous fragment".into(),
                 ));
             }
+            precheck_moof_sample_limit(&payload, self.config.max_samples_per_fragment)?;
             let moof = MovieFragmentBox::decode_exact(payload)?;
+            let (total_samples, total_bytes) = count_moof_samples_and_bytes(
+                &moof,
+                &self.all_trex,
+                self.config.max_samples_per_fragment,
+            )?;
             let resolved = resolve_moof_samples(
                 &moof,
                 box_start,
@@ -756,19 +962,35 @@ impl Fmp4StreamDemuxEngine {
                 self.audio.as_mut().map(|a| &mut a.frag),
                 &self.all_trex,
             )?;
-            self.awaiting_mdat = true;
-            if !resolved.is_empty() {
-                self.pending_moof = Some(PendingMoof { samples: resolved });
+            if total_samples == 0 || total_bytes == 0 {
+                self.awaiting_mdat = false;
+                self.pending_moof = None;
+                self.allow_optional_empty_mdat = true;
+            } else {
+                self.awaiting_mdat = true;
+                if !resolved.is_empty() {
+                    self.pending_moof = Some(PendingMoof { samples: resolved });
+                }
             }
             return Ok(());
         }
 
         if box_type == FourCC::MDAT {
-            if self.file_info.is_none() || !self.awaiting_mdat {
+            if self.file_info.is_none() {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered mdat before initialization moov / moof".into(),
                 ));
             }
+            if !self.awaiting_mdat {
+                if self.allow_optional_empty_mdat && payload.is_empty() {
+                    self.allow_optional_empty_mdat = false;
+                    return Ok(());
+                }
+                return Err(Mp4AdapterError::InvalidFragment(
+                    "encountered mdat before initialization moov / moof".into(),
+                ));
+            }
+            self.allow_optional_empty_mdat = false;
             self.awaiting_mdat = false;
             let Some(mut pending) = self.pending_moof.take() else {
                 return Ok(());
@@ -826,4 +1048,98 @@ impl Fmp4StreamDemuxEngine {
         // Auxiliary boxes (`free`, `skip`, `sidx`, `prft`, `emsg`, `mfra`, `uuid`, etc.) are skipped safely.
         Ok(())
     }
+}
+
+/// Pre-scan raw `moof` child boxes (`traf` -> `trun`) before `MovieFragmentBox::decode_exact` so
+/// zero-field `trun` boxes with huge `sample_count` cannot amplify allocations before checking
+/// `max_samples_per_fragment`.
+fn precheck_moof_sample_limit(moof_payload: &[u8], max_samples: usize) -> Mp4AdapterResult<()> {
+    let mut reader = ByteReader::from_slice(moof_payload);
+    let mut total_samples = 0usize;
+    while reader.has_remaining() {
+        let Ok(hdr) = BoxHeader::decode(&mut reader) else {
+            break;
+        };
+        let payload_len = match hdr.payload_size {
+            Some(sz) => match usize::try_from(sz) {
+                Ok(n) if n <= reader.remaining() => n,
+                _ => break,
+            },
+            None => reader.remaining(),
+        };
+        let Ok(mut sub) = reader.split_sub_reader(payload_len) else {
+            break;
+        };
+        if hdr.box_type != FourCC::TRAF {
+            continue;
+        }
+        while sub.has_remaining() {
+            let Ok(child_hdr) = BoxHeader::decode(&mut sub) else {
+                break;
+            };
+            let child_len = match child_hdr.payload_size {
+                Some(sz) => match usize::try_from(sz) {
+                    Ok(n) if n <= sub.remaining() => n,
+                    _ => break,
+                },
+                None => sub.remaining(),
+            };
+            let Ok(mut trun_sub) = sub.split_sub_reader(child_len) else {
+                break;
+            };
+            if child_hdr.box_type == FourCC::TRUN && trun_sub.remaining() >= 8 {
+                let _version_flags = trun_sub.read_u32_be()?;
+                let sample_count = trun_sub.read_u32_be()? as usize;
+                total_samples = total_samples.checked_add(sample_count).ok_or_else(|| {
+                    Mp4AdapterError::InvalidFragment("moof sample count overflow".into())
+                })?;
+                if total_samples > max_samples {
+                    return Err(Mp4AdapterError::InvalidFragment(format!(
+                        "moof sample count {total_samples} exceeds max_samples_per_fragment ({max_samples})"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_moof_samples_and_bytes(
+    moof: &MovieFragmentBox,
+    all_trex: &[TrackExtendsBox],
+    max_samples: usize,
+) -> Mp4AdapterResult<(usize, u64)> {
+    let mut total_samples = 0usize;
+    let mut total_bytes = 0u64;
+    for traf in &moof.trafs {
+        let default_size = traf
+            .tfhd
+            .default_sample_size
+            .or_else(|| {
+                all_trex
+                    .iter()
+                    .find(|t| t.track_id == traf.tfhd.track_id)
+                    .map(|t| t.default_sample_size)
+            })
+            .unwrap_or(0);
+        for trun in &traf.truns {
+            total_samples = total_samples
+                .checked_add(trun.sample_count as usize)
+                .ok_or_else(|| {
+                    Mp4AdapterError::InvalidFragment("moof sample count overflow".into())
+                })?;
+            if total_samples > max_samples {
+                return Err(Mp4AdapterError::InvalidFragment(format!(
+                    "moof sample count {total_samples} exceeds max_samples_per_fragment ({max_samples})"
+                )));
+            }
+            for s in &trun.samples {
+                let sz = u64::from(s.size.unwrap_or(default_size));
+                total_bytes = total_bytes.checked_add(sz).ok_or_else(|| {
+                    Mp4AdapterError::InvalidFragment("moof total sample byte size overflow".into())
+                })?;
+            }
+        }
+    }
+    Ok((total_samples, total_bytes))
 }

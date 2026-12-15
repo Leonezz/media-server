@@ -3,12 +3,167 @@
 use std::fmt::Write;
 
 use crate::{
+    errors::{DashFormatError, DashFormatResult},
     mpd::Mpd,
     types::{
-        AdaptationSet, Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
-        format_decimal,
+        AdaptationSet, IsoDuration, Period, Representation, SegmentTemplate, ServiceDescription,
+        UtcTiming, format_decimal, is_valid_xml_char,
     },
 };
+
+fn check_xml_str(context: &'static str, s: &str) -> DashFormatResult<()> {
+    if !s.chars().all(is_valid_xml_char) {
+        return Err(DashFormatError::InvalidXml(format!(
+            "illegal XML 1.0 control character in `{context}`"
+        )));
+    }
+    Ok(())
+}
+
+fn check_non_empty_xml_str(
+    element: &'static str,
+    attr: &'static str,
+    s: &str,
+) -> DashFormatResult<()> {
+    check_xml_str(attr, s)?;
+    if s.trim().is_empty() {
+        return Err(DashFormatError::InvalidAttribute {
+            name: format!("{element}@{attr}"),
+            detail: "attribute must not be empty".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_duration(name: &'static str, dur: IsoDuration) -> DashFormatResult<()> {
+    if !dur.seconds.is_finite() || dur.seconds < 0.0 {
+        return Err(DashFormatError::InvalidDuration(format!(
+            "{name}: {}",
+            dur.seconds
+        )));
+    }
+    Ok(())
+}
+
+fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
+    if tpl.timescale == 0 {
+        return Err(DashFormatError::InvalidNumber {
+            context: "SegmentTemplate@timescale",
+            detail: "SegmentTemplate timescale must be > 0".to_owned(),
+        });
+    }
+    if let Some(ato) = tpl.availability_time_offset
+        && (!ato.is_finite() || ato < 0.0)
+    {
+        return Err(DashFormatError::InvalidNumber {
+            context: "SegmentTemplate@availabilityTimeOffset",
+            detail: format!("expected finite float >= 0.0, got `{ato}`"),
+        });
+    }
+    if let Some(ref init) = tpl.initialization {
+        check_xml_str("SegmentTemplate@initialization", init)?;
+    }
+    if let Some(ref media) = tpl.media {
+        check_xml_str("SegmentTemplate@media", media)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
+    check_non_empty_xml_str("MPD", "profiles", &mpd.profiles)?;
+    check_duration("minBufferTime", mpd.min_buffer_time)?;
+    if let Some(dur) = mpd.media_presentation_duration {
+        check_duration("mediaPresentationDuration", dur)?;
+    }
+    if let Some(ref ast) = mpd.availability_start_time {
+        check_xml_str("MPD@availabilityStartTime", ast)?;
+    }
+    if let Some(ref pt) = mpd.publish_time {
+        check_xml_str("MPD@publishTime", pt)?;
+    }
+    if let Some(mup) = mpd.minimum_update_period {
+        check_duration("minimumUpdatePeriod", mup)?;
+    }
+    if let Some(tsb) = mpd.time_shift_buffer_depth {
+        check_duration("timeShiftBufferDepth", tsb)?;
+    }
+    if let Some(spd) = mpd.suggested_presentation_delay {
+        check_duration("suggestedPresentationDelay", spd)?;
+    }
+    if let Some(ref base) = mpd.base_url {
+        check_xml_str("MPD/BaseURL", base)?;
+    }
+    for sd in &mpd.service_descriptions {
+        if let Some(ref id) = sd.id {
+            check_xml_str("ServiceDescription@id", id)?;
+        }
+    }
+    for utc in &mpd.utc_timings {
+        check_non_empty_xml_str("UTCTiming", "schemeIdUri", &utc.scheme_id_uri)?;
+        if let Some(ref v) = utc.value {
+            check_xml_str("UTCTiming@value", v)?;
+        }
+    }
+    for period in &mpd.periods {
+        if let Some(ref id) = period.id {
+            check_xml_str("Period@id", id)?;
+        }
+        if let Some(start) = period.start {
+            check_duration("Period@start", start)?;
+        }
+        if let Some(dur) = period.duration {
+            check_duration("Period@duration", dur)?;
+        }
+        if let Some(ref base) = period.base_url {
+            check_xml_str("Period/BaseURL", base)?;
+        }
+        for aset in &period.adaptation_sets {
+            if let Some(ref ct) = aset.content_type {
+                check_xml_str("AdaptationSet@contentType", ct.as_str())?;
+            }
+            if let Some(ref mime) = aset.mime_type {
+                check_xml_str("AdaptationSet@mimeType", mime)?;
+            }
+            if let Some(ref codecs) = aset.codecs {
+                check_xml_str("AdaptationSet@codecs", codecs)?;
+            }
+            if let Some(ref lang) = aset.lang {
+                check_xml_str("AdaptationSet@lang", lang)?;
+            }
+            if let Some(ref base) = aset.base_url {
+                check_xml_str("AdaptationSet/BaseURL", base)?;
+            }
+            if let Some(ref tpl) = aset.segment_template {
+                validate_segment_template(tpl)?;
+            }
+            for rep in &aset.representations {
+                check_non_empty_xml_str("Representation", "id", &rep.id)?;
+                if rep.audio_sampling_rate == Some(0) {
+                    return Err(DashFormatError::InvalidNumber {
+                        context: "Representation@audioSamplingRate",
+                        detail: "audioSamplingRate must be > 0".to_owned(),
+                    });
+                }
+                if let Some(ref codecs) = rep.codecs {
+                    check_xml_str("Representation@codecs", codecs)?;
+                }
+                if let Some(ref mime) = rep.mime_type {
+                    check_xml_str("Representation@mimeType", mime)?;
+                }
+                if let Some(ref fps) = rep.frame_rate {
+                    check_xml_str("Representation@frameRate", fps)?;
+                }
+                if let Some(ref base) = rep.base_url {
+                    check_xml_str("Representation/BaseURL", base)?;
+                }
+                if let Some(ref tpl) = rep.segment_template {
+                    validate_segment_template(tpl)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 pub fn render_mpd(mpd: &Mpd) -> String {
     let mut out = String::new();
@@ -279,7 +434,8 @@ fn write_escaped<W: Write>(out: &mut W, s: &str) -> std::fmt::Result {
             '>' => out.write_str("&gt;")?,
             '"' => out.write_str("&quot;")?,
             '\'' => out.write_str("&apos;")?,
-            other => out.write_char(other)?,
+            other if is_valid_xml_char(other) => out.write_char(other)?,
+            _ => {}
         }
     }
     Ok(())

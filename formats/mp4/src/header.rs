@@ -166,6 +166,13 @@ impl WireEncode for BoxHeader {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if (self.box_type == FourCC::UUID) != self.user_type.is_some() {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: self.box_type,
+                field: "user_type",
+                reason: "user_type must be present if and only if box_type is 'uuid'".to_owned(),
+            });
+        }
         let uuid_len = if self.user_type.is_some() {
             16u64
         } else {

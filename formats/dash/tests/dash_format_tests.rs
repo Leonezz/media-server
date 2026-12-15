@@ -199,25 +199,26 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
 #[test]
 fn segment_template_expansion_handles_all_standard_identifiers() {
     assert_eq!(
-        expand_segment_template("init-$RepresentationID$.mp4", "v0", None, None).unwrap(),
+        expand_segment_template("init-$RepresentationID$.mp4", "v0", None, None, None).unwrap(),
         "init-v0.mp4"
     );
     assert_eq!(
         expand_segment_template(
-            "chunk-$RepresentationID$-$Number%05d$-$Time$.m4s",
+            "chunk-$RepresentationID$-$Bandwidth%08d$-$Number%05d$-$Time%04x$.m4s",
             "720p",
+            Some(2_500_000),
             Some(42),
-            Some(84_000)
+            Some(0x1f4)
         )
         .unwrap(),
-        "chunk-720p-00042-84000.m4s"
+        "chunk-720p-02500000-00042-01f4.m4s"
     );
     assert_eq!(
-        expand_segment_template("$$literal/$Number$.m4s", "a", Some(7), None).unwrap(),
+        expand_segment_template("$$literal/$Number$.m4s", "a", None, Some(7), None).unwrap(),
         "$literal/7.m4s"
     );
     assert!(matches!(
-        expand_segment_template("seg_$Number$.m4s", "a", None, None),
+        expand_segment_template("seg_$Number$.m4s", "a", None, None, None),
         Err(DashFormatError::InvalidTemplate(_))
     ));
 }
@@ -349,4 +350,153 @@ fn wire_encode_and_decode_exact_roundtrip() {
     mpd.encode(&mut writer).unwrap();
     let decoded = Mpd::decode_exact(buf.freeze()).unwrap();
     assert_eq!(decoded, mpd);
+}
+
+#[test]
+fn dash_review_regressions_safe_xml_cdata_entities_templates_and_validation() {
+    // 1. Unknown elements with plain text, nested elements, comments, CDATA, and dual audioSamplingRate
+    let rich_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" type="dynamic" profiles="urn:mpeg:dash:profile:cmaf:2019" minBufferTime="PT1.5S">
+  <ProgramInformation>
+    <Title>Live &amp; Direct</Title>
+    <Source><![CDATA[Studio <A&B>]]></Source>
+  </ProgramInformation>
+  <Location>https://cdn.example.com/live/manifest.mpd</Location>
+  <BaseURL><!-- mid comment --><![CDATA[https://cdn.example.com/live/?a=1&b=2]]></BaseURL>
+  <Period id="p0">
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4">
+      <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed">
+        <cenc:pssh>AAAAOHBzc2gAAAAA7e+LqXnWSs6jyCfc1R0h7QAAABgIARIQ</cenc:pssh>
+      </ContentProtection>
+      <Representation id="heaac" bandwidth="64000" codecs="mp4a.40.5" audioSamplingRate="24000 48000">
+        <SegmentTemplate initialization="init_$RepresentationID$_$Bandwidth$.mp4" media="seg_$Number%04X$_$Time%06o$.m4s"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#;
+    let report = Mpd::inspect_text(rich_xml);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    let mpd = report.parsed.unwrap();
+    assert_eq!(mpd, parse_mpd(rich_xml).unwrap());
+    assert_eq!(
+        mpd.base_url.as_deref(),
+        Some("https://cdn.example.com/live/?a=1&b=2")
+    );
+    let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
+    assert_eq!(rep.audio_sampling_rate, Some(48_000));
+    let tpl = rep.segment_template.as_ref().unwrap();
+    assert_eq!(tpl.timescale, 1);
+    assert_eq!(tpl.start_number, 1);
+    assert_eq!(
+        tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))
+            .unwrap()
+            .as_deref(),
+        Some("init_heaac_64000.mp4")
+    );
+    assert_eq!(
+        tpl.resolve_media(&rep.id, Some(rep.bandwidth), 0x2a, Some(0o755))
+            .unwrap()
+            .as_deref(),
+        Some("seg_002A_000755.m4s")
+    );
+
+    // Confirm traced `period[0]` span covers the entire <Period>...</Period> block in safe Rust!
+    let period_node = report.tree.find_by_path("period[0]").unwrap();
+    let period_slice = &rich_xml[period_node.span.byte_range()];
+    assert!(period_slice.starts_with("<Period id=\"p0\">"));
+    assert!(period_slice.ends_with("</Period>"));
+
+    // 2. SegmentTemplate::default() uses timescale=1, start_number=1, and @initialization rejects $Number$/$Time$
+    let def_tpl = SegmentTemplate {
+        initialization: Some("init_$Number$.mp4".to_owned()),
+        ..SegmentTemplate::default()
+    };
+    assert_eq!(def_tpl.timescale, 1);
+    assert_eq!(def_tpl.start_number, 1);
+    assert!(def_tpl.resolve_initialization("v0", Some(1000)).is_err());
+
+    // 3. format_template_u64 width <= 64 DoS cap & format specifiers %0[width][diuxXo]
+    assert!(
+        expand_segment_template("seg_$Number%09999999999d$.m4s", "v", None, Some(1), None).is_err()
+    );
+    assert!(expand_segment_template("seg_$Number%065d$.m4s", "v", None, Some(1), None).is_err());
+    assert_eq!(
+        expand_segment_template(
+            "seg_$Number%04i$_$Number%04u$.m4s",
+            "v",
+            None,
+            Some(7),
+            None
+        )
+        .unwrap(),
+        "seg_0007_0007.m4s"
+    );
+
+    // 4. Strict XML attributes, entities, timescale="0", and root-level inspect_text diagnostics
+    for bad_xml in [
+        "",
+        "not xml",
+        r#"<MPD type="static"profiles="p" minBufferTime="PT1S"/>"#, // missing whitespace between attrs
+        r#"<MPD type="static" type="dynamic" profiles="p" minBufferTime="PT1S"/>"#, // duplicate attr
+        r#"<MPD 1bad="x" profiles="p" minBufferTime="PT1S"/>"#, // invalid XML Name
+        r#"<MPD profiles="p&unknown;" minBufferTime="PT1S"/>"#, // unknown entity
+        r#"<MPD profiles="p&amp" minBufferTime="PT1S"/>"#,      // unclosed entity
+        r#"<MPD profiles="p&#0;" minBufferTime="PT1S"/>"#,      // illegal XML 1.0 NUL entity
+        r#"<MPD profiles="p&#x0;" minBufferTime="PT1S"/>"#,     // illegal XML 1.0 hex NUL entity
+        r#"<MPD type="static"/>"#,                              // missing profiles & minBufferTime
+        r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><SegmentTemplate timescale="0"/></AdaptationSet></Period></MPD>"#,
+        r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="a" bandwidth="1" audioSamplingRate="0"/></AdaptationSet></Period></MPD>"#,
+    ] {
+        assert!(
+            parse_mpd(bad_xml).is_err(),
+            "expected failure for: {bad_xml}"
+        );
+        let rep = Mpd::inspect_text(bad_xml);
+        assert!(rep.parsed.is_err());
+        assert!(
+            !rep.tree.diagnostics.is_empty(),
+            "expected non-empty diagnostics for: {bad_xml}"
+        );
+    }
+
+    // 5. Strict ISO 8601 duration ordering & digits
+    for bad_dur in [
+        "P1D2Y", "P1Y1Y", "PT1S2M", "PT1M1M", "PT.5S", "PT5.S", "P1.5D", "PT1.5H",
+    ] {
+        assert!(
+            IsoDuration::parse(bad_dur).is_err(),
+            "expected duration failure for `{bad_dur}`"
+        );
+    }
+    assert_eq!(
+        IsoDuration::parse("P1Y2M3DT4H5M6.25S")
+            .unwrap()
+            .as_secs_f64(),
+        365.0 * 86_400.0 + 60.0 * 86_400.0 + 3.0 * 86_400.0 + 4.0 * 3_600.0 + 300.0 + 6.25
+    );
+
+    // 6. Mpd::validate(), try_to_xml(), and WireEncode validation
+    let mut bad_mpd = mpd.clone();
+    bad_mpd.periods[0].adaptation_sets[0].representations[0]
+        .segment_template
+        .as_mut()
+        .unwrap()
+        .timescale = 0;
+    assert!(bad_mpd.validate().is_err());
+    assert!(bad_mpd.try_to_xml().is_err());
+    let mut enc_buf = bytes::BytesMut::new();
+    assert!(bad_mpd.encode(&mut ByteWriter::new(&mut enc_buf)).is_err());
+
+    let mut bad_ctrl_mpd = mpd.clone();
+    bad_ctrl_mpd.profiles = "urn:bad\0profile".to_owned();
+    assert!(bad_ctrl_mpd.validate().is_err());
+
+    let mut bad_ato_mpd = mpd;
+    bad_ato_mpd.periods[0].adaptation_sets[0].representations[0]
+        .segment_template
+        .as_mut()
+        .unwrap()
+        .availability_time_offset = Some(-1.0);
+    assert!(bad_ato_mpd.validate().is_err());
 }

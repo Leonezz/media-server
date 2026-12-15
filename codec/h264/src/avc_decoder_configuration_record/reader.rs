@@ -147,7 +147,7 @@ impl WireInspect for AvcDecoderConfigurationRecord {
 
         // Note: real-world encoders (FFmpeg/OBS) sometimes omit the optional High-profile tail!
         let sps_ext_related =
-            if [100, 110, 122, 144, 244].contains(&avc_profile_indication) && c.remaining() >= 4 {
+            if [100, 110, 122, 144, 244].contains(&avc_profile_indication) && c.has_remaining() {
                 Some(c.scope(f.sps_ext_related, SpsExtRelated::decode_wire)?)
             } else {
                 None

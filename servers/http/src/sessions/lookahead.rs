@@ -1,8 +1,10 @@
 use std::{collections::VecDeque, time::Duration};
 
-use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use stream_center::{errors::StreamCenterError, events::Subscription, gop::MediaFrame};
 use tokio_util::sync::CancellationToken;
+
+use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use server_utils::auth::Grant;
+use stream_center::{errors::StreamCenterError, events::Subscription, gop::MediaFrame};
 
 pub(crate) const DEFAULT_LOOKAHEAD_MAX_FRAMES: usize = 32;
 pub(crate) const DEFAULT_LOOKAHEAD_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -11,6 +13,7 @@ pub(crate) const DEFAULT_LOOKAHEAD_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) enum LookaheadError {
     StreamCenter(StreamCenterError),
     RequestTooLarge,
+    Forbidden,
     Cancelled,
 }
 
@@ -33,7 +36,11 @@ pub(crate) async fn resolve_codecs_lookahead(
     max_frames: usize,
     max_bytes: usize,
     stop: Option<&CancellationToken>,
+    grant: Option<&Grant>,
 ) -> Result<VecDeque<MediaFrame>, LookaheadError> {
+    if grant.is_some_and(Grant::is_expired) {
+        return Err(LookaheadError::Forbidden);
+    }
     let mut pending = VecDeque::new();
     let mut pending_bytes = 0usize;
     let deadline = tokio::time::Instant::now() + timeout;
@@ -41,14 +48,23 @@ pub(crate) async fn resolve_codecs_lookahead(
     while pending.len() < max_frames
         && ((has_audio && audio.is_none()) || (has_video && video.is_none()))
     {
-        let next = if let Some(tok) = stop {
-            tokio::select! {
-                biased;
-                _ = tok.cancelled() => return Err(LookaheadError::Cancelled),
-                res = tokio::time::timeout_at(deadline, subscription.recv()) => res,
+        let stop_cancelled = async {
+            match stop {
+                Some(tok) => tok.cancelled().await,
+                None => std::future::pending().await,
             }
-        } else {
-            tokio::time::timeout_at(deadline, subscription.recv()).await
+        };
+        let grant_expired = async {
+            match grant {
+                Some(g) => g.expired().await,
+                None => std::future::pending().await,
+            }
+        };
+        let next = tokio::select! {
+            biased;
+            _ = stop_cancelled => return Err(LookaheadError::Cancelled),
+            _ = grant_expired => return Err(LookaheadError::Forbidden),
+            res = tokio::time::timeout_at(deadline, subscription.recv()) => res,
         };
 
         let Ok(received) = next else { break };
@@ -67,5 +83,8 @@ pub(crate) async fn resolve_codecs_lookahead(
         pending.push_back(frame);
     }
 
+    if grant.is_some_and(Grant::is_expired) {
+        return Err(LookaheadError::Forbidden);
+    }
     Ok(pending)
 }

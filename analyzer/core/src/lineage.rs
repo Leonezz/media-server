@@ -127,7 +127,9 @@ impl PayloadKind {
             | InspectTarget::HevcNalu => Self::EbspNal,
             InspectTarget::RtspRequest
             | InspectTarget::RtspResponse
-            | InspectTarget::SdpSession => Self::TextUtf8,
+            | InspectTarget::SdpSession
+            | InspectTarget::HlsPlaylist
+            | InspectTarget::DashMpd => Self::TextUtf8,
             InspectTarget::Http(kind) if kind.is_text() => Self::TextUtf8,
             _ => Self::Binary,
         }

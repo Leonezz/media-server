@@ -271,7 +271,23 @@ impl WireInspect for SampleGroupDescriptionBox {
             if entry_count == 0 {
                 Some(0usize)
             } else if grouping_type == FourCC::ROLL {
+                let expected = entry_count
+                    .checked_mul(2)
+                    .ok_or(Mp4FormatError::SizeOverflow("sgpd roll entries"))?;
+                if c.remaining() < expected {
+                    return Err(Mp4FormatError::BoxTruncated {
+                        box_type: FourCC::SGPD,
+                        expected: expected as u64,
+                        actual: c.remaining() as u64,
+                    });
+                }
                 Some(2usize)
+            } else if c.remaining() < entry_count {
+                return Err(Mp4FormatError::BoxTruncated {
+                    box_type: FourCC::SGPD,
+                    expected: entry_count as u64,
+                    actual: c.remaining() as u64,
+                });
             } else if c.remaining().is_multiple_of(entry_count) {
                 Some(c.remaining() / entry_count)
             } else {
@@ -285,6 +301,23 @@ impl WireInspect for SampleGroupDescriptionBox {
                 });
             }
         } else {
+            if let Some(def_len) = default_length {
+                let min_per_entry = if def_len == 0 {
+                    4usize
+                } else {
+                    def_len as usize
+                };
+                let min_total = entry_count
+                    .checked_mul(min_per_entry)
+                    .ok_or(Mp4FormatError::SizeOverflow("sgpd entries"))?;
+                if c.remaining() < min_total {
+                    return Err(Mp4FormatError::BoxTruncated {
+                        box_type: FourCC::SGPD,
+                        expected: min_total as u64,
+                        actual: c.remaining() as u64,
+                    });
+                }
+            }
             None
         };
 
@@ -333,6 +366,12 @@ impl WireEncode for SampleGroupDescriptionBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version > 2 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::SGPD,
+                version: self.full_header.version,
+            });
+        }
         let count = u32::try_from(self.entries.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("sgpd entry count"))?;
         let version = if self.default_sample_description_index.is_some() {
@@ -342,6 +381,41 @@ impl WireEncode for SampleGroupDescriptionBox {
         } else {
             self.full_header.version
         };
+        if version == 0 {
+            if let Some(first) = self.entries.first() {
+                let first_len = first.payload.len();
+                if first_len == 0 {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::SGPD,
+                        field: "entries",
+                        reason: "sgpd v0 entries must have non-zero length".to_owned(),
+                    });
+                }
+                if self.grouping_type == FourCC::ROLL && first_len != 2 {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::SGPD,
+                        field: "entries",
+                        reason: "sgpd v0 roll entries must be 2 bytes".to_owned(),
+                    });
+                }
+                if self.entries.iter().any(|e| e.payload.len() != first_len) {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::SGPD,
+                        field: "entries",
+                        reason: "sgpd v0 entries must all have identical length".to_owned(),
+                    });
+                }
+            }
+        } else {
+            let dl = self.default_length.unwrap_or(0);
+            if dl > 0 && self.entries.iter().any(|e| e.payload.len() != dl as usize) {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SGPD,
+                    field: "entries",
+                    reason: format!("sgpd entry payload length does not match default_length {dl}"),
+                });
+            }
+        }
         let hdr = FullBoxHeader::new(version, self.full_header.flags);
         hdr.encode(writer)?;
         writer.write_slice(self.grouping_type.as_bytes());

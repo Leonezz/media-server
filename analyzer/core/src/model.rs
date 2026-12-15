@@ -146,6 +146,9 @@ pub enum InspectTarget {
     RtspResponse,
     RtspInterleaved,
     SdpSession,
+    IsobmffBox,
+    HlsPlaylist,
+    DashMpd,
     RawBytes,
     Http(HttpPartKind),
 }

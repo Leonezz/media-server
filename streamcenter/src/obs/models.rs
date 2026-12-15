@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use stream_types::EndpointInfo;
+
+use serde::{Deserialize, Serialize};
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use observability::StallStats;
-use serde::{Deserialize, Serialize};
+use stream_types::EndpointInfo;
 
 use crate::{
     events::SubscriptionId,

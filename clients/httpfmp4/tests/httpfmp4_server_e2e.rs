@@ -288,3 +288,34 @@ async fn e2e_httpfmp4_pull_stop_control() {
     assert!(rep.frames_emitted > 0);
     pub_handle.close().await.unwrap();
 }
+
+#[test]
+fn demux_engine_reports_box_boundary_across_partial_pushes() {
+    use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+    use mp4_adapter::live::Fmp4StreamDemuxConfig;
+
+    let mut demux = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    assert!(demux.is_at_box_boundary());
+    let mut out = Vec::new();
+    let mut tap = client_utils::tap::NoopTap;
+    // Feed first 6 bytes of a 16-byte `free` box (`00 00 00 10 'f' 'r' 'e' 'e' + 8 zero bytes`)
+    let box_bytes = b"\x00\x00\x00\x10free\x00\x00\x00\x00\x00\x00\x00\x00";
+    demux
+        .push_bytes(
+            &box_bytes[..6],
+            std::time::Instant::now(),
+            &mut tap,
+            &mut out,
+        )
+        .unwrap();
+    assert!(!demux.is_at_box_boundary());
+    demux
+        .push_bytes(
+            &box_bytes[6..],
+            std::time::Instant::now(),
+            &mut tap,
+            &mut out,
+        )
+        .unwrap();
+    assert!(demux.is_at_box_boundary());
+}

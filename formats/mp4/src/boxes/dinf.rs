@@ -85,6 +85,19 @@ impl WireEncode for DataEntryUrlBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version != 0 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::URL_,
+                version: self.full_header.version,
+            });
+        }
+        if self.location.contains('\0') {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::URL_,
+                field: "location",
+                reason: "url location must not contain embedded NUL".to_owned(),
+            });
+        }
         self.full_header.encode(writer)?;
         if !self.is_self_contained() || !self.location.is_empty() {
             writer.write_slice(self.location.as_bytes());
@@ -160,6 +173,26 @@ impl WireEncode for DataEntryUrnBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version != 0 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::URN_,
+                version: self.full_header.version,
+            });
+        }
+        if self.name.contains('\0') {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::URN_,
+                field: "name",
+                reason: "urn name must not contain embedded NUL".to_owned(),
+            });
+        }
+        if self.location.contains('\0') {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::URN_,
+                field: "location",
+                reason: "urn location must not contain embedded NUL".to_owned(),
+            });
+        }
         self.full_header.encode(writer)?;
         if (self.full_header.flags & SELF_CONTAINED_FLAG) == 0
             || !self.name.is_empty()

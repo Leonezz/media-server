@@ -14,6 +14,7 @@ use codec_h264::{
 use codec_hevc::{hvcc::HevcDecoderConfigurationRecord, nalu::HevcNalUnit};
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::header::Vp9FrameHeader;
+use dash_formats::mpd::Mpd;
 use flv_formats::{
     header::FLVHeader,
     tag::{
@@ -21,6 +22,8 @@ use flv_formats::{
         video_tag_header::CodecID, video_tag_header::VideoTagHeader,
     },
 };
+use hls_formats::playlist::HlsPlaylist;
+use mp4_formats::mp4_box::Mp4Box;
 use rtp_formats::{
     codec::h264::packet::RtpH264Packet, packet::RtpTrivialPacket,
     rtcp::compound_packet::RtcpCompoundPacket,
@@ -163,6 +166,9 @@ fn inspect_target_bytes(
         InspectTarget::RtspRequest => inspect_text_bytes::<RtspRequest>(&slice),
         InspectTarget::RtspResponse => inspect_text_bytes::<RtspResponse>(&slice),
         InspectTarget::SdpSession => inspect_text_bytes::<Sdp>(&slice),
+        InspectTarget::IsobmffBox => from_report(&slice, Mp4Box::inspect_bytes(slice.clone())),
+        InspectTarget::HlsPlaylist => inspect_text_bytes::<HlsPlaylist>(&slice),
+        InspectTarget::DashMpd => inspect_text_bytes::<Mpd>(&slice),
         InspectTarget::Http(kind) => http::inspect(kind, &slice),
         InspectTarget::RawBytes => match &backing {
             ByteBacking::Redacted { .. } => {
@@ -390,5 +396,95 @@ mod tests {
         assert!(idr_names.contains(&"avcc_nalu_stream"));
         assert!(idr_names.contains(&"nalu_length"));
         assert!(idr_names.contains(&"nalu"));
+    }
+
+    #[test]
+    fn inspects_isobmff_box_hls_playlist_and_dash_mpd_syntax_trees() {
+        use mp4_formats::{boxes::FileTypeBox, fourcc::FourCC, header::encode_box};
+
+        let ftyp_bytes = encode_box(
+            FourCC::FTYP,
+            &FileTypeBox {
+                major_brand: FourCC::ISOM,
+                minor_version: 512,
+                compatible_brands: vec![FourCC::ISOM, FourCC::ISO6, FourCC::CMFC],
+            },
+        )
+        .unwrap();
+
+        let hls_text = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.000,\nseg_0.m4s\n";
+        let mpd_text = br#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+  <Period id="0">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        let mut combined = Vec::new();
+        let ftyp_range = 0..ftyp_bytes.len();
+        combined.extend_from_slice(&ftyp_bytes);
+        let hls_start = combined.len();
+        combined.extend_from_slice(hls_text);
+        let hls_range = hls_start..combined.len();
+        let mpd_start = combined.len();
+        combined.extend_from_slice(mpd_text);
+        let mpd_range = mpd_start..combined.len();
+
+        let session = AnalysisSession::from_assembled(
+            crate::ByteSource::from_bytes("inspect_test.bin", Bytes::from(combined)),
+            crate::InputFormat::Unknown,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let bmff_view = inspect_layer(
+            &session,
+            &LineageLayer {
+                label: "ftyp".into(),
+                badge: "BMFF".into(),
+                byte_range: ftyp_range,
+                target: InspectTarget::IsobmffBox,
+            },
+        )
+        .unwrap();
+        assert_eq!(bmff_view.error_message, None);
+        assert_eq!(bmff_view.payload_kind, PayloadKind::Binary);
+        assert!(bmff_view.tree.nodes.len() > 3);
+        assert!(bmff_view.tree.find_by_path("major_brand").is_some());
+
+        let hls_view = inspect_layer(
+            &session,
+            &LineageLayer {
+                label: "index.m3u8".into(),
+                badge: "HLS".into(),
+                byte_range: hls_range,
+                target: InspectTarget::HlsPlaylist,
+            },
+        )
+        .unwrap();
+        assert_eq!(hls_view.error_message, None);
+        assert_eq!(hls_view.payload_kind, PayloadKind::TextUtf8);
+        assert!(hls_view.tree.nodes.len() > 3);
+
+        let mpd_view = inspect_layer(
+            &session,
+            &LineageLayer {
+                label: "manifest.mpd".into(),
+                badge: "DASH".into(),
+                byte_range: mpd_range,
+                target: InspectTarget::DashMpd,
+            },
+        )
+        .unwrap();
+        assert_eq!(mpd_view.error_message, None);
+        assert_eq!(mpd_view.payload_kind, PayloadKind::TextUtf8);
+        assert!(mpd_view.tree.nodes.len() > 3);
     }
 }

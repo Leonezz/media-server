@@ -3,9 +3,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
-use stream_types::StreamIdentifier;
 
 use tokio::sync::{Semaphore, mpsc};
+
+use stream_types::StreamIdentifier;
 
 use crate::{
     control::StreamControl,

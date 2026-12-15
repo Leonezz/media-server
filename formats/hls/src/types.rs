@@ -391,6 +391,25 @@ impl TextInspect for RenditionReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "hls_skip_info")]
+#[wire_transient(unknown_attribute)]
+pub struct SkipInfo {
+    pub skipped_segments: u64,
+    pub recently_removed_dateranges: Option<String>,
+}
+
+impl TextInspect for SkipInfo {
+    type Error = HlsFormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let raw = cursor.remaining_str().trim();
+        let attrs = raw.strip_prefix("#EXT-X-SKIP:").unwrap_or(raw);
+        parser::decode_skip_info_cursor(cursor, attrs)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(name = "hls_media_segment")]
 pub struct MediaSegment {

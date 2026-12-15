@@ -5,6 +5,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use tokio_util::bytes::Bytes;
+
 use dash_formats::types::SegmentTimelineEntry;
 use hls_formats::{
     playlist::MediaPlaylist,
@@ -16,7 +18,6 @@ use mp4_adapter::{
     cmaf::{CmafInitSegment, CmafPart, CmafPartMeta, CmafSegment},
     mux::encode_styp_box,
 };
-use tokio_util::bytes::Bytes;
 
 #[derive(Debug, Clone)]
 pub struct DashWindowSnapshot {
@@ -41,6 +42,7 @@ pub struct CmafCursor {
     pub current_msn: u64,
     pub ended: bool,
     pub failed: bool,
+    pub closed: bool,
 }
 
 #[derive(Debug)]
@@ -52,20 +54,27 @@ pub struct CmafWindow {
     pub init: Option<CmafInitSegment>,
     pub segments: VecDeque<CmafSegment>,
     pub part_cache: BTreeMap<(u64, u32), CmafPart>,
+    pub segment_part_counts: BTreeMap<u64, u32>,
     pub current_parts: Vec<CmafPartMeta>,
     pub cursor: CmafCursor,
+}
+
+#[inline]
+const fn ns_to_ms_round(ns: u64) -> u64 {
+    ns.saturating_add(500_000) / 1_000_000
 }
 
 impl CmafWindow {
     pub fn new(window_segments: usize) -> Self {
         Self {
-            window_segments: window_segments.max(2),
+            window_segments: window_segments.clamp(2, 128),
             part_window_segments: 3,
             styp_bytes: encode_styp_box().unwrap_or_default(),
             availability_start_unix_ms: now_unix_ms(),
             init: None,
             segments: VecDeque::new(),
             part_cache: BTreeMap::new(),
+            segment_part_counts: BTreeMap::new(),
             current_parts: Vec::new(),
             cursor: CmafCursor::default(),
         }
@@ -87,12 +96,28 @@ impl CmafWindow {
             independent: part.independent,
             size_bytes: part.bytes.len(),
         });
+        let completed_end_ns = self
+            .segments
+            .back()
+            .map_or(0, |s| s.start_ns.saturating_add(s.duration_ns));
+        let active_ns: u64 = self.current_parts.iter().map(|p| p.duration_ns).sum();
+        let emitted_ms = ns_to_ms_round(completed_end_ns.saturating_add(active_ns));
+        let max_ast = now_unix_ms().saturating_sub(i64::try_from(emitted_ms).unwrap_or(i64::MAX));
+        if self.availability_start_unix_ms > max_ast {
+            self.availability_start_unix_ms = max_ast;
+        }
         self.part_cache.insert(key, part);
         self.cursor.latest_part = Some(key);
     }
 
     pub fn push_segment(&mut self, seg: CmafSegment) {
         let msn = seg.msn;
+        let part_count = seg.parts.len() as u32;
+        let end_ms = ns_to_ms_round(seg.start_ns.saturating_add(seg.duration_ns));
+        let max_ast = now_unix_ms().saturating_sub(i64::try_from(end_ms).unwrap_or(i64::MAX));
+        if self.availability_start_unix_ms > max_ast {
+            self.availability_start_unix_ms = max_ast;
+        }
         self.current_parts.clear();
         self.segments.push_back(seg);
         while self.segments.len() > self.window_segments {
@@ -100,6 +125,13 @@ impl CmafWindow {
         }
         self.cursor.latest_msn = Some(msn);
         self.cursor.current_msn = msn + 1;
+
+        self.segment_part_counts.insert(msn, part_count);
+        let max_retained_counts = (self.window_segments as u64)
+            .saturating_mul(2)
+            .max(self.part_window_segments + 2);
+        let min_count_msn = msn.saturating_sub(max_retained_counts);
+        self.segment_part_counts.retain(|&k, _| k >= min_count_msn);
 
         let min_part_msn = msn.saturating_sub(self.part_window_segments);
         self.part_cache
@@ -112,6 +144,15 @@ impl CmafWindow {
 
     pub fn mark_failed(&mut self) {
         self.cursor.failed = true;
+    }
+
+    pub fn mark_closed(&mut self) {
+        self.cursor.closed = true;
+    }
+
+    #[inline]
+    pub fn finalized_part_count(&self, msn: u64) -> Option<u32> {
+        self.segment_part_counts.get(&msn).copied()
     }
 
     pub fn estimated_bandwidth_bps(&self) -> u64 {
@@ -173,48 +214,55 @@ impl CmafWindow {
 
         let mut timeline = Vec::with_capacity(self.segments.len() + 1);
         let mut window_duration_ms = 0u64;
-        let mut total_duration_ms = 0u64;
+        let mut prev_end_ms = self
+            .segments
+            .front()
+            .map_or(0, |first| ns_to_ms_round(first.start_ns));
 
         for seg in &self.segments {
-            let t_ms = seg.start_ns / 1_000_000;
-            let d_ms = (seg.duration_ns / 1_000_000).max(1);
+            let raw_end_ms = ns_to_ms_round(seg.start_ns.saturating_add(seg.duration_ns));
+            let end_ms = raw_end_ms.max(prev_end_ms.saturating_add(1));
+            let d_ms = end_ms - prev_end_ms;
             window_duration_ms = window_duration_ms.saturating_add(d_ms);
-            total_duration_ms = (seg.start_ns.saturating_add(seg.duration_ns)) / 1_000_000;
             timeline.push(SegmentTimelineEntry {
-                t: Some(t_ms),
+                t: Some(prev_end_ms),
                 d: d_ms,
                 r: None,
             });
+            prev_end_ms = end_ms;
         }
 
-        if has_active_cte_segment {
-            let active_parts_ms: u64 = self
-                .current_parts
-                .iter()
-                .map(|p| p.duration_ns)
-                .sum::<u64>()
-                / 1_000_000;
+        let total_duration_ms = if has_active_cte_segment {
+            let active_parts_ns: u64 = self.current_parts.iter().map(|p| p.duration_ns).sum();
+            let active_parts_ms = ns_to_ms_round(active_parts_ns);
             let d_ms = target_seg_ms.max(active_parts_ms).max(1);
             timeline.push(SegmentTimelineEntry {
-                t: Some(total_duration_ms),
+                t: Some(prev_end_ms),
                 d: d_ms,
                 r: None,
             });
             window_duration_ms = window_duration_ms.saturating_add(d_ms);
-        }
+            prev_end_ms.saturating_add(active_parts_ms.max(1))
+        } else {
+            prev_end_ms
+        };
+
+        let max_ast =
+            now_unix_ms().saturating_sub(i64::try_from(total_duration_ms).unwrap_or(i64::MAX));
+        let availability_start_unix_ms = self.availability_start_unix_ms.min(max_ast);
 
         Some(DashWindowSnapshot {
             init,
             bandwidth_bps: self.estimated_bandwidth_bps(),
-            availability_start_unix_ms: self.availability_start_unix_ms,
+            availability_start_unix_ms,
             start_number,
             timeline,
             has_active_cte_segment,
             ended: self.cursor.ended,
             target_seg_ms,
             part_target_ms,
-            window_duration_ms: window_duration_ms.max(target_seg_ms),
-            total_duration_ms: total_duration_ms.max(target_seg_ms),
+            window_duration_ms: window_duration_ms.max(1),
+            total_duration_ms: total_duration_ms.max(1),
         })
     }
 
@@ -222,6 +270,7 @@ impl CmafWindow {
         &self,
         configured_part_target_ns: u64,
         configured_target_seg_ns: u64,
+        query_suffix: &str,
     ) -> MediaPlaylist {
         let media_sequence = self
             .segments
@@ -252,7 +301,7 @@ impl CmafWindow {
         let part_hold_back = part_target * 3.0;
 
         let init_map = InitMap {
-            uri: "init.mp4".to_owned(),
+            uri: format!("init.mp4{query_suffix}"),
             byte_range: None,
         };
 
@@ -265,7 +314,7 @@ impl CmafWindow {
                 seg.parts
                     .iter()
                     .map(|p| PartialSegment {
-                        uri: format!("part_{}_{}.m4s", seg.msn, p.part_index),
+                        uri: format!("part_{}_{}.m4s{query_suffix}", seg.msn, p.part_index),
                         duration: (p.duration_ns as f64) / 1_000_000_000.0,
                         independent: p.independent,
                         byte_range: None,
@@ -280,7 +329,7 @@ impl CmafWindow {
                 sequence: seg.msn,
                 duration: (seg.duration_ns as f64) / 1_000_000_000.0,
                 title: None,
-                uri: format!("seg_{}.m4s", seg.msn),
+                uri: format!("seg_{}.m4s{query_suffix}", seg.msn),
                 byte_range: None,
                 discontinuity: false,
                 program_date_time: None,
@@ -297,7 +346,10 @@ impl CmafWindow {
             .current_parts
             .iter()
             .map(|p| PartialSegment {
-                uri: format!("part_{}_{}.m4s", self.cursor.current_msn, p.part_index),
+                uri: format!(
+                    "part_{}_{}.m4s{query_suffix}",
+                    self.cursor.current_msn, p.part_index
+                ),
                 duration: (p.duration_ns as f64) / 1_000_000_000.0,
                 independent: p.independent,
                 byte_range: None,
@@ -309,12 +361,28 @@ impl CmafWindow {
             let next_part_idx = self.current_parts.len() as u32;
             vec![PreloadHint {
                 hint_type: PreloadHintType::Part,
-                uri: format!("part_{}_{}.m4s", self.cursor.current_msn, next_part_idx),
+                uri: format!(
+                    "part_{}_{}.m4s{query_suffix}",
+                    self.cursor.current_msn, next_part_idx
+                ),
                 byte_range_start: None,
                 byte_range_length: None,
             }]
         } else {
             Vec::new()
+        };
+
+        let include_ll_parts = has_any_parts || !self.cursor.ended;
+        let part_inf = include_ll_parts.then_some(PartInf { part_target });
+        let server_control = if self.cursor.ended && !has_any_parts {
+            None
+        } else {
+            Some(ServerControl {
+                can_block_reload: !self.cursor.ended,
+                part_hold_back: part_inf.is_some().then_some(part_hold_back),
+                hold_back: Some((target_duration as f64) * 3.0),
+                can_skip_until: None,
+            })
         };
 
         MediaPlaylist {
@@ -328,19 +396,16 @@ impl CmafWindow {
             discontinuity_sequence: None,
             playlist_type: None,
             independent_segments: true,
-            server_control: Some(ServerControl {
-                can_block_reload: !self.cursor.ended,
-                part_hold_back: has_any_parts.then_some(part_hold_back),
-                hold_back: None,
-                can_skip_until: None,
-            }),
-            part_inf: (has_any_parts || !self.cursor.ended).then_some(PartInf { part_target }),
+            server_control,
+            part_inf,
+            skip: None,
             init_map: if segments.is_empty() && self.init.is_some() {
                 Some(init_map)
             } else {
                 None
             },
             segments,
+            trailing_init_map: None,
             trailing_parts,
             preload_hints,
             rendition_reports: Vec::new(),

@@ -154,6 +154,7 @@ pub fn spawn_protocol_pull_source(
                     http,
                     read_idle_timeout: cfg.global.idle_timeout,
                     extra_headers: parse_headers(&cfg.global.headers)?,
+                    low_latency: !cfg.global.no_low_latency,
                     preferred_layer: cfg.layer.clone(),
                     ..Default::default()
                 };
@@ -163,15 +164,20 @@ pub fn spawn_protocol_pull_source(
                 let stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
-                    ctrl_tx,
+                    ctrl_tx.clone(),
                     ClientControl::Stop,
                 );
-                let report = HlsClient::<DefaultHttpBackend>::new(client_cfg)
+                let sched = spawn_adaptive_http_controls(&cfg, ctrl_tx);
+                let report_res = HlsClient::<DefaultHttpBackend>::new(client_cfg)
                     .with_tap(tap.clone())
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
-                    .await?;
+                    .await;
                 stopper.abort();
+                for t in sched {
+                    t.abort();
+                }
                 tap.flush();
+                let report = report_res?;
                 Ok(SourceReport {
                     kind: "hls".into(),
                     target: Some(cfg.url),
@@ -195,6 +201,7 @@ pub fn spawn_protocol_pull_source(
                     http,
                     read_idle_timeout: cfg.global.idle_timeout,
                     extra_headers: parse_headers(&cfg.global.headers)?,
+                    low_latency: !cfg.global.no_low_latency,
                     preferred_layer: cfg.layer.clone(),
                     ..Default::default()
                 };
@@ -204,15 +211,20 @@ pub fn spawn_protocol_pull_source(
                 let stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
-                    ctrl_tx,
+                    ctrl_tx.clone(),
                     ClientControl::Stop,
                 );
-                let report = DashClient::<DefaultHttpBackend>::new(client_cfg)
+                let sched = spawn_adaptive_http_controls(&cfg, ctrl_tx);
+                let report_res = DashClient::<DefaultHttpBackend>::new(client_cfg)
                     .with_tap(tap.clone())
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
-                    .await?;
+                    .await;
                 stopper.abort();
+                for t in sched {
+                    t.abort();
+                }
                 tap.flush();
+                let report = report_res?;
                 Ok(SourceReport {
                     kind: "dash".into(),
                     target: Some(cfg.url),
@@ -462,6 +474,30 @@ fn spawn_cancel_bridge<C: Send + 'static>(
         tokio::time::sleep(Duration::from_secs(2)).await;
         hard_cancel.cancel();
     })
+}
+
+fn spawn_adaptive_http_controls(
+    cfg: &ProtocolPullConfig,
+    tx: mpsc::Sender<ClientControl>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    for sw in &cfg.switch_layer_after {
+        let tx = tx.clone();
+        let after = sw.after;
+        let rid = sw.rid.clone();
+        handles.push(tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(ClientControl::SelectLayer(rid)).await;
+        }));
+    }
+    if let Some(after) = cfg.auto_layer_after {
+        let tx = tx.clone();
+        handles.push(tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(ClientControl::SelectLayer(String::new())).await;
+        }));
+    }
+    handles
 }
 
 fn spawn_whep_controls(

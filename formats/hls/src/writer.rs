@@ -5,7 +5,7 @@ use std::fmt::Write;
 use crate::{
     errors::{HlsFormatError, HlsFormatResult},
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
-    types::{InitMap, PartialSegment, PreloadHint, RenditionReport, ServerControl},
+    types::{InitMap, PartialSegment, PreloadHint, RenditionReport, ServerControl, SkipInfo},
 };
 
 fn check_quoted_attr(name: &str, value: &str) -> HlsFormatResult<()> {
@@ -13,6 +13,17 @@ fn check_quoted_attr(name: &str, value: &str) -> HlsFormatResult<()> {
         return Err(HlsFormatError::InvalidAttribute {
             name: name.to_owned(),
             detail: "quoted HLS attribute must not contain quotes or line breaks".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_non_empty_quoted_attr(name: &str, value: &str) -> HlsFormatResult<()> {
+    check_quoted_attr(name, value)?;
+    if value.trim().is_empty() {
+        return Err(HlsFormatError::InvalidAttribute {
+            name: name.to_owned(),
+            detail: format!("quoted HLS attribute `{name}` must not be empty"),
         });
     }
     Ok(())
@@ -28,71 +39,157 @@ fn check_line_value(tag: &'static str, value: &str) -> HlsFormatResult<()> {
     Ok(())
 }
 
-/// Reject control characters (`\r`, `\n`, `\0`) or unescaped quotes (`"`) in interpolated fields.
+fn check_uri_line(tag: &'static str, value: &str) -> HlsFormatResult<()> {
+    check_line_value(tag, value)?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(HlsFormatError::InvalidTag {
+            tag,
+            detail: "HLS URI line must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    if trimmed.starts_with('#') {
+        return Err(HlsFormatError::InvalidTag {
+            tag,
+            detail: "HLS URI line must not start with `#`".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_non_negative_f64(context: &'static str, value: f64) -> HlsFormatResult<()> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(HlsFormatError::InvalidNumber {
+            context,
+            detail: format!("expected finite float >= 0.0, got `{value}`"),
+        });
+    }
+    Ok(())
+}
+
+fn check_positive_f64(context: &'static str, value: f64) -> HlsFormatResult<()> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(HlsFormatError::InvalidNumber {
+            context,
+            detail: format!("expected finite float > 0.0, got `{value}`"),
+        });
+    }
+    Ok(())
+}
+
+/// Reject control characters (`\r`, `\n`, `\0`), unescaped quotes (`"`), empty URIs/names, or invalid floats.
 pub(crate) fn validate_master_playlist(master: &MasterPlaylist) -> HlsFormatResult<()> {
     for media in &master.media {
-        check_quoted_attr("GROUP-ID", &media.group_id)?;
-        check_quoted_attr("NAME", &media.name)?;
+        check_non_empty_quoted_attr("GROUP-ID", &media.group_id)?;
+        check_non_empty_quoted_attr("NAME", &media.name)?;
         if let Some(ref lang) = media.language {
             check_quoted_attr("LANGUAGE", lang)?;
         }
         if let Some(ref uri) = media.uri {
-            check_quoted_attr("URI", uri)?;
+            check_non_empty_quoted_attr("URI", uri)?;
         }
     }
     for variant in &master.variants {
         if let Some(ref codecs) = variant.codecs {
             check_quoted_attr("CODECS", codecs)?;
         }
+        if let Some(fps) = variant.frame_rate {
+            check_positive_f64("FRAME-RATE", fps)?;
+        }
         if let Some(ref audio) = variant.audio {
             check_quoted_attr("AUDIO", audio)?;
         }
-        check_line_value("#EXT-X-STREAM-INF", &variant.uri)?;
+        check_uri_line("#EXT-X-STREAM-INF", &variant.uri)?;
     }
     Ok(())
 }
 
-/// Reject control characters (`\r`, `\n`, `\0`) or unescaped quotes (`"`) in interpolated fields.
+/// Reject control characters (`\r`, `\n`, `\0`), unescaped quotes (`"`), empty URIs, or invalid floats.
 pub(crate) fn validate_media_playlist(media: &MediaPlaylist) -> HlsFormatResult<()> {
+    if let Some(sc) = media.server_control {
+        if let Some(phb) = sc.part_hold_back {
+            check_non_negative_f64("PART-HOLD-BACK", phb)?;
+        }
+        if let Some(hb) = sc.hold_back {
+            check_non_negative_f64("HOLD-BACK", hb)?;
+        }
+        if let Some(skip_until) = sc.can_skip_until {
+            check_non_negative_f64("CAN-SKIP-UNTIL", skip_until)?;
+        }
+    }
+    if let Some(part_inf) = media.part_inf {
+        check_positive_f64("PART-TARGET", part_inf.part_target)?;
+    }
+    if let Some(ref skip_info) = media.skip
+        && let Some(ref dateranges) = skip_info.recently_removed_dateranges
+    {
+        check_quoted_attr("RECENTLY-REMOVED-DATERANGES", dateranges)?;
+    }
     if let Some(ref map) = media.init_map {
-        check_quoted_attr("URI", &map.uri)?;
+        check_non_empty_quoted_attr("URI", &map.uri)?;
     }
     for seg in &media.segments {
+        check_non_negative_f64("#EXTINF", seg.duration)?;
         if let Some(ref map) = seg.init_map {
-            check_quoted_attr("URI", &map.uri)?;
+            check_non_empty_quoted_attr("URI", &map.uri)?;
         }
         if let Some(ref pdt) = seg.program_date_time {
             check_line_value("#EXT-X-PROGRAM-DATE-TIME", pdt)?;
         }
         for part in &seg.parts {
-            check_quoted_attr("URI", &part.uri)?;
+            check_non_negative_f64("DURATION", part.duration)?;
+            check_non_empty_quoted_attr("URI", &part.uri)?;
         }
         if let Some(ref title) = seg.title {
             check_line_value("#EXTINF", title)?;
         }
-        check_line_value("#EXTINF", &seg.uri)?;
+        check_uri_line("#EXTINF", &seg.uri)?;
+    }
+    if let Some(ref map) = media.trailing_init_map {
+        check_non_empty_quoted_attr("URI", &map.uri)?;
     }
     for part in &media.trailing_parts {
-        check_quoted_attr("URI", &part.uri)?;
+        check_non_negative_f64("DURATION", part.duration)?;
+        check_non_empty_quoted_attr("URI", &part.uri)?;
     }
     for hint in &media.preload_hints {
-        check_quoted_attr("URI", &hint.uri)?;
+        check_non_empty_quoted_attr("URI", &hint.uri)?;
     }
     for report in &media.rendition_reports {
-        check_quoted_attr("URI", &report.uri)?;
+        check_non_empty_quoted_attr("URI", &report.uri)?;
     }
     Ok(())
 }
 
-fn write_sanitized_quoted<W: Write>(out: &mut W, val: &str, escape_uri: bool) -> std::fmt::Result {
+fn write_sanitized_quoted<W: Write>(
+    out: &mut W,
+    val: &str,
+    escape_uri: bool,
+    require_non_empty: bool,
+) -> std::fmt::Result {
     out.write_char('"')?;
+    let mut wrote_non_ws = false;
     for ch in val.chars() {
         match ch {
             '\r' | '\n' | '\0' => {}
-            '"' if escape_uri => out.write_str("%22")?,
-            '"' => out.write_char('\'')?,
-            _ => out.write_char(ch)?,
+            '"' if escape_uri => {
+                out.write_str("%22")?;
+                wrote_non_ws = true;
+            }
+            '"' => {
+                out.write_char('\'')?;
+                wrote_non_ws = true;
+            }
+            c => {
+                if !c.is_whitespace() {
+                    wrote_non_ws = true;
+                }
+                out.write_char(c)?;
+            }
         }
+    }
+    if require_non_empty && !wrote_non_ws {
+        out.write_char('_')?;
     }
     out.write_char('"')
 }
@@ -104,6 +201,22 @@ fn write_sanitized_line_str<W: Write>(out: &mut W, val: &str) -> std::fmt::Resul
         }
     }
     Ok(())
+}
+
+fn write_sanitized_uri_line<W: Write>(out: &mut W, val: &str) -> std::fmt::Result {
+    let cleaned: String = val
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        out.write_char('_')
+    } else if let Some(rest) = trimmed.strip_prefix('#') {
+        out.write_str("%23")?;
+        out.write_str(rest)
+    } else {
+        out.write_str(trimmed)
+    }
 }
 
 pub fn render_playlist(playlist: &HlsPlaylist) -> String {
@@ -140,12 +253,12 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
             "#EXT-X-MEDIA:TYPE={},GROUP-ID=",
             media.media_type.as_str()
         )?;
-        write_sanitized_quoted(out, &media.group_id, false)?;
+        write_sanitized_quoted(out, &media.group_id, false, true)?;
         out.write_str(",NAME=")?;
-        write_sanitized_quoted(out, &media.name, false)?;
+        write_sanitized_quoted(out, &media.name, false, true)?;
         if let Some(ref lang) = media.language {
             out.write_str(",LANGUAGE=")?;
-            write_sanitized_quoted(out, lang, false)?;
+            write_sanitized_quoted(out, lang, false, false)?;
         }
         if media.default {
             out.write_str(",DEFAULT=YES")?;
@@ -155,7 +268,7 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
         }
         if let Some(ref uri) = media.uri {
             out.write_str(",URI=")?;
-            write_sanitized_quoted(out, uri, true)?;
+            write_sanitized_quoted(out, uri, true, true)?;
         }
         out.write_char('\n')?;
     }
@@ -167,20 +280,20 @@ pub fn write_master_playlist<W: Write>(out: &mut W, master: &MasterPlaylist) -> 
         }
         if let Some(ref codecs) = variant.codecs {
             out.write_str(",CODECS=")?;
-            write_sanitized_quoted(out, codecs, false)?;
+            write_sanitized_quoted(out, codecs, false, false)?;
         }
         if let Some(res) = variant.resolution {
             write!(out, ",RESOLUTION={res}")?;
         }
         if let Some(fps) = variant.frame_rate {
-            write!(out, ",FRAME-RATE={}", format_duration(fps))?;
+            write!(out, ",FRAME-RATE={}", format_duration(fps.max(0.000_001)))?;
         }
         if let Some(ref audio) = variant.audio {
             out.write_str(",AUDIO=")?;
-            write_sanitized_quoted(out, audio, false)?;
+            write_sanitized_quoted(out, audio, false, false)?;
         }
         out.write_char('\n')?;
-        write_sanitized_line_str(out, &variant.uri)?;
+        write_sanitized_uri_line(out, &variant.uri)?;
         out.write_char('\n')?;
     }
 
@@ -216,8 +329,11 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
         writeln!(
             out,
             "#EXT-X-PART-INF:PART-TARGET={}",
-            format_duration(part_inf.part_target)
+            format_duration(part_inf.part_target.max(0.000_001))
         )?;
+    }
+    if let Some(ref skip_info) = media.skip {
+        write_skip_info(out, skip_info)?;
     }
 
     let mut active_map: Option<&InitMap> = None;
@@ -251,10 +367,13 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
             write_sanitized_line_str(out, title)?;
         }
         out.write_char('\n')?;
-        write_sanitized_line_str(out, &seg.uri)?;
+        write_sanitized_uri_line(out, &seg.uri)?;
         out.write_char('\n')?;
     }
 
+    if let Some(ref map) = media.trailing_init_map {
+        write_init_map(out, map)?;
+    }
     for part in &media.trailing_parts {
         write_part(out, part)?;
     }
@@ -276,6 +395,9 @@ fn write_server_control<W: Write>(out: &mut W, sc: ServerControl) -> std::fmt::R
     let mut first = true;
     if sc.can_block_reload {
         out.write_str("CAN-BLOCK-RELOAD=YES")?;
+        first = false;
+    } else if sc.part_hold_back.is_none() && sc.hold_back.is_none() && sc.can_skip_until.is_none() {
+        out.write_str("CAN-BLOCK-RELOAD=NO")?;
         first = false;
     }
     if let Some(phb) = sc.part_hold_back {
@@ -301,9 +423,22 @@ fn write_server_control<W: Write>(out: &mut W, sc: ServerControl) -> std::fmt::R
     out.write_char('\n')
 }
 
+fn write_skip_info<W: Write>(out: &mut W, skip: &SkipInfo) -> std::fmt::Result {
+    write!(
+        out,
+        "#EXT-X-SKIP:SKIPPED-SEGMENTS={}",
+        skip.skipped_segments
+    )?;
+    if let Some(ref dr) = skip.recently_removed_dateranges {
+        out.write_str(",RECENTLY-REMOVED-DATERANGES=")?;
+        write_sanitized_quoted(out, dr, false, false)?;
+    }
+    out.write_char('\n')
+}
+
 fn write_init_map<W: Write>(out: &mut W, map: &InitMap) -> std::fmt::Result {
     out.write_str("#EXT-X-MAP:URI=")?;
-    write_sanitized_quoted(out, &map.uri, true)?;
+    write_sanitized_quoted(out, &map.uri, true, true)?;
     if let Some(br) = map.byte_range {
         write!(out, ",BYTERANGE=\"{br}\"")?;
     }
@@ -316,7 +451,7 @@ fn write_part<W: Write>(out: &mut W, part: &PartialSegment) -> std::fmt::Result 
         "#EXT-X-PART:DURATION={},URI=",
         format_duration(part.duration),
     )?;
-    write_sanitized_quoted(out, &part.uri, true)?;
+    write_sanitized_quoted(out, &part.uri, true, true)?;
     if part.independent {
         out.write_str(",INDEPENDENT=YES")?;
     }
@@ -335,7 +470,7 @@ fn write_preload_hint<W: Write>(out: &mut W, hint: &PreloadHint) -> std::fmt::Re
         "#EXT-X-PRELOAD-HINT:TYPE={},URI=",
         hint.hint_type.as_str(),
     )?;
-    write_sanitized_quoted(out, &hint.uri, true)?;
+    write_sanitized_quoted(out, &hint.uri, true, true)?;
     if let Some(start) = hint.byte_range_start {
         write!(out, ",BYTERANGE-START={start}")?;
     }
@@ -347,7 +482,7 @@ fn write_preload_hint<W: Write>(out: &mut W, hint: &PreloadHint) -> std::fmt::Re
 
 fn write_rendition_report<W: Write>(out: &mut W, report: &RenditionReport) -> std::fmt::Result {
     out.write_str("#EXT-X-RENDITION-REPORT:URI=")?;
-    write_sanitized_quoted(out, &report.uri, true)?;
+    write_sanitized_quoted(out, &report.uri, true, true)?;
     if let Some(msn) = report.last_msn {
         write!(out, ",LAST-MSN={msn}")?;
     }
@@ -358,7 +493,12 @@ fn write_rendition_report<W: Write>(out: &mut W, report: &RenditionReport) -> st
 }
 
 fn format_duration(val: f64) -> String {
-    let formatted = format!("{val:.6}");
+    let safe = if val.is_finite() && val >= 0.0 {
+        val
+    } else {
+        0.0
+    };
+    let formatted = format!("{safe:.6}");
     let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
     if trimmed.is_empty() || !trimmed.contains('.') {
         format!("{trimmed}.0")

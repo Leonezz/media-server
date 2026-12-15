@@ -1,8 +1,10 @@
 //! Authentication is scoped to the same typed intent that the adapter consumes.
 use std::{fmt, future::Future, net::SocketAddr, pin::Pin, sync::Arc};
-use stream_types::{PlaybackOptions, PublicAttributes, StreamIdentifier};
+
 use tokio::time::Instant;
 use uuid::Uuid;
+
+use stream_types::{PlaybackOptions, PublicAttributes, StreamIdentifier};
 mod admission;
 mod credential;
 mod policy;

@@ -1,6 +1,8 @@
-use super::*;
 use clap::Parser;
+
 use ice_formats::IceServerConfig;
+
+use super::*;
 
 #[test]
 fn explicit_arguments_override_defaults() {
@@ -355,7 +357,7 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
             "--cmaf-window-segments",
             "8",
             "--cmaf-target-segment-duration-ms",
-            "4000",
+            "8000",
             "--cmaf-part-target-duration-ms",
             "400",
         ],
@@ -369,19 +371,49 @@ fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
     assert_eq!(cfg.cmaf_packager.window_segments, 8);
     assert_eq!(
         cfg.cmaf_packager.segmenter.target_segment_duration_ns,
-        4_000_000_000
+        8_000_000_000
     );
     assert_eq!(
         cfg.cmaf_packager.segmenter.part_target_duration_ns,
         400_000_000
     );
+    assert_eq!(cfg.cmaf_packager.block_timeout, Duration::from_secs(24));
 
     for bad in [
         ["--fmp4-fragment-mode", "invalid"].as_slice(),
+        ["--fmp4-fragment-mode", "low_latency"].as_slice(),
+        ["--fmp4-fragment-mode", "every_keyframe"].as_slice(),
         ["--cmaf-window-segments", "1"].as_slice(),
+        ["--cmaf-window-segments", "129"].as_slice(),
         ["--cmaf-target-segment-duration-ms", "100"].as_slice(),
+        ["--cmaf-target-segment-duration-ms", "60001"].as_slice(),
+        [
+            "--cmaf-target-segment-duration-ms",
+            "2000",
+            "--cmaf-part-target-duration-ms",
+            "2000",
+        ]
+        .as_slice(),
         ["--cmaf-part-target-duration-ms", "2500"].as_slice(),
     ] {
         assert!(load(bad, &[]).is_err(), "expected error for {:?}", bad);
+    }
+
+    for env_bad in [
+        ("YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS", "0"),
+        ("YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS", "60001"),
+        (
+            "YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS",
+            "18446744073709551615",
+        ),
+        ("YAM_HTTP_CMAF_IDLE_TIMEOUT_MS", "3999"),
+        ("YAM_HTTP_CMAF_IDLE_TIMEOUT_MS", "86400001"),
+        ("YAM_HTTP_CMAF_EOS_GRACE_MS", "3600001"),
+    ] {
+        assert!(
+            load(&[], &[env_bad]).is_err(),
+            "expected error for {:?}",
+            env_bad
+        );
     }
 }

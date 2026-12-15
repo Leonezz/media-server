@@ -283,8 +283,7 @@ async fn e2e_hyper_cmaf_push_and_httpfmp4_pull() {
         .await;
 }
 
-#[tokio::test]
-async fn e2e_cmaf_conflict_409_and_stop_control() {
+async fn run_cmaf_conflict_409_stop_and_cancel_suite<B: HttpClientBackend>() {
     let env = TestHttpEnv::start().await;
     let sid = StreamIdentifier::new("live".into(), "taken".into()).unwrap();
     let _active = env
@@ -300,21 +299,21 @@ async fn e2e_cmaf_conflict_409_and_stop_control() {
     }
     drop(frame_tx);
 
-    let err = CmafClient::<NativeHttp1Backend>::default()
+    let err = CmafClient::<B>::default()
         .push(&ingest_url, &mut frame_rx, None)
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        CmafClientError::UnexpectedHttpStatus { status: 409 }
-    ));
+    assert!(
+        matches!(err, CmafClientError::UnexpectedHttpStatus { status: 409 }),
+        "expected HTTP 409 Conflict, got {err:?}"
+    );
 
     // Verify Stop control on active CMAF push terminates promptly with 200 OK.
     let (live_tx, mut live_rx) = mpsc::channel::<MediaFrame>(16);
     let url_live_push = Url::parse(&format!("http://{}/cmaf/v1/live/stop_push", env.addr)).unwrap();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
     let push_task = tokio::spawn(async move {
-        CmafClient::<NativeHttp1Backend>::default()
+        CmafClient::<B>::default()
             .push(&url_live_push, &mut live_rx, Some(&mut ctrl_rx))
             .await
     });
@@ -333,4 +332,52 @@ async fn e2e_cmaf_conflict_409_and_stop_control() {
         .unwrap();
     assert_eq!(rep.response_head.status, 200);
     assert!(rep.bytes_sent > 0);
+
+    // Verify hard cancellation (`session.cancellation`) exits immediately with `ClientUtilsError::Cancelled`.
+    let (cancel_tx, mut cancel_rx) = mpsc::channel::<MediaFrame>(16);
+    let url_cancel = Url::parse(&format!("http://{}/cmaf/v1/live/cancel_push", env.addr)).unwrap();
+    let token = tokio_util::sync::CancellationToken::new();
+    let cfg = CmafClientConfig {
+        session: SessionOptions {
+            cancellation: token.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let cancel_task = tokio::spawn(async move {
+        CmafClient::<B>::new(cfg)
+            .push(&url_cancel, &mut cancel_rx, None)
+            .await
+    });
+    for frame in sample_frames() {
+        cancel_tx.send(frame).await.unwrap();
+    }
+    let cancel_sid = StreamIdentifier::new("live".into(), "cancel_push".into()).unwrap();
+    while env.center.describe(&cancel_sid).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    token.cancel();
+    let cancel_err = tokio::time::timeout(Duration::from_millis(500), cancel_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        cancel_err,
+        CmafClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn e2e_cmaf_conflict_409_and_stop_control_native() {
+    run_cmaf_conflict_409_stop_and_cancel_suite::<NativeHttp1Backend>().await;
+}
+
+#[cfg(feature = "hyper-client")]
+#[tokio::test]
+async fn e2e_cmaf_conflict_409_and_stop_control_hyper() {
+    run_cmaf_conflict_409_stop_and_cancel_suite::<
+        client_utils::http::hyper_backend::HyperHttpBackend,
+    >()
+    .await;
 }

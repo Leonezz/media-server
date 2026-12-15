@@ -1,8 +1,9 @@
 use std::io;
 
+use thiserror::Error;
+
 use mp4_adapter::errors::Mp4AdapterError;
 use stream_center::errors::StreamCenterError;
-use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CmafIngestSessionError {
@@ -16,11 +17,13 @@ pub enum CmafIngestSessionError {
     ReadIdleTimeout,
     #[error("CMAF ingest request body read failed: {0}")]
     BodyRead(String),
+    #[error("CMAF media frame ({0} bytes) exceeds publication budget")]
+    FrameTooLarge(usize),
     #[error("CMAF publish channel closed: {0}")]
     PublishClosed(String),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
-    #[error("stream center error: {0:?}")]
+    #[error("stream center error: {0}")]
     StreamCenterError(#[from] StreamCenterError),
     #[error("mp4 adapter error: {0}")]
     Mp4AdapterError(#[from] Mp4AdapterError),

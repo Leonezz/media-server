@@ -142,12 +142,23 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
             )
             .await?;
 
+        if let Some(early) = upload.early_response()
+            && !(200..300).contains(&early.status)
+        {
+            return Err(CmafClientError::UnexpectedHttpStatus {
+                status: early.status,
+            });
+        }
+
         let mut engine = CmafIngestMuxEngine::new(self.config.mux)?;
         let write_timeout = self.config.write_stall_timeout;
 
         loop {
             let next_frame = tokio::select! {
-                _ = session.cancellation.cancelled() => break,
+                biased;
+                _ = session.cancellation.cancelled() => {
+                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                }
                 command = recv_control(&mut control_rx) => {
                     if command == Some(ClientControl::Stop) {
                         break;
@@ -163,7 +174,8 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
 
             if let Some(chunk) = engine.push_frame(&frame, Instant::now(), &mut shared_tap)?
                 && let Some(early) =
-                    write_chunk_with_timeout(&mut upload, chunk, write_timeout).await?
+                    write_chunk_with_timeout(&mut upload, chunk, write_timeout, session).await?
+                && !(200..300).contains(&early.status)
             {
                 return Err(CmafClientError::UnexpectedHttpStatus {
                     status: early.status,
@@ -171,17 +183,24 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
             }
         }
 
-        if let Some(tail) = engine.flush(Instant::now(), &mut shared_tap)?
-            && let Some(early) = write_chunk_with_timeout(&mut upload, tail, write_timeout).await?
-        {
-            return Err(CmafClientError::UnexpectedHttpStatus {
-                status: early.status,
-            });
-        }
-
-        let (response_head, _body) = timeout(write_timeout, upload.finish())
-            .await
-            .map_err(|_| CmafClientError::WriteStallTimeout(write_timeout))??;
+        let (response_head, _body) = session
+            .until_cancelled(async {
+                timeout(write_timeout, async {
+                    if let Some(tail) = engine.flush(Instant::now(), &mut shared_tap)?
+                        && let Some(early) = upload.write_chunk(tail).await?
+                        && !(200..300).contains(&early.status)
+                    {
+                        return Err(CmafClientError::UnexpectedHttpStatus {
+                            status: early.status,
+                        });
+                    }
+                    let (head, body) = upload.finish().await?;
+                    Ok::<_, CmafClientError>((head, body))
+                })
+                .await
+                .map_err(|_| CmafClientError::WriteStallTimeout(write_timeout))?
+            })
+            .await?;
         if !(200..300).contains(&response_head.status) {
             return Err(CmafClientError::UnexpectedHttpStatus {
                 status: response_head.status,
@@ -203,11 +222,16 @@ async fn write_chunk_with_timeout<U: HttpStreamingUpload>(
     upload: &mut U,
     chunk: Bytes,
     stall_timeout: Duration,
+    session: &SessionOptions,
 ) -> CmafClientResult<Option<HttpResponseHead>> {
-    let res = timeout(stall_timeout, upload.write_chunk(chunk))
+    session
+        .until_cancelled(async {
+            let res = timeout(stall_timeout, upload.write_chunk(chunk))
+                .await
+                .map_err(|_| CmafClientError::WriteStallTimeout(stall_timeout))??;
+            Ok(res)
+        })
         .await
-        .map_err(|_| CmafClientError::WriteStallTimeout(stall_timeout))??;
-    Ok(res)
 }
 
 async fn recv_control(

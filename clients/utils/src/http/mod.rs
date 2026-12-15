@@ -70,8 +70,29 @@ pub trait HttpClientConnection: Send + 'static {
     }
 }
 
+/// RFC 9110 §10.1.1 wait window for `100 Continue` (or immediate rejection/redirect/challenge)
+/// before proceeding to transmit the chunked request body anyway.
+const EXPECT_CONTINUE_WAIT: Duration = Duration::from_millis(200);
+
 /// Streaming chunked HTTP/1.1 upload handle (`POST` / `PUT`) for live ingest protocols.
 pub trait HttpStreamingUpload: Send + 'static {
+    /// Returns an early final server response head if one was already received during startup
+    /// (`Expect: 100-continue`) or while streaming body chunks.
+    fn early_response(&self) -> Option<&HttpResponseHead> {
+        None
+    }
+
+    /// Wait up to `wait_timeout` after flushing request headers for either `100 Continue`
+    /// (`Ok(None)`), timeout expiry (`Ok(None)` so non-`100-continue` servers proceed seamlessly),
+    /// or an immediate final response head (`Ok(Some(head))`).
+    fn poll_continue_or_response(
+        &mut self,
+        wait_timeout: Duration,
+    ) -> impl Future<Output = ClientUtilsResult<Option<HttpResponseHead>>> + Send {
+        let _ = wait_timeout;
+        async { Ok(None) }
+    }
+
     /// Stream one non-empty payload chunk. Returns `Ok(Some(head))` if the server already
     /// responded early (e.g. `401`/`403`/`409`) so the caller can abort immediately.
     fn write_chunk(
@@ -197,7 +218,9 @@ impl<B: HttpClientBackend> HttpClient<B> {
         }
     }
 
-    /// Open a streaming chunked HTTP/1.1 upload (`POST`/`PUT`) validated against [`CredentialScope`].
+    /// Open a streaming chunked HTTP/1.1 upload (`POST`/`PUT`) validated against [`CredentialScope`],
+    /// negotiating `Expect: 100-continue`, same-scope `307`/`308` redirects, and `401` Basic/Digest
+    /// challenges before body transmission begins.
     pub async fn start_streaming_upload_with_tap<T: WireTap>(
         &self,
         url: &Url,
@@ -205,7 +228,7 @@ impl<B: HttpClientBackend> HttpClient<B> {
         extra_headers: Vec<(String, String)>,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<(Url, B::Upload<T>)> {
-        let policy = RequestPolicy::new(
+        let mut policy = RequestPolicy::new(
             &self.config,
             &self.scope,
             url,
@@ -213,15 +236,64 @@ impl<B: HttpClientBackend> HttpClient<B> {
             extra_headers,
             Bytes::new(),
         )?;
-        let req_head = policy.request()?;
-        let upload = B::start_streaming_upload(
-            &policy.endpoint,
-            req_head,
-            &self.config.tls,
-            self.config.connect_timeout,
-            tap,
-        )
-        .await?;
-        Ok((policy.url, upload))
+
+        loop {
+            let mut req_head = policy.request()?;
+            let mut await_continue = true;
+            if let Some((_, val)) = req_head
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Expect"))
+            {
+                if val.trim().is_empty() {
+                    req_head
+                        .headers
+                        .retain(|(k, _)| !k.eq_ignore_ascii_case("Expect"));
+                    await_continue = false;
+                } else {
+                    await_continue = val.eq_ignore_ascii_case("100-continue");
+                }
+            } else {
+                req_head.set_header("Expect", "100-continue");
+            }
+
+            let mut upload = B::start_streaming_upload(
+                &policy.endpoint,
+                req_head,
+                &self.config.tls,
+                self.config.connect_timeout,
+                tap.clone(),
+            )
+            .await?;
+
+            let early_head = if let Some(head) = upload.early_response().cloned() {
+                Some(head)
+            } else if await_continue {
+                upload
+                    .poll_continue_or_response(EXPECT_CONTINUE_WAIT)
+                    .await?
+            } else {
+                None
+            };
+
+            let Some(head) = early_head else {
+                return Ok((policy.url, upload));
+            };
+
+            // A streaming POST/PUT upload cannot be rewritten into a bodyless GET (303, or 301/302 on POST),
+            // though we still validate any Location header against ambiguous/cross-origin targets.
+            if head.status == 303
+                || (matches!(head.status, 301 | 302) && method == HttpMethod::Post)
+            {
+                if let Some(location) = head.location()? {
+                    let _ = self.scope.resolve(&policy.url, location)?;
+                }
+                return Ok((policy.url, upload));
+            }
+
+            let Next::Retry { .. } = policy.on_response(&head)? else {
+                return Ok((policy.url, upload));
+            };
+        }
     }
 }

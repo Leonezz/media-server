@@ -195,7 +195,7 @@ impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
 #[cfg(test)]
 mod tests {
     use tokio_util::bytes::Bytes;
-    use wire_codec::{WireDecode, WireEncode};
+    use wire_codec::{NodeStatus, WireCodecError, WireDecode, WireEncode, WireInspect};
 
     use super::*;
 
@@ -290,5 +290,53 @@ mod tests {
         let ext = decoded.sps_ext_related.as_ref().unwrap();
         assert_eq!(ext.chroma_format_idc, ChromaFormatIdc::Chroma444);
         assert_eq!(decoded.encode_to_bytes().unwrap(), wire);
+    }
+
+    #[test]
+    fn high_profile_tail_truncation_and_non_high_profile_encode_validation() {
+        let full_wire: &[u8] = &[
+            0x01, 0x64, 0x00, 0x1f, 0xff, 0xe0, 0x00, // High profile (100), 0 SPS, 0 PPS
+            0xfd, 0xf8, 0xf8, 0x00, // 4-byte SpsExtRelated
+        ];
+
+        // 0 trailing bytes -> omitted High-profile tail succeeds with None.
+        let omitted = Bytes::copy_from_slice(&full_wire[..7]);
+        let decoded = AvcDecoderConfigurationRecord::decode_exact(omitted.clone()).unwrap();
+        assert!(decoded.sps_ext_related.is_none());
+        let report_ok = AvcDecoderConfigurationRecord::inspect_bytes(omitted);
+        assert!(report_ok.is_ok());
+
+        // 1..=3 trailing bytes -> enters SpsExtRelated::decode_wire and fails with UnexpectedEof.
+        for tail_len in 1..=3 {
+            let truncated = Bytes::copy_from_slice(&full_wire[..7 + tail_len]);
+            let err = AvcDecoderConfigurationRecord::decode_exact(truncated.clone()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    H264CodecError::Wire(WireCodecError::UnexpectedEof { .. })
+                ),
+                "expected UnexpectedEof for tail_len={tail_len}, got {err:?}"
+            );
+            let report = AvcDecoderConfigurationRecord::inspect_bytes(truncated);
+            assert!(report.parsed.is_err());
+            assert!(
+                report
+                    .tree
+                    .nodes
+                    .iter()
+                    .any(|n| n.status == NodeStatus::Truncated),
+                "expected truncated node in syntax tree for tail_len={tail_len}"
+            );
+        }
+
+        // Encoding sps_ext_related with non-High profile (e.g. Baseline=66, Main=77) is rejected.
+        let mut with_ext =
+            AvcDecoderConfigurationRecord::decode_exact(Bytes::from_static(full_wire)).unwrap();
+        assert!(with_ext.sps_ext_related.is_some());
+        for bad_profile in [66u8, 77, 88] {
+            with_ext.avc_profile_indication = bad_profile;
+            let err = with_ext.encode_to_bytes().unwrap_err();
+            assert!(matches!(err, H264CodecError::SyntaxError(_)));
+        }
     }
 }

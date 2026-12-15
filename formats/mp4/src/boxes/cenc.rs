@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, SyntaxValue, WireCodecError,
+    WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{
@@ -44,17 +44,18 @@ impl WireInspect for ProtectionSystemSpecificHeaderBox {
             let count = c.u32_be(f.kid_count)? as usize;
             let expected = count
                 .checked_mul(16)
+                .and_then(|n| n.checked_add(4))
                 .ok_or(Mp4FormatError::SizeOverflow("pssh key_ids"))?;
-            if c.remaining() < expected + 4 {
+            if c.remaining() < expected {
                 return Err(Mp4FormatError::BoxTruncated {
                     box_type: FourCC::PSSH,
-                    expected: (expected + 4) as u64,
+                    expected: expected as u64,
                     actual: c.remaining() as u64,
                 });
             }
             key_ids.reserve(count);
-            for _ in 0..count {
-                let raw = c.bytes(f.key_ids, 16)?;
+            for idx in 0..count {
+                let raw = c.bytes_indexed(f.key_ids, idx as u32, 16)?;
                 let mut kid = [0u8; 16];
                 kid.copy_from_slice(&raw);
                 key_ids.push(kid);
@@ -91,6 +92,12 @@ impl WireEncode for ProtectionSystemSpecificHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version > 1 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::PSSH,
+                version: self.full_header.version,
+            });
+        }
         let data_size = u32::try_from(self.data.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("pssh data size"))?;
         let version = u8::from(self.full_header.version >= 1 || !self.key_ids.is_empty());
@@ -210,6 +217,21 @@ impl WireEncode for SchemeTypeBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version != 0 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::SCHM,
+                version: self.full_header.version,
+            });
+        }
+        if let Some(uri) = &self.scheme_uri
+            && uri.contains('\0')
+        {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SCHM,
+                field: "scheme_uri",
+                reason: "scheme_uri must not contain embedded NUL".to_owned(),
+            });
+        }
         let mut flags = self.full_header.flags;
         if self.scheme_uri.is_some() {
             flags |= 0x0000_0001;
@@ -310,11 +332,24 @@ impl WireEncode for TrackEncryptionBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version > 1 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::TENC,
+                version: self.full_header.version,
+            });
+        }
+        if self.default_crypt_byte_block > 15 || self.default_skip_byte_block > 15 {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::TENC,
+                field: "pattern",
+                reason: "default_crypt_byte_block and default_skip_byte_block must be <= 15"
+                    .to_owned(),
+            });
+        }
         let version = u8::from(
             self.full_header.version >= 1
                 || self.default_crypt_byte_block != 0
-                || self.default_skip_byte_block != 0
-                || self.default_constant_iv.is_some(),
+                || self.default_skip_byte_block != 0,
         );
         FullBoxHeader::new(version, self.full_header.flags).encode(writer)?;
         writer.write_u8(0);
@@ -560,14 +595,45 @@ impl WireEncode for SampleAuxiliaryInformationSizesBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version != 0 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::SAIZ,
+                version: self.full_header.version,
+            });
+        }
         let mut flags = self.full_header.flags;
-        if self.aux_info_type.is_some() || self.aux_info_type_parameter.is_some() {
-            flags |= 1;
+        let aux_fields = match (self.aux_info_type, self.aux_info_type_parameter) {
+            (Some(t), Some(p)) => {
+                flags |= 1;
+                Some((t, p))
+            }
+            (None, None) if (flags & 1) == 0 => None,
+            _ => {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SAIZ,
+                    field: "aux_info_type",
+                    reason: "aux_info_type, aux_info_type_parameter, and flags bit 0 must agree"
+                        .to_owned(),
+                });
+            }
+        };
+        if self.default_sample_info_size == 0
+            && self.sample_info_sizes.len() != self.sample_count as usize
+        {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SAIZ,
+                field: "sample_info_sizes",
+                reason: format!(
+                    "expected {} sample_info_sizes entries when default_sample_info_size == 0, got {}",
+                    self.sample_count,
+                    self.sample_info_sizes.len()
+                ),
+            });
         }
         FullBoxHeader::new(0, flags).encode(writer)?;
-        if (flags & 1) != 0 {
-            writer.write_slice(self.aux_info_type.unwrap_or(FourCC::FREE).as_bytes());
-            writer.write_u32_be(self.aux_info_type_parameter.unwrap_or(0));
+        if let Some((aux_type, aux_param)) = aux_fields {
+            writer.write_slice(aux_type.as_bytes());
+            writer.write_u32_be(aux_param);
         }
         writer.write_u8(self.default_sample_info_size);
         writer.write_u32_be(self.sample_count);
@@ -658,19 +724,37 @@ impl WireEncode for SampleAuxiliaryInformationOffsetsBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version > 1 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::SAIO,
+                version: self.full_header.version,
+            });
+        }
         let count = u32::try_from(self.offsets.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("saio entry count"))?;
         let mut flags = self.full_header.flags;
-        if self.aux_info_type.is_some() || self.aux_info_type_parameter.is_some() {
-            flags |= 1;
-        }
+        let aux_fields = match (self.aux_info_type, self.aux_info_type_parameter) {
+            (Some(t), Some(p)) => {
+                flags |= 1;
+                Some((t, p))
+            }
+            (None, None) if (flags & 1) == 0 => None,
+            _ => {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SAIO,
+                    field: "aux_info_type",
+                    reason: "aux_info_type, aux_info_type_parameter, and flags bit 0 must agree"
+                        .to_owned(),
+                });
+            }
+        };
         let version = u8::from(
             self.full_header.version >= 1 || self.offsets.iter().any(|&o| o > u64::from(u32::MAX)),
         );
         FullBoxHeader::new(version, flags).encode(writer)?;
-        if (flags & 1) != 0 {
-            writer.write_slice(self.aux_info_type.unwrap_or(FourCC::FREE).as_bytes());
-            writer.write_u32_be(self.aux_info_type_parameter.unwrap_or(0));
+        if let Some((aux_type, aux_param)) = aux_fields {
+            writer.write_slice(aux_type.as_bytes());
+            writer.write_u32_be(aux_param);
         }
         writer.write_u32_be(count);
         for &off in &self.offsets {
@@ -720,6 +804,30 @@ impl SampleEncryptionBox {
         use_subsamples: bool,
         entries: &[SampleEncryptionEntry],
     ) -> Mp4FormatResult<Self> {
+        if let Some(first) = entries.first() {
+            let iv_len = first.iv.len();
+            if !matches!(iv_len, 0 | 8 | 16) {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SENC,
+                    field: "iv",
+                    reason: format!("invalid senc IV length {iv_len}, expected 0, 8, or 16"),
+                });
+            }
+            if iv_len == 0 && !use_subsamples {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SENC,
+                    field: "iv",
+                    reason: "0-byte IV senc entries require use_subsamples == true".to_owned(),
+                });
+            }
+            if entries.iter().any(|e| e.iv.len() != iv_len) {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SENC,
+                    field: "iv",
+                    reason: "all senc entries must have identical IV length".to_owned(),
+                });
+            }
+        }
         let sample_count = u32::try_from(entries.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("senc sample_count"))?;
         let mut buf = BytesMut::new();
@@ -754,9 +862,40 @@ impl SampleEncryptionBox {
 
     /// Parse per-sample IVs and subsamples given the track's `per_sample_iv_size` (typically from `tenc`).
     pub fn parse_entries(&self, iv_size: u8) -> Mp4FormatResult<Vec<SampleEncryptionEntry>> {
+        if !matches!(iv_size, 0 | 8 | 16) {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: FourCC::SENC,
+                field: "iv_size",
+                reason: format!("invalid per_sample_iv_size {iv_size}, expected 0, 8, or 16"),
+            });
+        }
         let mut reader = ByteReader::from_bytes(self.payload.clone());
         let use_subsamples = self.uses_subsamples();
-        let mut entries = Vec::with_capacity((self.sample_count as usize).min(1024));
+        let min_entry_bytes = usize::from(iv_size) + if use_subsamples { 2 } else { 0 };
+        let count = self.sample_count as usize;
+        if min_entry_bytes == 0 {
+            if count > 0 {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::SENC,
+                    field: "sample_count",
+                    reason:
+                        "senc entries cannot have 0-byte IV without subsamples when sample_count > 0"
+                            .to_owned(),
+                });
+            }
+        } else {
+            let min_total = count
+                .checked_mul(min_entry_bytes)
+                .ok_or(Mp4FormatError::SizeOverflow("senc entries"))?;
+            if reader.remaining() < min_total {
+                return Err(Mp4FormatError::BoxTruncated {
+                    box_type: FourCC::SENC,
+                    expected: min_total as u64,
+                    actual: reader.remaining() as u64,
+                });
+            }
+        }
+        let mut entries = Vec::with_capacity(count.min(1024));
         for _ in 0..self.sample_count {
             let iv = reader.read_bytes(usize::from(iv_size))?;
             let mut subsamples = Vec::new();
@@ -781,6 +920,9 @@ impl SampleEncryptionBox {
                 }
             }
             entries.push(SampleEncryptionEntry { iv, subsamples });
+        }
+        if reader.has_remaining() {
+            return Err(WireCodecError::TrailingBytes(reader.remaining()).into());
         }
         Ok(entries)
     }

@@ -37,7 +37,10 @@ pub(crate) async fn serve(
     .into_body_stream()
     .await?;
     Ok((
-        [(header::CONTENT_TYPE, "video/x-flv")],
+        [
+            (header::CONTENT_TYPE, "video/x-flv"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
         Body::from_stream(body.take_until(async move { grant.expired().await })),
     )
         .into_response())

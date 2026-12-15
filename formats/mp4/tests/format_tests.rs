@@ -1345,14 +1345,17 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
         }],
         mfro: Some(MovieFragmentRandomAccessOffsetBox {
             full_header: FullBoxHeader::new(0, 0),
-            size: 128,
+            size: 0,
         }),
     };
+    let mfra_box_wire = encode_box(FourCC::MFRA, &mfra).unwrap();
+    let parsed_mfra = MovieFragmentRandomAccessBox::inspect_bytes(mfra.encode_to_bytes().unwrap())
+        .parsed
+        .unwrap();
+    assert_eq!(parsed_mfra.tfras, mfra.tfras);
     assert_eq!(
-        MovieFragmentRandomAccessBox::inspect_bytes(mfra.encode_to_bytes().unwrap())
-            .parsed
-            .unwrap(),
-        mfra
+        parsed_mfra.mfro.unwrap().size,
+        u32::try_from(mfra_box_wire.len()).unwrap()
     );
 
     let leva = LevelAssignmentBox {
@@ -1412,9 +1415,9 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
                 clean_aperture_width_d: 1,
                 clean_aperture_height_n: 1080,
                 clean_aperture_height_d: 1,
-                horiz_off_n: 0,
+                horiz_off_n: -16,
                 horiz_off_d: 1,
-                vert_off_n: 0,
+                vert_off_n: -8,
                 vert_off_d: 1,
             }),
             clli: Some(ContentLightLevelBox {
@@ -1715,4 +1718,386 @@ fn bitfield_boxes_and_urn_emit_distinct_wire_inspect_nodes() {
         .unwrap();
     assert_eq!(name_node.span.end, loc_node.span.start);
     assert!(name_node.span.effective_bits > 0 && loc_node.span.effective_bits > 0);
+}
+
+#[test]
+fn mp4_review_regressions_dos_bounds_and_strict_encode_decode() {
+    // 1. BoxHeader UUID <-> user_type consistency
+    let bad_uuid = BoxHeader {
+        box_type: FourCC::UUID,
+        user_type: None,
+        header_size: 8,
+        payload_size: Some(0),
+    };
+    assert!(matches!(
+        bad_uuid.encode_to_bytes(),
+        Err(Mp4FormatError::InvalidField {
+            field: "user_type",
+            ..
+        })
+    ));
+    let bad_non_uuid = BoxHeader {
+        box_type: FourCC::FREE,
+        user_type: Some([0x11; 16]),
+        header_size: 24,
+        payload_size: Some(0),
+    };
+    assert!(matches!(
+        bad_non_uuid.encode_to_bytes(),
+        Err(Mp4FormatError::InvalidField {
+            field: "user_type",
+            ..
+        })
+    ));
+
+    // 2. sgpd v0 u32::MAX zero-byte DoS & encode length checks
+    let mut sgpd_dos = Vec::new();
+    sgpd_dos.extend_from_slice(&[0, 0, 0, 0]); // v0
+    sgpd_dos.extend_from_slice(b"test");
+    sgpd_dos.extend_from_slice(&u32::MAX.to_be_bytes());
+    assert!(matches!(
+        SampleGroupDescriptionBox::decode_exact(Bytes::from(sgpd_dos)),
+        Err(Mp4FormatError::BoxTruncated {
+            box_type: FourCC::SGPD,
+            ..
+        })
+    ));
+    let bad_sgpd_v1 = SampleGroupDescriptionBox {
+        full_header: FullBoxHeader::new(1, 0),
+        grouping_type: FourCC::ROLL,
+        default_length: Some(4),
+        default_sample_description_index: None,
+        entries: vec![SampleGroupDescriptionEntry {
+            payload: Bytes::from_static(&[0, 1]),
+        }],
+    };
+    assert!(bad_sgpd_v1.encode_to_bytes().is_err());
+    let bad_sgpd_v0_empty = SampleGroupDescriptionBox {
+        full_header: FullBoxHeader::new(0, 0),
+        grouping_type: FourCC::new(*b"test"),
+        default_length: None,
+        default_sample_description_index: None,
+        entries: vec![SampleGroupDescriptionEntry {
+            payload: Bytes::new(),
+        }],
+    };
+    assert!(bad_sgpd_v0_empty.encode_to_bytes().is_err());
+
+    // 3. senc DoS (iv_size=0, !subsamples, sample_count=u32::MAX), TrailingBytes, from_entries checks
+    let senc_dos = SampleEncryptionBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_count: u32::MAX,
+        payload: Bytes::new(),
+    };
+    assert!(senc_dos.parse_entries(0).is_err());
+    let senc_trailing = SampleEncryptionBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_count: 1,
+        payload: Bytes::from_static(&[1, 2, 3, 4, 5, 6, 7, 8, 0xFF]),
+    };
+    assert!(matches!(
+        senc_trailing.parse_entries(8),
+        Err(Mp4FormatError::Wire(
+            wire_codec::WireCodecError::TrailingBytes(1)
+        ))
+    ));
+    assert!(
+        SampleEncryptionBox::from_entries(
+            false,
+            &[SampleEncryptionEntry {
+                iv: Bytes::new(),
+                subsamples: Vec::new(),
+            }]
+        )
+        .is_err()
+    );
+    assert!(
+        SampleEncryptionBox::from_entries(
+            true,
+            &[SampleEncryptionEntry {
+                iv: Bytes::from_static(&[1, 2, 3]),
+                subsamples: Vec::new(),
+            }]
+        )
+        .is_err()
+    );
+    assert!(
+        SampleEncryptionBox::from_entries(
+            true,
+            &[
+                SampleEncryptionEntry {
+                    iv: Bytes::from_static(&[0; 8]),
+                    subsamples: Vec::new(),
+                },
+                SampleEncryptionEntry {
+                    iv: Bytes::from_static(&[0; 16]),
+                    subsamples: Vec::new(),
+                },
+            ]
+        )
+        .is_err()
+    );
+
+    // 4. pssh indexed key_ids & version > 1 rejection
+    let pssh_v1 = ProtectionSystemSpecificHeaderBox {
+        full_header: FullBoxHeader::new(1, 0),
+        system_id: [0xAB; 16],
+        key_ids: vec![[0x01; 16], [0x02; 16]],
+        data: Bytes::new(),
+    };
+    let pssh_rep =
+        ProtectionSystemSpecificHeaderBox::inspect_bytes(pssh_v1.encode_to_bytes().unwrap());
+    let kid_indices: Vec<_> = pssh_rep
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "key_ids")
+        .map(|n| n.index)
+        .collect();
+    assert_eq!(kid_indices, vec![Some(0), Some(1)]);
+    let mut bad_pssh = pssh_v1;
+    bad_pssh.full_header.version = 2;
+    assert!(matches!(
+        bad_pssh.encode_to_bytes(),
+        Err(Mp4FormatError::UnsupportedVersion {
+            box_type: FourCC::PSSH,
+            version: 2
+        })
+    ));
+
+    // 5. tenc v0 constant IV stays v0 & crypt/skip > 15 rejected
+    let tenc_v0_const_iv = TrackEncryptionBox {
+        full_header: FullBoxHeader::new(0, 0),
+        default_crypt_byte_block: 0,
+        default_skip_byte_block: 0,
+        default_is_protected: 1,
+        default_per_sample_iv_size: 0,
+        default_kid: [0x44; 16],
+        default_constant_iv: Some(Bytes::from_static(&[0x99; 16])),
+    };
+    let tenc_wire = tenc_v0_const_iv.encode_to_bytes().unwrap();
+    assert_eq!(tenc_wire[0], 0); // stays version 0!
+    assert_eq!(
+        TrackEncryptionBox::decode_exact(tenc_wire).unwrap(),
+        tenc_v0_const_iv
+    );
+    let mut bad_tenc = tenc_v0_const_iv;
+    bad_tenc.default_crypt_byte_block = 16;
+    assert!(bad_tenc.encode_to_bytes().is_err());
+
+    // 6. saiz & saio validation
+    let bad_saiz_len = SampleAuxiliaryInformationSizesBox {
+        full_header: FullBoxHeader::new(0, 0),
+        aux_info_type: None,
+        aux_info_type_parameter: None,
+        default_sample_info_size: 0,
+        sample_count: 3,
+        sample_info_sizes: vec![8, 8],
+    };
+    assert!(bad_saiz_len.encode_to_bytes().is_err());
+    let bad_saiz_aux = SampleAuxiliaryInformationSizesBox {
+        full_header: FullBoxHeader::new(0, 1),
+        aux_info_type: None,
+        aux_info_type_parameter: None,
+        default_sample_info_size: 8,
+        sample_count: 1,
+        sample_info_sizes: Vec::new(),
+    };
+    assert!(bad_saiz_aux.encode_to_bytes().is_err());
+    let bad_saio_aux = SampleAuxiliaryInformationOffsetsBox {
+        full_header: FullBoxHeader::new(0, 0),
+        aux_info_type: None,
+        aux_info_type_parameter: Some(0),
+        offsets: vec![64],
+    };
+    assert!(bad_saio_aux.encode_to_bytes().is_err());
+
+    // 7. Embedded NUL rejection & emsg v0 single-span string + overflow check
+    assert!(
+        SchemeTypeBox {
+            full_header: FullBoxHeader::new(0, 1),
+            scheme_type: FourCC::new(*b"cenc"),
+            scheme_version: 1,
+            scheme_uri: Some("a\0b".to_owned()),
+        }
+        .encode_to_bytes()
+        .is_err()
+    );
+    assert!(
+        DataEntryUrlBox {
+            full_header: FullBoxHeader::new(0, 0),
+            location: "http://x\0y".to_owned(),
+        }
+        .encode_to_bytes()
+        .is_err()
+    );
+    assert!(
+        DataEntryUrnBox {
+            full_header: FullBoxHeader::new(0, 0),
+            name: "urn\0bad".to_owned(),
+            location: "http://ok".to_owned(),
+        }
+        .encode_to_bytes()
+        .is_err()
+    );
+    let emsg_v0 = EventMessageBox {
+        full_header: FullBoxHeader::new(0, 0),
+        scheme_id_uri: "urn:test".to_owned(),
+        value: "val".to_owned(),
+        timescale: 1000,
+        presentation_time: 500,
+        event_duration: 100,
+        id: 1,
+        message_data: Bytes::from_static(b"ok"),
+    };
+    let emsg_rep = EventMessageBox::inspect_bytes(emsg_v0.encode_to_bytes().unwrap());
+    assert!(emsg_rep.is_ok());
+    let uri_nodes: Vec<_> = emsg_rep
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| n.name() == "scheme_id_uri")
+        .collect();
+    assert_eq!(uri_nodes.len(), 1);
+    assert_eq!(uri_nodes[0].span.effective_bits, 9 * 8);
+
+    let mut emsg_v0_overflow = emsg_v0.clone();
+    emsg_v0_overflow.presentation_time = u64::from(u32::MAX) + 1;
+    assert!(emsg_v0_overflow.encode_to_bytes().is_err());
+    let mut emsg_bad_nul = emsg_v0;
+    emsg_bad_nul.scheme_id_uri = "urn:\0bad".to_owned();
+    assert!(emsg_bad_nul.encode_to_bytes().is_err());
+
+    // 8. tfra bitfields, multi-byte integer nodes, and overflow rejection
+    let tfra = TrackFragmentRandomAccessBox {
+        full_header: FullBoxHeader::new(0, 0),
+        track_id: 1,
+        length_size_of_traf_num: 0,   // 1 byte
+        length_size_of_trun_num: 1,   // 2 bytes
+        length_size_of_sample_num: 2, // 3 bytes
+        entries: vec![TrackFragmentRandomAccessEntry {
+            time: 1000,
+            moof_offset: 2000,
+            traf_number: 1,
+            trun_number: 300,
+            sample_number: 70_000,
+        }],
+    };
+    let tfra_rep = TrackFragmentRandomAccessBox::inspect_bytes(tfra.encode_to_bytes().unwrap());
+    assert!(tfra_rep.is_ok());
+    assert!(
+        tfra_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "length_size_of_traf_num" && n.span.effective_bits == 2)
+    );
+    assert!(
+        tfra_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "sample_number"
+                && n.span.effective_bits == 24
+                && n.value == SyntaxValue::UInt(70_000))
+    );
+    let mut tfra_overflow = tfra;
+    tfra_overflow.entries[0].traf_number = 256; // exceeds 1-byte max 255
+    assert!(tfra_overflow.encode_to_bytes().is_err());
+
+    // 9. leva unknown assignment_type > 4 rejected on decode & encode
+    let bad_leva = LevelAssignmentBox {
+        full_header: FullBoxHeader::new(0, 0),
+        levels: vec![LevelAssignment {
+            track_id: 1,
+            padding_flag: false,
+            kind: LevelAssignmentKind::Other(5),
+        }],
+    };
+    assert!(bad_leva.encode_to_bytes().is_err());
+    let bad_leva_wire = Bytes::from_static(&[0, 0, 0, 0, 1, 0, 0, 0, 1, 5]);
+    assert!(LevelAssignmentBox::decode_exact(bad_leva_wire.clone()).is_err());
+    assert!(
+        LevelAssignmentBox::inspect_bytes(bad_leva_wire)
+            .parsed
+            .is_err()
+    );
+
+    // 10. stsd u32::MAX DoS pre-check & ENCV/ENCA mismatch rejection
+    let mut stsd_dos = Vec::new();
+    stsd_dos.extend_from_slice(&[0, 0, 0, 0]);
+    stsd_dos.extend_from_slice(&u32::MAX.to_be_bytes());
+    assert!(SampleDescriptionBox::decode_exact(Bytes::from(stsd_dos)).is_err());
+
+    let dummy_sinf = ProtectionSchemeInfoBox {
+        frma: OriginalFormatBox {
+            data_format: FourCC::AVC1,
+        },
+        schm: None,
+        schi: None,
+        children: Vec::new(),
+    };
+    let bad_encv = SampleDescriptionBox {
+        full_header: FullBoxHeader::new(0, 0),
+        entries: vec![SampleEntry::Encrypted {
+            format: FourCC::ENCV,
+            visual: None,
+            audio: Some(AudioSampleEntryHeader::new(2, 48_000)),
+            sinf: dummy_sinf,
+            children: Vec::new(),
+        }],
+    };
+    assert!(bad_encv.encode_to_bytes().is_err());
+
+    // 11. colr nclx 1-bit full_range_flag & trun version/CTS range validation
+    let colr = ColourInformationBox {
+        colour_type: ColourType::Nclx {
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 1,
+            full_range_flag: true,
+        },
+    };
+    let colr_rep = ColourInformationBox::inspect_bytes(colr.encode_to_bytes().unwrap());
+    assert!(colr_rep.is_ok());
+    assert!(
+        colr_rep
+            .tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "full_range_flag" && n.span.effective_bits == 1)
+    );
+
+    let bad_trun_v0_neg = TrackRunBox {
+        full_header: FullBoxHeader::new(0, TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT),
+        sample_count: 1,
+        data_offset: None,
+        first_sample_flags: None,
+        samples: vec![TrunSample {
+            duration: None,
+            size: None,
+            flags: None,
+            composition_time_offset: Some(-100),
+        }],
+    };
+    assert!(bad_trun_v0_neg.encode_to_bytes().is_err());
+
+    let mut bad_trun_v2 = TrackRunBox {
+        full_header: FullBoxHeader::new(2, 0),
+        sample_count: 0,
+        data_offset: None,
+        first_sample_flags: None,
+        samples: Vec::new(),
+    };
+    assert!(bad_trun_v2.encode_to_bytes().is_err());
+    bad_trun_v2.full_header.version = 0;
+    let mut trun_wire = bad_trun_v2.encode_to_bytes().unwrap().to_vec();
+    trun_wire[0] = 2; // version 2 on wire
+    assert!(matches!(
+        TrackRunBox::decode_exact(Bytes::from(trun_wire)),
+        Err(Mp4FormatError::UnsupportedVersion {
+            box_type: FourCC::TRUN,
+            version: 2
+        })
+    ));
 }

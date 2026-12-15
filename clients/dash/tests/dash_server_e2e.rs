@@ -304,3 +304,163 @@ async fn e2e_dash_pull_stop_control() {
     assert!(rep.frames_emitted > 0);
     pub_handle.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn e2e_dash_multi_adaptation_set_query_token_and_truncation_detection() {
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let frames = build_frames(&[0, 200]);
+    let mut vmux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut v_chunks = Vec::new();
+    for f in &frames {
+        if matches!(f, MediaFrame::VideoConfig { .. } | MediaFrame::Video { .. }) {
+            v_chunks.extend(vmux.push_frame_traced(f).unwrap().into_chunks());
+        }
+    }
+    v_chunks.extend(vmux.flush_traced().unwrap());
+    let v_init = v_chunks.iter().find(|c| c.is_init).unwrap().bytes.clone();
+    let v_seg: Bytes = v_chunks
+        .iter()
+        .filter(|c| !c.is_init)
+        .flat_map(|c| c.bytes.iter().copied())
+        .collect::<Vec<u8>>()
+        .into();
+
+    let mut amux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: false,
+        expect_audio: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut a_chunks = Vec::new();
+    for f in &frames {
+        if matches!(f, MediaFrame::AudioConfig { .. } | MediaFrame::Audio { .. }) {
+            a_chunks.extend(amux.push_frame_traced(f).unwrap().into_chunks());
+        }
+    }
+    a_chunks.extend(amux.flush_traced().unwrap());
+    let a_init = a_chunks.iter().find(|c| c.is_init).unwrap().bytes.clone();
+    let a_seg: Bytes = a_chunks
+        .iter()
+        .filter(|c| !c.is_init)
+        .flat_map(|c| c.bytes.iter().copied())
+        .collect::<Vec<u8>>()
+        .into();
+
+    let mpd_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT0.4S">
+  <Period id="0">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="400" startNumber="1" initialization="v_init.mp4" media="v_seg_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000000" codecs="avc1.42c01e"/>
+    </AdaptationSet>
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4">
+      <SegmentTemplate timescale="1000" duration="400" startNumber="1" initialization="a_init.mp4" media="a_seg_$Number$.m4s"/>
+      <Representation id="a0" bandwidth="128000" codecs="opus"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let v_init_srv = v_init.clone();
+    let v_seg_srv = v_seg.clone();
+    let a_init_srv = a_init.clone();
+    let a_seg_srv = a_seg.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let v_i = v_init_srv.clone();
+            let v_s = v_seg_srv.clone();
+            let a_i = a_init_srv.clone();
+            let a_s = a_seg_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                    if !target.contains("token=dash_secret") {
+                        let resp = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                        let _ = sock.write_all(resp).await;
+                        continue;
+                    }
+                    let (ctype, body): (&str, &[u8]) = if target.starts_with("/manifest.mpd") {
+                        ("application/dash+xml", mpd_xml.as_bytes())
+                    } else if target.starts_with("/v_init.mp4") {
+                        ("video/mp4", &v_i)
+                    } else if target.starts_with("/v_seg_1.m4s") {
+                        ("video/mp4", &v_s)
+                    } else if target.starts_with("/a_init.mp4") {
+                        ("audio/mp4", &a_i)
+                    } else if target.starts_with("/a_seg_1.m4s") {
+                        ("audio/mp4", &a_s)
+                    } else if target.starts_with("/trunc_manifest.mpd") {
+                        let trunc_mpd = mpd_xml.replace("v_seg_$Number$.m4s", "trunc_$Number$.m4s");
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: {}\r\n\r\n",
+                            trunc_mpd.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(trunc_mpd.as_bytes()).await;
+                        continue;
+                    } else if target.starts_with("/trunc_1.m4s") {
+                        ("video/mp4", &v_s[..v_s.len() - 3])
+                    } else {
+                        let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                        let _ = sock.write_all(resp).await;
+                        continue;
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            });
+        }
+    });
+
+    // 1. Multi-AdaptationSet + query token propagation succeeds and delivers both video and audio!
+    let url = Url::parse(&format!("http://{addr}/manifest.mpd?token=dash_secret")).unwrap();
+    let (mut sink, mut rx) = frame_channel(32);
+    let rep = DashClient::<NativeHttp1Backend>::default()
+        .pull_into_sink(&url, &mut sink)
+        .await
+        .unwrap();
+    drop(sink);
+    let info = rep.file_info.unwrap();
+    assert!(info.video_codec.is_some());
+    assert!(info.audio_codec.is_some());
+
+    let mut pulled = Vec::new();
+    while let Some(item) = rx.next().await {
+        pulled.push(item.frame);
+    }
+    assert!(pulled.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
+    assert!(pulled.iter().any(|f| matches!(f, MediaFrame::Audio { .. })));
+
+    // 2. Truncated segment box boundary returns explicit error!
+    let trunc_url = Url::parse(&format!(
+        "http://{addr}/trunc_manifest.mpd?token=dash_secret"
+    ))
+    .unwrap();
+    let (mut sink2, _rx2) = frame_channel(32);
+    let err = DashClient::<NativeHttp1Backend>::default()
+        .pull_into_sink(&trunc_url, &mut sink2)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        dash_client::errors::DashClientError::Mp4Adapter(_)
+    ));
+}

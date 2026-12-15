@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
-    WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
+    WireInspect, WireSchema,
 };
 
 use crate::{
@@ -34,7 +34,9 @@ pub enum ColourType {
 #[wire_transient(colour_primaries)]
 #[wire_transient(transfer_characteristics)]
 #[wire_transient(matrix_coefficients)]
+#[wire_scope(nclx_flags)]
 #[wire_transient(full_range_flag)]
+#[wire_transient(reserved)]
 #[wire_transient(icc_profile)]
 #[wire_transient(unknown_payload)]
 pub struct ColourInformationBox {
@@ -53,7 +55,12 @@ impl WireInspect for ColourInformationBox {
             let colour_primaries = c.u16_be(f.colour_primaries)?;
             let transfer_characteristics = c.u16_be(f.transfer_characteristics)?;
             let matrix_coefficients = c.u16_be(f.matrix_coefficients)?;
-            let full_range_flag = (c.u8(f.full_range_flag)? & 0x80) != 0;
+            let full_range_flag =
+                c.msb_fields::<1, _, _, Mp4FormatError, _>(f.nclx_flags, |b| {
+                    let flag = b.bit(f.full_range_flag)?;
+                    let _ = b.u8_bits(f.reserved, 7)?;
+                    Ok(flag)
+                })?;
             ColourType::Nclx {
                 colour_primaries,
                 transfer_characteristics,
@@ -128,9 +135,9 @@ pub struct CleanApertureBox {
     pub clean_aperture_width_d: u32,
     pub clean_aperture_height_n: u32,
     pub clean_aperture_height_d: u32,
-    pub horiz_off_n: u32,
+    pub horiz_off_n: i32,
     pub horiz_off_d: u32,
-    pub vert_off_n: u32,
+    pub vert_off_n: i32,
     pub vert_off_d: u32,
 }
 
@@ -145,9 +152,9 @@ impl WireInspect for CleanApertureBox {
             clean_aperture_width_d: c.u32_be(f.clean_aperture_width_d)?,
             clean_aperture_height_n: c.u32_be(f.clean_aperture_height_n)?,
             clean_aperture_height_d: c.u32_be(f.clean_aperture_height_d)?,
-            horiz_off_n: c.u32_be(f.horiz_off_n)?,
+            horiz_off_n: c.i32_be(f.horiz_off_n)?,
             horiz_off_d: c.u32_be(f.horiz_off_d)?,
-            vert_off_n: c.u32_be(f.vert_off_n)?,
+            vert_off_n: c.i32_be(f.vert_off_n)?,
             vert_off_d: c.u32_be(f.vert_off_d)?,
         })
     }
@@ -170,9 +177,9 @@ impl WireEncode for CleanApertureBox {
         writer.write_u32_be(self.clean_aperture_width_d);
         writer.write_u32_be(self.clean_aperture_height_n);
         writer.write_u32_be(self.clean_aperture_height_d);
-        writer.write_u32_be(self.horiz_off_n);
+        writer.write_i32_be(self.horiz_off_n);
         writer.write_u32_be(self.horiz_off_d);
-        writer.write_u32_be(self.vert_off_n);
+        writer.write_i32_be(self.vert_off_n);
         writer.write_u32_be(self.vert_off_d);
         Ok(())
     }

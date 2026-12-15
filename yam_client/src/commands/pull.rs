@@ -51,8 +51,8 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         let target = path.to_string_lossy();
         let sink = match detect_output_format(&target, args.out_format)? {
             FileOutputFormat::Flv => spawn_flv_file_sink(path.clone(), args.flv_mode),
-            FileOutputFormat::Mp4 => spawn_mp4_file_sink(path.clone()),
-            FileOutputFormat::Fmp4 => spawn_fmp4_sink(target.into_owned()),
+            FileOutputFormat::Mp4 => spawn_mp4_file_sink(path.clone(), cancel.clone()),
+            FileOutputFormat::Fmp4 => spawn_fmp4_sink(target.into_owned(), cancel.clone()),
         };
         sinks.push(sink);
     }

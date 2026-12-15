@@ -158,6 +158,12 @@ impl PendingChunk {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpSignalingKind {
+    HlsPlaylist,
+    DashMpd,
+}
+
 #[derive(Default)]
 struct HttpProgress {
     chunk: usize,
@@ -166,6 +172,10 @@ struct HttpProgress {
     /// Only a successful HTTP-FLV response is demuxed. Its header can straddle
     /// several HTTP records and carry an extended data_offset.
     flv_header: Option<[u8; 9]>,
+    signaling_kind: Option<HttpSignalingKind>,
+    signaling_ts_us: i64,
+    signaling_content_length: Option<usize>,
+    signaling_buf: BytesMut,
 }
 
 impl HttpProgress {
@@ -207,6 +217,7 @@ pub struct LiveSessionAccumulator {
     builder: SessionBuilder,
     flv: FlvTagIndexer,
     http: HttpProgress,
+    pending_http_req_sig: Option<HttpSignalingKind>,
     lineage: Lineage,
     video_track_idx: Option<usize>,
     audio_track_idx: Option<usize>,
@@ -245,6 +256,7 @@ impl LiveSessionAccumulator {
             builder: SessionBuilder::new(format, origin),
             flv: FlvTagIndexer::default(),
             http: HttpProgress::default(),
+            pending_http_req_sig: None,
             lineage: Lineage::default(),
             video_track_idx: None,
             audio_track_idx: None,
@@ -469,7 +481,7 @@ impl LiveSessionAccumulator {
                         (
                             "ISOBMFF".to_owned(),
                             Some(self.draft.packets.len() as u32),
-                            InspectTarget::RawBytes,
+                            InspectTarget::IsobmffBox,
                             format!("ISO BMFF `{tag}` ({}B)", payload.len()),
                         )
                     }
@@ -692,7 +704,47 @@ impl LiveSessionAccumulator {
     }
 
     pub(crate) fn finish_http(&mut self) -> bool {
-        self.finish_chunk(Bytes::new(), true)
+        let finished_chunk = self.finish_chunk(Bytes::new(), true);
+        let flushed_sig = self.flush_http_signaling();
+        finished_chunk || flushed_sig
+    }
+
+    fn flush_http_signaling(&mut self) -> bool {
+        let Some(sig_kind) = self.http.signaling_kind.take() else {
+            return false;
+        };
+        if self.http.signaling_buf.is_empty() {
+            return false;
+        }
+        let raw = self.http.signaling_buf.split().freeze();
+        let raw_text = String::from_utf8(raw.to_vec()).ok();
+        let (protocol, summary, inspect_target) = match sig_kind {
+            HttpSignalingKind::HlsPlaylist => (
+                "HLS".to_owned(),
+                format!("HLS Playlist ({}B)", raw.len()),
+                InspectTarget::HlsPlaylist,
+            ),
+            HttpSignalingKind::DashMpd => (
+                "DASH".to_owned(),
+                format!("DASH MPD ({}B)", raw.len()),
+                InspectTarget::DashMpd,
+            ),
+        };
+        let range = self.wire_buf.append(&raw);
+        let index = self.draft.signaling.len();
+        self.draft.signaling.push(SignalingEvent {
+            id: SignalingId(index as u32),
+            index,
+            timestamp_us: self.http.signaling_ts_us,
+            direction: "Rx".to_owned(),
+            protocol,
+            summary,
+            byte_range: range,
+            frame_id: None,
+            inspect_target,
+            raw_text,
+        });
+        true
     }
 
     fn finish_chunk(&mut self, suffix: Bytes, truncated: bool) -> bool {
@@ -739,6 +791,13 @@ impl LiveSessionAccumulator {
         data_range: Range<usize>,
         bytes: Bytes,
     ) {
+        if self.http.signaling_kind.is_some() && !data_range.is_empty() {
+            const MAX_SIG_BODY: usize = 2 * 1024 * 1024;
+            let data = &bytes[data_range.clone()];
+            if self.http.signaling_buf.len().saturating_add(data.len()) <= MAX_SIG_BODY {
+                self.http.signaling_buf.extend_from_slice(data);
+            }
+        }
         let media_range = self.http.map_payload(&bytes[data_range.clone()]);
         let index = self.draft.transport.len();
         self.draft.transport.push(TransportEvent {
@@ -758,10 +817,19 @@ impl LiveSessionAccumulator {
             http: Some(HttpRecord {
                 kind,
                 bytes,
-                data_range,
+                data_range: data_range.clone(),
                 media_range,
             }),
         });
+        let reached_cl = kind == HttpPartKind::Body
+            && self
+                .http
+                .signaling_content_length
+                .is_some_and(|cl| self.http.body_offset >= cl);
+        let reached_last_chunk = kind == HttpPartKind::Chunk && data_range.is_empty();
+        if reached_cl || reached_last_chunk {
+            self.flush_http_signaling();
+        }
     }
 
     fn handle_signaling(&mut self, ts_us: i64, sig: TapSignalingEvent) {
@@ -772,11 +840,28 @@ impl LiveSessionAccumulator {
                 raw_head,
             } => {
                 self.finish_http();
+                if direction == TapDir::Tx {
+                    self.pending_http_req_sig = detect_http_request_signaling(&raw_head);
+                }
+                let (signaling_kind, signaling_content_length) = if self.format != InputFormat::Flv
+                    && direction == TapDir::Rx
+                    && status_code == Some(200)
+                {
+                    detect_http_response_signaling(&raw_head, self.pending_http_req_sig.take())
+                } else {
+                    if direction == TapDir::Rx {
+                        self.pending_http_req_sig = None;
+                    }
+                    (None, None)
+                };
                 self.http = HttpProgress {
                     flv_header: (self.format == InputFormat::Flv
                         && direction == TapDir::Rx
                         && status_code == Some(200))
                     .then_some([0; 9]),
+                    signaling_kind,
+                    signaling_ts_us: ts_us,
+                    signaling_content_length,
                     ..HttpProgress::default()
                 };
                 let (kind, summary) = if direction == TapDir::Tx {
@@ -1280,6 +1365,65 @@ fn map_audio_codec(c: AudioCodecCommon, multistream: bool) -> CodecKind {
     }
 }
 
+fn detect_http_request_signaling(raw_head: &[u8]) -> Option<HttpSignalingKind> {
+    let first_line = raw_head.split(|&b| b == b'\n').next()?;
+    let target = std::str::from_utf8(first_line)
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(1)?;
+    let path = target
+        .split('?')
+        .next()
+        .unwrap_or(target)
+        .to_ascii_lowercase();
+    if path.ends_with(".m3u8") {
+        Some(HttpSignalingKind::HlsPlaylist)
+    } else if path.ends_with(".mpd") {
+        Some(HttpSignalingKind::DashMpd)
+    } else {
+        None
+    }
+}
+
+fn detect_http_response_signaling(
+    raw_head: &[u8],
+    req_hint: Option<HttpSignalingKind>,
+) -> (Option<HttpSignalingKind>, Option<usize>) {
+    let mut content_type: Option<String> = None;
+    let mut content_length: Option<usize> = None;
+    for raw_line in raw_head.split(|&b| b == b'\n').skip(1) {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = std::str::from_utf8(line)
+            .ok()
+            .and_then(|l| l.split_once(':'))
+        else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-type") {
+            content_type = Some(val.trim().to_ascii_lowercase());
+        } else if name.trim().eq_ignore_ascii_case("content-length") {
+            content_length = val.trim().parse::<usize>().ok();
+        }
+    }
+    let kind = if let Some(ct) = content_type.as_deref() {
+        if ct.contains("mpegurl") {
+            Some(HttpSignalingKind::HlsPlaylist)
+        } else if ct.contains("dash+xml") {
+            Some(HttpSignalingKind::DashMpd)
+        } else if ct.starts_with("video/") || ct.starts_with("audio/") || ct.contains("mp4") {
+            None
+        } else {
+            req_hint
+        }
+    } else {
+        req_hint
+    };
+    (kind, content_length)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1355,5 +1499,71 @@ mod tests {
             Some(48_000)
         );
         assert!(session.frames[6].is_corrupted);
+    }
+
+    #[test]
+    fn live_isobmff_box_and_hls_dash_manifests_map_to_typed_inspect_targets() {
+        use analyzer_core::{EntityAnchor, inspect_lineage_node};
+
+        let mut live = LiveSessionAccumulator::new(
+            "http://127.0.0.1:8000/hls/master.m3u8",
+            InputFormat::Unknown,
+        );
+        let now = Instant::now();
+
+        let playlist =
+            b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg_0.m4s\n";
+        live.push_tap_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: TapDir::Tx,
+                status_code: None,
+                raw_head: Bytes::from_static(
+                    b"GET /hls/index.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                ),
+            }),
+        );
+        live.push_tap_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: TapDir::Rx,
+                status_code: Some(200),
+                raw_head: Bytes::from(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n",
+                    playlist.len()
+                )),
+            }),
+        );
+        live.push_http_body(now, HttpBodyKind::Body, Bytes::from_static(playlist));
+
+        // 20-byte ISO BMFF `ftyp` box: size=20, type="ftyp", major="isom", minor=512, compat=["cmfc"]
+        let ftyp = Bytes::from_static(b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00cmfc");
+        live.push_tap_event(
+            now,
+            TapEvent::TransportUnit {
+                id: TapUnitId(1),
+                direction: TapDir::Rx,
+                kind: TapTransportKind::IsobmffBox { box_type: *b"ftyp" },
+                payload: ftyp,
+            },
+        );
+
+        let session = live.snapshot();
+        assert_eq!(session.packets.len(), 1);
+        assert_eq!(session.packets[0].inspect_target, InspectTarget::IsobmffBox);
+        let pkt_lineage = session.resolve_lineage(EntityAnchor::Packet(session.packets[0].id));
+        let pkt_view = inspect_lineage_node(&session, pkt_lineage.active_node().unwrap()).unwrap();
+        assert_eq!(pkt_view.error_message, None);
+        assert!(pkt_view.tree.find_by_path("major_brand").is_some());
+
+        assert_eq!(session.signaling.len(), 1);
+        assert_eq!(
+            session.signaling[0].inspect_target,
+            InspectTarget::HlsPlaylist
+        );
+        let sig_lineage = session.resolve_lineage(EntityAnchor::Signaling(session.signaling[0].id));
+        let sig_view = inspect_lineage_node(&session, sig_lineage.active_node().unwrap()).unwrap();
+        assert_eq!(sig_view.error_message, None);
+        assert!(sig_view.tree.nodes.len() > 3);
     }
 }

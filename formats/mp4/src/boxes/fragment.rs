@@ -443,6 +443,12 @@ impl WireInspect for TrackFragmentHeaderBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        if full_header.version > 1 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::TRUN,
+                version: full_header.version,
+            });
+        }
         let flags = full_header.flags;
         let track_id = c.u32_be(f.track_id)?;
         let base_data_offset = if (flags & TfhdFlags::BASE_DATA_OFFSET_PRESENT) != 0 {
@@ -682,6 +688,12 @@ impl WireInspect for TrackRunBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
+        if full_header.version > 1 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::TRUN,
+                version: full_header.version,
+            });
+        }
         let flags = full_header.flags;
         let sample_count = c.u32_be(f.sample_count)?;
         let data_offset = if (flags & TrunFlags::DATA_OFFSET_PRESENT) != 0 {
@@ -762,6 +774,12 @@ impl WireEncode for TrackRunBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version > 1 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::TRUN,
+                version: self.full_header.version,
+            });
+        }
         let mut effective_flags = 0u32;
         if self.data_offset.is_some() {
             effective_flags |= TrunFlags::DATA_OFFSET_PRESENT;
@@ -817,9 +835,23 @@ impl WireEncode for TrackRunBox {
             if (effective_flags & TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT) != 0 {
                 let raw = sample.composition_time_offset.unwrap_or(0);
                 if self.full_header.version == 0 {
-                    writer.write_u32_be(raw as u32);
+                    let v = u32::try_from(raw).map_err(|_| Mp4FormatError::InvalidField {
+                        box_type: FourCC::TRUN,
+                        field: "composition_time_offset",
+                        reason: format!(
+                            "trun v0 requires unsigned u32 composition_time_offset, got {raw}"
+                        ),
+                    })?;
+                    writer.write_u32_be(v);
                 } else {
-                    writer.write_i32_be(raw as i32);
+                    let v = i32::try_from(raw).map_err(|_| Mp4FormatError::InvalidField {
+                        box_type: FourCC::TRUN,
+                        field: "composition_time_offset",
+                        reason: format!(
+                            "trun v1 requires signed i32 composition_time_offset, got {raw}"
+                        ),
+                    })?;
+                    writer.write_i32_be(v);
                 }
             }
         }

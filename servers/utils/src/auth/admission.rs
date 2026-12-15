@@ -1,16 +1,19 @@
 //! One admission order for protocol adapters and established connections.
+use std::{sync::Arc, time::Duration};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
+use tokio::{sync::Semaphore, time::Instant};
+use uuid::Uuid;
+
+use stream_types::{LayerSelection, PlaybackOptions};
+
 use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
     AuthRequest, Authenticator, AuthorizedRequest, Decision, Grant, Identity, Intent,
     ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
     RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine, Subject, policy::earliest,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
-use stream_types::{LayerSelection, PlaybackOptions};
-use tokio::{sync::Semaphore, time::Instant};
-use uuid::Uuid;
 
 #[derive(Debug)]
 struct PublicViewer;
@@ -246,6 +249,11 @@ impl AuthorizedRequest<PlayIntent> {
     /// Re-evaluate admission policy when an authorized master/manifest request fans out to a
     /// fixed simulcast layer (preserving the verified subject and grant expiry).
     pub fn authorize_sub_play(&self, layer: LayerSelection) -> Result<Grant, AuthError> {
+        if !matches!(self.meta.protocol, AuthProtocol::Hls | AuthProtocol::Dash) {
+            return Err(AuthError::forbidden(
+                "sub-play layer expansion requires HLS or DASH",
+            ));
+        }
         let options = PlaybackOptions::new(
             self.payload.options.tracks(),
             self.payload.options.replay(),

@@ -1,6 +1,6 @@
 use std::{
-    fs::File,
-    io::{self, BufWriter, Write},
+    fs::{self, File},
+    io::{self, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -8,15 +8,62 @@ use std::{
 use media_core::MediaFrame;
 use mp4_adapter::{
     errors::Mp4AdapterError,
-    mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4MuxStats, Mp4Muxer},
+    mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4Muxer},
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::FileOutputFormat,
     errors::{ClientError, ClientResult},
     pipeline::{MediaSinkHandle, SinkReport},
 };
+
+/// File writer that defers `File::create` until the first non-empty write so setup failures,
+/// cancellations, or 0-frame sessions never leave a corrupt 0-byte `.mp4` / `.m4s` file on disk.
+struct LazyFileWriter {
+    path: PathBuf,
+    inner: Option<BufWriter<File>>,
+}
+
+impl LazyFileWriter {
+    fn new(path: PathBuf) -> Self {
+        Self { path, inner: None }
+    }
+
+    fn ensure_open(&mut self) -> io::Result<&mut BufWriter<File>> {
+        if self.inner.is_none() {
+            let file = File::create(&self.path)?;
+            self.inner = Some(BufWriter::new(file));
+        }
+        Ok(self.inner.as_mut().expect("opened above"))
+    }
+}
+
+impl Write for LazyFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_open()?.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.inner {
+            Some(w) => w.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Seek for LazyFileWriter {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        if self.inner.is_none() && matches!(pos, SeekFrom::Start(0) | SeekFrom::Current(0)) {
+            return Ok(0);
+        }
+        self.ensure_open()?.seek(pos)
+    }
+}
 
 /// Resolve the output container format from `target` (`"-"` or file path) and optional explicit `--out-format`.
 pub fn detect_output_format(
@@ -52,30 +99,52 @@ pub fn detect_output_format(
 }
 
 /// Spawn a standard seekable MP4 file sink (`ftyp` + `mdat` + `moov`).
-pub fn spawn_mp4_file_sink(path: PathBuf) -> MediaSinkHandle {
+pub fn spawn_mp4_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHandle {
     let (tx, mut rx) = mpsc::channel::<MediaFrame>(128);
     let task = tokio::spawn(async move {
         let join = tokio::task::spawn_blocking(move || -> ClientResult<SinkReport> {
             let started = Instant::now();
-            let file = File::create(&path)?;
-            let writer = BufWriter::new(file);
+            let writer = LazyFileWriter::new(path.clone());
             let mut muxer = Mp4Muxer::new(writer);
             let mut frames_consumed = 0u64;
+            let mut created_on_disk = false;
 
             while let Some(frame) = rx.blocking_recv() {
                 if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
                     frames_consumed += 1;
                 }
-                muxer.write_frame(&frame)?;
+                if let Err(err) = muxer.write_frame(&frame) {
+                    drop(muxer);
+                    if frames_consumed == 0 {
+                        let _ = fs::remove_file(&path);
+                    }
+                    return Err(err.into());
+                }
+                if frames_consumed > 0 {
+                    created_on_disk = true;
+                }
             }
 
-            let stats = match muxer.finish() {
-                Ok(stats) => stats,
-                Err(Mp4AdapterError::NoSupportedTracks) if frames_consumed == 0 => {
-                    Mp4MuxStats::default()
+            if frames_consumed == 0 {
+                drop(muxer);
+                if created_on_disk || path.exists() {
+                    let _ = fs::remove_file(&path);
                 }
-                Err(err) => return Err(err.into()),
-            };
+                if cancel.is_cancelled() {
+                    return Ok(SinkReport {
+                        kind: "mp4-file".into(),
+                        target: Some(path.display().to_string()),
+                        frames_consumed: 0,
+                        bytes_sent: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        stats: None,
+                        detail: None,
+                    });
+                }
+                return Err(Mp4AdapterError::NoSupportedTracks.into());
+            }
+
+            let stats = muxer.finish()?;
 
             Ok(SinkReport {
                 kind: "mp4-file".into(),
@@ -100,7 +169,7 @@ pub fn spawn_mp4_file_sink(path: PathBuf) -> MediaSinkHandle {
 }
 
 /// Spawn a non-seekable streaming fMP4 sink targeting either a file or stdout (`"-"`).
-pub fn spawn_fmp4_sink(target: String) -> MediaSinkHandle {
+pub fn spawn_fmp4_sink(target: String, cancel: CancellationToken) -> MediaSinkHandle {
     let (tx, mut rx) = mpsc::channel::<MediaFrame>(128);
     let task = tokio::spawn(async move {
         let join = tokio::task::spawn_blocking(move || -> ClientResult<SinkReport> {
@@ -114,7 +183,7 @@ pub fn spawn_fmp4_sink(target: String) -> MediaSinkHandle {
             let writer: Box<dyn Write> = if is_stdout {
                 Box::new(BufWriter::new(io::stdout().lock()))
             } else {
-                Box::new(BufWriter::new(File::create(&target)?))
+                Box::new(LazyFileWriter::new(PathBuf::from(&target)))
             };
 
             let mut muxer = Fmp4Muxer::new(writer, Fmp4MuxConfig::default());
@@ -124,16 +193,37 @@ pub fn spawn_fmp4_sink(target: String) -> MediaSinkHandle {
                 if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
                     frames_consumed += 1;
                 }
-                muxer.write_frame(&frame)?;
+                if let Err(err) = muxer.write_frame(&frame) {
+                    drop(muxer);
+                    if !is_stdout && frames_consumed == 0 {
+                        let _ = fs::remove_file(&target);
+                    }
+                    return Err(err.into());
+                }
             }
 
-            let stats = match muxer.finish() {
-                Ok(stats) => stats,
-                Err(Mp4AdapterError::NoSupportedTracks) if frames_consumed == 0 => {
-                    Mp4MuxStats::default()
+            if frames_consumed == 0 {
+                drop(muxer);
+                if !is_stdout {
+                    let _ = fs::remove_file(&target);
                 }
-                Err(err) => return Err(err.into()),
-            };
+                if cancel.is_cancelled() {
+                    return Ok(SinkReport {
+                        kind: kind.into(),
+                        target: Some(target),
+                        frames_consumed: 0,
+                        bytes_sent: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        stats: None,
+                        detail: Some(serde_json::json!({
+                            "fragments_written": 0u64
+                        })),
+                    });
+                }
+                return Err(Mp4AdapterError::NoSupportedTracks.into());
+            }
+
+            let stats = muxer.finish()?;
 
             Ok(SinkReport {
                 kind: kind.into(),
@@ -203,6 +293,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mp4_and_fmp4_sinks_do_not_create_empty_files_on_zero_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_mp4 = dir.path().join("empty.mp4");
+        let empty_m4s = dir.path().join("empty.m4s");
+
+        // 1. Uncancelled 0-frame EOF returns error and leaves no 0-byte file on disk.
+        let sink_mp4 = spawn_mp4_file_sink(empty_mp4.clone(), CancellationToken::new());
+        drop(sink_mp4.tx);
+        assert!(sink_mp4.task.await.unwrap().is_err());
+        assert!(!empty_mp4.exists());
+
+        let sink_m4s = spawn_fmp4_sink(empty_m4s.display().to_string(), CancellationToken::new());
+        drop(sink_m4s.tx);
+        assert!(sink_m4s.task.await.unwrap().is_err());
+        assert!(!empty_m4s.exists());
+
+        // 2. Explicitly cancelled 0-frame EOF returns Ok(0 frames) and still leaves no 0-byte file on disk.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let sink_mp4_c = spawn_mp4_file_sink(empty_mp4.clone(), cancel.clone());
+        drop(sink_mp4_c.tx);
+        let rep = sink_mp4_c.task.await.unwrap().unwrap();
+        assert_eq!(rep.frames_consumed, 0);
+        assert!(!empty_mp4.exists());
+
+        let sink_m4s_c = spawn_fmp4_sink(empty_m4s.display().to_string(), cancel);
+        drop(sink_m4s_c.tx);
+        let rep2 = sink_m4s_c.task.await.unwrap().unwrap();
+        assert_eq!(rep2.frames_consumed, 0);
+        assert!(!empty_m4s.exists());
+    }
+
+    #[tokio::test]
     async fn mp4_and_fmp4_sinks_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let mp4_path = dir.path().join("capture.mp4");
@@ -210,8 +333,8 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let src = spawn_synthetic_source(SyntheticArgs::default(), cancel.clone()).unwrap();
-        let mp4_sink = spawn_mp4_file_sink(mp4_path.clone());
-        let fmp4_sink = spawn_fmp4_sink(fmp4_path.display().to_string());
+        let mp4_sink = spawn_mp4_file_sink(mp4_path.clone(), cancel.clone());
+        let fmp4_sink = spawn_fmp4_sink(fmp4_path.display().to_string(), cancel.clone());
 
         let report = crate::pipeline::run_fanout_pump(
             src,

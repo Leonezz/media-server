@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::{FileInputFormat, FileOutputFormat, GlobalOpts, OutputFormat, PipeArgs},
     commands::spawn_ctrl_c_cancel,
-    errors::ClientResult,
+    errors::{ClientError, ClientResult},
     pipeline::{
         PipelineReport, run_fanout_pump,
         sinks::{
@@ -30,6 +30,12 @@ fn is_url(s: &str) -> bool {
 }
 
 pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<PipelineReport> {
+    if args.outputs.iter().filter(|o| o.as_str() == "-").count() > 1 {
+        return Err(ClientError::InvalidArgument(
+            "duplicate stdout output '-o -' is not allowed".to_owned(),
+        ));
+    }
+
     let cancel = CancellationToken::new();
     let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
     let tap = ClientTap::from_path(global.tap_out.as_deref())?;
@@ -115,8 +121,8 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         } else {
             let sink = match detect_output_format(output, args.out_format)? {
                 FileOutputFormat::Flv => spawn_flv_file_sink(PathBuf::from(output), args.flv_mode),
-                FileOutputFormat::Mp4 => spawn_mp4_file_sink(PathBuf::from(output)),
-                FileOutputFormat::Fmp4 => spawn_fmp4_sink(output.clone()),
+                FileOutputFormat::Mp4 => spawn_mp4_file_sink(PathBuf::from(output), cancel.clone()),
+                FileOutputFormat::Fmp4 => spawn_fmp4_sink(output.clone(), cancel.clone()),
             };
             sinks.push(sink);
         }
@@ -170,4 +176,45 @@ pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{
+        FlvOutputMode, IcePolicyChoice, MoqPublishModeChoice, MoqUnderlayChoice, PaceMode,
+        RtspTransportMode, SyntheticArgs, WhepModeChoice,
+    };
+
+    #[tokio::test]
+    async fn rejects_duplicate_stdout_outputs_upfront() {
+        let err = execute(
+            GlobalOpts::default(),
+            PipeArgs {
+                input: "synthetic".to_owned(),
+                outputs: vec!["-".to_owned(), "-".to_owned()],
+                in_format: None,
+                out_format: None,
+                in_protocol: None,
+                out_protocol: None,
+                loop_input: false,
+                pace: PaceMode::Asap,
+                video_track: None,
+                audio_track: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                duration: None,
+                max_frames: Some(1),
+                synthetic: SyntheticArgs::default(),
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_publish_mode: MoqPublishModeChoice::Publish,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ClientError::InvalidArgument(_)));
+    }
 }

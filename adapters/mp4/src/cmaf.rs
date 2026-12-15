@@ -12,11 +12,13 @@ use media_core::MediaFrame;
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     mux::{
-        BufferedSample, DEFAULT_VIDEO_STEP_TICKS, FragmentTrackBuffer, Mp4MuxStats, MuxAudioConfig,
-        MuxVideoConfig, PreparedTraf, VIDEO_TIMESCALE, build_cmaf_init_segment,
-        encode_fmp4_fragment, encode_styp_box, encode_video_sample_payload, prepare_track_fragment,
+        BufferedSample, DEFAULT_MAX_FRAGMENT_BYTES, DEFAULT_MAX_FRAGMENT_DURATION_NS,
+        DEFAULT_VIDEO_STEP_TICKS, FragmentTrackBuffer, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig,
+        PreparedTraf, VIDEO_TIMESCALE, audio_sample_intrinsic_ticks, build_cmaf_init_segment,
+        build_mux_audio_config, encode_fmp4_fragment, encode_styp_box, encode_video_sample_payload,
+        prepare_track_fragment,
     },
-    track::{encode_audio_sample_entry, encode_video_sample_entry, rfc6381_codec_string},
+    track::{encode_video_sample_entry, rfc6381_codec_string},
 };
 
 /// Configuration for [`CmafSegmenter`].
@@ -30,6 +32,10 @@ pub struct CmafSegmenterConfig {
     pub target_segment_duration_ns: u64,
     /// Target duration for each low-latency [`CmafPart`] inside a segment.
     pub part_target_duration_ns: u64,
+    /// Hard upper bound on segment duration before force-cutting a non-independent segment.
+    pub max_segment_duration_ns: u64,
+    /// Hard upper bound on buffered/accumulated bytes per segment before force-cutting.
+    pub max_segment_bytes: usize,
     /// Maximum buffered samples before emitting init when an expected track config has not arrived.
     pub max_pending_frames: usize,
     /// Maximum buffered payload bytes before emitting init when an expected track config has not arrived.
@@ -44,6 +50,8 @@ impl Default for CmafSegmenterConfig {
             min_segment_duration_ns: 500_000_000,
             target_segment_duration_ns: 2_000_000_000,
             part_target_duration_ns: 250_000_000,
+            max_segment_duration_ns: DEFAULT_MAX_FRAGMENT_DURATION_NS,
+            max_segment_bytes: DEFAULT_MAX_FRAGMENT_BYTES,
             max_pending_frames: 64,
             max_pending_bytes: 8 * 1024 * 1024,
         }
@@ -141,6 +149,7 @@ pub struct CmafSegmenter {
     seg_independent: bool,
     seg_part_metas: Vec<CmafPartMeta>,
     seg_raw_chunks: Vec<Bytes>,
+    seg_raw_bytes: usize,
     seg_duration_ns: u64,
     cumulative_duration_ns: u64,
 
@@ -175,6 +184,7 @@ impl CmafSegmenter {
             seg_independent: false,
             seg_part_metas: Vec::new(),
             seg_raw_chunks: Vec::new(),
+            seg_raw_bytes: 0,
             seg_duration_ns: 0,
             cumulative_duration_ns: 0,
             stats: Mp4MuxStats::default(),
@@ -213,6 +223,17 @@ impl CmafSegmenter {
         has_any_ready
             && (self.pending_samples() >= self.config.max_pending_frames
                 || self.pending_bytes >= self.config.max_pending_bytes)
+    }
+
+    #[inline]
+    fn active_segment_bytes(&self) -> usize {
+        self.seg_raw_bytes.saturating_add(self.pending_bytes)
+    }
+
+    fn is_audio_only_mode(&self) -> bool {
+        !self.config.expect_video
+            || (self.init_emitted && self.video_track_id.is_none())
+            || (self.video_cfg.is_none() && self.ready_for_init())
     }
 
     fn part_buffer_span_ns(&self, latest_dts_ns: u64) -> u64 {
@@ -273,7 +294,13 @@ impl CmafSegmenter {
         Ok(true)
     }
 
-    fn flush_part(&mut self, end_dts_ns: u64, events: &mut Vec<CmafEvent>) -> Mp4AdapterResult<()> {
+    fn flush_part(
+        &mut self,
+        end_dts_ns: u64,
+        next_video_dts_ns: Option<u64>,
+        next_audio_dts_ns: Option<u64>,
+        events: &mut Vec<CmafEvent>,
+    ) -> Mp4AdapterResult<()> {
         if self.video_buf.samples.is_empty() && self.audio_buf.samples.is_empty() {
             return Ok(());
         }
@@ -311,6 +338,7 @@ impl CmafSegmenter {
                 VIDEO_TIMESCALE,
                 DEFAULT_VIDEO_STEP_TICKS,
                 base_ns,
+                next_video_dts_ns,
                 &mut self.video_buf,
                 &mut mdat_payload,
             )?;
@@ -323,13 +351,15 @@ impl CmafSegmenter {
         if let Some(track_id) = self.audio_track_id
             && !self.audio_buf.samples.is_empty()
         {
-            let timescale = self.audio_cfg.as_ref().map_or(48_000, |c| c.timescale);
-            let default_step = (timescale / 50).max(1);
+            let (timescale, default_step) = self.audio_cfg.as_ref().map_or((48_000, 960), |c| {
+                (c.timescale, c.default_sample_ticks.max(1))
+            });
             let (traf, payload_len) = prepare_track_fragment(
                 track_id,
                 timescale,
                 default_step,
                 base_ns,
+                next_audio_dts_ns,
                 &mut self.audio_buf,
                 &mut mdat_payload,
             )?;
@@ -351,11 +381,19 @@ impl CmafSegmenter {
         standalone.extend_from_slice(&raw_moof_mdat);
         let part_bytes = standalone.freeze();
 
-        let part_start = self.part_start_dts_ns.unwrap_or(end_dts_ns);
+        let part_start = self
+            .part_start_dts_ns
+            .or(self.audio_buf.first_dts_ns)
+            .unwrap_or(end_dts_ns);
         let duration_ns = end_dts_ns.saturating_sub(part_start).max(1_000_000);
         let part_index = self.next_part_index;
         self.next_part_index += 1;
-        self.part_start_dts_ns = Some(end_dts_ns);
+        if next_video_dts_ns.is_some()
+            || self.is_audio_only_mode()
+            || self.part_start_dts_ns.is_some()
+        {
+            self.part_start_dts_ns = Some(end_dts_ns);
+        }
         self.seg_duration_ns = self.seg_duration_ns.saturating_add(duration_ns);
 
         self.stats.bytes_written += raw_moof_mdat.len() as u64;
@@ -367,6 +405,7 @@ impl CmafSegmenter {
             independent: part_independent,
             size_bytes: part_bytes.len(),
         });
+        self.seg_raw_bytes += raw_moof_mdat.len();
         self.seg_raw_chunks.push(raw_moof_mdat.clone());
 
         events.push(CmafEvent::Part(CmafPart {
@@ -383,20 +422,22 @@ impl CmafSegmenter {
     fn finalize_segment(
         &mut self,
         end_dts_ns: u64,
+        next_video_dts_ns: Option<u64>,
+        next_audio_dts_ns: Option<u64>,
         events: &mut Vec<CmafEvent>,
     ) -> Mp4AdapterResult<()> {
-        self.flush_part(end_dts_ns, events)?;
+        self.flush_part(end_dts_ns, next_video_dts_ns, next_audio_dts_ns, events)?;
         if self.seg_raw_chunks.is_empty() {
             return Ok(());
         }
 
-        let total_len: usize =
-            self.styp_bytes.len() + self.seg_raw_chunks.iter().map(Bytes::len).sum::<usize>();
+        let total_len: usize = self.styp_bytes.len() + self.seg_raw_bytes;
         let mut buf = BytesMut::with_capacity(total_len);
         buf.extend_from_slice(&self.styp_bytes);
         for chunk in self.seg_raw_chunks.drain(..) {
             buf.extend_from_slice(&chunk);
         }
+        self.seg_raw_bytes = 0;
 
         let msn = self.current_msn;
         let parts = std::mem::take(&mut self.seg_part_metas);
@@ -407,8 +448,13 @@ impl CmafSegmenter {
 
         self.current_msn += 1;
         self.next_part_index = 0;
-        self.seg_start_dts_ns = Some(end_dts_ns);
-        self.part_start_dts_ns = Some(end_dts_ns);
+        if next_video_dts_ns.is_some() || self.is_audio_only_mode() {
+            self.seg_start_dts_ns = Some(end_dts_ns);
+            self.part_start_dts_ns = Some(end_dts_ns);
+        } else {
+            self.seg_start_dts_ns = None;
+            self.part_start_dts_ns = None;
+        }
 
         events.push(CmafEvent::Segment(CmafSegment {
             msn,
@@ -422,9 +468,9 @@ impl CmafSegmenter {
     }
 
     fn note_sample_timing(&mut self, dts_ns: u64, is_video: bool) {
-        self.seg_start_dts_ns.get_or_insert(dts_ns);
-        self.part_start_dts_ns.get_or_insert(dts_ns);
         if is_video {
+            self.seg_start_dts_ns.get_or_insert(dts_ns);
+            self.part_start_dts_ns.get_or_insert(dts_ns);
             if let Some(prev) = self.last_video_dts_ns
                 && dts_ns > prev
             {
@@ -432,6 +478,10 @@ impl CmafSegmenter {
             }
             self.last_video_dts_ns = Some(dts_ns);
         } else {
+            if self.is_audio_only_mode() {
+                self.seg_start_dts_ns.get_or_insert(dts_ns);
+                self.part_start_dts_ns.get_or_insert(dts_ns);
+            }
             if let Some(prev) = self.last_audio_dts_ns
                 && dts_ns > prev
                 && self.last_video_dts_ns.is_none()
@@ -449,7 +499,7 @@ impl CmafSegmenter {
             MediaFrame::VideoConfig {
                 config, layer_id, ..
             } => {
-                if !self.config.expect_video || self.init_emitted {
+                if !self.config.expect_video {
                     return Ok(events);
                 }
                 if let Some(existing) = &self.video_cfg
@@ -457,22 +507,47 @@ impl CmafSegmenter {
                 {
                     return Ok(events);
                 }
-                let (entry, width, height, nalu_len_bytes) = encode_video_sample_entry(config)?;
+                let (entry, width, height, _) = encode_video_sample_entry(config)?;
+                if self.init_emitted {
+                    if self
+                        .video_cfg
+                        .as_ref()
+                        .is_some_and(|existing| existing.entry == entry)
+                        && self.video_track_id.is_some()
+                    {
+                        return Ok(events);
+                    }
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "incompatible mid-stream VideoConfig reconfiguration after CMAF initialization"
+                            .to_owned(),
+                    ));
+                }
                 self.video_cfg = Some(MuxVideoConfig {
                     entry,
                     width,
                     height,
-                    nalu_len_bytes,
                     selected_layer: layer_id.clone(),
                 });
                 let _ = self.ensure_init(&mut events)?;
             }
             MediaFrame::AudioConfig { config, .. } => {
-                if !self.config.expect_audio || self.init_emitted {
+                if !self.config.expect_audio {
                     return Ok(events);
                 }
-                let (entry, timescale) = encode_audio_sample_entry(2, config)?;
-                self.audio_cfg = Some(MuxAudioConfig { entry, timescale });
+                let acfg = build_mux_audio_config(config)?;
+                if self.init_emitted {
+                    if self.audio_cfg.as_ref().is_some_and(|existing| {
+                        existing.entry == acfg.entry && existing.timescale == acfg.timescale
+                    }) && self.audio_track_id.is_some()
+                    {
+                        return Ok(events);
+                    }
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "incompatible mid-stream AudioConfig reconfiguration after CMAF initialization"
+                            .to_owned(),
+                    ));
+                }
+                self.audio_cfg = Some(acfg);
                 let _ = self.ensure_init(&mut events)?;
             }
             MediaFrame::Video {
@@ -482,43 +557,48 @@ impl CmafSegmenter {
                 if !self.config.expect_video {
                     return Ok(events);
                 }
-                let (selected_layer, nalu_len_bytes) = {
-                    let Some(cfg) = &self.video_cfg else {
-                        return Ok(events);
-                    };
-                    (cfg.selected_layer.clone(), cfg.nalu_len_bytes)
+                let Some(cfg) = &self.video_cfg else {
+                    return Ok(events);
                 };
                 if self.init_emitted && self.video_track_id.is_none() {
                     return Ok(events);
                 }
-                if selected_layer.as_deref() != frame_info.layer_id.as_deref() {
+                if cfg.selected_layer.as_deref() != frame_info.layer_id.as_deref() {
                     return Ok(events);
                 }
 
                 let is_sync = frame_info.frame_type == FrameType::KeyFrame;
                 let dts_ns = frame_info.timestamp.dts();
+                let encoded = encode_video_sample_payload(payload)?;
 
                 if self.ready_for_init() {
-                    if is_sync
-                        && (!self.seg_raw_chunks.is_empty() || self.pending_samples() > 0)
-                        && self.seg_elapsed_ns(dts_ns) >= self.config.min_segment_duration_ns
-                    {
-                        self.finalize_segment(dts_ns, &mut events)?;
-                    } else if self.pending_samples() > 0
+                    let has_seg_video =
+                        !self.seg_raw_chunks.is_empty() || !self.video_buf.samples.is_empty();
+                    let keyframe_cut = is_sync
+                        && has_seg_video
+                        && self.seg_elapsed_ns(dts_ns) >= self.config.min_segment_duration_ns;
+                    let ceiling_cut = has_seg_video
+                        && (self.seg_elapsed_ns(dts_ns) >= self.config.max_segment_duration_ns
+                            || self.active_segment_bytes().saturating_add(encoded.len())
+                                > self.config.max_segment_bytes);
+
+                    if keyframe_cut || ceiling_cut {
+                        self.finalize_segment(dts_ns, Some(dts_ns), None, &mut events)?;
+                    } else if !self.video_buf.samples.is_empty()
                         && self.part_buffer_span_ns(dts_ns) >= self.config.part_target_duration_ns
                     {
-                        self.flush_part(dts_ns, &mut events)?;
+                        self.flush_part(dts_ns, Some(dts_ns), None, &mut events)?;
                     }
                 }
 
                 self.note_sample_timing(dts_ns, true);
-                let encoded = encode_video_sample_payload(payload, nalu_len_bytes)?;
                 self.pending_bytes += encoded.len();
                 self.video_buf.first_dts_ns.get_or_insert(dts_ns);
                 self.video_buf.samples.push(BufferedSample {
                     dts_ns,
                     pts_ns: frame_info.timestamp.pts(),
                     is_sync,
+                    intrinsic_duration_ticks: None,
                     payload: encoded,
                 });
             }
@@ -526,27 +606,64 @@ impl CmafSegmenter {
                 frame_info,
                 payload,
             } => {
-                if !self.config.expect_audio || self.audio_cfg.is_none() {
+                if !self.config.expect_audio {
                     return Ok(events);
                 }
+                let Some(acfg) = &self.audio_cfg else {
+                    return Ok(events);
+                };
                 if self.init_emitted && self.audio_track_id.is_none() {
                     return Ok(events);
                 }
 
+                let intrinsic = audio_sample_intrinsic_ticks(acfg, payload);
                 let dts_ns = frame_info.timestamp_nano;
-                let audio_only =
-                    self.video_cfg.is_none() && (!self.config.expect_video || self.init_emitted);
+                let audio_only = self.is_audio_only_mode();
+
+                if audio_only && let Some(first_audio_dts) = self.audio_buf.first_dts_ns {
+                    self.seg_start_dts_ns.get_or_insert(first_audio_dts);
+                    self.part_start_dts_ns.get_or_insert(first_audio_dts);
+                }
 
                 if self.ready_for_init() {
-                    if audio_only
-                        && (!self.seg_raw_chunks.is_empty() || self.pending_samples() > 0)
-                        && self.seg_elapsed_ns(dts_ns) >= self.config.target_segment_duration_ns
-                    {
-                        self.finalize_segment(dts_ns, &mut events)?;
-                    } else if self.pending_samples() > 0
-                        && self.part_buffer_span_ns(dts_ns) >= self.config.part_target_duration_ns
-                    {
-                        self.flush_part(dts_ns, &mut events)?;
+                    if audio_only {
+                        let has_seg_audio =
+                            !self.seg_raw_chunks.is_empty() || !self.audio_buf.samples.is_empty();
+                        let target_dur = self
+                            .config
+                            .target_segment_duration_ns
+                            .min(self.config.max_segment_duration_ns);
+                        let seg_cut = has_seg_audio
+                            && (self.seg_elapsed_ns(dts_ns) >= target_dur
+                                || self.active_segment_bytes().saturating_add(payload.len())
+                                    > self.config.max_segment_bytes);
+                        if seg_cut {
+                            self.finalize_segment(dts_ns, None, Some(dts_ns), &mut events)?;
+                        } else if !self.audio_buf.samples.is_empty()
+                            && self.part_buffer_span_ns(dts_ns)
+                                >= self.config.part_target_duration_ns
+                        {
+                            self.flush_part(dts_ns, None, Some(dts_ns), &mut events)?;
+                        }
+                    } else {
+                        // Video is expected & configured: hold pre-first-video-sample audio and
+                        // anchor normal cuts to the video timeline, only force-cutting if buffered
+                        // audio would exceed the segment memory/duration ceiling.
+                        let pre_video_span_exceeded = self.last_video_dts_ns.is_none()
+                            && self.audio_buf.samples.first().is_some_and(|first| {
+                                dts_ns.saturating_sub(first.dts_ns)
+                                    >= self.config.max_segment_duration_ns
+                            });
+                        let byte_ceiling_exceeded = self.pending_samples() > 0
+                            && self.active_segment_bytes().saturating_add(payload.len())
+                                > self.config.max_segment_bytes;
+                        if pre_video_span_exceeded || byte_ceiling_exceeded {
+                            if let Some(first_audio) = self.audio_buf.samples.first() {
+                                self.seg_start_dts_ns.get_or_insert(first_audio.dts_ns);
+                                self.part_start_dts_ns.get_or_insert(first_audio.dts_ns);
+                            }
+                            self.finalize_segment(dts_ns, None, Some(dts_ns), &mut events)?;
+                        }
                     }
                 }
 
@@ -557,6 +674,7 @@ impl CmafSegmenter {
                     dts_ns,
                     pts_ns: dts_ns,
                     is_sync: true,
+                    intrinsic_duration_ticks: intrinsic,
                     payload: payload.clone(),
                 });
             }
@@ -568,14 +686,18 @@ impl CmafSegmenter {
     /// Flush any pending buffered samples and finalize the last active CMAF segment at EOS.
     pub fn finish(&mut self) -> Mp4AdapterResult<Vec<CmafEvent>> {
         let mut events = Vec::new();
-        let last_seen = match (self.last_video_dts_ns, self.last_audio_dts_ns) {
-            (Some(v), Some(a)) => v.max(a),
-            (Some(v), None) => v,
-            (None, Some(a)) => a,
-            (None, None) => 0,
-        };
+        let last_seen = self
+            .last_video_dts_ns
+            .or(self.last_audio_dts_ns)
+            .unwrap_or(0);
+        if self.seg_start_dts_ns.is_none()
+            && let Some(first_audio) = self.audio_buf.first_dts_ns
+        {
+            self.seg_start_dts_ns = Some(first_audio);
+            self.part_start_dts_ns = Some(first_audio);
+        }
         let end_dts_ns = last_seen.saturating_add(self.last_sample_step_ns.max(1_000_000));
-        self.finalize_segment(end_dts_ns, &mut events)?;
+        self.finalize_segment(end_dts_ns, None, None, &mut events)?;
         Ok(events)
     }
 }

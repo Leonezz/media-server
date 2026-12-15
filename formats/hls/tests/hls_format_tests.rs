@@ -5,7 +5,7 @@ use hls_formats::{
     types::{
         ByteRange, InitMap, MediaRendition, MediaSegment, MediaType, PartInf, PartialSegment,
         PlaylistType, PreloadHint, PreloadHintType, RenditionReport, Resolution, ServerControl,
-        VariantStream,
+        SkipInfo, VariantStream,
     },
 };
 use wire_codec::{ByteWriter, NodeStatus, TextInspect, WireDecode, WireEncode};
@@ -77,6 +77,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
             can_skip_until: Some(12.0),
         }),
         part_inf: Some(PartInf { part_target: 0.25 }),
+        skip: None,
         init_map: None,
         segments: vec![
             MediaSegment {
@@ -126,6 +127,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
                 }],
             },
         ],
+        trailing_init_map: None,
         trailing_parts: vec![PartialSegment {
             uri: "part_12_0.m4s".to_owned(),
             duration: 0.25,
@@ -199,11 +201,13 @@ fn startup_ll_hls_playlist_preserves_init_map_before_first_completed_segment() {
             can_skip_until: None,
         }),
         part_inf: Some(PartInf { part_target: 0.25 }),
+        skip: None,
         init_map: Some(InitMap {
             uri: "init.mp4".to_owned(),
             byte_range: None,
         }),
         segments: Vec::new(),
+        trailing_init_map: None,
         trailing_parts: vec![PartialSegment {
             uri: "part_0_0.m4s".to_owned(),
             duration: 0.25,
@@ -458,6 +462,7 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
         independent_segments: false,
         server_control: None,
         part_inf: None,
+        skip: None,
         init_map: Some(InitMap {
             uri: "init\".mp4\n#EXT-X-ENDLIST".to_owned(),
             byte_range: None,
@@ -473,6 +478,7 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             init_map: None,
             parts: Vec::new(),
         }],
+        trailing_init_map: None,
         trailing_parts: Vec::new(),
         preload_hints: Vec::new(),
         rendition_reports: Vec::new(),
@@ -487,4 +493,193 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             .any(|l| l.starts_with("#EXT-X-ENDLIST") || l.starts_with("#EXT-X-FAKE"))
     );
     assert!(parse_playlist(&sanitized_media).is_ok());
+}
+
+#[test]
+fn hls_review_regressions_tag_order_skip_trailing_map_attr_list_and_validation() {
+    // 1. FFmpeg hlsenc ordering: #EXTINF followed by #EXT-X-BYTERANGE, #EXT-X-PROGRAM-DATE-TIME,
+    //    #EXT-X-DISCONTINUITY, #EXT-X-MAP, and comments BEFORE segment URI!
+    let ffmpeg_order = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:20
+#EXTINF:3.5,chunk20
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"init_a.mp4\"
+#EXT-X-PROGRAM-DATE-TIME:2026-12-15T00:00:00Z
+#EXT-X-BYTERANGE:4096@128
+# comment inside segment block
+seg_20.m4s
+";
+    let parsed_ff = MediaPlaylist::parse(ffmpeg_order).unwrap();
+    assert_eq!(parsed_ff.segments.len(), 1);
+    let s0 = &parsed_ff.segments[0];
+    assert_eq!(s0.sequence, 20);
+    assert_eq!(s0.duration, 3.5);
+    assert_eq!(s0.title.as_deref(), Some("chunk20"));
+    assert!(s0.discontinuity);
+    assert_eq!(s0.init_map.as_ref().unwrap().uri, "init_a.mp4");
+    assert_eq!(
+        s0.program_date_time.as_deref(),
+        Some("2026-12-15T00:00:00Z")
+    );
+    assert_eq!(
+        s0.byte_range,
+        Some(ByteRange {
+            length: 4096,
+            offset: Some(128)
+        })
+    );
+    assert_eq!(s0.uri, "seg_20.m4s");
+    assert!(HlsPlaylist::inspect_text(ffmpeg_order).is_ok());
+
+    // 2. Comments between #EXT-X-STREAM-INF and variant URI + MasterPlaylist WireDecode
+    let master_with_comment = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,FRAME-RATE=60.0
+# encoder comment
+720p/index.m3u8
+";
+    let master = MasterPlaylist::parse(master_with_comment).unwrap();
+    assert_eq!(master.variants.len(), 1);
+    assert_eq!(master.variants[0].uri, "720p/index.m3u8");
+    let mut master_buf = bytes::BytesMut::new();
+    master
+        .encode(&mut ByteWriter::new(&mut master_buf))
+        .unwrap();
+    assert_eq!(
+        MasterPlaylist::decode_exact(master_buf.freeze()).unwrap(),
+        master
+    );
+
+    // 3. Reject standalone URI lines & unconsumed pending #EXTINF / #EXT-X-STREAM-INF
+    for invalid_m3u8 in [
+        "#EXTM3U\norphan.m3u8\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\norphan_seg.m4s\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nv.m3u8\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXTINF:2.0,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-ENDLIST\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.m4s\n#EXT-X-MEDIA-SEQUENCE:5\n",
+    ] {
+        assert!(
+            parse_playlist(invalid_m3u8).is_err(),
+            "expected failure for:\n{invalid_m3u8}"
+        );
+        let rep = HlsPlaylist::inspect_text(invalid_m3u8);
+        assert!(rep.parsed.is_err());
+        assert!(!rep.tree.diagnostics.is_empty());
+    }
+
+    // 4. #EXT-X-SKIP delta update + trailing #EXT-X-MAP + ServerControl::default() round-trip
+    let delta_media = MediaPlaylist {
+        version: Some(9),
+        target_duration: 2,
+        media_sequence: 100,
+        discontinuity_sequence: None,
+        playlist_type: None,
+        independent_segments: true,
+        server_control: Some(ServerControl::default()), // CAN-BLOCK-RELOAD=NO
+        part_inf: Some(PartInf { part_target: 0.5 }),
+        skip: Some(SkipInfo {
+            skipped_segments: 5,
+            recently_removed_dateranges: Some("dr1\tdr2".to_owned()),
+        }),
+        init_map: None,
+        segments: vec![MediaSegment {
+            sequence: 105,
+            duration: 2.0,
+            title: None,
+            uri: "seg_105.m4s".to_owned(),
+            byte_range: None,
+            discontinuity: false,
+            program_date_time: None,
+            init_map: Some(InitMap {
+                uri: "init_v1.mp4".to_owned(),
+                byte_range: None,
+            }),
+            parts: Vec::new(),
+        }],
+        trailing_init_map: Some(InitMap {
+            uri: "init_v2.mp4".to_owned(),
+            byte_range: None,
+        }),
+        trailing_parts: vec![PartialSegment {
+            uri: "part_106_0.m4s".to_owned(),
+            duration: 0.5,
+            independent: true,
+            byte_range: None,
+            gap: false,
+        }],
+        preload_hints: Vec::new(),
+        rendition_reports: Vec::new(),
+        end_list: false,
+    };
+    let delta_m3u8 = delta_media.try_to_m3u8().unwrap();
+    assert!(delta_m3u8.contains("#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=NO\n"));
+    assert!(
+        delta_m3u8
+            .contains("#EXT-X-SKIP:SKIPPED-SEGMENTS=5,RECENTLY-REMOVED-DATERANGES=\"dr1\tdr2\"\n")
+    );
+    let reparsed_delta = MediaPlaylist::parse(&delta_m3u8).unwrap();
+    assert_eq!(reparsed_delta, delta_media);
+    let mut media_buf = bytes::BytesMut::new();
+    delta_media
+        .encode(&mut ByteWriter::new(&mut media_buf))
+        .unwrap();
+    assert_eq!(
+        MediaPlaylist::decode_exact(media_buf.freeze()).unwrap(),
+        delta_media
+    );
+    assert!(SkipInfo::inspect_text("#EXT-X-SKIP:SKIPPED-SEGMENTS=3").is_ok());
+
+    // 5. Attribute list rejections: interior quotes, empty tokens, duplicate keys, empty URIs
+    for bad_attrs in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"a\"b\"c\"\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,,HOLD-BACK=6.0\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-SERVER-CONTROL:\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"a.mp4\",URI=\"b.mp4\"\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"\"\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=0.0\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,FRAME-RATE=0.0\nv.m3u8\n",
+    ] {
+        assert!(
+            parse_playlist(bad_attrs).is_err(),
+            "expected attr parse failure for:\n{bad_attrs}"
+        );
+    }
+
+    // 6. Writer validation: empty/#-prefixed URIs, empty GROUP-ID/NAME, NaN/negative/0.0 floats
+    let mut bad_media = delta_media.clone();
+    bad_media.segments[0].uri = "   ".to_owned();
+    assert!(bad_media.validate().is_err());
+    assert!(parse_playlist(&bad_media.to_m3u8()).is_ok());
+
+    let mut hash_uri_media = delta_media.clone();
+    hash_uri_media.segments[0].uri = "#EXT-X-ENDLIST".to_owned();
+    assert!(hash_uri_media.validate().is_err());
+    assert!(parse_playlist(&hash_uri_media.to_m3u8()).is_ok());
+
+    let mut nan_media = delta_media.clone();
+    nan_media.segments[0].duration = f64::NAN;
+    assert!(nan_media.validate().is_err());
+
+    let mut zero_part_target = delta_media;
+    zero_part_target.part_inf = Some(PartInf { part_target: 0.0 });
+    assert!(zero_part_target.validate().is_err());
+
+    let mut empty_group_master = master;
+    empty_group_master.media.push(MediaRendition {
+        media_type: MediaType::Audio,
+        group_id: String::new(),
+        name: "Main".to_owned(),
+        language: None,
+        default: false,
+        autoselect: false,
+        uri: None,
+    });
+    assert!(empty_group_master.validate().is_err());
+    assert!(parse_playlist(&empty_group_master.to_m3u8()).is_ok());
 }

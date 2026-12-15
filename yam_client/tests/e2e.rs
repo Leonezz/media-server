@@ -1706,7 +1706,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
     srv.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_hls_pull_and_cross_protocol() {
     let srv = TestServer::start().await;
 
@@ -1800,7 +1800,7 @@ async fn e2e_hls_pull_and_cross_protocol() {
                 egress: vec![MatrixEgress::Hls],
                 include_advanced: false,
                 stream_prefix: "hls_mat".to_owned(),
-                case_duration: Duration::from_millis(1800),
+                case_duration: Duration::from_millis(2500),
             },
         ),
     )
@@ -1817,7 +1817,7 @@ async fn e2e_hls_pull_and_cross_protocol() {
     srv.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_dash_pull_and_cross_protocol() {
     let srv = TestServer::start().await;
 
@@ -1911,7 +1911,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
                 egress: vec![MatrixEgress::Dash],
                 include_advanced: false,
                 stream_prefix: "dash_mat".to_owned(),
-                case_duration: Duration::from_millis(1800),
+                case_duration: Duration::from_millis(2500),
             },
         ),
     )
@@ -1923,6 +1923,44 @@ async fn e2e_dash_pull_and_cross_protocol() {
         matrix_rep.failed, 0,
         "matrix failures: {:?}",
         matrix_rep.cases
+    );
+
+    // 3. Verify failed pull into `.mp4` / `.m4s` does NOT leave a corrupt 0-byte file on disk.
+    let dir = tempfile::tempdir().unwrap();
+    let bad_mp4 = dir.path().join("should_not_exist.mp4");
+    let bad_url = format!("{}/fmp4/v1/live/nonexistent_stream.mp4", srv.http_base());
+    let err = commands::pull::execute(
+        GlobalOpts::default(),
+        PullArgs {
+            source: bad_url,
+            protocol: None,
+            output: Some(bad_mp4.clone()),
+            out_format: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            discard: false,
+            duration: Some(Duration::from_millis(500)),
+            max_frames: None,
+            timeout: None,
+            assertions: PullAssertions::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_fetch: None,
+        },
+    )
+    .await;
+    assert!(err.is_err());
+    assert!(
+        !bad_mp4.exists(),
+        "failed pull must not leave a 0-byte .mp4 file on disk"
     );
 
     srv.shutdown().await;

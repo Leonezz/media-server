@@ -8,6 +8,8 @@ use std::{
 };
 
 use futures::Stream;
+use tokio_util::bytes::Bytes;
+
 use mp4_adapter::{
     live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode},
     track::{supports_audio_codec, supports_video_codec},
@@ -20,7 +22,6 @@ use stream_center::{
     stream_source::PlayProtocol,
 };
 use stream_types::EndpointInfo;
-use tokio_util::bytes::Bytes;
 
 use crate::sessions::lookahead::{
     DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES, LookaheadError,
@@ -75,9 +76,11 @@ impl HttpFmp4Session {
         self
     }
 
-    pub async fn into_body_stream(self) -> HttpFmp4SessionResult<HttpFmp4BodyStream> {
+    pub async fn into_body_stream(mut self) -> HttpFmp4SessionResult<HttpFmp4BodyStream> {
         let (meta, intent, grant) = self.request.into_parts();
+        let target_key = intent.stream.to_string();
         if meta.protocol != AuthProtocol::HttpFmp4 || grant.is_expired() {
+            self.obs.close(&target_key, "forbidden");
             return Err(HttpFmp4SessionError::Forbidden);
         }
 
@@ -86,9 +89,15 @@ impl HttpFmp4Session {
             SubscribeRequest::current(PlayProtocol::HTTPFMP4, intent.stream, options.clone());
         request.endpoint =
             EndpointInfo::new(Some(self.obs.session_id().to_owned()), meta.peer_addr);
-        request.attributes = grant.attributes;
+        request.attributes = grant.attributes.clone();
 
-        let mut subscription = self.center.subscribe(request).await?;
+        let mut subscription = match self.center.subscribe(request).await {
+            Ok(sub) => sub,
+            Err(err) => {
+                self.obs.close(&target_key, "subscribe_failed");
+                return Err(err.into());
+            }
+        };
         let stream_key = subscription.publication().stream_id.to_string();
         let mut has_audio = options.tracks().audio() && subscription.has_audio();
         let mut has_video = options.tracks().video() && subscription.has_video();
@@ -103,7 +112,7 @@ impl HttpFmp4Session {
         }
 
         // Resolve initial codec presence before emitting immutable moov/mvex init segment.
-        let pending = resolve_codecs_lookahead(
+        let pending = match resolve_codecs_lookahead(
             &mut subscription,
             has_audio,
             has_video,
@@ -113,27 +122,49 @@ impl HttpFmp4Session {
             DEFAULT_LOOKAHEAD_MAX_FRAMES,
             DEFAULT_LOOKAHEAD_MAX_BYTES,
             None,
+            Some(&grant),
         )
         .await
-        .map_err(|err| match err {
-            LookaheadError::StreamCenter(e) => HttpFmp4SessionError::from(e),
-            LookaheadError::RequestTooLarge | LookaheadError::Cancelled => {
-                stream_center::errors::StreamCenterError::RequestTooLarge.into()
+        {
+            Ok(frames) => frames,
+            Err(LookaheadError::Forbidden) => {
+                self.obs.close(&stream_key, "grant_expired");
+                return Err(HttpFmp4SessionError::Forbidden);
             }
-        })?;
+            Err(LookaheadError::StreamCenter(e)) => {
+                self.obs.close(&stream_key, "lookahead_failed");
+                return Err(HttpFmp4SessionError::from(e));
+            }
+            Err(LookaheadError::RequestTooLarge | LookaheadError::Cancelled) => {
+                self.obs.close(&stream_key, "lookahead_overflow");
+                return Err(HttpFmp4SessionError::LookaheadOverflow);
+            }
+        };
+
+        if grant.is_expired() {
+            self.obs.close(&stream_key, "grant_expired");
+            return Err(HttpFmp4SessionError::Forbidden);
+        }
 
         has_audio &= audio.is_some_and(supports_audio_codec);
         has_video &= video.is_some_and(supports_video_codec);
-        options
-            .negotiate(has_audio, has_video)
-            .map_err(|_| HttpFmp4SessionError::NoCompatibleTracks)?;
+        if options.negotiate(has_audio, has_video).is_err() {
+            self.obs.close(&stream_key, "no_compatible_tracks");
+            return Err(HttpFmp4SessionError::NoCompatibleTracks);
+        }
 
-        let engine = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        let engine = match Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
             expect_video: has_video,
             expect_audio: has_audio,
             fragment_mode: self.config.fragment_mode,
             ..Default::default()
-        })?;
+        }) {
+            Ok(eng) => eng,
+            Err(err) => {
+                self.obs.close(&stream_key, "mux_init_failed");
+                return Err(err.into());
+            }
+        };
 
         self.obs
             .on_connected(&stream_key, subscription.id(), has_video, has_audio);
@@ -209,43 +240,44 @@ impl Stream for HttpFmp4BodyStream {
             };
             match next {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(Some(frame))) => {
-                    this.obs.on_frame_observed(&frame);
-                    let ingested_at = frame.ingested_at();
-                    let is_coded_video = frame.is_video() && !frame.is_sequence_header();
-                    this.last_ingested_at = ingested_at;
-                    this.pending_has_video |= is_coded_video;
-
-                    match this.engine.push_frame(&frame) {
-                        Ok(Some(chunk)) => {
+                Poll::Ready(Ok(Some(frame))) => match this.engine.push_frame_traced(&frame) {
+                    Ok(trace) => {
+                        if trace.accepted {
+                            this.obs.on_frame_observed(&frame);
+                            if let Some(t0) = frame.ingested_at() {
+                                this.last_ingested_at = Some(t0);
+                            }
+                            if frame.is_video() && !frame.is_sequence_header() {
+                                this.pending_has_video = true;
+                            }
+                        }
+                        if let Some(chunk) = trace.combined_bytes() {
                             this.flush_due = None;
                             let has_video = std::mem::take(&mut this.pending_has_video);
                             this.obs.on_chunk_flushed(
                                 chunk.len() as u64,
                                 this.engine.init_emitted(),
-                                ingested_at,
+                                this.last_ingested_at,
                                 has_video,
                             );
                             return Poll::Ready(Some(Ok(chunk)));
                         }
-                        Ok(None) => {
-                            if this.flush_due.is_none() && this.engine.pending_samples() > 0 {
-                                this.flush_due =
-                                    Some(Box::pin(tokio::time::sleep(Duration::from_millis(50))));
-                            }
-                            continue;
+                        if this.flush_due.is_none() && this.engine.pending_samples() > 0 {
+                            this.flush_due =
+                                Some(Box::pin(tokio::time::sleep(Duration::from_millis(50))));
                         }
-                        Err(err) => {
-                            tracing::error!(
-                                stream = %this.stream_key,
-                                "http-fmp4 mux engine error: {}",
-                                err
-                            );
-                            this.teardown("mux_error");
-                            return Poll::Ready(Some(Err(err.into())));
-                        }
+                        continue;
                     }
-                }
+                    Err(err) => {
+                        tracing::error!(
+                            stream = %this.stream_key,
+                            "http-fmp4 mux engine error: {}",
+                            err
+                        );
+                        this.teardown("mux_error");
+                        return Poll::Ready(Some(Err(err.into())));
+                    }
+                },
                 Poll::Ready(Err(err)) => {
                     this.teardown("subscription_failed");
                     return Poll::Ready(Some(Err(err.into())));

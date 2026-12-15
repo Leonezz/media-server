@@ -5,7 +5,6 @@
 //! through [`TapHttpHeadIo`].
 
 use std::{
-    collections::VecDeque,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -78,6 +77,124 @@ impl<S: AsyncWrite + Unpin, T: WireTap> AsyncWrite for ResettableTapIo<S, T> {
     }
 }
 
+const MAX_CONTINUE_PROBE_BYTES: usize = 1024;
+
+/// Tracks request header flush completion and interim `100 Continue` arrival for
+/// [`HyperHttpBackend::start_streaming_upload`].
+struct UploadTransportIo<S, T: WireTap> {
+    inner: TapHttpHeadIo<S, T>,
+    tx_crlf_state: u8,
+    req_head_flushed: Arc<AtomicBool>,
+    rx_probe: Vec<u8>,
+    rx_probe_done: bool,
+    saw_continue: Arc<AtomicBool>,
+}
+
+impl<S, T: WireTap> UploadTransportIo<S, T> {
+    fn new(
+        inner: TapHttpHeadIo<S, T>,
+        req_head_flushed: Arc<AtomicBool>,
+        saw_continue: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            tx_crlf_state: 0,
+            req_head_flushed,
+            rx_probe: Vec::new(),
+            rx_probe_done: false,
+            saw_continue,
+        }
+    }
+
+    fn advance_tx_crlf(&mut self, written: &[u8]) {
+        if self.tx_crlf_state == 4 {
+            return;
+        }
+        for &b in written {
+            self.tx_crlf_state = match (self.tx_crlf_state, b) {
+                (0, b'\r') => 1,
+                (1, b'\n') => 2,
+                (1, b'\r') => 1,
+                (2, b'\r') => 3,
+                (3, b'\n') => {
+                    self.tx_crlf_state = 4;
+                    return;
+                }
+                (3, b'\r') => 1,
+                _ => 0,
+            };
+        }
+    }
+
+    fn inspect_rx_probe(&mut self, newly_read: &[u8]) {
+        if self.rx_probe_done || newly_read.is_empty() {
+            return;
+        }
+        let take = newly_read
+            .len()
+            .min(MAX_CONTINUE_PROBE_BYTES.saturating_sub(self.rx_probe.len()));
+        self.rx_probe.extend_from_slice(&newly_read[..take]);
+        if let Some(end) = crate::tap::find_crlf_crlf(&self.rx_probe) {
+            self.rx_probe_done = true;
+            if let Some(code) =
+                crate::tap::parse_status_code_from_raw_head(&self.rx_probe[..end + 4])
+                && (100..200).contains(&code)
+                && code != 101
+            {
+                self.saw_continue.store(true, Ordering::Release);
+            }
+            self.rx_probe.clear();
+        } else if self.rx_probe.len() >= MAX_CONTINUE_PROBE_BYTES {
+            self.rx_probe_done = true;
+            self.rx_probe.clear();
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin, T: WireTap> AsyncRead for UploadTransportIo<S, T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(&res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            let newly_read = buf.filled()[before..].to_vec();
+            self.inspect_rx_probe(&newly_read);
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin, T: WireTap> AsyncWrite for UploadTransportIo<S, T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+        {
+            self.advance_tx_crlf(&buf[..*n]);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(&res, Poll::Ready(Ok(()))) && self.tx_crlf_state == 4 {
+            self.req_head_flushed.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HyperHttpBackend;
 
@@ -134,48 +251,18 @@ impl HttpClientBackend for HyperHttpBackend {
         connect_timeout: Duration,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<Self::Upload<T>> {
+        let deadline = tokio::time::Instant::now() + connect_timeout;
         let stream = crate::dial::Dialer::new(connect_timeout, endpoint.is_tls.then_some(tls_cfg))
             .connect(&endpoint.host, endpoint.port, &mut tap.clone())
             .await?
             .stream;
-        let tap_io = TapHttpHeadIo::new(stream, tap);
-        let (mut sender, conn) = http1::Builder::new()
-            .preserve_header_case(true)
-            .title_case_headers(true)
-            .handshake::<_, ChannelBody>(TokioIo::new(tap_io))
-            .await
-            .map_err(|e| {
-                ClientUtilsError::HttpProtocol(format!("hyper upload handshake failed: {e}"))
-            })?;
-        let mut conn: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>> = Box::pin(conn);
-        let mut conn_done = false;
-
-        std::future::poll_fn(|cx| {
-            if let Poll::Ready(res) = sender.poll_ready(cx) {
-                return Poll::Ready(res.map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("hyper upload not ready: {e}"))
-                }));
-            }
-            if !conn_done {
-                match conn.as_mut().poll(cx) {
-                    Poll::Ready(Ok(())) => conn_done = true,
-                    Poll::Ready(Err(e)) => {
-                        conn_done = true;
-                        return Poll::Ready(Err(ClientUtilsError::HttpProtocol(format!(
-                            "hyper upload connection error: {e}"
-                        ))));
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            if let Poll::Ready(res) = sender.poll_ready(cx) {
-                return Poll::Ready(res.map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("hyper upload closed: {e}"))
-                }));
-            }
-            Poll::Pending
-        })
-        .await?;
+        let req_head_flushed = Arc::new(AtomicBool::new(false));
+        let saw_continue = Arc::new(AtomicBool::new(false));
+        let tap_io = UploadTransportIo::new(
+            TapHttpHeadIo::new(stream, tap),
+            req_head_flushed.clone(),
+            saw_continue.clone(),
+        );
 
         let method = to_hyper_method(req_head.method);
         let mut builder = Request::builder().method(method).uri(&req_head.target);
@@ -193,7 +280,7 @@ impl HttpClientBackend for HyperHttpBackend {
         }
 
         let state = Arc::new(Mutex::new(ChannelBodyState {
-            queue: VecDeque::new(),
+            pending_chunk: None,
             closed: false,
             rx_waker: None,
         }));
@@ -203,16 +290,82 @@ impl HttpClientBackend for HyperHttpBackend {
             })
             .map_err(|e| ClientUtilsError::HttpProtocol(format!("build upload request: {e}")))?;
 
-        let resp_fut = Box::pin(sender.send_request(hyper_req));
-        Ok(HyperHttpUpload {
-            _sender: sender,
-            state,
-            conn,
-            conn_done,
-            resp_fut: Some(resp_fut),
-            early_resp: None,
-            _tap_marker: std::marker::PhantomData,
+        tokio::time::timeout_at(deadline, async move {
+            let (mut sender, conn) = http1::Builder::new()
+                .preserve_header_case(true)
+                .title_case_headers(true)
+                .handshake::<_, ChannelBody>(TokioIo::new(tap_io))
+                .await
+                .map_err(|e| {
+                    ClientUtilsError::HttpProtocol(format!("hyper upload handshake failed: {e}"))
+                })?;
+            let mut conn: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>> = Box::pin(conn);
+            let mut conn_done = false;
+
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = sender.poll_ready(cx) {
+                    return Poll::Ready(res.map_err(|e| {
+                        ClientUtilsError::HttpProtocol(format!("hyper upload not ready: {e}"))
+                    }));
+                }
+                if !conn_done {
+                    match conn.as_mut().poll(cx) {
+                        Poll::Ready(Ok(())) => conn_done = true,
+                        Poll::Ready(Err(e)) => {
+                            conn_done = true;
+                            return Poll::Ready(Err(ClientUtilsError::HttpProtocol(format!(
+                                "hyper upload connection error: {e}"
+                            ))));
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+                if let Poll::Ready(res) = sender.poll_ready(cx) {
+                    return Poll::Ready(res.map_err(|e| {
+                        ClientUtilsError::HttpProtocol(format!("hyper upload closed: {e}"))
+                    }));
+                }
+                Poll::Pending
+            })
+            .await?;
+
+            let resp_fut: RespFuture = Box::pin(sender.send_request(hyper_req));
+            let mut upload = HyperHttpUpload {
+                _sender: sender,
+                state,
+                conn,
+                conn_done,
+                resp_fut: Some(resp_fut),
+                early_resp: None,
+                saw_continue,
+                _tap_marker: std::marker::PhantomData,
+            };
+
+            std::future::poll_fn(|cx| {
+                if upload.poll_conn_and_harvest_resp(cx)?.is_some() {
+                    return Poll::Ready(Ok(()));
+                }
+                if req_head_flushed.load(Ordering::Acquire) {
+                    return Poll::Ready(Ok(()));
+                }
+                if upload.conn_done {
+                    return Poll::Ready(Err(ClientUtilsError::HttpProtocol(
+                        "hyper upload connection closed before flushing request headers".into(),
+                    )));
+                }
+                Poll::Pending
+            })
+            .await?;
+
+            Ok::<HyperHttpUpload<T>, ClientUtilsError>(upload)
         })
+        .await
+        .map_err(|_| {
+            ClientUtilsError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP upload header flush timed out",
+            ))
+        })?
     }
 }
 
@@ -249,9 +402,24 @@ fn parse_hyper_response_head(parts: &http::response::Parts) -> ClientUtilsResult
 }
 
 struct ChannelBodyState {
-    queue: VecDeque<Bytes>,
+    pending_chunk: Option<Bytes>,
     closed: bool,
     rx_waker: Option<Waker>,
+}
+
+struct PendingChunkGuard {
+    state: Arc<Mutex<ChannelBodyState>>,
+    disarmed: bool,
+}
+
+impl Drop for PendingChunkGuard {
+    fn drop(&mut self) {
+        if !self.disarmed
+            && let Ok(mut st) = self.state.lock()
+        {
+            st.pending_chunk = None;
+        }
+    }
 }
 
 struct ChannelBody {
@@ -267,7 +435,7 @@ impl http_body::Body for ChannelBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let mut st = self.state.lock().expect("channel body lock");
-        if let Some(chunk) = st.queue.pop_front() {
+        if let Some(chunk) = st.pending_chunk.take() {
             return Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
         if st.closed {
@@ -287,6 +455,7 @@ pub struct HyperHttpUpload<T: WireTap> {
     conn_done: bool,
     resp_fut: Option<RespFuture>,
     early_resp: Option<(HttpResponseHead, Incoming)>,
+    saw_continue: Arc<AtomicBool>,
     _tap_marker: std::marker::PhantomData<T>,
 }
 
@@ -306,9 +475,82 @@ impl<T: WireTap> HyperHttpUpload<T> {
         }
         Ok(())
     }
+
+    /// Drives `self.conn` and ALWAYS polls `self.resp_fut` afterwards so an early HTTP status
+    /// (`401`/`403`/`404`/`409`/`413`) is never lost behind a simultaneous connection-abort error.
+    fn poll_conn_and_harvest_resp(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> ClientUtilsResult<Option<HttpResponseHead>> {
+        let conn_err = self.poll_conn(cx).err();
+
+        if let Some(resp_fut) = &mut self.resp_fut
+            && let Poll::Ready(res) = resp_fut.as_mut().poll(cx)
+        {
+            self.resp_fut = None;
+            match res {
+                Ok(resp) => {
+                    let (parts, body) = resp.into_parts();
+                    let head = parse_hyper_response_head(&parts)?;
+                    let head_clone = head.clone();
+                    self.early_resp = Some((head, body));
+                    return Ok(Some(head_clone));
+                }
+                Err(e) => {
+                    return Err(conn_err.unwrap_or_else(|| {
+                        ClientUtilsError::HttpProtocol(format!("hyper upload response error: {e}"))
+                    }));
+                }
+            }
+        }
+
+        if let Some(err) = conn_err {
+            return Err(err);
+        }
+        Ok(None)
+    }
 }
 
 impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
+    fn early_response(&self) -> Option<&HttpResponseHead> {
+        self.early_resp.as_ref().map(|(head, _)| head)
+    }
+
+    async fn poll_continue_or_response(
+        &mut self,
+        wait_timeout: Duration,
+    ) -> ClientUtilsResult<Option<HttpResponseHead>> {
+        if let Some((head, _)) = &self.early_resp {
+            return Ok(Some(head.clone()));
+        }
+        if self.saw_continue.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        match tokio::time::timeout(
+            wait_timeout,
+            std::future::poll_fn(|cx| {
+                if let Some(head) = self.poll_conn_and_harvest_resp(cx)? {
+                    return Poll::Ready(Ok(Some(head)));
+                }
+                if self.saw_continue.load(Ordering::Acquire) {
+                    return Poll::Ready(Ok(None));
+                }
+                if self.conn_done {
+                    return Poll::Ready(Err(ClientUtilsError::HttpProtocol(
+                        "hyper upload connection closed while awaiting 100-continue".into(),
+                    )));
+                }
+                Poll::Pending
+            }),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Ok(None),
+        }
+    }
+
     async fn write_chunk(&mut self, chunk: Bytes) -> ClientUtilsResult<Option<HttpResponseHead>> {
         if let Some((head, _)) = &self.early_resp {
             return Ok(Some(head.clone()));
@@ -319,34 +561,28 @@ impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
 
         {
             let mut st = self.state.lock().expect("channel body lock");
-            st.queue.push_back(chunk);
+            st.pending_chunk = Some(chunk);
             if let Some(waker) = st.rx_waker.take() {
                 waker.wake();
             }
         }
 
-        std::future::poll_fn(|cx| {
-            self.poll_conn(cx)?;
+        let mut guard = PendingChunkGuard {
+            state: self.state.clone(),
+            disarmed: false,
+        };
 
-            if let Some(resp_fut) = &mut self.resp_fut
-                && let Poll::Ready(res) = resp_fut.as_mut().poll(cx)
-            {
-                self.resp_fut = None;
-                let resp = res.map_err(|e| {
-                    ClientUtilsError::HttpProtocol(format!("hyper upload response error: {e}"))
-                })?;
-                let (parts, body) = resp.into_parts();
-                let head = parse_hyper_response_head(&parts)?;
-                let head_clone = head.clone();
-                self.early_resp = Some((head, body));
-                return Poll::Ready(Ok(Some(head_clone)));
+        std::future::poll_fn(|cx| {
+            if let Some(head) = self.poll_conn_and_harvest_resp(cx)? {
+                return Poll::Ready(Ok(Some(head)));
             }
 
-            let empty = {
+            let consumed = {
                 let st = self.state.lock().expect("channel body lock");
-                st.queue.is_empty()
+                st.pending_chunk.is_none()
             };
-            if empty {
+            if consumed {
+                guard.disarmed = true;
                 return Poll::Ready(Ok(None));
             }
             if self.conn_done {
@@ -371,28 +607,38 @@ impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
         let (head, mut body) = if let Some((head, body)) = self.early_resp.take() {
             (head, body)
         } else {
-            let mut resp_fut = self.resp_fut.take().ok_or_else(|| {
-                ClientUtilsError::HttpProtocol("missing hyper upload response future".into())
-            })?;
-            let resp = std::future::poll_fn(|cx| {
-                if let Poll::Ready(res) = resp_fut.as_mut().poll(cx) {
-                    return Poll::Ready(res.map_err(|e| {
-                        ClientUtilsError::HttpProtocol(format!("hyper upload response error: {e}"))
-                    }));
+            if self.resp_fut.is_none() {
+                return Err(ClientUtilsError::HttpProtocol(
+                    "missing hyper upload response future".into(),
+                ));
+            }
+            std::future::poll_fn(|cx| {
+                if self.poll_conn_and_harvest_resp(cx)?.is_some() {
+                    return Poll::Ready(Ok(()));
                 }
-                if let Err(err) = self.poll_conn(cx) {
-                    return Poll::Ready(Err(err));
-                }
-                if let Poll::Ready(res) = resp_fut.as_mut().poll(cx) {
-                    return Poll::Ready(res.map_err(|e| {
+                if let Some(resp_fut) = &mut self.resp_fut
+                    && let Poll::Ready(res) = resp_fut.as_mut().poll(cx)
+                {
+                    self.resp_fut = None;
+                    let resp = res.map_err(|e| {
                         ClientUtilsError::HttpProtocol(format!("hyper upload response error: {e}"))
-                    }));
+                    })?;
+                    let (parts, body) = resp.into_parts();
+                    let head = parse_hyper_response_head(&parts)?;
+                    self.early_resp = Some((head, body));
+                    return Poll::Ready(Ok(()));
+                }
+                if self.conn_done {
+                    return Poll::Ready(Err(ClientUtilsError::HttpProtocol(
+                        "hyper upload connection closed before response headers arrived".into(),
+                    )));
                 }
                 Poll::Pending
             })
             .await?;
-            let (parts, body) = resp.into_parts();
-            (parse_hyper_response_head(&parts)?, body)
+            self.early_resp
+                .take()
+                .expect("early_resp populated before Ready")
         };
 
         let mut acc = BytesMut::new();
@@ -401,11 +647,15 @@ impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
                 if let Poll::Ready(res) = Pin::new(&mut body).poll_frame(cx) {
                     return Poll::Ready(Ok(res));
                 }
-                if let Err(err) = self.poll_conn(cx) {
-                    return Poll::Ready(Err(err));
-                }
+                let conn_err = self.poll_conn(cx).err();
                 if let Poll::Ready(res) = Pin::new(&mut body).poll_frame(cx) {
                     return Poll::Ready(Ok(res));
+                }
+                if let Some(err) = conn_err {
+                    return Poll::Ready(Err(err));
+                }
+                if self.conn_done {
+                    return Poll::Ready(Ok(None));
                 }
                 Poll::Pending
             })

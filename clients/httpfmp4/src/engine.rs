@@ -13,7 +13,6 @@ use mp4_adapter::{
 };
 use mp4_formats::fourcc::FourCC;
 use smallvec::SmallVec;
-use tokio_util::bytes::Bytes;
 
 use crate::errors::HttpFmp4ClientResult;
 
@@ -61,10 +60,32 @@ impl HttpFmp4DemuxEngine {
         self.bytes_received
     }
 
+    /// Returns `true` when no partial ISO BMFF box bytes remain buffered and no `moof` is awaiting its `mdat`.
+    #[inline]
+    pub fn is_at_box_boundary(&self) -> bool {
+        self.demux.is_at_box_boundary()
+    }
+
     pub fn push_bytes<T: WireTap>(
         &mut self,
         chunk: &[u8],
         now: Instant,
+        tap: &mut T,
+        out: &mut Vec<SequencedMediaFrame>,
+    ) -> HttpFmp4ClientResult<()> {
+        let mut seq = std::mem::take(&mut self.sequencer);
+        let res = self.push_bytes_with_sequencer(chunk, now, &mut seq, tap, out);
+        self.sequencer = seq;
+        res
+    }
+
+    /// Demux `chunk` using a caller-owned [`TapSequencer`] (used by multi-track HLS/DASH sessions
+    /// so separate video and audio demuxers share one monotonic `TapUnitId` / `frame_seq` space).
+    pub fn push_bytes_with_sequencer<T: WireTap>(
+        &mut self,
+        chunk: &[u8],
+        now: Instant,
+        sequencer: &mut TapSequencer,
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
@@ -74,7 +95,6 @@ impl HttpFmp4DemuxEngine {
         self.bytes_received += chunk.len() as u64;
         self.raw_frames.clear();
 
-        let sequencer = &mut self.sequencer;
         let boxes_received = &mut self.boxes_received;
         let pending_moof_unit = &mut self.pending_moof_unit;
         let mut frame_batches: SmallVec<[(SmallVec<[TapUnitId; 4]>, usize); 8]> = SmallVec::new();
@@ -95,7 +115,7 @@ impl HttpFmp4DemuxEngine {
                         kind: TapTransportKind::IsobmffBox {
                             box_type: *fourcc.as_bytes(),
                         },
-                        payload: Bytes::copy_from_slice(raw_box),
+                        payload: raw_box.clone(),
                     },
                 );
                 if fourcc == FourCC::MOOF {
@@ -126,7 +146,7 @@ impl HttpFmp4DemuxEngine {
                         break;
                     };
                     frame.set_ingested_at(now);
-                    let frame_seq = self.sequencer.next_frame_seq();
+                    let frame_seq = sequencer.next_frame_seq();
                     self.frames_emitted += 1;
                     let is_keyframe = frame.is_video_key_frame() || frame.is_sequence_header();
                     tap.on_event(
@@ -148,7 +168,7 @@ impl HttpFmp4DemuxEngine {
         }
         for mut frame in drained {
             frame.set_ingested_at(now);
-            let frame_seq = self.sequencer.next_frame_seq();
+            let frame_seq = sequencer.next_frame_seq();
             self.frames_emitted += 1;
             out.push(SequencedMediaFrame {
                 frame_seq,
@@ -179,6 +199,7 @@ mod tests {
         sps::{Sps, chroma_format_idc::ChromaFormatIdc},
     };
     use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+    use tokio_util::bytes::Bytes;
     use wire_codec::WireDecode;
 
     const SPS: &[u8] = &[

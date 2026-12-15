@@ -32,7 +32,7 @@ codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 futures = { workspace = true }
 http-server = { workspace = true }
-httpfmp4-client = { workspace = true }
+httpfmp4-client = { workspace = true, default-features = false }
 server-utils = { workspace = true }
 stream-center = { workspace = true }
 stream-types = { workspace = true }

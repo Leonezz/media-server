@@ -7,7 +7,7 @@ use crate::{
     mpd::Mpd,
     types::{
         AdaptationSet, ContentType, IsoDuration, Latency, MpdType, Period, Representation,
-        SegmentTemplate, SegmentTimelineEntry, ServiceDescription, UtcTiming,
+        SegmentTemplate, SegmentTimelineEntry, ServiceDescription, UtcTiming, is_valid_xml_char,
     },
 };
 
@@ -100,7 +100,17 @@ impl<'a> XmlScanner<'a> {
                 "unterminated closing tag `</{expected}>`"
             )));
         };
+        if !self.rem.chars().next().is_none_or(is_valid_xml_char) {
+            return Err(DashFormatError::InvalidXml(
+                "illegal XML 1.0 control character".to_owned(),
+            ));
+        }
         let found = rest[..gt].trim();
+        if !is_valid_xml_name(found) {
+            return Err(DashFormatError::InvalidXml(format!(
+                "invalid XML closing tag name `{found}`"
+            )));
+        }
         let full = &self.rem[..2 + gt + 1];
         self.rem = &rest[gt + 1..];
         if local_name(found) != local_name(expected) {
@@ -126,6 +136,12 @@ impl<'a> XmlScanner<'a> {
                 snippet(self.rem)
             )));
         }
+        if self.rem.starts_with("<!") {
+            return Err(DashFormatError::InvalidXml(format!(
+                "unexpected XML declaration near `{}`",
+                snippet(self.rem)
+            )));
+        }
 
         let after_lt = &self.rem[1..];
         let tag_end = find_tag_close(after_lt)?;
@@ -145,6 +161,11 @@ impl<'a> XmlScanner<'a> {
             .find(|ch: char| ch.is_ascii_whitespace())
             .unwrap_or(trimmed.len());
         let name = &trimmed[..name_len];
+        if !is_valid_xml_name(name) {
+            return Err(DashFormatError::InvalidXml(format!(
+                "invalid XML element name `{name}`"
+            )));
+        }
         let attrs_slice = trimmed[name_len..].trim();
 
         Ok(Some(StartTag {
@@ -155,20 +176,71 @@ impl<'a> XmlScanner<'a> {
         }))
     }
 
-    fn read_text_until_close(
+    fn read_text_until_close<C: TextCursor<'a>>(
         &mut self,
-        c: &mut impl TextCursor<'a>,
+        c: &mut C,
         tag_name: &str,
-    ) -> DashFormatResult<&'a str> {
-        let Some(lt) = self.rem.find('<') else {
+    ) -> DashFormatResult<(&'a str, String)> {
+        let start_rem = self.rem;
+        let mut out = String::new();
+        loop {
+            let Some(lt) = self.rem.find('<') else {
+                return Err(DashFormatError::InvalidXml(format!(
+                    "expected text and `</{tag_name}>`"
+                )));
+            };
+            if lt > 0 {
+                let unescaped = unescape_xml(&self.rem[..lt])?;
+                out.push_str(&unescaped);
+                self.rem = &self.rem[lt..];
+            }
+            if self.rem.starts_with("</") {
+                let consumed = start_rem.len() - self.rem.len();
+                let raw_span = start_rem[..consumed].trim();
+                self.read_closing_tag(c, tag_name)?;
+                return Ok((raw_span, out.trim().to_owned()));
+            }
+            if let Some(after_cdata) = self.rem.strip_prefix("<![CDATA[") {
+                let Some(end) = after_cdata.find("]]>") else {
+                    return Err(DashFormatError::InvalidXml(
+                        "unterminated CDATA section".to_owned(),
+                    ));
+                };
+                let cdata = &after_cdata[..end];
+                if !cdata.chars().all(is_valid_xml_char) {
+                    return Err(DashFormatError::InvalidXml(
+                        "illegal XML 1.0 character inside CDATA".to_owned(),
+                    ));
+                }
+                out.push_str(cdata);
+                self.rem = &after_cdata[end + 3..];
+                continue;
+            }
+            if self.rem.starts_with("<!--") {
+                let Some(end) = self.rem[4..].find("-->") else {
+                    return Err(DashFormatError::InvalidXml(
+                        "unterminated XML comment".to_owned(),
+                    ));
+                };
+                let comment = &self.rem[..4 + end + 3];
+                c.record_str_indexed(Mpd::F.comment, self.comment_idx, comment);
+                self.comment_idx += 1;
+                self.rem = &self.rem[4 + end + 3..];
+                continue;
+            }
+            if self.rem.starts_with("<?") {
+                let Some(end) = self.rem[2..].find("?>") else {
+                    return Err(DashFormatError::InvalidXml(
+                        "unterminated XML processing instruction".to_owned(),
+                    ));
+                };
+                self.rem = &self.rem[2 + end + 2..];
+                continue;
+            }
             return Err(DashFormatError::InvalidXml(format!(
-                "expected text and `</{tag_name}>`"
+                "unexpected child element inside `<{tag_name}>`"
             )));
-        };
-        let text = self.rem[..lt].trim();
-        self.rem = &self.rem[lt..];
-        self.read_closing_tag(c, tag_name)?;
-        Ok(text)
+        }
     }
 
     fn skip_unknown_element<C: TextCursor<'a>>(
@@ -176,13 +248,56 @@ impl<'a> XmlScanner<'a> {
         c: &mut C,
         tag: StartTag<'a>,
     ) -> DashFormatResult<()> {
+        let _ = parse_attrs(tag.attrs_slice)?;
         if tag.self_closing {
             return Ok(());
         }
         loop {
-            if self.peek_is_closing_tag(c)? {
+            let Some(lt) = self.rem.find('<') else {
+                return Err(DashFormatError::InvalidXml(format!(
+                    "unexpected EOF inside `<{}>`",
+                    tag.name
+                )));
+            };
+            if lt > 0 {
+                let _ = unescape_xml(&self.rem[..lt])?;
+                self.rem = &self.rem[lt..];
+            }
+            if self.rem.starts_with("</") {
                 self.read_closing_tag(c, tag.name)?;
                 return Ok(());
+            }
+            if let Some(after_cdata) = self.rem.strip_prefix("<![CDATA[") {
+                let Some(end) = after_cdata.find("]]>") else {
+                    return Err(DashFormatError::InvalidXml(
+                        "unterminated CDATA section".to_owned(),
+                    ));
+                };
+                if !after_cdata[..end].chars().all(is_valid_xml_char) {
+                    return Err(DashFormatError::InvalidXml(
+                        "illegal XML 1.0 character inside CDATA".to_owned(),
+                    ));
+                }
+                self.rem = &after_cdata[end + 3..];
+                continue;
+            }
+            if self.rem.starts_with("<!--") {
+                let Some(end) = self.rem[4..].find("-->") else {
+                    return Err(DashFormatError::InvalidXml(
+                        "unterminated XML comment".to_owned(),
+                    ));
+                };
+                self.rem = &self.rem[4 + end + 3..];
+                continue;
+            }
+            if self.rem.starts_with("<?") {
+                let Some(end) = self.rem[2..].find("?>") else {
+                    return Err(DashFormatError::InvalidXml(
+                        "unterminated XML processing instruction".to_owned(),
+                    ));
+                };
+                self.rem = &self.rem[2 + end + 2..];
+                continue;
             }
             let Some(child) = self.read_start_tag(c)? else {
                 return Err(DashFormatError::InvalidXml(format!(
@@ -196,62 +311,73 @@ impl<'a> XmlScanner<'a> {
 
     /// Compute the enclosing `&'a str` span of a non-self-closing element for `InspectTextReader`.
     /// When `C::TRACING` is `false`, returns `tag.full_tag_slice` with zero scanning overhead.
-    fn traced_element_span<C: TextCursor<'a>>(&self, tag: StartTag<'a>) -> &'a str {
+    fn traced_element_span<C: TextCursor<'a>>(&self, c: &C, tag: StartTag<'a>) -> &'a str {
         if !C::TRACING || tag.self_closing {
             return tag.full_tag_slice;
         }
         let Some(close_end_in_rem) = find_matching_close_end(self.rem, tag.name) else {
             return tag.full_tag_slice;
         };
-        let total = tag.full_tag_slice.len() + close_end_in_rem;
-        // Safety: `tag.full_tag_slice` is immediately contiguous before `self.rem`.
-        let ptr_start = tag.full_tag_slice.as_ptr() as usize;
-        let ptr_rem = self.rem.as_ptr() as usize;
-        if ptr_start + tag.full_tag_slice.len() == ptr_rem {
-            // SAFETY: both slices come from `c.root_str()` contiguously with UTF-8 boundaries.
-            unsafe {
-                std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                    tag.full_tag_slice.as_ptr(),
-                    total,
-                ))
-            }
+        let Some(start) = c.byte_offset_of(tag.full_tag_slice) else {
+            return tag.full_tag_slice;
+        };
+        let Some(rem_start) = c.byte_offset_of(self.rem) else {
+            return tag.full_tag_slice;
+        };
+        let root = c.root_str();
+        let total = tag.full_tag_slice.len().saturating_add(close_end_in_rem);
+        let end = start.saturating_add(total);
+        if start.saturating_add(tag.full_tag_slice.len()) == rem_start
+            && end <= root.len()
+            && root.is_char_boundary(start)
+            && root.is_char_boundary(end)
+        {
+            &root[start..end]
         } else {
             tag.full_tag_slice
         }
     }
 }
 
-fn find_matching_close_end(mut rem: &str, expected_tag: &str) -> Option<usize> {
-    let base_ptr = rem.as_ptr() as usize;
-    let target = local_name(expected_tag);
-    let mut depth = 1usize;
+fn find_matching_close_end(orig_rem: &str, expected_tag: &str) -> Option<usize> {
+    let mut stack: Vec<&str> = vec![local_name(expected_tag)];
+    let mut offset = 0usize;
 
-    while !rem.is_empty() {
+    while offset < orig_rem.len() {
+        let rem = &orig_rem[offset..];
         let lt = rem.find('<')?;
-        rem = &rem[lt..];
-        if rem.starts_with("<!--") {
-            let end = rem.find("-->")?;
-            rem = &rem[end + 3..];
+        offset += lt;
+        let rem = &orig_rem[offset..];
+        if let Some(after_comment) = rem.strip_prefix("<!--") {
+            let end = after_comment.find("-->")?;
+            offset += 4 + end + 3;
             continue;
         }
-        if rem.starts_with("<?") {
-            let end = rem.find("?>")?;
-            rem = &rem[end + 2..];
+        if let Some(after_cdata) = rem.strip_prefix("<![CDATA[") {
+            let end = after_cdata.find("]]>")?;
+            offset += 9 + end + 3;
+            continue;
+        }
+        if let Some(after_pi) = rem.strip_prefix("<?") {
+            let end = after_pi.find("?>")?;
+            offset += 2 + end + 2;
             continue;
         }
         if let Some(after_close) = rem.strip_prefix("</") {
             let gt = after_close.find('>')?;
             let found = local_name(after_close[..gt].trim());
-            rem = &after_close[gt + 1..];
-            if found == target {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((rem.as_ptr() as usize) - base_ptr);
-                }
-            } else if depth == 1 {
+            offset += 2 + gt + 1;
+            let expected = stack.pop()?;
+            if found != expected {
                 return None;
             }
+            if stack.is_empty() {
+                return Some(offset);
+            }
             continue;
+        }
+        if rem.starts_with("<!") {
+            return None;
         }
         let after_lt = &rem[1..];
         let tag_end = find_tag_close(after_lt).ok()?;
@@ -263,9 +389,12 @@ fn find_matching_close_end(mut rem: &str, expected_tag: &str) -> Option<usize> {
             .split(|ch: char| ch.is_ascii_whitespace())
             .next()
             .unwrap_or("");
-        rem = &after_lt[tag_end + 1..];
-        if !self_closing && local_name(name) == target {
-            depth += 1;
+        if name.is_empty() {
+            return None;
+        }
+        offset += 1 + tag_end + 1;
+        if !self_closing {
+            stack.push(local_name(name));
         }
     }
     None
@@ -312,8 +441,48 @@ fn snippet(s: &str) -> &str {
     }
 }
 
+fn is_xml_name_start_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ':' | 'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+fn is_xml_name_char(ch: char) -> bool {
+    is_xml_name_start_char(ch)
+        || matches!(
+            ch,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{0300}'..='\u{036F}' | '\u{203F}'..='\u{2040}'
+        )
+}
+
+fn is_valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first == ':' || name.ends_with(':') {
+        return false;
+    }
+    is_xml_name_start_char(first) && chars.all(is_xml_name_char)
+}
+
 fn parse_attrs<'a>(mut s: &'a str) -> DashFormatResult<Vec<XmlAttr<'a>>> {
-    let mut attrs = Vec::new();
+    let mut attrs: Vec<XmlAttr<'a>> = Vec::new();
     loop {
         s = s.trim_start();
         if s.is_empty() {
@@ -330,6 +499,18 @@ fn parse_attrs<'a>(mut s: &'a str) -> DashFormatResult<Vec<XmlAttr<'a>>> {
             return Err(DashFormatError::InvalidXml(
                 "empty XML attribute name".to_owned(),
             ));
+        }
+        if !is_valid_xml_name(name) {
+            return Err(DashFormatError::InvalidAttribute {
+                name: name.to_owned(),
+                detail: "invalid XML attribute name".to_owned(),
+            });
+        }
+        if attrs.iter().any(|existing| existing.name == name) {
+            return Err(DashFormatError::InvalidAttribute {
+                name: name.to_owned(),
+                detail: format!("duplicate XML attribute `{name}`"),
+            });
         }
         let after_eq = s[eq + 1..].trim_start();
         let quote = match after_eq.as_bytes().first().copied() {
@@ -350,15 +531,32 @@ fn parse_attrs<'a>(mut s: &'a str) -> DashFormatResult<Vec<XmlAttr<'a>>> {
             });
         };
         let value = &rest[..end_q];
+        if value.contains('<') {
+            return Err(DashFormatError::InvalidXml(format!(
+                "unescaped `<` in XML attribute `{name}`"
+            )));
+        }
+        let _ = unescape_xml(value)?;
         attrs.push(XmlAttr { name, value });
-        s = &rest[end_q + 1..];
+        let after_val = &rest[end_q + 1..];
+        if !after_val.is_empty() && !after_val.starts_with(|ch: char| ch.is_ascii_whitespace()) {
+            return Err(DashFormatError::InvalidXml(
+                "missing whitespace between XML attributes".to_owned(),
+            ));
+        }
+        s = after_val;
     }
     Ok(attrs)
 }
 
-fn unescape_xml(raw: &str) -> String {
+fn unescape_xml(raw: &str) -> DashFormatResult<String> {
+    if !raw.chars().all(is_valid_xml_char) {
+        return Err(DashFormatError::InvalidXml(
+            "illegal XML 1.0 control character".to_owned(),
+        ));
+    }
     if !raw.contains('&') {
-        return raw.to_owned();
+        return Ok(raw.to_owned());
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -366,9 +564,9 @@ fn unescape_xml(raw: &str) -> String {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
         let Some(semi) = after.find(';') else {
-            out.push('&');
-            rest = after;
-            continue;
+            return Err(DashFormatError::InvalidXml(format!(
+                "unclosed XML entity reference in `{raw}`"
+            )));
         };
         let ent = &after[..semi];
         match ent {
@@ -378,27 +576,33 @@ fn unescape_xml(raw: &str) -> String {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ => {
-                if let Some(hex) = ent.strip_prefix("#x")
-                    && let Ok(code) = u32::from_str_radix(hex, 16)
-                    && let Some(ch) = char::from_u32(code)
-                {
-                    out.push(ch);
-                } else if let Some(dec) = ent.strip_prefix('#')
-                    && let Ok(code) = dec.parse::<u32>()
-                    && let Some(ch) = char::from_u32(code)
-                {
-                    out.push(ch);
+                let decoded_char = if let Some(hex) = ent.strip_prefix("#x") {
+                    (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(hex, 16).ok())
+                        .flatten()
+                        .and_then(char::from_u32)
+                } else if let Some(dec) = ent.strip_prefix('#') {
+                    (!dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| dec.parse::<u32>().ok())
+                        .flatten()
+                        .and_then(char::from_u32)
                 } else {
-                    out.push('&');
-                    out.push_str(ent);
-                    out.push(';');
-                }
+                    return Err(DashFormatError::InvalidXml(format!(
+                        "unknown XML entity reference `&{ent};`"
+                    )));
+                };
+                let Some(ch) = decoded_char.filter(|&c| is_valid_xml_char(c)) else {
+                    return Err(DashFormatError::InvalidXml(format!(
+                        "invalid XML character reference `&{ent};`"
+                    )));
+                };
+                out.push(ch);
             }
         }
         rest = &after[semi + 1..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 /// Parse an MPEG-DASH / LL-DASH XML MPD on the zero-overhead production path (`PlainTextReader`).
@@ -513,15 +717,10 @@ pub fn decode_mpd_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> DashFormatResult<M
                     "unexpected EOF before </MPD>".to_owned(),
                 ));
             };
-            let child_span = xml.traced_element_span::<C>(child);
+            let child_span = xml.traced_element_span(c, child);
             match local_name(child.name) {
                 "BaseURL" => {
-                    let text = if child.self_closing {
-                        ""
-                    } else {
-                        xml.read_text_until_close(c, child.name)?
-                    };
-                    base_url = Some(record_unescaped_str(c, Mpd::F.base_url, text)?);
+                    base_url = Some(read_base_url_cursor(c, &mut xml, child, Mpd::F.base_url)?);
                 }
                 "ServiceDescription" => {
                     let sd = c.scope_str_indexed(
@@ -621,7 +820,7 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
                     "unexpected EOF inside <ServiceDescription>".to_owned(),
                 ));
             };
-            let child_span = xml.traced_element_span::<C>(child);
+            let child_span = xml.traced_element_span(c, child);
             if local_name(child.name) == "Latency" {
                 latency = Some(c.scope_str(f.latency, child_span, |sc| {
                     decode_latency_cursor(sc, xml, child)
@@ -743,15 +942,10 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                     "unexpected EOF inside <Period>".to_owned(),
                 ));
             };
-            let child_span = xml.traced_element_span::<C>(child);
+            let child_span = xml.traced_element_span(c, child);
             match local_name(child.name) {
                 "BaseURL" => {
-                    let text = if child.self_closing {
-                        ""
-                    } else {
-                        xml.read_text_until_close(c, child.name)?
-                    };
-                    base_url = Some(record_unescaped_str(c, f.base_url, text)?);
+                    base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
                 "AdaptationSet" => {
                     let aset =
@@ -804,7 +998,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
             "id" => id = Some(parse_u32_cursor(c, f.id, attr.value, "AdaptationSet id")?),
             "contentType" => {
                 content_type = Some(c.try_map_str(f.content_type, attr.value, |s| {
-                    Ok::<_, DashFormatError>(ContentType::parse(&unescape_xml(s)))
+                    Ok::<_, DashFormatError>(ContentType::parse(&unescape_xml(s)?))
                 })?);
             }
             "mimeType" => mime_type = Some(record_unescaped_str(c, f.mime_type, attr.value)?),
@@ -844,15 +1038,10 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                     "unexpected EOF inside <AdaptationSet>".to_owned(),
                 ));
             };
-            let child_span = xml.traced_element_span::<C>(child);
+            let child_span = xml.traced_element_span(c, child);
             match local_name(child.name) {
                 "BaseURL" => {
-                    let text = if child.self_closing {
-                        ""
-                    } else {
-                        xml.read_text_until_close(c, child.name)?
-                    };
-                    base_url = Some(record_unescaped_str(c, f.base_url, text)?);
+                    base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
                 "SegmentTemplate" => {
                     segment_template = Some(c.scope_str(f.segment_template, child_span, |sc| {
@@ -921,11 +1110,10 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
             "height" => height = Some(parse_u32_cursor(c, f.height, attr.value, "height")?),
             "frameRate" => frame_rate = Some(record_unescaped_str(c, f.frame_rate, attr.value)?),
             "audioSamplingRate" => {
-                audio_sampling_rate = Some(parse_u32_cursor(
+                audio_sampling_rate = Some(parse_audio_sampling_rate_cursor(
                     c,
                     f.audio_sampling_rate,
                     attr.value,
-                    "audioSamplingRate",
                 )?);
             }
             _ => {
@@ -946,15 +1134,10 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
                     "unexpected EOF inside <Representation>".to_owned(),
                 ));
             };
-            let child_span = xml.traced_element_span::<C>(child);
+            let child_span = xml.traced_element_span(c, child);
             match local_name(child.name) {
                 "BaseURL" => {
-                    let text = if child.self_closing {
-                        ""
-                    } else {
-                        xml.read_text_until_close(c, child.name)?
-                    };
-                    base_url = Some(record_unescaped_str(c, f.base_url, text)?);
+                    base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
                 "SegmentTemplate" => {
                     segment_template = Some(c.scope_str(f.segment_template, child_span, |sc| {
@@ -1011,7 +1194,23 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
 
     for attr in parse_attrs(tag.attrs_slice)? {
         match attr.name {
-            "timescale" => timescale = parse_u64_cursor(c, f.timescale, attr.value, "timescale")?,
+            "timescale" => {
+                timescale = c.try_map_uint_str(f.timescale, attr.value, |s| {
+                    let v = s
+                        .parse::<u64>()
+                        .map_err(|e| DashFormatError::InvalidNumber {
+                            context: "timescale",
+                            detail: e.to_string(),
+                        })?;
+                    if v == 0 {
+                        return Err(DashFormatError::InvalidNumber {
+                            context: "timescale",
+                            detail: "SegmentTemplate timescale must be > 0".to_owned(),
+                        });
+                    }
+                    Ok((v, v))
+                })?;
+            }
             "duration" => duration = Some(parse_u64_cursor(c, f.duration, attr.value, "duration")?),
             "startNumber" => {
                 start_number = parse_u64_cursor(c, f.start_number, attr.value, "startNumber")?;
@@ -1062,7 +1261,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                     "unexpected EOF inside <SegmentTemplate>".to_owned(),
                 ));
             };
-            let child_span = xml.traced_element_span::<C>(child);
+            let child_span = xml.traced_element_span(c, child);
             if local_name(child.name) == "SegmentTimeline" {
                 if !child.self_closing {
                     loop {
@@ -1075,7 +1274,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                                 "unexpected EOF inside <SegmentTimeline>".to_owned(),
                             ));
                         };
-                        let s_span = xml.traced_element_span::<C>(s_tag);
+                        let s_span = xml.traced_element_span(c, s_tag);
                         if local_name(s_tag.name) == "S" {
                             let entry =
                                 c.scope_str_indexed(f.timeline_entry, s_idx, s_span, |sc| {
@@ -1157,15 +1356,74 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
 struct TextLabel(String);
 impl InspectLabel for TextLabel {}
 
+fn read_base_url_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlScanner<'a>,
+    child: StartTag<'a>,
+    field: FieldSpec,
+) -> DashFormatResult<String> {
+    if child.self_closing {
+        let TextLabel(s) = c.try_map_str(field, child.full_tag_slice, |_| {
+            Ok::<_, DashFormatError>(TextLabel(String::new()))
+        })?;
+        Ok(s)
+    } else {
+        let (raw_span, decoded) = xml.read_text_until_close(c, child.name)?;
+        let span = if raw_span.is_empty() {
+            child.full_tag_slice
+        } else {
+            raw_span
+        };
+        let TextLabel(s) = c.try_map_str(field, span, |_| {
+            Ok::<_, DashFormatError>(TextLabel(decoded))
+        })?;
+        Ok(s)
+    }
+}
+
 fn record_unescaped_str<'a, C: TextCursor<'a>>(
     c: &mut C,
     field: FieldSpec,
     raw: &'a str,
 ) -> DashFormatResult<String> {
     let TextLabel(s) = c.try_map_str(field, raw, |slice| {
-        Ok::<_, DashFormatError>(TextLabel(unescape_xml(slice)))
+        Ok::<_, DashFormatError>(TextLabel(unescape_xml(slice)?))
     })?;
     Ok(s)
+}
+
+fn parse_audio_sampling_rate_cursor<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    raw: &'a str,
+) -> DashFormatResult<u32> {
+    c.try_map_uint_str(field, raw, |s| {
+        let unescaped = unescape_xml(s)?;
+        let tokens: Vec<&str> = unescaped.split_ascii_whitespace().collect();
+        if tokens.is_empty() || tokens.len() > 2 {
+            return Err(DashFormatError::InvalidNumber {
+                context: "audioSamplingRate",
+                detail: format!("expected 1 or 2 positive sample rates, got `{s}`"),
+            });
+        }
+        let mut max_rate = 0u32;
+        for tok in tokens {
+            let rate = tok
+                .parse::<u32>()
+                .map_err(|e| DashFormatError::InvalidNumber {
+                    context: "audioSamplingRate",
+                    detail: e.to_string(),
+                })?;
+            if rate == 0 {
+                return Err(DashFormatError::InvalidNumber {
+                    context: "audioSamplingRate",
+                    detail: "audioSamplingRate must be > 0".to_owned(),
+                });
+            }
+            max_rate = max_rate.max(rate);
+        }
+        Ok((u64::from(max_rate), max_rate))
+    })
 }
 
 fn parse_u8_cursor<'a, C: TextCursor<'a>>(

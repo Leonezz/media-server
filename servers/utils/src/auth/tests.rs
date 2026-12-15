@@ -1,5 +1,6 @@
-use super::*;
 use stream_types::{LayerId, LayerSelection};
+
+use super::*;
 #[derive(Debug)]
 struct Policy;
 impl Authenticator for Policy {
@@ -499,4 +500,53 @@ async fn public_playback_allows_http_fmp4_play_and_denies_cmaf_ingest_publish() 
         master_req.authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap())),
         Err(AuthError::Forbidden { .. })
     ));
+
+    // Non-HLS/DASH protocols cannot expand sub-play grants even under permissive policies.
+    let local_dev = AdmissionService::local_development();
+    let loopback = Some("127.0.0.1:9000".parse().unwrap());
+    for proto in [
+        AuthProtocol::Whep,
+        AuthProtocol::HttpFlv,
+        AuthProtocol::HttpFmp4,
+        AuthProtocol::Rtmp,
+    ] {
+        let req = authorize(
+            &local_dev,
+            RequestMeta::new(proto, loopback, None),
+            PlayIntent {
+                stream: StreamIdentifier::new("live".into(), "sim".into()).unwrap(),
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                req.authorize_sub_play(LayerSelection::Fixed(
+                    LayerId::new("h".to_owned()).unwrap()
+                )),
+                Err(AuthError::Forbidden { .. })
+            ),
+            "expected authorize_sub_play to reject {proto:?}"
+        );
+    }
+    for proto in [AuthProtocol::Hls, AuthProtocol::Dash] {
+        let req = authorize(
+            &local_dev,
+            RequestMeta::new(proto, loopback, None),
+            PlayIntent {
+                stream: StreamIdentifier::new("live".into(), "sim".into()).unwrap(),
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            req.authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap()))
+                .is_ok(),
+            "expected authorize_sub_play to permit {proto:?}"
+        );
+    }
 }

@@ -1,5 +1,7 @@
+use std::fmt::Write as _;
+
 use bytes::{Bytes, BytesMut};
-use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+use codec_aac::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig};
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFormat},
@@ -16,7 +18,7 @@ use codec_h264::{
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 use codec_hevc::{
-    hvcc::HevcDecoderConfigurationRecord,
+    hvcc::{HevcDecoderConfigurationRecord, HevcNaluLengthSize},
     nalu::{HevcNalUnit, HevcNaluType},
     params::{HevcPps, HevcSps, HevcVps},
 };
@@ -346,11 +348,26 @@ pub const fn supports_audio_codec(codec: AudioCodecCommon) -> bool {
 }
 
 /// Encode a `VideoConfig` into a strongly-typed MP4 `stsd` [`SampleEntry`] plus its resolved
-/// `(width, height)` and length-prefixed NALU size width (if NALU-based).
+/// `(width, height)` and normalized 4-byte length-prefixed NALU size width (if NALU-based).
 pub fn encode_video_sample_entry(
     config: &VideoConfig,
 ) -> Mp4AdapterResult<(SampleEntry, u32, u32, Option<u8>)> {
-    let (width, height) = config.dimensions().ok_or_else(|| {
+    config.validate_parameter_sets()?;
+
+    let fallback_dims = match config {
+        VideoConfig::H264(cfg) => cfg
+            .avc_decoder_configuration_record
+            .as_ref()
+            .and_then(|rec| rec.sequence_parameter_sets.first())
+            .map(|entry| {
+                (
+                    entry.parameter_set.get_video_width() as u32,
+                    entry.parameter_set.get_video_height() as u32,
+                )
+            }),
+        _ => None,
+    };
+    let (width, height) = config.dimensions().or(fallback_dims).ok_or_else(|| {
         Mp4AdapterError::UnsupportedCodec(
             "video configuration is missing frame dimensions for MP4 sample entry".to_owned(),
         )
@@ -365,9 +382,8 @@ pub fn encode_video_sample_entry(
 
     match config {
         VideoConfig::H264(cfg) => {
-            let owned_avcc;
-            let avcc = match cfg.avc_decoder_configuration_record.as_ref() {
-                Some(rec) => rec,
+            let mut avcc = match cfg.avc_decoder_configuration_record.as_ref() {
+                Some(rec) => rec.clone(),
                 None => {
                     let sps = cfg.sps.as_ref().ok_or_else(|| {
                         Mp4AdapterError::UnsupportedCodec(
@@ -379,15 +395,11 @@ pub fn encode_video_sample_entry(
                             "H.264 VideoConfig missing both avcC and PPS".to_owned(),
                         )
                     })?;
-                    owned_avcc = AvcDecoderConfigurationRecord::try_from((sps, pps))?;
-                    &owned_avcc
+                    AvcDecoderConfigurationRecord::try_from((sps, pps))?
                 }
             };
-            let nalu_len = avcc.length_size_minus_one.checked_add(1).ok_or_else(|| {
-                Mp4AdapterError::InvalidSampleTable(
-                    "invalid H.264 length_size_minus_one".to_owned(),
-                )
-            })?;
+            // Always normalize emitted MP4/fMP4/CMAF `avcC` to 4-byte NALU length prefixes.
+            avcc.length_size_minus_one = 3;
             let avcc_bytes = avcc.encode_to_bytes()?;
             Ok((
                 SampleEntry::Avc {
@@ -400,13 +412,12 @@ pub fn encode_video_sample_entry(
                 },
                 width,
                 height,
-                Some(nalu_len),
+                Some(4),
             ))
         }
         VideoConfig::Hevc(cfg) => {
-            let owned_hvcc;
-            let hvcc = match cfg.hvcc.as_ref() {
-                Some(rec) => rec,
+            let mut hvcc = match cfg.hvcc.as_ref() {
+                Some(rec) => rec.clone(),
                 None => {
                     let sps = cfg.sps.as_ref().ok_or_else(|| {
                         Mp4AdapterError::UnsupportedCodec(
@@ -424,13 +435,13 @@ pub fn encode_video_sample_entry(
                     };
                     let sps_bytes = vec![HevcNalUnit::from(sps).encode_to_bytes()?];
                     let pps_bytes = vec![HevcNalUnit::from(pps).encode_to_bytes()?];
-                    owned_hvcc = HevcDecoderConfigurationRecord::from_parameter_sets(
+                    HevcDecoderConfigurationRecord::from_parameter_sets(
                         vps_bytes, sps_bytes, pps_bytes, sps,
-                    );
-                    &owned_hvcc
+                    )
                 }
             };
-            let nalu_len = hvcc.length_size.byte_len();
+            // Always normalize emitted MP4/fMP4/CMAF `hvcC` to 4-byte NALU length prefixes.
+            hvcc.length_size = HevcNaluLengthSize::FourBytes;
             let hvcc_bytes = hvcc.encode_to_bytes()?;
             Ok((
                 SampleEntry::Hevc {
@@ -443,7 +454,7 @@ pub fn encode_video_sample_entry(
                 },
                 width,
                 height,
-                Some(nalu_len),
+                Some(4),
             ))
         }
         VideoConfig::Av1(cfg) => {
@@ -498,10 +509,24 @@ fn encode_vpcc_fullbox(vpcc: &VpCodecConfigurationRecord) -> Mp4AdapterResult<By
     Ok(buf.freeze())
 }
 
+/// Derive `(default_sample_ticks, is_opus)` in audio track timescale units for an [`AudioConfig`].
+pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> (u32, bool) {
+    match config {
+        AudioConfig::AAC(asc) => {
+            let samples_per_frame = match &asc.specific_config {
+                SpecificConfig::Ga(ga) if ga.frame_length_flag => 960,
+                _ => 1_024,
+            };
+            (samples_per_frame, false)
+        }
+        AudioConfig::Opus(_) => (960, true),
+    }
+}
+
 /// Encode an `AudioConfig` into a strongly-typed MP4 `stsd` [`SampleEntry`] plus its sample rate
 /// in Hz (which serves as the audio track timescale).
 pub fn encode_audio_sample_entry(
-    track_id: u32,
+    _track_id: u32,
     config: &AudioConfig,
 ) -> Mp4AdapterResult<(SampleEntry, u32)> {
     let fmt = config.audio_format()?;
@@ -512,8 +537,8 @@ pub fn encode_audio_sample_entry(
     match config {
         AudioConfig::AAC(asc) => {
             let asc_bytes = asc.to_bytes()?;
-            let es_id = u16::try_from(track_id).unwrap_or(1);
-            let esds = EsdsBox::from_aac_audio_specific_config(es_id, asc_bytes, 0);
+            // ISO/IEC 14496-14 §3.1.2 mandates `ES_ID = 0` inside `esds` stored in MP4 sample entries.
+            let esds = EsdsBox::from_aac_audio_specific_config(0, asc_bytes, 0);
             Ok((
                 SampleEntry::Mp4a {
                     audio,
@@ -578,12 +603,11 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             let compat = u32::from_be_bytes([hvcc[2], hvcc[3], hvcc[4], hvcc[5]]).reverse_bits();
             let level_idc = hvcc[12];
             let mut constraints = &hvcc[6..12];
-            while constraints.last() == Some(&0) && constraints.len() > 1 {
+            while constraints.last() == Some(&0) {
                 constraints = &constraints[..constraints.len() - 1];
             }
             let mut out = format!("{prefix}.{space}{profile_idc}.{compat:X}.{tier}{level_idc}");
             for &byte in constraints {
-                use std::fmt::Write;
                 let _ = write!(out, ".{:02X}", byte);
             }
             Some(out)
@@ -616,23 +640,36 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             let bit_depth = (vpcc[6] >> 4).max(8);
             Some(format!("vp09.{profile:02}.{level:02}.{bit_depth:02}"))
         }
-        SampleEntry::Vp8 { .. } => Some("vp08".to_owned()),
+        SampleEntry::Vp8 { vpcc, .. } => {
+            // SampleEntry::Vp8 stores 4-byte FullBoxHeader + VpCodecConfigurationRecord payload.
+            if vpcc.len() < 7 {
+                return None;
+            }
+            let profile = vpcc[4];
+            let level = vpcc[5];
+            let bit_depth = (vpcc[6] >> 4).max(8);
+            Some(format!("vp08.{profile:02}.{level:02}.{bit_depth:02}"))
+        }
         SampleEntry::Mp4a { esds, .. } => {
-            let aot = esds
-                .es_descriptor
-                .decoder_config
-                .as_ref()
-                .and_then(|dc| dc.decoder_specific_info.as_ref())
-                .and_then(|dsi| match dsi.first().copied() {
-                    Some(b) if (b >> 3) == 31 && dsi.len() >= 2 => {
-                        Some(32 + (((b & 0x07) << 3) | (dsi[1] >> 5)))
-                    }
-                    Some(b) => Some(b >> 3),
-                    None => None,
-                })
-                .filter(|&v| v > 0)
-                .unwrap_or(2);
-            Some(format!("mp4a.40.{aot}"))
+            let dc = esds.es_descriptor.decoder_config.as_ref()?;
+            let oti = u8::from(dc.object_type_indication);
+            if oti == 0x40 {
+                let aot = dc
+                    .decoder_specific_info
+                    .as_ref()
+                    .and_then(|dsi| match dsi.first().copied() {
+                        Some(b) if (b >> 3) == 31 && dsi.len() >= 2 => {
+                            Some(32 + (((b & 0x07) << 3) | (dsi[1] >> 5)))
+                        }
+                        Some(b) => Some(b >> 3),
+                        None => None,
+                    })
+                    .filter(|&v| v > 0)
+                    .unwrap_or(2);
+                Some(format!("mp4a.40.{aot}"))
+            } else {
+                Some(format!("mp4a.{oti:02x}"))
+            }
         }
         SampleEntry::Opus { .. } => Some("Opus".to_owned()),
         _ => None,

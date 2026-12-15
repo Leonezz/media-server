@@ -1,6 +1,7 @@
+use thiserror::Error;
+
 use mp4_adapter::errors::Mp4AdapterError;
 use stream_center::errors::StreamCenterError;
-use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum CmafPackagerError {
@@ -10,9 +11,11 @@ pub enum CmafPackagerError {
     StreamCenterError(#[from] StreamCenterError),
     #[error("mp4 adapter error: {0}")]
     Mp4AdapterError(#[from] Mp4AdapterError),
+    #[error("initial codec lookahead buffer exceeded budget")]
+    LookaheadOverflow,
     #[error("stream has no compatible tracks for HLS/CMAF playback")]
     NoCompatibleTracks,
-    #[error("HLS asset not found")]
+    #[error("HLS/CMAF asset not found")]
     NotFound,
     #[error("timed out waiting for CMAF initialization segment")]
     InitTimeout,
