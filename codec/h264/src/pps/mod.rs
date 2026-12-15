@@ -97,21 +97,25 @@ pub struct Pps {
     pub more_data: Option<MoreData>,
 }
 
-impl From<&Pps> for NalUnit {
-    fn from(value: &Pps) -> Self {
+impl Pps {
+    pub fn try_to_nalu(&self) -> Result<NalUnit, H264CodecError> {
         let mut writer = MsbBitWriter::with_capacity(16);
-        value
-            .encode_bits(&mut writer)
-            .expect("valid H.264 Pps encoding");
+        self.encode_bits(&mut writer)?;
         writer.write_rbsp_trailing_bits();
-        Self {
+        Ok(NalUnit {
             header: NaluHeader {
                 forbidden_zero_bit: false,
                 nal_ref_idc: 3,
                 nal_unit_type: NALUType::PPS,
             },
             body: writer.into_ebsp_bytes(),
-        }
+        })
+    }
+}
+
+impl From<&Pps> for NalUnit {
+    fn from(value: &Pps) -> Self {
+        value.try_to_nalu().expect("valid H.264 Pps encoding")
     }
 }
 

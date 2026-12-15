@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use bytes::{Bytes, BytesMut};
 use codec_common::FrameType;
 use media_core::MediaFrame;
@@ -208,6 +210,11 @@ impl Fmp4StreamMuxEngine {
             && (!self.config.expect_audio || self.audio_cfg.is_some())
     }
 
+    fn has_configured_pending_samples(&self) -> bool {
+        (!self.video_buf.samples.is_empty() && self.video_cfg.is_some())
+            || (!self.audio_buf.samples.is_empty() && self.audio_cfg.is_some())
+    }
+
     fn ready_for_init(&self) -> bool {
         if self.init_emitted {
             return true;
@@ -215,11 +222,42 @@ impl Fmp4StreamMuxEngine {
         if self.all_expected_configured() {
             return true;
         }
-        let has_any_ready = (!self.video_buf.samples.is_empty() && self.video_cfg.is_some())
-            || (!self.audio_buf.samples.is_empty() && self.audio_cfg.is_some());
-        has_any_ready
+        self.has_configured_pending_samples()
             && (self.pending_samples() >= self.config.max_pending_frames
                 || self.pending_bytes >= self.config.max_pending_bytes)
+    }
+
+    fn latest_buffered_dts_ns(&self) -> Option<u64> {
+        match (
+            self.video_buf.samples.last().map(|s| s.dts_ns),
+            self.audio_buf.samples.last().map(|s| s.dts_ns),
+        ) {
+            (Some(v), Some(a)) => Some(v.max(a)),
+            (Some(v), None) => Some(v),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn should_flush_after_config_ready(&self) -> bool {
+        if !self.ready_for_init() || self.pending_samples() == 0 {
+            return false;
+        }
+        if self.pending_bytes >= self.config.max_fragment_bytes {
+            return true;
+        }
+        match self.config.fragment_mode {
+            FragmentMode::EveryKeyframe => false,
+            FragmentMode::LowLatency {
+                max_fragment_duration_ns,
+                flush_on_video_frame,
+            } => {
+                (flush_on_video_frame && !self.video_buf.samples.is_empty())
+                    || self.latest_buffered_dts_ns().is_some_and(|latest| {
+                        self.buffer_span_ns(latest) >= max_fragment_duration_ns
+                    })
+            }
+        }
     }
 
     fn buffer_span_ns(&self, latest_dts_ns: u64) -> u64 {
@@ -252,13 +290,16 @@ impl Fmp4StreamMuxEngine {
         if self.pending_bytes.saturating_add(next_sample_bytes) > self.config.max_fragment_bytes {
             return true;
         }
+        if self.config.max_fragment_duration_ns == 0 {
+            return false;
+        }
         let Some(first) = self.video_buf.samples.first() else {
             return false;
         };
         frame_dts_ns.saturating_sub(first.dts_ns) >= self.config.max_fragment_duration_ns
     }
 
-    fn should_flush_audio_only(&self, frame_dts_ns: u64, next_sample_bytes: usize) -> bool {
+    fn should_flush_on_audio(&self, frame_dts_ns: u64, next_sample_bytes: usize) -> bool {
         let Some(first) = self.audio_buf.samples.first() else {
             return false;
         };
@@ -266,7 +307,8 @@ impl Fmp4StreamMuxEngine {
             return true;
         }
         if self.video_cfg.is_some() {
-            return false;
+            return self.config.max_fragment_duration_ns > 0
+                && self.buffer_span_ns(frame_dts_ns) >= self.config.max_fragment_duration_ns;
         }
         // Only evaluated when `self.ready_for_init()` is true: if `expect_video` was true but
         // `VideoConfig` never arrived within `max_pending_frames`/`max_pending_bytes`, initialize
@@ -274,14 +316,18 @@ impl Fmp4StreamMuxEngine {
         if self.config.expect_video && !self.init_emitted {
             return true;
         }
-        let threshold = match self.config.fragment_mode {
+        let mode_threshold = match self.config.fragment_mode {
             FragmentMode::EveryKeyframe => DEFAULT_FRAGMENT_DURATION_NS,
             FragmentMode::LowLatency {
                 max_fragment_duration_ns,
                 ..
             } => max_fragment_duration_ns,
-        }
-        .min(self.config.max_fragment_duration_ns);
+        };
+        let threshold = if self.config.max_fragment_duration_ns > 0 {
+            mode_threshold.min(self.config.max_fragment_duration_ns)
+        } else {
+            mode_threshold
+        };
         frame_dts_ns.saturating_sub(first.dts_ns) >= threshold
     }
 
@@ -425,6 +471,17 @@ impl Fmp4StreamMuxEngine {
                             .to_owned(),
                     ));
                 }
+                if !self.video_buf.samples.is_empty()
+                    && let Some(existing) = &self.video_cfg
+                {
+                    if existing.entry == entry {
+                        return Ok(trace);
+                    }
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "incompatible pre-init VideoConfig change after video samples were buffered"
+                            .to_owned(),
+                    ));
+                }
                 if self.video_cfg.as_ref().is_some_and(|existing| {
                     existing.entry == entry && existing.width == width && existing.height == height
                 }) {
@@ -437,17 +494,7 @@ impl Fmp4StreamMuxEngine {
                     selected_layer: layer_id.clone(),
                 });
                 trace.accepted = true;
-                if self.ready_for_init()
-                    && self.pending_samples() > 0
-                    && matches!(
-                        self.config.fragment_mode,
-                        FragmentMode::LowLatency {
-                            flush_on_video_frame: true,
-                            ..
-                        }
-                    )
-                    && !self.video_buf.samples.is_empty()
-                {
+                if self.should_flush_after_config_ready() {
                     self.emit_pending_chunks(None, None, &mut trace.chunks_after_frame)?;
                 }
                 Ok(trace)
@@ -469,6 +516,17 @@ impl Fmp4StreamMuxEngine {
                             .to_owned(),
                     ));
                 }
+                if !self.audio_buf.samples.is_empty()
+                    && let Some(existing) = &self.audio_cfg
+                {
+                    if existing.entry == acfg.entry && existing.timescale == acfg.timescale {
+                        return Ok(trace);
+                    }
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "incompatible pre-init AudioConfig change after audio samples were buffered"
+                            .to_owned(),
+                    ));
+                }
                 if self.audio_cfg.as_ref().is_some_and(|existing| {
                     existing.entry == acfg.entry && existing.timescale == acfg.timescale
                 }) {
@@ -476,17 +534,7 @@ impl Fmp4StreamMuxEngine {
                 }
                 self.audio_cfg = Some(acfg);
                 trace.accepted = true;
-                if self.ready_for_init()
-                    && self.pending_samples() > 0
-                    && matches!(
-                        self.config.fragment_mode,
-                        FragmentMode::LowLatency {
-                            flush_on_video_frame: true,
-                            ..
-                        }
-                    )
-                    && !self.video_buf.samples.is_empty()
-                {
+                if self.should_flush_after_config_ready() {
                     self.emit_pending_chunks(None, None, &mut trace.chunks_after_frame)?;
                 }
                 Ok(trace)
@@ -561,7 +609,7 @@ impl Fmp4StreamMuxEngine {
                 }
                 let intrinsic = audio_sample_intrinsic_ticks(acfg, payload);
                 let dts_ns = frame_info.timestamp_nano;
-                if self.ready_for_init() && self.should_flush_audio_only(dts_ns, payload.len()) {
+                if self.ready_for_init() && self.should_flush_on_audio(dts_ns, payload.len()) {
                     self.emit_pending_chunks(None, Some(dts_ns), &mut trace.chunks_before_frame)?;
                 }
 
@@ -599,6 +647,103 @@ impl Fmp4StreamMuxEngine {
     /// Push one [`MediaFrame`] into the engine, returning initialization/fragment bytes when ready.
     pub fn push_frame(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<Option<Bytes>> {
         Ok(self.push_frame_traced(frame)?.combined_bytes())
+    }
+
+    /// Return the Sans-I/O timer delay after which currently buffered samples should be force-flushed
+    /// if no normal fragment boundary arrives first, or `None` when no timer should be armed.
+    ///
+    /// - In [`FragmentMode::LowLatency`], returns `Some(max_fragment_duration)` (clamped by
+    ///   `config.max_fragment_duration_ns` when non-zero) once initialization tracks are ready and
+    ///   `pending_samples() > 0`.
+    /// - In [`FragmentMode::EveryKeyframe`], never arms a short timer; returns only the long-GOP
+    ///   safety ceiling `Some(config.max_fragment_duration_ns)` when `config.max_fragment_duration_ns > 0`
+    ///   and `pending_samples() > 0` (or `None` when `config.max_fragment_duration_ns == 0`).
+    pub fn poll_flush_delay(&self) -> Option<Duration> {
+        if !self.has_configured_pending_samples() {
+            return None;
+        }
+        if !self.ready_for_init() {
+            return (self.config.max_fragment_duration_ns > 0)
+                .then(|| Duration::from_nanos(self.config.max_fragment_duration_ns));
+        }
+        match self.config.fragment_mode {
+            FragmentMode::LowLatency {
+                max_fragment_duration_ns,
+                ..
+            } => {
+                let target_ns = if self.config.max_fragment_duration_ns > 0 {
+                    max_fragment_duration_ns.min(self.config.max_fragment_duration_ns)
+                } else {
+                    max_fragment_duration_ns
+                };
+                Some(Duration::from_nanos(target_ns.max(1)))
+            }
+            FragmentMode::EveryKeyframe => (self.config.max_fragment_duration_ns > 0)
+                .then(|| Duration::from_nanos(self.config.max_fragment_duration_ns)),
+        }
+    }
+
+    /// Compute the monotonic deadline at which [`Self::poll_timeout`] becomes due for samples
+    /// first buffered at `first_buffered_at`.
+    #[inline]
+    pub fn next_deadline(&self, first_buffered_at: Instant) -> Option<Instant> {
+        self.poll_flush_delay()
+            .and_then(|delay| first_buffered_at.checked_add(delay))
+    }
+
+    /// Flush pending samples when a scheduled [`Self::poll_flush_delay`] timer expires, returning
+    /// discrete `[ftyp][moov]` / `[moof][mdat]` chunks. Does nothing if no flush timer is applicable.
+    pub fn poll_timeout_traced(&mut self) -> Mp4AdapterResult<Vec<Fmp4EmittedChunk>> {
+        if self.poll_flush_delay().is_none() {
+            return Ok(Vec::new());
+        }
+        let mut chunks = Vec::new();
+        self.emit_pending_chunks(None, None, &mut chunks)?;
+        Ok(chunks)
+    }
+
+    /// Flush pending samples when a scheduled [`Self::poll_flush_delay`] timer expires.
+    pub fn poll_timeout(&mut self) -> Mp4AdapterResult<Option<Bytes>> {
+        let chunks = self.poll_timeout_traced()?;
+        Ok(combine_emitted_chunks(&chunks))
+    }
+
+    /// Pure Sans-I/O deadline check: flushes pending chunks if `now >= self.next_deadline(first_buffered_at)`.
+    pub fn poll_deadline_traced(
+        &mut self,
+        first_buffered_at: Instant,
+        now: Instant,
+    ) -> Mp4AdapterResult<Vec<Fmp4EmittedChunk>> {
+        if self
+            .next_deadline(first_buffered_at)
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.poll_timeout_traced()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Pure Sans-I/O deadline check returning combined bytes when `now >= self.next_deadline(first_buffered_at)`.
+    pub fn poll_deadline(
+        &mut self,
+        first_buffered_at: Instant,
+        now: Instant,
+    ) -> Mp4AdapterResult<Option<Bytes>> {
+        let chunks = self.poll_deadline_traced(first_buffered_at, now)?;
+        Ok(combine_emitted_chunks(&chunks))
+    }
+
+    /// Explicitly drain any remaining buffered samples at stream EOF as discrete chunks.
+    #[inline]
+    pub fn finish_eof_traced(&mut self) -> Mp4AdapterResult<Vec<Fmp4EmittedChunk>> {
+        self.flush_traced()
+    }
+
+    /// Explicitly drain any remaining buffered samples at stream EOF.
+    #[inline]
+    pub fn finish_eof(&mut self) -> Mp4AdapterResult<Option<Bytes>> {
+        self.flush()
     }
 
     /// Force flush any buffered samples as discrete `[ftyp][moov]` / `[moof][mdat]` chunks.

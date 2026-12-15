@@ -4,13 +4,14 @@ use std::{
     fmt,
     marker::PhantomData,
     sync::{Arc, Mutex},
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use client_utils::{
     http::{
         DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpMethod,
-        HttpResponseHead, HttpStreamingUpload,
+        HttpResponseHead, HttpStreamingUpload, redact_url_for_debug,
     },
     sink::{ClientControl, SessionOptions},
     tap::{NoopTap, WireTap},
@@ -66,15 +67,18 @@ pub struct CmafPushReport {
     pub response_head: HttpResponseHead,
     pub frames_published: u64,
     pub fragments_sent: u64,
+    pub bytes_muxed: u64,
     pub bytes_sent: u64,
 }
 
 impl fmt::Debug for CmafPushReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CmafPushReport")
+            .field("final_url", &redact_url_for_debug(&self.final_url))
             .field("status", &self.response_head.status)
             .field("frames_published", &self.frames_published)
             .field("fragments_sent", &self.fragments_sent)
+            .field("bytes_muxed", &self.bytes_muxed)
             .field("bytes_sent", &self.bytes_sent)
             .finish_non_exhaustive()
     }
@@ -142,22 +146,23 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
             )
             .await?;
 
-        if let Some(early) = upload.early_response()
-            && !(200..300).contains(&early.status)
-        {
-            return Err(CmafClientError::UnexpectedHttpStatus {
-                status: early.status,
-            });
+        if let Some(early) = upload.early_response() {
+            return Err(early_server_response_error(early.status, 0));
         }
 
         let mut engine = CmafIngestMuxEngine::new(self.config.mux)?;
         let write_timeout = self.config.write_stall_timeout;
+        let mut bytes_sent = 0u64;
 
         loop {
             let next_frame = tokio::select! {
                 biased;
                 _ = session.cancellation.cancelled() => {
                     return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                }
+                early = upload.wait_early_response() => {
+                    let head = early?;
+                    return Err(early_server_response_error(head.status, bytes_sent));
                 }
                 command = recv_control(&mut control_rx) => {
                     if command == Some(ClientControl::Stop) {
@@ -172,27 +177,29 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
                 break;
             };
 
-            if let Some(chunk) = engine.push_frame(&frame, Instant::now(), &mut shared_tap)?
-                && let Some(early) =
+            if let Some(chunk) = engine.push_frame(&frame, Instant::now(), &mut shared_tap)? {
+                let chunk_len = chunk.len() as u64;
+                if let Some(early) =
                     write_chunk_with_timeout(&mut upload, chunk, write_timeout, session).await?
-                && !(200..300).contains(&early.status)
-            {
-                return Err(CmafClientError::UnexpectedHttpStatus {
-                    status: early.status,
-                });
+                {
+                    return Err(early_server_response_error(early.status, bytes_sent));
+                }
+                bytes_sent = bytes_sent.saturating_add(chunk_len);
             }
         }
 
         let (response_head, _body) = session
             .until_cancelled(async {
                 timeout(write_timeout, async {
-                    if let Some(tail) = engine.flush(Instant::now(), &mut shared_tap)?
-                        && let Some(early) = upload.write_chunk(tail).await?
-                        && !(200..300).contains(&early.status)
-                    {
-                        return Err(CmafClientError::UnexpectedHttpStatus {
-                            status: early.status,
-                        });
+                    if let Some(tail) = engine.flush(Instant::now(), &mut shared_tap)? {
+                        let tail_len = tail.len() as u64;
+                        if let Some(early) = upload.write_chunk(tail).await? {
+                            return Err(early_server_response_error(early.status, bytes_sent));
+                        }
+                        bytes_sent = bytes_sent.saturating_add(tail_len);
+                    }
+                    if let Some(early) = poll_early_response_once(&mut upload).await? {
+                        return Err(early_server_response_error(early.status, bytes_sent));
                     }
                     let (head, body) = upload.finish().await?;
                     Ok::<_, CmafClientError>((head, body))
@@ -213,9 +220,30 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
             response_head,
             frames_published: engine.frames_published(),
             fragments_sent: stats.fragments_written,
-            bytes_sent: stats.bytes_written,
+            bytes_muxed: stats.bytes_written,
+            bytes_sent,
         })
     }
+}
+
+fn early_server_response_error(status: u16, bytes_sent: u64) -> CmafClientError {
+    if (200..300).contains(&status) {
+        CmafClientError::EarlyServerResponse { status, bytes_sent }
+    } else {
+        CmafClientError::UnexpectedHttpStatus { status }
+    }
+}
+
+async fn poll_early_response_once<U: HttpStreamingUpload>(
+    upload: &mut U,
+) -> client_utils::errors::ClientUtilsResult<Option<HttpResponseHead>> {
+    std::future::poll_fn(|cx| {
+        Poll::Ready(match upload.poll_early_response(cx) {
+            Poll::Ready(res) => res.map(Some),
+            Poll::Pending => Ok(None),
+        })
+    })
+    .await
 }
 
 async fn write_chunk_with_timeout<U: HttpStreamingUpload>(
@@ -246,5 +274,35 @@ async fn recv_control(
             }
         },
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmaf_push_report_debug_redacts_signed_url() {
+        let report = CmafPushReport {
+            final_url: Url::parse(
+                "https://user:s3cr3t@ingest.example.com/cmaf/v1/live/cam?sig=top_secret_sig&token=abc#frag_secret",
+            )
+            .unwrap(),
+            response_head: HttpResponseHead {
+                version: "HTTP/1.1".into(),
+                status: 200,
+                reason: "OK".into(),
+                headers: Vec::new(),
+            },
+            frames_published: 30,
+            fragments_sent: 2,
+            bytes_muxed: 4096,
+            bytes_sent: 4096,
+        };
+        let formatted = format!("{report:?}");
+        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag_secret"] {
+            assert!(!formatted.contains(secret), "leaked {secret}: {formatted}");
+        }
+        assert!(formatted.contains("https://ingest.example.com/cmaf/v1/live/cam?[REDACTED]"));
     }
 }

@@ -19,14 +19,14 @@ use dash_formats::{
     },
 };
 use server_utils::auth::AuthError;
-use stream_center::{errors::StreamCenterError, stream_source::PlayProtocol};
-use stream_types::{LayerId, LayerSelection, PlaybackOptions};
+use stream_center::errors::StreamCenterError;
+use stream_types::{LayerId, LayerSelection};
 
 use crate::{
     errors::HttpServerResult,
     server::HttpServerContext,
     sessions::cmaf_packager::{
-        errors::CmafPackagerError, manager::DashSegmentStream, obs::CmafPackagerObs,
+        DashSegmentStream, DashWindowSnapshot, errors::CmafPackagerError, obs::CmafPackagerObs,
     },
 };
 
@@ -54,8 +54,6 @@ pub(crate) async fn serve(
 ) -> HttpServerResult<Response> {
     let _ = dash.has_path_layer;
     let request = dash.request;
-    let meta = request.meta().clone();
-    let grant = request.grant().clone();
     let intent = request.payload().clone();
 
     match dash.asset {
@@ -97,33 +95,18 @@ pub(crate) async fn serve(
                     let Ok(layer_id) = LayerId::new(rid.clone()) else {
                         continue;
                     };
-                    let sub_grant =
-                        match request.authorize_sub_play(LayerSelection::Fixed(layer_id.clone())) {
-                            Ok(g) => g,
+                    let sub_request =
+                        match request.authorize_sub_play(LayerSelection::Fixed(layer_id)) {
+                            Ok(sub) => sub,
                             Err(AuthError::Forbidden { .. }) => {
                                 any_auth_denied = true;
                                 continue;
                             }
                             Err(err) => return Err(err.into()),
                         };
-                    let Ok(layer_opts) = PlaybackOptions::new(
-                        intent.options.tracks(),
-                        intent.options.replay(),
-                        LayerSelection::Fixed(layer_id),
-                    ) else {
-                        continue;
-                    };
                     let handle = match ctx
                         .cmaf_packager
-                        .get_or_start(
-                            PlayProtocol::DASH,
-                            &intent.stream,
-                            &layer_opts,
-                            &meta,
-                            &sub_grant,
-                            &ctx.stream_center,
-                            &ctx.observability,
-                        )
+                        .get_or_start(&sub_request, &ctx.stream_center, &ctx.observability)
                         .await
                     {
                         Ok(h) => h,
@@ -132,14 +115,15 @@ pub(crate) async fn serve(
                             continue;
                         }
                     };
-                    match handle.wait_ready(&sub_grant).await {
+                    match handle.wait_ready(sub_request.grant()).await {
                         Ok(()) => {
                             if let Some(snap) = handle.dash_snapshot() {
-                                snapshots.push((
-                                    rid.clone(),
-                                    Some(format!("layers/{}/", encode_path_segment(rid))),
-                                    snap,
-                                ));
+                                let base_url = format!(
+                                    "layers/{}/instances/{}/",
+                                    encode_path_segment(rid),
+                                    handle.instance_id()
+                                );
+                                snapshots.push((rid.clone(), Some(base_url), snap));
                             } else {
                                 record_simulcast_err(
                                     &mut last_permitted_err,
@@ -155,27 +139,23 @@ pub(crate) async fn serve(
             } else {
                 let handle = ctx
                     .cmaf_packager
-                    .get_or_start(
-                        PlayProtocol::DASH,
-                        &intent.stream,
-                        &intent.options,
-                        &meta,
-                        &grant,
-                        &ctx.stream_center,
-                        &ctx.observability,
-                    )
+                    .get_or_start(&request, &ctx.stream_center, &ctx.observability)
                     .await?;
-                handle.wait_ready(&grant).await?;
+                handle.wait_ready(request.grant()).await?;
                 let snap = handle.dash_snapshot().ok_or(CmafPackagerError::NotFound)?;
                 let rep_id = intent
                     .options
                     .preferred_layer()
                     .unwrap_or("main")
                     .to_owned();
-                let base_url = intent
-                    .options
-                    .preferred_layer()
-                    .map(|layer| format!("layers/{}/", encode_path_segment(layer)));
+                let instance_id = handle.instance_id();
+                let base_url = match intent.options.preferred_layer() {
+                    Some(layer) => Some(format!(
+                        "layers/{}/instances/{instance_id}/",
+                        encode_path_segment(layer)
+                    )),
+                    None => Some(format!("instances/{instance_id}/")),
+                };
                 snapshots.push((rep_id, base_url, snap));
             }
 
@@ -203,19 +183,11 @@ pub(crate) async fn serve(
                 .into_response())
         }
         DashAsset::InitSegment => {
-            let handle = ctx
-                .cmaf_packager
-                .get_or_start(
-                    PlayProtocol::DASH,
-                    &intent.stream,
-                    &intent.options,
-                    &meta,
-                    &grant,
-                    &ctx.stream_center,
-                    &ctx.observability,
-                )
-                .await?;
-            let init = handle.get_init(&grant).await?;
+            let Some(instance_id) = dash.instance_id.as_deref() else {
+                return Err(StatusCode::NOT_FOUND.into());
+            };
+            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
+            let init = handle.get_init(request.grant()).await?;
             CmafPackagerObs::record_egress_bytes(
                 &ctx.observability,
                 "dash",
@@ -231,19 +203,11 @@ pub(crate) async fn serve(
                 .into_response())
         }
         DashAsset::MediaSegment(msn) => {
-            let handle = ctx
-                .cmaf_packager
-                .get_or_start(
-                    PlayProtocol::DASH,
-                    &intent.stream,
-                    &intent.options,
-                    &meta,
-                    &grant,
-                    &ctx.stream_center,
-                    &ctx.observability,
-                )
-                .await?;
-            match handle.open_dash_segment(msn, &grant).await? {
+            let Some(instance_id) = dash.instance_id.as_deref() else {
+                return Err(StatusCode::NOT_FOUND.into());
+            };
+            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
+            match handle.open_dash_segment(msn, request.grant()).await? {
                 DashSegmentStream::Complete(bytes) => {
                     CmafPackagerObs::record_egress_bytes(
                         &ctx.observability,
@@ -282,14 +246,11 @@ pub(crate) async fn serve(
 }
 
 fn build_mpd(
-    entries: Vec<(
-        String,
-        Option<String>,
-        crate::sessions::cmaf_packager::window::DashWindowSnapshot,
-    )>,
+    entries: Vec<(String, Option<String>, DashWindowSnapshot)>,
     query_suffix: &str,
 ) -> Mpd {
     let all_ended = entries.iter().all(|(_, _, s)| s.ended);
+    let all_independent = entries.iter().all(|(_, _, s)| s.all_segments_independent);
     let any_video = entries.iter().any(|(_, _, s)| s.init.has_video);
     let any_audio = entries.iter().any(|(_, _, s)| s.init.has_audio);
     let ast_ms = entries
@@ -375,7 +336,7 @@ fn build_mpd(
         mime_type: Some(if any_video { "video/mp4" } else { "audio/mp4" }.to_owned()),
         codecs: None,
         segment_alignment,
-        start_with_sap: Some(1),
+        start_with_sap: all_independent.then_some(1),
         lang: None,
         base_url: None,
         segment_template: None,

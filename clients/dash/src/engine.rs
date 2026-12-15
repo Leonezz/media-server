@@ -16,6 +16,7 @@ use dash_formats::{
     types::{AdaptationSet, ContentType, MpdType, Period, Representation, SegmentTemplate},
 };
 use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+use media_core::MediaFrame;
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
 
@@ -24,7 +25,9 @@ use crate::errors::{DashClientError, DashClientResult};
 const MIN_RELOAD_FLOOR_SECS: f64 = 0.15;
 const MISSING_RETRY_DELAY: Duration = Duration::from_millis(200);
 const MAX_DYNAMIC_WINDOW_SEGMENTS: u64 = 256;
-const MAX_STATIC_TIMELINE_SEGMENTS: u64 = 100_000;
+
+/// Cumulative per-manifest segment expansion ceiling across all Periods, AdaptationSets, and `<S>` entries.
+pub const MAX_MANIFEST_EXPANDED_SEGMENTS: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashPullMode {
@@ -75,6 +78,7 @@ struct DashTrackState {
     last_consumed_number: Option<u64>,
     missing_attempts: HashMap<u64, u8>,
     initial_sync_done: bool,
+    awaiting_video_keyframe: bool,
 }
 
 impl DashTrackState {
@@ -86,6 +90,7 @@ impl DashTrackState {
             last_consumed_number: None,
             missing_attempts: HashMap::new(),
             initial_sync_done: false,
+            awaiting_video_keyframe: false,
         }
     }
 
@@ -95,6 +100,7 @@ impl DashTrackState {
         self.last_consumed_number = None;
         self.missing_attempts.clear();
         self.initial_sync_done = false;
+        self.awaiting_video_keyframe = false;
     }
 
     fn mark_segment_consumed(&mut self, number: u64) {
@@ -107,6 +113,7 @@ impl DashTrackState {
 pub struct DashPullEngine {
     mode: DashPullMode,
     preferred_layer: Option<String>,
+    require_complete: bool,
     demux_config: Fmp4StreamDemuxConfig,
     sequencer: TapSequencer,
 
@@ -120,11 +127,12 @@ pub struct DashPullEngine {
 
     queue: VecDeque<DashAction>,
     static_seen: bool,
-    layer_switch_pending: bool,
+    layer_generation: u64,
     reload_delay: Duration,
 
     manifests_fetched: u64,
     segments_fetched: u64,
+    segments_skipped: u64,
     chunks_received: u64,
 }
 
@@ -137,6 +145,7 @@ impl DashPullEngine {
         Self {
             mode,
             preferred_layer,
+            require_complete: false,
             demux_config: demux_config.clone(),
             sequencer: TapSequencer::new(),
             primary: DashTrackState::new(demux_config),
@@ -147,12 +156,29 @@ impl DashPullEngine {
             active_period_id: None,
             queue: VecDeque::new(),
             static_seen: false,
-            layer_switch_pending: false,
+            layer_generation: 0,
             reload_delay: Duration::from_millis(250),
             manifests_fetched: 0,
             segments_fetched: 0,
+            segments_skipped: 0,
             chunks_received: 0,
         }
+    }
+
+    /// Require complete ordered delivery without segment gaps (`DeliveryPolicy::Ordered`).
+    pub fn with_require_complete(mut self, require_complete: bool) -> Self {
+        self.require_complete = require_complete;
+        self
+    }
+
+    #[inline]
+    pub fn layer_generation(&self) -> u64 {
+        self.layer_generation
+    }
+
+    #[inline]
+    pub fn segments_skipped(&self) -> u64 {
+        self.segments_skipped
     }
 
     #[inline]
@@ -245,25 +271,23 @@ impl DashPullEngine {
             return false;
         }
         self.preferred_layer = normalized;
+        self.primary.committed_init_url = None;
+        self.primary.missing_attempts.clear();
+        self.primary.awaiting_video_keyframe = false;
         self.queue.clear();
         if self.static_seen
             && let Some((url, mpd, now_ms)) = self.last_mpd.clone()
             && self.schedule_mpd(&url, &mpd, now_ms).is_ok()
         {
-            self.layer_switch_pending = true;
+            self.layer_generation = self.layer_generation.wrapping_add(1);
             return true;
         }
         if let Some(ref url) = self.manifest_url {
             self.queue.push_back(DashAction::FetchManifest(url.clone()));
-            self.layer_switch_pending = true;
+            self.layer_generation = self.layer_generation.wrapping_add(1);
             return true;
         }
         false
-    }
-
-    #[inline]
-    pub fn take_layer_switch_pending(&mut self) -> bool {
-        std::mem::replace(&mut self.layer_switch_pending, false)
     }
 
     /// Parse a fetched `.mpd` XML document using the current system wall-clock time.
@@ -287,10 +311,11 @@ impl DashPullEngine {
         now_unix_ms: i64,
     ) -> DashClientResult<DashAction> {
         self.manifests_fetched += 1;
+        let mpd = parse_mpd(body)?;
+        self.validate_mpd_budget(&mpd, now_unix_ms)?;
         if self.manifest_url.is_none() {
             self.manifest_url = Some(fetched_url.clone());
         }
-        let mpd = parse_mpd(body)?;
         self.last_mpd = Some((fetched_url.clone(), mpd.clone(), now_unix_ms));
         self.schedule_mpd(fetched_url, &mpd, now_unix_ms)?;
         Ok(self.next_action())
@@ -303,7 +328,10 @@ impl DashPullEngine {
         if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
             while self.active_period_idx + 1 < mpd.periods.len() {
                 self.advance_to_period(&mpd, self.active_period_idx + 1);
-                if self.schedule_current_period(&url, &mpd, now_ms).is_ok()
+                let mut budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
+                if self
+                    .schedule_current_period(&url, &mpd, now_ms, &mut budget)
+                    .is_ok()
                     && let Some(next) = self.queue.pop_front()
                 {
                     return next;
@@ -341,33 +369,66 @@ impl DashPullEngine {
         self.chunks_received += 1;
     }
 
-    /// Recover gracefully when a segment returns HTTP 404 due to sliding-window eviction
-    /// or early live-edge poll: back off via `WaitThenReload` (never zero-delay spin-looping!)
-    /// and skip permanently missing segments on repeated 404s.
-    pub fn handle_missing_segment(&mut self, role: DashTrackRole, number: u64) -> DashAction {
-        self.queue.clear();
-        let mut repeated = false;
-        if let Some(track) = self.track_mut(role) {
+    /// Recover gracefully when a segment returns HTTP `404` (or return
+    /// [`DashClientError::MissingSegment`] when complete ordered delivery is required).
+    pub fn handle_missing_segment(
+        &mut self,
+        role: DashTrackRole,
+        number: u64,
+    ) -> DashClientResult<DashAction> {
+        let require_complete = self.require_complete;
+        let attempts = if let Some(track) = self.track_mut(role) {
             let count = track.missing_attempts.entry(number).or_insert(0);
             *count = count.saturating_add(1);
-            if *count >= 2 {
-                repeated = true;
+            let cur = *count;
+            if cur >= 2 && !require_complete {
                 track.missing_attempts.remove(&number);
                 track.mark_segment_consumed(number);
+                track.awaiting_video_keyframe = track
+                    .demux
+                    .file_info()
+                    .is_some_and(|i| i.video_codec.is_some());
             }
-        }
-        let delay = if repeated {
-            self.reload_delay.max(MISSING_RETRY_DELAY)
+            cur
         } else {
-            MISSING_RETRY_DELAY
+            2
         };
-        match &self.manifest_url {
+
+        if attempts < 2 {
+            self.queue.clear();
+            return Ok(match &self.manifest_url {
+                Some(url) => DashAction::WaitThenReload {
+                    delay: MISSING_RETRY_DELAY,
+                    url: url.clone(),
+                },
+                None => DashAction::Finished,
+            });
+        }
+
+        if require_complete {
+            self.queue.clear();
+            return Err(DashClientError::MissingSegment { number });
+        }
+
+        self.segments_skipped += 1;
+        if self.static_seen {
+            if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
+                self.schedule_mpd(&url, &mpd, now_ms)?;
+                return Ok(self.next_action());
+            }
+            self.queue.clear();
+            return Ok(DashAction::Finished);
+        }
+
+        self.queue.clear();
+        let delay = self.reload_delay.max(MISSING_RETRY_DELAY);
+        Ok(match &self.manifest_url {
             Some(url) => DashAction::WaitThenReload {
                 delay,
                 url: url.clone(),
             },
             None => DashAction::Finished,
-        }
+        })
     }
 
     pub fn push_media_bytes<T: WireTap>(
@@ -388,23 +449,51 @@ impl DashPullEngine {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> DashClientResult<()> {
-        let res = match role {
-            DashTrackRole::Primary => self.primary.demux.push_bytes_with_sequencer(
-                chunk,
-                now,
-                &mut self.sequencer,
-                tap,
-                out,
-            ),
+        let start_len = out.len();
+        let track = match role {
+            DashTrackRole::Primary => &mut self.primary,
             DashTrackRole::Audio => {
                 let cfg = self.demux_config.clone();
-                let audio = self.audio.get_or_insert_with(|| DashTrackState::new(cfg));
-                audio
-                    .demux
-                    .push_bytes_with_sequencer(chunk, now, &mut self.sequencer, tap, out)
+                self.audio.get_or_insert_with(|| DashTrackState::new(cfg))
             }
         };
-        res.map_err(map_httpfmp4_err)
+        track
+            .demux
+            .push_bytes_with_sequencer(chunk, now, &mut self.sequencer, tap, out)
+            .map_err(map_httpfmp4_err)?;
+
+        if track.awaiting_video_keyframe {
+            if track
+                .demux
+                .file_info()
+                .is_some_and(|i| i.video_codec.is_none())
+            {
+                track.awaiting_video_keyframe = false;
+            } else {
+                let mut write_idx = start_len;
+                for read_idx in start_len..out.len() {
+                    let keep = if track.awaiting_video_keyframe {
+                        if out[read_idx].frame.is_video_key_frame() {
+                            track.awaiting_video_keyframe = false;
+                            true
+                        } else {
+                            out[read_idx].frame.is_sequence_header()
+                                || matches!(out[read_idx].frame, MediaFrame::Metadata { .. })
+                        }
+                    } else {
+                        true
+                    };
+                    if keep {
+                        if write_idx != read_idx {
+                            out.swap(write_idx, read_idx);
+                        }
+                        write_idx += 1;
+                    }
+                }
+                out.truncate(write_idx);
+            }
+        }
+        Ok(())
     }
 
     pub fn finish_eof(&self) -> DashClientResult<()> {
@@ -455,6 +544,57 @@ impl DashPullEngine {
         Ok(())
     }
 
+    /// Validate all Periods, selected AdaptationSets, `<SegmentTimeline>` entries, and checked
+    /// arithmetic against [`MAX_MANIFEST_EXPANDED_SEGMENTS`] upfront before mutating engine state.
+    fn validate_mpd_budget(&self, mpd: &Mpd, now_unix_ms: i64) -> DashClientResult<()> {
+        if mpd.periods.is_empty() {
+            return Err(DashClientError::EmptyManifest);
+        }
+        let is_live = mpd.mpd_type == MpdType::Dynamic;
+        let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
+        for (period_idx, period) in mpd.periods.iter().enumerate() {
+            let (primary_aset, primary_rep, audio_pair) = self.select_representations(period)?;
+            let primary_tpl = primary_rep
+                .segment_template
+                .as_ref()
+                .or(primary_aset.segment_template.as_ref())
+                .ok_or(DashClientError::MissingSegmentTemplate)?;
+            let primary_ll = self.mode == DashPullMode::AutoLowLatency
+                && is_live
+                && primary_tpl.availability_time_complete == Some(false);
+            let _ = expand_available_segments(
+                mpd,
+                period_idx,
+                primary_tpl,
+                primary_ll,
+                None,
+                now_unix_ms,
+                &mut remaining_budget,
+            )?;
+
+            if let Some((audio_aset, audio_rep)) = audio_pair {
+                let audio_tpl = audio_rep
+                    .segment_template
+                    .as_ref()
+                    .or(audio_aset.segment_template.as_ref())
+                    .ok_or(DashClientError::MissingSegmentTemplate)?;
+                let audio_ll = self.mode == DashPullMode::AutoLowLatency
+                    && is_live
+                    && audio_tpl.availability_time_complete == Some(false);
+                let _ = expand_available_segments(
+                    mpd,
+                    period_idx,
+                    audio_tpl,
+                    audio_ll,
+                    None,
+                    now_unix_ms,
+                    &mut remaining_budget,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn schedule_mpd(
         &mut self,
         fetched_url: &Url,
@@ -464,9 +604,10 @@ impl DashPullEngine {
         self.queue.clear();
         self.static_seen = mpd.mpd_type != MpdType::Dynamic;
         self.sync_active_period(mpd)?;
+        let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
 
         loop {
-            self.schedule_current_period(fetched_url, mpd, now_unix_ms)?;
+            self.schedule_current_period(fetched_url, mpd, now_unix_ms, &mut remaining_budget)?;
             if !self.queue.is_empty() || self.active_period_idx + 1 >= mpd.periods.len() {
                 break;
             }
@@ -481,6 +622,7 @@ impl DashPullEngine {
         fetched_url: &Url,
         mpd: &Mpd,
         now_unix_ms: i64,
+        remaining_budget: &mut usize,
     ) -> DashClientResult<()> {
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let period_idx = self.active_period_idx;
@@ -504,6 +646,7 @@ impl DashPullEngine {
             primary_aset,
             primary_rep,
             now_unix_ms,
+            remaining_budget,
         )?;
 
         let audio_plan = if let Some((audio_aset, audio_rep)) = audio_pair {
@@ -521,6 +664,7 @@ impl DashPullEngine {
                 audio_aset,
                 audio_rep,
                 now_unix_ms,
+                remaining_budget,
             )?)
         } else {
             None
@@ -673,6 +817,7 @@ fn plan_track_actions(
     aset: &AdaptationSet,
     rep: &Representation,
     now_unix_ms: i64,
+    remaining_budget: &mut usize,
 ) -> DashClientResult<TrackSchedulePlan> {
     let is_live = mpd.mpd_type == MpdType::Dynamic;
     let period = &mpd.periods[period_idx];
@@ -721,6 +866,7 @@ fn plan_track_actions(
         ll_cte,
         track.last_consumed_number,
         now_unix_ms,
+        remaining_budget,
     )?;
 
     if let Some(&(min_msn, _)) = available.first() {
@@ -914,6 +1060,148 @@ fn live_period_elapsed_secs(
     Some(elapsed)
 }
 
+const TWO_POW_64_F64: f64 = 18_446_744_073_709_551_616.0;
+
+fn checked_secs_to_ticks_floor(secs: f64, timescale: u64) -> DashClientResult<u64> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Ok(0);
+    }
+    let prod = (secs * (timescale as f64)).floor();
+    if !prod.is_finite() || prod >= TWO_POW_64_F64 {
+        return Err(DashClientError::InvalidManifest(
+            "DASH segment timeline tick conversion overflow",
+        ));
+    }
+    Ok(prod as u64)
+}
+
+fn checked_secs_to_ticks_ceil(secs: f64, timescale: u64) -> DashClientResult<u64> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Ok(0);
+    }
+    let prod = (secs * (timescale as f64)).ceil();
+    if !prod.is_finite() || prod >= TWO_POW_64_F64 {
+        return Err(DashClientError::InvalidManifest(
+            "DASH segment timeline tick conversion overflow",
+        ));
+    }
+    Ok(prod as u64)
+}
+
+fn checked_secs_to_ticks_round(secs: f64, timescale: u64) -> DashClientResult<u64> {
+    if !secs.is_finite() || secs <= 0.0 {
+        return Ok(0);
+    }
+    let prod = (secs * (timescale as f64)).round();
+    if !prod.is_finite() || prod >= TWO_POW_64_F64 {
+        return Err(DashClientError::InvalidManifest(
+            "DASH segment timeline tick conversion overflow",
+        ));
+    }
+    Ok(prod as u64)
+}
+
+fn consume_expansion_budget(remaining_budget: &mut usize, count: u64) -> DashClientResult<usize> {
+    let count_usize =
+        usize::try_from(count).map_err(|_| DashClientError::ManifestBudgetExceeded {
+            limit: MAX_MANIFEST_EXPANDED_SEGMENTS,
+        })?;
+    *remaining_budget = remaining_budget.checked_sub(count_usize).ok_or(
+        DashClientError::ManifestBudgetExceeded {
+            limit: MAX_MANIFEST_EXPANDED_SEGMENTS,
+        },
+    )?;
+    Ok(count_usize)
+}
+
+#[derive(Clone, Copy)]
+struct TimelineEvalContext {
+    first_t0: u64,
+    pto: u64,
+    timescale: u64,
+    period_dur: Option<f64>,
+    live_elapsed: Option<f64>,
+}
+
+fn resolve_timeline_entry_count(
+    tpl: &SegmentTemplate,
+    idx: usize,
+    t0: u64,
+    ctx: TimelineEvalContext,
+) -> DashClientResult<u64> {
+    let entry = &tpl.timeline[idx];
+    if entry.d == 0 {
+        return Err(DashClientError::InvalidManifest(
+            "<SegmentTimeline> <S> entry has zero duration `d`",
+        ));
+    }
+    match entry.r {
+        None | Some(0) => Ok(1),
+        Some(r) if r > 0 => (r as u64)
+            .checked_add(1)
+            .ok_or(DashClientError::InvalidManifest(
+                "<SegmentTimeline> @r repeat count overflow",
+            )),
+        Some(_) => {
+            // ISO/IEC 23009-1 §5.3.9.6.1: negative `@r` (typically `r="-1"`) repeats `d`
+            // up to the next `<S t="...">` start time, Period end, or current live edge.
+            let next_t = tpl.timeline.get(idx + 1).and_then(|n| n.t);
+            let end_ticks = if let Some(nt) = next_t {
+                if nt < t0 {
+                    return Err(DashClientError::InvalidManifest(
+                        "<SegmentTimeline> negative @r followed by decreasing @t",
+                    ));
+                }
+                Some(nt)
+            } else {
+                let period_end = match ctx.period_dur {
+                    Some(p_dur) => {
+                        let dur_ticks = checked_secs_to_ticks_round(p_dur, ctx.timescale)?;
+                        let base_t = if ctx
+                            .pto
+                            .checked_add(dur_ticks)
+                            .is_some_and(|pto_end| ctx.first_t0 <= pto_end)
+                        {
+                            ctx.pto
+                        } else {
+                            ctx.first_t0
+                        };
+                        Some(base_t.checked_add(dur_ticks).ok_or(
+                            DashClientError::InvalidManifest(
+                                "<SegmentTimeline> Period duration ticks overflow",
+                            ),
+                        )?)
+                    }
+                    None => None,
+                };
+                let live_end = match ctx.live_elapsed {
+                    Some(el) => {
+                        let el_ticks = checked_secs_to_ticks_floor(el, ctx.timescale)?;
+                        Some(ctx.pto.checked_add(el_ticks).ok_or(
+                            DashClientError::InvalidManifest(
+                                "<SegmentTimeline> live elapsed ticks overflow",
+                            ),
+                        )?)
+                    }
+                    None => None,
+                };
+                match (period_end, live_end) {
+                    (Some(pe), Some(le)) => Some(pe.min(le)),
+                    (Some(pe), None) => Some(pe),
+                    (None, Some(le)) => Some(le),
+                    (None, None) => Some(t0.checked_add(entry.d).ok_or(
+                        DashClientError::InvalidManifest("<SegmentTimeline> @t + @d overflow"),
+                    )?),
+                }
+            };
+            Ok(match end_ticks {
+                Some(end_t) if end_t > t0 => (end_t - t0) / entry.d,
+                _ => 0,
+            })
+        }
+    }
+}
+
 fn expand_available_segments(
     mpd: &Mpd,
     period_idx: usize,
@@ -921,9 +1209,15 @@ fn expand_available_segments(
     ll_cte: bool,
     last_consumed: Option<u64>,
     now_unix_ms: i64,
+    remaining_budget: &mut usize,
 ) -> DashClientResult<Vec<(u64, Option<u64>)>> {
+    if tpl.timescale == 0 {
+        return Err(DashClientError::InvalidManifest(
+            "<SegmentTemplate> timescale must be non-zero",
+        ));
+    }
     let is_live = mpd.mpd_type == MpdType::Dynamic;
-    let timescale = tpl.timescale.max(1);
+    let timescale = tpl.timescale;
     let timescale_f = timescale as f64;
     let pto = tpl.presentation_time_offset.unwrap_or(0);
     let period_dur = period_bound_duration_secs(mpd, period_idx);
@@ -934,89 +1228,104 @@ fn expand_available_segments(
     };
 
     if !tpl.timeline.is_empty() {
-        let mut out = Vec::with_capacity(tpl.timeline.len());
+        let first_t0 = tpl.timeline[0].t.unwrap_or(pto);
+        let eval_ctx = TimelineEvalContext {
+            first_t0,
+            pto,
+            timescale,
+            period_dur,
+            live_elapsed,
+        };
+
+        // Pass 1: O(timeline.len()), zero heap allocations — validate checked arithmetic across
+        // every `<S>` entry and compute the exact timeline end tick for dynamic window clipping.
+        let mut scan_num = tpl.start_number;
+        let mut scan_cur_t: Option<u64> = None;
+        let mut timeline_end_ticks = first_t0;
+        for (idx, entry) in tpl.timeline.iter().enumerate() {
+            let t0 = entry.t.or(scan_cur_t).unwrap_or(pto);
+            let count = resolve_timeline_entry_count(tpl, idx, t0, eval_ctx)?;
+            if count == 0 {
+                scan_cur_t = Some(t0);
+                timeline_end_ticks = timeline_end_ticks.max(t0);
+                continue;
+            }
+            let span = count
+                .checked_mul(entry.d)
+                .ok_or(DashClientError::InvalidManifest(
+                    "<SegmentTimeline> segment duration multiplication overflow",
+                ))?;
+            let next_cur_t = t0
+                .checked_add(span)
+                .ok_or(DashClientError::InvalidManifest(
+                    "<SegmentTimeline> segment timestamp overflow",
+                ))?;
+            scan_num = scan_num
+                .checked_add(count)
+                .ok_or(DashClientError::InvalidManifest(
+                    "<SegmentTimeline> segment number overflow",
+                ))?;
+            scan_cur_t = Some(next_cur_t);
+            timeline_end_ticks = timeline_end_ticks.max(next_cur_t);
+        }
+
+        let window_start_ticks = if is_live {
+            if let Some(tsbd) = mpd.time_shift_buffer_depth {
+                let tsbd_ticks = checked_secs_to_ticks_ceil(tsbd.as_secs_f64(), timescale)?;
+                Some(timeline_end_ticks.saturating_sub(tsbd_ticks))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Pass 2: mathematically clip every `<S>` entry to the active dynamic window in O(1)
+        // before charging `remaining_budget` or allocating/iterating segments.
+        let mut out = Vec::new();
         let mut num = tpl.start_number;
         let mut cur_t: Option<u64> = None;
-        let first_t0 = tpl.timeline[0].t.unwrap_or(pto);
-
         for (idx, entry) in tpl.timeline.iter().enumerate() {
-            if entry.d == 0 {
-                return Err(DashClientError::InvalidManifest(
-                    "<SegmentTimeline> <S> entry has zero duration `d`",
-                ));
-            }
             let t0 = entry.t.or(cur_t).unwrap_or(pto);
-            let count = match entry.r {
-                None | Some(0) => 1u64,
-                Some(r) if r > 0 => (r as u64).min(MAX_STATIC_TIMELINE_SEGMENTS) + 1,
-                Some(_) => {
-                    // ISO/IEC 23009-1 §5.3.9.6.1: negative `@r` (typically `r="-1"`) repeats `d`
-                    // up to the next `<S t="...">` start time, Period end, or current live edge.
-                    let next_t = tpl.timeline.get(idx + 1).and_then(|n| n.t);
-                    let end_ticks = if let Some(nt) = next_t {
-                        Some(nt)
-                    } else {
-                        let period_end = period_dur.map(|p_dur| {
-                            let dur_ticks = (p_dur * timescale_f).round().max(0.0) as u64;
-                            let base_t = if first_t0 <= pto.saturating_add(dur_ticks) {
-                                pto
-                            } else {
-                                first_t0
-                            };
-                            base_t.saturating_add(dur_ticks)
-                        });
-                        let live_end = live_elapsed.map(|el| {
-                            let el_ticks = (el.max(0.0) * timescale_f).floor() as u64;
-                            pto.saturating_add(el_ticks)
-                        });
-                        match (period_end, live_end) {
-                            (Some(pe), Some(le)) => Some(pe.min(le)),
-                            (Some(pe), None) => Some(pe),
-                            (None, Some(le)) => Some(le),
-                            (None, None) => Some(t0.saturating_add(entry.d)),
-                        }
-                    };
-                    match end_ticks {
-                        Some(end_t) if end_t > t0 => (end_t - t0) / entry.d,
-                        _ => 0,
-                    }
-                }
-            };
-
+            let count = resolve_timeline_entry_count(tpl, idx, t0, eval_ctx)?;
             if count == 0 {
                 cur_t = Some(t0);
                 continue;
             }
+            let next_cur_t = t0 + count * entry.d;
+            let next_num = num + count;
 
-            let skip = if is_live
-                && idx + 1 == tpl.timeline.len()
-                && count > MAX_DYNAMIC_WINDOW_SEGMENTS
-            {
-                let tsbd_keep = mpd
-                    .time_shift_buffer_depth
-                    .map(|d| {
-                        let seg_secs = (entry.d as f64) / timescale_f;
-                        ((d.as_secs_f64() / seg_secs).ceil().max(1.0) as u64)
-                            .min(MAX_DYNAMIC_WINDOW_SEGMENTS)
-                    })
-                    .unwrap_or(MAX_DYNAMIC_WINDOW_SEGMENTS);
-                count.saturating_sub(tsbd_keep)
-            } else {
-                0
+            let first_i = match window_start_ticks {
+                Some(ws) if ws > t0 => {
+                    if next_cur_t <= ws {
+                        count
+                    } else {
+                        ((ws - t0) / entry.d).min(count)
+                    }
+                }
+                _ => 0,
             };
 
-            num = num.saturating_add(skip);
-            for i in skip..count {
-                let seg_t = t0.saturating_add(i.saturating_mul(entry.d));
-                out.push((num, Some(seg_t)));
-                num = num.saturating_add(1);
+            let emit_count = count - first_i;
+            if emit_count > 0 {
+                let reserve_n = consume_expansion_budget(remaining_budget, emit_count)?;
+                out.reserve(reserve_n);
+                for i in first_i..count {
+                    out.push((num + i, Some(t0 + i * entry.d)));
+                }
             }
-            cur_t = Some(t0.saturating_add(count.saturating_mul(entry.d)));
+            num = next_num;
+            cur_t = Some(next_cur_t);
         }
         return Ok(out);
     }
 
-    let Some(dur) = tpl.duration.filter(|&d| d > 0) else {
+    if tpl.duration == Some(0) {
+        return Err(DashClientError::InvalidManifest(
+            "<SegmentTemplate> duration must be non-zero",
+        ));
+    }
+    let Some(dur) = tpl.duration else {
         return Ok(Vec::new());
     };
     let seg_dur_secs = (dur as f64) / timescale_f;
@@ -1026,59 +1335,86 @@ fn expand_available_segments(
             if elapsed < seg_dur_secs {
                 return Ok(Vec::new());
             }
-            let mut avail_count = (elapsed / seg_dur_secs).floor().max(0.0) as u64;
+            let elapsed_ticks = checked_secs_to_ticks_floor(elapsed, timescale)?;
+            let mut avail_count = elapsed_ticks / dur;
             if let Some(p_dur) = period_dur {
-                let max_period_count =
-                    ((p_dur * timescale_f) / (dur as f64)).ceil().max(1.0) as u64;
+                let period_ticks = checked_secs_to_ticks_ceil(p_dur, timescale)?;
+                let max_period_count = period_ticks.div_ceil(dur).max(1);
                 avail_count = avail_count.min(max_period_count);
             }
             if avail_count == 0 {
                 return Ok(Vec::new());
             }
             let latest_k = avail_count - 1;
-            let tsbd_first_k = mpd
-                .time_shift_buffer_depth
-                .map(|tsbd| {
-                    let min_elapsed = (elapsed - tsbd.as_secs_f64()).max(0.0);
-                    (min_elapsed / seg_dur_secs).floor() as u64
-                })
-                .unwrap_or_else(|| latest_k.saturating_sub(MAX_DYNAMIC_WINDOW_SEGMENTS - 1));
+            let tsbd_first_k = if let Some(tsbd) = mpd.time_shift_buffer_depth {
+                let min_elapsed = (elapsed - tsbd.as_secs_f64()).max(0.0);
+                let min_ticks = checked_secs_to_ticks_floor(min_elapsed, timescale)?;
+                min_ticks / dur
+            } else {
+                latest_k.saturating_sub(MAX_DYNAMIC_WINDOW_SEGMENTS - 1)
+            };
             let consumed_first_k = last_consumed
                 .filter(|&last| last >= tpl.start_number)
                 .map(|last| (last - tpl.start_number).min(latest_k))
                 .unwrap_or(0);
-            let window_cap_first_k = latest_k.saturating_sub(MAX_DYNAMIC_WINDOW_SEGMENTS - 1);
-            let first_k = tsbd_first_k
-                .max(consumed_first_k)
-                .max(window_cap_first_k)
-                .min(latest_k);
+            let first_k = tsbd_first_k.max(consumed_first_k).min(latest_k);
 
-            let mut out = Vec::with_capacity((latest_k - first_k + 1) as usize);
+            let _ =
+                tpl.start_number
+                    .checked_add(latest_k)
+                    .ok_or(DashClientError::InvalidManifest(
+                        "<SegmentTemplate> segment number overflow",
+                    ))?;
+            let last_span = latest_k
+                .checked_mul(dur)
+                .ok_or(DashClientError::InvalidManifest(
+                    "<SegmentTemplate> segment timestamp overflow",
+                ))?;
+            let _ = pto
+                .checked_add(last_span)
+                .ok_or(DashClientError::InvalidManifest(
+                    "<SegmentTemplate> segment timestamp overflow",
+                ))?;
+
+            let emit_count = latest_k - first_k + 1;
+            let cap = consume_expansion_budget(remaining_budget, emit_count)?;
+            let mut out = Vec::with_capacity(cap);
             for k in first_k..=latest_k {
-                out.push((
-                    tpl.start_number.saturating_add(k),
-                    Some(pto.saturating_add(k.saturating_mul(dur))),
-                ));
+                out.push((tpl.start_number + k, Some(pto + k * dur)));
             }
             return Ok(out);
         }
-        // Fallback if a dynamic MPD omits `availabilityStartTime`.
+        let _ = consume_expansion_budget(remaining_budget, 1)?;
         return Ok(vec![(tpl.start_number, Some(pto))]);
     }
 
     let Some(total_secs) = period_dur else {
+        let _ = consume_expansion_budget(remaining_budget, 1)?;
         return Ok(vec![(tpl.start_number, Some(pto))]);
     };
-    let count = ((total_secs * timescale_f) / (dur as f64))
-        .ceil()
-        .max(1.0)
-        .min(MAX_STATIC_TIMELINE_SEGMENTS as f64) as u64;
-    let mut out = Vec::with_capacity(count as usize);
+    let total_ticks = checked_secs_to_ticks_ceil(total_secs, timescale)?;
+    let count = total_ticks.div_ceil(dur).max(1);
+    let _ = tpl
+        .start_number
+        .checked_add(count)
+        .ok_or(DashClientError::InvalidManifest(
+            "<SegmentTemplate> segment number overflow",
+        ))?;
+    let total_span = count
+        .checked_mul(dur)
+        .ok_or(DashClientError::InvalidManifest(
+            "<SegmentTemplate> segment duration overflow",
+        ))?;
+    let _ = pto
+        .checked_add(total_span)
+        .ok_or(DashClientError::InvalidManifest(
+            "<SegmentTemplate> segment timestamp overflow",
+        ))?;
+
+    let cap = consume_expansion_budget(remaining_budget, count)?;
+    let mut out = Vec::with_capacity(cap);
     for i in 0..count {
-        out.push((
-            tpl.start_number.saturating_add(i),
-            Some(pto.saturating_add(i.saturating_mul(dur))),
-        ));
+        out.push((tpl.start_number + i, Some(pto + i * dur)));
     }
     Ok(out)
 }
@@ -1605,7 +1941,9 @@ mod tests {
         assert_eq!(number, 10);
 
         // First 404 backs off via WaitThenReload (not zero-delay FetchManifest!).
-        let backoff1 = engine.handle_missing_segment(DashTrackRole::Primary, 10);
+        let backoff1 = engine
+            .handle_missing_segment(DashTrackRole::Primary, 10)
+            .unwrap();
         assert!(
             matches!(backoff1, DashAction::WaitThenReload { delay, .. } if delay >= Duration::from_millis(150))
         );
@@ -1616,11 +1954,235 @@ mod tests {
             retry10,
             DashAction::FetchSegment { number: 10, .. }
         ));
-        let backoff2 = engine.handle_missing_segment(DashTrackRole::Primary, 10);
+        let backoff2 = engine
+            .handle_missing_segment(DashTrackRole::Primary, 10)
+            .unwrap();
         assert!(matches!(backoff2, DashAction::WaitThenReload { .. }));
 
         // Next reload skips permanently missing segment 10 and moves on to segment 11!
         let next = engine.ingest_manifest_at(&url, mpd, 0).unwrap();
         assert!(matches!(next, DashAction::FetchSegment { number: 11, .. }));
+    }
+
+    #[test]
+    fn dash_segment_timeline_enforces_cumulative_budget_checked_arithmetic_and_o1_dynamic_clipping()
+    {
+        let url = Url::parse("http://127.0.0.1:8000/dash/manifest.mpd").unwrap();
+
+        // 1. Multi-entry cumulative overflow (10 <S> entries x 1,001 segments = 10,010 > 4,096 budget).
+        let mut ten_entries = String::new();
+        for i in 0..10u64 {
+            let t = i * 1_001_000;
+            ten_entries.push_str(&format!("<S t=\"{t}\" d=\"1000\" r=\"1000\"/>\n"));
+        }
+        let multi_entry_mpd = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT2S" mediaPresentationDuration="PT10010S">
+  <Period id="0" duration="PT10010S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s">
+        <SegmentTimeline>
+          {ten_entries}
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+        );
+        let mut eng1 = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let err1 = eng1
+            .ingest_manifest_at(&url, &multi_entry_mpd, 0)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err1,
+                DashClientError::ManifestBudgetExceeded {
+                    limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+                }
+            ),
+            "expected ManifestBudgetExceeded, got {err1:?}"
+        );
+
+        // Cross-AdaptationSet cumulative budget (Video 2,500 + Audio 2,500 = 5,000 > 4,096).
+        let cross_aset_mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT2S" mediaPresentationDuration="PT2500S">
+  <Period id="0" duration="PT2500S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="v_init.mp4" media="v_$Number$.m4s">
+        <SegmentTimeline><S t="0" d="1000" r="2499"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="a_init.mp4" media="a_$Number$.m4s">
+        <SegmentTimeline><S t="0" d="1000" r="2499"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="a0" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let mut eng_cross = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        assert!(matches!(
+            eng_cross
+                .ingest_manifest_at(&url, cross_aset_mpd, 0)
+                .unwrap_err(),
+            DashClientError::ManifestBudgetExceeded {
+                limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+            }
+        ));
+
+        // 2. Negative `@r` (`r="-1"`) exceeding budget on huge static Period -> explicit ManifestBudgetExceeded!
+        let huge_neg_r_mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT2S" mediaPresentationDuration="PT10000S">
+  <Period id="0" duration="PT10000S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s">
+        <SegmentTimeline><S t="0" d="1000" r="-1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let mut eng2 = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        assert!(matches!(
+            eng2.ingest_manifest_at(&url, huge_neg_r_mpd, 0)
+                .unwrap_err(),
+            DashClientError::ManifestBudgetExceeded {
+                limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+            }
+        ));
+
+        // Negative `@r` (`r="-1"`) in dynamic MPD after 10 hours uptime with `timeShiftBufferDepth="PT10S"` clips in O(1)!
+        let ast_ms = parse_rfc3339_ms("2026-01-01T00:00:00Z").unwrap();
+        let dyn_neg_r_mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT2S" availabilityStartTime="2026-01-01T00:00:00Z" timeShiftBufferDepth="PT10S" minimumUpdatePeriod="PT2S">
+  <Period id="0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s">
+        <SegmentTimeline><S t="0" d="2000" r="-1"/></SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let mut eng_dyn_neg = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let act = eng_dyn_neg
+            .ingest_manifest_at(&url, dyn_neg_r_mpd, ast_ms + 36_000_000)
+            .unwrap();
+        assert!(matches!(act, DashAction::FetchInit { .. }));
+        eng_dyn_neg.note_init_fetched(
+            DashTrackRole::Primary,
+            &Url::parse("http://127.0.0.1:8000/dash/init.mp4").unwrap(),
+            64,
+        );
+        // 10 hours / 2s = 18,000 segments; initial live sync picks last 2 (#17999, #18000)!
+        assert!(matches!(
+            eng_dyn_neg.next_action(),
+            DashAction::FetchSegment { number: 17_999, .. }
+        ));
+        assert!(matches!(
+            eng_dyn_neg.next_action(),
+            DashAction::FetchSegment { number: 18_000, .. }
+        ));
+
+        // 3. Near-`u64::MAX` `@t` / `@d` / `startNumber` boundary arithmetic -> explicit error without panic or wrap!
+        for overflow_s in [
+            format!("<S t=\"{}\" d=\"100\" r=\"1\"/>", u64::MAX - 50),
+            format!("<S t=\"0\" d=\"{}\" r=\"2\"/>", u64::MAX / 2 + 10),
+            "<S t=\"0\" d=\"0\" r=\"1\"/>".to_owned(),
+        ] {
+            let overflow_mpd = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT2S">
+  <Period id="0">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s">
+        <SegmentTimeline>{overflow_s}</SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+            );
+            let mut eng_ovf = DashPullEngine::new(
+                DashPullMode::StandardSegments,
+                None,
+                Fmp4StreamDemuxConfig::default(),
+            );
+            assert!(matches!(
+                eng_ovf
+                    .ingest_manifest_at(&url, &overflow_mpd, 0)
+                    .unwrap_err(),
+                DashClientError::InvalidManifest(_)
+            ));
+        }
+
+        // 4. Normal dynamic window refresh after hours of uptime (`r = 500_000`, `timeShiftBufferDepth = PT10S`) -> O(window) success!
+        let uptime_mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT2S" availabilityStartTime="2026-01-01T00:00:00Z" timeShiftBufferDepth="PT10S" minimumUpdatePeriod="PT2S">
+  <Period id="0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$_$Time$.m4s">
+        <SegmentTimeline>
+          <S t="0" d="2000" r="500000"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+        let mut eng_uptime = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let init_act = eng_uptime.ingest_manifest_at(&url, uptime_mpd, 0).unwrap();
+        assert!(matches!(init_act, DashAction::FetchInit { .. }));
+        eng_uptime.note_init_fetched(
+            DashTrackRole::Primary,
+            &Url::parse("http://127.0.0.1:8000/dash/init.mp4").unwrap(),
+            64,
+        );
+        // Out of 500,001 total segments (1..=500,001), only the 5 segments in PT10S were expanded,
+        // and live join selects the last 2 (#500,000 and #500,001)!
+        assert_eq!(
+            eng_uptime.next_action(),
+            DashAction::FetchSegment {
+                role: DashTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/dash/seg_500000_999998000.m4s").unwrap(),
+                number: 500_000,
+                chunked: false,
+            }
+        );
+        assert_eq!(
+            eng_uptime.next_action(),
+            DashAction::FetchSegment {
+                role: DashTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/dash/seg_500001_1000000000.m4s").unwrap(),
+                number: 500_001,
+                chunked: false,
+            }
+        );
+        assert!(matches!(
+            eng_uptime.next_action(),
+            DashAction::WaitThenReload { .. }
+        ));
     }
 }

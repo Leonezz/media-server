@@ -500,3 +500,90 @@ fn dash_review_regressions_safe_xml_cdata_entities_templates_and_validation() {
         .availability_time_offset = Some(-1.0);
     assert!(bad_ato_mpd.validate().is_err());
 }
+
+#[test]
+fn xml_element_nesting_depth_enforces_max_across_parse_and_inspect() {
+    use dash_formats::parser::MAX_XML_DEPTH;
+    use wire_codec::{InspectTextReader, PlainTextReader, TextCursor};
+
+    // Build an MPD with total XML element nesting depth `total_depth`:
+    // <MPD> (depth 1) -> <Period> (depth 2) -> (total_depth - 2) nested unknown <ext> elements.
+    let build_nested_mpd = |total_depth: usize| -> String {
+        assert!(total_depth >= 2);
+        let unknown_layers = total_depth - 2;
+        let mut s = String::from(
+            r#"<MPD type="static" profiles="urn:mpeg:dash:profile:cmaf:2019" minBufferTime="PT1S"><Period id="p0">"#,
+        );
+        for _ in 0..unknown_layers {
+            s.push_str("<ext>");
+        }
+        for _ in 0..unknown_layers {
+            s.push_str("</ext>");
+        }
+        s.push_str("</Period></MPD>");
+        s
+    };
+
+    // 1. Exactly MAX_XML_DEPTH succeeds in parse, decode_exact, and inspect_text with identical consumption.
+    let ok_xml = build_nested_mpd(MAX_XML_DEPTH);
+    let parsed_ok = Mpd::parse(&ok_xml).expect("exact MAX_XML_DEPTH must succeed");
+    let decoded_ok =
+        Mpd::decode_exact(bytes::Bytes::copy_from_slice(ok_xml.as_bytes())).expect("decode_exact");
+    assert_eq!(parsed_ok, decoded_ok);
+
+    let mut plain_ok = PlainTextReader::new(&ok_xml);
+    let plain_mpd = Mpd::decode_text(&mut plain_ok).unwrap();
+    let mut inspect_ok = InspectTextReader::new_root(Mpd::SCHEMA.root, &ok_xml);
+    let inspect_res = Mpd::decode_text(&mut inspect_ok);
+    let ok_offset_plain = plain_ok.current_offset();
+    let ok_offset_inspect = inspect_ok.current_offset();
+    let report_ok = inspect_ok.finish(inspect_res);
+    assert!(report_ok.is_ok(), "tree:\n{}", report_ok.tree);
+    assert_eq!(plain_mpd, report_ok.parsed.unwrap());
+    assert_eq!(ok_offset_plain, ok_xml.len());
+    assert_eq!(ok_offset_inspect, ok_offset_plain);
+
+    // 2. MAX_XML_DEPTH + 1 fails before recursing further, with identical error, offset, and span!
+    let too_deep_xml = build_nested_mpd(MAX_XML_DEPTH + 1);
+    let parse_err = Mpd::parse(&too_deep_xml).expect_err("MAX_XML_DEPTH + 1 must be rejected");
+    assert!(matches!(
+        parse_err,
+        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+    ));
+    let decode_err = Mpd::decode_exact(bytes::Bytes::copy_from_slice(too_deep_xml.as_bytes()))
+        .expect_err("decode_exact must reject MAX_XML_DEPTH + 1");
+    assert!(matches!(
+        decode_err,
+        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+    ));
+    assert_eq!(parse_err.to_string(), decode_err.to_string());
+
+    let mut plain_fail = PlainTextReader::new(&too_deep_xml);
+    let plain_err = Mpd::decode_text(&mut plain_fail).unwrap_err();
+    let fail_offset_plain = plain_fail.current_offset();
+
+    let mut inspect_fail = InspectTextReader::new_root(Mpd::SCHEMA.root, &too_deep_xml);
+    let inspect_fail_res = Mpd::decode_text(&mut inspect_fail);
+    let fail_offset_inspect = inspect_fail.current_offset();
+    let report_fail = Mpd::inspect_text(&too_deep_xml);
+    let inspect_err = report_fail.parsed.unwrap_err();
+
+    assert!(matches!(
+        plain_err,
+        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+    ));
+    assert!(matches!(
+        inspect_err,
+        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+    ));
+    assert_eq!(plain_err.to_string(), inspect_err.to_string());
+    assert_eq!(
+        fail_offset_plain, fail_offset_inspect,
+        "plain and inspect cursor consumption must match on depth failure"
+    );
+    assert!(inspect_fail_res.is_err());
+    assert!(!report_fail.tree.diagnostics.is_empty());
+    let diag = &report_fail.tree.diagnostics[0];
+    assert_eq!(diag.span.byte_range().start, fail_offset_plain);
+    assert_eq!(&too_deep_xml[diag.span.byte_range()], "<ext>");
+}

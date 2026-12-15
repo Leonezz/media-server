@@ -11,8 +11,8 @@ use hls_formats::{
     types::{Resolution, VariantStream},
 };
 use server_utils::auth::AuthError;
-use stream_center::{errors::StreamCenterError, stream_source::PlayProtocol};
-use stream_types::{LayerId, LayerSelection, PlaybackOptions};
+use stream_center::errors::StreamCenterError;
+use stream_types::{LayerId, LayerSelection};
 
 use crate::{
     errors::HttpServerResult,
@@ -43,8 +43,6 @@ pub(crate) async fn serve(
     hls: Hls,
 ) -> HttpServerResult<Response> {
     let request = hls.request;
-    let meta = request.meta().clone();
-    let grant = request.grant().clone();
     let intent = request.payload().clone();
 
     match hls.asset {
@@ -79,23 +77,18 @@ pub(crate) async fn serve(
 
             let query_suffix = format_playback_query_suffix(intent.options.tracks(), None);
             let mut variants = Vec::new();
+            let mut all_independent = true;
             let mut any_auth_denied = false;
             let mut last_permitted_err: Option<CmafPackagerError> = None;
 
             if simulcast_rids.is_empty() {
                 let handle = ctx
                     .cmaf_packager
-                    .get_or_start(
-                        PlayProtocol::HLS,
-                        &intent.stream,
-                        &intent.options,
-                        &meta,
-                        &grant,
-                        &ctx.stream_center,
-                        &ctx.observability,
-                    )
+                    .get_or_start(&request, &ctx.stream_center, &ctx.observability)
                     .await?;
-                let init = handle.get_init(&grant).await?;
+                let init = handle.get_init(request.grant()).await?;
+                all_independent &= handle.all_segments_independent();
+                let instance_id = handle.instance_id();
                 variants.push(VariantStream {
                     bandwidth: handle.estimated_bandwidth_bps(),
                     average_bandwidth: None,
@@ -107,13 +100,11 @@ pub(crate) async fn serve(
                     frame_rate: None,
                     audio: None,
                     uri: match intent.options.preferred_layer() {
-                        Some(layer) => {
-                            format!(
-                                "layers/{}/index.m3u8{query_suffix}",
-                                encode_path_segment(layer)
-                            )
-                        }
-                        None => format!("index.m3u8{query_suffix}"),
+                        Some(layer) => format!(
+                            "layers/{}/instances/{instance_id}/index.m3u8{query_suffix}",
+                            encode_path_segment(layer)
+                        ),
+                        None => format!("instances/{instance_id}/index.m3u8{query_suffix}"),
                     },
                 });
             } else {
@@ -121,33 +112,18 @@ pub(crate) async fn serve(
                     let Ok(layer_id) = LayerId::new(rid.clone()) else {
                         continue;
                     };
-                    let sub_grant =
-                        match request.authorize_sub_play(LayerSelection::Fixed(layer_id.clone())) {
-                            Ok(g) => g,
+                    let sub_request =
+                        match request.authorize_sub_play(LayerSelection::Fixed(layer_id)) {
+                            Ok(sub) => sub,
                             Err(AuthError::Forbidden { .. }) => {
                                 any_auth_denied = true;
                                 continue;
                             }
                             Err(err) => return Err(err.into()),
                         };
-                    let Ok(layer_opts) = PlaybackOptions::new(
-                        intent.options.tracks(),
-                        intent.options.replay(),
-                        LayerSelection::Fixed(layer_id),
-                    ) else {
-                        continue;
-                    };
                     let handle = match ctx
                         .cmaf_packager
-                        .get_or_start(
-                            PlayProtocol::HLS,
-                            &intent.stream,
-                            &layer_opts,
-                            &meta,
-                            &sub_grant,
-                            &ctx.stream_center,
-                            &ctx.observability,
-                        )
+                        .get_or_start(&sub_request, &ctx.stream_center, &ctx.observability)
                         .await
                     {
                         Ok(h) => h,
@@ -156,8 +132,10 @@ pub(crate) async fn serve(
                             continue;
                         }
                     };
-                    match handle.get_init(&sub_grant).await {
+                    match handle.get_init(sub_request.grant()).await {
                         Ok(init) => {
+                            all_independent &= handle.all_segments_independent();
+                            let instance_id = handle.instance_id();
                             variants.push(VariantStream {
                                 bandwidth: handle.estimated_bandwidth_bps(),
                                 average_bandwidth: None,
@@ -169,7 +147,7 @@ pub(crate) async fn serve(
                                 frame_rate: None,
                                 audio: None,
                                 uri: format!(
-                                    "layers/{}/index.m3u8{query_suffix}",
+                                    "layers/{}/instances/{instance_id}/index.m3u8{query_suffix}",
                                     encode_path_segment(rid)
                                 ),
                             });
@@ -193,7 +171,7 @@ pub(crate) async fn serve(
 
             let master = MasterPlaylist {
                 version: Some(7),
-                independent_segments: true,
+                independent_segments: all_independent,
                 media: Vec::new(),
                 variants,
             };
@@ -209,26 +187,28 @@ pub(crate) async fn serve(
                 .into_response())
         }
         HlsAsset::MediaPlaylist => {
-            let handle = ctx
-                .cmaf_packager
-                .get_or_start(
-                    PlayProtocol::HLS,
-                    &intent.stream,
-                    &intent.options,
-                    &meta,
-                    &grant,
-                    &ctx.stream_center,
-                    &ctx.observability,
-                )
-                .await?;
+            let (handle, asset_prefix) = match hls.instance_id.as_deref() {
+                Some(instance_id) => {
+                    let h = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
+                    (h, String::new())
+                }
+                None => {
+                    let h = ctx
+                        .cmaf_packager
+                        .get_or_start(&request, &ctx.stream_center, &ctx.observability)
+                        .await?;
+                    let prefix = format!("instances/{}/", h.instance_id());
+                    (h, prefix)
+                }
+            };
             handle
-                .wait_for_playlist(hls.query.msn, hls.query.part, &grant)
+                .wait_for_playlist(hls.query.msn, hls.query.part, request.grant())
                 .await?;
             let query_layer = (!hls.has_path_layer)
                 .then(|| intent.options.preferred_layer())
                 .flatten();
             let query_suffix = format_playback_query_suffix(intent.options.tracks(), query_layer);
-            let playlist = handle.render_hls_media_playlist(&query_suffix);
+            let playlist = handle.render_hls_media_playlist(&asset_prefix, &query_suffix);
             let body = playlist.to_m3u8();
             CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", body.len() as u64);
             Ok((
@@ -241,19 +221,11 @@ pub(crate) async fn serve(
                 .into_response())
         }
         HlsAsset::InitSegment => {
-            let handle = ctx
-                .cmaf_packager
-                .get_or_start(
-                    PlayProtocol::HLS,
-                    &intent.stream,
-                    &intent.options,
-                    &meta,
-                    &grant,
-                    &ctx.stream_center,
-                    &ctx.observability,
-                )
-                .await?;
-            let init = handle.get_init(&grant).await?;
+            let Some(instance_id) = hls.instance_id.as_deref() else {
+                return Err(StatusCode::NOT_FOUND.into());
+            };
+            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
+            let init = handle.get_init(request.grant()).await?;
             CmafPackagerObs::record_egress_bytes(
                 &ctx.observability,
                 "hls",
@@ -269,20 +241,12 @@ pub(crate) async fn serve(
                 .into_response())
         }
         HlsAsset::MediaSegment(msn) => {
-            let handle = ctx
-                .cmaf_packager
-                .get_or_start(
-                    PlayProtocol::HLS,
-                    &intent.stream,
-                    &intent.options,
-                    &meta,
-                    &grant,
-                    &ctx.stream_center,
-                    &ctx.observability,
-                )
-                .await?;
-            handle.wait_ready(&grant).await?;
-            let bytes = handle.get_segment(msn, &grant)?;
+            let Some(instance_id) = hls.instance_id.as_deref() else {
+                return Err(StatusCode::NOT_FOUND.into());
+            };
+            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
+            handle.wait_ready(request.grant()).await?;
+            let bytes = handle.get_segment(msn, request.grant())?;
             CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", bytes.len() as u64);
             Ok((
                 [
@@ -294,19 +258,11 @@ pub(crate) async fn serve(
                 .into_response())
         }
         HlsAsset::PartialSegment(msn, part) => {
-            let handle = ctx
-                .cmaf_packager
-                .get_or_start(
-                    PlayProtocol::HLS,
-                    &intent.stream,
-                    &intent.options,
-                    &meta,
-                    &grant,
-                    &ctx.stream_center,
-                    &ctx.observability,
-                )
-                .await?;
-            let bytes = handle.get_part_blocking(msn, part, &grant).await?;
+            let Some(instance_id) = hls.instance_id.as_deref() else {
+                return Err(StatusCode::NOT_FOUND.into());
+            };
+            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
+            let bytes = handle.get_part_blocking(msn, part, request.grant()).await?;
             CmafPackagerObs::record_egress_bytes(&ctx.observability, "hls", bytes.len() as u64);
             Ok((
                 [

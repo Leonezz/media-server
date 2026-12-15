@@ -24,6 +24,10 @@ pub enum DashClientError {
     EmptyManifest,
     #[error("selected representation is missing <SegmentTemplate>")]
     MissingSegmentTemplate,
+    #[error("DASH manifest segment expansion exceeded budget of {limit} segments")]
+    ManifestBudgetExceeded { limit: usize },
+    #[error("missing DASH media segment (number {number})")]
+    MissingSegment { number: u64 },
 }
 
 pub type DashClientResult<T> = Result<T, DashClientError>;

@@ -11,6 +11,9 @@ use crate::{
     },
 };
 
+/// Maximum allowed total XML element nesting depth across known MPD elements and skipped extensions.
+pub const MAX_XML_DEPTH: usize = 64;
+
 #[derive(Clone, Copy)]
 struct XmlAttr<'a> {
     name: &'a str,
@@ -29,6 +32,7 @@ struct StartTag<'a> {
 struct XmlScanner<'a> {
     rem: &'a str,
     comment_idx: u32,
+    depth: usize,
 }
 
 impl<'a> XmlScanner<'a> {
@@ -37,6 +41,7 @@ impl<'a> XmlScanner<'a> {
         Self {
             rem: stripped,
             comment_idx: 0,
+            depth: 0,
         }
     }
 
@@ -119,12 +124,14 @@ impl<'a> XmlScanner<'a> {
                 found: found.to_owned(),
             });
         }
+        self.depth = self.depth.saturating_sub(1);
         Ok(full)
     }
 
     fn read_start_tag<C: TextCursor<'a>>(
         &mut self,
         c: &mut C,
+        diag_field: FieldSpec,
     ) -> DashFormatResult<Option<StartTag<'a>>> {
         self.skip_prolog_and_comments(c)?;
         if self.rem.is_empty() || self.rem.starts_with("</") {
@@ -147,7 +154,6 @@ impl<'a> XmlScanner<'a> {
         let tag_end = find_tag_close(after_lt)?;
         let inside = &after_lt[..tag_end];
         let full_tag_slice = &self.rem[..1 + tag_end + 1];
-        self.rem = &after_lt[tag_end + 1..];
 
         let (self_closing, body) = match inside.strip_suffix('/') {
             Some(b) => (true, b),
@@ -165,6 +171,16 @@ impl<'a> XmlScanner<'a> {
             return Err(DashFormatError::InvalidXml(format!(
                 "invalid XML element name `{name}`"
             )));
+        }
+        if self.depth >= MAX_XML_DEPTH {
+            c.try_map_str::<(), _, _>(diag_field, full_tag_slice, |_| {
+                Err(DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH })
+            })?;
+            unreachable!()
+        }
+        self.rem = &after_lt[tag_end + 1..];
+        if !self_closing {
+            self.depth += 1;
         }
         let attrs_slice = trimmed[name_len..].trim();
 
@@ -247,16 +263,19 @@ impl<'a> XmlScanner<'a> {
         &mut self,
         c: &mut C,
         tag: StartTag<'a>,
+        diag_field: FieldSpec,
     ) -> DashFormatResult<()> {
         let _ = parse_attrs(tag.attrs_slice)?;
         if tag.self_closing {
             return Ok(());
         }
-        loop {
+        let mut open_stack: Vec<&'a str> = Vec::with_capacity(8);
+        open_stack.push(tag.name);
+
+        while let Some(&current_name) = open_stack.last() {
             let Some(lt) = self.rem.find('<') else {
                 return Err(DashFormatError::InvalidXml(format!(
-                    "unexpected EOF inside `<{}>`",
-                    tag.name
+                    "unexpected EOF inside `<{current_name}>`"
                 )));
             };
             if lt > 0 {
@@ -264,8 +283,9 @@ impl<'a> XmlScanner<'a> {
                 self.rem = &self.rem[lt..];
             }
             if self.rem.starts_with("</") {
-                self.read_closing_tag(c, tag.name)?;
-                return Ok(());
+                self.read_closing_tag(c, current_name)?;
+                open_stack.pop();
+                continue;
             }
             if let Some(after_cdata) = self.rem.strip_prefix("<![CDATA[") {
                 let Some(end) = after_cdata.find("]]>") else {
@@ -299,14 +319,17 @@ impl<'a> XmlScanner<'a> {
                 self.rem = &self.rem[2 + end + 2..];
                 continue;
             }
-            let Some(child) = self.read_start_tag(c)? else {
+            let Some(child) = self.read_start_tag(c, diag_field)? else {
                 return Err(DashFormatError::InvalidXml(format!(
-                    "unexpected EOF inside `<{}>`",
-                    tag.name
+                    "unexpected EOF inside `<{current_name}>`"
                 )));
             };
-            self.skip_unknown_element(c, child)?;
+            let _ = parse_attrs(child.attrs_slice)?;
+            if !child.self_closing {
+                open_stack.push(child.name);
+            }
         }
+        Ok(())
     }
 
     /// Compute the enclosing `&'a str` span of a non-self-closing element for `InspectTextReader`.
@@ -315,7 +338,7 @@ impl<'a> XmlScanner<'a> {
         if !C::TRACING || tag.self_closing {
             return tag.full_tag_slice;
         }
-        let Some(close_end_in_rem) = find_matching_close_end(self.rem, tag.name) else {
+        let Some(close_end_in_rem) = find_matching_close_end(self.rem, tag.name, self.depth) else {
             return tag.full_tag_slice;
         };
         let Some(start) = c.byte_offset_of(tag.full_tag_slice) else {
@@ -339,7 +362,11 @@ impl<'a> XmlScanner<'a> {
     }
 }
 
-fn find_matching_close_end(orig_rem: &str, expected_tag: &str) -> Option<usize> {
+fn find_matching_close_end(
+    orig_rem: &str,
+    expected_tag: &str,
+    current_depth: usize,
+) -> Option<usize> {
     let mut stack: Vec<&str> = vec![local_name(expected_tag)];
     let mut offset = 0usize;
 
@@ -377,6 +404,9 @@ fn find_matching_close_end(orig_rem: &str, expected_tag: &str) -> Option<usize> 
             continue;
         }
         if rem.starts_with("<!") {
+            return None;
+        }
+        if current_depth.saturating_add(stack.len()) > MAX_XML_DEPTH {
             return None;
         }
         let after_lt = &rem[1..];
@@ -613,8 +643,19 @@ pub fn parse_mpd(input: &str) -> DashFormatResult<Mpd> {
 /// Single normative cursor-based MPD XML parser shared by production parsing
 /// (`PlainTextReader`) and byte-accurate `SyntaxTree` inspection (`InspectTextReader`).
 pub fn decode_mpd_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> DashFormatResult<Mpd> {
-    let mut xml = XmlScanner::new(c.remaining_str());
-    let Some(root_tag) = xml.read_start_tag(c)? else {
+    let initial_rem = c.remaining_str();
+    let mut xml = XmlScanner::new(initial_rem);
+    let result = decode_mpd_inner(c, &mut xml);
+    let consumed = initial_rem.len().saturating_sub(xml.rem.len());
+    let _ = c.take_bytes(consumed);
+    result
+}
+
+fn decode_mpd_inner<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    xml: &mut XmlScanner<'a>,
+) -> DashFormatResult<Mpd> {
+    let Some(root_tag) = xml.read_start_tag(c, Mpd::F.unknown_element)? else {
         return Err(DashFormatError::MissingRootMpd);
     };
     if local_name(root_tag.name) != "MPD" {
@@ -712,7 +753,7 @@ pub fn decode_mpd_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> DashFormatResult<M
                 xml.read_closing_tag(c, root_tag.name)?;
                 break;
             }
-            let Some(child) = xml.read_start_tag(c)? else {
+            let Some(child) = xml.read_start_tag(c, Mpd::F.unknown_element)? else {
                 return Err(DashFormatError::InvalidXml(
                     "unexpected EOF before </MPD>".to_owned(),
                 ));
@@ -720,14 +761,14 @@ pub fn decode_mpd_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> DashFormatResult<M
             let child_span = xml.traced_element_span(c, child);
             match local_name(child.name) {
                 "BaseURL" => {
-                    base_url = Some(read_base_url_cursor(c, &mut xml, child, Mpd::F.base_url)?);
+                    base_url = Some(read_base_url_cursor(c, xml, child, Mpd::F.base_url)?);
                 }
                 "ServiceDescription" => {
                     let sd = c.scope_str_indexed(
                         Mpd::F.service_description,
                         sd_idx,
                         child_span,
-                        |sc| decode_service_description_cursor(sc, &mut xml, child),
+                        |sc| decode_service_description_cursor(sc, xml, child),
                     )?;
                     sd_idx += 1;
                     service_descriptions.push(sd);
@@ -735,7 +776,7 @@ pub fn decode_mpd_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> DashFormatResult<M
                 "UTCTiming" => {
                     let utc =
                         c.scope_str_indexed(Mpd::F.utc_timing, utc_idx, child_span, |sc| {
-                            decode_utc_timing_cursor(sc, &mut xml, child)
+                            decode_utc_timing_cursor(sc, xml, child)
                         })?;
                     utc_idx += 1;
                     utc_timings.push(utc);
@@ -743,15 +784,15 @@ pub fn decode_mpd_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> DashFormatResult<M
                 "Period" => {
                     let period =
                         c.scope_str_indexed(Mpd::F.period, period_idx, child_span, |sc| {
-                            decode_period_cursor(sc, &mut xml, child)
+                            decode_period_cursor(sc, xml, child)
                         })?;
                     period_idx += 1;
                     periods.push(period);
                 }
                 _ => {
+                    xml.skip_unknown_element(c, child, Mpd::F.unknown_element)?;
                     c.record_str_indexed(Mpd::F.unknown_element, unknown_elem_idx, child_span);
                     unknown_elem_idx += 1;
-                    xml.skip_unknown_element(c, child)?;
                 }
             }
         }
@@ -764,6 +805,7 @@ pub fn decode_mpd_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> DashFormatResult<M
             snippet(xml.rem)
         )));
     }
+    debug_assert_eq!(xml.depth, 0);
 
     Ok(Mpd {
         mpd_type: mpd_type.unwrap_or(MpdType::Static),
@@ -815,7 +857,7 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
                 xml.read_closing_tag(c, tag.name)?;
                 break;
             }
-            let Some(child) = xml.read_start_tag(c)? else {
+            let Some(child) = xml.read_start_tag(c, f.unknown_element)? else {
                 return Err(DashFormatError::InvalidXml(
                     "unexpected EOF inside <ServiceDescription>".to_owned(),
                 ));
@@ -826,9 +868,9 @@ fn decode_service_description_cursor<'a, C: TextCursor<'a>>(
                     decode_latency_cursor(sc, xml, child)
                 })?);
             } else {
+                xml.skip_unknown_element(c, child, f.unknown_element)?;
                 c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
                 unknown_elem_idx += 1;
-                xml.skip_unknown_element(c, child)?;
             }
         }
     }
@@ -859,7 +901,7 @@ fn decode_latency_cursor<'a, C: TextCursor<'a>>(
         }
     }
 
-    xml.skip_unknown_element(c, tag)?;
+    xml.skip_unknown_element(c, tag, ServiceDescription::F.unknown_element)?;
     Ok(lat)
 }
 
@@ -886,7 +928,7 @@ fn decode_utc_timing_cursor<'a, C: TextCursor<'a>>(
         }
     }
 
-    xml.skip_unknown_element(c, tag)?;
+    xml.skip_unknown_element(c, tag, Mpd::F.unknown_element)?;
     Ok(UtcTiming {
         scheme_id_uri: scheme_id_uri.ok_or(DashFormatError::MissingAttribute {
             element: "UTCTiming",
@@ -937,7 +979,7 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                 xml.read_closing_tag(c, tag.name)?;
                 break;
             }
-            let Some(child) = xml.read_start_tag(c)? else {
+            let Some(child) = xml.read_start_tag(c, f.unknown_element)? else {
                 return Err(DashFormatError::InvalidXml(
                     "unexpected EOF inside <Period>".to_owned(),
                 ));
@@ -956,9 +998,9 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                     adaptation_sets.push(aset);
                 }
                 _ => {
+                    xml.skip_unknown_element(c, child, f.unknown_element)?;
                     c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
                     unknown_elem_idx += 1;
-                    xml.skip_unknown_element(c, child)?;
                 }
             }
         }
@@ -1033,7 +1075,7 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                 xml.read_closing_tag(c, tag.name)?;
                 break;
             }
-            let Some(child) = xml.read_start_tag(c)? else {
+            let Some(child) = xml.read_start_tag(c, f.unknown_element)? else {
                 return Err(DashFormatError::InvalidXml(
                     "unexpected EOF inside <AdaptationSet>".to_owned(),
                 ));
@@ -1057,9 +1099,9 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
                     representations.push(rep);
                 }
                 _ => {
+                    xml.skip_unknown_element(c, child, f.unknown_element)?;
                     c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
                     unknown_elem_idx += 1;
-                    xml.skip_unknown_element(c, child)?;
                 }
             }
         }
@@ -1129,7 +1171,7 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
                 xml.read_closing_tag(c, tag.name)?;
                 break;
             }
-            let Some(child) = xml.read_start_tag(c)? else {
+            let Some(child) = xml.read_start_tag(c, f.unknown_element)? else {
                 return Err(DashFormatError::InvalidXml(
                     "unexpected EOF inside <Representation>".to_owned(),
                 ));
@@ -1145,9 +1187,9 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
                     })?);
                 }
                 _ => {
+                    xml.skip_unknown_element(c, child, f.unknown_element)?;
                     c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
                     unknown_elem_idx += 1;
-                    xml.skip_unknown_element(c, child)?;
                 }
             }
         }
@@ -1256,7 +1298,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                 xml.read_closing_tag(c, tag.name)?;
                 break;
             }
-            let Some(child) = xml.read_start_tag(c)? else {
+            let Some(child) = xml.read_start_tag(c, f.unknown_element)? else {
                 return Err(DashFormatError::InvalidXml(
                     "unexpected EOF inside <SegmentTemplate>".to_owned(),
                 ));
@@ -1269,7 +1311,7 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                             xml.read_closing_tag(c, child.name)?;
                             break;
                         }
-                        let Some(s_tag) = xml.read_start_tag(c)? else {
+                        let Some(s_tag) = xml.read_start_tag(c, f.unknown_element)? else {
                             return Err(DashFormatError::InvalidXml(
                                 "unexpected EOF inside <SegmentTimeline>".to_owned(),
                             ));
@@ -1283,16 +1325,16 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                             s_idx += 1;
                             timeline.push(entry);
                         } else {
+                            xml.skip_unknown_element(c, s_tag, f.unknown_element)?;
                             c.record_str_indexed(f.unknown_element, unknown_elem_idx, s_span);
                             unknown_elem_idx += 1;
-                            xml.skip_unknown_element(c, s_tag)?;
                         }
                     }
                 }
             } else {
+                xml.skip_unknown_element(c, child, f.unknown_element)?;
                 c.record_str_indexed(f.unknown_element, unknown_elem_idx, child_span);
                 unknown_elem_idx += 1;
-                xml.skip_unknown_element(c, child)?;
             }
         }
     }
@@ -1342,7 +1384,7 @@ fn decode_timeline_entry_cursor<'a, C: TextCursor<'a>>(
         }
     }
 
-    xml.skip_unknown_element(c, tag)?;
+    xml.skip_unknown_element(c, tag, SegmentTemplate::F.unknown_element)?;
     Ok(SegmentTimelineEntry {
         t,
         d: d.ok_or(DashFormatError::MissingAttribute {

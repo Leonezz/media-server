@@ -4,22 +4,33 @@ use std::{
     fmt,
     marker::PhantomData,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use tokio::{sync::mpsc, time::timeout};
+use tokio_util::bytes::Bytes;
+use url::Url;
 
 use client_utils::{
     http::{
-        DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
-        HttpMethod,
+        DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpMethod,
+        redact_url_for_debug,
     },
-    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SessionOptions},
+    sink::{ClientControl, DeliveryDriver, FrameSink, SessionOptions},
     tap::{NoopTap, WireTap},
 };
 use hls_formats::types::ByteRange;
-use mp4_adapter::{demux::Mp4FileInfo, errors::Mp4AdapterError, live::Fmp4StreamDemuxConfig};
-use tokio::{sync::mpsc, time::timeout};
-use tokio_util::bytes::{Bytes, BytesMut};
-use url::Url;
+use httpfmp4_client::{
+    errors::HttpFmp4ClientError,
+    segmented::{
+        ByteSliceRange, ManifestFetchOutcome, ManifestFetchRequest, ReloadWaitOutcome,
+        SegmentFetchRequest, SegmentStreamOutcome, SegmentedControlState, collect_setup_body,
+        drain_delivery_interruptible, drain_ready_controls, fetch_manifest_bytes,
+        stream_fmp4_segment, wait_reload_interruptible,
+    },
+};
+use media_core::delivery::DeliveryPolicy;
+use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 
 use crate::{
     engine::{HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, has_ll_hls_blocking_query},
@@ -75,6 +86,8 @@ pub struct HlsPullReport {
     pub playlists_fetched: u64,
     pub segments_fetched: u64,
     pub parts_fetched: u64,
+    pub segments_skipped: u64,
+    pub parts_skipped: u64,
     pub file_info: Option<Mp4FileInfo>,
     pub boxes_received: u64,
     pub frames_emitted: u64,
@@ -84,10 +97,12 @@ pub struct HlsPullReport {
 impl fmt::Debug for HlsPullReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HlsPullReport")
-            .field("final_url", &self.final_url.as_str())
+            .field("final_url", &redact_url_for_debug(&self.final_url))
             .field("playlists_fetched", &self.playlists_fetched)
             .field("segments_fetched", &self.segments_fetched)
             .field("parts_fetched", &self.parts_fetched)
+            .field("segments_skipped", &self.segments_skipped)
+            .field("parts_skipped", &self.parts_skipped)
             .field("boxes_received", &self.boxes_received)
             .field("frames_emitted", &self.frames_emitted)
             .field("bytes_received", &self.bytes_received)
@@ -152,9 +167,11 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         } else {
             HlsPullMode::StandardSegments
         };
+        let require_complete = matches!(session.delivery, DeliveryPolicy::Ordered { .. });
 
         let mut engine =
-            HlsPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux);
+            HlsPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux)
+                .with_require_complete(require_complete);
         let mut batch = Vec::with_capacity(16);
         let idle_timeout = self.config.read_idle_timeout;
 
@@ -182,9 +199,9 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                             status: head.status,
                         });
                     }
-                    let body =
-                        collect_body_per_chunk_timeout(&mut conn, max_playlist_bytes, idle_timeout)
-                            .await?;
+                    let body = collect_setup_body(&mut conn, max_playlist_bytes, idle_timeout)
+                        .await
+                        .map_err(map_segmented_err)?;
                     Ok::<(Url, Bytes), HlsClientError>((final_url, body))
                 })
                 .await?;
@@ -195,69 +212,55 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         };
 
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
+        let mut ctrl_state = SegmentedControlState::default();
         let mut action = initial_action;
 
         'outer: loop {
-            if session.cancellation.is_cancelled() {
+            if session.cancellation.is_cancelled()
+                || !drain_ready_controls(&mut control_rx, &mut ctrl_state)
+            {
                 break;
             }
-            if engine.take_layer_switch_pending() {
+            if let Some(next_layer) = ctrl_state.take_pending_layer()
+                && engine.set_preferred_layer(next_layer)
+            {
                 action = engine.next_action();
             }
+            let dispatched_gen = engine.layer_generation();
+
             match action {
                 HlsAction::Finished => {
                     engine.finish_eof()?;
-                    let drain = delivery.drain(false);
-                    tokio::pin!(drain);
-                    loop {
-                        tokio::select! {
-                            _ = session.cancellation.cancelled() => break 'outer,
-                            command = recv_control(&mut control_rx) => {
-                                if command == Some(ClientControl::Stop) {
-                                    break 'outer;
-                                }
-                            }
-                            result = &mut drain => {
-                                result?;
-                                break 'outer;
-                            }
-                        }
-                    }
+                    let _ = drain_delivery_interruptible(
+                        &mut delivery,
+                        session,
+                        &mut control_rx,
+                        &mut ctrl_state,
+                    )
+                    .await?;
+                    break 'outer;
                 }
                 HlsAction::WaitThenReload {
                     role,
                     delay,
                     url: target,
                 } => {
-                    let sleep = tokio::time::sleep(delay);
-                    tokio::pin!(sleep);
-                    loop {
-                        tokio::select! {
-                            _ = session.cancellation.cancelled() => break 'outer,
-                            command = recv_control(&mut control_rx) => {
-                                match command {
-                                    Some(ClientControl::Stop) => break 'outer,
-                                    Some(ClientControl::SelectLayer(layer)) => {
-                                        let next_layer = (!layer.is_empty()).then_some(layer);
-                                        if engine.set_preferred_layer(next_layer) {
-                                            let _ = engine.take_layer_switch_pending();
-                                            action = engine.next_action();
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            result = delivery.progress() => {
-                                if result? == DeliveryProgress::ConsumerClosed {
-                                    break 'outer;
-                                }
-                            }
-                            _ = &mut sleep => {
-                                action = HlsAction::FetchPlaylist { role, url: target };
-                                break;
-                            }
+                    match wait_reload_interruptible(
+                        delay,
+                        &mut delivery,
+                        session,
+                        &mut control_rx,
+                        &mut ctrl_state,
+                    )
+                    .await?
+                    {
+                        ReloadWaitOutcome::Elapsed => {
+                            action = HlsAction::FetchPlaylist { role, url: target };
                         }
+                        ReloadWaitOutcome::LayerSwitchPending => {
+                            action = HlsAction::FetchPlaylist { role, url: target };
+                        }
+                        ReloadWaitOutcome::Stopped => break 'outer,
                     }
                 }
                 HlsAction::FetchPlaylist { role, url: target } => {
@@ -272,85 +275,97 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     } else {
                         idle_timeout
                     };
-                    let (final_url, bytes) = match fetch_bytes_interruptible(
+                    let outcome = fetch_manifest_bytes(
                         &http_client,
-                        &target,
-                        &self.config.extra_headers,
-                        "application/vnd.apple.mpegurl, */*",
-                        None,
-                        is_blocking,
-                        self.config.max_playlist_bytes,
-                        head_timeout,
-                        idle_timeout,
-                        &mut engine,
+                        ManifestFetchRequest {
+                            url: &target,
+                            extra_headers: &self.config.extra_headers,
+                            accept: "application/vnd.apple.mpegurl, */*",
+                            max_bytes: self.config.max_playlist_bytes,
+                            head_timeout,
+                            chunk_idle_timeout: idle_timeout,
+                            is_blocking_reload: is_blocking,
+                        },
                         &mut shared_tap,
+                        &mut delivery,
                         session,
                         &mut control_rx,
-                        &mut delivery,
+                        &mut ctrl_state,
                     )
-                    .await?
-                    {
-                        FetchResult::Ok(url_out, b) => (url_out, b),
-                        FetchResult::BlockingReloadRejected => {
-                            action = engine.handle_blocking_reload_rejected(role);
-                            continue;
+                    .await
+                    .map_err(map_segmented_err)?;
+
+                    if engine.layer_generation() != dispatched_gen {
+                        action = engine.next_action();
+                        continue 'outer;
+                    }
+
+                    match outcome {
+                        ManifestFetchOutcome::Ok { final_url, body } => {
+                            let text = std::str::from_utf8(&body).map_err(|_| {
+                                HlsClientError::InvalidPlaylist(
+                                    "playlist response is not valid UTF-8",
+                                )
+                            })?;
+                            action = engine.ingest_playlist_for(role, &final_url, text)?;
                         }
-                        FetchResult::NotFound => {
+                        ManifestFetchOutcome::BlockingReloadRejected => {
+                            action = engine.handle_blocking_reload_rejected(role);
+                        }
+                        ManifestFetchOutcome::LayerSwitchInterrupted => {
+                            action = HlsAction::FetchPlaylist { role, url: target };
+                        }
+                        ManifestFetchOutcome::NotFound => {
                             return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
                         }
-                        FetchResult::Stopped => break 'outer,
-                    };
-                    let text = std::str::from_utf8(&bytes).map_err(|_| {
-                        HlsClientError::InvalidPlaylist("playlist response is not valid UTF-8")
-                    })?;
-                    action = engine.ingest_playlist_for(role, &final_url, text)?;
+                        ManifestFetchOutcome::Stopped => break 'outer,
+                    }
                 }
                 HlsAction::FetchInit {
                     role,
                     url: target,
                     byte_range,
                 } => {
-                    let bytes = match fetch_bytes_interruptible(
+                    let outcome = stream_role_segment(
                         &http_client,
+                        role,
                         &target,
-                        &self.config.extra_headers,
-                        "video/mp4, */*",
                         byte_range,
-                        false,
+                        &self.config.extra_headers,
                         self.config.max_segment_bytes,
                         idle_timeout,
-                        idle_timeout,
                         &mut engine,
-                        &mut shared_tap,
-                        session,
-                        &mut control_rx,
-                        &mut delivery,
-                    )
-                    .await?
-                    {
-                        FetchResult::Ok(_, b) => b,
-                        FetchResult::BlockingReloadRejected => unreachable!(),
-                        FetchResult::NotFound => {
-                            return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
-                        }
-                        FetchResult::Stopped => break 'outer,
-                    };
-                    if !push_and_offer(
-                        &mut engine,
-                        role,
-                        &bytes,
                         &mut batch,
                         &mut shared_tap,
                         &mut delivery,
                         session,
                         &mut control_rx,
+                        &mut ctrl_state,
                     )
-                    .await?
-                    {
-                        break 'outer;
+                    .await?;
+
+                    if engine.layer_generation() != dispatched_gen {
+                        action = engine.next_action();
+                        continue 'outer;
                     }
-                    engine.note_init_fetched(role, &target, byte_range, bytes.len());
-                    action = engine.next_action();
+
+                    match outcome {
+                        SegmentStreamOutcome::Completed { bytes_fetched } => {
+                            engine.note_init_fetched(role, &target, byte_range, bytes_fetched);
+                            action = engine.next_action();
+                        }
+                        SegmentStreamOutcome::NotFound => {
+                            let _ = drain_delivery_interruptible(
+                                &mut delivery,
+                                session,
+                                &mut control_rx,
+                                &mut ctrl_state,
+                            )
+                            .await;
+                            return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
+                        }
+                        SegmentStreamOutcome::Stopped => break 'outer,
+                    }
                 }
                 HlsAction::FetchSegment {
                     role,
@@ -358,48 +373,51 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     msn,
                     byte_range,
                 } => {
-                    let bytes = match fetch_bytes_interruptible(
+                    let outcome = stream_role_segment(
                         &http_client,
+                        role,
                         &target,
-                        &self.config.extra_headers,
-                        "video/mp4, */*",
                         byte_range,
-                        false,
+                        &self.config.extra_headers,
                         self.config.max_segment_bytes,
                         idle_timeout,
-                        idle_timeout,
                         &mut engine,
-                        &mut shared_tap,
-                        session,
-                        &mut control_rx,
-                        &mut delivery,
-                    )
-                    .await?
-                    {
-                        FetchResult::Ok(_, b) => b,
-                        FetchResult::BlockingReloadRejected => unreachable!(),
-                        FetchResult::NotFound => {
-                            action = engine.handle_missing_segment(role, msn);
-                            continue;
-                        }
-                        FetchResult::Stopped => break 'outer,
-                    };
-                    if !push_and_offer(
-                        &mut engine,
-                        role,
-                        &bytes,
                         &mut batch,
                         &mut shared_tap,
                         &mut delivery,
                         session,
                         &mut control_rx,
+                        &mut ctrl_state,
                     )
-                    .await?
-                    {
-                        break 'outer;
+                    .await?;
+
+                    if engine.layer_generation() != dispatched_gen {
+                        action = engine.next_action();
+                        continue 'outer;
                     }
-                    engine.note_segment_fetched(role, msn);
-                    action = engine.next_action();
+
+                    match outcome {
+                        SegmentStreamOutcome::Completed { .. } => {
+                            engine.note_segment_fetched(role, msn);
+                            action = engine.next_action();
+                        }
+                        SegmentStreamOutcome::NotFound => {
+                            match engine.handle_missing_segment(role, msn) {
+                                Ok(next) => action = next,
+                                Err(err) => {
+                                    let _ = drain_delivery_interruptible(
+                                        &mut delivery,
+                                        session,
+                                        &mut control_rx,
+                                        &mut ctrl_state,
+                                    )
+                                    .await;
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        SegmentStreamOutcome::Stopped => break 'outer,
+                    }
                 }
                 HlsAction::FetchPart {
                     role,
@@ -408,48 +426,51 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     part,
                     byte_range,
                 } => {
-                    let bytes = match fetch_bytes_interruptible(
+                    let outcome = stream_role_segment(
                         &http_client,
+                        role,
                         &target,
-                        &self.config.extra_headers,
-                        "video/mp4, */*",
                         byte_range,
-                        false,
+                        &self.config.extra_headers,
                         self.config.max_segment_bytes,
                         idle_timeout,
-                        idle_timeout,
                         &mut engine,
-                        &mut shared_tap,
-                        session,
-                        &mut control_rx,
-                        &mut delivery,
-                    )
-                    .await?
-                    {
-                        FetchResult::Ok(_, b) => b,
-                        FetchResult::BlockingReloadRejected => unreachable!(),
-                        FetchResult::NotFound => {
-                            action = engine.handle_missing_part(role, msn, part);
-                            continue;
-                        }
-                        FetchResult::Stopped => break 'outer,
-                    };
-                    if !push_and_offer(
-                        &mut engine,
-                        role,
-                        &bytes,
                         &mut batch,
                         &mut shared_tap,
                         &mut delivery,
                         session,
                         &mut control_rx,
+                        &mut ctrl_state,
                     )
-                    .await?
-                    {
-                        break 'outer;
+                    .await?;
+
+                    if engine.layer_generation() != dispatched_gen {
+                        action = engine.next_action();
+                        continue 'outer;
                     }
-                    engine.note_part_fetched(role, msn, part);
-                    action = engine.next_action();
+
+                    match outcome {
+                        SegmentStreamOutcome::Completed { .. } => {
+                            engine.note_part_fetched(role, msn, part);
+                            action = engine.next_action();
+                        }
+                        SegmentStreamOutcome::NotFound => {
+                            match engine.handle_missing_part(role, msn, part) {
+                                Ok(next) => action = next,
+                                Err(err) => {
+                                    let _ = drain_delivery_interruptible(
+                                        &mut delivery,
+                                        session,
+                                        &mut control_rx,
+                                        &mut ctrl_state,
+                                    )
+                                    .await;
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        SegmentStreamOutcome::Stopped => break 'outer,
+                    }
                 }
             }
         }
@@ -460,6 +481,8 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
             playlists_fetched: engine.playlists_fetched(),
             segments_fetched: engine.segments_fetched(),
             parts_fetched: engine.parts_fetched(),
+            segments_skipped: engine.segments_skipped(),
+            parts_skipped: engine.parts_skipped(),
             file_info: engine.combined_file_info(),
             boxes_received: engine.boxes_received(),
             frames_emitted: engine.frames_emitted(),
@@ -468,271 +491,114 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
     }
 }
 
-enum FetchResult {
-    Ok(Url, Bytes),
-    BlockingReloadRejected,
-    NotFound,
-    Stopped,
+fn to_byte_slice_range(br: ByteRange) -> ByteSliceRange {
+    ByteSliceRange {
+        offset: br.offset.unwrap_or(0),
+        length: br.length,
+    }
 }
 
-async fn collect_body_per_chunk_timeout<C: HttpClientConnection>(
-    conn: &mut C,
-    max_bytes: usize,
-    chunk_idle_timeout: Duration,
-) -> HlsClientResult<Bytes> {
-    let mut acc = BytesMut::new();
-    loop {
-        let next = timeout(chunk_idle_timeout, conn.next_body_chunk())
-            .await
-            .map_err(|_| HlsClientError::ReadIdleTimeout(chunk_idle_timeout))??;
-        let Some(chunk) = next else {
-            return Ok(acc.freeze());
-        };
-        if acc.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(
-                client_utils::errors::ClientUtilsError::HttpProtocol(format!(
-                    "HTTP response body exceeded max_bytes ({max_bytes})"
-                ))
-                .into(),
-            );
+fn map_segmented_err(err: HttpFmp4ClientError) -> HlsClientError {
+    match err {
+        HttpFmp4ClientError::ClientUtils(e) => HlsClientError::ClientUtils(e),
+        HttpFmp4ClientError::Mp4Adapter(e) => HlsClientError::Mp4Adapter(e),
+        HttpFmp4ClientError::Mp4Format(e) => {
+            HlsClientError::Mp4Adapter(mp4_adapter::errors::Mp4AdapterError::Format(e))
         }
-        acc.extend_from_slice(&chunk);
-    }
-}
-
-fn slice_for_byte_range(
-    status: u16,
-    body: Bytes,
-    byte_range: Option<ByteRange>,
-) -> HlsClientResult<Bytes> {
-    let Some(br) = byte_range else {
-        return Ok(body);
-    };
-    let expected_len = usize::try_from(br.length).map_err(|_| {
-        HlsClientError::InvalidPlaylist("BYTERANGE length exceeds addressable memory")
-    })?;
-    if status == 206 {
-        if body.len() != expected_len {
-            return Err(
-                client_utils::errors::ClientUtilsError::HttpProtocol(format!(
-                    "HTTP 206 Partial Content length {} did not match requested BYTERANGE {}",
-                    body.len(),
-                    expected_len
-                ))
-                .into(),
-            );
+        HttpFmp4ClientError::UnexpectedHttpStatus { status } => {
+            HlsClientError::UnexpectedHttpStatus { status }
         }
-        return Ok(body);
+        HttpFmp4ClientError::ReadIdleTimeout(d) => HlsClientError::ReadIdleTimeout(d),
     }
-    let start = usize::try_from(br.offset.unwrap_or(0)).map_err(|_| {
-        HlsClientError::InvalidPlaylist("BYTERANGE offset exceeds addressable memory")
-    })?;
-    let end = start
-        .checked_add(expected_len)
-        .ok_or(HlsClientError::InvalidPlaylist(
-            "BYTERANGE start+length overflow",
-        ))?;
-    if end > body.len() {
-        return Err(
-            client_utils::errors::ClientUtilsError::HttpProtocol(format!(
-                "HTTP 200 body ({} B) shorter than requested BYTERANGE ({}..{})",
-                body.len(),
-                start,
-                end
-            ))
-            .into(),
-        );
-    }
-    Ok(body.slice(start..end))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn fetch_bytes_interruptible<B: HttpClientBackend, T: WireTap, S: FrameSink>(
-    http_client: &HttpClient<B>,
-    target: &Url,
-    extra_headers: &[(String, String)],
-    accept: &str,
-    byte_range: Option<ByteRange>,
-    is_blocking_playlist: bool,
-    max_bytes: usize,
-    head_timeout: Duration,
-    chunk_idle_timeout: Duration,
-    engine: &mut HlsPullEngine,
-    shared_tap: &mut Arc<Mutex<T>>,
-    session: &SessionOptions,
-    control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
-    delivery: &mut DeliveryDriver<&mut S>,
-) -> HlsClientResult<FetchResult> {
-    let mut headers = Vec::with_capacity(extra_headers.len() + 2);
-    headers.push(("Accept".to_owned(), accept.to_owned()));
-    if let Some(br) = byte_range {
-        let start = br.offset.unwrap_or(0);
-        let end = start.saturating_add(br.length.saturating_sub(1));
-        headers.push(("Range".to_owned(), format!("bytes={start}-{end}")));
-    }
-    headers.extend(extra_headers.iter().cloned());
-
-    let head_fut = timeout(
-        head_timeout,
-        http_client.execute_with_tap(
-            target,
-            HttpMethod::Get,
-            headers,
-            Bytes::new(),
-            shared_tap.clone(),
+fn map_hls_to_segmented_err(err: HlsClientError) -> HttpFmp4ClientError {
+    match err {
+        HlsClientError::ClientUtils(e) => HttpFmp4ClientError::ClientUtils(e),
+        HlsClientError::Mp4Adapter(e) => HttpFmp4ClientError::Mp4Adapter(e),
+        HlsClientError::UnexpectedHttpStatus { status } => {
+            HttpFmp4ClientError::UnexpectedHttpStatus { status }
+        }
+        HlsClientError::ReadIdleTimeout(d) => HttpFmp4ClientError::ReadIdleTimeout(d),
+        other => HttpFmp4ClientError::ClientUtils(
+            client_utils::errors::ClientUtilsError::HttpProtocol(other.to_string()),
         ),
-    );
-    tokio::pin!(head_fut);
-    let (final_url, head, mut conn) = loop {
-        tokio::select! {
-            _ = session.cancellation.cancelled() => return Ok(FetchResult::Stopped),
-            command = recv_control(control_rx) => {
-                match command {
-                    Some(ClientControl::Stop) => return Ok(FetchResult::Stopped),
-                    Some(ClientControl::SelectLayer(layer)) => {
-                        let next_layer = (!layer.is_empty()).then_some(layer);
-                        let _ = engine.set_preferred_layer(next_layer);
-                    }
-                    _ => {}
-                }
-            }
-            result = delivery.progress() => {
-                if result? == DeliveryProgress::ConsumerClosed {
-                    return Ok(FetchResult::Stopped);
-                }
-            }
-            res = &mut head_fut => {
-                break res.map_err(|_| HlsClientError::ReadIdleTimeout(head_timeout))??;
-            }
-        }
-    };
-
-    if head.status == 404 {
-        return Ok(FetchResult::NotFound);
     }
-    if is_blocking_playlist && matches!(head.status, 400 | 501) {
-        return Ok(FetchResult::BlockingReloadRejected);
-    }
-    let status_ok = head.status == 200 || (byte_range.is_some() && head.status == 206);
-    if !status_ok {
-        return Err(HlsClientError::UnexpectedHttpStatus {
-            status: head.status,
-        });
-    }
-
-    let mut acc = BytesMut::new();
-    loop {
-        let next_chunk = {
-            let chunk_fut = timeout(chunk_idle_timeout, conn.next_body_chunk());
-            tokio::pin!(chunk_fut);
-            loop {
-                tokio::select! {
-                    _ = session.cancellation.cancelled() => return Ok(FetchResult::Stopped),
-                    command = recv_control(control_rx) => {
-                        match command {
-                            Some(ClientControl::Stop) => return Ok(FetchResult::Stopped),
-                            Some(ClientControl::SelectLayer(layer)) => {
-                                let next_layer = (!layer.is_empty()).then_some(layer);
-                                let _ = engine.set_preferred_layer(next_layer);
-                            }
-                            _ => {}
-                        }
-                    }
-                    result = delivery.progress() => {
-                        if result? == DeliveryProgress::ConsumerClosed {
-                            return Ok(FetchResult::Stopped);
-                        }
-                    }
-                    res = &mut chunk_fut => {
-                        break res.map_err(|_| HlsClientError::ReadIdleTimeout(chunk_idle_timeout))??;
-                    }
-                }
-            }
-        };
-        let Some(chunk) = next_chunk else {
-            break;
-        };
-        if acc.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(
-                client_utils::errors::ClientUtilsError::HttpProtocol(format!(
-                    "HTTP response body exceeded max_bytes ({max_bytes})"
-                ))
-                .into(),
-            );
-        }
-        acc.extend_from_slice(&chunk);
-    }
-
-    let sliced = slice_for_byte_range(head.status, acc.freeze(), byte_range)?;
-    Ok(FetchResult::Ok(final_url, sliced))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn push_and_offer<T: WireTap, S: FrameSink>(
-    engine: &mut HlsPullEngine,
+async fn stream_role_segment<B: HttpClientBackend, T: WireTap, S: FrameSink>(
+    http_client: &HttpClient<B>,
     role: HlsTrackRole,
-    bytes: &[u8],
+    target: &Url,
+    byte_range: Option<ByteRange>,
+    extra_headers: &[(String, String)],
+    max_segment_bytes: usize,
+    idle_timeout: Duration,
+    engine: &mut HlsPullEngine,
     batch: &mut Vec<client_utils::sink::SequencedMediaFrame>,
     shared_tap: &mut Arc<Mutex<T>>,
     delivery: &mut DeliveryDriver<&mut S>,
     session: &SessionOptions,
     control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
-) -> HlsClientResult<bool> {
-    batch.clear();
-    let had_video = engine
-        .combined_file_info()
-        .is_some_and(|i| i.video_codec.is_some());
-    engine.push_media_bytes_for(role, bytes, Instant::now(), shared_tap, batch)?;
-    if !engine.is_at_box_boundary(role) {
-        return Err(HlsClientError::Mp4Adapter(
-            Mp4AdapterError::InvalidFragment(
-                "truncated ISO BMFF box at end of HLS response".into(),
-            ),
-        ));
-    }
-    if !had_video
-        && let Some(info) = engine.combined_file_info()
-        && info.video_codec.is_some()
-    {
-        delivery.set_video_track(true);
-    }
-    for item in batch.drain(..) {
-        while !delivery.can_accept(&item) {
-            tokio::select! {
-                _ = session.cancellation.cancelled() => return Ok(false),
-                command = recv_control(control_rx) => {
-                    match command {
-                        Some(ClientControl::Stop) => return Ok(false),
-                        Some(ClientControl::SelectLayer(layer)) => {
-                            let next_layer = (!layer.is_empty()).then_some(layer);
-                            let _ = engine.set_preferred_layer(next_layer);
-                        }
-                        _ => {}
-                    }
-                }
-                result = delivery.progress() => {
-                    if result? == DeliveryProgress::ConsumerClosed {
-                        return Ok(false);
-                    }
-                }
-            }
-        }
-        delivery.offer(item)?;
-    }
-    Ok(true)
+    ctrl_state: &mut SegmentedControlState,
+) -> HlsClientResult<SegmentStreamOutcome> {
+    stream_fmp4_segment(
+        http_client,
+        SegmentFetchRequest {
+            url: target,
+            extra_headers,
+            accept: "video/mp4, */*",
+            byte_range: byte_range.map(to_byte_slice_range),
+            max_bytes: max_segment_bytes,
+            idle_timeout,
+        },
+        shared_tap,
+        batch,
+        delivery,
+        session,
+        control_rx,
+        ctrl_state,
+        engine,
+        |_| {},
+        |eng, slice, now, tap, out| {
+            eng.push_media_bytes_for(role, slice, now, tap, out)
+                .map_err(map_hls_to_segmented_err)?;
+            Ok(eng
+                .combined_file_info()
+                .is_some_and(|i| i.video_codec.is_some()))
+        },
+        |eng| eng.is_at_box_boundary(role),
+    )
+    .await
+    .map_err(map_segmented_err)
 }
 
-async fn recv_control(
-    control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
-) -> Option<ClientControl> {
-    match control_rx.as_deref_mut() {
-        Some(rx) => match rx.recv().await {
-            Some(cmd) => Some(cmd),
-            None => {
-                *control_rx = None;
-                std::future::pending().await
-            }
-        },
-        None => std::future::pending().await,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hls_pull_report_debug_redacts_signed_and_credentialed_url() {
+        let report = HlsPullReport {
+            final_url: Url::parse(
+                "https://user:s3cr3t@cdn.example.com/hls/v1/live/s/index.m3u8?sig=top_secret_sig&token=abc#frag",
+            )
+            .unwrap(),
+            playlists_fetched: 3,
+            segments_fetched: 4,
+            parts_fetched: 0,
+            segments_skipped: 0,
+            parts_skipped: 0,
+            file_info: None,
+            boxes_received: 10,
+            frames_emitted: 120,
+            bytes_received: 65_536,
+        };
+        let formatted = format!("{report:?}");
+        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag"] {
+            assert!(!formatted.contains(secret), "leaked {secret}: {formatted}");
+        }
+        assert!(formatted.contains("https://cdn.example.com/hls/v1/live/s/index.m3u8?[REDACTED]"));
     }
 }

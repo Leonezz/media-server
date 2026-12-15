@@ -1220,8 +1220,8 @@ impl<W: Write> Fmp4Muxer<W> {
         if self.init_written {
             return Ok(());
         }
-        let include_video = !self.video_buf.samples.is_empty() || self.audio_cfg.is_none();
-        let include_audio = !self.audio_buf.samples.is_empty() || self.video_cfg.is_none();
+        let include_video = self.video_cfg.is_some();
+        let include_audio = self.audio_cfg.is_some();
         let (init_bytes, video_track_id, audio_track_id) = build_fmp4_init_segment(
             self.video_cfg.as_ref(),
             self.audio_cfg.as_ref(),
@@ -1333,7 +1333,7 @@ impl<W: Write> Fmp4Muxer<W> {
             || self.pending_bytes.saturating_add(next_sample_bytes) > self.config.max_fragment_bytes
     }
 
-    fn should_split_audio_only(&self, frame_dts_ns: u64, next_sample_bytes: usize) -> bool {
+    fn should_split_on_audio(&self, frame_dts_ns: u64, next_sample_bytes: usize) -> bool {
         let Some(first) = self.audio_buf.samples.first() else {
             return false;
         };
@@ -1341,7 +1341,8 @@ impl<W: Write> Fmp4Muxer<W> {
             return true;
         }
         if self.video_cfg.is_some() {
-            return false;
+            return frame_dts_ns.saturating_sub(first.dts_ns)
+                >= self.config.max_fragment_duration_ns;
         }
         let threshold = self
             .config
@@ -1382,6 +1383,17 @@ impl<W: Write> Fmp4Muxer<W> {
                             .to_owned(),
                     ));
                 }
+                if !self.video_buf.samples.is_empty()
+                    && let Some(existing) = &self.video_cfg
+                {
+                    if existing.entry == entry {
+                        return Ok(());
+                    }
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "incompatible pre-init VideoConfig change after video samples were buffered"
+                            .to_owned(),
+                    ));
+                }
                 self.video_cfg = Some(MuxVideoConfig {
                     entry,
                     width,
@@ -1403,18 +1415,32 @@ impl<W: Write> Fmp4Muxer<W> {
                             .to_owned(),
                     ));
                 }
+                if !self.audio_buf.samples.is_empty()
+                    && let Some(existing) = &self.audio_cfg
+                {
+                    if existing.entry == acfg.entry && existing.timescale == acfg.timescale {
+                        return Ok(());
+                    }
+                    return Err(Mp4AdapterError::UnsupportedCodec(
+                        "incompatible pre-init AudioConfig change after audio samples were buffered"
+                            .to_owned(),
+                    ));
+                }
                 self.audio_cfg = Some(acfg);
             }
             MediaFrame::Video {
                 frame_info,
                 payload,
             } => {
+                if self.init_written && self.video_track_id.is_none() {
+                    return Err(Mp4AdapterError::InvalidFragment(
+                        "received video sample after fMP4 initialization without a video track"
+                            .to_owned(),
+                    ));
+                }
                 let Some(cfg) = &self.video_cfg else {
                     return Ok(());
                 };
-                if self.init_written && self.video_track_id.is_none() {
-                    return Ok(());
-                }
                 if cfg.selected_layer.as_deref() != frame_info.layer_id.as_deref() {
                     return Ok(());
                 }
@@ -1440,15 +1466,18 @@ impl<W: Write> Fmp4Muxer<W> {
                 frame_info,
                 payload,
             } => {
+                if self.init_written && self.audio_track_id.is_none() {
+                    return Err(Mp4AdapterError::InvalidFragment(
+                        "received audio sample after fMP4 initialization without an audio track"
+                            .to_owned(),
+                    ));
+                }
                 let Some(acfg) = &self.audio_cfg else {
                     return Ok(());
                 };
-                if self.init_written && self.audio_track_id.is_none() {
-                    return Ok(());
-                }
                 let intrinsic = audio_sample_intrinsic_ticks(acfg, payload);
                 let dts_ns = frame_info.timestamp_nano;
-                if self.should_split_audio_only(dts_ns, payload.len()) {
+                if self.should_split_on_audio(dts_ns, payload.len()) {
                     self.flush_fragment(None, Some(dts_ns))?;
                 }
                 self.pending_bytes += payload.len();
@@ -1506,6 +1535,7 @@ pub(crate) fn prepare_track_fragment(
         && tfdt_base_ticks > prev_last_dts
         && let Ok(step) = u32::try_from(tfdt_base_ticks - prev_last_dts)
         && step > 0
+        && step <= timescale
     {
         buf.last_sample_duration_ticks = Some(step);
     }

@@ -77,10 +77,8 @@ impl<S: AsyncWrite + Unpin, T: WireTap> AsyncWrite for ResettableTapIo<S, T> {
     }
 }
 
-const MAX_CONTINUE_PROBE_BYTES: usize = 1024;
-
-/// Tracks request header flush completion and interim `100 Continue` arrival for
-/// [`HyperHttpBackend::start_streaming_upload`].
+/// Tracks request header flush completion, interim `100 Continue`, and early final HTTP response
+/// arrival for [`HyperHttpBackend::start_streaming_upload`].
 struct UploadTransportIo<S, T: WireTap> {
     inner: TapHttpHeadIo<S, T>,
     tx_crlf_state: u8,
@@ -88,6 +86,7 @@ struct UploadTransportIo<S, T: WireTap> {
     rx_probe: Vec<u8>,
     rx_probe_done: bool,
     saw_continue: Arc<AtomicBool>,
+    sniffed_final_head: Arc<Mutex<Option<HttpResponseHead>>>,
 }
 
 impl<S, T: WireTap> UploadTransportIo<S, T> {
@@ -95,6 +94,7 @@ impl<S, T: WireTap> UploadTransportIo<S, T> {
         inner: TapHttpHeadIo<S, T>,
         req_head_flushed: Arc<AtomicBool>,
         saw_continue: Arc<AtomicBool>,
+        sniffed_final_head: Arc<Mutex<Option<HttpResponseHead>>>,
     ) -> Self {
         Self {
             inner,
@@ -103,6 +103,7 @@ impl<S, T: WireTap> UploadTransportIo<S, T> {
             rx_probe: Vec::new(),
             rx_probe_done: false,
             saw_continue,
+            sniffed_final_head,
         }
     }
 
@@ -130,21 +131,31 @@ impl<S, T: WireTap> UploadTransportIo<S, T> {
         if self.rx_probe_done || newly_read.is_empty() {
             return;
         }
+        const MAX_FINAL_HEAD_PROBE_BYTES: usize = 16 * 1024;
         let take = newly_read
             .len()
-            .min(MAX_CONTINUE_PROBE_BYTES.saturating_sub(self.rx_probe.len()));
+            .min(MAX_FINAL_HEAD_PROBE_BYTES.saturating_sub(self.rx_probe.len()));
         self.rx_probe.extend_from_slice(&newly_read[..take]);
-        if let Some(end) = crate::tap::find_crlf_crlf(&self.rx_probe) {
-            self.rx_probe_done = true;
-            if let Some(code) =
-                crate::tap::parse_status_code_from_raw_head(&self.rx_probe[..end + 4])
-                && (100..200).contains(&code)
-                && code != 101
-            {
-                self.saw_continue.store(true, Ordering::Release);
+        while let Some(end) = crate::tap::find_crlf_crlf(&self.rx_probe) {
+            let head_bytes = &self.rx_probe[..end + 4];
+            if let Some(code) = crate::tap::parse_status_code_from_raw_head(head_bytes) {
+                if (100..200).contains(&code) && code != 101 {
+                    self.saw_continue.store(true, Ordering::Release);
+                    self.rx_probe.drain(..end + 4);
+                    continue;
+                }
+                if code >= 200
+                    && let Ok(parsed) = crate::http::native::parse_response_head(&head_bytes[..end])
+                    && let Ok(mut slot) = self.sniffed_final_head.lock()
+                {
+                    *slot = Some(parsed);
+                }
             }
+            self.rx_probe_done = true;
             self.rx_probe.clear();
-        } else if self.rx_probe.len() >= MAX_CONTINUE_PROBE_BYTES {
+            return;
+        }
+        if self.rx_probe.len() >= MAX_FINAL_HEAD_PROBE_BYTES {
             self.rx_probe_done = true;
             self.rx_probe.clear();
         }
@@ -258,10 +269,12 @@ impl HttpClientBackend for HyperHttpBackend {
             .stream;
         let req_head_flushed = Arc::new(AtomicBool::new(false));
         let saw_continue = Arc::new(AtomicBool::new(false));
+        let sniffed_final_head = Arc::new(Mutex::new(None));
         let tap_io = UploadTransportIo::new(
             TapHttpHeadIo::new(stream, tap),
             req_head_flushed.clone(),
             saw_continue.clone(),
+            sniffed_final_head.clone(),
         );
 
         let method = to_hyper_method(req_head.method);
@@ -338,6 +351,7 @@ impl HttpClientBackend for HyperHttpBackend {
                 resp_fut: Some(resp_fut),
                 early_resp: None,
                 saw_continue,
+                sniffed_final_head,
                 _tap_marker: std::marker::PhantomData,
             };
 
@@ -456,6 +470,7 @@ pub struct HyperHttpUpload<T: WireTap> {
     resp_fut: Option<RespFuture>,
     early_resp: Option<(HttpResponseHead, Incoming)>,
     saw_continue: Arc<AtomicBool>,
+    sniffed_final_head: Arc<Mutex<Option<HttpResponseHead>>>,
     _tap_marker: std::marker::PhantomData<T>,
 }
 
@@ -476,8 +491,15 @@ impl<T: WireTap> HyperHttpUpload<T> {
         Ok(())
     }
 
+    fn take_sniffed_final_head(&self) -> Option<HttpResponseHead> {
+        self.sniffed_final_head
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
     /// Drives `self.conn` and ALWAYS polls `self.resp_fut` afterwards so an early HTTP status
-    /// (`401`/`403`/`404`/`409`/`413`) is never lost behind a simultaneous connection-abort error.
+    /// (`200`/`204`/`401`/`403`/`404`/`409`/`413`) is never lost behind a simultaneous connection-abort error.
     fn poll_conn_and_harvest_resp(
         &mut self,
         cx: &mut Context<'_>,
@@ -497,6 +519,9 @@ impl<T: WireTap> HyperHttpUpload<T> {
                     return Ok(Some(head_clone));
                 }
                 Err(e) => {
+                    if let Some(head) = self.take_sniffed_final_head() {
+                        return Ok(Some(head));
+                    }
                     return Err(conn_err.unwrap_or_else(|| {
                         ClientUtilsError::HttpProtocol(format!("hyper upload response error: {e}"))
                     }));
@@ -505,6 +530,9 @@ impl<T: WireTap> HyperHttpUpload<T> {
         }
 
         if let Some(err) = conn_err {
+            if let Some(head) = self.take_sniffed_final_head() {
+                return Ok(Some(head));
+            }
             return Err(err);
         }
         Ok(None)
@@ -514,6 +542,20 @@ impl<T: WireTap> HyperHttpUpload<T> {
 impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
     fn early_response(&self) -> Option<&HttpResponseHead> {
         self.early_resp.as_ref().map(|(head, _)| head)
+    }
+
+    fn poll_early_response(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ClientUtilsResult<HttpResponseHead>> {
+        if let Some((head, _)) = &self.early_resp {
+            return Poll::Ready(Ok(head.clone()));
+        }
+        match self.poll_conn_and_harvest_resp(cx) {
+            Ok(Some(head)) => Poll::Ready(Ok(head)),
+            Ok(None) => Poll::Pending,
+            Err(err) => Poll::Ready(Err(err)),
+        }
     }
 
     async fn poll_continue_or_response(
@@ -557,6 +599,14 @@ impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
         }
         if chunk.is_empty() {
             return Ok(None);
+        }
+
+        // Probe `conn` once before queueing `chunk` so any already-arrived early HTTP response
+        // (`200`/`409`/etc.) is read cleanly without triggering a concurrent body-write error.
+        if let Some(head) =
+            std::future::poll_fn(|cx| Poll::Ready(self.poll_conn_and_harvest_resp(cx))).await?
+        {
+            return Ok(Some(head));
         }
 
         {

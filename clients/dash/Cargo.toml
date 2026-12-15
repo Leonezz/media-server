@@ -23,6 +23,7 @@ url = { workspace = true }
 client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
 dash-formats = { workspace = true }
 httpfmp4-client = { workspace = true, default-features = false }
+media-core = { workspace = true }
 mp4-adapter = { workspace = true }
 
 [dev-dependencies]
@@ -31,7 +32,6 @@ codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 futures = { workspace = true }
 http-server = { workspace = true }
-media-core = { workspace = true }
 server-utils = { workspace = true }
 stream-center = { workspace = true }
 stream-types = { workspace = true }

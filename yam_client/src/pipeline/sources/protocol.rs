@@ -8,6 +8,7 @@ use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
 use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
 use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
+use media_core::delivery::{DeliveryPolicy, QueueLimits};
 use moq_client::client::{MoqClient, MoqClientConfig, MoqControl};
 use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
@@ -52,6 +53,7 @@ pub struct ProtocolPullConfig {
     pub ice_restart_rebind: bool,
     pub moq_underlay: MoqUnderlayChoice,
     pub moq_fetch: Option<MoqFetchModeChoice>,
+    pub ordered: bool,
 }
 
 pub fn spawn_protocol_pull_source(
@@ -64,9 +66,21 @@ pub fn spawn_protocol_pull_source(
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let hard_cancel = CancellationToken::new();
-        let session = SessionOptions {
-            cancellation: hard_cancel.clone(),
-            ..Default::default()
+        let session = if cfg.ordered {
+            let stall_timeout = cfg.global.idle_timeout.max(Duration::from_secs(5));
+            SessionOptions {
+                delivery: DeliveryPolicy::Ordered {
+                    limits: QueueLimits::new(512, 16 * 1024 * 1024, stall_timeout)
+                        .expect("valid ordered queue limits"),
+                    stall_timeout,
+                },
+                cancellation: hard_cancel.clone(),
+            }
+        } else {
+            SessionOptions {
+                cancellation: hard_cancel.clone(),
+                ..Default::default()
+            }
         };
 
         match cfg.protocol {

@@ -461,7 +461,7 @@ fn header_end(buf: &[u8]) -> ClientUtilsResult<Option<usize>> {
     Ok(end)
 }
 
-fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<HttpResponseHead> {
+pub(super) fn parse_response_head(header_bytes: &[u8]) -> ClientUtilsResult<HttpResponseHead> {
     // Parse delimiters before interpreting field values. A non-UTF-8 field
     // must not change the decoding of any other field or the tapped bytes.
     let mut lines = header_bytes.split_inclusive(|&b| b == b'\n').map(|line| {
@@ -605,6 +605,7 @@ impl HttpClientBackend for NativeHttp1Backend {
             write_pos: 0,
             needs_flush: false,
             write_failed: false,
+            rx_eof: false,
             saw_continue: false,
             early_response: None,
         })
@@ -632,6 +633,7 @@ pub struct NativeHttp1Upload<T: WireTap> {
     write_pos: usize,
     needs_flush: bool,
     write_failed: bool,
+    rx_eof: bool,
     saw_continue: bool,
     early_response: Option<HttpResponseHead>,
 }
@@ -695,6 +697,7 @@ impl<T: WireTap> NativeHttp1Upload<T> {
                     match poll_read_buf(Pin::new(&mut self.conn.stream), cx, &mut self.conn.in_buf)
                     {
                         Poll::Ready(Ok(0)) => {
+                            self.rx_eof = true;
                             if fail_on_eof {
                                 tap_failed_response_head(&mut self.conn.tap, &self.conn.in_buf);
                                 return Poll::Ready(Err(ClientUtilsError::HttpProtocol(
@@ -705,6 +708,7 @@ impl<T: WireTap> NativeHttp1Upload<T> {
                         }
                         Poll::Ready(Ok(_)) => continue,
                         Poll::Ready(Err(err)) => {
+                            self.rx_eof = true;
                             if fail_on_eof {
                                 tap_failed_response_head(&mut self.conn.tap, &self.conn.in_buf);
                                 return Poll::Ready(Err(err.into()));
@@ -876,6 +880,23 @@ impl<T: WireTap> NativeHttp1Upload<T> {
 impl<T: WireTap> HttpStreamingUpload for NativeHttp1Upload<T> {
     fn early_response(&self) -> Option<&HttpResponseHead> {
         self.early_response.as_ref()
+    }
+
+    fn poll_early_response(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ClientUtilsResult<HttpResponseHead>> {
+        if let Some(head) = &self.early_response {
+            return Poll::Ready(Ok(head.clone()));
+        }
+        if self.rx_eof && self.conn.in_buf.is_empty() {
+            return Poll::Pending;
+        }
+        match self.poll_incoming_heads(cx, false) {
+            Poll::Ready(Ok(Some(head))) => Poll::Ready(Ok(head)),
+            Poll::Ready(Ok(None)) | Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+        }
     }
 
     async fn poll_continue_or_response(

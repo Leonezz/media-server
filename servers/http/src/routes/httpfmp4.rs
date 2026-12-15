@@ -21,7 +21,7 @@ pub(crate) async fn serve_pull(
     let grant = request.grant().clone();
     let obs =
         HttpFmp4SessionObs::register(&ctx.observability, request.payload().stream.to_string());
-    let body = HttpFmp4Session::new(ctx.httpfmp4_config.clone(), ctx.stream_center, request)
+    let body = HttpFmp4Session::new(ctx.httpfmp4_config, ctx.stream_center, request)
         .with_observability(obs)
         .into_body_stream()
         .await?;

@@ -273,6 +273,7 @@ async fn run_ingest_group(
             ice_restart_rebind: false,
             moq_underlay: MoqUnderlayChoice::Auto,
             moq_fetch: None,
+            ordered: false,
         };
 
         let pull_res =
@@ -444,6 +445,7 @@ async fn run_simulcast_case(
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Auto,
         moq_fetch: None,
+        ordered: false,
     };
     let pull_res =
         match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
@@ -609,6 +611,7 @@ async fn run_whep_control_advanced_case(
         ice_restart_rebind,
         moq_underlay: MoqUnderlayChoice::Auto,
         moq_fetch: None,
+        ordered: false,
     };
     let pull_res =
         match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
@@ -729,6 +732,7 @@ async fn run_moq_fetch_case(
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Webtransport,
         moq_fetch: Some(MoqFetchModeChoice::Standalone),
+        ordered: false,
     };
     let pull_res =
         match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {

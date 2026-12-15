@@ -14,6 +14,10 @@ pub enum CmafClientError {
     Mp4Adapter(#[from] mp4_adapter::errors::Mp4AdapterError),
     #[error("unexpected HTTP status {status}")]
     UnexpectedHttpStatus { status: u16 },
+    #[error(
+        "HTTP server responded early with status {status} before CMAF upload body completed ({bytes_sent} bytes sent)"
+    )]
+    EarlyServerResponse { status: u16, bytes_sent: u64 },
     #[error("CMAF ingest write stall timeout after {0:?}")]
     WriteStallTimeout(Duration),
 }

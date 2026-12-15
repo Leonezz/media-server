@@ -15,6 +15,7 @@ use hls_formats::{
     types::{ByteRange, InitMap, MediaRendition, MediaType, PreloadHintType, VariantStream},
 };
 use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+use media_core::MediaFrame;
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
 
@@ -99,6 +100,7 @@ struct HlsTrackState {
     role: HlsTrackRole,
     demux: HttpFmp4DemuxEngine,
     media_url: Option<Url>,
+    last_media: Option<(Url, MediaPlaylist)>,
     committed_init: Option<(Url, Option<ByteRange>)>,
     consumed_segments: HashSet<u64>,
     consumed_parts: HashSet<(u64, u32)>,
@@ -114,6 +116,8 @@ struct HlsTrackState {
     reloaded_for_skip: bool,
     end_list_seen: bool,
     initial_sync_done: bool,
+    awaiting_independent_part: bool,
+    awaiting_video_keyframe: bool,
 }
 
 impl HlsTrackState {
@@ -122,6 +126,7 @@ impl HlsTrackState {
             role,
             demux: HttpFmp4DemuxEngine::new(demux_config),
             media_url: None,
+            last_media: None,
             committed_init: None,
             consumed_segments: HashSet::new(),
             consumed_parts: HashSet::new(),
@@ -137,6 +142,8 @@ impl HlsTrackState {
             reloaded_for_skip: false,
             end_list_seen: false,
             initial_sync_done: false,
+            awaiting_independent_part: false,
+            awaiting_video_keyframe: false,
         }
     }
 
@@ -191,6 +198,7 @@ impl HlsTrackState {
 pub struct HlsPullEngine {
     mode: HlsPullMode,
     preferred_layer: Option<String>,
+    require_complete: bool,
     demux_config: Fmp4StreamDemuxConfig,
     sequencer: TapSequencer,
 
@@ -200,11 +208,13 @@ pub struct HlsPullEngine {
     audio: Option<HlsTrackState>,
     last_reloaded_role: Option<HlsTrackRole>,
     queue: VecDeque<HlsAction>,
-    layer_switch_pending: bool,
+    layer_generation: u64,
 
     playlists_fetched: u64,
     segments_fetched: u64,
     parts_fetched: u64,
+    segments_skipped: u64,
+    parts_skipped: u64,
 }
 
 impl HlsPullEngine {
@@ -216,6 +226,7 @@ impl HlsPullEngine {
         Self {
             mode,
             preferred_layer,
+            require_complete: false,
             primary: HlsTrackState::new(HlsTrackRole::Primary, demux_config.clone()),
             demux_config,
             sequencer: TapSequencer::new(),
@@ -224,11 +235,34 @@ impl HlsPullEngine {
             audio: None,
             last_reloaded_role: None,
             queue: VecDeque::new(),
-            layer_switch_pending: false,
+            layer_generation: 0,
             playlists_fetched: 0,
             segments_fetched: 0,
             parts_fetched: 0,
+            segments_skipped: 0,
+            parts_skipped: 0,
         }
+    }
+
+    /// Require complete ordered delivery without segment or partial-segment gaps (`DeliveryPolicy::Ordered`).
+    pub fn with_require_complete(mut self, require_complete: bool) -> Self {
+        self.require_complete = require_complete;
+        self
+    }
+
+    #[inline]
+    pub fn layer_generation(&self) -> u64 {
+        self.layer_generation
+    }
+
+    #[inline]
+    pub fn segments_skipped(&self) -> u64 {
+        self.segments_skipped
+    }
+
+    #[inline]
+    pub fn parts_skipped(&self) -> u64 {
+        self.parts_skipped
     }
 
     #[inline]
@@ -364,9 +398,16 @@ impl HlsPullEngine {
         let mut switched = false;
         if self.primary.media_url.as_ref() != Some(&new_primary) {
             self.primary.media_url = Some(new_primary.clone());
+            self.primary.last_media = None;
+            self.primary.committed_init = None;
+            self.primary.missing_segment_attempts.clear();
+            self.primary.missing_part_attempts.clear();
             self.primary.last_progress = None;
             self.primary.pending_reload = None;
             self.primary.blocking_reload_disabled = false;
+            self.primary.end_list_seen = false;
+            self.primary.awaiting_independent_part = false;
+            self.primary.awaiting_video_keyframe = false;
             self.queue
                 .retain(|a| a.role() != Some(HlsTrackRole::Primary));
             self.queue.push_front(HlsAction::FetchPlaylist {
@@ -388,9 +429,16 @@ impl HlsPullEngine {
                         HlsTrackState::new(HlsTrackRole::Audio, self.demux_config.clone())
                     });
                     audio_track.media_url = Some(audio_url.clone());
+                    audio_track.last_media = None;
+                    audio_track.committed_init = None;
+                    audio_track.missing_segment_attempts.clear();
+                    audio_track.missing_part_attempts.clear();
                     audio_track.last_progress = None;
                     audio_track.pending_reload = None;
                     audio_track.blocking_reload_disabled = false;
+                    audio_track.end_list_seen = false;
+                    audio_track.awaiting_independent_part = false;
+                    audio_track.awaiting_video_keyframe = false;
                     self.queue.retain(|a| a.role() != Some(HlsTrackRole::Audio));
                     self.queue.push_back(HlsAction::FetchPlaylist {
                         role: HlsTrackRole::Audio,
@@ -408,13 +456,9 @@ impl HlsPullEngine {
         }
 
         if switched {
-            self.layer_switch_pending = true;
+            self.layer_generation = self.layer_generation.wrapping_add(1);
         }
         switched
-    }
-
-    pub fn take_layer_switch_pending(&mut self) -> bool {
-        std::mem::take(&mut self.layer_switch_pending)
     }
 
     /// Parse a fetched `.m3u8` response (inferring role from `fetched_url` when called directly)
@@ -564,69 +608,156 @@ impl HlsPullEngine {
     }
 
     /// Recover gracefully with bounded retry + backoff when a full segment returns HTTP `404`
-    /// (preventing a zero-delay `404 -> 200 -> 404` spin loop).
-    pub fn handle_missing_segment(&mut self, role: HlsTrackRole, msn: u64) -> HlsAction {
-        self.queue.retain(|a| a.role() != Some(role));
-        let Some(track) = self.track_mut(role) else {
-            return HlsAction::Finished;
-        };
-        track.pending_reload = None;
-        let attempts = {
-            let slot = track.missing_segment_attempts.entry(msn).or_insert(0);
-            *slot = slot.saturating_add(1);
-            *slot
-        };
-        let delay = if attempts >= 2 {
-            track.mark_segment_consumed(msn);
-            track.unchanged_backoff_delay()
-        } else {
-            MISSING_RETRY_DELAY
+    /// (or return [`HlsClientError::MissingSegment`] when complete ordered delivery is required).
+    pub fn handle_missing_segment(
+        &mut self,
+        role: HlsTrackRole,
+        msn: u64,
+    ) -> HlsClientResult<HlsAction> {
+        let require_complete = self.require_complete;
+        let (attempts, end_list_seen, backoff_delay, media_base, saved_media) = {
+            let Some(track) = self.track_mut(role) else {
+                return Ok(HlsAction::Finished);
+            };
+            track.pending_reload = None;
+            let attempts = {
+                let slot = track.missing_segment_attempts.entry(msn).or_insert(0);
+                *slot = slot.saturating_add(1);
+                *slot
+            };
+            if attempts >= 2 && !require_complete {
+                track.missing_segment_attempts.remove(&msn);
+                track.mark_segment_consumed(msn);
+                track.awaiting_independent_part = true;
+                track.awaiting_video_keyframe = track
+                    .demux
+                    .file_info()
+                    .is_some_and(|i| i.video_codec.is_some());
+            }
+            (
+                attempts,
+                track.end_list_seen,
+                track.unchanged_backoff_delay(),
+                track.media_url.clone(),
+                track.last_media.clone(),
+            )
         };
 
-        if track.end_list_seen && attempts >= 2 {
-            return self.next_action();
+        if attempts < 2 {
+            self.queue.retain(|a| a.role() != Some(role));
+            return Ok(match media_base {
+                Some(base) => HlsAction::WaitThenReload {
+                    role,
+                    delay: MISSING_RETRY_DELAY,
+                    url: strip_hls_query(&base),
+                },
+                None => HlsAction::Finished,
+            });
         }
-        match &track.media_url {
+
+        if require_complete {
+            self.queue.retain(|a| a.role() != Some(role));
+            return Err(HlsClientError::MissingSegment { msn });
+        }
+
+        self.segments_skipped += 1;
+        if let Some((saved_url, saved_playlist)) = saved_media {
+            self.schedule_media_playlist(role, &saved_url, &saved_playlist)?;
+            if self.queue.iter().any(|a| a.role() == Some(role)) || end_list_seen {
+                return Ok(self.next_action());
+            }
+        } else {
+            self.queue.retain(|a| a.role() != Some(role));
+            if end_list_seen {
+                return Ok(self.next_action());
+            }
+        }
+
+        Ok(match media_base {
             Some(base) => HlsAction::WaitThenReload {
                 role,
-                delay,
-                url: strip_hls_query(base),
+                delay: backoff_delay,
+                url: strip_hls_query(&base),
             },
             None => HlsAction::Finished,
-        }
+        })
     }
 
     /// Recover gracefully with bounded retry + backoff when a partial segment returns HTTP `404`
-    /// (e.g. early keyframe rollover), skipping the missing part if a reloaded playlist still lists it.
-    pub fn handle_missing_part(&mut self, role: HlsTrackRole, msn: u64, part: u32) -> HlsAction {
-        self.queue.retain(|a| a.role() != Some(role));
-        let Some(track) = self.track_mut(role) else {
-            return HlsAction::Finished;
-        };
-        track.pending_reload = None;
-        let attempts = {
-            let slot = track.missing_part_attempts.entry((msn, part)).or_insert(0);
-            *slot = slot.saturating_add(1);
-            *slot
-        };
-        let delay = if attempts >= 2 {
-            track.mark_part_consumed(msn, part);
-            track.unchanged_backoff_delay()
-        } else {
-            MISSING_RETRY_DELAY
+    /// (or return [`HlsClientError::MissingPart`] when complete ordered delivery is required).
+    pub fn handle_missing_part(
+        &mut self,
+        role: HlsTrackRole,
+        msn: u64,
+        part: u32,
+    ) -> HlsClientResult<HlsAction> {
+        let require_complete = self.require_complete;
+        let (attempts, end_list_seen, backoff_delay, media_base, saved_media) = {
+            let Some(track) = self.track_mut(role) else {
+                return Ok(HlsAction::Finished);
+            };
+            track.pending_reload = None;
+            let attempts = {
+                let slot = track.missing_part_attempts.entry((msn, part)).or_insert(0);
+                *slot = slot.saturating_add(1);
+                *slot
+            };
+            if attempts >= 2 && !require_complete {
+                track.missing_part_attempts.remove(&(msn, part));
+                track.mark_part_consumed(msn, part);
+                track.awaiting_independent_part = true;
+                track.awaiting_video_keyframe = track
+                    .demux
+                    .file_info()
+                    .is_some_and(|i| i.video_codec.is_some());
+            }
+            (
+                attempts,
+                track.end_list_seen,
+                track.unchanged_backoff_delay(),
+                track.media_url.clone(),
+                track.last_media.clone(),
+            )
         };
 
-        if track.end_list_seen && attempts >= 2 {
-            return self.next_action();
+        if attempts < 2 {
+            self.queue.retain(|a| a.role() != Some(role));
+            return Ok(match media_base {
+                Some(base) => HlsAction::WaitThenReload {
+                    role,
+                    delay: MISSING_RETRY_DELAY,
+                    url: strip_hls_query(&base),
+                },
+                None => HlsAction::Finished,
+            });
         }
-        match &track.media_url {
+
+        if require_complete {
+            self.queue.retain(|a| a.role() != Some(role));
+            return Err(HlsClientError::MissingPart { msn, part });
+        }
+
+        self.parts_skipped += 1;
+        if let Some((saved_url, saved_playlist)) = saved_media {
+            self.schedule_media_playlist(role, &saved_url, &saved_playlist)?;
+            if self.queue.iter().any(|a| a.role() == Some(role)) || end_list_seen {
+                return Ok(self.next_action());
+            }
+        } else {
+            self.queue.retain(|a| a.role() != Some(role));
+            if end_list_seen {
+                return Ok(self.next_action());
+            }
+        }
+
+        Ok(match media_base {
             Some(base) => HlsAction::WaitThenReload {
                 role,
-                delay,
-                url: strip_hls_query(base),
+                delay: backoff_delay,
+                url: strip_hls_query(&base),
             },
             None => HlsAction::Finished,
-        }
+        })
     }
 
     pub fn push_media_bytes<T: WireTap>(
@@ -647,17 +778,52 @@ impl HlsPullEngine {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HlsClientResult<()> {
+        let start_len = out.len();
         let sequencer = &mut self.sequencer;
-        let demux = match role {
-            HlsTrackRole::Primary => &mut self.primary.demux,
+        let track = match role {
+            HlsTrackRole::Primary => &mut self.primary,
             HlsTrackRole::Audio => match self.audio.as_mut() {
-                Some(a) => &mut a.demux,
-                None => &mut self.primary.demux,
+                Some(a) => a,
+                None => &mut self.primary,
             },
         };
-        demux
+        track
+            .demux
             .push_bytes_with_sequencer(chunk, now, sequencer, tap, out)
-            .map_err(map_demux_err)
+            .map_err(map_demux_err)?;
+
+        if track.awaiting_video_keyframe {
+            if track
+                .demux
+                .file_info()
+                .is_some_and(|i| i.video_codec.is_none())
+            {
+                track.awaiting_video_keyframe = false;
+            } else {
+                let mut write_idx = start_len;
+                for read_idx in start_len..out.len() {
+                    let keep = if track.awaiting_video_keyframe {
+                        if out[read_idx].frame.is_video_key_frame() {
+                            track.awaiting_video_keyframe = false;
+                            true
+                        } else {
+                            out[read_idx].frame.is_sequence_header()
+                                || matches!(out[read_idx].frame, MediaFrame::Metadata { .. })
+                        }
+                    } else {
+                        true
+                    };
+                    if keep {
+                        if write_idx != read_idx {
+                            out.swap(write_idx, read_idx);
+                        }
+                        write_idx += 1;
+                    }
+                }
+                out.truncate(write_idx);
+            }
+        }
+        Ok(())
     }
 
     pub fn finish_eof(&self) -> HlsClientResult<()> {
@@ -729,128 +895,136 @@ impl HlsPullEngine {
         media: &MediaPlaylist,
     ) -> HlsClientResult<()> {
         let mode = self.mode;
-        let Some(track) = self.track_mut(role) else {
-            return Ok(());
-        };
-        let cleaned_base = strip_hls_query(fetched_url);
-        if track.media_url.is_none() {
-            track.media_url = Some(cleaned_base.clone());
-        }
-
-        // Remove any previously queued actions for this role before re-planning from the fresh playlist.
-        let mut new_actions: Vec<HlsAction> = Vec::new();
-        track.end_list_seen = media.end_list;
-        track.target_duration = media.target_duration.max(1);
-        track.part_target = media.part_inf.map(|p| p.part_target);
-
-        let min_window_msn = media.segments.first().map_or(media.media_sequence, |s| {
-            s.sequence.min(media.media_sequence)
-        });
-        track.consumed_segments.retain(|&seq| seq >= min_window_msn);
-        track
-            .consumed_parts
-            .retain(|&(msn, _)| msn >= min_window_msn);
-        track
-            .missing_segment_attempts
-            .retain(|&seq, _| seq >= min_window_msn);
-        track
-            .missing_part_attempts
-            .retain(|&(msn, _), _| msn >= min_window_msn);
-
-        let trailing_msn = compute_trailing_msn(media);
-        let first_present_msn = media.segments.first().map_or(trailing_msn, |s| s.sequence);
-
-        // If a server returned an `#EXT-X-SKIP` delta playlist that omitted the `#EXT-X-MAP` we still
-        // need or skipped past unconsumed segments, perform one full non-skip playlist reload.
-        if media.skip.is_some() {
-            let missed_unconsumed = track.initial_sync_done
-                && track
-                    .last_consumed_msn
-                    .is_some_and(|last| last.saturating_add(1) < first_present_msn)
-                && track
-                    .last_consumed_part
-                    .is_none_or(|(pm, _)| pm.saturating_add(1) < first_present_msn);
-            let missing_init = track.committed_init.is_none()
-                && media.init_map.is_none()
-                && media
-                    .segments
-                    .first()
-                    .and_then(|s| s.init_map.as_ref())
-                    .is_none();
-            if (missed_unconsumed || missing_init) && !track.reloaded_for_skip {
-                track.reloaded_for_skip = true;
-                let reload_url = track
-                    .media_url
-                    .clone()
-                    .unwrap_or_else(|| cleaned_base.clone());
-                track.pending_reload = Some(PendingReload::Immediate(strip_hls_query(&reload_url)));
-                self.queue.retain(|a| a.role() != Some(role));
+        let mut newly_skipped_parts = 0u64;
+        let new_actions = {
+            let Some(track) = self.track_mut(role) else {
                 return Ok(());
+            };
+            let cleaned_base = strip_hls_query(fetched_url);
+            if track.media_url.is_none() {
+                track.media_url = Some(cleaned_base.clone());
             }
-        } else {
-            track.reloaded_for_skip = false;
-        }
+            track.last_media = Some((fetched_url.clone(), media.clone()));
 
-        let current_progress = PlaylistProgress {
-            trailing_msn,
-            trailing_parts_len: media.trailing_parts.len(),
-            last_seg_parts_len: media.segments.last().map_or(0, |s| s.parts.len()),
-            end_list: media.end_list,
+            // Remove any previously queued actions for this role before re-planning from the playlist.
+            let mut new_actions: Vec<HlsAction> = Vec::new();
+            track.end_list_seen = media.end_list;
+            track.target_duration = media.target_duration.max(1);
+            track.part_target = media.part_inf.map(|p| p.part_target);
+
+            let min_window_msn = media.segments.first().map_or(media.media_sequence, |s| {
+                s.sequence.min(media.media_sequence)
+            });
+            track.consumed_segments.retain(|&seq| seq >= min_window_msn);
+            track
+                .consumed_parts
+                .retain(|&(msn, _)| msn >= min_window_msn);
+            track
+                .missing_segment_attempts
+                .retain(|&seq, _| seq >= min_window_msn);
+            track
+                .missing_part_attempts
+                .retain(|&(msn, _), _| msn >= min_window_msn);
+
+            let trailing_msn = compute_trailing_msn(media);
+            let first_present_msn = media.segments.first().map_or(trailing_msn, |s| s.sequence);
+
+            // If a server returned an `#EXT-X-SKIP` delta playlist that omitted the `#EXT-X-MAP` we still
+            // need or skipped past unconsumed segments, perform one full non-skip playlist reload.
+            if media.skip.is_some() {
+                let missed_unconsumed = track.initial_sync_done
+                    && track
+                        .last_consumed_msn
+                        .is_some_and(|last| last.saturating_add(1) < first_present_msn)
+                    && track
+                        .last_consumed_part
+                        .is_none_or(|(pm, _)| pm.saturating_add(1) < first_present_msn);
+                let missing_init = track.committed_init.is_none()
+                    && media.init_map.is_none()
+                    && media
+                        .segments
+                        .first()
+                        .and_then(|s| s.init_map.as_ref())
+                        .is_none();
+                if (missed_unconsumed || missing_init) && !track.reloaded_for_skip {
+                    track.reloaded_for_skip = true;
+                    let reload_url = track
+                        .media_url
+                        .clone()
+                        .unwrap_or_else(|| cleaned_base.clone());
+                    track.pending_reload =
+                        Some(PendingReload::Immediate(strip_hls_query(&reload_url)));
+                    self.queue.retain(|a| a.role() != Some(role));
+                    return Ok(());
+                }
+            } else {
+                track.reloaded_for_skip = false;
+            }
+
+            let current_progress = PlaylistProgress {
+                trailing_msn,
+                trailing_parts_len: media.trailing_parts.len(),
+                last_seg_parts_len: media.segments.last().map_or(0, |s| s.parts.len()),
+                end_list: media.end_list,
+            };
+            let advanced = track.last_progress != Some(current_progress);
+            track.last_progress = Some(current_progress);
+
+            let use_ll = mode == HlsPullMode::AutoLowLatency
+                && (!media.trailing_parts.is_empty()
+                    || media.segments.iter().any(|s| !s.parts.is_empty()));
+
+            let mut active_map = media
+                .init_map
+                .as_ref()
+                .map(|m| resolve_init_map(fetched_url, m))
+                .transpose()?;
+            let mut planned_init = track.committed_init.clone();
+
+            if use_ll {
+                schedule_ll_track(
+                    track,
+                    fetched_url,
+                    media,
+                    trailing_msn,
+                    &mut active_map,
+                    &mut planned_init,
+                    &mut newly_skipped_parts,
+                    &mut new_actions,
+                )?;
+            } else {
+                schedule_standard_track(
+                    track,
+                    fetched_url,
+                    media,
+                    &mut active_map,
+                    &mut planned_init,
+                    &mut new_actions,
+                )?;
+            }
+
+            let queued_media_count = new_actions.len();
+            track.initial_sync_done = true;
+
+            if media.end_list {
+                track.pending_reload = None;
+            } else {
+                let base = track.media_url.as_ref().unwrap_or(&cleaned_base);
+                track.pending_reload = Some(build_reload_plan(
+                    mode,
+                    track,
+                    base,
+                    media,
+                    trailing_msn,
+                    use_ll,
+                    advanced,
+                    queued_media_count,
+                ));
+            }
+            new_actions
         };
-        let advanced = track.last_progress != Some(current_progress);
-        track.last_progress = Some(current_progress);
 
-        let use_ll = mode == HlsPullMode::AutoLowLatency
-            && (!media.trailing_parts.is_empty()
-                || media.segments.iter().any(|s| !s.parts.is_empty()));
-
-        let mut active_map = media
-            .init_map
-            .as_ref()
-            .map(|m| resolve_init_map(fetched_url, m))
-            .transpose()?;
-        let mut planned_init = track.committed_init.clone();
-
-        if use_ll {
-            schedule_ll_track(
-                track,
-                fetched_url,
-                media,
-                trailing_msn,
-                &mut active_map,
-                &mut planned_init,
-                &mut new_actions,
-            )?;
-        } else {
-            schedule_standard_track(
-                track,
-                fetched_url,
-                media,
-                &mut active_map,
-                &mut planned_init,
-                &mut new_actions,
-            )?;
-        }
-
-        let queued_media_count = new_actions.len();
-        track.initial_sync_done = true;
-
-        if media.end_list {
-            track.pending_reload = None;
-        } else {
-            let base = track.media_url.as_ref().unwrap_or(&cleaned_base);
-            track.pending_reload = Some(build_reload_plan(
-                mode,
-                track,
-                base,
-                media,
-                trailing_msn,
-                use_ll,
-                advanced,
-                queued_media_count,
-            ));
-        }
-
+        self.parts_skipped += newly_skipped_parts;
         self.queue.retain(|a| a.role() != Some(role));
         self.queue.extend(new_actions);
         Ok(())
@@ -964,12 +1138,13 @@ fn maybe_push_init(
 
 #[allow(clippy::too_many_arguments)]
 fn schedule_ll_track(
-    track: &HlsTrackState,
+    track: &mut HlsTrackState,
     base_url: &Url,
     media: &MediaPlaylist,
     trailing_msn: u64,
     active_map: &mut Option<(Url, Option<ByteRange>)>,
     planned_init: &mut Option<(Url, Option<ByteRange>)>,
+    skipped_dependent_parts: &mut u64,
     out: &mut Vec<HlsAction>,
 ) -> HlsClientResult<()> {
     #[derive(Clone)]
@@ -1068,6 +1243,7 @@ fn schedule_ll_track(
                 map,
             } => {
                 if !track.is_segment_fully_consumed(*msn) && !track.has_consumed_any_part_of(*msn) {
+                    track.awaiting_independent_part = false;
                     maybe_push_init(track.role, map, planned_init, out);
                     out.push(HlsAction::FetchSegment {
                         role: track.role,
@@ -1082,27 +1258,36 @@ fn schedule_ll_track(
                 part,
                 url,
                 byte_range,
+                independent,
                 gap,
                 map,
-                ..
             } => {
-                if *gap {
-                    continue;
-                }
                 let is_newer = !track.is_segment_fully_consumed(*msn)
                     && track
                         .last_consumed_part
                         .is_none_or(|last| (*msn, *part) > last);
-                if is_newer && !track.consumed_parts.contains(&(*msn, *part)) {
-                    maybe_push_init(track.role, map, planned_init, out);
-                    out.push(HlsAction::FetchPart {
-                        role: track.role,
-                        url: url.clone(),
-                        msn: *msn,
-                        part: *part,
-                        byte_range: *byte_range,
-                    });
+                if !is_newer || track.consumed_parts.contains(&(*msn, *part)) {
+                    continue;
                 }
+                if *gap {
+                    track.mark_part_consumed(*msn, *part);
+                    track.awaiting_independent_part = true;
+                    continue;
+                }
+                if track.awaiting_independent_part && !*independent {
+                    track.mark_part_consumed(*msn, *part);
+                    *skipped_dependent_parts += 1;
+                    continue;
+                }
+                track.awaiting_independent_part = false;
+                maybe_push_init(track.role, map, planned_init, out);
+                out.push(HlsAction::FetchPart {
+                    role: track.role,
+                    url: url.clone(),
+                    msn: *msn,
+                    part: *part,
+                    byte_range: *byte_range,
+                });
             }
         }
     }
@@ -1462,18 +1647,205 @@ seg_5.m4s\n\
 seg_6.m4s\n";
         let act1 = engine.ingest_playlist(&url, m3u8_next).unwrap();
         assert!(matches!(act1, HlsAction::FetchSegment { msn: 6, .. }));
-        let retry1 = engine.handle_missing_segment(HlsTrackRole::Primary, 6);
+        let retry1 = engine
+            .handle_missing_segment(HlsTrackRole::Primary, 6)
+            .unwrap();
         assert!(matches!(retry1, HlsAction::WaitThenReload { .. }));
         // Reload still lists seg_6 -> fetches once more -> second 404 marks seg_6 skipped!
         let act2 = engine.ingest_playlist(&url, m3u8_next).unwrap();
         assert!(matches!(act2, HlsAction::FetchSegment { msn: 6, .. }));
-        let retry2 = engine.handle_missing_segment(HlsTrackRole::Primary, 6);
+        let retry2 = engine
+            .handle_missing_segment(HlsTrackRole::Primary, 6)
+            .unwrap();
         assert!(matches!(retry2, HlsAction::WaitThenReload { .. }));
         let act3 = engine.ingest_playlist(&url, m3u8_next).unwrap();
         assert!(
             matches!(act3, HlsAction::WaitThenReload { .. }),
             "seg_6 must be skipped after second 404, got {act3:?}"
         );
+    }
+
+    #[test]
+    fn vod_endlist_missing_middle_segment_and_part_handle_ordered_vs_live_recovery() {
+        let url = Url::parse("http://127.0.0.1:8000/vod/index.m3u8").unwrap();
+        let vod_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-TARGETDURATION:1\n\
+#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXTINF:1.0,\n\
+seg_0.m4s\n\
+#EXTINF:1.0,\n\
+seg_1.m4s\n\
+#EXTINF:1.0,\n\
+seg_2.m4s\n\
+#EXTINF:1.0,\n\
+seg_3.m4s\n\
+#EXT-X-ENDLIST\n";
+        let init_url = Url::parse("http://127.0.0.1:8000/vod/init.mp4").unwrap();
+
+        // 1. Ordered (`require_complete = true`): second 404 on segment #2 (`msn = 1`) explicitly reports MissingSegment!
+        let mut ordered = HlsPullEngine::new(
+            HlsPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        )
+        .with_require_complete(true);
+        assert!(matches!(
+            ordered.ingest_playlist(&url, vod_m3u8).unwrap(),
+            HlsAction::FetchInit { .. }
+        ));
+        ordered.note_init_fetched(HlsTrackRole::Primary, &init_url, None, 64);
+        assert!(matches!(
+            ordered.next_action(),
+            HlsAction::FetchSegment { msn: 0, .. }
+        ));
+        ordered.note_segment_fetched(HlsTrackRole::Primary, 0);
+        assert!(matches!(
+            ordered.next_action(),
+            HlsAction::FetchSegment { msn: 1, .. }
+        ));
+        assert!(matches!(
+            ordered
+                .handle_missing_segment(HlsTrackRole::Primary, 1)
+                .unwrap(),
+            HlsAction::WaitThenReload { .. }
+        ));
+        assert!(matches!(
+            ordered.ingest_playlist(&url, vod_m3u8).unwrap(),
+            HlsAction::FetchSegment { msn: 1, .. }
+        ));
+        let err = ordered
+            .handle_missing_segment(HlsTrackRole::Primary, 1)
+            .unwrap_err();
+        assert!(matches!(err, HlsClientError::MissingSegment { msn: 1 }));
+
+        // 2. Live (`require_complete = false`): skips missing segment #2 (`msn = 1`) and delivers segments #3 and #4!
+        let mut live = HlsPullEngine::new(
+            HlsPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let _ = live.ingest_playlist(&url, vod_m3u8).unwrap();
+        live.note_init_fetched(HlsTrackRole::Primary, &init_url, None, 64);
+        assert!(matches!(
+            live.next_action(),
+            HlsAction::FetchSegment { msn: 0, .. }
+        ));
+        live.note_segment_fetched(HlsTrackRole::Primary, 0);
+        assert!(matches!(
+            live.next_action(),
+            HlsAction::FetchSegment { msn: 1, .. }
+        ));
+        assert!(matches!(
+            live.handle_missing_segment(HlsTrackRole::Primary, 1)
+                .unwrap(),
+            HlsAction::WaitThenReload { .. }
+        ));
+        assert!(matches!(
+            live.ingest_playlist(&url, vod_m3u8).unwrap(),
+            HlsAction::FetchSegment { msn: 1, .. }
+        ));
+        let after_skip = live
+            .handle_missing_segment(HlsTrackRole::Primary, 1)
+            .unwrap();
+        assert!(
+            matches!(after_skip, HlsAction::FetchSegment { msn: 2, .. }),
+            "expected segment 2 after skipping missing segment 1, got {after_skip:?}"
+        );
+        live.note_segment_fetched(HlsTrackRole::Primary, 2);
+        assert!(matches!(
+            live.next_action(),
+            HlsAction::FetchSegment { msn: 3, .. }
+        ));
+        live.note_segment_fetched(HlsTrackRole::Primary, 3);
+        assert_eq!(live.next_action(), HlsAction::Finished);
+        assert_eq!(live.segments_skipped(), 1);
+
+        // 3. Missing EXT-X-PART in ENDLIST playlist: Ordered fails with MissingPart; Live skips dependent part and recovers at next INDEPENDENT=YES part!
+        let ll_vod_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:9\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-PART-INF:PART-TARGET=0.5\n\
+#EXT-X-MEDIA-SEQUENCE:0\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXT-X-PART:DURATION=0.5,URI=\"p0_0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"p0_1.m4s\"\n\
+#EXT-X-PART:DURATION=0.5,URI=\"p0_2.m4s\"\n\
+#EXT-X-PART:DURATION=0.5,URI=\"p0_3.m4s\",INDEPENDENT=YES\n\
+#EXTINF:2.0,\n\
+seg_0.m4s\n\
+#EXT-X-ENDLIST\n";
+
+        let mut ll_ordered = HlsPullEngine::new(
+            HlsPullMode::AutoLowLatency,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        )
+        .with_require_complete(true);
+        let _ = ll_ordered.ingest_playlist(&url, ll_vod_m3u8).unwrap();
+        ll_ordered.note_init_fetched(HlsTrackRole::Primary, &init_url, None, 64);
+        assert!(matches!(
+            ll_ordered.next_action(),
+            HlsAction::FetchPart {
+                msn: 0,
+                part: 0,
+                ..
+            }
+        ));
+        ll_ordered.note_part_fetched(HlsTrackRole::Primary, 0, 0);
+        assert!(matches!(
+            ll_ordered.next_action(),
+            HlsAction::FetchPart {
+                msn: 0,
+                part: 1,
+                ..
+            }
+        ));
+        let _ = ll_ordered
+            .handle_missing_part(HlsTrackRole::Primary, 0, 1)
+            .unwrap();
+        let _ = ll_ordered.ingest_playlist(&url, ll_vod_m3u8).unwrap();
+        let part_err = ll_ordered
+            .handle_missing_part(HlsTrackRole::Primary, 0, 1)
+            .unwrap_err();
+        assert!(matches!(
+            part_err,
+            HlsClientError::MissingPart { msn: 0, part: 1 }
+        ));
+
+        let mut ll_live = HlsPullEngine::new(
+            HlsPullMode::AutoLowLatency,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let _ = ll_live.ingest_playlist(&url, ll_vod_m3u8).unwrap();
+        ll_live.note_init_fetched(HlsTrackRole::Primary, &init_url, None, 64);
+        let _ = ll_live.next_action(); // part 0
+        ll_live.note_part_fetched(HlsTrackRole::Primary, 0, 0);
+        let _ = ll_live.next_action(); // part 1
+        let _ = ll_live
+            .handle_missing_part(HlsTrackRole::Primary, 0, 1)
+            .unwrap();
+        let _ = ll_live.ingest_playlist(&url, ll_vod_m3u8).unwrap();
+        // Second 404 on part 1 skips part 1 AND dependent non-independent part 2, recovering at INDEPENDENT=YES part 3!
+        let recovered = ll_live
+            .handle_missing_part(HlsTrackRole::Primary, 0, 1)
+            .unwrap();
+        assert!(
+            matches!(
+                recovered,
+                HlsAction::FetchPart {
+                    msn: 0,
+                    part: 3,
+                    ..
+                }
+            ),
+            "expected recovery at independent part (0, 3), got {recovered:?}"
+        );
+        ll_live.note_part_fetched(HlsTrackRole::Primary, 0, 3);
+        assert_eq!(ll_live.next_action(), HlsAction::Finished);
+        assert_eq!(ll_live.parts_skipped(), 2);
     }
 
     #[test]

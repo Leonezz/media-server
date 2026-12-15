@@ -10,7 +10,7 @@ use std::{
 use client_utils::{
     http::{
         DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
-        HttpMethod, HttpResponseHead,
+        HttpMethod, HttpResponseHead, redact_url_for_debug,
     },
     sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SessionOptions},
     tap::{NoopTap, WireTap},
@@ -23,6 +23,10 @@ use url::Url;
 use crate::{
     engine::HttpFmp4DemuxEngine,
     errors::{HttpFmp4ClientError, HttpFmp4ClientResult},
+    segmented::{
+        DEMUX_CHUNK_STEP_BYTES, SegmentedControlState, drain_delivery_interruptible,
+        offer_frames_bounded, recv_control,
+    },
 };
 
 #[derive(Clone)]
@@ -69,6 +73,7 @@ pub struct HttpFmp4PullReport {
 impl fmt::Debug for HttpFmp4PullReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpFmp4PullReport")
+            .field("final_url", &redact_url_for_debug(&self.final_url))
             .field("status", &self.response_head.status)
             .field("boxes_received", &self.boxes_received)
             .field("frames_emitted", &self.frames_emitted)
@@ -160,6 +165,7 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
         let mut batch = Vec::with_capacity(16);
         let idle_timeout = self.config.read_idle_timeout;
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
+        let mut ctrl_state = SegmentedControlState::default();
 
         'body: loop {
             let read = timeout(idle_timeout, conn.next_body_chunk());
@@ -168,8 +174,11 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
                 tokio::select! {
                     _ = session.cancellation.cancelled() => break 'body,
                     command = recv_control(&mut control_rx) => {
-                        if command == Some(ClientControl::Stop) {
-                            break 'body;
+                        if let Some(cmd) = command {
+                            ctrl_state.record_control(cmd);
+                            if ctrl_state.is_stopped() {
+                                break 'body;
+                            }
                         }
                     }
                     result = delivery.progress() => {
@@ -184,53 +193,41 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
             };
             let Some(chunk) = chunk else {
                 demux.finish_eof()?;
-                let drain = delivery.drain(false);
-                tokio::pin!(drain);
-                loop {
-                    tokio::select! {
-                        _ = session.cancellation.cancelled() => break 'body,
-                        command = recv_control(&mut control_rx) => {
-                            if command == Some(ClientControl::Stop) {
-                                break 'body;
-                            }
-                        }
-                        result = &mut drain => {
-                            result?;
-                            break 'body;
-                        }
-                    }
-                }
+                let _ = drain_delivery_interruptible(
+                    &mut delivery,
+                    session,
+                    &mut control_rx,
+                    &mut ctrl_state,
+                )
+                .await?;
+                break 'body;
             };
 
             if chunk.is_empty() {
                 continue;
             }
-            batch.clear();
-            let had_info = demux.file_info().is_some();
-            demux.push_bytes(&chunk, Instant::now(), &mut shared_tap, &mut batch)?;
-            if !had_info
-                && let Some(info) = demux.file_info()
-                && info.video_codec.is_some()
-            {
-                delivery.set_video_track(true);
-            }
-            for item in batch.drain(..) {
-                while !delivery.can_accept(&item) {
-                    tokio::select! {
-                        _ = session.cancellation.cancelled() => break 'body,
-                        command = recv_control(&mut control_rx) => {
-                            if command == Some(ClientControl::Stop) {
-                                break 'body;
-                            }
-                        }
-                        result = delivery.progress() => {
-                            if result? == DeliveryProgress::ConsumerClosed {
-                                break 'body;
-                            }
-                        }
-                    }
+            for piece in chunk.chunks(DEMUX_CHUNK_STEP_BYTES) {
+                batch.clear();
+                let had_info = demux.file_info().is_some();
+                demux.push_bytes(piece, Instant::now(), &mut shared_tap, &mut batch)?;
+                if !had_info
+                    && let Some(info) = demux.file_info()
+                    && info.video_codec.is_some()
+                {
+                    delivery.set_video_track(true);
                 }
-                delivery.offer(item)?;
+                if !batch.is_empty()
+                    && !offer_frames_bounded(
+                        &mut delivery,
+                        &mut batch,
+                        session,
+                        &mut control_rx,
+                        &mut ctrl_state,
+                    )
+                    .await?
+                {
+                    break 'body;
+                }
             }
         }
 
@@ -245,17 +242,32 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
     }
 }
 
-async fn recv_control(
-    control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
-) -> Option<ClientControl> {
-    match control_rx.as_deref_mut() {
-        Some(rx) => match rx.recv().await {
-            Some(cmd) => Some(cmd),
-            None => {
-                *control_rx = None;
-                std::future::pending().await
-            }
-        },
-        None => std::future::pending().await,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn httpfmp4_pull_report_debug_redacts_signed_url() {
+        let report = HttpFmp4PullReport {
+            final_url: Url::parse(
+                "https://user:s3cr3t@edge.example.com/fmp4/v1/live/s.mp4?sig=top_secret_sig&token=abc#frag",
+            )
+            .unwrap(),
+            response_head: HttpResponseHead {
+                version: "HTTP/1.1".into(),
+                status: 200,
+                reason: "OK".into(),
+                headers: Vec::new(),
+            },
+            file_info: None,
+            boxes_received: 10,
+            frames_emitted: 60,
+            bytes_received: 16_384,
+        };
+        let formatted = format!("{report:?}");
+        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag"] {
+            assert!(!formatted.contains(secret), "leaked {secret}: {formatted}");
+        }
+        assert!(formatted.contains("https://edge.example.com/fmp4/v1/live/s.mp4?[REDACTED]"));
     }
 }

@@ -5,7 +5,8 @@ use std::{
 };
 
 use http_server::sessions::{
-    cmaf_packager::CmafPackagerConfig, httpfmp4::session::HttpFmp4SessionConfig,
+    cmaf_packager::{CmafPackagerConfig, CmafPackagerConfigError},
+    httpfmp4::session::HttpFmp4SessionConfig,
 };
 use moq_server::config::{CertificateSource, MoqServerConfig};
 use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
@@ -103,6 +104,16 @@ impl AppConfig {
     /// Embedded deployments supply their own credential verifier and policy.
     pub fn with_admission(mut self, service: AdmissionService) -> Self {
         self.access = Some(Access::Service(service));
+        self
+    }
+
+    pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
+        self.cmaf_packager = config;
+        self
+    }
+
+    pub fn with_httpfmp4_config(mut self, config: HttpFmp4SessionConfig) -> Self {
+        self.httpfmp4_config = config;
         self
     }
 
@@ -300,13 +311,12 @@ impl TryFrom<RawAppConfig> for AppConfig {
 impl RawAppConfig {
     fn httpfmp4(&self) -> AppResult<HttpFmp4SessionConfig> {
         let max_frag_ms: u64 = self.get("http_server.fmp4_max_fragment_duration_ms", 200)?;
-        if !(1..=60_000).contains(&max_frag_ms) {
-            return Err(self.error(
-                "http_server.fmp4_max_fragment_duration_ms",
-                "expected duration between 1ms and 60000ms",
-            ));
-        }
-        let max_fragment_duration_ns = max_frag_ms * 1_000_000;
+        let max_fragment_duration_ns = max_frag_ms.saturating_mul(1_000_000);
+        HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
+            max_fragment_duration_ns,
+            flush_on_video_frame: true,
+        })
+        .map_err(|err| self.error("http_server.fmp4_max_fragment_duration_ms", err.reason()))?;
         let mode = match self.value("http_server.fmp4_fragment_mode") {
             None | Some("low-latency") => FragmentMode::LowLatency {
                 max_fragment_duration_ns,
@@ -320,73 +330,61 @@ impl RawAppConfig {
                 ));
             }
         };
-        Ok(HttpFmp4SessionConfig {
-            fragment_mode: mode,
-        })
+        HttpFmp4SessionConfig::try_new(mode)
+            .map_err(|err| self.error("http_server.fmp4_max_fragment_duration_ms", err.reason()))
     }
 
     fn cmaf_packager(&self) -> AppResult<CmafPackagerConfig> {
         let defaults = CmafPackagerConfig::default();
-        let window_segments: usize =
-            self.get("http_server.cmaf_window_segments", defaults.window_segments)?;
-        if !(2..=128).contains(&window_segments) {
-            return Err(self.error(
-                "http_server.cmaf_window_segments",
-                "expected between 2 and 128 segments in CMAF sliding window",
-            ));
-        }
+        let window_segments: usize = self.get(
+            "http_server.cmaf_window_segments",
+            defaults.window_segments(),
+        )?;
         let target_ms: u64 = self.get("http_server.cmaf_target_segment_duration_ms", 2000)?;
-        if !(500..=60_000).contains(&target_ms) {
-            return Err(self.error(
-                "http_server.cmaf_target_segment_duration_ms",
-                "expected target segment duration between 500ms and 60000ms",
-            ));
-        }
         let part_ms: u64 = self.get("http_server.cmaf_part_target_duration_ms", 250)?;
-        if !(50..target_ms).contains(&part_ms) {
-            return Err(self.error(
-                "http_server.cmaf_part_target_duration_ms",
-                "expected part target duration >= 50ms and strictly less than target segment duration",
-            ));
-        }
-        let min_idle_ms = target_ms * 2;
-        let default_idle_ms = min_idle_ms.max(defaults.idle_timeout.as_millis() as u64);
+        let min_idle_ms = target_ms.saturating_mul(2);
+        let default_idle_ms = min_idle_ms.max(defaults.idle_timeout().as_millis() as u64);
         let idle_timeout_ms: u64 = self.get("http_server.cmaf_idle_timeout_ms", default_idle_ms)?;
-        if !(min_idle_ms..=86_400_000).contains(&idle_timeout_ms) {
-            return Err(self.error(
-                "http_server.cmaf_idle_timeout_ms",
-                "expected CMAF idle timeout between 2 * target segment duration and 86400000ms",
-            ));
-        }
         let eos_grace_ms: u64 = self.get(
             "http_server.cmaf_eos_grace_ms",
-            defaults.eos_grace.as_millis() as u64,
+            defaults.eos_grace().as_millis() as u64,
         )?;
-        if eos_grace_ms > 3_600_000 {
-            return Err(self.error(
-                "http_server.cmaf_eos_grace_ms",
-                "expected CMAF EOS grace <= 3600000ms",
-            ));
-        }
-        let target_ns = target_ms * 1_000_000;
-        let part_ns = part_ms * 1_000_000;
-        let block_timeout = Duration::from_millis((target_ms * 3).max(6_000));
-        let cfg = CmafPackagerConfig {
-            window_segments,
-            idle_timeout: Duration::from_millis(idle_timeout_ms),
-            eos_grace: Duration::from_millis(eos_grace_ms),
-            block_timeout,
-            segmenter: CmafSegmenterConfig {
+        let target_ns = target_ms.saturating_mul(1_000_000);
+        let part_ns = part_ms.saturating_mul(1_000_000);
+        let block_timeout = Duration::from_millis((target_ms.saturating_mul(3)).max(6_000));
+        CmafPackagerConfig::builder()
+            .window_segments(window_segments)
+            .idle_timeout(Duration::from_millis(idle_timeout_ms))
+            .eos_grace(Duration::from_millis(eos_grace_ms))
+            .block_timeout(block_timeout)
+            .segmenter(CmafSegmenterConfig {
                 min_segment_duration_ns: (target_ns / 4).max(200_000_000),
                 target_segment_duration_ns: target_ns,
                 part_target_duration_ns: part_ns,
-                ..defaults.segmenter
-            },
-            ..defaults
-        };
-        cfg.validate()
-            .map_err(|reason| self.error("http_server", reason))?;
-        Ok(cfg)
+                ..defaults.segmenter()
+            })
+            .build()
+            .map_err(|err| {
+                let field = match err {
+                    CmafPackagerConfigError::InvalidWindowSegments => {
+                        "http_server.cmaf_window_segments"
+                    }
+                    CmafPackagerConfigError::InvalidTargetSegmentDuration => {
+                        "http_server.cmaf_target_segment_duration_ms"
+                    }
+                    CmafPackagerConfigError::InvalidPartTargetDuration => {
+                        "http_server.cmaf_part_target_duration_ms"
+                    }
+                    CmafPackagerConfigError::InvalidIdleTimeout => {
+                        "http_server.cmaf_idle_timeout_ms"
+                    }
+                    CmafPackagerConfigError::InvalidEosGrace => "http_server.cmaf_eos_grace_ms",
+                    CmafPackagerConfigError::InvalidMaxPackagers
+                    | CmafPackagerConfigError::InvalidInitTimeout
+                    | CmafPackagerConfigError::InvalidBlockTimeout => "http_server",
+                };
+                self.error(field, err.reason())
+            })
     }
 
     fn webrtc(&self, address: IpAddr) -> AppResult<WebRtcServerConfig> {

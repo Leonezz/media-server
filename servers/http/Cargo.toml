@@ -50,6 +50,7 @@ server-utils = { workspace = true,features=["tcp-server"] }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
 codec-vp8 = { workspace = true }

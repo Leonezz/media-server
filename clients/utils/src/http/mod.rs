@@ -31,7 +31,7 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
-pub use message::{HttpEndpoint, HttpMethod, HttpRequest, HttpResponseHead};
+pub use message::{HttpEndpoint, HttpMethod, HttpRequest, HttpResponseHead, redact_url_for_debug};
 pub use policy::CredentialScope;
 use policy::{Next, RequestPolicy};
 
@@ -91,6 +91,22 @@ pub trait HttpStreamingUpload: Send + 'static {
     ) -> impl Future<Output = ClientUtilsResult<Option<HttpResponseHead>>> + Send {
         let _ = wait_timeout;
         async { Ok(None) }
+    }
+
+    /// Non-blocking poll for an unsolicited final server response arriving before [`Self::finish`].
+    fn poll_early_response(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<ClientUtilsResult<HttpResponseHead>> {
+        let _ = cx;
+        std::task::Poll::Pending
+    }
+
+    /// Async wait for an unsolicited final server response arriving before [`Self::finish`].
+    fn wait_early_response(
+        &mut self,
+    ) -> impl Future<Output = ClientUtilsResult<HttpResponseHead>> + Send {
+        std::future::poll_fn(|cx| self.poll_early_response(cx))
     }
 
     /// Stream one non-empty payload chunk. Returns `Ok(Some(head))` if the server already

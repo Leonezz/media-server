@@ -39,6 +39,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         ice_restart_rebind: args.ice_restart_rebind,
         moq_underlay: args.moq_underlay,
         moq_fetch: args.moq_fetch,
+        ordered: args.output.is_some(),
     };
 
     let source = spawn_protocol_pull_source(pull_cfg, tap, cancel.clone())?;

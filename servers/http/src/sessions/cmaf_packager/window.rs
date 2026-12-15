@@ -27,6 +27,7 @@ pub struct DashWindowSnapshot {
     pub start_number: u64,
     pub timeline: Vec<SegmentTimelineEntry>,
     pub has_active_cte_segment: bool,
+    pub all_segments_independent: bool,
     pub ended: bool,
     pub target_seg_ms: u64,
     pub part_target_ms: u64,
@@ -66,8 +67,9 @@ const fn ns_to_ms_round(ns: u64) -> u64 {
 
 impl CmafWindow {
     pub fn new(window_segments: usize) -> Self {
+        debug_assert!((2..=128).contains(&window_segments));
         Self {
-            window_segments: window_segments.clamp(2, 128),
+            window_segments,
             part_window_segments: 3,
             styp_bytes: encode_styp_box().unwrap_or_default(),
             availability_start_unix_ms: now_unix_ms(),
@@ -148,6 +150,13 @@ impl CmafWindow {
 
     pub fn mark_closed(&mut self) {
         self.cursor.closed = true;
+    }
+
+    /// Returns `true` only when every retained segment (and the first part of any in-progress
+    /// active segment) begins with an independent random-access point (SAP type 1).
+    pub fn all_segments_independent(&self) -> bool {
+        self.segments.iter().all(|s| s.independent)
+            && self.current_parts.first().is_none_or(|p| p.independent)
     }
 
     #[inline]
@@ -258,6 +267,7 @@ impl CmafWindow {
             start_number,
             timeline,
             has_active_cte_segment,
+            all_segments_independent: self.all_segments_independent(),
             ended: self.cursor.ended,
             target_seg_ms,
             part_target_ms,
@@ -270,6 +280,7 @@ impl CmafWindow {
         &self,
         configured_part_target_ns: u64,
         configured_target_seg_ns: u64,
+        asset_prefix: &str,
         query_suffix: &str,
     ) -> MediaPlaylist {
         let media_sequence = self
@@ -301,7 +312,7 @@ impl CmafWindow {
         let part_hold_back = part_target * 3.0;
 
         let init_map = InitMap {
-            uri: format!("init.mp4{query_suffix}"),
+            uri: format!("{asset_prefix}init.mp4{query_suffix}"),
             byte_range: None,
         };
 
@@ -314,7 +325,10 @@ impl CmafWindow {
                 seg.parts
                     .iter()
                     .map(|p| PartialSegment {
-                        uri: format!("part_{}_{}.m4s{query_suffix}", seg.msn, p.part_index),
+                        uri: format!(
+                            "{asset_prefix}part_{}_{}.m4s{query_suffix}",
+                            seg.msn, p.part_index
+                        ),
                         duration: (p.duration_ns as f64) / 1_000_000_000.0,
                         independent: p.independent,
                         byte_range: None,
@@ -329,7 +343,7 @@ impl CmafWindow {
                 sequence: seg.msn,
                 duration: (seg.duration_ns as f64) / 1_000_000_000.0,
                 title: None,
-                uri: format!("seg_{}.m4s{query_suffix}", seg.msn),
+                uri: format!("{asset_prefix}seg_{}.m4s{query_suffix}", seg.msn),
                 byte_range: None,
                 discontinuity: false,
                 program_date_time: None,
@@ -347,7 +361,7 @@ impl CmafWindow {
             .iter()
             .map(|p| PartialSegment {
                 uri: format!(
-                    "part_{}_{}.m4s{query_suffix}",
+                    "{asset_prefix}part_{}_{}.m4s{query_suffix}",
                     self.cursor.current_msn, p.part_index
                 ),
                 duration: (p.duration_ns as f64) / 1_000_000_000.0,
@@ -362,7 +376,7 @@ impl CmafWindow {
             vec![PreloadHint {
                 hint_type: PreloadHintType::Part,
                 uri: format!(
-                    "part_{}_{}.m4s{query_suffix}",
+                    "{asset_prefix}part_{}_{}.m4s{query_suffix}",
                     self.cursor.current_msn, next_part_idx
                 ),
                 byte_range_start: None,
@@ -395,7 +409,7 @@ impl CmafWindow {
             media_sequence,
             discontinuity_sequence: None,
             playlist_type: None,
-            independent_segments: true,
+            independent_segments: self.all_segments_independent(),
             server_control,
             part_inf,
             skip: None,

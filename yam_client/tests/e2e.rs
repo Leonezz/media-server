@@ -1925,14 +1925,15 @@ async fn e2e_dash_pull_and_cross_protocol() {
         matrix_rep.cases
     );
 
-    // 3. Verify failed pull into `.mp4` / `.m4s` does NOT leave a corrupt 0-byte file on disk.
+    // 3. Verify failed pull into `.mp4` / `.m4s` does NOT leave a corrupt 0-byte file on disk
+    //    AND NEVER deletes a user's pre-existing `.mp4` / `.m4s` file!
     let dir = tempfile::tempdir().unwrap();
     let bad_mp4 = dir.path().join("should_not_exist.mp4");
     let bad_url = format!("{}/fmp4/v1/live/nonexistent_stream.mp4", srv.http_base());
     let err = commands::pull::execute(
         GlobalOpts::default(),
         PullArgs {
-            source: bad_url,
+            source: bad_url.clone(),
             protocol: None,
             output: Some(bad_mp4.clone()),
             out_format: None,
@@ -1962,6 +1963,42 @@ async fn e2e_dash_pull_and_cross_protocol() {
         !bad_mp4.exists(),
         "failed pull must not leave a 0-byte .mp4 file on disk"
     );
+
+    let existing_payload = b"existing recording bytes";
+    for fname in ["existing_keep.mp4", "existing_keep.m4s"] {
+        let existing_path = dir.path().join(fname);
+        std::fs::write(&existing_path, existing_payload).unwrap();
+        let err = commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: bad_url.clone(),
+                protocol: None,
+                output: Some(existing_path.clone()),
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: false,
+                duration: Some(Duration::from_millis(500)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions::default(),
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&existing_path).unwrap(), existing_payload);
+    }
 
     srv.shutdown().await;
 }

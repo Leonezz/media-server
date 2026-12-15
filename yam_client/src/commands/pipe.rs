@@ -60,6 +60,10 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             ice_restart_rebind: false,
             moq_underlay: args.moq_underlay,
             moq_fetch: None,
+            ordered: args
+                .outputs
+                .iter()
+                .any(|o| o != "stats" && o != "discard" && !is_url(o)),
         };
         spawn_protocol_pull_source(cfg, tap.clone(), cancel.clone())?
     } else {

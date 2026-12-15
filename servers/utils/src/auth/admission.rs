@@ -247,8 +247,12 @@ impl AuthorizedRequest<ResourceIntent> {
 
 impl AuthorizedRequest<PlayIntent> {
     /// Re-evaluate admission policy when an authorized master/manifest request fans out to a
-    /// fixed simulcast layer (preserving the verified subject and grant expiry).
-    pub fn authorize_sub_play(&self, layer: LayerSelection) -> Result<Grant, AuthError> {
+    /// fixed simulcast layer (preserving the verified subject, request metadata, and earliest
+    /// grant expiry).
+    pub fn authorize_sub_play(
+        &self,
+        layer: LayerSelection,
+    ) -> Result<AuthorizedRequest<PlayIntent>, AuthError> {
         if !matches!(self.meta.protocol, AuthProtocol::Hls | AuthProtocol::Dash) {
             return Err(AuthError::forbidden(
                 "sub-play layer expansion requires HLS or DASH",
@@ -264,7 +268,7 @@ impl AuthorizedRequest<PlayIntent> {
             stream: self.payload.stream.clone(),
             options,
         };
-        AdmissionService::evaluate(
+        let grant = AdmissionService::evaluate(
             self.policy.as_ref(),
             &self.meta,
             payload.action(),
@@ -272,7 +276,13 @@ impl AuthorizedRequest<PlayIntent> {
                 subject: self.grant.subject.clone(),
                 expires_at: self.grant.expires_at,
             },
-        )
+        )?;
+        Ok(AuthorizedRequest {
+            meta: self.meta.clone(),
+            payload,
+            grant,
+            policy: self.policy.clone(),
+        })
     }
 }
 

@@ -82,14 +82,20 @@ async fn limit_request(
             | "/fmp4/v1/{app}/{stream}"
             | "/dash/v1/{app}/{stream}/{file}"
             | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/dash/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
             | "/rest/v1/events/stream"
     );
     let packaged_playlist_or_seg = matches!(
         route,
         "/hls/v1/{app}/{stream}/{file}"
             | "/hls/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/hls/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/hls/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
             | "/dash/v1/{app}/{stream}/{file}"
             | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/dash/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
     );
     let ingest = route == "/cmaf/v1/{app}/{stream}";
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
@@ -113,8 +119,12 @@ async fn limit_request(
             | "/fmp4/v1/{app}/{stream}"
             | "/hls/v1/{app}/{stream}/{file}"
             | "/hls/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/hls/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/hls/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
             | "/dash/v1/{app}/{stream}/{file}"
             | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/dash/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
             | "/rest/v1/events/stream",
         ) => capacity.streams,
         _ => capacity.queries,
@@ -319,11 +329,27 @@ impl HttpServer {
                 get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
             )
             .route(
+                "/hls/v1/{app}/{stream}/instances/{instance}/{file}",
+                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/hls/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}",
+                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
                 "/dash/v1/{app}/{stream}/{file}",
                 get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
             )
             .route(
                 "/dash/v1/{app}/{stream}/layers/{layer}/{file}",
+                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/dash/v1/{app}/{stream}/instances/{instance}/{file}",
+                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}",
                 get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
             );
         let router = if context.signaling.is_some() {
@@ -737,15 +763,17 @@ mod tests {
         let handle = center.handle();
         let center_task = tokio::spawn(async move { center.run().await.unwrap() });
 
-        let packager = CmafPackagerManager::new(CmafPackagerConfig {
-            segmenter: CmafSegmenterConfig {
-                min_segment_duration_ns: 300_000_000,
-                target_segment_duration_ns: 1_000_000_000,
-                part_target_duration_ns: 150_000_000,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
+        let packager = CmafPackagerManager::new(
+            CmafPackagerConfig::builder()
+                .segmenter(CmafSegmenterConfig {
+                    min_segment_duration_ns: 300_000_000,
+                    target_segment_duration_ns: 1_000_000_000,
+                    part_target_duration_ns: 150_000_000,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap(),
+        );
         let ctx = HttpServerContext {
             protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
             moq_cert_hashes_getter: None,
@@ -839,20 +867,30 @@ mod tests {
             .unwrap();
         assert_eq!(mpd_resp.status(), StatusCode::OK);
         assert_eq!(limits.streams.available_permits(), 1);
+        let mpd_bytes = axum::body::to_bytes(mpd_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let mpd =
+            dash_formats::parser::parse_mpd(std::str::from_utf8(&mpd_bytes).unwrap()).unwrap();
+        let base_url = mpd.periods[0].adaptation_sets[0].representations[0]
+            .base_url
+            .clone()
+            .expect("expected instance BaseURL in manifest.mpd");
+        assert!(base_url.starts_with("instances/") && base_url.ends_with('/'));
 
         // Next keyframe after `manifest.mpd` finalizes `seg_0` (`Complete`) and opens `seg_1` (`Chunked`).
         send_pair(&pub_handle, 500_000_000, true).await;
         send_pair(&pub_handle, 700_000_000, false).await;
         send_pair(&pub_handle, 850_000_000, false).await;
 
+        let seg0_uri = format!("/dash/v1/live/lease_dash/{base_url}seg_0.m4s");
+        let init_uri = format!("/dash/v1/live/lease_dash/{base_url}init.mp4");
+        let seg1_uri = format!("/dash/v1/live/lease_dash/{base_url}seg_1.m4s");
+
         for _ in 0..50 {
             let check = router
                 .clone()
-                .oneshot(
-                    Request::get("/dash/v1/live/lease_dash/seg_0.m4s")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .oneshot(Request::get(&seg0_uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             if check.status() == StatusCode::OK && limits.streams.available_permits() == 1 {
@@ -864,11 +902,7 @@ mod tests {
 
         let init_resp = router
             .clone()
-            .oneshot(
-                Request::get("/dash/v1/live/lease_dash/init.mp4")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::get(&init_uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(init_resp.status(), StatusCode::OK);
@@ -876,11 +910,7 @@ mod tests {
 
         let complete_seg_resp = router
             .clone()
-            .oneshot(
-                Request::get("/dash/v1/live/lease_dash/seg_0.m4s")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::get(&seg0_uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(complete_seg_resp.status(), StatusCode::OK);
@@ -889,16 +919,12 @@ mod tests {
             1,
             "completed DASH segment must not hold stream slot"
         );
-        drop((mpd_resp, init_resp, complete_seg_resp));
+        drop((init_resp, complete_seg_resp));
 
         // Active chunked CTE segment (`seg_1.m4s`) holds the single stream slot until dropped.
         let cte_resp = router
             .clone()
-            .oneshot(
-                Request::get("/dash/v1/live/lease_dash/seg_1.m4s")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::get(&seg1_uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(cte_resp.status(), StatusCode::OK);

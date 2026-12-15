@@ -22,6 +22,10 @@ pub enum HlsClientError {
     InvalidPlaylist(&'static str),
     #[error("master playlist contains no selectable variants")]
     NoVariants,
+    #[error("missing HLS media segment (MSN {msn})")]
+    MissingSegment { msn: u64 },
+    #[error("missing HLS partial segment (MSN {msn}, part {part})")]
+    MissingPart { msn: u64, part: u32 },
 }
 
 pub type HlsClientResult<T> = Result<T, HlsClientError>;

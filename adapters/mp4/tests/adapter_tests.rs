@@ -2962,3 +2962,566 @@ fn fmp4_stream_demux_traced_rollback_boundary_max_samples_reinit_and_empty_moof(
     strict_demux.push_bytes(&moov_box, &mut strict_out).unwrap();
     assert!(strict_demux.push_bytes(&moov_box, &mut strict_out).is_err());
 }
+
+#[test]
+fn fmp4_track_plan_late_audio_late_video_and_pre_init_config_update() {
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let acfg = base[1].clone();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+
+    let mk_video_idr = |ts_ns: u64| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AVC,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+        ),
+        payload: VideoFrameUnit::H264 {
+            nal_units: vec![idr.clone()],
+        },
+    };
+    let mk_opus_audio = |ts_ns: u64| MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::OPUS,
+            FrameType::KeyFrame,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            ts_ns,
+        ),
+        payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+    };
+
+    // 1. Late audio samples in Fmp4Muxer: VideoConfig + AudioConfig -> 2 video IDRs (flushes init + frag 1)
+    //    -> 4 Opus audio frames -> finish() -> demux verifies BOTH tracks and 2 video + 4 audio frames!
+    let mut out_late_audio = Vec::new();
+    let mut mux_late_audio = Fmp4Muxer::new(&mut out_late_audio, Fmp4MuxConfig::default());
+    mux_late_audio.write_frame(&vcfg).unwrap();
+    mux_late_audio.write_frame(&acfg).unwrap();
+    mux_late_audio.write_frame(&mk_video_idr(0)).unwrap();
+    mux_late_audio
+        .write_frame(&mk_video_idr(33_333_333))
+        .unwrap(); // triggers flush_fragment #1 before any audio sample arrives!
+    for i in 0..4u64 {
+        mux_late_audio
+            .write_frame(&mk_opus_audio(60_000_000 + i * 20_000_000))
+            .unwrap();
+    }
+    let stats_late_audio = mux_late_audio.finish().unwrap();
+    assert_eq!(stats_late_audio.video_frames, 2);
+    assert_eq!(stats_late_audio.audio_frames, 4);
+
+    let mut demux1 = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut decoded1 = Vec::new();
+    demux1.push_bytes(&out_late_audio, &mut decoded1).unwrap();
+    demux1.finish_eof().unwrap();
+    let info1 = demux1.file_info().unwrap();
+    assert_eq!(info1.video_codec, Some(VideoCodecCommon::AVC));
+    assert_eq!(info1.audio_codec, Some(AudioCodecCommon::OPUS));
+    assert_eq!(
+        decoded1
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        decoded1
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+            .count(),
+        4
+    );
+
+    // 2. Late video samples in Fmp4Muxer: VideoConfig + AudioConfig -> audio frames exceeding fragment
+    //    threshold -> video IDR -> finish() -> demux verifies BOTH tracks and all frames!
+    let mut out_late_video = Vec::new();
+    let mut mux_late_video = Fmp4Muxer::new(
+        &mut out_late_video,
+        Fmp4MuxConfig {
+            fragment_duration_ns: Some(40_000_000),
+            max_fragment_duration_ns: 60_000_000,
+            max_fragment_bytes: 12,
+        },
+    );
+    mux_late_video.write_frame(&vcfg).unwrap();
+    mux_late_video.write_frame(&acfg).unwrap();
+    for i in 0..5u64 {
+        mux_late_video
+            .write_frame(&mk_opus_audio(i * 20_000_000))
+            .unwrap();
+    }
+    mux_late_video
+        .write_frame(&mk_video_idr(100_000_000))
+        .unwrap();
+    let stats_late_video = mux_late_video.finish().unwrap();
+    assert_eq!(stats_late_video.video_frames, 1);
+    assert_eq!(stats_late_video.audio_frames, 5);
+
+    let mut demux2 = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut decoded2 = Vec::new();
+    demux2.push_bytes(&out_late_video, &mut decoded2).unwrap();
+    demux2.finish_eof().unwrap();
+    let info2 = demux2.file_info().unwrap();
+    assert_eq!(info2.video_codec, Some(VideoCodecCommon::AVC));
+    assert_eq!(info2.audio_codec, Some(AudioCodecCommon::OPUS));
+    assert_eq!(
+        decoded2
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        decoded2
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+            .count(),
+        5
+    );
+
+    // 3. Uninitialized track arriving AFTER init_written in Fmp4Muxer must return an explicit Err.
+    let mut out_uninit = Vec::new();
+    let mut mux_uninit = Fmp4Muxer::new(&mut out_uninit, Fmp4MuxConfig::default());
+    mux_uninit.write_frame(&vcfg).unwrap();
+    mux_uninit.write_frame(&mk_video_idr(0)).unwrap();
+    mux_uninit.write_frame(&mk_video_idr(33_333_333)).unwrap(); // writes video-only init
+    assert!(mux_uninit.write_frame(&acfg).is_err());
+    assert!(mux_uninit.write_frame(&mk_opus_audio(40_000_000)).is_err());
+
+    // 4. Pre-init VideoConfig update before init / samples are committed succeeds across Fmp4Muxer,
+    //    Fmp4StreamMuxEngine, and CmafSegmenter!
+    let sps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+    let pps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+    let sps = Sps::try_from(&sps_nal).unwrap();
+    let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap();
+    let mut sps_updated = sps.clone();
+    sps_updated.level_idc = sps.level_idc + 1;
+    let updated_avcc = AvcDecoderConfigurationRecord::try_from((&sps_updated, &pps)).unwrap();
+    let vcfg_updated = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(updated_avcc)),
+        layer_id: None,
+    };
+
+    let mut pre_fmp4_out = Vec::new();
+    let mut pre_fmp4 = Fmp4Muxer::new(&mut pre_fmp4_out, Fmp4MuxConfig::default());
+    pre_fmp4.write_frame(&vcfg).unwrap();
+    pre_fmp4.write_frame(&vcfg_updated).unwrap();
+    pre_fmp4.write_frame(&mk_video_idr(0)).unwrap();
+    assert_eq!(pre_fmp4.finish().unwrap().video_frames, 1);
+
+    let mut pre_live = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(pre_live.push_frame_traced(&vcfg).unwrap().accepted);
+    assert!(pre_live.push_frame_traced(&vcfg_updated).unwrap().accepted);
+    assert!(pre_live.push_frame(&mk_video_idr(0)).unwrap().is_some());
+
+    let mut pre_cmaf = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    pre_cmaf.push_frame(&vcfg).unwrap();
+    pre_cmaf.push_frame(&vcfg_updated).unwrap();
+    pre_cmaf.push_frame(&mk_video_idr(0)).unwrap();
+    let cmaf_tail = pre_cmaf.finish().unwrap();
+    assert!(cmaf_tail.iter().any(|e| matches!(e, CmafEvent::Segment(_))));
+
+    // 5. Fmp4StreamMuxEngine and CmafSegmenter: when both configs are present, BOTH tracks are included
+    //    in moov/mvex even when fragment #1 / part #0 only has samples for one track!
+    let mut live_dual = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut live_dual_bytes = Vec::new();
+    live_dual.push_frame(&vcfg).unwrap();
+    live_dual.push_frame(&acfg).unwrap();
+    if let Some(b) = live_dual.push_frame(&mk_video_idr(0)).unwrap() {
+        live_dual_bytes.extend_from_slice(&b);
+    }
+    for i in 0..4u64 {
+        if let Some(b) = live_dual
+            .push_frame(&mk_opus_audio(40_000_000 + i * 20_000_000))
+            .unwrap()
+        {
+            live_dual_bytes.extend_from_slice(&b);
+        }
+    }
+    if let Some(b) = live_dual.finish_eof().unwrap() {
+        live_dual_bytes.extend_from_slice(&b);
+    }
+    let mut demux_dual = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut decoded_dual = Vec::new();
+    demux_dual
+        .push_bytes(&live_dual_bytes, &mut decoded_dual)
+        .unwrap();
+    demux_dual.finish_eof().unwrap();
+    assert_eq!(
+        decoded_dual
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        decoded_dual
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Audio { .. }))
+            .count(),
+        4
+    );
+
+    // Pre-init conflicting config AFTER a sample was already buffered under the old config must error.
+    let mut conflict_pre_init = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: true,
+        ..Default::default()
+    })
+    .unwrap();
+    conflict_pre_init.push_frame(&vcfg).unwrap();
+    conflict_pre_init.push_frame(&mk_video_idr(0)).unwrap(); // buffered while waiting for AudioConfig
+    assert!(!conflict_pre_init.init_emitted());
+    assert!(conflict_pre_init.push_frame(&vcfg_updated).is_err());
+}
+
+#[test]
+fn cmaf_silent_video_audio_fallback_cut_pause_resume_and_eos_duration() {
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let acfg = base[1].clone();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let non_idr = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    let mk_video = |ts_ns: u64, is_key: bool| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AVC,
+            if is_key {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            },
+            MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+        ),
+        payload: VideoFrameUnit::H264 {
+            nal_units: vec![if is_key { idr.clone() } else { non_idr.clone() }],
+        },
+    };
+    let mk_opus_audio = |ts_ns: u64| MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::OPUS,
+            FrameType::KeyFrame,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            ts_ns,
+        ),
+        payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+    };
+
+    // 1. 1 video IDR at 0 ms + audio every 20 ms up to 1000 ms (0..=50 -> 0..1000 ms DTS, 1020 ms end)
+    //    with max_segment_duration_ns = 500 ms -> emits complete segment(s) before EOS including forced
+    //    non-independent fallback segment (independent == false), and finish() total duration ~1000..1020 ms!
+    let mut seg1 = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: true,
+        min_segment_duration_ns: 250_000_000,
+        target_segment_duration_ns: 500_000_000,
+        part_target_duration_ns: 200_000_000,
+        max_segment_duration_ns: 500_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut pre_eos_events = Vec::new();
+    pre_eos_events.extend(seg1.push_frame(&vcfg).unwrap());
+    pre_eos_events.extend(seg1.push_frame(&acfg).unwrap());
+    pre_eos_events.extend(seg1.push_frame(&mk_video(0, true)).unwrap());
+    for i in 0..50u64 {
+        pre_eos_events.extend(seg1.push_frame(&mk_opus_audio(i * 20_000_000)).unwrap());
+    }
+    let pre_eos_segments: Vec<_> = pre_eos_events
+        .iter()
+        .filter_map(|e| match e {
+            CmafEvent::Segment(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !pre_eos_segments.is_empty(),
+        "must emit at least one segment around 500 ms before EOS when video goes silent"
+    );
+
+    let mut all_events1 = pre_eos_events;
+    all_events1.extend(seg1.finish().unwrap());
+    let segments1: Vec<_> = all_events1
+        .iter()
+        .filter_map(|e| match e {
+            CmafEvent::Segment(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(segments1.len() >= 2);
+    assert!(segments1[0].independent);
+    assert!(
+        segments1[1..].iter().any(|s| !s.independent),
+        "silent-video fallback segment without IDR must have independent == false"
+    );
+    let total_dur1: u64 = segments1.iter().map(|s| s.duration_ns).sum();
+    assert!(
+        (980_000_000..=1_040_000_000).contains(&total_dur1),
+        "expected ~1000 ms total duration, got {total_dur1} ns"
+    );
+
+    // 2. Video pause then resume: IDR at 0 ms -> audio only for 600 ms -> video IDR resumes at 600..1200 ms.
+    let mut seg2 = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: true,
+        min_segment_duration_ns: 300_000_000,
+        target_segment_duration_ns: 500_000_000,
+        part_target_duration_ns: 200_000_000,
+        max_segment_duration_ns: 500_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut events2 = Vec::new();
+    events2.extend(seg2.push_frame(&vcfg).unwrap());
+    events2.extend(seg2.push_frame(&acfg).unwrap());
+    events2.extend(seg2.push_frame(&mk_video(0, true)).unwrap());
+    for i in 0..30u64 {
+        // 0..580 ms audio while video is paused
+        events2.extend(seg2.push_frame(&mk_opus_audio(i * 20_000_000)).unwrap());
+    }
+    // Resume video at 600 ms..1200 ms (IDRs at 600 ms and 900 ms) + interleaved audio 600..1180 ms
+    for step in 0..30u64 {
+        let a_ts = 600_000_000 + step * 20_000_000;
+        events2.extend(seg2.push_frame(&mk_opus_audio(a_ts)).unwrap());
+        if step % 3 == 0 {
+            let v_ts = 600_000_000 + (step / 3) * 60_000_000;
+            let is_idr = v_ts == 600_000_000 || v_ts == 900_000_000;
+            events2.extend(seg2.push_frame(&mk_video(v_ts, is_idr)).unwrap());
+        }
+    }
+    events2.extend(seg2.finish().unwrap());
+
+    let parts2: Vec<_> = events2
+        .iter()
+        .filter_map(|e| match e {
+            CmafEvent::Part(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    let segments2: Vec<_> = events2
+        .iter()
+        .filter_map(|e| match e {
+            CmafEvent::Segment(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    // Every emitted part and segment must have real duration (no 1 ms clamping glitches!)
+    for p in &parts2 {
+        assert!(
+            p.duration_ns >= 20_000_000,
+            "part duration glitch detected: msn={} part={} duration_ns={}",
+            p.msn,
+            p.part_index,
+            p.duration_ns
+        );
+    }
+    assert!(
+        segments2
+            .windows(2)
+            .all(|w| w[1].start_ns == w[0].start_ns + w[0].duration_ns)
+    );
+    // Resumed segments starting at >= 600 ms must recover video keyframe independence!
+    assert!(
+        segments2
+            .iter()
+            .filter(|s| s.start_ns >= 600_000_000)
+            .all(|s| s.independent),
+        "resumed video segments must be IDR-aligned independent=true: {segments2:?}"
+    );
+    let total_dur2: u64 = segments2.iter().map(|s| s.duration_ns).sum();
+    assert!(
+        (1_180_000_000..=1_260_000_000).contains(&total_dur2),
+        "expected ~1200 ms total duration, got {total_dur2} ns"
+    );
+
+    // 3. Direct EOS after 1 IDR at 0 ms + 400 ms audio (20 frames * 20 ms) -> finish() duration ~400 ms!
+    let mut seg3 = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: true,
+        max_segment_duration_ns: 500_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut events3 = Vec::new();
+    events3.extend(seg3.push_frame(&vcfg).unwrap());
+    events3.extend(seg3.push_frame(&acfg).unwrap());
+    events3.extend(seg3.push_frame(&mk_video(0, true)).unwrap());
+    for i in 0..20u64 {
+        events3.extend(seg3.push_frame(&mk_opus_audio(i * 20_000_000)).unwrap());
+    }
+    events3.extend(seg3.finish().unwrap());
+    let segments3: Vec<_> = events3
+        .iter()
+        .filter_map(|e| match e {
+            CmafEvent::Segment(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(segments3.len(), 1);
+    assert_eq!(segments3[0].duration_ns, 400_000_000);
+}
+
+#[test]
+fn fmp4_stream_mux_engine_flush_deadlines_for_low_latency_and_every_keyframe() {
+    use std::time::{Duration, Instant};
+
+    use mp4_adapter::live::FragmentMode;
+
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let acfg = base[1].clone();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let non_idr = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    let mk_video = |ts_ns: u64, is_key: bool| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AVC,
+            if is_key {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            },
+            MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+        ),
+        payload: VideoFrameUnit::H264 {
+            nal_units: vec![if is_key { idr.clone() } else { non_idr.clone() }],
+        },
+    };
+    let mk_opus_audio = |ts_ns: u64| MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::OPUS,
+            FrameType::KeyFrame,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            ts_ns,
+        ),
+        payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+    };
+
+    // 1. LowLatency mode with max_fragment_duration_ns = 200ms:
+    //    poll_flush_delay() is None when empty, Some(200ms) (NOT 50ms!) when audio/samples are pending,
+    //    poll_deadline at +50ms does NOT flush, and poll_deadline / poll_timeout at +200ms flushes!
+    let mut ll_mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: true,
+        fragment_mode: FragmentMode::LowLatency {
+            max_fragment_duration_ns: 200_000_000,
+            flush_on_video_frame: false,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(ll_mux.poll_flush_delay(), None);
+    ll_mux.push_frame(&vcfg).unwrap();
+    ll_mux.push_frame(&acfg).unwrap();
+    assert_eq!(ll_mux.poll_flush_delay(), None);
+
+    let t0 = Instant::now();
+    assert!(ll_mux.push_frame(&mk_opus_audio(0)).unwrap().is_none());
+    assert_eq!(ll_mux.pending_samples(), 1);
+    assert_eq!(ll_mux.poll_flush_delay(), Some(Duration::from_millis(200)));
+    assert_eq!(
+        ll_mux.next_deadline(t0),
+        Some(t0 + Duration::from_millis(200))
+    );
+
+    // At +50ms, must NOT flush prematurely!
+    assert!(
+        ll_mux
+            .poll_deadline(t0, t0 + Duration::from_millis(50))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(ll_mux.pending_samples(), 1);
+
+    // At +200ms, flushes init + fragment!
+    let flushed_ll = ll_mux
+        .poll_deadline_traced(t0, t0 + Duration::from_millis(200))
+        .unwrap();
+    assert_eq!(flushed_ll.len(), 2);
+    assert!(flushed_ll[0].is_init);
+    assert_eq!(flushed_ll[1].audio_samples, 1);
+    assert_eq!(ll_mux.pending_samples(), 0);
+    assert_eq!(ll_mux.poll_flush_delay(), None);
+
+    // 2. EveryKeyframe mode:
+    //    - With default 10s safety ceiling: poll_flush_delay() is Some(10s), so 50ms / 200ms timers
+    //      NEVER cut non-keyframe fragments!
+    let mut kf_mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        max_fragment_duration_ns: 10_000_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    kf_mux.push_frame(&vcfg).unwrap();
+    assert!(kf_mux.push_frame(&mk_video(0, true)).unwrap().is_none());
+    assert!(
+        kf_mux
+            .push_frame(&mk_video(33_333_333, false))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(kf_mux.poll_flush_delay(), Some(Duration::from_secs(10)));
+    assert!(
+        kf_mux
+            .poll_deadline(t0, t0 + Duration::from_millis(50))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        kf_mux
+            .poll_deadline(t0, t0 + Duration::from_millis(200))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(kf_mux.pending_samples(), 2);
+
+    // Next IDR cuts the 2-frame GOP cleanly; remaining IDR is drained only by finish_eof() (or 10s ceiling).
+    let idr2_trace = kf_mux
+        .push_frame_traced(&mk_video(1_000_000_000, true))
+        .unwrap();
+    assert_eq!(idr2_trace.chunks_before_frame.len(), 2);
+    assert_eq!(idr2_trace.chunks_before_frame[1].video_samples, 2);
+    assert_eq!(kf_mux.pending_samples(), 1);
+
+    // When max_fragment_duration_ns == 0 in EveryKeyframe, poll_flush_delay() is None and poll_timeout() is a no-op,
+    // while finish_eof() still drains at EOF!
+    let mut strict_kf = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        max_fragment_duration_ns: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    strict_kf.push_frame(&vcfg).unwrap();
+    strict_kf.push_frame(&mk_video(0, true)).unwrap();
+    assert_eq!(strict_kf.poll_flush_delay(), None);
+    assert!(strict_kf.poll_timeout().unwrap().is_none());
+    assert_eq!(strict_kf.pending_samples(), 1);
+    assert!(strict_kf.finish_eof().unwrap().is_some());
+    assert_eq!(strict_kf.pending_samples(), 0);
+}

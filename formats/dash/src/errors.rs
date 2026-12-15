@@ -10,6 +10,8 @@ pub enum DashFormatError {
     Fmt(#[from] std::fmt::Error),
     #[error("invalid XML in MPD: {0}")]
     InvalidXml(String),
+    #[error("XML element nesting depth exceeds maximum ({max})")]
+    NestingTooDeep { max: usize },
     #[error("missing root <MPD> element")]
     MissingRootMpd,
     #[error("unexpected XML tag `{found}`, expected `{expected}`")]

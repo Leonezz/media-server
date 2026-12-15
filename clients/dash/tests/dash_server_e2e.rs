@@ -464,3 +464,371 @@ async fn e2e_dash_multi_adaptation_set_query_token_and_truncation_detection() {
         dash_client::errors::DashClientError::Mp4Adapter(_)
     ));
 }
+
+fn build_video_only_dash_segments(segment_frame_counts: &[(usize, u32)]) -> (Bytes, Vec<Bytes>) {
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode};
+
+    let sps = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((
+        &Sps::try_from(&sps).unwrap(),
+        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+    ))
+    .unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        max_fragment_duration_ns: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let _ = mux
+        .push_frame_traced(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(avcc)),
+            layer_id: None,
+        })
+        .unwrap();
+
+    let mut init_bytes: Option<Bytes> = None;
+    let mut segments = Vec::with_capacity(segment_frame_counts.len());
+    let mut ts_ns = 0u64;
+
+    for &(frame_count, fps) in segment_frame_counts {
+        let step_ns = 1_000_000_000u64 / u64::from(fps.max(1));
+        for idx in 0..frame_count {
+            let is_key = idx == 0;
+            let chunks = mux
+                .push_frame_traced(&MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        if is_key {
+                            FrameType::KeyFrame
+                        } else {
+                            FrameType::CodedFrames
+                        },
+                        MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![if is_key { idr.clone() } else { pframe.clone() }],
+                    },
+                })
+                .unwrap()
+                .into_chunks();
+            for ch in chunks {
+                if ch.is_init {
+                    init_bytes = Some(ch.bytes);
+                } else {
+                    segments.push(ch.bytes);
+                }
+            }
+            ts_ns += step_ns;
+        }
+    }
+    for ch in mux.flush_traced().unwrap() {
+        if ch.is_init {
+            init_bytes = Some(ch.bytes);
+        } else {
+            segments.push(ch.bytes);
+        }
+    }
+    (init_bytes.expect("init emitted"), segments)
+}
+
+#[tokio::test]
+async fn e2e_dash_4s_60fps_240_frame_segment_and_missing_middle_segment_ordered_vs_live() {
+    use dash_client::errors::DashClientError;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (init_240, segs_240) = build_video_only_dash_segments(&[(240, 60)]);
+    let (init_vod, segs_vod) =
+        build_video_only_dash_segments(&[(30, 30), (30, 30), (30, 30), (30, 30)]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let i240 = init_240.clone();
+            let s240 = segs_240[0].clone();
+            let ivod = init_vod.clone();
+            let svod = segs_vod.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (ctype, body): (&str, &[u8]) = match path {
+                        "/240.mpd" => (
+                            "application/dash+xml",
+                            br#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT2S" mediaPresentationDuration="PT4S">
+  <Period id="0" duration="PT4S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="4000" startNumber="1" initialization="i240.mp4" media="s240_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="2000000" codecs="avc1.42c01e"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#,
+                        ),
+                        "/i240.mp4" => ("video/mp4", &i240),
+                        "/s240_1.m4s" => ("video/mp4", &s240),
+                        "/vod4.mpd" => (
+                            "application/dash+xml",
+                            br#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S" mediaPresentationDuration="PT4S">
+  <Period id="0" duration="PT4S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="ivod.mp4" media="svod_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000000" codecs="avc1.42c01e"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#,
+                        ),
+                        "/ivod.mp4" => ("video/mp4", &ivod),
+                        "/svod_1.m4s" => ("video/mp4", &svod[0]),
+                        "/svod_3.m4s" => ("video/mp4", &svod[2]),
+                        "/svod_4.m4s" => ("video/mp4", &svod[3]),
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                            continue;
+                        }
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            });
+        }
+    });
+
+    // 1. 4s 60fps single-segment (240 frames) under default Live policy delivers 240/240 frames!
+    {
+        let (mut sink, mut rx) = frame_channel(16);
+        let consumer = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(item) = rx.next().await {
+                if matches!(item.frame, MediaFrame::Video { .. }) {
+                    count += 1;
+                }
+            }
+            count
+        });
+        let url = Url::parse(&format!("http://{addr}/240.mpd")).unwrap();
+        let rep = DashClient::<NativeHttp1Backend>::default()
+            .pull_into_sink(&url, &mut sink)
+            .await
+            .unwrap();
+        drop(sink);
+        assert_eq!(rep.segments_fetched, 1);
+        assert_eq!(consumer.await.unwrap(), 240);
+    }
+
+    // 2. Missing middle segment #2 under Ordered vs Live:
+    let vod_url = Url::parse(&format!("http://{addr}/vod4.mpd")).unwrap();
+    {
+        let (mut sink, mut rx) = frame_channel(64);
+        let cfg = DashClientConfig {
+            session: SessionOptions::ordered(),
+            ..Default::default()
+        };
+        let err = DashClient::<NativeHttp1Backend>::new(cfg)
+            .pull_into_sink(&vod_url, &mut sink)
+            .await
+            .unwrap_err();
+        drop(sink);
+        assert!(matches!(err, DashClientError::MissingSegment { number: 2 }));
+        let mut count = 0usize;
+        while let Some(item) = rx.next().await {
+            if matches!(item.frame, MediaFrame::Video { .. }) {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 30);
+    }
+    {
+        let (mut sink, mut rx) = frame_channel(128);
+        let consumer = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(item) = rx.next().await {
+                if matches!(item.frame, MediaFrame::Video { .. }) {
+                    count += 1;
+                }
+            }
+            count
+        });
+        let rep = DashClient::<NativeHttp1Backend>::default()
+            .pull_into_sink(&vod_url, &mut sink)
+            .await
+            .unwrap();
+        drop(sink);
+        assert_eq!(rep.segments_fetched, 3);
+        assert_eq!(rep.segments_skipped, 1);
+        assert_eq!(consumer.await.unwrap(), 90);
+    }
+}
+
+#[tokio::test]
+async fn e2e_dash_select_layer_during_inflight_segment_does_not_skip_new_layer_init() {
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Notify,
+    };
+
+    let (init_mp4, segs) = build_video_only_dash_segments(&[(5, 30), (5, 30)]);
+    let seg_1 = segs[0].clone();
+    let seg_2 = segs[1].clone();
+
+    let low_seg_started = Arc::new(Notify::new());
+    let release_low_seg = Arc::new(Notify::new());
+    let request_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let started_srv = low_seg_started.clone();
+    let release_srv = release_low_seg.clone();
+    let log_srv = request_log.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let init = init_mp4.clone();
+            let s1 = seg_1.clone();
+            let s2 = seg_2.clone();
+            let started = started_srv.clone();
+            let release = release_srv.clone();
+            let log = log_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    log.lock().unwrap().push(path.clone());
+
+                    if path == "/manifest.mpd" {
+                        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+  <Period id="0" duration="PT2S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+      <Representation id="high" bandwidth="2000000" codecs="avc1.42c01e"><BaseURL>layers/high/</BaseURL></Representation>
+      <Representation id="low" bandwidth="500000" codecs="avc1.42c01e"><BaseURL>layers/low/</BaseURL></Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: {}\r\n\r\n{mpd}",
+                            mpd.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if path.ends_with("/init.mp4") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            init.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&init).await;
+                    } else if path == "/layers/low/seg_1.m4s" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            s1.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&s1[..16]).await;
+                        started.notify_one();
+                        release.notified().await;
+                        let _ = sock.write_all(&s1[16..]).await;
+                    } else if path.ends_with("/seg_1.m4s") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            s1.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&s1).await;
+                    } else if path.ends_with("/seg_2.m4s") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            s2.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&s2).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://{addr}/manifest.mpd")).unwrap();
+    let cfg = DashClientConfig {
+        preferred_layer: Some("low".into()),
+        session: SessionOptions::ordered(),
+        ..Default::default()
+    };
+    let (mut sink, mut rx) = frame_channel(64);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+
+    let pull_task = tokio::spawn(async move {
+        let res = DashClient::<NativeHttp1Backend>::new(cfg)
+            .pull(&url, &mut sink, Some(&mut ctrl_rx))
+            .await;
+        drop(sink);
+        res
+    });
+
+    low_seg_started.notified().await;
+    ctrl_tx
+        .send(ClientControl::SelectLayer("high".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    release_low_seg.notify_one();
+
+    let rep = tokio::time::timeout(Duration::from_secs(4), pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut video_frames = 0usize;
+    while let Some(item) = rx.next().await {
+        if matches!(item.frame, MediaFrame::Video { .. }) {
+            video_frames += 1;
+        }
+    }
+    assert_eq!(video_frames, 10);
+    assert_eq!(rep.segments_fetched, 2);
+
+    let observed = request_log.lock().unwrap().clone();
+    assert_eq!(
+        observed,
+        vec![
+            "/manifest.mpd",
+            "/layers/low/init.mp4",
+            "/layers/low/seg_1.m4s",
+            "/layers/high/init.mp4",
+            "/layers/high/seg_2.m4s",
+        ]
+    );
+}
