@@ -1,19 +1,17 @@
 use super::preview::{self, PreviewRole};
-use analyzer_app::{
-    AppCommand, SessionState, StageDataKind, SyncLink, SyncMode, project_reference_graph,
-};
+use analyzer_app::{AppCommand, SessionState, StageDataKind, SyncLink, SyncMode};
 use gpui::{
     Anchor, App, Context, FocusHandle, Focusable, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, assets::IconName, div, px,
+    Subscription, Window, assets::IconName, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
-    ElementExt as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    ElementExt as _,
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 
 use crate::{
-    design::colors,
+    components::{action, icon_button, readout, tool},
+    design::{self, colors, metrics},
     presenters::{PresenterRegistry, StageRenderContext},
     stores::{AppServices, EngineStore},
 };
@@ -64,19 +62,14 @@ impl MediaStage {
             }
             let tab = store.read(cx).active_tab();
             if let Some(view) = this.services.viewport.read(cx).video.reference_graph
-                && let StageDataKind::Video { frame_id, .. } = tab.stage_data
+                && let StageDataKind::Video { .. } = tab.stage_data
             {
                 // Commit each selection transition, even if no graph is rendered
                 // between two rapid jumps back to the same picture.
-                let next = (view.source == tab.session.source_id).then(|| {
-                    let slice = project_reference_graph(
-                        &tab.session,
-                        frame_id,
-                        &tab.selection.lineage_stack,
-                    )
-                    .and_then(|graph| graph.slice().map(|s| s.sub_unit_id));
-                    view.follow(frame_id, slice)
-                });
+                let next = store
+                    .read(cx)
+                    .reference_window(Some(view))
+                    .map(|scene| scene.view);
                 if next != Some(view) {
                     this.services
                         .viewport
@@ -100,34 +93,35 @@ impl MediaStage {
             }
             cx.notify();
         });
+        let previews = cx.observe(&services.previews, |_, _, cx| cx.notify());
         let sub_audio = cx.observe(&services.audio_context, |_, _, cx| cx.notify());
         Self {
             services,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![sub_engine, sub_vp, sub_audio],
+            _subscriptions: vec![sub_engine, sub_vp, sub_audio, previews],
         }
     }
 }
 
 fn sync_picker(services: AppServices, selected: SyncMode) -> impl IntoElement {
     const OPTIONS: [(SyncMode, &str, &str); 5] = [
-        (SyncMode::Pts, "PTS", "Presentation time (PTS)"),
-        (SyncMode::Dts, "DTS", "Decode time (DTS)"),
-        (SyncMode::FrameIndex, "Frame #", "Frame index"),
-        (SyncMode::ArrivalUs, "Arrival", "Packet arrival time"),
-        (SyncMode::Off, "Independent", "Independent selections"),
+        (SyncMode::Pts, "PTS", "呈现时间 PTS"),
+        (SyncMode::Dts, "DTS", "解码时间 DTS"),
+        (SyncMode::FrameIndex, "编号", "记录编号"),
+        (SyncMode::ArrivalUs, "到达", "数据包到达时间"),
+        (SyncMode::Off, "独立定位", "各自选择位置"),
     ];
     let (_, label, _) = OPTIONS.iter().find(|(mode, ..)| *mode == selected).unwrap();
-    Button::new("comparison-sync")
+    action("comparison-sync")
         .label(if selected == SyncMode::Off {
             label.to_string()
         } else {
-            format!("Sync by {label}")
+            format!("{label} 对齐")
         })
         .dropdown_caret(true)
-        .xsmall()
         .outline()
-        .tooltip("Match B to the nearest frame in A by time or frame number")
+        .accessibility_label(format!("比较方式 · {label}"))
+        .tooltip("按 A 的时间或记录编号匹配 B，也可以分别选择位置")
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, cx| {
             let engine = &services.engine.read(cx).engine;
             for (mode, _, name) in OPTIONS {
@@ -172,10 +166,10 @@ fn comparison(
         .filter(|m| secondary.selection.anchor == m.anchor);
     let unmatched = mode != SyncMode::Off && matched.is_none();
     let status = match (mode, matched) {
-        (SyncMode::Off, _) => "Swap to edit B".to_owned(),
-        (_, None) => "No match".to_owned(),
+        (SyncMode::Off, _) => "交换 A/B 后可调整 B 的位置".to_owned(),
+        (_, None) => "当前记录没有匹配项".to_owned(),
         (mode, Some(m)) => match mode {
-            SyncMode::FrameIndex => format!("B − A  {:+} records", m.delta),
+            SyncMode::FrameIndex => format!("B − A  {:+} 条记录", m.delta),
             SyncMode::ArrivalUs => format!("B − A  {:+} µs", m.delta),
             _ if m.delta % 1000 == 0 => format!("B − A  {:+} ms", m.delta / 1000),
             _ => format!("B − A  {:+} µs", m.delta),
@@ -184,6 +178,21 @@ fn comparison(
     let swap = services.clone();
     let close = services.clone();
     let id = secondary.id;
+    let stage_size = services.viewport.read(cx).stage_size.get();
+    let scale = design::current().text_size.factor();
+    let stacked = stage_size.width < px(560. * scale);
+    let status = || {
+        readout("comparison-status", status.clone())
+            .min_w_0()
+            .truncate()
+            .text_size(metrics().small)
+            .text_color(if unmatched {
+                colors::warning()
+            } else {
+                colors::text_secondary()
+            })
+            .child(status.clone())
+    };
     div()
         .size_full()
         .flex()
@@ -191,53 +200,46 @@ fn comparison(
         .bg(colors::bg_panel())
         .child(
             div()
-                .h(px(34.))
+                .min_h(metrics().toolbar)
                 .flex_none()
-                .px_2()
+                .px_1()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .child(sync_picker(services.clone(), mode))
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(if unmatched {
-                            colors::warning()
-                        } else {
-                            colors::text_secondary()
-                        })
-                        .child(status),
+                        .flex_1()
+                        .when(!stacked, |el| el.pl_2().child(status())),
                 )
                 .child(
-                    Button::new("swap-comparison")
-                        .label("Swap A/B")
-                        .xsmall()
-                        .ghost()
-                        .tooltip("Make B the active session in the timeline and inspector")
+                    tool("swap-comparison")
+                        .label(if stacked { "交换" } else { "交换 A/B" })
+                        .accessibility_label("交换来源 A 和 B")
+                        .tooltip("交换 A/B，使用时间轴与检查器查看 B")
                         .on_click(move |_, window, cx| {
                             swap.dispatch(AppCommand::SwapComparison(id), Some(window), cx)
                         }),
                 )
                 .child(
-                    Button::new("close-comparison")
-                        .icon(IconName::X)
-                        .xsmall()
-                        .ghost()
-                        .tooltip("Stop comparing and restore the stage")
-                        .on_click(move |_, window, cx| {
+                    icon_button("close-comparison", IconName::X, "结束跨来源比较").on_click(
+                        move |_, window, cx| {
                             close.dispatch(AppCommand::SetSecondaryTab(None), Some(window), cx)
-                        }),
+                        },
+                    ),
                 ),
         )
+        .when(stacked, |el| {
+            el.child(status().flex_none().w_full().px_2().pb_1())
+        })
         .child(
             div()
                 .flex()
                 .w_full()
                 .flex_1()
                 .min_h_0()
+                .when(stacked, |el| el.flex_col())
                 .child(preview::render(
                     services,
                     store,
@@ -249,14 +251,14 @@ fn comparison(
                     services,
                     store,
                     secondary,
-                    PreviewRole::Secondary { unmatched },
+                    PreviewRole::Secondary { unmatched, stacked },
                     cx,
                 )),
         )
 }
 
-impl Render for MediaStage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl MediaStage {
+    fn stage_content(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let store = self.services.engine.read(cx);
         if matches!(
             store.active_tab().analysis_view,
@@ -297,12 +299,12 @@ impl Render for MediaStage {
             contributions.extend(contrib.contribute(&ctx, window, cx));
         }
 
-        let content = match presenter {
+        match presenter {
             Some(p) => p.render(&ctx, contributions, window, cx),
             None => {
                 let hint = match &stage {
                     StageDataKind::Empty { hint } => *hint,
-                    _ => "No stage presenter registered for item",
+                    _ => "当前记录没有可用的预览",
                 };
                 div()
                     .size_full()
@@ -314,12 +316,17 @@ impl Render for MediaStage {
                     .child(hint)
                     .into_any_element()
             }
-        };
+        }
+    }
+}
 
+impl Render for MediaStage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let stage_size = self.services.viewport.read(cx).stage_size.clone();
+        let content = self.stage_content(window, cx);
         div()
             .size_full()
-            .min_w(px(280.))
+            .min_w_0()
             .bg(colors::bg_canvas())
             .child(content)
             .on_prepaint(move |bounds, window, _| {

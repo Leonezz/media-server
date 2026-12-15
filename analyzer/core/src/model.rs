@@ -521,8 +521,18 @@ pub struct TransportEvent {
 }
 
 impl TransportEvent {
+    /// HTTP bytes include framing and live in the record's local coordinates.
+    /// An empty source range alone does not mean the wire bytes are missing.
+    pub fn wire_len(&self) -> Option<usize> {
+        match &self.http {
+            Some(record) => Some(record.bytes.len()),
+            None if !self.byte_range.is_empty() => Some(self.byte_range.len()),
+            None => None,
+        }
+    }
+
     pub fn no_bytes_reason(&self) -> Option<&'static str> {
-        if !self.byte_range.is_empty() || self.http.is_some() {
+        if self.wire_len().is_some() {
             return None;
         }
         Some(if self.protocol == "HTTP" {

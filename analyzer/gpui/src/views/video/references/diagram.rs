@@ -1,136 +1,293 @@
+//! Draw directly between the centers of the ordered cards. The selected
+//! picture is the only node with both incoming and outgoing edges.
 use super::*;
+use crate::components::data::picture;
 
-// Arrows point from the reference source to the picture that uses it. Separate the endpoints on the center
-// node so overlapping lines cannot make an unused slot look confirmed.
-pub(super) fn branches(confirmed: Vec<bool>, right_lane: bool) -> impl IntoElement {
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    Current,
+    Compare(ReferenceSlot),
+    Open(EntityAnchor),
+    Missing,
+    Unavailable,
+}
+
+pub(super) struct Node {
+    pub frame: Option<FrameId>,
+    pub action: Action,
+    pub title: String,
+    pub proof: String,
+    pub hint: String,
+    pub used: bool,
+    pub selected: bool,
+}
+
+fn arcs(used: Vec<Option<bool>>, center: usize, compact: bool) -> impl IntoElement {
+    let height = if compact { 17. } else { 27. };
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let w = f32::from(bounds.size.width);
-            let mid = f32::from(bounds.size.height) / 2.;
-            let at = |x, y| bounds.origin + point(px(w - x), px(y));
-            for (i, &used) in confirmed.iter().enumerate() {
-                let row = i as f32 - (confirmed.len() - 1) as f32 / 2.;
-                let outer = mid + row * (ROW + GAP);
-                let inner = mid + row * 12.;
-                let (from, to) = if right_lane {
-                    (outer, inner)
+            let pitch = f32::from(bounds.size.width) / used.len() as f32;
+            let x = |i: usize| (i as f32 + 0.5) * pitch;
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            for (index, &edge) in used.iter().enumerate() {
+                let Some(measured) = edge else { continue };
+                let inbound = index < center;
+                let (first, last) = if inbound {
+                    (index, center)
                 } else {
-                    (inner, outer)
+                    (center, index)
                 };
-                let mut path = PathBuilder::stroke(px(1.5));
-                if used {
-                    path.move_to(at(w, from));
-                    path.line_to(at(7., to));
+                let rank = last - first;
+                let offset = (rank as f32 - 1.) * 4. + 5.;
+                let start = x(first) + if inbound { 0. } else { offset };
+                let end = x(last) - if inbound { offset } else { 0. };
+                let top =
+                    (height - 8. - rank as f32 * (height - 10.) / ReferenceWindow::PAGE as f32)
+                        .max(1.);
+                let mut path = PathBuilder::stroke(px(1.4));
+                if measured {
+                    path.move_to(at(start, height));
+                    path.line_to(at(start, top + 3.));
+                    path.line_to(at(start + 3., top));
+                    path.line_to(at(end - 3., top));
+                    path.line_to(at(end, top + 3.));
+                    path.line_to(at(end, height - 1.));
+                    path.move_to(at(end - 3., height - 5.));
+                    path.line_to(at(end, height - 1.));
+                    path.line_to(at(end + 3., height - 5.));
                 } else {
-                    let length = (w - 7.).hypot(to - from);
-                    let along =
-                        |d: f32| at(w - (w - 7.) * d / length, from + (to - from) * d / length);
-                    let mut d = 0.;
-                    while d < length {
-                        path.move_to(along(d));
-                        path.line_to(along((d + 4.).min(length)));
+                    // Dashed links have no arrowhead. List membership alone
+                    // does not prove an actual prediction dependency.
+                    for x in [start, end] {
+                        path.move_to(at(x, height - 2.));
+                        path.line_to(at(x, top));
+                    }
+                    let mut d = start;
+                    while d < end {
+                        path.move_to(at(d, top));
+                        path.line_to(at((d + 4.).min(end), top));
                         d += 7.;
                     }
                 }
-                path.move_to(at(7., to));
-                path.line_to(at(1., to));
-                path.move_to(at(6., to - 4.));
-                path.line_to(at(1., to));
-                path.line_to(at(6., to + 4.));
+                let ink = if !measured {
+                    colors::text_muted()
+                } else if inbound {
+                    colors::accent()
+                } else {
+                    colors::bidirectional()
+                };
                 if let Ok(path) = path.build() {
-                    window.paint_path(
-                        path,
-                        if used {
-                            colors::config()
-                        } else {
-                            colors::text_secondary()
-                        },
-                    );
+                    window.paint_path(path, ink);
                 }
             }
         },
     )
-    .h_full()
-    .w(px(GUTTER))
+    .w_full()
+    .h(px(height))
     .flex_none()
 }
 
-pub(super) fn page_range(page: usize, count: usize) -> std::ops::Range<usize> {
-    let start = page.min(count.saturating_sub(1) / PAGE) * PAGE;
-    start..start.saturating_add(PAGE).min(count)
-}
-
-pub(super) fn lane_header(
+fn card(
     services: &AppServices,
-    view: ReferenceViewport,
-    lane: usize,
-    count: usize,
-    label: &'static str,
+    tab: &SessionState,
+    node: Node,
+    ix: usize,
+    compact: bool,
+    cx: &App,
 ) -> impl IntoElement {
-    let range = page_range(view.pages[lane], count);
-    let step = |next: bool| {
-        let viewport = services.viewport.clone();
-        let mut dest = view;
-        let page = range.start / PAGE;
-        dest.pages[lane] = if next {
-            page + 1
-        } else {
-            page.saturating_sub(1)
-        };
-        Button::new(("references-page", lane * 2 + usize::from(next)))
-            .xsmall()
-            .ghost()
-            .icon(if next {
-                IconName::ChevronRight
-            } else {
-                IconName::ChevronLeft
-            })
-            .disabled(if next {
-                range.end == count
-            } else {
-                range.start == 0
-            })
-            .tooltip(if next { "Next page" } else { "Previous page" })
-            .on_click(move |_, _, cx| {
-                viewport.update(cx, |vp, cx| {
-                    vp.video.reference_graph = Some(dest);
-                    cx.notify();
-                })
-            })
+    let active = matches!(node.action, Action::Current);
+    let disabled = matches!(node.action, Action::Missing);
+    let color = if active {
+        colors::on_accent()
+    } else if disabled {
+        colors::warning()
+    } else if node.used || node.selected {
+        colors::accent()
+    } else {
+        colors::text_secondary()
     };
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_1()
-        .child(if count > PAGE {
-            format!("{label}  {}–{}/{count}", range.start + 1, range.end)
-        } else {
-            format!("{label}  ·  {count}")
-        })
-        .when(count > PAGE, |el| {
-            el.child(div().flex().child(step(false)).child(step(true)))
-        })
-}
-
-pub(super) fn lane(nodes: Vec<AnyElement>, empty: &'static str) -> impl IntoElement {
-    div()
-        .flex_1()
-        .min_w_0()
+    let badge = node
+        .frame
+        .and_then(|id| tab.session.frame(id))
+        .map(|f| analyzer_app::frame_badge(&tab.session, f))
+        .unwrap_or("?");
+    let entry = node
+        .frame
+        .and_then(|id| services.previews.read(cx).image(tab, id, cx));
+    let name = node
+        .frame
+        .map(|id| format!("#{}", id.0))
+        .unwrap_or_else(|| "缺失".to_owned());
+    let label = if active {
+        format!("当前 {name} · {}", node.hint)
+    } else {
+        format!("{} {name} · {} · {}", node.title, node.proof, node.hint)
+    };
+    let content = div()
+        .size_full()
+        .p(px(3.))
+        .text_size(metrics().small)
+        .line_height(metrics().small * 1.38)
         .flex()
         .flex_col()
-        .justify_center()
-        .gap(px(GAP))
-        .when(nodes.is_empty(), |el| {
+        .items_center()
+        .gap(px(1.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(if node.selected || active {
+            colors::accent()
+        } else {
+            colors::border()
+        })
+        .bg(if active {
+            colors::accent()
+        } else if node.selected {
+            colors::selected()
+        } else {
+            colors::bg_panel()
+        })
+        .when(!disabled && !active, |el| {
+            el.hover(|s| s.border_color(colors::accent()))
+        })
+        .when(!compact, |el| {
             el.child(
                 div()
-                    .text_center()
-                    .text_color(colors::text_secondary())
-                    .child(empty),
+                    .w_full()
+                    .h(px(41.))
+                    .flex_none()
+                    .rounded(px(3.))
+                    .overflow_hidden()
+                    .child(picture(
+                        entry.clone().flatten(),
+                        if disabled {
+                            "无来源"
+                        } else if entry.is_some() {
+                            "无预览"
+                        } else {
+                            "…"
+                        },
+                    )),
             )
         })
-        .children(nodes)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(if active {
+                            color
+                        } else {
+                            colors::picture(badge)
+                        })
+                        .child(badge),
+                )
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if active {
+                            color
+                        } else {
+                            colors::text_primary()
+                        })
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(color)
+                        .child(node.title),
+                ),
+        )
+        .child(
+            div()
+                .max_w_full()
+                .truncate()
+                .text_color(color)
+                .child(node.proof),
+        );
+    let target = services.clone();
+    let wrapper = div()
+        .id(("reference-node", ix))
+        .min_w_0()
+        .h_full()
+        .flex_1()
+        .px(px(2.))
+        .tooltip(move |window, cx| Tooltip::new(node.hint.clone()).build(window, cx));
+    if active || disabled || matches!(node.action, Action::Unavailable) {
+        return wrapper.child(
+            readout(("reference-static", ix), label)
+                .size_full()
+                .child(content),
+        );
+    }
+    wrapper.child(
+        gpui::base::Button::new(("reference-picture", ix))
+            .size_full()
+            .tab_stop(true)
+            .accessibility_label(label)
+            .cursor_pointer()
+            .child(content)
+            .on_click(move |_, w, cx| match node.action {
+                Action::Open(anchor) => {
+                    target.dispatch(AppCommand::SelectAnchor(anchor), Some(w), cx)
+                }
+                Action::Compare(slot) => target
+                    .engine
+                    .update(cx, |store, cx| store.compare_reference(slot, cx)),
+                _ => {}
+            }),
+    )
+}
+
+pub(super) fn row(
+    services: &AppServices,
+    tab: &SessionState,
+    nodes: Vec<Node>,
+    center: usize,
+    compact: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let links: Vec<_> = nodes
+        .iter()
+        .map(|node| {
+            (!matches!(node.action, Action::Current | Action::Missing)).then_some(node.used)
+        })
+        .collect();
+    let width = (nodes.len() as f32) * f32::from(metrics().small);
+    let height = metrics().small * 3. + px(if compact { 10. } else { 53. });
+    div()
+        .id("reference-diagram")
+        .w_full()
+        .overflow_x_scroll()
+        .flex_none()
+        .child(
+            div()
+                .w_full()
+                .min_w(px(width * 8.4))
+                .flex()
+                .items_center()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .max_w(px(width * 10.5))
+                        .flex()
+                        .flex_col()
+                        .when(nodes.len() > 1, |el| el.child(arcs(links, center, compact)))
+                        .child(
+                            div().w_full().h(height).flex().items_center().children(
+                                nodes.into_iter().enumerate().map(|(index, node)| {
+                                    card(services, tab, node, index, compact, cx)
+                                }),
+                            ),
+                        ),
+                ),
+        )
 }

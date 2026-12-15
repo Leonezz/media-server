@@ -1,5 +1,20 @@
-//! Presentation-only state for the five views. Session selection and Back /
-//! Forward stay in analyzer-app. Layout and focus never change the semantic selection.
+//! Composition, focus and view-local geometry. This shell has no knowledge
+//! of packet layout, decode caches or presentation timestamps.
+use super::AnalyzerWorkbench;
+use crate::{
+    components::{
+        action, divider, icon_button, segmented, toggle, tool, toolbar_icon,
+        workspace::{navigation_bar, view_name, view_tabs},
+    },
+    design::{
+        colors,
+        layout::{Panel, Panels, Workspace},
+        metrics,
+    },
+    interaction::{Transient, VisiblePanels, cycle_region},
+    views::{overview, timing},
+    widgets::guide::GuideStrip,
+};
 use analyzer_app::{AnalysisView, AppCommand};
 use analyzer_core::EntityAnchor;
 use gpui::{
@@ -9,50 +24,32 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
-    Icon, Selectable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Disableable as _, Icon,
     resizable::{ResizableState, h_resizable, resizable_panel},
-    separator::Separator,
-    tab::{Tab, TabBar},
-    tooltip::Tooltip,
 };
 
-use super::AnalyzerWorkbench;
-use crate::{design::colors, views::overview, widgets::guide::GuideStrip};
-
 struct ViewLayout {
-    side: bool,
-    axis: bool,
+    prefs: Panels,
     split: Entity<ResizableState>,
-    inspector: bool,
     inspector_split: Entity<ResizableState>,
 }
 
 impl ViewLayout {
     fn new(view: AnalysisView, cx: &mut App) -> Self {
         Self {
-            side: matches!(view, AnalysisView::Timing | AnalysisView::Bitstream),
-            axis: true,
+            prefs: Panels::for_view(view),
             split: cx.new(|_| ResizableState::default()),
-            inspector: matches!(view, AnalysisView::Video | AnalysisView::Audio),
             inspector_split: cx.new(|_| ResizableState::default()),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Drawer {
-    Records,
-    Inspector,
-}
-
-/// The window retains only visibility and split geometry while no file is
-/// open. No focus, file subscription, renderer or cached row is kept here.
+/// Geometry survives closing the last source. No active document, focus
+/// handle, renderer or subscription is retained by these preferences.
 pub(in crate::layout) struct LayoutPreferences {
     views: [ViewLayout; 5],
     pub(super) bitstream: [Entity<ResizableState>; 2],
 }
-
 impl LayoutPreferences {
     pub(in crate::layout) fn new(cx: &mut Context<Self>) -> Self {
         Self {
@@ -66,11 +63,13 @@ pub(super) struct ViewShell {
     layout: Entity<LayoutPreferences>,
     nav: FocusHandle,
     overview: FocusHandle,
+    overview_bounds: crate::components::workspace::PanelBounds,
+    timing: FocusHandle,
+    timing_bounds: crate::components::workspace::PanelBounds,
     axis: FocusHandle,
-    drawer: Option<Drawer>,
     guide: Option<Entity<GuideStrip>>,
-    pub(super) focus_only: bool,
-    pub(super) filter_open: bool,
+    pub(super) state: Transient,
+    preview: bool,
 }
 
 impl ViewShell {
@@ -82,91 +81,65 @@ impl ViewShell {
             layout,
             nav: cx.focus_handle(),
             overview: cx.focus_handle(),
+            overview_bounds: Default::default(),
+            timing: cx.focus_handle(),
+            timing_bounds: Default::default(),
             axis: cx.focus_handle(),
-            drawer: None,
             guide: None,
-            focus_only: false,
-            filter_open: false,
+            state: Transient::default(),
+            preview: false,
         }
     }
-
     pub(super) fn reset_layout(&mut self, view: AnalysisView, cx: &mut Context<AnalyzerWorkbench>) {
         self.reset_transient();
+        if view == AnalysisView::Timing {
+            self.preview = false;
+        }
         self.layout.update(cx, |prefs, cx| {
             prefs.views[view as usize] = ViewLayout::new(view, cx)
         });
     }
-
     fn panels<'a>(&self, view: AnalysisView, cx: &'a App) -> &'a ViewLayout {
         &self.layout.read(cx).views[view as usize]
     }
-
-    fn change_panels(
-        &self,
+    pub(super) fn visible(&self, view: AnalysisView, width: Pixels, cx: &App) -> VisiblePanels {
+        self.state.visible(
+            view,
+            self.panels(view, cx).prefs,
+            Workspace::current(width).docking,
+        )
+    }
+    fn toggle(&mut self, view: AnalysisView, pane: Panel, width: Pixels, cx: &mut App) {
+        self.layout.update(cx, |layout, _| {
+            self.state.toggle_panel(
+                view,
+                &mut layout.views[view as usize].prefs,
+                Workspace::current(width).docking,
+                pane,
+            )
+        });
+    }
+    pub(super) fn reveal_panel(
+        &mut self,
         view: AnalysisView,
+        pane: Panel,
+        width: Pixels,
         cx: &mut App,
-        change: impl FnOnce(&mut ViewLayout),
     ) {
-        self.layout
-            .update(cx, |prefs, _| change(&mut prefs.views[view as usize]));
+        if !self.visible(view, width, cx).open(pane) {
+            self.toggle(view, pane, width, cx);
+        }
     }
 
     pub(super) fn dismiss_drawer(&mut self) -> bool {
-        self.drawer.take().is_some()
+        self.state.drawer.take().is_some()
     }
-
     pub(super) fn dismiss(&mut self) -> bool {
-        std::mem::take(&mut self.focus_only) || std::mem::take(&mut self.filter_open)
+        self.state.dismiss()
     }
-
     pub(super) fn reset_transient(&mut self) {
-        self.drawer = None;
-        self.filter_open = false;
-        self.focus_only = false;
+        self.state = Transient::default();
     }
-}
-
-#[derive(Clone, Copy)]
-struct VisiblePanels {
-    side: bool,
-    drawer: bool,
-    inspector: bool,
-    inspector_drawer: bool,
-    compact_inspector: bool,
-    axis: bool,
-    filter: bool,
-}
-
-// Reserve room for the media surface before docking either sidebar. A
-// prediction graph, second picture or trace needs more width than one frame.
-fn compact_inspector(width: Pixels, side: bool, comparing: bool) -> bool {
-    let surface = if comparing { 1000. } else { 570. };
-    width
-        < px(surface
-            + 303. * crate::design::current().text_size.factor()
-            + if side { 395. } else { 0. })
-}
-
-/// Clamp the fixed pane as the window shrinks. GPUI keeps the last
-/// dragged width even if the adjacent pane has reached its minimum.
-fn side_widths(width: Pixels, timing: bool, inspector: bool) -> (Pixels, Pixels) {
-    let reserve = if inspector { px(795.) } else { px(305.) };
-    let max = (width - reserve).clamp(px(290.), px(780.));
-    let initial = if timing {
-        (width * 0.43).min(px(520.))
-    } else {
-        px(395.)
-    };
-    (initial.clamp(px(290.), max), max)
-}
-
-fn use_drawer(view: AnalysisView, width: Pixels) -> bool {
-    width
-        < px(if view == AnalysisView::Timing {
-            620.
-        } else {
-            845.
-        })
 }
 
 impl AnalyzerWorkbench {
@@ -179,10 +152,9 @@ impl AnalyzerWorkbench {
         let store = self.services.engine.read(cx);
         if !store.active_tab().view_available(view) {
             self.services.engine.update(cx, |store, cx| {
-                store.engine.set_status(
-                    format!("No {} frames in this source", view.label().to_lowercase()),
-                    false,
-                );
+                store
+                    .engine
+                    .set_status(format!("该来源没有可分析的{}帧", view_name(view)), false);
                 cx.notify();
             });
             return;
@@ -196,88 +168,105 @@ impl AnalyzerWorkbench {
         if self.views.guide.take().is_none() {
             self.views.guide = Some(cx.new(|cx| GuideStrip::new(self.services.clone(), cx)));
         }
+        self.top_bar.update(cx, |top, cx| {
+            top.guide_open = self.views.guide.is_some();
+            cx.notify()
+        });
         cx.notify();
     }
-
     pub(super) fn toggle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.views.drawer = None;
-        self.views.focus_only = !self.views.focus_only;
+        self.views.state.toggle_focus();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
-
-    fn visible_panels(&self, view: AnalysisView, width: Pixels, cx: &App) -> VisiblePanels {
-        let layout = self.views.panels(view, cx);
-        let side = !self.views.focus_only && view != AnalysisView::Overview;
-        let compact = use_drawer(view, width);
-        let media = side && matches!(view, AnalysisView::Audio | AnalysisView::Video);
-        let store = self.services.engine.read(cx);
-        let comparing = store.engine.secondary_tab().is_some()
-            || (view == AnalysisView::Video
-                && (store.active_tab().video_focus.graph.is_some()
-                    || store.active_pair().is_some()
-                    || store.active_prediction().is_some()));
-        let compact_inspector = compact_inspector(width, layout.side && !compact, comparing);
-        VisiblePanels {
-            side: side && layout.side && !compact,
-            drawer: side && compact && self.views.drawer == Some(Drawer::Records),
-            inspector: media && !compact_inspector && layout.inspector,
-            inspector_drawer: media
-                && compact_inspector
-                && self.views.drawer == Some(Drawer::Inspector),
-            compact_inspector,
-            axis: layout.axis && (!self.views.focus_only || view == AnalysisView::Timing),
-            filter: !self.views.focus_only && self.views.filter_open,
-        }
-    }
-
     fn main_focus(&self, view: AnalysisView, cx: &App) -> FocusHandle {
         match view {
             AnalysisView::Overview => self.views.overview.clone(),
-            AnalysisView::Timing => self.records.focus_handle(cx),
+            AnalysisView::Timing => self.views.timing.clone(),
             AnalysisView::Bitstream => self.bitstream.focus_handle(cx),
             AnalysisView::Video | AnalysisView::Audio => self.stage.focus_handle(cx),
         }
     }
-
+    fn preview_active(&self, cx: &App) -> bool {
+        self.views.preview
+            || self
+                .services
+                .engine
+                .read(cx)
+                .engine
+                .secondary_tab()
+                .is_some()
+    }
+    fn inspector_focus(&self, view: AnalysisView, cx: &App) -> FocusHandle {
+        if view != AnalysisView::Timing {
+            self.inspector.focus_handle(cx)
+        } else if self.preview_active(cx) {
+            self.stage.focus_handle(cx)
+        } else {
+            self.bitstream.focus_handle(cx)
+        }
+    }
     pub(super) fn focus_region(&self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let store = self.services.engine.read(cx);
-        let view = store.active_tab().analysis_view;
-        let panels = self.visible_panels(view, window.viewport_size().width, cx);
+        let tab = self.services.engine.read(cx).active_tab();
+        let view = tab.analysis_view;
+        let panels = self.views.visible(view, window.viewport_size().width, cx);
         let mut regions = vec![self.views.nav.clone()];
-        let timing = view == AnalysisView::Timing;
-        if timing && panels.axis {
-            regions.push(self.views.axis.clone());
-        }
-        if !timing && (panels.side || panels.drawer) {
+        if panels.drawer == Some(Panel::Records) {
             regions.push(self.records.focus_handle(cx));
+        } else if panels.drawer == Some(Panel::Inspector) {
+            regions.push(self.inspector_focus(view, cx));
+        } else {
+            if panels.records {
+                regions.push(self.records.focus_handle(cx));
+            }
+            regions.push(self.main_focus(view, cx));
+            if view == AnalysisView::Bitstream
+                && tab.inspector_tab == analyzer_app::InspectorTab::SyntaxHex
+                && tab.inspect_view.is_some()
+            {
+                regions.push(self.bitstream.read(cx).hex_focus.clone());
+            }
+            if panels.inspector {
+                regions.push(self.inspector_focus(view, cx));
+            }
         }
-        regions.push(self.main_focus(view, cx));
-        if view == AnalysisView::Bitstream
-            && store.active_tab().inspector_tab == analyzer_app::InspectorTab::SyntaxHex
-            && store.active_tab().inspect_view.is_some()
-        {
-            regions.push(self.bitstream.read(cx).hex_focus.clone());
-        }
-        if timing && (panels.side || panels.drawer) {
-            regions.push(self.stage.focus_handle(cx));
-        }
-        if panels.inspector || panels.inspector_drawer {
-            regions.push(self.inspector.focus_handle(cx));
-        }
-        if !timing && panels.axis {
+        if panels.timeline {
             regions.push(self.views.axis.clone());
         }
         let at = regions
             .iter()
             .rposition(|handle| handle.contains_focused(window, cx));
-        let index = if forward {
-            at.map_or(0, |i| (i + 1) % regions.len())
-        } else {
-            (at.unwrap_or_default() + regions.len() - 1) % regions.len()
+        if let Some(index) = cycle_region(at, regions.len(), forward) {
+            window.focus(&regions[index], cx);
+            cx.notify();
+        }
+    }
+
+    fn panel_button(
+        &self,
+        view: AnalysisView,
+        visible: VisiblePanels,
+        pane: Panel,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (id, icon, hint) = match pane {
+            Panel::Records => ("record-panel", IconName::PanelLeft, "记录列表"),
+            Panel::Inspector => ("inspector-panel", IconName::PanelRight, "检查器"),
         };
-        window.focus(&regions[index], cx);
-        cx.notify();
+        let open = visible.open(pane);
+        toggle(icon_button(id, icon, hint), open)
+            .tooltip(format!("{}{hint}", if open { "隐藏" } else { "显示" }))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                this.views.toggle(view, pane, w.viewport_size().width, cx);
+                if open {
+                    w.focus(&this.focus_handle, cx)
+                } else if pane == Panel::Records {
+                    w.focus(&this.records.focus_handle(cx), cx);
+                } else {
+                    w.focus(&this.inspector_focus(view, cx), cx);
+                }
+                cx.notify();
+            }))
     }
 
     fn view_bar(
@@ -289,260 +278,217 @@ impl AnalyzerWorkbench {
     ) -> Div {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
-        let keys = store.single_keys;
-        let width = window.viewport_size().width;
-        let icons_only = width < px(640.) * crate::design::current().text_size.factor();
-        let compact = width < px(1020.) * crate::design::current().text_size.factor();
-        let tabs = AnalysisView::ALL.into_iter().enumerate().map(|(i, item)| {
-            let available = tab.view_available(item);
-            let (icon, description) = match item {
-                AnalysisView::Overview => {
-                    (IconName::LayoutDashboard, "Source, tracks and diagnostics")
-                }
-                AnalysisView::Timing => (IconName::ChartGantt, "Records, timestamps and order"),
-                AnalysisView::Bitstream => (IconName::Binary, "Syntax tree and bytes"),
-                AnalysisView::Video => (IconName::Film, "Picture, references and pixels"),
-                AnalysisView::Audio => (IconName::AudioLines, "Samples, spectrum and playback"),
-            };
-            let hint = if available {
-                let key = if keys {
-                    format!("   {}", i + 1)
-                } else {
-                    String::new()
-                };
-                format!("{} · {}{key}", item.label(), description)
-            } else {
-                format!(
-                    "{} unavailable · No {} frames in this source",
-                    item.label(),
-                    item.label().to_lowercase()
-                )
-            };
-            Tab::new()
-                .prefix(Icon::new(icon).small())
-                .when(!icons_only, |tab| tab.label(item.label()))
-                .aria_label(hint.clone())
-                .disabled(!available)
-                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                .on_click(cx.listener(move |this, _, window, cx| this.show_view(item, window, cx)))
-        });
-        let marked = tab.position_marked();
-        let count = tab.position_count();
-        let side_is_detail = view == AnalysisView::Timing;
-        let side_open = visible.side || visible.drawer;
-        let side_label = if side_is_detail {
-            "Selection"
-        } else {
-            "Records"
-        };
-        let focus = self.views.focus_only;
+        let layout = Workspace::current(window.viewport_size().width);
+        let nav = &tab.navigation.history;
+        let owner = cx.weak_entity();
+        let tabs = view_tabs(
+            view,
+            layout,
+            store.single_keys,
+            |item| tab.view_available(item),
+            move |item, w, cx| {
+                let _ = owner.update(cx, |this, cx| this.show_view(item, w, cx));
+            },
+        );
+        let focus = self.views.state.focus_only;
         let active_filter =
             !tab.filter.filter_input.is_empty() || !tab.filter.hidden_tracks.is_empty();
-        div()
-            .w_full()
-            .h(crate::design::metrics().toolbar + px(2.))
+        let locate = tab
+            .inspected_frame()
+            .map(|id| format!("#{}", id.0))
+            .unwrap_or_else(|| "定位".into());
+        let history = div()
             .flex_none()
             .flex()
             .items_center()
-            .px_2()
-            .gap_1()
-            .bg(colors::bg_panel())
-            .track_focus(&self.views.nav)
-            .border_b_1()
-            .border_color(if self.views.nav.is_focused(window) {
-                colors::accent()
-            } else {
-                colors::border()
-            })
             .child(
-                TabBar::new("analysis-views")
-                    .underline()
-                    .small()
-                    .min_w_0()
-                    .flex_1()
-                    .selected_index(view as usize)
-                    .children(tabs),
-            )
-            .child(
-                Button::new("context-guide")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::BookOpen)
-                    .when(
-                        width >= px(1170.) * crate::design::current().text_size.factor(),
-                        |b| b.label("Guide"),
-                    )
-                    .selected(self.views.guide.is_some())
-                    .toggled(self.views.guide.is_some())
-                    .accessibility_label("Context guide")
-                    .tooltip("Explain the current selection · F1")
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_guide(cx))),
-            )
-            .child(
-                Button::new("position-mark")
-                    .xsmall()
-                    .ghost()
-                    .icon(if marked {
-                        IconName::BookmarkCheck
-                    } else {
-                        IconName::Bookmark
-                    })
-                    .when(!compact, |b| {
-                        b.label(if marked { "Marked" } else { "Mark" })
-                    })
-                    .selected(marked)
-                    .toggled(marked)
-                    .tooltip(match (marked, keys) {
-                        (true, true) => "Remove this position · M",
-                        (false, true) => "Remember this analysis position · M",
-                        (true, false) => "Remove this position",
-                        (false, false) => "Remember this analysis position",
-                    })
+                icon_button("nav-back", IconName::ArrowLeft, "后退 · ⌥←")
+                    .disabled(!nav.can_back())
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.services
-                            .dispatch(AppCommand::TogglePositionMark, Some(w), cx)
+                            .dispatch(AppCommand::NavigateBack, Some(w), cx)
                     })),
             )
-            .when(count > 0, |bar| {
-                bar.child(
-                    Button::new("next-position")
-                        .xsmall()
-                        .ghost()
-                        .label(count.to_string())
-                        .icon(IconName::ChevronRight)
-                        .tooltip(if keys {
-                            "Next marked position · ⇧M"
-                        } else {
-                            "Next marked position"
-                        })
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.services
-                                .dispatch(AppCommand::NextPositionMark, Some(w), cx)
-                        })),
-                )
-            })
-            .child(Separator::vertical().h(px(16.)))
             .child(
-                Button::new("record-filter")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::Funnel)
-                    .selected(active_filter || visible.filter)
-                    .toggled(visible.filter)
-                    .tooltip("Filter records · ⌘F")
+                icon_button("nav-forward", IconName::ArrowRight, "前进 · ⌥→")
+                    .disabled(!nav.can_forward())
                     .on_click(cx.listener(|this, _, w, cx| {
-                        if this.views.filter_open {
-                            this.views.filter_open = false;
-                            w.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        } else {
-                            this.on_focus_filter(&crate::actions::FocusFilter, w, cx);
-                        }
+                        this.services
+                            .dispatch(AppCommand::NavigateForward, Some(w), cx)
                     })),
-            )
-            .when(view != AnalysisView::Overview, |bar| {
-                bar.child(
-                    Button::new("side-panel")
-                        .xsmall()
-                        .ghost()
-                        .selected(side_open)
-                        .toggled(side_open)
-                        .icon(if side_is_detail {
-                            IconName::PanelRight
-                        } else {
-                            IconName::PanelLeft
-                        })
-                        .when(!compact, |b| b.label(side_label))
-                        .tooltip(format!("Show or hide {side_label}"))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.views.focus_only = false;
-                            if use_drawer(view, w.viewport_size().width) {
-                                this.views.drawer = (!side_open).then_some(Drawer::Records);
-                            } else {
-                                this.views.drawer = None;
-                                this.views.change_panels(view, cx, |p| p.side = !side_open);
-                            }
-                            w.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        })),
+            );
+        let tools = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .text_color(colors::text_secondary())
+            .child(
+                toolbar_icon(
+                    tool("locate"),
+                    IconName::Crosshair,
+                    locate,
+                    !layout.docking.docks(Panel::Records),
                 )
-            })
-            .when(
-                matches!(view, AnalysisView::Video | AnalysisView::Audio),
-                |bar| {
-                    let open = visible.inspector || visible.inspector_drawer;
-                    bar.child(
-                        Button::new("media-inspector")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::PanelRight)
-                            .when(!compact, |button| button.label("Inspector"))
-                            .selected(open)
-                            .toggled(open)
-                            .tooltip("Inspect measurements for the current frame")
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.views.focus_only = false;
-                                this.views.drawer = None;
-                                if visible.compact_inspector {
-                                    this.views.drawer = (!open).then_some(Drawer::Inspector);
-                                } else {
-                                    this.views.change_panels(view, cx, |p| p.inspector = !open);
-                                }
-                                if open {
-                                    w.focus(&this.focus_handle, cx);
-                                } else {
-                                    w.focus(&this.inspector.focus_handle(cx), cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                },
+                .accessibility_label("定位到记录、时间、字节或字段")
+                .tooltip("定位到记录、时间、字节或字段 · ⌘G")
+                .on_click(cx.listener(|this, _, w, cx| {
+                    super::super::locate::open(this.services.clone(), false, w, cx)
+                })),
             )
             .child(
-                Button::new("axis")
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::PanelBottom)
-                    .when(!compact, |b| b.label("Timeline"))
-                    .selected(visible.axis)
-                    .toggled(visible.axis)
-                    .tooltip("Show or hide the shared timeline")
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.views.focus_only = false;
-                        this.views
-                            .change_panels(view, cx, |p| p.axis = !visible.axis);
+                toggle(
+                    icon_button("record-filter", IconName::Funnel, "筛选记录 · ⌘F"),
+                    visible.filter || active_filter,
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    if this.views.state.filter_open {
+                        this.views.state.filter_open = false;
                         w.focus(&this.focus_handle, cx);
                         cx.notify();
-                    })),
+                    } else {
+                        this.on_focus_filter(&crate::actions::FocusFilter, w, cx);
+                    }
+                })),
+            )
+            .when(!layout.narrow, |el| el.child(divider()))
+            .child(self.panel_button(view, visible, Panel::Records, cx))
+            .when(Panels::has_inspector(view), |el| {
+                el.child(self.panel_button(view, visible, Panel::Inspector, cx))
+            })
+            .child(
+                toggle(
+                    icon_button("axis", IconName::PanelBottom, "时间轴"),
+                    visible.timeline,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.views.state.focus_only = false;
+                    this.views.layout.update(cx, |layout, _| {
+                        layout.views[view as usize].prefs.timeline = !visible.timeline
+                    });
+                    w.focus(&this.focus_handle, cx);
+                    cx.notify();
+                })),
             )
             .child(
-                Button::new("focus-view")
-                    .xsmall()
-                    .ghost()
-                    .icon(if focus {
-                        IconName::Minimize
-                    } else {
-                        IconName::Maximize
-                    })
-                    .when(!compact, |b| {
-                        b.label(if focus { "Restore" } else { "Focus" })
-                    })
-                    .selected(focus)
-                    .toggled(focus)
-                    .tooltip(if keys {
-                        "Temporarily hide other panels · F · Esc to restore"
-                    } else {
-                        "Temporarily hide other panels · Esc to restore"
-                    })
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_focus(w, cx))),
+                toolbar_icon(
+                    tool("preferences"),
+                    IconName::Settings2,
+                    "布局",
+                    layout.compact,
+                )
+                .accessibility_label("外观与布局")
+                .tooltip("外观与布局 · ⌘,")
+                .on_click(cx.listener(|this, _, w, cx| this.open_preferences(w, cx))),
             )
+            .child(
+                toggle(
+                    icon_button(
+                        "focus-view",
+                        if focus {
+                            IconName::Minimize
+                        } else {
+                            IconName::Maximize
+                        },
+                        if focus {
+                            "退出专注 · Esc"
+                        } else {
+                            "专注当前视图"
+                        },
+                    ),
+                    focus,
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_focus(w, cx))),
+            );
+        let nav = navigation_bar()
+            .track_focus(&self.views.nav)
+            .when(self.views.nav.is_focused(window), |el| {
+                el.border_color(colors::accent())
+            });
+        if layout.split_navigation {
+            nav.flex_col()
+                .gap_0()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(history)
+                        .child(tools),
+                )
+                .child(div().w_full().flex().child(tabs))
+        } else {
+            nav.child(history).child(divider()).child(tabs).child(tools)
+        }
     }
 
-    fn timeline_region(&self, window: &Window) -> Div {
-        region(&self.views.axis, window)
-            .flex_none()
-            .w_full()
-            .child(self.timeline.clone())
+    fn timing_inspector(&self, cx: &Context<Self>) -> Div {
+        let paired = self
+            .services
+            .engine
+            .read(cx)
+            .engine
+            .secondary_tab()
+            .is_some();
+        let owner = cx.weak_entity();
+        let preview = self.preview_active(cx);
+        let services = self.services.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(colors::bg_panel())
+            .child(
+                div()
+                    .h(metrics().toolbar)
+                    .flex_none()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(colors::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .when(!paired, |el| {
+                        el.child(segmented(
+                            "timing-evidence",
+                            "检查器",
+                            preview,
+                            &[("语法", false), ("视听", true)],
+                            move |preview, w, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.views.preview = preview;
+                                    w.focus(&this.inspector_focus(AnalysisView::Timing, cx), cx);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                    })
+                    .when(paired, |el| el.child("跨来源比较"))
+                    .child(
+                        icon_button("timing-details", IconName::ArrowUpRight, "在码流中展开")
+                            .on_click(move |_, w, cx| {
+                                let anchor = services.engine.read(cx).active_tab().selection.anchor;
+                                services.dispatch(
+                                    AppCommand::OpenInView {
+                                        view: AnalysisView::Bitstream,
+                                        anchor,
+                                    },
+                                    Some(w),
+                                    cx,
+                                );
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(preview, |el| el.child(self.stage.clone()))
+                    .when(!preview, |el| el.child(self.bitstream.clone())),
+            )
     }
 
     fn content(
@@ -554,12 +500,28 @@ impl AnalyzerWorkbench {
     ) -> Div {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
-        let timing = view == AnalysisView::Timing;
+        let geometry = Workspace::current(window.viewport_size().width);
+        let layout = self.views.panels(view, cx);
         let main = match view {
-            AnalysisView::Overview => {
-                overview::render(&self.services, window, cx).into_any_element()
-            }
-            AnalysisView::Timing => self.records.clone().into_any_element(),
+            AnalysisView::Overview => self
+                .views
+                .overview_bounds
+                .measure(div().size_full().child(overview::render(
+                    &self.services,
+                    self.views.overview_bounds.logical(window).0,
+                    cx,
+                )))
+                .into_any_element(),
+            AnalysisView::Timing => self
+                .views
+                .timing_bounds
+                .measure(timing::render(
+                    &self.services,
+                    visible.filter,
+                    self.views.timing_bounds.logical(window),
+                    cx,
+                ))
+                .into_any_element(),
             AnalysisView::Bitstream => self.bitstream.clone().into_any_element(),
             _ if tab.media_gap() => self.gap(view, cx).into_any_element(),
             _ => self.stage.clone().into_any_element(),
@@ -574,14 +536,25 @@ impl AnalyzerWorkbench {
             .size_full()
             .child(main);
         let inspector = || {
-            region(&self.inspector.focus_handle(cx), window)
+            region(&self.inspector_focus(view, cx), window)
                 .size_full()
-                .child(self.inspector.clone())
+                .when(view == AnalysisView::Timing, |el| {
+                    el.child(self.timing_inspector(cx))
+                })
+                .when(view != AnalysisView::Timing, |el| {
+                    el.child(self.inspector.clone())
+                })
+        };
+        let side = || {
+            region(&self.records.focus_handle(cx), window)
+                .size_full()
+                .child(self.records.clone())
         };
         let primary = if visible.inspector {
+            let pane = geometry.inspector;
             div().size_full().child(
                 h_resizable(("inspector-split", view as usize))
-                    .with_state(&self.views.panels(view, cx).inspector_split)
+                    .with_state(&layout.inspector_split)
                     .child(
                         resizable_panel()
                             .size_range(px(300.)..px(8000.))
@@ -589,8 +562,8 @@ impl AnalyzerWorkbench {
                     )
                     .child(
                         resizable_panel()
-                            .size(px(303.) * crate::design::current().text_size.factor())
-                            .size_range(px(250.)..px(490.))
+                            .size(pane.initial)
+                            .size_range(pane.min..pane.max)
                             .fixed()
                             .child(inspector()),
                     ),
@@ -598,54 +571,40 @@ impl AnalyzerWorkbench {
         } else {
             primary
         };
-        let side = || {
-            if timing {
-                region(&self.stage.focus_handle(cx), window)
-                    .size_full()
-                    .child(self.stage.clone())
-            } else {
-                region(&self.records.focus_handle(cx), window)
-                    .size_full()
-                    .child(self.records.clone())
-            }
-        };
         let mut content = div()
             .relative()
             .flex_1()
             .min_h_0()
-            // Reserve the tabs, headings and at least two record rows when
-            // text is enlarged or multiple optional toolbars are visible.
-            .when(timing, |el| el.min_h(gpui::rems(6.5)))
             .w_full()
-            .overflow_hidden();
-        if visible.side {
-            let (initial, max) =
-                side_widths(window.viewport_size().width, timing, visible.inspector);
-            let list = resizable_panel()
-                .size(initial)
-                .size_range(px(290.)..max)
-                .fixed()
-                .child(side());
-            let body = resizable_panel()
-                .size_range(px(300.)..px(8000.))
-                .child(primary);
-            let split = h_resizable(("workbench-split", view as usize))
-                .with_state(&self.views.panels(view, cx).split);
-            content = content.child(if timing {
-                split.child(body).child(list)
-            } else {
-                split.child(list).child(body)
-            });
+            .overflow_hidden()
+            .bg(colors::bg_panel());
+        if visible.records {
+            let pane = geometry.records;
+            content = content.child(
+                h_resizable(("workbench-split", view as usize))
+                    .with_state(&layout.split)
+                    .child(
+                        resizable_panel()
+                            .size(pane.initial)
+                            .size_range(pane.min..pane.max)
+                            .fixed()
+                            .child(side()),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(px(300.)..px(8000.))
+                            .child(primary),
+                    ),
+            );
         } else {
             content = content.child(primary);
         }
-        let right = timing || visible.inspector_drawer;
-        content.when(visible.drawer || visible.inspector_drawer, |body| {
-            let drawer_width = (window.viewport_size().width - px(42.))
-                .min(px(if visible.inspector_drawer { 350. } else { 480. }));
+        let right = visible.drawer == Some(Panel::Inspector);
+        content.when(visible.drawer.is_some(), |body| {
+            let drawer_width = (window.viewport_size().width - px(42.)).clamp(px(160.), px(352.));
             let close = || {
                 cx.listener(|this, _: &gpui::ClickEvent, w, cx| {
-                    this.views.drawer = None;
+                    this.views.state.drawer = None;
                     w.focus(&this.focus_handle, cx);
                     cx.notify();
                 })
@@ -669,11 +628,7 @@ impl AnalyzerWorkbench {
                     .occlude()
                     .shadow_lg()
                     .bg(colors::bg_panel())
-                    .child(if visible.inspector_drawer {
-                        inspector()
-                    } else {
-                        side()
-                    }),
+                    .child(if right { inspector() } else { side() }),
             )
             .child(
                 div()
@@ -686,11 +641,7 @@ impl AnalyzerWorkbench {
                     .shadow_sm()
                     .bg(colors::bg_panel())
                     .child(
-                        Button::new("close-workbench-drawer")
-                            .small()
-                            .ghost()
-                            .icon(IconName::X)
-                            .tooltip("Close drawer · Esc")
+                        icon_button("close-workbench-drawer", IconName::X, "关闭抽屉 · Esc")
                             .on_click(close()),
                     ),
             )
@@ -700,11 +651,11 @@ impl AnalyzerWorkbench {
     fn gap(&self, view: AnalysisView, cx: &Context<Self>) -> Div {
         let tab = self.services.engine.read(cx).active_tab();
         let hint = tab.presentation_position().map_or_else(
-            || "The current record has no matching presentation time.".to_owned(),
+            || "当前记录没有对应的呈现时间。".to_owned(),
             |(_, time)| {
                 format!(
-                    "No confirmed {} coverage at {}.",
-                    view.label().to_lowercase(),
+                    "{}轨道在 {} 没有已确认的样本。",
+                    view_name(view),
                     analyzer_app::format_micros(time)
                 )
             },
@@ -717,7 +668,7 @@ impl AnalyzerWorkbench {
             .justify_center()
             .gap_3()
             .child(Icon::new(IconName::Clock).text_color(colors::warning()))
-            .child(format!("{} unavailable at this position", view.label()))
+            .child(format!("当前位置没有可用的{}", view_name(view)))
             .child(
                 div()
                     .text_sm()
@@ -729,7 +680,7 @@ impl AnalyzerWorkbench {
                     div()
                         .text_sm()
                         .text_color(colors::warning())
-                        .child("No verified audio here. Levels and playback are unavailable."),
+                        .child("无法确认此处的音频样本，电平与试听已暂停。"),
                 )
             })
             .child(
@@ -740,7 +691,7 @@ impl AnalyzerWorkbench {
                     .flex_wrap()
                     .gap_2()
                     .children(
-                        ["Previous", "Next"]
+                        ["上一个", "下一个"]
                             .into_iter()
                             .zip(tab.gap_neighbors())
                             .filter_map(|(label, id)| {
@@ -749,8 +700,7 @@ impl AnalyzerWorkbench {
                                     tab.session.frame_time(id)?.micros(),
                                 );
                                 Some(
-                                    Button::new(("gap-neighbor", id.0 as usize))
-                                        .small()
+                                    action(("gap-neighbor", id.0 as usize))
                                         .outline()
                                         .label(format!("{label} #{} · {time}", id.0))
                                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -768,51 +718,30 @@ impl AnalyzerWorkbench {
     }
 
     pub(super) fn render_workspace(&self, window: &Window, cx: &Context<Self>) -> Div {
-        let store = self.services.engine.read(cx);
-        let tab = store.active_tab();
-        let view = tab.analysis_view;
-        let shell = div()
+        let view = self.services.engine.read(cx).active_tab().analysis_view;
+        let visible = self.views.visible(view, window.viewport_size().width, cx);
+        div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .bg(colors::deck());
-        let width = window.viewport_size().width;
-        let visible = self.visible_panels(view, width, cx);
-        shell
+            .bg(colors::bg_panel())
             .child(self.view_bar(view, visible, window, cx))
             .children(self.views.guide.iter().cloned())
             .when(visible.filter, |el| el.child(self.filter_bar.clone()))
-            .when(view == AnalysisView::Timing, |el| {
-                el.child(
-                    div()
-                        .id("timing-tools")
-                        .w_full()
-                        .min_h_0()
-                        .flex_shrink_1()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .when(visible.axis, |region| {
-                            region.child(self.timeline_region(window))
-                        })
-                        .child(crate::views::timing::render(
-                            &self.services,
-                            visible.filter,
-                            window,
-                            cx,
-                        )),
-                )
-            })
             .child(self.content(view, visible, window, cx))
-            .when(visible.axis && view != AnalysisView::Timing, |el| {
-                el.child(self.timeline_region(window))
+            .when(visible.timeline, |el| {
+                el.child(
+                    region(&self.views.axis, window)
+                        .flex_none()
+                        .w_full()
+                        .child(self.timeline.clone()),
+                )
             })
     }
 }
-
 fn region(handle: &FocusHandle, window: &Window) -> Div {
     div()
         .track_focus(handle)
@@ -827,32 +756,4 @@ fn region(handle: &FocusHandle, window: &Window) -> Div {
         } else {
             gpui::transparent_black()
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_side_widths_leave_room_for_the_main_pane() {
-        for width in [620., 780., 900., 1280., 1440.] {
-            let (initial, max) = side_widths(px(width), true, false);
-            assert!(initial <= max && initial >= px(290.));
-            assert!(px(width) - max >= px(300.));
-            let (_, cap) = side_widths(px(width + 500.), false, true);
-            assert!(px(width + 500.) - cap >= px(790.));
-        }
-    }
-
-    #[test]
-    fn small_windows_move_optional_content_out_of_the_main_pane() {
-        assert!(!compact_inspector(px(1024.), false, false));
-        assert!(compact_inspector(px(1024.), true, false));
-        assert!(compact_inspector(px(1200.), false, true));
-        assert!(!compact_inspector(px(1440.), false, true));
-        assert!(use_drawer(AnalysisView::Bitstream, px(844.)));
-        assert!(!use_drawer(AnalysisView::Bitstream, px(845.)));
-        assert!(use_drawer(AnalysisView::Timing, px(619.)));
-        assert!(!use_drawer(AnalysisView::Timing, px(620.)));
-    }
 }

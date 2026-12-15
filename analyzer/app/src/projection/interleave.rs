@@ -74,7 +74,7 @@ impl SessionState {
                         field: TimingField::Http(id),
                         number,
                         description: format!(
-                            "HTTP {} #{number} · Transport #{} · {} B of record #{} · Rx 0x{:X}",
+                            "HTTP {} #{number} · 传输记录 #{} · {} B 来自记录 #{} · Rx 0x{:X}",
                             http.kind.label(),
                             id.0,
                             part.media.len(),
@@ -96,7 +96,7 @@ impl SessionState {
                     field: TimingField::Packet(id),
                     number: id.0 as usize,
                     description: format!(
-                        "{} packet #{} · {} B · {} linked records",
+                        "{} 包 #{} · {} B · 关联 {} 条记录",
                         packet.protocol,
                         id.0,
                         packet.byte_range.len(),
@@ -107,12 +107,13 @@ impl SessionState {
             .collect()
     }
 
-    /// Resolve the highlighted cell from the current inspection. A mounted
-    /// packet retains its distinct network fragment even if the node underneath
-    /// is a codec field. Back and Go to use the same derivation.
+    /// Use the wire fragment under the cursor without reparenting the tree.
+    /// A folded packet or an HTTP header still belongs to its original row.
     pub fn selected_timing_field(&self) -> Option<TimingField> {
         match self.selection.anchor {
-            EntityAnchor::Transport(id) => return Some(TimingField::Http(id)),
+            EntityAnchor::Transport(id) => {
+                return Some(TimingField::Http(self.mounted_byte_record().unwrap_or(id)));
+            }
             EntityAnchor::Packet(id) if self.session.has_packet_arrivals => {
                 return Some(TimingField::Packet(id));
             }
@@ -192,10 +193,29 @@ impl SessionState {
             transport: if session.format == InputFormat::Flv {
                 "HTTP"
             } else {
-                "Packets"
+                "数据包"
             },
             container: session.format.short_label(),
         })
+    }
+
+    pub(crate) fn trace_decode_time(&mut self, frame: FrameId) -> Vec<AppEffect> {
+        let Some(f) = self.session.frame(frame) else {
+            return Vec::new();
+        };
+        if self.session.format != InputFormat::Flv {
+            return Vec::new();
+        }
+        let payload = f.payload_range.clone();
+        let effects = self.open_in_view(crate::AnalysisView::Timing, EntityAnchor::Frame(frame));
+        self.live.following = false;
+        self.timeline_axis = crate::TimelineAxisMode::Decode;
+        self.timing_mode = crate::TimingMode::Track;
+        self.inspector_tab = InspectorTab::SyntaxHex;
+        self.inspector_data_mode = InspectorDataMode::ForceHex;
+        self.select_record_field(TimingField::Decode, InputFormat::Flv, payload);
+        self.ensure_field_visible();
+        effects
     }
 
     /// Select an actual parsed field, in place. Changing the field leaves the
@@ -315,7 +335,8 @@ impl SessionState {
 mod tests {
     use super::*;
     use crate::{
-        AnalysisView, AppCommand, SyntaxScope, TimingMode, WorkspaceEngine, timing_window,
+        AnalysisView, AppCommand, RecordPartKind, SyntaxScope, TimingMode, WorkspaceEngine,
+        timing_window,
     };
     use analyzer_core::demo;
 
@@ -347,6 +368,46 @@ mod tests {
     }
 
     #[test]
+    fn rollback_and_payload_at_the_same_frame_have_independent_destinations() {
+        let (mut engine, frame) = fixture();
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Overview));
+        engine.reduce(AppCommand::SetTimelineAxis(
+            crate::TimelineAxisMode::Presentation,
+        ));
+        let before = engine.active_tab().current_position();
+        let action = engine
+            .active_tab()
+            .evidence_actions(frame)
+            .into_iter()
+            .find(|a| a.command == AppCommand::TraceDecodeTime(frame))
+            .unwrap();
+        let s = &engine.active_tab().session;
+        assert_eq!(s.truncated_nalu_size(frame), Some((64, 4)));
+        assert_eq!(
+            s.frames
+                .iter()
+                .filter(|f| s.truncated_nalu_size(f.id).is_some())
+                .count(),
+            1
+        );
+        engine.reduce(action.command);
+        let tab = engine.active_tab();
+        assert_eq!(tab.analysis_view, AnalysisView::Timing);
+        assert_eq!(tab.timing_mode, TimingMode::Track);
+        assert_eq!(tab.timeline_axis, crate::TimelineAxisMode::Decode);
+        assert_eq!(selected_name(tab), "timestamp_low24");
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), before);
+        engine.reduce(AppCommand::TraceFrame { frame, http: false });
+        let tab = engine.active_tab();
+        assert_eq!(selected_name(tab), "nalu_length");
+        assert_eq!(
+            tab.damaged_length().map(|(_, n, k)| (n, k)),
+            tab.session.truncated_nalu_size(frame)
+        );
+    }
+
+    #[test]
     fn interleaving_keeps_the_two_packet_fragments_distinct_and_back_restores_the_field() {
         let (mut engine, frame) = fixture();
         let tab = engine.active_tab();
@@ -372,7 +433,7 @@ mod tests {
         assert!(
             column.transport[1]
                 .description
-                .contains("Chunk #2 · Transport #3")
+                .contains("Chunk #2 · 传输记录 #3")
         );
         let previous = timing_window(tab, 7).unwrap().previous.unwrap();
         assert_ne!(previous.id.0 + 1, frame.0);
@@ -410,6 +471,40 @@ mod tests {
             field: column.transport[0].field,
         });
         assert_eq!(engine.active_tab().current_position(), before);
+    }
+
+    #[test]
+    fn the_fragment_under_the_cursor_can_change_without_reparenting_the_tag() {
+        let (mut engine, frame) = fixture();
+        engine.reduce(AppCommand::TraceFrame { frame, http: true });
+        let tab = engine.active_tab();
+        let anchor = tab.selection.anchor;
+        let field = tab.selection.selected_node_id;
+        let span = tab.record_map().unwrap().field_span.unwrap();
+        let parts = tab.session.http_media_spans(span);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(anchor, EntityAnchor::Transport(parts[0].record));
+        assert_eq!(tab.mounted_byte_record(), Some(parts[0].record));
+        engine.reduce(AppCommand::SelectDisplayByte(parts[1].wire.start));
+        for domain in [ByteDomain::Media, ByteDomain::Received] {
+            engine.reduce(AppCommand::SetByteDomain(domain));
+            let tab = engine.active_tab();
+            assert_eq!(tab.selection.anchor, anchor);
+            assert_eq!(tab.inspected_frame(), Some(frame));
+            assert_eq!(tab.selection.selected_node_id, field);
+            assert_eq!(tab.mounted_byte_record(), Some(parts[1].record));
+            assert_eq!(
+                tab.selected_timing_field(),
+                Some(TimingField::Http(parts[1].record))
+            );
+            assert_eq!(tab.record_map().unwrap().cursor, Some(parts[1].media.start));
+        }
+        engine.reduce(AppCommand::SetStripTransport(true));
+        assert_eq!(engine.active_tab().mounted_byte_record(), None);
+        assert_eq!(
+            engine.active_tab().record_map().unwrap().cursor,
+            Some(parts[1].media.start)
+        );
     }
 
     #[test]
@@ -481,7 +576,9 @@ mod tests {
     fn a_split_length_has_one_media_interval_and_two_verified_wire_parts() {
         let (mut engine, frame) = fixture();
         let origin = engine.active_tab().current_position();
+        assert!(engine.active_tab().record_map_open);
         engine.reduce(AppCommand::ToggleRecordMap);
+        assert!(!engine.active_tab().record_map_open);
         assert_eq!(engine.active_tab().current_position(), origin);
         let map = engine.active_tab().record_map().unwrap();
         assert_eq!(map.frame, frame);
@@ -492,13 +589,17 @@ mod tests {
         let avc = lane(SyntaxLayer::Codec);
         assert_eq!(http.len(), 2);
         assert_eq!(
-            flv.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(),
-            ["Tag header", "Media header", "Payload"]
+            flv.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            [
+                RecordPartKind::TagHeader,
+                RecordPartKind::MediaHeader,
+                RecordPartKind::Payload
+            ]
         );
-        assert_eq!(avc[0].label, "NAL length");
+        assert_eq!(avc[0].kind, RecordPartKind::NaluLength);
         assert_eq!(avc[0].range.len(), 4);
         assert_eq!(avc[1].range.len(), 4);
-        assert!(avc[1].damaged);
+        assert_eq!(avc[1].kind, RecordPartKind::TruncatedNalu);
         assert_eq!(http[0].range.end, http[1].range.start);
         assert_eq!(http[0].range.end, avc[0].range.start + 2);
         assert!(http[0].received_at.unwrap() + http[0].range.len() < http[1].received_at.unwrap());

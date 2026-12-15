@@ -1,6 +1,7 @@
 mod audio_context;
 pub mod engine_store;
 mod playback;
+pub(crate) mod previews;
 pub mod viewport;
 
 use std::collections::{HashMap, HashSet};
@@ -20,6 +21,7 @@ pub struct AppServices {
     pub engine: Entity<EngineStore>,
     pub viewport: Entity<ViewportStore>,
     pub audio_context: Entity<AudioContextStore>,
+    pub(crate) previews: Entity<previews::Previews>,
 }
 
 impl AppServices {

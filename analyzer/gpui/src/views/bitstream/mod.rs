@@ -19,23 +19,21 @@ use gpui::{
     App, ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled,
     Subscription, UniformListScrollHandle, Window, assets::IconName, div, prelude::FluentBuilder,
-    px, rems,
+    px,
 };
 use gpui_kit::component::{
-    ElementExt as _, Icon, Selectable as _, Sizable as _,
+    ElementExt as _, Icon, Sizable as _,
     breadcrumb::{Breadcrumb, BreadcrumbItem},
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    button::{Button, ButtonVariants as _},
     menu::{ContextMenuExt as _, PopupMenuItem},
     resizable::{h_resizable, resizable_panel, v_resizable},
-    tab::{Tab, TabBar},
     theme::ActiveTheme as _,
     tooltip::Tooltip,
 };
 use wire_codec::{FieldRole, NodeId, NodeStatus, SyntaxNode, SyntaxValue};
 
 use crate::{
-    actions::{NextProblem, PrevProblem},
-    components::{KeyValueRow, PanelHeader, StatusBadge},
+    components::{KeyValueRow, action, divider, icon_button, toggle, tool, workspace::toolbar},
     design::colors,
     presenters::{InspectorRenderContext, PresenterRegistry},
     stores::AppServices,
@@ -43,10 +41,32 @@ use crate::{
 
 type SplitStates = [gpui::Entity<gpui_kit::component::resizable::ResizableState>; 2];
 
+struct ComparedField {
+    session: analyzer_app::SessionId,
+    view: Weak<InspectView>,
+    node: NodeId,
+    result: Option<analyzer_app::session_state::FieldComparison>,
+    _task: gpui::Task<()>,
+}
+
+impl ComparedField {
+    fn matches(&self, tab: &SessionState) -> bool {
+        self.session == tab.id
+            && tab.selection.selected_node_id == Some(self.node)
+            && tab.analysis_view == analyzer_app::AnalysisView::Bitstream
+            && tab.inspector_tab == InspectorTab::SyntaxHex
+            && tab
+                .inspect_view
+                .as_ref()
+                .is_some_and(|view| self.view.ptr_eq(&Arc::downgrade(view)))
+    }
+}
+
 pub struct BitstreamView {
+    comparison: Option<ComparedField>,
     services: AppServices,
     hex_scroll_handle: UniformListScrollHandle,
-    problem_scroll: UniformListScrollHandle,
+    problem_scroll: crate::components::slots::RowScroll,
     problem_target: Option<(analyzer_app::SessionId, Option<analyzer_core::DiagnosticId>)>,
     tree_scroll: UniformListScrollHandle,
     text_scroll: ScrollHandle,
@@ -58,6 +78,7 @@ pub struct BitstreamView {
     hex_height: gpui::Pixels,
     hex_layout: HexLayout,
     tree_width: gpui::Pixels,
+    area_width: gpui::Pixels,
     focus_handle: FocusHandle,
     pub(crate) hex_focus: FocusHandle,
     splits: SplitStates,
@@ -146,11 +167,23 @@ impl Focusable for BitstreamView {
 
 impl BitstreamView {
     pub fn new(services: AppServices, splits: SplitStates, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
+        let sub = cx.observe(&services.engine, |this, engine, cx| {
+            if this.comparison.as_ref().is_some_and(|job| {
+                !engine
+                    .read(cx)
+                    .engine
+                    .try_active_tab()
+                    .is_some_and(|tab| job.matches(tab))
+            }) {
+                this.comparison = None;
+            }
+            cx.notify();
+        });
         Self {
+            comparison: None,
             services,
             hex_scroll_handle: UniformListScrollHandle::new(),
-            problem_scroll: UniformListScrollHandle::new(),
+            problem_scroll: Default::default(),
             problem_target: None,
             tree_scroll: UniformListScrollHandle::new(),
             text_scroll: ScrollHandle::new(),
@@ -162,6 +195,7 @@ impl BitstreamView {
             hex_height: px(0.),
             hex_layout: HexLayout::for_width(px(512.)),
             tree_width: px(520.),
+            area_width: px(0.),
             focus_handle: cx.focus_handle(),
             hex_focus: cx.focus_handle(),
             splits,
@@ -179,6 +213,142 @@ impl BitstreamView {
 
     pub(crate) fn bytes_per_row(&self) -> isize {
         self.hex_layout.columns as isize
+    }
+
+    fn heading(&self, tab: &SessionState) -> gpui::Stateful<gpui::Div> {
+        let count = tab.session.diagnostics.len();
+        let problems = tab.inspector_tab == InspectorTab::Problems;
+        let target = if problems {
+            InspectorTab::SyntaxHex
+        } else {
+            InspectorTab::Problems
+        };
+        let svc = self.services.clone();
+        let mut bar = toolbar("bitstream-tools");
+        if problems {
+            bar = bar
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("问题 · {count}")),
+                )
+                .when_some(tab.selection.selected_issue, |el, id| {
+                    el.child(format!("{} / {count}", id.0 + 1))
+                })
+                .when(count > 0, |el| {
+                    el.children([false, true].map(|forward| {
+                        let svc = self.services.clone();
+                        let (icon, label) = if forward {
+                            (IconName::ChevronDown, "下一处问题")
+                        } else {
+                            (IconName::ChevronUp, "上一处问题")
+                        };
+                        icon_button(("problem-step", usize::from(forward)), icon, label).on_click(
+                            move |_, w, cx| {
+                                svc.dispatch(AppCommand::StepProblem { forward }, Some(w), cx)
+                            },
+                        )
+                    }))
+                });
+        } else if tab.inspect_view.is_some() {
+            bar = bar.child(
+                div()
+                    .flex_none()
+                    .text_color(colors::text_secondary())
+                    .child("层次"),
+            );
+            if tab.syntax_scope.path_only {
+                let mut scope = tab.syntax_scope;
+                scope.path_only = false;
+                let back = self.services.clone();
+                bar = bar.child(
+                    tool("exit-path-view")
+                        .icon(IconName::ArrowLeft)
+                        .label("返回完整树")
+                        .tooltip("恢复之前的层次筛选")
+                        .on_click(move |_, w, cx| {
+                            back.dispatch(AppCommand::SetSyntaxScope(scope), Some(w), cx)
+                        }),
+                );
+            } else {
+                bar = bar.child(crate::widgets::layers::controls(
+                    &self.services,
+                    tab.syntax_scope,
+                    tab.syntax_layers(),
+                ));
+            }
+            if tab.can_map_record() {
+                bar = bar
+                    .child(divider())
+                    .child(crate::widgets::record_map::toggle(&self.services, tab));
+            }
+            if let Some(frame) = tab.inspected_frame()
+                && let Some(f) = tab.session.frame(frame)
+            {
+                let view = match f.kind {
+                    analyzer_core::FrameKind::Audio => Some((
+                        analyzer_app::AnalysisView::Audio,
+                        IconName::AudioLines,
+                        "听音频",
+                    )),
+                    analyzer_core::FrameKind::VideoKey | analyzer_core::FrameKind::VideoDelta => {
+                        Some((analyzer_app::AnalysisView::Video, IconName::Film, "看画面"))
+                    }
+                    _ => None,
+                };
+                if let Some((view, icon, label)) = view {
+                    let jump = self.services.clone();
+                    bar = bar.child(
+                        tool("inspect-media")
+                            .icon(icon)
+                            .label(label)
+                            .tooltip(format!("查看记录 #{} 的解码结果", frame.0))
+                            .on_click(move |_, w, cx| {
+                                jump.dispatch(
+                                    AppCommand::OpenInView {
+                                        view,
+                                        anchor: EntityAnchor::Frame(frame),
+                                    },
+                                    Some(w),
+                                    cx,
+                                )
+                            }),
+                    );
+                }
+            }
+        }
+        bar.child(div().flex_1())
+            .when(!problems, |el| {
+                el.when_some(tab.inspected_frame(), |el, frame| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_color(colors::text_secondary())
+                            .child(format!(
+                                "记录 #{} · {} B",
+                                frame.0,
+                                tab.session.frame_byte_len(frame)
+                            )),
+                    )
+                })
+            })
+            .child(
+                action("inspector-mode")
+                    .outline()
+                    .icon(if problems {
+                        IconName::ArrowLeft
+                    } else {
+                        IconName::CircleAlert
+                    })
+                    .label(if problems {
+                        "返回语法与 Hex".into()
+                    } else {
+                        format!("问题 {count}")
+                    })
+                    .on_click(move |_, w, cx| {
+                        svc.dispatch(AppCommand::SetInspectorTab(target), Some(w), cx)
+                    }),
+            )
     }
 
     fn render_syntax_and_hex(
@@ -224,6 +394,8 @@ impl BitstreamView {
                             &self.services,
                             tab,
                             &map,
+                            f32::from(self.area_width)
+                                / crate::design::current().text_size.factor(),
                         ))
                 });
             (self.render_breadcrumb_bar(tab).into_any_element(), map)
@@ -251,7 +423,7 @@ impl BitstreamView {
                 .text_color(colors::text_muted())
                 .child(
                     inspect_error
-                        .unwrap_or_else(|| "No inspectable wire layer selected.".to_owned()),
+                        .unwrap_or_else(|| "当前选择没有可供查看的语法或字节。".to_owned()),
                 )
                 .into_any_element(),
         };
@@ -319,94 +491,16 @@ fn stack_at_row_height(width: gpui::Pixels, height: gpui::Pixels, row: gpui::Pix
 
 impl Render for BitstreamView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_tab, issue_count, selected_issue, layer) = {
-            let tab = self.services.engine.read(cx).active_tab();
-            (
-                tab.inspector_tab,
-                tab.session.diagnostics.len(),
-                tab.selection.selected_issue,
-                tab.selection
-                    .lineage_stack
-                    .active_node()
-                    .map(|node| node.role.label()),
-            )
-        };
+        if self.services.engine.read(cx).active_tab().analysis_view
+            == analyzer_app::AnalysisView::Timing
+        {
+            return self.timing_outline(window, cx).into_any_element();
+        }
         let tab = self.services.engine.read(cx).active_tab();
-        let can_map = tab.can_map_record();
-        let show_map = can_map && tab.record_map_open;
-        let header_actions = if active_tab == InspectorTab::Problems && issue_count > 0 {
-            let prev = self.services.clone();
-            let next = self.services.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .text_color(colors::text_secondary())
-                .when_some(selected_issue, |el, id| {
-                    el.child(format!("{} / {issue_count}", id.0 + 1))
-                })
-                .child(
-                    ButtonGroup::new("problem-nav")
-                        .xsmall()
-                        .ghost()
-                        .child(
-                            Button::new("previous-problem")
-                                .icon(IconName::ChevronUp)
-                                .tooltip_with_action(
-                                    "Previous problem",
-                                    &PrevProblem,
-                                    Some("AnalyzerWorkbench"),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    prev.dispatch(
-                                        AppCommand::StepProblem { forward: false },
-                                        Some(window),
-                                        cx,
-                                    );
-                                }),
-                        )
-                        .child(
-                            Button::new("next-problem")
-                                .icon(IconName::ChevronDown)
-                                .tooltip_with_action(
-                                    "Next problem",
-                                    &NextProblem,
-                                    Some("AnalyzerWorkbench"),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    next.dispatch(
-                                        AppCommand::StepProblem { forward: true },
-                                        Some(window),
-                                        cx,
-                                    );
-                                }),
-                        ),
-                )
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .text_xs()
-                .text_color(colors::text_secondary())
-                .when(active_tab == InspectorTab::SyntaxHex, |el| {
-                    el.when(
-                        layer.is_some() && window.viewport_size().width > px(920.) && !self.compact,
-                        |el| el.child(div().text_color(colors::text_muted()).child("↑ ↓  Field")),
-                    )
-                    .when(!self.compact, |el| el.children(layer))
-                    .when(can_map, |el| {
-                        el.child(crate::widgets::record_map::toggle(&self.services, tab))
-                    })
-                })
-        };
-        let selected_idx = match active_tab {
-            InspectorTab::SyntaxHex => 0,
-            InspectorTab::Problems => 1,
-        };
-        let svc_tab = self.services.clone();
-
+        let active_tab = tab.inspector_tab;
+        let show_map = tab.can_map_record() && tab.record_map_open;
+        let bar = self.heading(tab);
+        let area_width = self.area_width;
         let stacked = self.stacked;
         let compact = self.compact;
         let panel = cx.entity().downgrade();
@@ -422,14 +516,18 @@ impl Render for BitstreamView {
                     };
                 let vertical = stack_inspector(bounds.size.width, height);
                 let short = height < px(206.) + metrics.row * 5.;
-                if stacked != vertical || compact != short {
+                let width = bounds.size.width;
+                if stacked != vertical || compact != short || area_width != width {
                     // Re-center once after reflow, using the new list heights.
                     // A normal repaint must leave manual scrolling alone.
                     window.on_next_frame(move |_, cx| {
                         let _ = panel.update(cx, |panel, cx| {
-                            panel.stacked = vertical;
-                            panel.compact = short;
-                            panel.reveal = InspectorReveal::default();
+                            panel.area_width = width;
+                            if panel.stacked != vertical || panel.compact != short {
+                                panel.stacked = vertical;
+                                panel.compact = short;
+                                panel.reveal = InspectorReveal::default();
+                            }
                             cx.notify();
                         });
                     });
@@ -439,30 +537,7 @@ impl Render for BitstreamView {
             .bg(colors::bg_panel())
             .flex()
             .flex_col()
-            .child(
-                PanelHeader::new()
-                    .left(
-                        TabBar::new("inspector-tabs")
-                            .underline()
-                            .xsmall()
-                            .selected_index(selected_idx)
-                            .child(Tab::new().label("Syntax & Hex"))
-                            .child(Tab::new().label(format!("Problems ({issue_count})")))
-                            .on_click(move |idx, window, cx| {
-                                let target = if *idx == 0 {
-                                    InspectorTab::SyntaxHex
-                                } else {
-                                    InspectorTab::Problems
-                                };
-                                svc_tab.dispatch(
-                                    AppCommand::SetInspectorTab(target),
-                                    Some(window),
-                                    cx,
-                                );
-                            }),
-                    )
-                    .right(header_actions),
-            )
+            .child(bar)
             .child(match active_tab {
                 InspectorTab::SyntaxHex => {
                     self.render_syntax_and_hex(window, cx).into_any_element()
@@ -472,6 +547,7 @@ impl Render for BitstreamView {
                     self.render_problems_tab(cx).into_any_element()
                 }
             })
+            .into_any_element()
     }
 }
 

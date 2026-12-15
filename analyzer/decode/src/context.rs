@@ -18,8 +18,20 @@ const MAX_TRACK_ENTRIES: usize = 16_384;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSpan {
     pub frame_id: FrameId,
+    /// Offset into the original access unit when its leading samples were
+    /// clipped by the time window or by an overlapping frame.
+    pub first_sample: usize,
     /// Half-open sample range per channel, relative to the start of this context.
     pub samples: Range<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioChannelPlot {
+    /// Signed extrema in equal per-channel time intervals, at most 8192.
+    pub waveform: Vec<(f32, f32)>,
+    /// Column-major, DC to Nyquist, 0..255 representing −96..0 dBFS.
+    /// Each column contains the peak of all overlapping Hann windows.
+    pub spectrogram: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,10 +40,9 @@ pub struct AudioContext {
     /// Interleaved samples. Only positions covered by spans were decoded.
     pub pcm: DecodedAudioChunk,
     pub spans: Vec<AudioSpan>,
-    /// Signed extrema across channels in equal time intervals.
-    pub waveform: Vec<(f32, f32)>,
-    /// Column-major, DC to Nyquist, with 0..255 representing -96..0 dBFS.
-    pub spectrogram: Vec<u8>,
+    /// Separate channel planes share a single sample clock. The view can
+    /// pool them for a heat map without losing the individual measurements.
+    pub channels: Vec<AudioChannelPlot>,
     pub columns: usize,
     pub bins: usize,
     pub skipped: usize,
@@ -47,13 +58,61 @@ impl AudioContext {
     }
 
     pub fn frame_at(&self, sample: usize) -> Option<FrameId> {
+        self.frame_sample(sample).map(|(frame, _)| frame)
+    }
+
+    pub fn frame_sample(&self, sample: usize) -> Option<(FrameId, usize)> {
         let i = self
             .spans
             .partition_point(|span| span.samples.end <= sample);
         self.spans
             .get(i)
             .filter(|span| span.samples.contains(&sample))
-            .map(|span| span.frame_id)
+            .map(|span| {
+                (
+                    span.frame_id,
+                    span.first_sample + (sample - span.samples.start),
+                )
+            })
+    }
+
+    /// RMS of just the retained part of a frame. The interval never
+    /// includes the synthetic samples used for playback across a gap.
+    pub fn span_rms(&self, id: FrameId, channel: usize) -> Option<f32> {
+        let range = self.span(id)?;
+        let stride = usize::from(self.pcm.channels);
+        if channel >= stride || range.is_empty() || range.end > self.samples() {
+            return None;
+        }
+        let sum: f64 = self.pcm.samples[range.start * stride..range.end * stride]
+            .chunks_exact(stride)
+            .map(|s| f64::from(s[channel]).powi(2))
+            .sum();
+        Some((sum / range.len() as f64).sqrt() as f32)
+    }
+
+    pub fn frequency_hz(&self, bin: usize) -> Option<f64> {
+        if self.bins < 2 || bin >= self.bins || self.pcm.sample_rate == 0 {
+            return None;
+        }
+        Some(bin as f64 * f64::from(self.pcm.sample_rate) / (2. * (self.bins - 1) as f64))
+    }
+
+    /// Return the measured column containing this sample, never the
+    /// transport padding in a gap. Invert floor(i * samples / columns)
+    /// exactly, including the short columns at non-integer boundaries.
+    pub fn spectrum_at(&self, sample: usize, channel: usize) -> Option<&[u8]> {
+        self.frame_at(sample)?;
+        let count = self.samples();
+        if sample >= count || self.columns == 0 || self.bins == 0 {
+            return None;
+        }
+        let index = ((sample as u64 + 1) * self.columns as u64 - 1) / count as u64;
+        let offset = (index as usize).checked_mul(self.bins)?;
+        self.channels
+            .get(channel)?
+            .spectrogram
+            .get(offset..offset.checked_add(self.bins)?)
     }
 
     pub fn span(&self, id: FrameId) -> Option<Range<usize>> {
@@ -275,6 +334,7 @@ fn decode_window(
             .extend_from_slice(&chunk.samples[first * stride..(first + end - start) * stride]);
         spans.push(AudioSpan {
             frame_id: stamp.id,
+            first_sample: first,
             samples: start..end,
         });
     }
@@ -315,7 +375,11 @@ fn interval(index: usize, count: usize, samples: usize) -> Range<usize> {
     edge(index)..edge(index + 1)
 }
 
-fn waveform(pcm: &DecodedAudioChunk, cancelled: &AtomicBool) -> Result<Vec<(f32, f32)>, String> {
+fn envelope(
+    pcm: &DecodedAudioChunk,
+    channel: usize,
+    cancelled: &AtomicBool,
+) -> Result<Vec<(f32, f32)>, String> {
     let stride = usize::from(pcm.channels);
     let samples = pcm.samples.len() / stride;
     let bins = samples.min(MAX_WAVEFORM_BINS);
@@ -323,12 +387,11 @@ fn waveform(pcm: &DecodedAudioChunk, cancelled: &AtomicBool) -> Result<Vec<(f32,
     for i in 0..bins {
         check_cancelled(cancelled)?;
         let range = interval(i, bins, samples);
+        let values = pcm.samples[range.start * stride..range.end * stride].chunks_exact(stride);
         output.push(
-            pcm.samples[range.start * stride..range.end * stride]
-                .iter()
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &x| {
-                    (lo.min(x), hi.max(x))
-                }),
+            values.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v[channel]), hi.max(v[channel]))
+            }),
         );
     }
     Ok(output)
@@ -336,16 +399,22 @@ fn waveform(pcm: &DecodedAudioChunk, cancelled: &AtomicBool) -> Result<Vec<(f32,
 
 // Every STFT window can cross packet boundaries within a continuous run,
 // but must be zero-padded at missing data and at either end of the context.
-fn spectrogram(
+fn analyze_channels(
     pcm: &DecodedAudioChunk,
     spans: &[AudioSpan],
     cancelled: &AtomicBool,
-) -> Result<(Vec<u8>, usize, usize), String> {
+) -> Result<(Vec<AudioChannelPlot>, usize, usize), String> {
     let stride = usize::from(pcm.channels);
     let samples = pcm.samples.len() / stride;
     let columns = samples.div_ceil(64).min(MAX_COLUMNS);
     let bins = FFT_SIZE / 2 + 1;
-    let mut image = vec![0u8; columns * bins];
+    let mut channels = Vec::with_capacity(stride);
+    for channel in 0..stride {
+        channels.push(AudioChannelPlot {
+            waveform: envelope(pcm, channel, cancelled)?,
+            spectrogram: vec![0u8; columns * bins],
+        });
+    }
     let mut fft = SpectrumAnalyzer::new(FFT_SIZE);
     let mut block = DecodedAudioChunk {
         sample_rate: pcm.sample_rate,
@@ -362,11 +431,12 @@ fn spectrogram(
             runs.push(span.samples.clone());
         }
     }
+    let mut peaks = vec![[0_f32; FFT_SIZE / 2 + 1]; stride];
     let mut run_index = 0;
     for x in 0..columns {
         check_cancelled(cancelled)?;
         let column = interval(x, columns, samples);
-        let mut peaks = [0_f32; FFT_SIZE / 2 + 1];
+        peaks.fill([0.; FFT_SIZE / 2 + 1]);
         while run_index < runs.len() && runs[run_index].end <= column.start {
             run_index += 1;
         }
@@ -389,21 +459,26 @@ fn spectrogram(
                 block.samples[pad..pad + data.len()].copy_from_slice(data);
                 block.samples[pad + data.len()..].fill(0.);
                 // Keep per-channel magnitudes so opposite phases cannot cancel.
-                for ch in 0..stride {
+                for (ch, maxima) in peaks.iter_mut().enumerate() {
                     let spectrum = fft.measure(&block, ch);
-                    for (peak, magnitude) in peaks.iter_mut().zip(spectrum.magnitudes) {
+                    for (peak, magnitude) in maxima.iter_mut().zip(spectrum.magnitudes) {
                         *peak = peak.max(magnitude);
                     }
                 }
             }
         }
-        for (value, peak) in image[x * bins..(x + 1) * bins].iter_mut().zip(peaks) {
-            *value = ((20. * peak.log10() + 96.) * (255. / 96.))
-                .round()
-                .clamp(0., 255.) as u8;
+        for (channel, maxima) in channels.iter_mut().zip(&peaks) {
+            for (value, &peak) in channel.spectrogram[x * bins..(x + 1) * bins]
+                .iter_mut()
+                .zip(maxima)
+            {
+                *value = ((20. * peak.log10() + 96.) * (255. / 96.))
+                    .round()
+                    .clamp(0., 255.) as u8;
+            }
         }
     }
-    Ok((image, columns, bins))
+    Ok((channels, columns, bins))
 }
 
 /// Analyze a PTS window around the selected packet, shifting it at track edges.
@@ -421,14 +496,12 @@ pub fn analyze_audio_context(
         spans,
         skipped,
     } = decode_window(session, selected, &stamps, bounds, cancelled)?;
-    let waveform = waveform(&pcm, cancelled)?;
-    let (spectrogram, columns, bins) = spectrogram(&pcm, &spans, cancelled)?;
+    let (channels, columns, bins) = analyze_channels(&pcm, &spans, cancelled)?;
     Ok(AudioContext {
         start_us,
         pcm,
         spans,
-        waveform,
-        spectrogram,
+        channels,
         columns,
         bins,
         skipped,
@@ -458,6 +531,12 @@ mod tests {
         assert_eq!(last.samples(), 48_000);
         assert_eq!(last.span(FrameId(63)), Some(46_976..48_000));
         assert_eq!(last.frame_at(0), Some(FrameId(17)));
+        assert_eq!(last.frame_sample(0), Some((FrameId(17), 128)));
+        assert_eq!(last.frame_sample(895), Some((FrameId(17), 1023)));
+        assert_eq!(last.frame_sample(896), Some((FrameId(18), 0)));
+        assert_eq!(last.frame_sample(48_000), None);
+        assert_eq!(last.frequency_hz(1), Some(46.875));
+        assert_eq!(last.frequency_hz(513), None);
     }
 
     #[test]
@@ -480,9 +559,24 @@ mod tests {
             assert_eq!(context.frame_at(span.samples.start), Some(span.frame_id));
             assert_eq!(context.frame_at(span.samples.end - 1), Some(span.frame_id));
         }
-        assert_eq!(context.waveform.len(), MAX_WAVEFORM_BINS);
-        assert!(context.columns <= MAX_COLUMNS);
-        assert_eq!(context.spectrogram.len(), context.columns * context.bins);
+        assert_eq!(context.channels.len(), 2);
+        for plane in &context.channels {
+            assert_eq!(plane.waveform.len(), MAX_WAVEFORM_BINS);
+            assert!(context.columns <= MAX_COLUMNS);
+            assert_eq!(plane.spectrogram.len(), context.columns * context.bins);
+        }
+        for x in 0..context.columns {
+            let span = interval(x, context.columns, context.samples());
+            for sample in [span.start, span.end - 1] {
+                let values = context.spectrum_at(sample, 1).unwrap();
+                assert_eq!(
+                    values.as_ptr(),
+                    context.channels[1].spectrogram[x * context.bins..].as_ptr()
+                );
+            }
+        }
+        assert!(context.spectrum_at(context.samples(), 0).is_none());
+        assert!(context.spectrum_at(0, 2).is_none());
     }
 
     #[test]
@@ -526,6 +620,7 @@ mod tests {
         assert_eq!(context.samples(), 8 * 1024);
         assert_eq!(context.span(FrameId(2)), None);
         assert_eq!(context.frame_at(2500), None);
+        assert!(context.spectrum_at(2500, 0).is_none());
         assert_eq!(context.frame_at(3072), Some(FrameId(3)));
         assert_eq!(context.frame_at(context.samples() - 1), None);
         assert!(
@@ -538,8 +633,12 @@ mod tests {
                 && (x + 1) * context.samples() / context.columns <= 3072
             {
                 assert!(
-                    context.spectrogram[x * context.bins..(x + 1) * context.bins]
+                    context
+                        .channels
                         .iter()
+                        .flat_map(
+                            |plane| &plane.spectrogram[x * context.bins..(x + 1) * context.bins]
+                        )
                         .all(|&v| v == 0)
                 );
             }
@@ -574,20 +673,24 @@ mod tests {
         let spans = [
             AudioSpan {
                 frame_id: FrameId(1),
+                first_sample: 0,
                 samples: 0..1024,
             },
             AudioSpan {
                 frame_id: FrameId(2),
+                first_sample: 0,
                 samples: 1024..2048,
             },
         ];
-        let waveform = waveform(&pcm, &flag).unwrap();
-        assert_eq!(waveform[16], (-0.5, 0.5));
-        let (image, columns, bins) = spectrogram(&pcm, &spans, &flag).unwrap();
-        let seam = &image[(columns / 2) * bins..(columns / 2 + 1) * bins];
-        // A full window at the boundary retains the -6.02 dBFS, 750 Hz tone.
-        assert_eq!(seam[16], 239);
-        assert!(seam[0] < 16);
+        let (planes, columns, bins) = analyze_channels(&pcm, &spans, &flag).unwrap();
+        assert_eq!(planes[0].waveform[16], (0.5, 0.5));
+        assert_eq!(planes[1].waveform[16], (-0.5, -0.5));
+        for channel in planes {
+            let seam = &channel.spectrogram[(columns / 2) * bins..(columns / 2 + 1) * bins];
+            // A full window at the boundary retains the -6.02 dBFS, 750 Hz tone.
+            assert_eq!(seam[16], 239);
+            assert!(seam[0] < 16);
+        }
     }
 
     #[test]

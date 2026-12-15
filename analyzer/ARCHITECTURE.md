@@ -109,8 +109,12 @@ flowchart TD
 streams. A chunk is one transport record including its size line, extensions,
 delimiters and data. The [live accumulator](live/src/accumulator.rs) numbers
 chunks in transmission order, separately from request and response record IDs.
-Only the payload can intersect a media packet. Signaling
-holds protocol control messages. The shared [byte projection](app/src/projection/bytes.rs)
+Only the payload can intersect a media packet. A [transport event](core/src/model.rs)
+reports its wire length from the captured HTTP record, including framing, or
+from a source range for other protocols. Both the list and inspector use the
+[same timestamp rule](app/src/projection/timing.rs). With a capture clock,
+zero is a valid first instant. A recording with no arrival clock leaves that
+instant unknown. Signaling holds protocol control messages. The shared [byte projection](app/src/projection/bytes.rs)
 maps a local syntax offset to display coordinates and back. A four-byte length
 split across chunks highlights two disjoint wire spans, leaving the framing intact.
 
@@ -171,7 +175,7 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
 | [`SelectionState`](app/src/session_state/selection.rs) | One anchor and its resolved entity IDs, lineage, preferred layer and selected syntax node. |
 | [`NavigationState` and `FilterState`](app/src/session_state/navigation.rs) | Back and forward history, saved positions, query and track visibility, ordered visible IDs, matches and cursor. |
 | [`LiveState`](app/src/session_state/live.rs) | Capture status, follow, frozen publication and pending final snapshot. |
-| [`EngineStore`](gpui/src/stores/engine_store.rs) | The engine, capture handles, job queues, per-tab pictures, histograms, thumbnails and GPUI image handles. |
+| [`EngineStore`](gpui/src/stores/engine_store.rs) | The engine, capture handles, job queues, per-tab pictures, histograms and GPUI image handles. |
 | [`ViewportStore`](gpui/src/stores/viewport.rs) | Canvas zoom, probe, hover, drag, scroll and overlay state. Semantic choices such as graph scope and the comparison target belong to the tab. |
 
 ### Navigation and comparison
@@ -180,8 +184,16 @@ Each tab owns one selection across five views. Changing views can project the
 same presentation instant onto another track. A missing interval has a
 `TrackTime` anchor with neighbors and no decoded picture or PCM of its own.
 [Locate](app/src/session_state/locate.rs) resolves record, time, byte and field
-destinations. History restores the view, syntax path, selected byte and media
-focus. Timeline selection freezes an inclusive range of source record IDs.
+destinations. The [command palette and full location form](gpui/src/layout/locate.rs)
+share that resolver. The palette accepts a record (`#7`), presentation time
+(`54ms`), byte address (`0x10`) or a field in the current tree (`nalu_length`).
+Typing only previews results. Confirmation rechecks the session and destination,
+including the anchor for local byte and field addresses. History restores the
+view, syntax path, selected byte and media focus. A position mark captures the same [navigation entry](app/src/session_state/navigation.rs),
+including the selected reference and probe. The marks menu rechecks
+the entry against the active session before restoring it. A watched field stores
+a path for comparison. A timeline selection stores inclusive source record IDs
+for export. Clearing one of these leaves the other two intact.
 
 [Compare tabs](app/src/engine/comparison.rs) checks clock availability before
 aligning two sources. An explicit swap keeps both measured endpoints and reverses
@@ -701,7 +713,12 @@ bounded inbox. `snapshot_if_changed` drains pending inputs into the
 continues. Stopping drains the tail even if the snapshot was frozen. Follow selects the last visible video frame, falling back to the last visible
 frame. Turning it off pins the selection while the timeline keeps growing. The default
 capture budget is 64 MiB of input or 200,000 records as counted by the inbox. At either
-limit, capture stops and retains the prefix so existing IDs remain valid.
+limit, capture stops and retains the prefix so existing IDs remain valid. The
+[live bar](gpui/src/layout/live_bar.rs) shows incoming counts separately from
+the indexed size of the current snapshot. Capture budget includes queued inputs,
+protocol records and reassembly. An HTTP chunk and its reconstructed FLV tags
+can therefore both contribute to the budget. Freezing holds the indexed size
+steady while received counts and budget use continue to advance.
 
 - HTTP-FLV shares [`FlvTagIndexer`](core/src/ingest/flv.rs) with file ingest. It reconstructs
   the FLV header and `PreviousTagSize` around accepted tags. RTMP, RTSP and MoQ join
@@ -733,14 +750,87 @@ already on screen. Each layer checks what it can reuse.
 
 ## GPUI composition
 
-The [workbench](gpui/src/layout/workbench.rs) owns native actions and composes
-the [view shell](gpui/src/layout/workbench/views.rs). Source tabs switch sessions.
-The five view choices change the task within a session. Layout preferences are
-keyed by view. The window retains panel visibility and split sizes when the
-last source closes. Focus, transient drawers, scroll positions and rendered
-content leave with the workbench. A narrow window can move records or the
-inspector into a drawer without changing the saved visibility.
-F6 cycles through visible regions, and closing a transient surface restores focus.
+### Native design inventory
+
+The workbench follows the final design review of 2026-12-15. The development
+[gallery](gpui/examples/gallery.rs) and the product render the same primitives.
+A host supplies data and actions. Each composed surface has a selection owner,
+a keyboard path and a fallback when evidence is unavailable. The review tabs,
+scripted answers and sample offsets belong to the prototype only.
+
+| Surface | Composition and initial state | Interaction contract |
+| --- | --- | --- |
+| Sources and tasks | Source picker, command search, marks, export and five horizontal views | Switching sources restores the session. Switching views keeps the selected entity or time. |
+| Overview | Poster with source facts, issue evidence, track rows, key pictures | A poster identifies the picture it shows. A damaged record can link to the last clean picture without replacing the selection. |
+| Timing | Layer controls, decode and presentation lanes, interleaving, timing inspector | The same record is highlighted on both lanes. An unavailable clock has no invented value. |
+| Records | Optional virtual list, category selector, size and clock columns | Reveal children independently of selecting the row. Keep separate scroll positions per source and category. |
+| Bitstream | Layer controls, proportional map, tree and continuous Hex, bit readout | Scrolling browses. Activating a byte selects the enclosing field. A split field keeps its disjoint spans in receive space. |
+| Reference graph | Picture nodes, directional edges, reference slots and paired pictures | Comparing keeps the current frame. Following a verified sample navigates and can be undone. |
+| Decode inspector | Frame facts, probe, source coverage and detailed measurements | Unknown coverage, measured zero and a used slot with zero displacement are distinct. Lock the sample before requesting details. |
+| Audio | Time window, waveform, spectrogram, channel levels and playback | The plots share a time cursor. Only a user gesture starts playback. A missing interval has no sample value. |
+| Timeline | Track ruler, video bytes, audio peaks, cursor and range | Hover previews. A drag commits once on release. The record axis handles inputs without clocks. |
+| Layout and focus | Optional panes, separators, drawers, shortcut help | F6 traverses visible regions. Escape dismisses the top overlay first. Narrowing a window preserves explicit layout choices. |
+| Live | Capture status, receive head, follow and freeze controls | Pausing follow fixes the selection. Freezing holds publication. Only stopping ends reception and publishes the tail. |
+| Export | Inclusive endpoints, alignment, configuration list and byte estimate | Preview and retry refer to the same immutable recording. Cancel leaves the source and selection intact. |
+| Appearance | Semantic palette, density, text, focus and motion | Frame type retains text and color across accents. Hit targets grow with text. |
+
+**Interaction boundaries.** The primitive owns pointer, keyboard and accessibility
+activation. One control emits one intent. A group owns the active option or minimum
+number of choices. A panel owns focus, scrolling and pointer capture. The window
+owns layout preferences. Only the session changes inspected data and navigation
+history. Expanding a row, hovering a graph, changing a split or opening a tool
+does not add a history entry.
+
+**Visual checks.** Compare the same source, selected record, density and viewport.
+Check normal, focused, selected, disabled and missing states at desktop width,
+then narrow the window and enlarge text. Exercise the ten review paths with real
+evidence before accepting a page.
+
+| Review path | Observable outcome |
+| --- | --- |
+| Follow a sample and return | The original frame, coordinates and slot return together. |
+| Inspect HEVC candidates | In the translation fixture, #5 uses #3 at zero displacement and leaves #4 unused. |
+| Inspect a split field | In the HTTP example, #9 has two pairs of length bytes in receive space and one four-byte media field. |
+| Recover from damage | The declared 64 bytes, four available bytes, DTS rollback and next clean keyframe can be inspected independently. |
+| Inspect an audio gap | Adjacent records are available without claiming silence. |
+| Measure a frequency | The context and single-frame readout agree on time and channel. |
+| Recall a mark | Visiting a field does not overwrite a saved probe or an export range. |
+| Wait for indexing | Completion enables navigation without moving the cursor. |
+| Stop following live media | Reception continues while the chosen record remains fixed. |
+| Export a range | Readback agrees with the confirmed endpoints and inserted configuration. |
+
+### Building a native view
+
+[main](gpui/src/main.rs) installs the theme, key bindings and presenter registry.
+[AnalyzerWindow](gpui/src/layout/opening.rs) owns the source picker, services
+and layout preferences. It mounts one [workbench](gpui/src/layout/workbench.rs)
+for all open sources. The [top bar](gpui/src/layout/top_bar.rs) switches sources
+through a menu. The five horizontal tabs switch tasks for the **same** source.
+The gallery runs as a separate Cargo example for development. From the
+workspace root, run `cargo run -p analyzer-gpui --example gallery` to check
+controls in isolation or `cargo run -p analyzer-gpui --bin yams-analyzer`
+to open the workbench. Pass one or more media paths after `--` to inspect
+local recordings.
+
+Start with a projection of the active session. Pass the result and callbacks to
+small controls. Compose them into a panel, then place the panel in the
+[view shell](gpui/src/layout/workbench/views.rs). A panel that needs focus,
+subscriptions or a scroll handle has a GPUI entity. A button, row or legend
+usually needs only a render function or a `RenderOnce` value. For example,
+the Timing inspector mounts the same syntax tree as Bitstream and the same
+media preview used to compare sources. Selecting a field updates the one
+session selection, even if the tree is currently in a drawer.
+
+Each view owns its saved panel visibility and split sizes for the lifetime of the
+window. Records start closed. Timing, Video and Audio start with an inspector.
+[Workspace](gpui/src/design/layout.rs) budgets in logical pixels after applying
+the text scale. Below 845 the record list uses a drawer. Below 620 the inspector
+also uses a drawer. Bitstream measures its actual panel and stores separate split
+positions for its stacked and side-by-side layouts. The window retains those
+preferences when the last source closes. Focus and transient drawers leave
+with the workbench. F6 skips covered regions. Escape dismisses a drawer before
+leaving focus mode or closing the filter.
+
 Guide (F1) displays [contextual explanations](app/src/projection/guide.rs) for
 the current selection. The projection reads the same field spans, packet mapping,
 diagnostics and timing values as the views. Toggling the note has no navigation
@@ -750,16 +840,54 @@ units to accessibility clients independently of visual truncation.
 | Layer | Responsibility | Example |
 | --- | --- | --- |
 | [Design](gpui/src/design/mod.rs) | Appearance, semantic colors, type scale and density metrics shared by the application and [gallery](gpui/examples/gallery.rs). | [Picture categories](gpui/src/design/colors.rs) keep distinct labels across themes and accent changes. |
+| [Interactions](gpui/src/interaction.rs) | Apply drawer, focus and region transitions to the saved preferences and available space. | `Transient` and `cycle_region` also run in tests without a window. |
 | [Components](gpui/src/components/mod.rs) | Small functions and `RenderOnce` values take data and callbacks. [Slots](gpui/src/components/slots/mod.rs) own recurring geometry. | [MetricCard](gpui/src/components/card.rs), [segmented controls](gpui/src/components/controls.rs), `RowSlot` and `StageShell`. |
 | [Widgets](gpui/src/widgets/mod.rs) | Compose components. Stateful `Render` entities own focus, subscriptions, scroll handles and local caches. | [Records](gpui/src/widgets/records/mod.rs) maps visible rows into a virtual list. [MediaInspector](gpui/src/widgets/inspector.rs) renders selected-frame and gap details. |
 | [Views](gpui/src/views/mod.rs) | Turn projections into a coherent analysis task. | [Overview](gpui/src/views/overview.rs) and [Timing](gpui/src/views/timing.rs) share [evidence actions](app/src/projection/overview.rs). [Bitstream](gpui/src/views/bitstream/mod.rs) combines the tree, problems and bytes. |
 | [Layout](gpui/src/layout/workbench/views.rs) | Compose views, controls and optional regions. Coordinate keyboard focus and responsive placement. | [Go to](gpui/src/layout/locate.rs), [appearance and shortcuts](gpui/src/layout/workbench/preferences.rs) and the shared timeline. |
 
-[AppServices](gpui/src/stores/mod.rs) provides three GPUI entities. `EngineStore`
-executes commands and owns native display resources. `ViewportStore` owns canvas
-interaction. [AudioContextStore](gpui/src/stores/audio_context.rs) coordinates
-window decoding and [playback](gpui/src/stores/playback.rs). Components dispatch
-semantic commands. The [presenter registry](gpui/src/presenters/registry.rs)
+[AppServices](gpui/src/stores/mod.rs) supplies four GPUI entities.
+
+| Entity | Owns |
+| --- | --- |
+| [EngineStore](gpui/src/stores/engine_store.rs) | Dispatches semantic commands, runs effects and maintains native results for each source. |
+| [ViewportStore](gpui/src/stores/viewport.rs) | Holds local zoom, pointer gestures, overlay choices and canvas measurements. |
+| [AudioContextStore](gpui/src/stores/audio_context.rs) | Requests bounded windows of PCM and time-frequency measurements. Controls [playback](gpui/src/stores/playback.rs) and its lifetime. |
+| [Previews](gpui/src/stores/previews.rs) | Requests images for the overview poster, key pictures and the visible page of the reference graph. Releases evicted images and rejects cancelled results. |
+
+The timeline owns separate visible batches of images and audio envelopes. It
+shares the `Visible` cache implementation with Previews. A source switch or
+prefix repair invalidates pending images. A verified append can reuse them.
+Panning the timeline cannot cancel requests for reference pictures.
+
+The [record list](gpui/src/widgets/records/rows.rs) caches links to frames,
+packets and coding units by ID. The three link types share [one row](gpui/src/widgets/records/frames.rs).
+Selection, color and accessibility text are resolved for the visible rows
+at render time. Changing the theme does not invalidate the media index or
+leave old colors in expanded rows. A large HTTP chunk keeps a range of packet
+indices and materializes only the requested children. With focus on Records,
+Up and Down traverse the same filtered rows, including linked entities and
+skipping read-only transcript lines. Right expands a row or enters its first
+linked child. Left returns to the parent or folds it. The list resolves the
+cursor after dispatch so a change in row count cannot displace it. One cursor
+drives keyboard movement, highlight and accessibility selection. Folding a
+child into its parent preserves the inspected entity. When text size or density
+changes, [RowScroll](gpui/src/components/slots/row_slot.rs) retains the first
+visible row and fractional offset. It reveals the cursor only if it was already
+in view, so manual browsing survives a layout change.
+
+The [overview image plan](app/src/projection/overview.rs) keeps the current
+selection, the displayed poster and the visible keyframes separate. A damaged
+frame can show an earlier clean keyframe on the same track. The caption names
+both frames and activating the poster selects the picture it actually shows.
+At narrow widths a compact source row keeps the caption above the first issue.
+A selected picture reuses its full decode. An issue list replaces the keyframe
+strip and removes those thumbnails from the request. [Thumbnail requests](runtime/src/thumbnails.rs)
+carry a size for timeline cells, cards or the single enlarged poster. The
+cache key includes that size so a small graph image cannot satisfy a poster
+request.
+
+Components dispatch semantic commands. The [presenter registry](gpui/src/presenters/registry.rs)
 selects [stage](gpui/src/widgets/stage.rs) content and byte renderers. A new
 codec parser belongs in the codec crate, independent of these rendering choices.
 
@@ -781,6 +909,32 @@ The [widget](gpui/src/widgets/record_map.rs) is shared by Timing and Bitstream.
 It draws the full field extent separately from the selected byte. Each lane
 keeps up to 64 parts near the cursor, reports omitted parts and preserves the
 scale. A click expands a lazy packet before resolving the local byte range.
+[RecordPartKind](app/src/projection/record_map.rs) identifies each segment.
+The renderer can shorten its label without changing its identity or destination.
+
+A split tag remains under the record where it was opened. Its [byte cursor](app/src/projection/bytes.rs)
+can belong to another HTTP record. The footer distinguishes that record from
+the tree root. Timing follows the fragment containing the cursor in both
+address spaces. Choosing a segment keeps the field selected. Choosing the
+gap between segments inspects the intervening framing. The [Hex pane](gpui/src/presenters/inspector/hex_ascii.rs)
+keeps row offsets in a short window and shows the column ruler when it fits.
+
+[Field comparison](app/src/session_state/fields.rs) captures the snapshot,
+inspection target and complete field path. A worker reads the adjacent records
+on that track and distinct candidates from the two reference lists. A field in
+a mounted packet uses its media record. A chunk-level field uses the neighboring
+chunks. A missing path has no value. A candidate alone cannot establish that
+the selected pixel used that reference.
+
+### Video workspace
+
+[Video](gpui/src/views/video/mod.rs) places the reference graph above the
+current picture and optional paired reference. A [reference window](gpui/src/stores/engine_store/comparison.rs)
+selects the visible page and the thumbnails to request. A [locked probe](gpui/src/views/video/inspector.rs)
+leads into prediction, reconstruction, filtering and sample dependencies.
+[Matrix fields](app/src/projection/reconstruction.rs) carry their decoding stage,
+so a translated label cannot change the highlighted measurement. Numeric grid
+text follows the rendered sample luminance under both window themes.
 
 ### Shared timeline and audio
 
@@ -789,15 +943,33 @@ its real timestamps. The [clock canvas](gpui/src/widgets/timeline/clock.rs)
 selects visible intervals and maps drags back to inclusive frame IDs. The
 [record canvas](gpui/src/presenters/timeline/mod.rs) preserves source order for
 frames and packets. [Visible media](gpui/src/widgets/timeline/media.rs) limits
-thumbnail and waveform work to bounded batches. At wide time scales the audio
-lane shows coverage until individual PCM envelopes can be resolved.
+thumbnail and waveform work to bounded batches.
+
+[VideoHistogram](app/src/projection/timeline.rs) receives the visible records of
+one track. At most 768 visible pictures are drawn at their exact presentation
+times. Pictures sharing a timestamp contribute to the same column. With more
+pictures, the projection chooses a regular interval and sums bytes by picture
+type. Missing or mixed slice information stays in a separate group. The
+[plot](gpui/src/widgets/timeline/clock/plot.rs) stacks those byte counts and
+draws diagnostics separately. The pointer reports the same interval totals
+while selection still resolves an individual record at the cursor time.
+At wide time scales the audio lane shows coverage until individual PCM
+envelopes can be resolved.
 
 [Audio](gpui/src/views/audio/mod.rs) presents a per-channel frame with its
 amplitude spectrum or a decoded context with a shared time cursor across the
 waveform and spectrogram. [The frame probe](gpui/src/views/audio/frame.rs)
 reads the exact signed PCM value at one zero-based sample index across all
-channels. Only the selected-frame analysis retains these samples. A separate
-bin cursor measures the spectrum. Navigation remembers both indices. [Audio durations](core/src/index/audio.rs) come from
+channels. A separate bin cursor measures the spectrum. Navigation remembers
+both indices. [Context decoding](decode/src/context.rs) maps window samples
+back to the original packet and frame-relative sample, including a frame
+clipped at the start of a window. The [context charts](gpui/src/views/audio/context.rs)
+share a cursor and time range. The plot and its hit testing use the same
+bounds. Waveform height adapts to the number of channels while leaving space
+for the frequency and time axes. The [playback controls](gpui/src/views/audio/controls.rs)
+adapt to the width left by the docked panels. A frequency probe can open the corresponding
+single-frame bin. The two spectra use different windows and can have different
+levels at that frequency. [Audio durations](core/src/index/audio.rs) come from
 sample counts and codec configuration. A loss interval stays distinct from
 decoded silence. Playback operates on a bounded sample window with channel and
 loop controls. Leaving the audio task or changing source stops the output.
@@ -807,7 +979,10 @@ loop controls. Leaving the audio task or changing source stops the output.
 The [range form](gpui/src/layout/export_dialog.rs) shows the requested inclusive
 record IDs, aligned output range, inserted configurations, damaged records and
 byte count. The [export plan](core/src/export/plan.rs) uses sparse prefix totals
-to bound the work of updating the preview. The [writer](core/src/export.rs)
+to bound the work of updating the preview. The builder appends export totals
+after diagnostic propagation so a long range and its partial boundary blocks
+agree on the count of affected frames. The first video frame is checked even
+when the selected range begins with audio or configuration. The [writer](core/src/export.rs)
 streams a confirmed plan to a temporary file before replacing the destination.
 Preview and output refer to the same immutable snapshot. A failed write leaves
 a [retry](gpui/src/stores/engine_store/export.rs) on its originating tab. It

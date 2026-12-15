@@ -4,9 +4,6 @@
 mod diagram;
 mod reverse;
 mod strip;
-use diagram::{branches, lane, lane_header, page_range};
-pub(super) use strip::{initial_view, render_strip};
-
 use analyzer_app::{
     AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceScope, ReferenceSlot, ReferenceUsage,
     SessionState,
@@ -17,23 +14,27 @@ use gpui::{
     StatefulInteractiveElement as _, Styled, assets::IconName, canvas, div, point,
     prelude::FluentBuilder, px,
 };
-use gpui_kit::component::{
-    Disableable as _, Selectable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    tooltip::Tooltip,
-};
+use gpui_kit::component::{Disableable as _, Sizable as _, button::Button, tooltip::Tooltip};
+pub(super) use strip::controls;
 
 use crate::{
-    components::{readout, slots::StageShell},
-    design::colors,
-    stores::{AppServices, viewport::ReferenceViewport},
+    components::readout,
+    design::{colors, metrics},
+    stores::{AppServices, engine_store::ReferenceWindow},
 };
 
-const PAGE: usize = 4;
-const ROW: f32 = 28.;
-const GAP: f32 = 4.;
-const GUTTER: f32 = 30.;
-const CENTER: f32 = 96.;
+pub(super) fn scan_status(status: analyzer_runtime::reference_scan::ScanStatus) -> &'static str {
+    use analyzer_runtime::reference_scan::ScanStatus::*;
+    match status {
+        Unscanned => "未扫描",
+        Verified => "已核实",
+        NoReferences => "无参考",
+        MissingReferences => "参考缺失",
+        Damaged => "损坏",
+        Unavailable => "无法测量",
+        ReplayLimit => "重放受限",
+    }
+}
 
 fn detail(graph: &ReferenceGraph<'_>) -> String {
     let mut text = graph.summary();
@@ -41,7 +42,7 @@ fn detail(graph: &ReferenceGraph<'_>) -> String {
         text.push('\n');
         text.push_str(&rps);
     }
-    text.push_str("\nL0 and L1 list candidates. Percentages show the visible area of this slice using each slot.\nBoth lists can cover the same area. Block scope shows which slots a locked pixel uses.");
+    text.push_str("\nL0 和 L1 列出候选帧。百分比表示该槽位覆盖的可见切片面积。\n两张表可以覆盖同一位置。锁定像素后切换到所选块可核实实际使用。");
     text
 }
 
@@ -66,7 +67,7 @@ fn percent(area: ReferenceCoverage) -> String {
 /// Cropping changes the sample count independently of the cell count.
 fn counts(area: ReferenceCoverage) -> String {
     format!(
-        "{} / {} visible luma samples · {} / {} cells on the 4×4 grid",
+        "{} / {} 可见亮度样本 · {} / {} 个 4×4 单元",
         area.used, area.total, area.used_cells, area.total_cells
     )
 }
@@ -85,29 +86,38 @@ fn slot_readout(
     paired: bool,
 ) -> SlotReadout {
     let ReferenceSlot { slice, list, index } = slot;
-    let action = if paired { "Compare with" } else { "Open" };
+    let action = if paired {
+        "对照"
+    } else {
+        "需先解码当前帧才能对照"
+    };
     let mut hint = format!("L{list}[{index}] · {action} {}", location(tab, id));
     let Some(coverage) = usage.and_then(|u| u.slot(slice, list, index)) else {
-        hint.push_str("\nCandidate · No verified coverage for this slice.");
+        hint.push_str("\n候选帧 · 当前切片尚无覆盖测量。");
         return SlotReadout {
-            label: format!("#{} · Unknown", id.0),
+            label: "候选 · 未测".into(),
             hint,
             used: false,
         };
     };
-    let label = format!("#{} · {}", id.0, percent(coverage));
+    let label = format!(
+        "{} {}",
+        if coverage.used == 0 {
+            "已测未用"
+        } else {
+            "使用"
+        },
+        percent(coverage)
+    );
     let status = if coverage.used == 0 {
-        "Unused in this slot"
+        "该槽位未用"
     } else {
-        "Used"
+        "已使用"
     };
-    hint.push_str(&format!(
-        "\n{status} · Selected slice · {}",
-        counts(coverage)
-    ));
+    hint.push_str(&format!("\n{status} · 所选切片 · {}", counts(coverage)));
     if let Some(frame) = usage.and_then(|u| u.target(id)) {
         hint.push_str(&format!(
-            "\nWhole picture · {} · {} across all slots, counted once",
+            "\n整帧 · {} · {} 所有槽位去重",
             percent(frame),
             counts(frame)
         ));
@@ -120,12 +130,12 @@ fn slot_readout(
 }
 
 fn location(tab: &SessionState, id: FrameId) -> String {
-    let mut text = format!("frame #{}", id.0);
+    let mut text = format!("帧 #{}", id.0);
     if let Some(picture) = tab.session.picture_references(id) {
         text.push_str(&format!(" · POC {}", picture.poc));
     }
     if !tab.frame_visible(id) {
-        text.push_str(" · Hidden by the current filter");
+        text.push_str(" · 已被当前筛选条件隐藏");
     }
     text
 }
@@ -137,46 +147,6 @@ fn jump(services: &AppServices, button: Button, target: EntityAnchor) -> Button 
     })
 }
 
-fn missing(graph: &ReferenceGraph<'_>, slot: String, compact: bool) -> AnyElement {
-    let skipped = graph.picture.skipped_rasl();
-    let reason = if skipped {
-        "Unavailable at random access. This RASL picture is skipped."
-    } else {
-        "No matching reference picture in the current decoding chain."
-    };
-    let explanation = format!("{slot} · {reason}");
-    div()
-        .id(gpui::SharedString::from(format!(
-            "missing-reference-{slot}"
-        )))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
-        .text_color(if skipped {
-            colors::text_secondary()
-        } else {
-            colors::warning()
-        })
-        .bg(if skipped {
-            colors::bg_elevated()
-        } else {
-            colors::warning_dim()
-        })
-        .when(compact, |el| el.h(px(20.)).px_2())
-        .when(!compact, |el| el.w_full().h(px(ROW)))
-        .child(if compact {
-            "?".to_owned()
-        } else if skipped {
-            format!("{slot}  ·  Skipped")
-        } else {
-            format!("{slot}  ·  Missing")
-        })
-        .tooltip(move |window, cx| Tooltip::new(explanation.clone()).build(window, cx))
-        .into_any_element()
-}
-
 fn reference_buffer(
     services: &AppServices,
     tab: &SessionState,
@@ -184,7 +154,7 @@ fn reference_buffer(
 ) -> impl IntoElement {
     let dpb = &graph.picture.dpb;
     let heading = format!(
-        "Reference DPB  {} → {}  ·  {}",
+        "参考帧缓冲 DPB  {} → {}  ·  {}",
         dpb.before.len(),
         dpb.after.len(),
         dpb.marking
@@ -192,10 +162,10 @@ fn reference_buffer(
     let chips = dpb.changes().map(|change| {
         let id = change.entry.frame;
         let (action, color) = match change.kind {
-            DpbAction::Added => ("Added", colors::audio()),
-            DpbAction::Released => ("Released", colors::warning()),
-            DpbAction::Retained => ("Retained", colors::text_secondary()),
-            DpbAction::Remarked(_) => ("Changed marking", colors::config()),
+            DpbAction::Added => ("加入", colors::audio()),
+            DpbAction::Released => ("释放", colors::warning()),
+            DpbAction::Retained => ("保留", colors::text_secondary()),
+            DpbAction::Remarked(_) => ("标记变更", colors::config()),
         };
         let button = Button::new(("dpb-frame", id.0 as usize))
             .xsmall()
@@ -213,398 +183,243 @@ fn reference_buffer(
         .border_t_1()
         .border_color(colors::border())
         .child(div().id("reference-dpb").child(heading).tooltip(|w, cx| {
-            Tooltip::new("Decoded picture buffer before and after reference marking. + added, − released, ST short term, LT long term. AVC shows FrameNum or LongTermFrameIdx. Retention alone does not establish use.").build(w, cx)
+            Tooltip::new("参考标记前后的解码图像缓冲。+ 加入，− 释放，ST 短期，LT 长期。AVC 显示 FrameNum 或 LongTermFrameIdx。保留不代表已使用。").build(w, cx)
         }))
         .child(div().flex().flex_wrap().gap_1().children(chips))
 }
 
-fn scope_controls(
-    services: &AppServices,
-    scope: ReferenceScope,
-    cell: Option<analyzer_core::model::PredictionCell>,
+/// Restrict an observation to the exact scope shown in the graph.
+/// In particular a measured zero vector is still a used reference.
+fn source_node(
     tab: &SessionState,
+    slot: ReferenceSlot,
+    target: Option<FrameId>,
+    cell: Option<analyzer_core::model::PredictionCell>,
     usage: Option<&ReferenceUsage>,
-    graph: &ReferenceGraph<'_>,
-    cx: &App,
-) -> gpui::Div {
-    let svc = services.clone();
-    let picker = crate::components::segmented(
-        "coverage-scope",
-        "Evidence scope",
-        scope,
-        &[
-            ("Block", ReferenceScope::Block),
-            ("Picture", ReferenceScope::Picture),
-            ("GOP", ReferenceScope::Gop),
-        ],
-        move |scope, w, cx| svc.dispatch(AppCommand::SetReferenceScope(Some(scope)), Some(w), cx),
-    );
-    let store = services.engine.read(cx);
-    let label = match scope {
-        ReferenceScope::Block => match (cell, tab.video_focus.probe) {
-            (Some(info), Some((x, y))) => format!(
-                "Decoded · ({x}, {y})  ·  {:?} · slice {}",
-                info.mode,
-                info.slice_index + 1
+    pair: Option<ReferenceSlot>,
+    can_pair: bool,
+) -> diagram::Node {
+    use diagram::{Action, Node};
+    let title = format!("L{}[{}]", slot.list, slot.index);
+    let Some(id) = target else {
+        return Node {
+            frame: None,
+            title,
+            proof: "未找到来源".into(),
+            hint: "该参考槽在当前解码链中没有匹配画面".into(),
+            action: Action::Missing,
+            used: false,
+            selected: false,
+        };
+    };
+    let row = slot_readout(tab, usage, slot, id, can_pair);
+    let (used, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block) {
+        match slot.observed(cell) {
+            Some(true) => {
+                let mv = cell
+                    .and_then(|c| slot.motion(c))
+                    .expect("observed slots have a vector");
+                (
+                    true,
+                    format!(
+                        "使用 ({:+},{:+})",
+                        f32::from(mv.dx) / 4.,
+                        f32::from(mv.dy) / 4.
+                    ),
+                )
+            }
+            Some(false) => (false, "该块未用".to_owned()),
+            None => (
+                false,
+                if tab.video_focus.probe.is_none() {
+                    "待锁定像素"
+                } else {
+                    "块无测量"
+                }
+                .to_owned(),
             ),
-            (None, Some((x, y))) => format!("({x}, {y}) · No verified motion data at this pixel"),
-            _ => "Lock a pixel on the picture to inspect motion here.".to_string(),
+        }
+    } else {
+        (row.used, row.label)
+    };
+    Node {
+        frame: Some(id),
+        title,
+        hint: row.hint,
+        proof,
+        action: if can_pair {
+            Action::Compare(slot)
+        } else {
+            Action::Unavailable
+        },
+        used,
+        selected: pair == Some(slot),
+    }
+}
+
+fn evidence_note(
+    store: &crate::stores::EngineStore,
+    scope: ReferenceScope,
+    window: &ReferenceWindow<'_>,
+) -> String {
+    let tab = store.active_tab();
+    if window.graph.picture.skipped_rasl() {
+        return "随机访问时跳过 RASL，部分候选可能在采集区间之前。".to_owned();
+    }
+    if store.scan_running() {
+        return "正在核实后续使用者。停止后保留已完成的测量。".to_owned();
+    }
+    match scope {
+        ReferenceScope::Block => match tab.video_focus.probe {
+            Some((x, y)) => {
+                format!("({x}, {y}) · 位移单位为像素，零位移也可能实际使用 · 右侧按整帧统计")
+            }
+            None => "点击画面锁定像素，再查看该块用到的 L0、L1 与位移。".into(),
         },
         ReferenceScope::Picture => {
-            let target = store
+            if let Some(pair) = store
                 .active_pair()
-                .and_then(|pair| pair.comparison.reference().map(|_| pair.target))
-                .or_else(|| {
-                    super::paired::initial_slot(services, graph, cx)
-                        .and_then(|s| s.target(graph.picture))
-                });
-            match target.and_then(|id| usage?.target(id).map(|area| (id, area))) {
-                Some((id, area)) => format!("#{} · {} · {}", id.0, percent(area), counts(area)),
-                _ => "Slice lists are parsed. Usage requires decoded blocks.".into(),
+                .filter(|p| p.comparison.reference().is_some())
+                && let Some(usage) = store
+                    .active_reference_usage()
+                    .and_then(|u| u.target(pair.target))
+            {
+                return format!(
+                    "来源 #{} 覆盖整帧 {} · 槽位按切片统计，双向预测的覆盖可能重叠",
+                    pair.target.0,
+                    percent(usage)
+                );
             }
+            if window.count(false) == 0 {
+                return if window.graph.slice().is_none() {
+                    "选择一个切片检查参考列表。"
+                } else {
+                    "当前切片没有活动参考槽。扫描 GOP 可核实后续使用者。"
+                }
+                .to_owned();
+            }
+            "选择左侧槽位对照画面 · 百分比按当前切片的可见亮度样本计算，双向预测可重叠".into()
         }
         ReferenceScope::Gop => {
-            if let Some(scan) = store.active_reference_scan() {
-                format!(
-                    "{} pictures in scope · {}",
-                    scan.frames.len(),
-                    if scan.cancelled {
-                        "partial scan"
-                    } else if scan.truncated {
-                        "bounded scan"
-                    } else {
-                        "scan results"
-                    }
-                )
+            if store.active_reference_scan().is_none() {
+                "扫描后可核实使用者。未扫描区间无法判断是否使用。".into()
             } else {
-                "Scan GOPs to verify users and compare picture order.".into()
+                "使用者仅覆盖已扫描区间 · ≈ 表示落入扫描时所选单元的样本估计值".into()
             }
         }
-    };
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(picker.flex_none())
-        .child(
-            readout("reference-scope-result", label.clone())
-                .min_w_0()
-                .text_color(colors::text_secondary())
-                .child(label),
-        )
+    }
 }
 
 pub(super) fn render_graph(
     services: &AppServices,
     tab: &SessionState,
-    graph: &ReferenceGraph<'_>,
-    usage: Option<&ReferenceUsage>,
-    view: ReferenceViewport,
-    lane_content: Option<gpui::Div>,
+    window: &ReferenceWindow<'_>,
+    lane: Option<gpui::Div>,
     cx: &App,
 ) -> AnyElement {
-    let view = view.follow(graph.frame, graph.slice().map(|s| s.sub_unit_id));
-    let viewport = services.viewport.clone();
+    use diagram::{Action, Node};
     let store = services.engine.read(cx);
     let scope = tab.video_focus.graph.unwrap_or(ReferenceScope::Picture);
+    let graph = &window.graph;
     let cell = super::paired::locked_cell(services, cx);
     let scan = store.active_reference_scan();
     let can_pair = matches!(
         store.active_decode_state(),
         Some(analyzer_decode::DecodeState::Ready(_))
     );
-    let current = store.active_pair().and_then(|p| p.comparison.reference());
-    let users = scan
-        .map(|data| data.users(graph.frame))
-        .filter(|_| !view.show_all_candidates);
-    let right_count = users.map_or(graph.dependents.len(), |ids| ids.len());
-    let slice = graph.slice();
-    let slots = slice.map_or(0, |s| s.lists[0].len() + s.lists[1].len());
-    let range = page_range(view.pages[0], slots);
-    let mut left = Vec::new();
-    let mut confirmed = Vec::with_capacity(range.len());
-    if let (Some(slice_index), Some(slice)) = (graph.slice_index, slice) {
-        for i in range {
-            let list = usize::from(i >= slice.lists[0].len());
-            let index = if list == 0 {
-                i
-            } else {
-                i - slice.lists[0].len()
-            };
-            let slot = format!("L{list}[{index}]");
-            let Some(id) = slice.lists[list][index] else {
-                confirmed.push(false);
-                left.push(missing(graph, slot, false));
-                continue;
-            };
-            let reference = ReferenceSlot {
-                slice: slice_index,
-                list,
-                index,
-            };
-            let mut readout = slot_readout(tab, usage, reference, id, can_pair);
-            if scope == ReferenceScope::Block {
-                let measured = reference.observed(cell);
-                let proof = match measured {
-                    Some(true) => {
-                        let mv = cell
-                            .and_then(|c| reference.motion(c))
-                            .expect("observed slot has a vector");
-                        format!(
-                            "Used · ({:+}, {:+}) px",
-                            f32::from(mv.dx) / 4.,
-                            f32::from(mv.dy) / 4.
-                        )
-                    }
-                    Some(false) => "Unused here".to_owned(),
-                    None => "Unmeasured".to_owned(),
-                };
-                readout.used = measured == Some(true);
-                readout.label = format!("#{}  {proof}", id.0);
-                readout.hint = format!("{proof}\n{}", readout.hint);
-            } else if let Some(coverage) = usage.and_then(|u| u.slot(slice_index, list, index)) {
-                readout.label = format!(
-                    "#{} · {} {}",
-                    id.0,
-                    if coverage.used > 0 { "Used" } else { "Unused" },
-                    percent(coverage)
-                );
-            } else {
-                readout.label = format!("#{} · Candidate", id.0);
-            }
-            confirmed.push(readout.used);
-            let btn = Button::new(("graph-slot", i))
-                .label(format!("{slot}   {}", readout.label))
-                .xsmall()
-                .outline()
-                .w_full()
-                .h(px(ROW))
-                .tooltip(readout.hint);
-            let button = if can_pair {
-                let engine = services.engine.clone();
-                btn.selected(current == Some(reference))
-                    .toggled(current == Some(reference))
-                    .on_click(move |_, _, cx| {
-                        engine.update(cx, |store, cx| store.compare_reference(reference, cx));
-                    })
-            } else {
-                jump(services, btn, EntityAnchor::Frame(id))
-            };
-            left.push(button.into_any_element());
-        }
-    }
-    let mut right = Vec::new();
-    let mut verified = Vec::new();
-    for i in page_range(view.pages[1], right_count) {
-        let (id, candidate_slice) = if let Some(ids) = users {
-            (ids[i], None)
-        } else if let Some((id, unit)) = graph.dependent_target(i) {
-            (id, Some(unit))
-        } else {
+    let pair = store.active_pair().and_then(|p| p.comparison.reference());
+    let usage = store.active_reference_usage();
+    let mut nodes = Vec::with_capacity(1 + ReferenceWindow::PAGE * 2);
+    for i in window.range(false) {
+        let Some((slot, target)) = window.reference(i) else {
             continue;
         };
-        let row = reverse::readout(tab, scan, graph.frame, id, candidate_slice);
-        verified.push(row.used);
-        let btn = Button::new(("graph-dependent", id.0 as usize))
-            .label(row.label)
-            .small()
-            .outline()
-            .w_full()
-            .h(px(ROW))
-            .tooltip(row.hint);
-        right.push(jump(services, btn, row.anchor).into_any_element());
+        nodes.push(source_node(tab, slot, target, cell, usage, pair, can_pair));
     }
-    let tooltip = detail(graph);
-    let center = div()
-        .id("selected-picture")
-        .w(px(CENTER))
+    let center = nodes.len();
+    nodes.push(Node {
+        frame: Some(graph.frame),
+        title: "当前".into(),
+        proof: format!("POC {}", graph.picture.poc),
+        hint: detail(graph),
+        action: Action::Current,
+        used: false,
+        selected: true,
+    });
+    for i in window.range(true) {
+        let Some((id, slice)) = window.dependent(i) else {
+            continue;
+        };
+        let value = reverse::readout(tab, scan, graph.frame, id, slice);
+        nodes.push(Node {
+            frame: Some(id),
+            title: if value.used { "使用" } else { "列出" }.into(),
+            proof: value.label,
+            hint: value.hint,
+            action: Action::Open(value.anchor),
+            used: value.used,
+            selected: false,
+        });
+    }
+    let height = services.viewport.read(cx).stage_size.get().height;
+    let compact = height < metrics().row * 15.;
+    let note = evidence_note(store, scope, window);
+    let explanation =
+        format!("{note}\n实线箭头从来源指向使用帧。虚线只说明在列表中，不能据此确定使用。");
+    let mut area = div()
         .flex_none()
+        .w_full()
+        .bg(colors::deck())
+        .border_b_1()
+        .border_color(colors::border())
         .flex()
         .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_1()
-        .py_2()
-        .bg(colors::field_dim())
-        .border_1()
-        .border_color(colors::field())
-        .rounded_md()
+        .gap(px(3.))
+        .py_1()
+        .px_2()
+        .text_size(metrics().small)
+        .child(strip::header(services, window, scope, cx))
+        .child(diagram::row(services, tab, nodes, center, compact, cx))
         .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(format!("#{}", graph.frame.0)),
-        )
-        .child(format!("POC {}", graph.picture.poc))
-        .when_some(slice, |el, s| el.child(format!("{:?} slice", s.slice_type)))
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx));
-    let heading = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .text_color(colors::text_secondary())
-        .child(lane_header(
-            services,
-            view,
-            0,
-            slots,
-            if scope == ReferenceScope::Block {
-                "Block sources"
-            } else {
-                "Slice sources"
-            },
-        ))
-        .child(
-            div()
-                .w(px(CENTER + GUTTER * 2.))
-                .text_center()
-                .child("Selected picture"),
-        )
-        .child(lane_header(
-            services,
-            view,
-            1,
-            right_count,
-            if users.is_some() {
-                "Direct users in scan"
-            } else {
-                "Listed by"
-            },
-        ));
-    let lines = div()
-        .w_full()
-        .h(px((left.len().max(right.len()).max(1) as f32
-            * (ROW + GAP))
-            .max(90.)))
-        .flex()
-        .items_center()
-        .child(lane(
-            left,
-            if slice.is_none() {
-                "Select a slice"
-            } else {
-                "No active references"
-            },
-        ))
-        .child(branches(confirmed, false))
-        .child(center)
-        .child(branches(verified, true))
-        .child(lane(
-            right,
-            if users.is_some() {
-                "No verified users in this scan"
-            } else {
-                "No later frame lists this picture"
-            },
-        ));
-    let note = if graph.picture.skipped_rasl() {
-        "RASL skipped at random access. Earlier candidates can be outside the capture."
-    } else {
-        "Source → current picture → later users. Solid lines show measured use. Dashed lines show list membership only."
-    };
-    let scan_note = if store.scan_running() {
-        "Measuring later pictures. Stop to keep completed results."
-    } else if scan.is_some_and(|s| s.anchor == graph.frame && s.region.is_some()) {
-        "≈ counts samples projected into the cell captured at scan start. Percentages use visible luma samples."
-    } else if scan.is_some() {
-        "Left percentages cover the selected slice. Right percentages cover each later picture. A sample can use both lists."
-    } else if cell.is_some() {
-        "Scan GOPs to measure direct users and estimate overlap with the locked cell."
-    } else if usage.is_some() && tab.video_focus.probe.is_none() {
-        "Scan GOPs to measure direct users. Lock a pixel first to include an overlap estimate."
-    } else {
-        "Scan GOPs to measure which later pictures use this one."
-    };
-    let body = div()
-        .id("reference-diagram")
-        .size_full()
-        .overflow_scroll()
-        .child(
-            div()
-                .w_full()
-                .min_w(px(584.))
-                .p_3()
+            readout("reference-legend", explanation.clone())
                 .flex()
-                .flex_col()
+                .items_center()
                 .gap_2()
-                .text_xs()
-                .child(scope_controls(services, scope, cell, tab, usage, graph, cx))
-                .when_some(scan, |el, data| {
-                    el.child(reverse::summary(services, graph, view, data))
-                })
-                .child(heading)
-                .child(lines)
+                .w_full()
+                .whitespace_nowrap()
+                .text_color(colors::text_secondary())
                 .child(
-                    readout("reference-legend", note)
-                        .text_color(colors::text_secondary())
-                        .child(note),
+                    div()
+                        .flex_none()
+                        .text_color(colors::accent())
+                        .child("→ 已证实使用"),
                 )
-                .child(
-                    readout("reference-scan-note", scan_note)
-                        .text_color(colors::text_secondary())
-                        .child(scan_note),
-                )
-                .children(lane_content)
-                .child(reference_buffer(services, tab, graph)),
+                .child(div().flex_none().child("┄ 仅列出"))
+                .child(div().flex_1().min_w_0().truncate().child(note))
+                .tooltip(move |w, cx| Tooltip::new(explanation.clone()).build(w, cx)),
         );
-    let close = services.clone();
-    let mut shell = StageShell::new(body)
-        .header_left(
-            Button::new("return-to-picture")
-                .icon(IconName::ChevronLeft)
-                .label("Close")
-                .xsmall()
-                .outline()
-                .on_click(move |_, w, cx| {
-                    close.dispatch(AppCommand::SetReferenceScope(None), Some(w), cx);
-                    viewport.update(cx, |vp, cx| {
-                        vp.video.reference_graph = None;
-                        cx.notify();
-                    })
-                }),
-        )
-        .header_left(div().text_xs().child("Reference graph"))
-        .header_left(reverse::controls(services, view, cx));
-    if let Some(index) = graph.slice_index {
-        let slices = &graph.picture.slices;
-        let step = |next: bool| {
-            let target = if next {
-                slices.get(index + 1)
-            } else {
-                index.checked_sub(1).and_then(|i| slices.get(i))
-            };
-            let btn = Button::new(("graph-slice", usize::from(next)))
-                .ghost()
-                .xsmall()
-                .icon(if next {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronLeft
-                })
-                .tooltip(if next { "Next slice" } else { "Previous slice" });
-            match target {
-                Some(slice) => jump(services, btn, EntityAnchor::SubUnit(slice.sub_unit_id)),
-                None => btn.disabled(true),
-            }
-        };
-        shell = shell
-            .header_right(step(false))
-            .header_right(
-                div()
-                    .text_xs()
-                    .child(format!("Slice {} / {}", index + 1, slices.len())),
-            )
-            .header_right(step(true));
-    } else if let Some(first) = graph.picture.slices.first() {
-        shell = shell.header_right(jump(
-            services,
-            Button::new("graph-first-slice")
-                .label("Open first slice")
-                .xsmall(),
-            EntityAnchor::SubUnit(first.sub_unit_id),
-        ));
+    if scope == ReferenceScope::Gop {
+        area = area.child(
+            div()
+                .id("reference-scan-details")
+                .flex_none()
+                .w_full()
+                .max_h((height * 0.25).clamp(px(70.), px(230.)))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when_some(scan, |el, data| {
+                            el.child(reverse::summary(services, graph, window.view, data))
+                        })
+                        .children(lane)
+                        .child(reference_buffer(services, tab, graph)),
+                ),
+        );
     }
-    shell.into_any_element()
+    area.into_any_element()
 }
 
 #[cfg(test)]
@@ -626,10 +441,77 @@ mod tests {
         };
         let slot = slot_readout(&tab, None, addr, FrameId(3), false);
         assert!(!slot.used);
-        assert_eq!(slot.label, "#3 · Unknown");
-        assert!(slot.hint.contains("L0[2] · Open frame #3"));
+        assert_eq!(slot.label, "候选 · 未测");
+        assert!(slot.hint.contains("需先解码当前帧才能对照"));
+        let node = source_node(&tab, addr, Some(FrameId(3)), None, None, None, false);
+        assert!(matches!(node.action, diagram::Action::Unavailable));
         let paired = slot_readout(&tab, None, addr, FrameId(3), true);
-        assert!(paired.hint.contains("L0[2] · Compare with frame #3"));
+        assert!(paired.hint.contains("L0[2] · 对照 帧 #3"));
+    }
+
+    #[test]
+    fn hevc_card_uses_measured_motion_and_the_probe_survives_a_round_trip() {
+        use analyzer_app::{AnalysisView, VideoComparison, WorkspaceEngine};
+        use analyzer_core::{AnalysisSession, ByteSource, InputFormat};
+        use analyzer_decode::{HybridVideoDecoder, VideoDecoder};
+        let input = include_bytes!("../../../../decode/tests/translation.h265").as_slice();
+        let session = AnalysisSession::from_source(
+            ByteSource::from_bytes("translation.h265", input.into()),
+            InputFormat::AnnexBHevc,
+        )
+        .unwrap();
+        let from = FrameId(5);
+        let probe = (32, 32);
+        let state = HybridVideoDecoder::new().decode_frame(&session, from);
+        let map = state.frame().unwrap().blocks.as_ref().unwrap();
+        let cell = map.prediction_at(probe.0, probe.1).unwrap();
+        let (mut engine, _) =
+            WorkspaceEngine::new(vec![("translation.h265".into(), None, session)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Video,
+            anchor: EntityAnchor::Frame(from),
+        });
+        assert_eq!(
+            engine.active_tab().video_focus.graph,
+            Some(ReferenceScope::Picture)
+        );
+        engine.reduce(AppCommand::SetReferenceScope(Some(ReferenceScope::Block)));
+        engine.active_tab_mut().video_focus.probe = Some(probe);
+        let used = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 1,
+        };
+        let source = |slot: ReferenceSlot, at| {
+            let tab = engine.active_tab();
+            let target = slot.target(tab.session.picture_references(from).unwrap());
+            source_node(tab, slot, target, at, None, Some(used), true)
+        };
+        let idle = source(ReferenceSlot { index: 0, ..used }, Some(cell));
+        assert_eq!(idle.frame, Some(FrameId(4)));
+        assert!(!idle.used && !idle.selected);
+        assert_eq!(idle.proof, "该块未用");
+        assert_eq!(source(used, None).proof, "块无测量");
+        let row = source(used, Some(cell));
+        assert_eq!(row.frame, Some(FrameId(3)));
+        assert!(row.used && row.selected);
+        assert_eq!(row.proof, "使用 (+0,+0)");
+        let diagram::Action::Compare(slot) = row.action else {
+            panic!("choosing a slot should only change the comparison")
+        };
+        engine.reduce(AppCommand::SetVideoComparison(Some(
+            VideoComparison::Reference(slot),
+        )));
+        assert_eq!(engine.active_tab().selection.selected_frame, Some(from));
+        let before = engine.active_tab().current_position();
+        engine.reduce(AppCommand::FollowReference {
+            from,
+            slot,
+            sample: Some(probe),
+        });
+        assert_eq!(engine.active_tab().selection.selected_frame, row.frame);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), before);
     }
 
     #[test]
@@ -651,6 +533,8 @@ mod tests {
 
     #[test]
     fn graph_pages_cover_each_slot_once_and_clamp_after_replay() {
+        const PAGE: usize = ReferenceWindow::PAGE;
+        let page_range = ReferenceWindow::page_range;
         for n in [0, 1, PAGE, PAGE + 1, PAGE * 3, 65] {
             let indices = (0..n.div_ceil(PAGE)).flat_map(|i| page_range(i, n));
             assert!(indices.eq(0..n));

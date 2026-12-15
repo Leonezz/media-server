@@ -12,13 +12,17 @@ impl BitstreamView {
                 .justify_center()
                 .text_sm()
                 .text_color(colors::text_secondary())
-                .child("No problems detected in this session")
+                .child("当前来源未发现问题")
                 .into_any_element();
         }
         let selected = tab.selection.selected_issue;
         let target = (tab.id, selected);
+        let row_height = (crate::design::metrics().row * 2.2).ceil();
+        let scroll = self
+            .problem_scroll
+            .layout(row_height, selected.map(|id| id.0 as usize));
         if self.problem_target != Some(target) {
-            self.problem_scroll.scroll_to_item(
+            scroll.scroll_to_item(
                 selected.map_or(0, |id| id.0 as usize),
                 ScrollStrategy::Nearest,
             );
@@ -43,18 +47,19 @@ impl BitstreamView {
                         };
                         let location = match (issue.frame_id, issue.packet_id) {
                             (Some(frame), Some(packet)) => {
-                                format!("Frame #{} · Packet #{}", frame.0, packet.0)
+                                format!("帧 #{} · 包 #{}", frame.0, packet.0)
                             }
-                            (Some(frame), None) => format!("Frame #{}", frame.0),
-                            (None, Some(packet)) => format!("Packet #{}", packet.0),
-                            (None, None) => "Session".to_owned(),
+                            (Some(frame), None) => format!("帧 #{}", frame.0),
+                            (None, Some(packet)) => format!("包 #{}", packet.0),
+                            (None, None) => "来源".to_owned(),
                         };
-                        let tooltip = format!("{} · {}\n{}", issue.code, issue.title, issue.detail);
+                        let (title, detail) = crate::widgets::evidence::describe(&session, issue);
+                        let tooltip = format!("{} · {title}\n{detail}", issue.code);
                         let svc = services.clone();
                         div()
                             .id(("problem-row", idx))
                             .w_full()
-                            .h(px(56.))
+                            .h(row_height)
                             .px_3()
                             .flex()
                             .items_center()
@@ -105,7 +110,7 @@ impl BitstreamView {
                                                 div()
                                                     .truncate()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .child(issue.title.clone()),
+                                                    .child(title.to_owned()),
                                             )
                                             .child(
                                                 div()
@@ -118,7 +123,7 @@ impl BitstreamView {
                                         div()
                                             .truncate()
                                             .text_color(colors::text_secondary())
-                                            .child(issue.detail.clone()),
+                                            .child(detail),
                                     ),
                             )
                             .child(
@@ -142,7 +147,7 @@ impl BitstreamView {
                     .collect()
             },
         )
-        .track_scroll(&self.problem_scroll)
+        .track_scroll(scroll)
         .flex_1()
         .min_h_0()
         .w_full()

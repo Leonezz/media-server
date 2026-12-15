@@ -14,8 +14,8 @@ use gpui::{
     StatefulInteractiveElement as _, Styled, Window, div, fill, hsla, outline, point, px,
 };
 use gpui_kit::component::{
-    Selectable as _, Sizable as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    Sizable as _,
+    button::Button,
     menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
 };
@@ -30,26 +30,32 @@ use crate::{
 };
 
 pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bool) -> AnyElement {
-    const MODES: [(BlockOverlay, &str, &str); 4] = [
+    const MODES: [(BlockOverlay, &str, &str); 6] = [
+        (BlockOverlay::Off, "画面", "仅看解码画面"),
         (
             BlockOverlay::Grid,
-            "Blocks",
-            "Inspect coding blocks, prediction and filters · Lock a pixel and hover over the readout for details",
+            "块",
+            "标出编码块和 4×4 取样单元，点击画面锁定位置",
         ),
         (
             BlockOverlay::Qp,
             "QP",
-            "Map luma QP from blue (low) to red (high) · Probes sample the source",
+            "蓝色表示较低的亮度 QP，红色表示较高的 QP",
+        ),
+        (
+            BlockOverlay::Motion,
+            "运动",
+            "按画面间距取样，箭头指向预测来源，圆点表示零位移",
         ),
         (
             BlockOverlay::References,
-            "Refs",
-            "Map reference lists used by each 4×4 cell · L0, L1 or both",
+            "参考列表",
+            "按 4×4 单元标出 L0、L1 或双向预测",
         ),
         (
             BlockOverlay::Prediction,
-            "Pred",
-            "Map prediction modes · Intra, Inter, Skip, Direct or PCM",
+            "预测",
+            "查看帧内、帧间、跳过、直接和 PCM 模式",
         ),
     ];
     let selected = video.blocks;
@@ -58,21 +64,14 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
         let label = MODES
             .iter()
             .find(|(mode, ..)| *mode == selected)
-            .map_or("Overlay", |(_, label, _)| *label);
-        return Button::new("video-overlay-menu")
+            .map_or("画面", |(_, label, _)| *label);
+        return crate::components::action("video-overlay-menu")
             .label(label)
             .dropdown_caret(true)
-            .xsmall()
             .outline()
-            .tooltip("Choose an overlay for the current picture")
+            .tooltip("切换视频图层")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                for (mode, name) in [
-                    (BlockOverlay::Off, "No overlay"),
-                    (BlockOverlay::Grid, "Blocks"),
-                    (BlockOverlay::Qp, "Luma QP"),
-                    (BlockOverlay::References, "Reference lists"),
-                    (BlockOverlay::Prediction, "Prediction modes"),
-                ] {
+                for (mode, name, _) in MODES {
                     let vp = viewport.clone();
                     menu = menu.item(PopupMenuItem::new(name).checked(mode == selected).on_click(
                         move |_, _, cx| super::update_video(&vp, cx, |v| v.blocks = mode),
@@ -82,29 +81,20 @@ pub(super) fn buttons(services: &AppServices, video: &VideoViewport, compact: bo
             })
             .into_any_element();
     }
-    let mut group = ButtonGroup::new("video-overlay").xsmall();
-    for (mode, label, tooltip) in MODES {
-        let vp = services.viewport.clone();
-        let button = Button::new(label)
-            .label(label)
-            .tooltip(tooltip)
-            .selected(mode == selected)
-            .on_click(move |_, _, cx| {
-                super::update_video(&vp, cx, |v| {
-                    v.blocks = if v.blocks == mode {
-                        BlockOverlay::Off
-                    } else {
-                        mode
-                    };
-                });
-            });
-        group = group.child(if mode == selected {
-            button.primary()
-        } else {
-            button.outline()
-        });
-    }
-    group.into_any_element()
+    crate::components::control_group()
+        .children(
+            MODES
+                .into_iter()
+                .enumerate()
+                .map(|(i, (mode, label, tooltip))| {
+                    let vp = services.viewport.clone();
+                    crate::components::choice(("video-overlay", i), selected == mode)
+                        .label(label)
+                        .tooltip(tooltip)
+                        .on_click(move |_, _, cx| super::update_video(&vp, cx, |v| v.blocks = mode))
+                }),
+        )
+        .into_any_element()
 }
 
 fn qp_color(qp: i8, depth: u8) -> Hsla {
@@ -176,8 +166,8 @@ impl Band {
             Self::L0 => ("L0", motion_color(0)),
             Self::L1 => ("L1", motion_color(1)),
             Self::Both => ("Bi", colors::escape()),
-            Self::NoRef => ("No ref", colors::delta()),
-            Self::Unknown => ("Unknown", colors::danger()),
+            Self::NoRef => ("无参考", colors::delta()),
+            Self::Unknown => ("未知", colors::danger()),
             Self::Mode(Prediction::Intra) => ("Intra", colors::audio()),
             Self::Mode(Prediction::Inter) => ("Inter", colors::field()),
             Self::Mode(Prediction::Skip) => ("Skip", colors::warning()),
@@ -206,6 +196,16 @@ fn motion_delta(mv: MotionVector, scale: f32) -> Point<Pixels> {
 fn arrow(window: &mut Window, start: Point<Pixels>, delta: Point<Pixels>, color: Hsla) {
     let (x, y) = (f32::from(delta.x), f32::from(delta.y));
     let length = x.hypot(y);
+    if length == 0. {
+        window.paint_quad(
+            fill(
+                Bounds::centered_at(start, gpui::size(px(4.), px(4.))),
+                color,
+            )
+            .corner_radii(px(2.)),
+        );
+        return;
+    }
     if length < 0.5 {
         return;
     }
@@ -236,6 +236,53 @@ fn sample_step(overlay: BlockOverlay, details: BlockDetails) -> u32 {
     }
 }
 
+/// A deterministic source-space grid. The step is a multiple of four
+/// so panning does not change samples, and large canvases stay bounded.
+fn motion_step(area: BlockRect, scale: f32) -> u32 {
+    let visual = (24. / scale.max(0.001)).ceil() as u32;
+    let budget = area.width.max(area.height).div_ceil(36);
+    visual.max(budget).max(4).next_multiple_of(4)
+}
+
+fn motion_samples(start: u32, length: u32, extent: u32, step: u32) -> impl Iterator<Item = u32> {
+    let end = start.saturating_add(length).min(extent);
+    let origin = (start / step) * step;
+    (origin..end).step_by(step as usize).filter_map(move |p| {
+        // Clip the final partial grid cell to the picture, not the viewport.
+        // Moving the viewport by one pixel cannot change a sample.
+        let coordinate = p + step.min(extent - p) / 2;
+        (start..end).contains(&coordinate).then_some(coordinate)
+    })
+}
+
+fn paint_motion_field(
+    window: &mut Window,
+    image: &VideoGeometry,
+    map: &VideoBlockMap,
+    area: BlockRect,
+) {
+    let step = motion_step(area, image.scale);
+    let crop = map.picture_geometry().crop;
+    for y in motion_samples(area.y, area.height, crop.height, step) {
+        for x in motion_samples(area.x, area.width, crop.width, step) {
+            let (Some(cell), Some(at)) = (map.prediction_at(x, y), image.pixel_center((x, y)))
+            else {
+                continue;
+            };
+            for (list, mv) in cell.motion.into_iter().enumerate() {
+                if let Some(mv) = mv {
+                    arrow(
+                        window,
+                        at,
+                        motion_delta(mv, image.scale),
+                        motion_color(list),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn dense(area: BlockRect, step: u32) -> bool {
     // Either viewport edge can cut through a cell in a cropped or panned image.
     let count = |n: u32| u64::from(n.saturating_sub(1).div_ceil(step)) + 1;
@@ -252,7 +299,10 @@ pub(super) fn overview(
     video: &VideoViewport,
     frame: &DecodedVideoFrame,
 ) -> Option<Arc<RenderImage>> {
-    if matches!(video.blocks, BlockOverlay::Off | BlockOverlay::Grid) {
+    if matches!(
+        video.blocks,
+        BlockOverlay::Off | BlockOverlay::Grid | BlockOverlay::Motion
+    ) {
         return None;
     }
     let map = frame.blocks.as_ref()?;
@@ -330,6 +380,27 @@ pub(super) fn paint(
         .and_then(|p| Some((map.at(p.0, p.1)?, image.pixel_center(p)?)));
     let clip = bounds.intersect(&image.bounds);
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        if video.blocks == BlockOverlay::Motion {
+            paint_motion_field(window, image, map, area);
+            if let Some((block, center)) = probe {
+                window.paint_quad(outline(
+                    image.block_bounds(block.cell),
+                    colors::warning(),
+                    BorderStyle::Solid,
+                ));
+                for (list, mv) in block.motion.iter().enumerate() {
+                    if let Some(mv) = mv {
+                        arrow(
+                            window,
+                            center,
+                            motion_delta(*mv, image.scale),
+                            motion_color(list),
+                        );
+                    }
+                }
+            }
+            return;
+        }
         let step = sample_step(video.blocks, first.details);
         let detail = if dense(area, step) {
             if let Some(texture) = overview {
@@ -504,19 +575,19 @@ pub(super) fn readout(
         .overflow_x_scroll();
     let Some(block) = video.probe().and_then(|(x, y)| map.at(x, y)) else {
         let details = map.at(0, 0)?.details;
-        let message = if video
+        let message = if video.blocks == BlockOverlay::Motion {
+            "按间距取样 · 箭头指向预测来源，圆点表示零位移，锁定像素查看精确值"
+        } else if video
             .visible_pixels()
             .is_some_and(|area| dense(area, sample_step(video.blocks, details)))
         {
             match video.blocks {
-                BlockOverlay::Grid => "Hover for block detail · Zoom in for the full map",
-                BlockOverlay::Qp => {
-                    "Sampled overview · Hover for exact QP · Zoom in for individual blocks"
-                }
-                _ => "Sampled overview · Hover for exact cells · Zoom in for the full map",
+                BlockOverlay::Grid => "悬停读取编码块，放大查看完整网格",
+                BlockOverlay::Qp => "概图按间距取样，悬停读取实际 QP，放大查看单个块",
+                _ => "概图按间距取样，悬停读取实际单元，放大查看完整分布",
             }
         } else {
-            "Hover to inspect a block · Lock a pixel to open its slice and references"
+            "悬停读取编码块，锁定像素可查看切片和参考帧"
         };
         if video.blocks == BlockOverlay::Qp {
             row = row.child("QP");
@@ -524,6 +595,11 @@ pub(super) fn readout(
             for qp in [low, 12, 24, 36, 51] {
                 row = row.child(swatch(qp.to_string(), qp_color(qp, frame.source_bit_depth)));
             }
+        }
+        if video.blocks == BlockOverlay::Motion {
+            row = row
+                .child(swatch("L0", motion_color(0)))
+                .child(swatch("L1", motion_color(1)));
         }
         for band in Band::legend(video.blocks) {
             let (label, color) = band.swatch();
@@ -548,10 +624,7 @@ pub(super) fn readout(
         .picture_references(frame_id)
         .and_then(|picture| project_video_block(picture, block))
     else {
-        return Some(
-            row.child("Slice reference information unavailable")
-                .into_any_element(),
-        );
+        return Some(row.child("缺少切片参考信息").into_any_element());
     };
     let locked = video.locked.is_some();
     let tooltip = probe.tooltip;
@@ -567,14 +640,14 @@ pub(super) fn readout(
             services,
             locked,
             "video-slice",
-            format!("Slice {}", block.slice_index + 1),
+            format!("切片 {}", block.slice_index + 1),
             EntityAnchor::SubUnit(probe.slice),
-            format!("Inspect this segment · Slice QP {}", block.slice_qp_y),
+            format!("查看切片语法 · 切片 QP {}", block.slice_qp_y),
         ));
     for (list, motion) in probe.motion.into_iter().enumerate() {
         let Some(motion) = motion else {
             if let Some(mv) = block.motion[list] {
-                row = row.child(format!("L{list}[{}] · Unresolved frame", mv.ref_idx));
+                row = row.child(format!("L{list}[{}] · 帧未解析", mv.ref_idx));
             }
             continue;
         };
@@ -598,7 +671,7 @@ pub(super) fn readout(
         row = row.child(
             div()
                 .text_color(colors::text_muted())
-                .child("Click to lock · Hover over the readout for details"),
+                .child("点击画面锁定，悬停读数可查看详情"),
         );
     }
     Some(row.into_any_element())
@@ -608,6 +681,39 @@ pub(super) fn readout(
 mod tests {
     use super::*;
 
+    #[test]
+    fn sampled_motion_is_bounded_and_uses_cell_aligned_steps() {
+        for (size, scale) in [
+            (64u32, 10.),
+            (1920, 0.5),
+            (3840, 1.),
+            (7680, 0.12),
+            (65535, 0.025),
+        ] {
+            let area = BlockRect {
+                x: 0,
+                y: 0,
+                width: size,
+                height: size,
+            };
+            let step = motion_step(area, scale);
+            assert!(step.is_multiple_of(4));
+            assert!(size.div_ceil(step) <= 36);
+        }
+    }
+    #[test]
+    fn panning_crops_the_motion_grid_without_moving_its_samples() {
+        let all = motion_samples(0, 101, 101, 24).collect::<Vec<_>>();
+        assert_eq!(all, [12, 36, 60, 84, 98]);
+        for start in 0..101 {
+            assert!(
+                motion_samples(start, 32, 101, 24).eq(all
+                    .iter()
+                    .copied()
+                    .filter(|n| (start..start + 32).contains(n)))
+            );
+        }
+    }
     #[test]
     fn unequal_cus_share_one_edge_and_skip_the_cropped_grid_border() {
         // A 32x32 CTU cropped by four columns. The 16x16 CU on the left

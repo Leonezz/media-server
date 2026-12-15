@@ -122,10 +122,10 @@ struct Clip {
 impl Clip {
     fn queue(self) -> Result<(), String> {
         if self.samples.is_empty() || self.samples.end > self.data.samples() {
-            return Err("Invalid audio selection".into());
+            return Err("音频选区为空或超出采样范围".into());
         }
         if !(1..=2).contains(&self.data.pcm.channels) || self.data.pcm.sample_rate == 0 {
-            return Err("Unsupported audio format".into());
+            return Err("试听需要有效的单声道或立体声样本".into());
         }
         static QUEUE: OnceLock<Result<mpsc::Sender<Clip>, String>> = OnceLock::new();
         let sender = QUEUE.get_or_init(|| {
@@ -134,13 +134,13 @@ impl Clip {
                 .name("analyzer-playback".into())
                 .spawn(move || run(rx))
                 .map(|_| tx)
-                .map_err(|err| format!("Cannot start audio worker: {err}"))
+                .map_err(|err| format!("无法启动试听线程 · {err}"))
         });
         sender
             .as_ref()
             .map_err(Clone::clone)?
             .send(self)
-            .map_err(|_| "Audio worker unavailable".into())
+            .map_err(|_| "试听线程不可用".into())
     }
 
     fn frame(&self, position: usize) -> [f32; 2] {
@@ -174,12 +174,12 @@ impl Output {
                             err.kind(),
                             CpalErrorKind::Xrun | CpalErrorKind::RealtimeDenied
                         ) {
-                            let _ = callback.set(format!("Audio output failed: {err}"));
+                            let _ = callback.set(format!("音频输出失败 · {err}"));
                         }
                     })
                     .open_sink_or_fallback()
             })
-            .map_err(|err| format!("Cannot open audio output: {err}"))?;
+            .map_err(|err| format!("无法打开音频输出设备 · {err}"))?;
         sink.log_on_drop(false);
         Ok(Self {
             sink,
@@ -414,8 +414,7 @@ mod tests {
                 samples: vec![1., -1., 0.25, -0.5, 0.75, -0.25, 1., -1.],
             },
             spans: vec![],
-            waveform: vec![],
-            spectrogram: vec![],
+            channels: vec![],
             columns: 0,
             bins: 0,
             skipped: 0,

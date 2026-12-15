@@ -480,7 +480,7 @@ mod tests {
         let graph = trace_dependencies(&session, &trace, Component::Cb, limits, || false).unwrap();
         assert_eq!(graph.nodes.len(), 3);
         let report = project_dependencies(&graph, 0).unwrap();
-        assert_eq!(report.summary, "3 samples · 1 hop");
+        assert_eq!(report.summary, "3 个采样点 · 1 层");
         assert!(report.notices.is_empty());
         let slice = &session.picture_references(id).unwrap().slices[0];
         for (list, at) in [(0, (14, 15)), (1, (18, 17))] {
@@ -488,12 +488,12 @@ mod tests {
             assert_eq!(source.address.at, at);
             assert_eq!(Some(source.address.frame), slice.lists[list][0]);
             let group = &report.groups[list];
-            assert!(group.detail.contains("Implicit weight 32 / 64"));
+            assert!(group.detail.contains("隐式权重 32 / 64"));
             assert_eq!(group.rows[0].target, Some(list + 1));
             assert!(
                 group.rows[1..]
                     .iter()
-                    .all(|row| row.target.is_none() && row.status == "Unused")
+                    .all(|row| row.target.is_none() && row.status == "未参与计算")
             );
         }
     }
@@ -733,13 +733,8 @@ mod tests {
         let mut graph = DependencyGraph::start(&session, &trace, Component::Y, limits).unwrap();
         graph.roots[1].link = Link::DecodeFailed;
         let report = project_dependencies(&graph, 0).unwrap();
-        assert!(
-            report
-                .notices
-                .iter()
-                .any(|s| s.starts_with("Decode failed"))
-        );
-        assert!(report.notices.iter().any(|s| s == "Probe limit"));
+        assert!(report.notices.iter().any(|s| s.starts_with("解码失败")));
+        assert!(report.notices.iter().any(|s| s == "达到采样上限"));
         graph.nodes[0].issue = Some("Unverified");
         assert!(
             project_dependencies(&graph, 0).unwrap().groups[0]

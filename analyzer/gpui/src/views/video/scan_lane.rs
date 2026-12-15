@@ -43,14 +43,9 @@ impl ReferenceLane {
         let decoded: Vec<_> = frames.iter().map(|f| f.id).collect();
         let order = project_reference_order(&tab.session, &decoded);
         let (basis, message) = match &order {
-            Some((PresentationBasis::Pts, _)) => ("PTS", "Display order from media timestamps"),
-            Some((PresentationBasis::Poc, _)) => {
-                ("POC", "Estimated display order by POC within each GOP")
-            }
-            None => (
-                "Unknown",
-                "Display order unavailable · missing or ambiguous timing or POC",
-            ),
+            Some((PresentationBasis::Pts, _)) => ("PTS", "按媒体时间戳排列呈现顺序"),
+            Some((PresentationBasis::Poc, _)) => ("POC", "每个 GOP 内按 POC 估算呈现顺序"),
+            None => ("未知", "时钟或 POC 缺失或不唯一，无法还原呈现顺序"),
         };
         let reveal = (tab.id, scan.anchor, selected, frames.len());
         if self.revealed != Some(reveal) {
@@ -60,19 +55,19 @@ impl ReferenceLane {
             self.revealed = Some(reveal);
         }
         let mut scope = format!(
-            "GOP scan  ·  #{}–#{}  ·  {} pictures",
+            "GOP 扫描  ·  #{}–#{}  ·  {} 帧",
             first.0,
             last.0,
             frames.len()
         );
         if scan.truncated {
-            scope.push_str("  ·  Truncated");
+            scope.push_str("  ·  已截断");
         }
         if scan.cancelled {
-            scope.push_str("  ·  Cancelled");
+            scope.push_str("  ·  已取消");
         }
         if !decoded.contains(&selected) {
-            scope.push_str(&format!("  ·  #{} outside scan", selected.0));
+            scope.push_str(&format!("  ·  #{} 在扫描范围外", selected.0));
         }
         let card =
             |frame: &ScanFrame, row| picture(services, &tab.session, scan, frame, selected, row);
@@ -129,8 +124,8 @@ impl ReferenceLane {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(label("Decode", "Frame ID"))
-                                .child(label("Display", basis)),
+                                .child(label("解码", "帧号"))
+                                .child(label("呈现", basis)),
                         )
                         .child(
                             div()
@@ -173,7 +168,7 @@ fn picture(
         || format!("#{} · POC ?", id.0),
         |p| format!("#{} · POC {}", id.0, p.poc),
     );
-    let mut tip = format!("{title} · {}", frame.status.label());
+    let mut tip = format!("{title} · {}", super::references::scan_status(frame.status));
     if let Some(time) = session.frame_time(id)
         && matches!(
             time.domain,
@@ -190,26 +185,26 @@ fn picture(
         .map(|e| (id, selected, e))
         .or_else(|| scan.edge(selected, id).map(|e| (selected, id, e)));
     let (label, color): (String, Hsla) = if current {
-        ("Selected".into(), colors::text_primary())
+        ("所选".into(), colors::text_primary())
     } else if let Some((user, target, edge)) = link {
-        tip.push_str(&format!("\n#{} lists #{}", user.0, target.0));
+        tip.push_str(&format!("\n#{} 列出 #{}", user.0, target.0));
         match edge.coverage {
             Some(area) => {
                 tip.push_str(&format!(
-                    " · {} / {} visible luma samples use this picture",
+                    " · {} / {} 个可见亮度样本使用了该画面",
                     area.used, area.total
                 ));
                 if area.used == 0 {
-                    ("Unused · 0%".into(), colors::text_secondary())
+                    ("已测未用 · 0%".into(), colors::text_secondary())
                 } else if user == id {
-                    (format!("Uses #{}", selected.0), colors::config())
+                    (format!("使用 #{}", selected.0), colors::config())
                 } else {
-                    (format!("Used by #{}", selected.0), colors::audio())
+                    (format!("被 #{} 使用", selected.0), colors::audio())
                 }
             }
             None => {
-                tip.push_str(" · Usage unknown");
-                ("Candidate".into(), colors::warning())
+                tip.push_str(" · 使用情况待核实");
+                ("候选".into(), colors::warning())
             }
         }
     } else {
@@ -218,7 +213,7 @@ fn picture(
         } else {
             colors::warning()
         };
-        (frame.status.label().into(), color)
+        (super::references::scan_status(frame.status).into(), color)
     };
     let services = services.clone();
     let button = Button::new((row, id.0 as usize))

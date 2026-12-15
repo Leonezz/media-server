@@ -1,8 +1,6 @@
 use gpui::{AnyElement, App, IntoElement, ParentElement, RenderOnce, Styled, Window, div};
 use smallvec::SmallVec;
 
-use crate::components::PanelHeader;
-
 /// Composable extension target inside [`StageShell`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
@@ -82,14 +80,10 @@ impl StageShell {
 
 impl RenderOnce for StageShell {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let mut header = PanelHeader::new().scrollable();
-        for el in self.header_left {
-            header = header.left(el);
-        }
-        for el in self.header_right {
-            header = header.right(el);
-        }
-
+        let header = crate::components::workspace::toolbar("media-stage-tools")
+            .children(self.header_left)
+            .child(div().flex_1())
+            .children(self.header_right);
         let mut viewport = div()
             .relative()
             .flex_1()

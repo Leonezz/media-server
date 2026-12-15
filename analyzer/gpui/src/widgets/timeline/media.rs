@@ -1,123 +1,25 @@
+use super::{Timeline, TimelineLayout};
 use crate::stores::engine_store::render_image;
-use analyzer_app::{SessionState, TimelineDimension, TimelineItemCategory};
-use analyzer_core::{FrameId, SourceId};
+use crate::stores::previews::Visible;
+use analyzer_app::{TimelineDimension, TimelineItemCategory};
+use analyzer_core::FrameId;
 use analyzer_runtime::waveforms::{self, Envelope};
 use gpui::{Context, RenderImage, Window};
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
-
-use super::{Timeline, TimelineLayout};
+use std::sync::Arc;
 
 pub(super) type Audio = Visible<Envelope, 1024>;
 pub(super) type Video = Visible<Arc<RenderImage>, 256>;
-const BATCH: usize = 48;
-
-struct Request {
-    ids: Vec<FrameId>,
-    stop: Arc<AtomicBool>,
-}
-impl Drop for Request {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-pub(super) struct Visible<T, const LIMIT: usize> {
-    pub(super) cache: HashMap<FrameId, Option<T>>,
-    source: Option<(SourceId, u64)>,
-    request: Option<Request>,
-}
-
-impl<T, const LIMIT: usize> Default for Visible<T, LIMIT> {
-    fn default() -> Self {
-        Self {
-            cache: HashMap::new(),
-            source: None,
-            request: None,
-        }
-    }
-}
-
-impl<T, const LIMIT: usize> Visible<T, LIMIT> {
-    /// Keep cached measurements across verified appends, including an
-    /// in-flight decode, but never accept a result after a repair.
-    fn missing(
-        &mut self,
-        tab: &SessionState,
-        visible: &[FrameId],
-        mut release: impl FnMut(T),
-    ) -> Option<Vec<FrameId>> {
-        let session = &tab.session;
-        let stable = self.source.is_some_and(|(source, revision)| {
-            source == session.source_id
-                && (revision == session.revision || session.extends_revision(revision))
-        });
-        if !stable {
-            for value in self.cache.drain().filter_map(|(_, value)| value) {
-                release(value);
-            }
-        }
-        self.source = Some((session.source_id, session.revision));
-        if let Some(job) = &self.request {
-            if !stable || !job.ids.iter().any(|id| visible.contains(id)) {
-                job.stop.store(true, Ordering::Relaxed);
-            }
-            return None;
-        }
-        if self.cache.len() + BATCH > LIMIT {
-            self.cache.retain(|id, entry| {
-                if visible.contains(id) {
-                    return true;
-                }
-                if let Some(value) = entry.take() {
-                    release(value);
-                }
-                false
-            });
-        }
-        let ids: Vec<_> = visible
-            .iter()
-            .copied()
-            .filter(|id| !self.cache.contains_key(id))
-            .take(BATCH)
-            .collect();
-        (!ids.is_empty()).then_some(ids)
-    }
-
-    fn start(&mut self, ids: &[FrameId]) -> Arc<AtomicBool> {
-        let stop = Arc::new(AtomicBool::new(false));
-        self.request = Some(Request {
-            ids: ids.to_vec(),
-            stop: stop.clone(),
-        });
-        stop
-    }
-
-    fn finish(&mut self, results: impl IntoIterator<Item = (FrameId, Option<T>)>) {
-        if let Some(req) = self.request.take()
-            && !req.stop.load(Ordering::Relaxed)
-        {
-            self.cache.extend(results);
-        }
-    }
-}
-
 impl Audio {
     pub(super) fn hint(&self, id: FrameId) -> String {
         match self.cache.get(&id) {
-            None => "Measuring audio…".into(),
-            Some(None) => "No decoded samples".into(),
+            None => "正在分析音频…".into(),
+            Some(None) => "未解出采样".into(),
             Some(Some(peaks)) => {
                 let peak = peaks.iter().copied().fold(0., f32::max);
                 if peak == 0. {
-                    "PCM · silence".into()
+                    "PCM · 静音".into()
                 } else {
-                    format!("PCM peak {:.1} dBFS", 20. * peak.log10())
+                    format!("PCM 峰值 {:.1} dBFS", 20. * peak.log10())
                 }
             }
         }
@@ -215,8 +117,9 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_app::SessionId;
+    use analyzer_app::{SessionId, SessionState};
     use analyzer_core::{AnalysisSession, demo};
+    use std::sync::atomic::Ordering;
     #[test]
     fn cache_separates_missing_silent_and_cancelled_and_invalidates_on_source_change() {
         let fresh = || {
@@ -236,17 +139,13 @@ mod tests {
         audio.cache.insert(ids[0], None);
         audio.cache.insert(ids[1], Some([0.; waveforms::BINS]));
         assert!(audio.missing(&a, &ids, drop).is_none());
-        assert!(audio.hint(ids[0]).contains("No decoded"));
-        assert!(audio.hint(ids[1]).contains("silence"));
-        let stop = Arc::new(AtomicBool::new(false));
-        audio.request = Some(Request {
-            ids: ids.to_vec(),
-            stop: stop.clone(),
-        });
+        assert!(audio.hint(ids[0]).contains("未解出采样"));
+        assert!(audio.hint(ids[1]).contains("静音"));
+        let stop = audio.start(&ids);
         let b = fresh();
         assert!(audio.missing(&b, &ids, drop).is_none());
         assert!(stop.load(Ordering::Relaxed) && audio.cache.is_empty());
-        audio.request = None;
+        audio.finish([]);
         assert_eq!(audio.missing(&b, &ids, drop).unwrap(), ids);
     }
 }

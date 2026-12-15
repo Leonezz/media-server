@@ -28,7 +28,7 @@ impl InspectorPresenter for HexAsciiPresenter {
     fn render(
         &self,
         ctx: &InspectorRenderContext<'_>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let view = ctx.view;
@@ -53,11 +53,20 @@ impl InspectorPresenter for HexAsciiPresenter {
             ctx.hex_scroll_handle
                 .scroll_to_item(offset / columns, ScrollStrategy::Center);
         }
+        let slices = highlight_bytes
+            .as_ref()
+            .map(|range| projection.display_ranges(range.clone()))
+            .unwrap_or_default();
         let summary = match &highlight_bytes {
+            Some(_) if slices.is_empty() => {
+                format!("在 {} 中没有对应的字节", projection.domain.label())
+            }
             Some(field) => projection.describe_field(field.clone()),
-            None if ctx.selected_node.is_some() => "Derived value · no stored bytes".to_string(),
+            None if ctx.selected_node.is_some() => "派生值 · 无存储字节".to_string(),
             None => format!("{total_bytes} B"),
         };
+        let m = crate::design::metrics();
+        let show_columns = room_for_ruler(ctx.pane_height, m.row, m.toolbar, slices.len() > 1);
         let ebsp_set = Arc::new(ctx.ebsp_set.clone());
         let services = ctx.services.clone();
         let mono_font = cx.theme().mono_font_family.clone();
@@ -96,8 +105,8 @@ impl InspectorPresenter for HexAsciiPresenter {
                         .trigger(
                             Button::new("show-bits")
                                 .xsmall()
-                                .label("Bits")
-                                .tooltip("Inspect individual bits in this field"),
+                                .label("位展开")
+                                .tooltip("查看该字段的每一位"),
                         )
                         .content(move |_, window, cx| {
                             let tab = services.engine.read(cx).active_tab();
@@ -126,18 +135,14 @@ impl InspectorPresenter for HexAsciiPresenter {
                         .flex()
                         .items_center()
                         .gap_2()
+                        .child(legend_chip("流", colors::bg_panel(), colors::text_muted()))
                         .child(legend_chip(
-                            "Stream",
-                            colors::bg_canvas(),
-                            colors::text_muted(),
-                        ))
-                        .child(legend_chip(
-                            "Layer",
+                            "当前结构",
                             colors::bg_surface(),
                             colors::text_secondary(),
                         ))
                         .child(legend_chip(
-                            "Field",
+                            "所选字段",
                             colors::field_dim(),
                             colors::text_primary(),
                         ))
@@ -158,6 +163,16 @@ impl InspectorPresenter for HexAsciiPresenter {
             .font_family(mono_font)
             .flex()
             .flex_col()
+            .when(slices.len() > 1, |el| {
+                el.child(fragment_bar(
+                    &slices,
+                    cursor.and_then(|i| projection.to_display(i)),
+                    columns < 16,
+                    &services,
+                    window,
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .flex_1()
@@ -165,9 +180,11 @@ impl InspectorPresenter for HexAsciiPresenter {
                     .w_full()
                     .id("hex-horizontal")
                     .overflow_x_scroll()
-                    .bg(colors::bg_canvas())
+                    .bg(colors::bg_panel())
                     .px_2()
-                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .when(show_columns, |el| el.child(column_ruler(columns, ascii)))
                     .child(
                         uniform_list("hex-ascii-virtual", row_count, {
                             let projection = projection.clone();
@@ -196,7 +213,9 @@ impl InspectorPresenter for HexAsciiPresenter {
                             px(88. + (columns * 22) as f32)
                                 * crate::design::current().text_size.factor(),
                         )
-                        .size_full(),
+                        .w_full()
+                        .flex_1()
+                        .min_h_0(),
                     ),
             )
             .child(legend)
@@ -205,6 +224,189 @@ impl InspectorPresenter for HexAsciiPresenter {
             })
             .into_any_element()
     }
+}
+
+/// Always keep absolute row offsets, byte selection and the bit tool. In
+/// short panes give at least three data rows priority over the column guide.
+fn room_for_ruler(
+    height: gpui::Pixels,
+    row: gpui::Pixels,
+    toolbar: gpui::Pixels,
+    split: bool,
+) -> bool {
+    let tools = if split { toolbar * 2. } else { toolbar };
+    height >= tools + row * 5.
+}
+
+const FRAGMENTS_PER_PAGE: usize = 4;
+
+fn fragment_page(ranges: &[Range<usize>], cursor: Option<usize>) -> usize {
+    cursor
+        .and_then(|offset| {
+            let i = ranges.partition_point(|r| r.end <= offset);
+            ranges
+                .get(i)
+                .filter(|r| r.contains(&offset))
+                .map(|_| i / FRAGMENTS_PER_PAGE)
+        })
+        .unwrap_or_default()
+}
+
+/// Address the displayed byte, not the ordinal within an assembled field.
+/// A boundary button selects the actual intervening HTTP framing.
+fn fragment_bar(
+    ranges: &[Range<usize>],
+    cursor: Option<usize>,
+    compact: bool,
+    services: &AppServices,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Stateful<gpui::Div> {
+    // Browsing the ranges of a composite field must not select a child.
+    // Reset to the actual cursor when the field or address domain changes.
+    let key = format!(
+        "range-page-{}-{}-{}-{cursor:?}",
+        ranges[0].start,
+        ranges[ranges.len() - 1].end,
+        ranges.len()
+    );
+    let page = window.use_keyed_state(key, cx, |_, _| fragment_page(ranges, cursor));
+    let first = *page.read(cx) * FRAGMENTS_PER_PAGE;
+    let end = (first + FRAGMENTS_PER_PAGE).min(ranges.len());
+    let mut bar = div()
+        .id("wire-fragments")
+        .w_full()
+        .flex_none()
+        .overflow_x_scroll()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .border_b_1()
+        .border_color(colors::border())
+        .text_size(crate::design::metrics().small)
+        .whitespace_nowrap()
+        .when(!compact || ranges.len() > FRAGMENTS_PER_PAGE, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_color(colors::text_secondary())
+                    .child(format!("分为 {} 段", ranges.len())),
+            )
+        });
+    if ranges.len() > FRAGMENTS_PER_PAGE {
+        use gpui::assets::IconName;
+        use gpui_kit::component::Disableable as _;
+        let button = |forward: bool| {
+            let page = page.clone();
+            let (icon, name, off) = if forward {
+                (IconName::ChevronRight, "下组分段", end == ranges.len())
+            } else {
+                (IconName::ChevronLeft, "上组分段", first == 0)
+            };
+            crate::components::icon_button(("more-segments", usize::from(forward)), icon, name)
+                .disabled(off)
+                .on_click(move |_, _, cx| {
+                    page.update(cx, |page, cx| {
+                        *page = if forward {
+                            *page + 1
+                        } else {
+                            page.saturating_sub(1)
+                        };
+                        cx.notify();
+                    })
+                })
+        };
+        bar = bar
+            .child(button(false))
+            .child(format!("{}–{end}", first + 1))
+            .child(button(true));
+    }
+    for (i, range) in ranges.iter().enumerate().take(end).skip(first) {
+        if let Some(prev) = i.checked_sub(1).map(|j| &ranges[j])
+            && prev.end < range.start
+        {
+            let gap = prev.end;
+            let svc = services.clone();
+            bar = bar.child(
+                crate::components::tool(("fragment-gap", i))
+                    .flex_none()
+                    .when(compact, |b| b.px(px(3.)))
+                    .label(format!("间隔 {} B", range.start - gap))
+                    .tooltip(format!("检查两段之间的字节 · 从 0x{gap:X} 开始"))
+                    .on_click(move |_, w, cx| {
+                        svc.dispatch(AppCommand::SelectDisplayByte(gap), Some(w), cx)
+                    }),
+            );
+        }
+        let offset = range.start;
+        let svc = services.clone();
+        bar = bar.child(
+            crate::components::tool(("fragment-part", i))
+                .flex_none()
+                .when(compact, |b| b.px(px(4.)))
+                .text_color(colors::field())
+                .bg(colors::field_dim())
+                .when(cursor.is_some_and(|p| range.contains(&p)), |b| {
+                    b.bg(colors::field()).text_color(colors::bg_panel())
+                })
+                .label(format!("0x{offset:X} · {} B", range.len()))
+                .tooltip(format!(
+                    "定位第 {} 段 · 0x{offset:X}–0x{:X}",
+                    i + 1,
+                    range.end - 1
+                ))
+                .on_click(move |_, w, cx| {
+                    svc.dispatch(AppCommand::SelectDisplayByte(offset), Some(w), cx)
+                }),
+        );
+    }
+    bar
+}
+
+fn column(index: usize, count: usize, ascii: bool) -> gpui::Div {
+    let width = (if ascii { 8. } else { 20. }) * crate::design::current().text_size.factor();
+    div()
+        .flex_none()
+        .w(px(width))
+        .when(!ascii && index == 7 && count > 8, |el| el.mr_2())
+}
+
+fn column_ruler(count: usize, ascii: bool) -> gpui::Div {
+    let scale = crate::design::current().text_size.factor();
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(crate::design::metrics().row - px(3.))
+        .border_b_1()
+        .border_color(colors::rule())
+        .text_size(crate::design::metrics().small)
+        .text_color(colors::text_muted())
+        .child(div().w(px(72.) * scale).flex_none().child("偏移"))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .gap(px(2.))
+                .children((0..count).map(|i| {
+                    column(i, count, false)
+                        .text_center()
+                        .child(format!("{i:02X}"))
+                })),
+        )
+        .when(ascii, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .pl_2()
+                    .border_l_1()
+                    .border_color(colors::border())
+                    .child("ASCII"),
+            )
+        })
 }
 
 fn legend_chip(label: &'static str, bg: gpui::Hsla, fg: gpui::Hsla) -> impl IntoElement {
@@ -238,11 +440,7 @@ fn render_hex_row(
 
     // Both byte columns must agree on selection, escape priority and address space.
     let cell = |col: usize, ascii: bool| {
-        let width = (if ascii { 8. } else { 20. }) * crate::design::current().text_size.factor();
-        let slot = div()
-            .flex_none()
-            .w(px(width))
-            .when(!ascii && col == 7 && columns > 8, |el| el.mr_2());
+        let slot = column(col, columns, ascii);
         let Some(&byte) = bytes.get(col) else {
             return slot.into_any_element();
         };
@@ -253,13 +451,13 @@ fn render_hex_row(
         let (bg, fg) = if local.is_some_and(|i| ebsp_set.contains(&(i as u32))) {
             (colors::escape_dim(), colors::escape())
         } else if picked {
-            (colors::field(), colors::bg_canvas())
+            (colors::field(), colors::bg_panel())
         } else if local.is_some_and(|i| highlight.is_some_and(|r| r.contains(&i))) {
-            (colors::field().opacity(0.36), colors::text_primary())
+            (colors::field().opacity(0.22), colors::text_primary())
         } else if local.is_some() {
             (colors::bg_surface(), colors::text_secondary())
         } else {
-            (colors::bg_canvas(), colors::text_muted())
+            (colors::bg_panel(), colors::text_muted())
         };
         let label = if ascii {
             if byte.is_ascii_graphic() || byte == b' ' {
@@ -268,7 +466,7 @@ fn render_hex_row(
                 ".".to_owned()
             }
         } else {
-            format!("{byte:02x}")
+            format!("{byte:02X}")
         };
         let svc = services.clone();
         slot.id((if ascii { "asc-b" } else { "hex-b" }, index))
@@ -284,7 +482,7 @@ fn render_hex_row(
             })
             .cursor_pointer()
             .tooltip(move |window, cx| {
-                Tooltip::new(format!("0x{absolute:06x} · {byte:02X} · {byte:08b}"))
+                Tooltip::new(format!("0x{absolute:06X} · {byte:02X} · {byte:08b}"))
                     .build(window, cx)
             })
             .on_click(move |_, window, cx| {
@@ -297,12 +495,12 @@ fn render_hex_row(
 
     // Expose a row at a time rather than sixteen additional tab stops. The
     // active byte is announced separately and keyboard navigation stays local.
-    let mut label = format!("Offset 0x{start:X}");
+    let mut label = format!("偏移 0x{start:X}");
     for (column, byte) in bytes.iter().enumerate() {
         use std::fmt::Write as _;
         let _ = write!(label, " {byte:02X}");
         if cursor.is_some_and(|i| projection.to_local(start + column) == Some(i)) {
-            label.push_str(" selected");
+            label.push_str(" 已选");
         }
     }
     div()
@@ -314,13 +512,13 @@ fn render_hex_row(
         .flex()
         .items_center()
         .gap_2()
-        .text_xs()
+        .text_size(crate::design::metrics().small)
         .child(
             div()
                 .w(px(72.) * crate::design::current().text_size.factor())
                 .flex_none()
                 .text_color(colors::text_muted())
-                .child(format!("{:08x}:", start)),
+                .child(format!("{start:08X}")),
         )
         .child(
             div()
@@ -368,8 +566,8 @@ fn render_bit_magnifier(
     let span = node.span;
     let bytes = magnifier_bytes(span, view.raw_bytes.len());
     let order = match span.bit_order {
-        BitOrder::Msb0 => "MSB first",
-        BitOrder::Lsb0 => "LSB first",
+        BitOrder::Msb0 => "高位在前",
+        BitOrder::Lsb0 => "低位在前",
     };
     div()
         .w_full()
@@ -423,7 +621,7 @@ fn render_bit_magnifier(
                     let byte = view.raw_bytes[offset];
                     let address = projection
                         .to_display(offset)
-                        .map_or_else(|| "—".into(), |a| format!("{a:04x}"));
+                        .map_or_else(|| "—".into(), |a| format!("{a:04X}"));
                     let escape = view
                         .tree
                         .ebsp_escapes
@@ -448,9 +646,9 @@ fn render_bit_magnifier(
                             let selected = !escape && span.contains_bit(pos);
                             let svc = services.clone();
                             let state = if escape {
-                                " · escape byte"
+                                " · 防竞争字节"
                             } else if selected {
-                                " · inside field"
+                                " · 字段内"
                             } else {
                                 ""
                             };
@@ -510,6 +708,26 @@ fn render_bit_magnifier(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fragment_strip_cannot_consume_the_last_hex_rows() {
+        assert!(!room_for_ruler(px(189.), px(35.), px(48.), false));
+        assert!(room_for_ruler(px(240.), px(35.), px(48.), false));
+        assert!(!room_for_ruler(px(240.), px(35.), px(48.), true));
+        assert!(room_for_ruler(px(300.), px(35.), px(48.), true));
+    }
+
+    #[test]
+    fn fragment_pages_follow_the_actual_wire_offset_and_skip_delimiters() {
+        let ranges = (0..10)
+            .map(|i| 100 + i * 8..102 + i * 8)
+            .collect::<Vec<_>>();
+        assert_eq!(fragment_page(&ranges, None), 0);
+        assert_eq!(fragment_page(&ranges, Some(125)), 0);
+        assert_eq!(fragment_page(&ranges, Some(132)), 1);
+        assert_eq!(fragment_page(&ranges, Some(134)), 0);
+        assert_eq!(fragment_page(&ranges, Some(173)), 2);
+    }
 
     #[test]
     fn magnifier_honors_reader_order_and_physical_span() {

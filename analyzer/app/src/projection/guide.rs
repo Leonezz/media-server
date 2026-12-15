@@ -35,54 +35,54 @@ impl SessionState {
     fn source_guide(&self) -> ContextGuide {
         if let Some(coverage) = self.coverage {
             return guide(
-                "Partial source",
+                "已索引的部分",
                 if coverage.task.is_some() {
-                    "Only indexed records contribute to the totals. Go to a later time to request another preview. When ready, you choose when to move."
+                    "统计只包含已建立索引的记录。可以先定位到后面的时间，索引就绪后再决定何时前往。"
                 } else {
-                    "The index ended early. Only complete records in this prefix can be inspected or exported."
+                    "索引提前结束。当前只能检查和导出已读取的完整记录。"
                 },
             );
         }
         if self.live.is_live {
             return guide(
-                "Capture and inspection",
+                "采集与查看",
                 if self.live.paused {
-                    "Freeze holds the displayed snapshot while data keeps arriving. Resume to see new records, or stop capture to inspect the final snapshot."
+                    "画面和列表已冻结，后台仍在接收。恢复更新可查看新增记录，停止采集后可查看最后一批数据。"
                 } else {
-                    "Turn off Follow to keep your place as records arrive. Freeze also holds the displayed record list. Stop ends the capture."
+                    "暂停跟随可以固定当前记录。冻结还会暂停刷新列表，接收会持续到停止采集。"
                 },
             );
         }
         if self.session.diagnostics.is_empty() {
             return guide(
-                "Explore this source",
-                "Choose a track to inspect it at the current time. Use Timing for order and Bitstream for the bytes behind each record.",
+                "从轨道开始",
+                "选择轨道，查看当前时间对应的内容。去「时序」比较先后顺序，去「码流」核对原始字节。",
             );
         }
         guide(
-            "Start with a problem",
-            "Select an issue to reveal its evidence. Compare timestamps in Timing or follow the affected field in Bitstream. Back restores your previous position.",
+            "从问题开始",
+            "选择一条问题，可以在「时序」核对时间戳，也可以在「码流」展开相关字段。后退会回到原来的位置。",
         )
     }
 
     fn clock_guide(&self) -> ContextGuide {
         let Some(window) = timing_window(self, 1) else {
             return guide(
-                "Choose a media record",
-                "Select a frame or a linked packet to compare its clocks. Transport framing can also be inspected directly in Bitstream.",
+                "选择媒体记录",
+                "选择一帧或关联的数据包来比较时钟。传输层的头部和分隔符可在「码流」中直接查看。",
             );
         };
         let p = window.selected();
         if self.timing_mode == crate::TimingMode::ByteMap && self.can_map_record() {
             return guide(
-                "Byte map",
-                "Each row uses the same media byte scale. Select a part to locate its bytes. Only the data carried by HTTP appears here. Inspect opens the full wire record for a selected chunk.",
+                "字节分布",
+                "各行共用媒体字节刻度，HTTP 行只画出承载媒体的部分。点选分段，再到「码流」查看完整的 Chunk。",
             );
         }
         if self.timing_mode == crate::TimingMode::Interleave {
             return guide(
-                "Interleave",
-                "Each column is one record in source order. Select a cell, then Inspect to see its bytes. Δ DTS still compares media on the same track.",
+                "交错记录",
+                "每列对应一条记录，按来源顺序排列。选中单元格后可在「码流」核对字节。Δ DTS 只比较同轨的记录。",
             );
         }
         match window.clock {
@@ -91,9 +91,9 @@ impl SessionState {
                     && window.delta(Clock::Decode).is_some_and(|us| us < 0) =>
             {
                 guide(
-                    "DTS rollback",
+                    "DTS 回退",
                     format!(
-                        "On this track, #{} decodes at {} and #{} at {}. The decode clock moved backwards in source order. Check the timestamp bytes separately from payload damage.",
+                        "同一轨道中，#{} 的 DTS 为 {}，随后 #{} 的 DTS 降到 {}。可以展开时间戳字段，分别核对时间回退和载荷损坏。",
                         prev.id.0,
                         prev.readout(Clock::Decode),
                         p.id.0,
@@ -102,14 +102,14 @@ impl SessionState {
                 )
             }
             Clock::Source => guide(
-                "Record order",
-                "The record number follows the source. A B picture can be decoded after its future reference and displayed before it. Switch clocks to compare the same records.",
+                "记录顺序",
+                "编号按来源顺序排列。B 帧可能比它引用的未来帧晚解码、早显示。切换时钟可以观察同一组帧的排列变化。",
             ),
             Clock::Decode | Clock::Presentation if let (Some(dts), Some(pts)) = (p.dts, p.pts) => {
                 guide(
-                    "Decode and display",
+                    "解码与呈现",
                     format!(
-                        "#{} decodes at {}. Adding its composition offset of {} gives a presentation time of {}. Each line follows one record between the two rows.",
+                        "#{} 的 DTS 为 {}，加上合成时间偏移 {}，得到 PTS {}。每条线连接上下两行中的同一条记录。",
                         p.id.0,
                         format_micros(dts),
                         format_micros(pts.saturating_sub(dts)),
@@ -118,16 +118,16 @@ impl SessionState {
                 )
             }
             Clock::Decode | Clock::Presentation => guide(
-                "Presentation order",
-                "PTS places the media on its track clock. Tracks with independent clock origins cannot be aligned by assuming that both start at zero.",
+                "呈现顺序",
+                "PTS 使用各轨道的时钟。跨轨比较前，先确认两个时钟的起点是否一致。",
             ),
             Clock::Arrival => guide(
-                "Receiver clock",
-                "Arrival uses the first linked packet’s receive time. A frame can span several packets. Check individual packets to investigate network timing.",
+                "接收时钟",
+                "这里使用首个关联数据包的接收时间。一帧可能跨多个包，排查网络时序时可以逐包核对。",
             ),
             Clock::PictureOrder => guide(
-                "Picture order count",
-                "POC orders pictures within a group. It can reset and has no time unit. Follow a line to see where the picture occurs in source order.",
+                "图像顺序计数 POC",
+                "POC 表示一组图像中的顺序，可能重置，没有时间单位。沿连线可以找到对应图像在来源中的位置。",
             ),
         }
     }
@@ -142,10 +142,10 @@ impl SessionState {
                     .and_then(|id| self.session.frame(id))
                     .filter(|f| f.cts_ms == *offset && matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
                     .map_or_else(
-                        || format!("The signed 24-bit offset is {offset:+} ms. Add it to the decode timestamp to obtain the presentation timestamp."),
-                        |f| format!("DTS {} ms {offset:+} ms = PTS {} ms. This signed 24-bit offset lets a picture be presented in a different order from decoding.", f.dts_ms, f.pts_ms),
+                        || format!("这是有符号的 24 位偏移量 {offset:+} ms。将它加到 DTS 上就得到 PTS。"),
+                        |f| format!("DTS {} ms {offset:+} ms = PTS {} ms。这个有符号的 24 位偏移量允许帧按不同于解码的顺序显示。", f.dts_ms, f.pts_ms),
                     );
-                guide("Composition time", body)
+                guide("合成时间偏移", body)
             }
             (
                 "timestamp_low24" | "timestamp_extended" | "effective_timestamp_ms",
@@ -154,34 +154,31 @@ impl SessionState {
                 let value = self
                     .inspected_frame()
                     .and_then(|id| self.session.frame(id))
-                    .map_or_else(
-                        || "measured in milliseconds".to_owned(),
-                        |f| format!("{} ms", f.dts_ms),
-                    );
+                    .map_or_else(|| "以毫秒计".to_owned(), |f| format!("{} ms", f.dts_ms));
                 guide(
-                    "FLV timestamp",
+                    "FLV 时间戳",
                     format!(
-                        "FLV combines the low 24 bits with the following extension byte. The resulting timestamp is {value}."
+                        "将低 24 位与紧随其后的高 8 位扩展字段组合，得到 FLV 时间戳（{value}）。"
                     ),
                 )
             }
             ("previous_tag_size", SyntaxValue::UInt(0)) => guide(
-                "Previous tag size",
-                "Zero is expected immediately after the FLV file header. Later entries should point back by the size of the preceding tag, including its header.",
+                "上一个标签的长度",
+                "FLV 文件头之后的首个 PreviousTagSize 应为 0。后续字段记录上一个标签的总长度，包含标签头。",
             ),
             ("previous_tag_size", SyntaxValue::UInt(size)) => guide(
-                "Previous tag size",
+                "上一个标签的长度",
                 format!(
-                    "This 4 B field reports {size} B for the previous tag, including its 11 B header. The first field after the file header should read zero."
+                    "这个字段占 4 B。上一个标签共 {size} B，其中包含 11 B 标签头。文件头后的第一个值应为 0。"
                 ),
             ),
             ("data_size", SyntaxValue::UInt(size))
                 if self.inspect_view.as_ref()?.tree.get(node.parent?)?.name() == "tag_header" =>
             {
                 guide(
-                    "FLV tag body",
+                    "FLV 标签数据",
                     format!(
-                        "The body occupies {size} B. With the 11 B header, the tag should account for {} B in the next PreviousTagSize field.",
+                        "数据占 {size} B，加上 11 B 标签头，下一个 PreviousTagSize 应为 {} B。",
                         size + 11
                     ),
                 )
@@ -198,13 +195,13 @@ impl SessionState {
         let Some(node) = selected else {
             return if self.transport_view == TransportView::NotCaptured {
                 guide(
-                    "Media bytes only",
-                    "This capture omitted transport framing. Expand a media record to inspect its container and codec fields.",
+                    "仅有媒体字节",
+                    "采集时已剥离传输层。展开媒体记录可以查看容器和编码层的字段。",
                 )
             } else {
                 guide(
-                    "Follow a byte",
-                    "Expand the tree to inspect nested fields. Select a byte in Hex to locate the smallest known field that covers it.",
+                    "追踪字节",
+                    "逐层展开语法树，或点击 Hex 中的字节，定位到包含它的最小已知字段。",
                 )
             };
         };
@@ -214,22 +211,22 @@ impl SessionState {
         let bits = node.span.effective_bits;
         match (node.name(), &node.value) {
             ("chunk_size", SyntaxValue::UInt(0)) => guide(
-                "End of a chunked body",
-                "A zero size ends the data chunks. Trailer fields and the final empty line can follow.",
+                "分块传输结束",
+                "长度为 0 表示数据块结束。其后还可以有尾部字段和最后一个空行。",
             ),
             ("chunk_size", SyntaxValue::UInt(size)) => guide(
-                "Hexadecimal chunk size",
+                "十六进制块长度",
                 format!(
-                    "0x{size:X} means {size} bytes of chunk data. The size line, extensions and CRLF delimiters are outside this count."
+                    "0x{size:X} 表示随后的数据占 {size} B。长度行、扩展参数和 CRLF 分隔符都不计入。"
                 ),
             ),
             ("chunk_data", _) => guide(
-                "Inside the HTTP body",
-                "A chunk can contain several packets or just part of one. Expand mapped packets here to follow their container and codec fields.",
+                "HTTP 数据块",
+                "一个 Chunk 可能包含多个数据包，也可能只包含某个包的一部分。展开这里的数据包，继续查看容器和编码层字段。",
             ),
             ("chunk_delimiter" | "crlf", _) => guide(
-                "HTTP boundary",
-                "CR and LF occupy two bytes, 0D and 0A. These delimiters belong to HTTP and are excluded from the media stream.",
+                "HTTP 分隔符",
+                "CR 和 LF 各占一个字节，十六进制分别为 0D 和 0A。它们属于 HTTP，在媒体字节视图中会被移除。",
             ),
             ("nal_unit_type", SyntaxValue::UInt(value)) => {
                 let meaning = node
@@ -237,9 +234,9 @@ impl SessionState {
                     .as_deref()
                     .map_or(String::new(), |m| format!(" ({m})"));
                 guide(
-                    "NAL unit type",
+                    "NAL 单元类型",
                     format!(
-                        "The {bits}-bit code {value}{meaning} selects the syntax of this unit. Check the surrounding header and expand the payload to see the fields it carries."
+                        "这个 {bits} 位字段的值是 {value}{meaning}，决定了本单元的语法。展开载荷可以查看具体字段。"
                     ),
                 )
             }
@@ -257,14 +254,14 @@ impl SessionState {
                         })
                         .unwrap_or_default();
                     let split = if spans > 1 {
-                        format!(" across {spans} spans")
+                        format!("分成 {spans} 段")
                     } else {
                         String::new()
                     };
                     return guide(
-                        "Truncated NAL unit",
+                        "NAL 单元不完整",
                         format!(
-                            "Read the {} B length field{split} as 0x{declared:0width$X} ({declared} B). Only {available} B follow in this record, leaving a {} B shortfall.",
+                            "{} B 长度字段{split}，值为 0x{declared:0width$X}（{declared} B）。本条记录只剩 {available} B，还缺 {} B。",
                             node.span.byte_range().len(),
                             declared - available as u64,
                             width = node.span.byte_range().len() * 2
@@ -272,31 +269,30 @@ impl SessionState {
                     );
                 }
                 guide(
-                    "Length-prefixed NAL unit",
+                    "带长度前缀的 NAL 单元",
                     format!(
-                        "The next {declared} bytes belong to the coded unit. This {} B length field itself is excluded from that count.",
+                        "接下来的 {declared} B 属于这个 NAL 单元。前面的长度字段占 {} B，单独计算。",
                         node.span.byte_range().len()
                     ),
                 )
             }
             (_, SyntaxValue::Incomplete) => guide(
-                "Incomplete field",
-                "The parser could not finish this field. Check the available bytes and the preceding length or presence flag.",
+                "字段不完整",
+                "解析在这个字段中断。检查可用字节和前面的长度字段或存在标志。",
             ),
             (_, SyntaxValue::Group) => guide(
-                "Nested syntax",
-                "Expand a row for its child fields. Select a field to highlight its span in Hex. The offset uses bytes and bits relative to its inspection buffer.",
+                "嵌套结构",
+                "展开这一行可以查看子字段。选择字段后，Hex 会标出它的范围。树中的偏移相对当前结构的起点，以字节和位表示。",
             ),
             _ if bits == 0 => guide(
-                "Derived value",
-                "This value has no independent bit span. Check the containing structure for the bytes that determine it.",
+                "推导值",
+                "该值没有独立的位区间。展开上级结构，查看用来计算它的字段。",
             ),
             _ => guide(
-                "Field coordinates",
+                "字段位置",
                 format!(
-                    "{} occupies {bits} {} starting at byte {}, bit {} of this structure. Hex highlights the covered bytes. The bit view isolates the field inside them.",
+                    "{} 占 {bits} 位，从当前结构的字节 {}、第 {} 位开始。Hex 标出覆盖的字节，位视图可以区分同一字节中的字段。",
                     node.name(),
-                    if bits == 1 { "bit" } else { "bits" },
                     node.span.start.byte,
                     node.span.start.bit
                 ),
@@ -311,8 +307,8 @@ impl SessionState {
             .and_then(|id| self.session.frame(id))
         else {
             return guide(
-                "No picture here",
-                "The selected time has no linked picture on this track. Choose a nearby video record to inspect its pixels.",
+                "此处没有画面",
+                "这条轨道在所选时间没有对应的图像。选择相邻视频帧可以查看像素。",
             );
         };
         if frame.is_corrupted
@@ -322,64 +318,64 @@ impl SessionState {
                 .is_some_and(|s| s.frame_id == frame.id && (s.corrupted || s.error.is_some()))
         {
             return guide(
-                "Check the source",
-                "A damaged or failed decode can leave an incomplete picture. Inspect its bytes and timestamps, then look for a clean keyframe on the same track.",
+                "检查解码来源",
+                "码流损坏或解码失败时，画面可能不完整。先核对字节和时间戳，再到同一轨道寻找可独立解码的关键帧。",
             );
         }
         if let Some(VideoComparison::Pinned(id)) = self.video_focus.comparison {
             return guide(
-                "Fixed comparison",
+                "固定画面对照",
                 format!(
-                    "#{} is pinned while you move through this track. Differences compare the same picture coordinates. Pinning alone says nothing about prediction.",
+                    "已固定 #{}。切换此轨道上的画面时，可以比较相同位置的像素。要判断是否参与预测，请查看引用和块数据。",
                     id.0
                 ),
             );
         }
         if self.video_focus.graph.is_some() || self.video_focus.comparison.is_some() {
             return guide(
-                "Reading references",
-                "Arrows run from a source to the picture using it. A list entry is a candidate. Block measurements establish use, even with zero motion. Bidirectional prediction can count for both sources.",
+                "如何读引用图",
+                "箭头从来源指向使用它的图像。参考列表给出候选，块数据能确认实际使用情况。零位移也可能被使用，双向预测可能同时使用两张图。",
             );
         }
         if let Some((x, y)) = self.video_focus.probe {
             return guide(
-                "Sample and block",
+                "像素与编码块",
                 format!(
-                    "The probe at ({x}, {y}) selects a luma position. When block data is available, inspect prediction and residuals to see how the decoder reconstructed it."
+                    "已锁定亮度坐标 ({x}, {y})。有块数据时，可以核对预测值和残差，追踪解码器如何重建这个像素。"
                 ),
             );
         }
         if frame.kind == FrameKind::VideoKey {
             return guide(
-                "Random access",
-                "A keyframe is a candidate starting point for decoding. It still needs valid configuration and complete data. Pick a pixel to inspect its block.",
+                "随机访问",
+                "可以尝试从关键帧开始解码，还需有效配置和完整数据。点击像素可查看其所在的编码块。",
             );
         }
         guide(
-            "Trace a picture",
-            "Pick a pixel to inspect it. Open References to see candidate sources and check which blocks actually use them. Back returns to your original picture.",
+            "追踪画面",
+            "点击像素查看取样值。展开引用图，核对候选来源和实际使用它们的块。后退会返回原画面。",
         )
     }
 
     fn audio_guide(&self) -> ContextGuide {
         if self.media_gap() {
             return guide(
-                "Gap in coverage",
-                "No indexed audio frame covers this instant. An absence of samples has no measured level. Choose a neighboring record to inspect or play available audio.",
+                "音频缺口",
+                "当前没有已索引的音频帧覆盖此刻。缺少采样时无法测量电平。可选择相邻记录，检查或试听已有音频。",
             );
         }
         match (self.audio_focus.scope, self.audio_focus.plot) {
             (AudioScope::Context, _) => guide(
-                "Read both plots",
-                "The waveform shows amplitude over time. The spectrogram shows energy by frequency. Their time axis is shared. Select a covered instant and open Frame for per-channel measurements.",
+                "对照两张图",
+                "波形表示振幅，时频图表示各频率的能量。两图共用时间轴。点选有采样的位置，再到「单帧」查看各声道的测量值。",
             ),
             (AudioScope::Frame, AudioPlot::Spectrum) => guide(
-                "Frequency bins",
-                "A Hann window limits leakage from the frame edges. Pick a bin to compare the same frequency across channels. Its width depends on the sample rate and transform length.",
+                "频点",
+                "Hann 窗可减小帧边界造成的频谱泄漏。选中频点可比较各声道在同一频率的电平。频点间隔由采样率和变换长度决定。",
             ),
             (AudioScope::Frame, AudioPlot::Waveform) => guide(
-                "Decoded samples",
-                "Select a sample to compare signed PCM across channels. Peak and RMS are frame levels in dBFS. Full scale is 0 dBFS and digital silence is −∞.",
+                "解码采样",
+                "选择一个采样点可比较各声道带符号的 PCM 值。峰值和 RMS 使用 dBFS 表示，满刻度为 0 dBFS，全零为 −∞。",
             ),
         }
     }
@@ -412,9 +408,9 @@ mod tests {
         let tab = engine.active_tab();
         let position = tab.current_position();
         let guide = tab.context_guide();
-        assert_eq!(guide.title, "Truncated NAL unit");
-        assert!(guide.body.contains("4 B length field across 2 spans"));
-        assert!(guide.body.contains("60 B shortfall"));
+        assert_eq!(guide.title, "NAL 单元不完整");
+        assert!(guide.body.contains("4 B 长度字段分成 2 段"));
+        assert!(guide.body.contains("还缺 60 B"));
         assert!(guide.body.contains("0x00000040"));
         assert_eq!(tab.current_position(), position);
 
@@ -435,7 +431,7 @@ mod tests {
         assert!(
             guide
                 .body
-                .contains(&format!("0x{bytes:X} means {bytes} bytes"))
+                .contains(&format!("0x{bytes:X} 表示随后的数据占 {bytes} B"))
         );
     }
 
@@ -499,19 +495,16 @@ mod tests {
             anchor: EntityAnchor::Frame(frame),
         });
         let before = engine.active_tab().context_guide();
-        assert_eq!(before.title, "DTS rollback");
+        assert_eq!(before.title, "DTS 回退");
         assert!(before.body.contains("99 ms") && before.body.contains("90 ms"));
         engine.reduce(AppCommand::SetTimelineAxis(Clock::Presentation));
-        assert_eq!(
-            engine.active_tab().context_guide().title,
-            "Decode and display"
-        );
+        assert_eq!(engine.active_tab().context_guide().title, "解码与呈现");
         let tab = engine.active_tab_mut();
         tab.analysis_view = AnalysisView::Audio;
         tab.selection.anchor = EntityAnchor::TrackTime {
             track: analyzer_core::TrackId(2),
             pts_us: 132_000,
         };
-        assert_eq!(tab.context_guide().title, "Gap in coverage");
+        assert_eq!(tab.context_guide().title, "音频缺口");
     }
 }

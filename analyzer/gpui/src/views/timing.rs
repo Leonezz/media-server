@@ -1,24 +1,25 @@
-//! The filmstrip is the global navigation surface. This bounded lens compares
-//! file order with a measured clock on the current track. No pixel coordinates
-//! or GPUI state enter the session model.
+//! Timing keeps the source row stable while changing the comparison clock.
+//! The selected ID follows the media, not its column on screen.
 mod interleave;
 
 use analyzer_app::{
-    AppCommand, SessionState, TimelineAxisMode as Axis, TimingMode, TimingPoint, TimingWindow,
+    AppCommand, SessionState, TimelineAxisMode as Axis, TimingField, TimingMode, TimingWindow,
     format_micros, timing_window,
 };
-use analyzer_core::EntityAnchor;
+use analyzer_core::{EntityAnchor, FrameKind};
 use gpui::{
     App, Div, FontWeight, InteractiveElement as _, ParentElement as _, PathBuilder,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
+    StatefulInteractiveElement as _, Styled as _, assets::IconName, canvas, div, point,
     prelude::FluentBuilder as _, px,
 };
-use gpui_kit::component::{
-    Selectable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-};
+use gpui_kit::component::{button::Button, tooltip::Tooltip};
 
-use crate::{components::segmented, design::colors, stores::AppServices};
+use crate::{
+    components::{action, data, segmented, toggle, tool, toolbar_icon, workspace::toolbar},
+    design::{colors, metrics},
+    stores::AppServices,
+    widgets::{layers, record_map},
+};
 
 fn track_controls(services: &AppServices, tab: &SessionState) -> Div {
     div()
@@ -29,145 +30,251 @@ fn track_controls(services: &AppServices, tab: &SessionState) -> Div {
             let id = track.id;
             let showing = !tab.filter.hidden_tracks.contains(&id);
             let svc = services.clone();
-            Button::new(("time-track", id.0 as usize))
-                .xsmall()
-                .ghost()
+            let label = format!(
+                "{}{} · 记录与时间轴",
+                if showing { "隐藏" } else { "显示" },
+                track.label
+            );
+            toggle(tool(("time-track", id.0 as usize)), showing)
                 .label(format!("T{}  {}", id.0, track.codec.short_name()))
-                .tooltip(format!(
-                    "{} {} in the list and filmstrip",
-                    if showing { "Hide" } else { "Show" },
-                    track.label
-                ))
-                .accessibility_label(format!(
-                    "{} track {} · {}",
-                    track.label,
-                    id.0,
-                    if showing { "visible" } else { "hidden" }
-                ))
-                .selected(showing)
-                .toggled(showing)
+                .tooltip(label.clone())
+                .accessibility_label(label)
                 .on_click(move |_, w, cx| {
                     svc.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx)
                 })
         }))
 }
 
-fn order_cell(
-    services: &AppServices,
-    p: &TimingPoint,
-    clock: Axis,
-    current: bool,
-    lower: bool,
-) -> gpui::base::Button {
-    let frame = p.id;
-    let id = frame.0 as usize;
-    let svc = services.clone();
-    let ink = if p.damaged {
-        colors::danger()
-    } else if p.propagated {
-        colors::warning()
-    } else if p.key {
-        colors::keyframe()
-    } else {
-        colors::text_secondary()
-    };
-    let readout = p.readout(clock);
-    let text = if lower && clock != Axis::Source {
-        format!("#{id}  {}", readout.trim_end_matches(" ms"))
-    } else {
-        format!("#{id}")
-    };
-    let label = if lower {
-        format!("Frame #{id} · {} {readout}", clock.label())
-    } else {
-        format!("Source order · frame #{id}")
-    };
-    gpui::base::Button::new((if lower { "clock-entry" } else { "source-entry" }, id))
+fn clock_label(clock: Axis) -> &'static str {
+    match clock {
+        Axis::Source => "序号",
+        Axis::Decode => "DTS",
+        Axis::Presentation => "PTS",
+        Axis::Arrival => "到达",
+        Axis::PictureOrder => "POC",
+    }
+}
+
+struct Order<'a> {
+    services: &'a AppServices,
+    tab: &'a SessionState,
+    model: &'a TimingWindow,
+}
+
+impl Order<'_> {
+    fn cell(&self, index: usize, clock: Axis, lower: bool) -> gpui::base::Button {
+        let p = &self.model.points[index];
+        let current = index == self.model.selected;
+        let id = p.id;
+        let badge = self
+            .tab
+            .session
+            .frame(id)
+            .map_or("—", |f| analyzer_app::frame_badge(&self.tab.session, f));
+        let ink = if p.damaged {
+            colors::danger()
+        } else if p.propagated {
+            colors::warning()
+        } else if badge == "AUD" {
+            colors::audio()
+        } else {
+            colors::picture(badge)
+        };
+        let value = p.readout(clock);
+        let title = format!("#{} {}", id.0, crate::components::compact_badge(badge));
+        let label = format!(
+            "{} · #{}  {badge} · {} {value}{}",
+            if lower { "排序后" } else { "文件顺序" },
+            id.0,
+            clock_label(clock),
+            if p.damaged {
+                " · 帧损坏"
+            } else if p.propagated {
+                " · 可能受前帧影响"
+            } else {
+                ""
+            }
+        );
+        let svc = self.services.clone();
+        gpui::base::Button::new((
+            if lower { "clock-entry" } else { "source-entry" },
+            id.0 as usize,
+        ))
         .tab_stop(true)
-        .accessibility_label(label)
+        .selected(current)
+        .accessibility_label(label.clone())
+        .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
         .flex_1()
         .min_w_0()
         .mx(px(2.))
-        .h(crate::design::metrics().row.min(px(33.)))
-        .rounded(px(4.))
+        .py(px(6.))
+        .px_1()
+        .rounded(px(5.))
         .border_1()
         .border_color(if current {
             colors::accent()
         } else if p.damaged {
             ink
         } else {
-            colors::border()
+            gpui::transparent_black()
         })
         .bg(if current {
             colors::selected()
         } else {
-            colors::bg_surface()
+            colors::deck()
         })
         .cursor_pointer()
         .flex()
-        .items_center()
-        .justify_center()
+        .flex_col()
+        .gap(px(3.))
+        .text_center()
         .hover(|el| el.bg(colors::bg_elevated()))
-        .text_size(crate::design::metrics().small)
-        .font_weight(if current {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
+        .text_size(metrics().small)
+        .child(
+            div()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if current { colors::accent() } else { ink })
+                .child(title),
+        )
+        .when(clock != Axis::Source, |el| {
+            el.child(
+                div().truncate().text_color(colors::text_secondary()).child(
+                    value
+                        .trim_end_matches(" ms")
+                        .trim_start_matches("POC ")
+                        .to_owned(),
+                ),
+            )
         })
-        .text_color(if current { colors::accent() } else { ink })
-        .child(div().min_w_0().truncate().child(text))
         .on_click(move |_, w, cx| {
             svc.dispatch(
-                AppCommand::SelectAnchor(EntityAnchor::Frame(frame)),
+                AppCommand::SelectAnchor(EntityAnchor::Frame(id)),
                 Some(w),
                 cx,
             )
         })
+    }
+    fn graph(&self, short: bool) -> Div {
+        let m = self.model;
+        let p = m.selected();
+        let top = if p.dts.is_some() {
+            Axis::Decode
+        } else if p.pts.is_some() {
+            Axis::Presentation
+        } else if p.poc.is_some() {
+            Axis::PictureOrder
+        } else {
+            Axis::Source
+        };
+        let label = |name: String| {
+            div()
+                .text_size(metrics().font)
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .child(name)
+        };
+        let source = match top {
+            Axis::Source => "文件顺序".to_owned(),
+            Axis::PictureOrder => "文件顺序 · POC".to_owned(),
+            t => format!("文件顺序 · {} (ms)", clock_label(t)),
+        };
+        let top_row = div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .children((0..m.points.len()).map(|i| self.cell(i, top, false)));
+        let graph = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .child(
+                data::section(source).child(
+                    div()
+                        .truncate()
+                        .text_color(colors::text_muted())
+                        .text_size(metrics().small)
+                        .font_weight(FontWeight::NORMAL)
+                        .child(format!(
+                            "轨道 {} · 相邻 {} 条记录",
+                            p.track.0,
+                            m.points.len()
+                        )),
+                ),
+            )
+            .child(top_row);
+        let dest = match m.clock {
+            Axis::Presentation => "显示顺序 · PTS (ms)",
+            Axis::Decode => "按解码时间排序 · DTS (ms)",
+            Axis::Arrival => "按首包到达时间排序 (ms)",
+            Axis::PictureOrder => "同组内按 POC 排序",
+            Axis::Source => return graph,
+        };
+        graph
+            .child(connectors(m, short))
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .flex()
+                    .children(m.order.iter().map(|&i| self.cell(i, m.clock, true))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .min_h(metrics().row)
+                    .gap_3()
+                    .child(label(dest.to_owned()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors::text_muted())
+                            .child(if m.order.len() < m.points.len() {
+                                "缺少该时钟的记录仅在上排显示"
+                            } else {
+                                "连线对应同一条记录"
+                            }),
+                    ),
+            )
+    }
 }
 
-fn order_graph(services: &AppServices, m: &TimingWindow) -> Div {
-    let clock = m.clock;
+fn connectors(m: &TimingWindow, short: bool) -> impl gpui::IntoElement + use<> {
     let count = m.points.len();
     let ordered = m.order.len();
     let selected = m.selected;
-    let edges: Vec<_> = m
+    let mut edges: Vec<_> = m
         .order
         .iter()
         .enumerate()
         .map(|(to, &from)| (from, to, m.points[from].damaged))
         .collect();
-    let name = |label: String| {
-        div()
-            .w(px(88.))
-            .flex_none()
-            .text_xs()
-            .text_color(colors::text_muted())
-            .child(label)
-    };
-    let order_label = match clock {
-        Axis::Source => "Index".to_string(),
-        Axis::PictureOrder => "POC".to_string(),
-        _ => format!("{} (ms)", clock.label()),
-    };
-    let connectors = canvas(
+    edges.sort_by_key(|&(from, ..)| from == selected);
+    canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
+            let y0 = bounds.origin.y;
+            let y1 = y0 + bounds.size.height;
+            let half = y0 + bounds.size.height * 0.52;
             for &(from, to, damaged) in &edges {
                 let x = |index: usize, n: usize| {
                     bounds.origin.x + bounds.size.width * ((index as f32 + 0.5) / n.max(1) as f32)
                 };
-                let a = x(from, count);
-                let b = x(to, ordered);
-                let mut path = PathBuilder::stroke(px(if from == selected { 2.0 } else { 1.0 }));
-                path.move_to(point(a, bounds.origin.y));
-                path.line_to(point(b, bounds.origin.y + bounds.size.height));
+                let (a, b) = (x(from, count), x(to, ordered));
+                let mut path = PathBuilder::stroke(px(if from == selected { 2.25 } else { 1.25 }));
+                path.move_to(point(a, y0));
+                path.cubic_bezier_to(point(b, y1), point(a, half), point(b, half));
                 if let Ok(path) = path.build() {
                     let color = if from == selected {
                         colors::accent()
                     } else if damaged {
                         colors::danger()
                     } else if from != to && count == ordered {
-                        colors::warning()
+                        colors::field()
                     } else {
                         colors::border_bright()
                     };
@@ -177,168 +284,228 @@ fn order_graph(services: &AppServices, m: &TimingWindow) -> Div {
         },
     )
     .w_full()
-    .h(px(21.));
+    .h(px(if short { 47. } else { 79. }))
+}
+
+/// A configuration record can have a tag timestamp but is not evidence
+/// of frame cadence. Keep its raw time without reporting a false rollback.
+fn clock_readout(
+    services: &AppServices,
+    tab: &SessionState,
+    model: &TimingWindow,
+    wide: bool,
+) -> Div {
+    let p = model.selected();
+    let media = tab.session.frame(p.id).is_some_and(|f| {
+        matches!(
+            f.kind,
+            FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+        )
+    });
+    let axis = if p.dts.is_some() {
+        Axis::Decode
+    } else if p.pts.is_some() {
+        Axis::Presentation
+    } else if p.arrival.is_some() {
+        Axis::Arrival
+    } else {
+        Axis::Source
+    };
+    let delta = model.delta(axis).filter(|_| media && axis != Axis::Source);
+    let rollback = axis == Axis::Decode && delta.is_some_and(|t| t < 0);
+    let comparison = match (&model.previous, delta) {
+        (Some(prev), Some(_)) => format!(
+            "#{}  {}   →   #{}  {}",
+            prev.id.0,
+            prev.readout(axis),
+            p.id.0,
+            p.readout(axis)
+        ),
+        _ if axis == Axis::Source => "此轨道没有媒体时间戳".to_owned(),
+        _ if !media => "配置或控制记录不参与帧间隔计算".to_owned(),
+        _ => "没有可比较的上一条同轨记录".to_owned(),
+    };
+    let first = if axis == Axis::Source {
+        "文件序号".to_owned()
+    } else if rollback {
+        "同轨 Δ DTS · 时间回退".to_owned()
+    } else {
+        format!("同轨 Δ {}", clock_label(axis))
+    };
+    let value = if axis == Axis::Source {
+        p.readout(axis)
+    } else {
+        delta.map_or_else(|| "—".into(), format_micros)
+    };
+    let second = if let (Some(pts), Some(dts)) = (p.pts, p.dts) {
+        data::measurement(
+            "当前 PTS − DTS",
+            format_micros(pts.saturating_sub(dts)),
+            format!("PTS {} · DTS {}", format_micros(pts), format_micros(dts)),
+            colors::text_primary(),
+        )
+    } else if let Some(arrival) = p.arrival {
+        data::measurement(
+            "首包到达",
+            format_micros(arrival),
+            format!("关联 {} 个包", p.packets),
+            colors::text_primary(),
+        )
+    } else if let Some(poc) = p.poc {
+        data::measurement(
+            "图像顺序计数",
+            format!("POC {poc}"),
+            format!("GOP {}", p.gop),
+            colors::text_primary(),
+        )
+    } else {
+        data::measurement(
+            "呈现时间",
+            p.readout(Axis::Presentation),
+            format!("轨道 {} · 记录 #{}", p.track.0, p.id.0),
+            colors::text_primary(),
+        )
+    };
+    let svc = services.clone();
+    let pair = div()
+        .flex()
+        .w_full()
+        .flex_none()
+        .gap(metrics().gap)
+        .when(!wide, |el| el.flex_col())
+        .child(
+            data::measurement(
+                first,
+                value,
+                comparison,
+                if rollback {
+                    colors::danger()
+                } else {
+                    colors::text_primary()
+                },
+            )
+            .when(!wide, |el| el.flex_none().w_full()),
+        )
+        .child(second.when(!wide, |el| el.flex_none().w_full()));
+    let current = p.id;
+    let mut shortcuts = div().flex().flex_wrap().items_center().gap_1();
+    if let Some(prev) = model.previous.as_ref().filter(|_| media) {
+        let frame = prev.id;
+        shortcuts = shortcuts.child(
+            tool("clock-previous")
+                .icon(IconName::ArrowLeft)
+                .label(format!("上一条同轨记录 #{}", frame.0))
+                .tooltip("查看同轨上一条媒体记录，跳过配置及其他轨道")
+                .on_click(move |_, w, cx| {
+                    let cmd = if axis == Axis::Decode {
+                        AppCommand::SelectTimingField {
+                            frame,
+                            field: TimingField::Decode,
+                        }
+                    } else {
+                        AppCommand::SelectAnchor(EntityAnchor::Frame(frame))
+                    };
+                    svc.dispatch(cmd, Some(w), cx);
+                }),
+        );
+    }
+    if p.dts.is_some() {
+        let svc = services.clone();
+        shortcuts = shortcuts.child(
+            tool("clock-evidence")
+                .icon(IconName::Clock)
+                .label(format!("定位 #{} 的 DTS 字段", current.0))
+                .tooltip("在语法树选中 FLV 时间戳")
+                .on_click(move |_, w, cx| {
+                    svc.dispatch(
+                        AppCommand::SelectTimingField {
+                            frame: current,
+                            field: TimingField::Decode,
+                        },
+                        Some(w),
+                        cx,
+                    )
+                }),
+        );
+    }
+    if !tab.frame_visible(p.id) {
+        let svc = services.clone();
+        shortcuts = shortcuts.child(
+            action("reveal-timing-record")
+                .outline()
+                .label("已被筛选隐藏 · 清除筛选")
+                .on_click(move |_, w, cx| svc.dispatch(AppCommand::ClearFilter, Some(w), cx)),
+        );
+    }
     div()
         .flex()
         .flex_col()
         .w_full()
-        .py_1()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .child(name("Source".into()))
-                .children(
-                    m.points
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| order_cell(services, p, clock, i == selected, false)),
-                ),
-        )
-        .child(div().pl(px(88.)).child(connectors))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .child(name(order_label))
-                .children(
-                    m.order
-                        .iter()
-                        .map(|&i| order_cell(services, &m.points[i], clock, i == selected, true)),
-                ),
-        )
-}
-
-fn clock_readout(tab: &SessionState, model: &TimingWindow) -> impl gpui::IntoElement + use<> {
-    let p = model.selected();
-    let delta = model.delta(Axis::Decode);
-    let metric = |name: &'static str, text: String, warning: bool| {
-        crate::components::readout(name, format!("{name} · {text}"))
-            .flex_none()
-            .flex()
-            .gap_1()
-            .child(div().text_color(colors::text_muted()).child(name))
-            .child(
-                div()
-                    .text_color(if warning {
-                        colors::danger()
-                    } else {
-                        colors::text_primary()
-                    })
-                    .child(text),
-            )
-    };
-    let rollback = delta.is_some_and(|v| v < 0);
-    let compare = match (model.previous.as_ref(), p.dts, delta) {
-        (Some(prev), Some(dts), Some(diff)) => Some(format!(
-            "#{} {} → #{} {}  ({})",
-            prev.id.0,
-            prev.readout(Axis::Decode),
-            p.id.0,
-            format_micros(dts),
-            format_micros(diff)
-        )),
-        _ => None,
-    };
-    let cts = p.pts.zip(p.dts).map(|(pts, dts)| pts.saturating_sub(dts));
-    div()
-        .id("timing-readout")
-        .min_w_0()
-        .flex_1()
-        .overflow_x_scroll()
-        .flex()
-        .items_center()
-        .gap_4()
-        .text_xs()
-        .whitespace_nowrap()
-        .pb_1()
-        .when_some(compare, |el, text| {
-            el.child(metric(
-                if rollback { "DTS rollback" } else { "Δ DTS" },
-                text,
-                rollback,
-            ))
-        })
-        .when(p.pts.is_some(), |el| {
-            el.child(metric("PTS", p.readout(Axis::Presentation), false))
-        })
-        .when_some(cts, |el, v| {
-            el.child(metric("CTS", format_micros(v), false))
-        })
-        .when(p.arrival.is_some(), |el| {
-            el.child(metric("First arrival", p.readout(Axis::Arrival), false))
-        })
-        .when_some(p.poc, |el, n| el.child(metric("POC", n.to_string(), false)))
-        .when(p.pts.is_none(), |el| {
-            el.child(metric("Media clock", "No timestamps".into(), false))
-        })
-        .child(metric("Packets", p.packets.to_string(), false))
-        .when(!tab.frame_visible(p.id), |el| {
-            el.child(metric("Selection", "Hidden by filters".into(), true))
-        })
+        .flex_none()
+        .gap_1()
+        .child(pair)
+        .child(shortcuts)
 }
 
 fn inspect(services: &AppServices, tab: &SessionState, width: f32) -> Button {
-    let label = tab
-        .inspect_view
-        .as_ref()
-        .and_then(|v| v.tree.get(tab.selection.selected_node_id?))
-        .filter(|n| n.parent.is_some())
-        .map(|n| n.name());
     let svc = services.clone();
     let anchor = tab.selection.anchor;
-    Button::new("inspect-timing-field")
-        .xsmall()
-        .outline()
-        .icon(gpui::assets::IconName::Binary)
-        .label(if width < 795. {
-            "Inspect".to_owned()
-        } else {
-            label.map_or("Inspect bytes".to_owned(), |name| format!("Inspect {name}"))
-        })
-        .accessibility_label(
-            label.map_or("Inspect bytes".to_owned(), |name| format!("Inspect {name}")),
+    toolbar_icon(
+        action("inspect-timing-field").outline(),
+        IconName::Binary,
+        "查看码流",
+        width <= 680.,
+    )
+    .accessibility_label("在码流中展开当前选择")
+    .tooltip("在码流中查看当前字段和原始字节")
+    .on_click(move |_, w, cx| {
+        svc.dispatch(
+            AppCommand::OpenInView {
+                view: analyzer_app::AnalysisView::Bitstream,
+                anchor,
+            },
+            Some(w),
+            cx,
         )
-        .tooltip("Open this selection in Bitstream with its syntax and bytes")
-        .on_click(move |_, w, cx| {
-            svc.dispatch(
-                AppCommand::OpenInView {
-                    view: analyzer_app::AnalysisView::Bitstream,
-                    anchor,
-                },
-                Some(w),
-                cx,
-            );
-        })
+    })
 }
 
-/// Switch between track clocks, interleaved records and the byte map
-/// without changing the selected field. The list stays virtual.
-pub fn render(services: &AppServices, filter_open: bool, window: &Window, cx: &App) -> Div {
+fn clock_picker(services: &AppServices, model: &TimingWindow) -> Div {
+    let options: Vec<_> = model
+        .available
+        .iter()
+        .map(|&axis| (clock_label(axis), axis))
+        .collect();
+    let svc = services.clone();
+    segmented(
+        "time-axis",
+        "按时钟排序",
+        model.clock,
+        &options,
+        move |axis, w, cx| svc.dispatch(AppCommand::SetTimelineAxis(axis), Some(w), cx),
+    )
+}
+
+fn timing_columns(width: f32, interleave: bool) -> usize {
+    let (label, slot) = if interleave { (98., 95.) } else { (28., 88.) };
+    ((width - label) / slot).clamp(3., 15.) as usize
+}
+
+pub fn render(
+    services: &AppServices,
+    filter_open: bool,
+    (width, height): (f32, f32),
+    cx: &App,
+) -> Div {
     let tab = services.engine.read(cx).active_tab();
-    let width =
-        f32::from(window.viewport_size().width) / crate::design::current().text_size.factor();
-    let count = ((width - 126.) / 102.).clamp(3., 15.) as usize;
-    let model = timing_window(tab, count);
-    let mut shell = div()
-        .flex_none()
-        .w_full()
-        .flex()
-        .flex_col()
-        .bg(colors::bg_panel())
-        .border_b_1()
-        .border_color(colors::border())
-        .px_3()
-        .py_1()
-        .text_xs();
     let svc = services.clone();
     let mut modes = vec![
-        ("Track order", TimingMode::Track),
-        ("Interleave", TimingMode::Interleave),
+        ("同轨顺序", TimingMode::Track),
+        ("交错记录", TimingMode::Interleave),
     ];
     let can_map = tab.can_map_record();
     if can_map {
-        modes.push(("Byte map", TimingMode::ByteMap));
+        modes.push(("字节映射", TimingMode::ByteMap));
     }
     let active = if !can_map && tab.timing_mode == TimingMode::ByteMap {
         TimingMode::Track
@@ -347,113 +514,145 @@ pub fn render(services: &AppServices, filter_open: bool, window: &Window, cx: &A
     };
     let mode = segmented(
         "timing-mode",
-        "Timing layout",
+        "时序分析",
         active,
         &modes,
         move |mode, w, cx| svc.dispatch(AppCommand::SetTimingMode(mode), Some(w), cx),
     );
-    let mut bar = div()
-        .id("time-controls")
+    let model = timing_window(tab, timing_columns(width, false));
+    let mut bar = toolbar("time-controls").child(mode.flex_none());
+    let mut details = div()
+        .flex_none()
         .w_full()
-        .overflow_x_scroll()
-        .min_h(crate::design::metrics().row + px(6.))
         .flex()
-        .items_center()
-        .gap_2()
-        .whitespace_nowrap()
-        .child(mode.flex_none());
-    let current = tab.inspected_frame();
-    if active == TimingMode::ByteMap
-        && let Some(map) = tab.record_map()
-    {
-        bar = bar
-            .child(crate::widgets::layers::LayerPicker::Interleave.render(
-                services,
-                tab.syntax_scope,
-                map.layers,
-            ))
-            .child(div().flex_1())
-            .child(inspect(services, tab, width));
-        shell = shell
-            .child(bar)
-            .child(crate::widgets::record_map::render(services, tab, &map));
-    } else if active == TimingMode::Interleave
-        && let Some(grid) = tab.interleave_window(count)
-    {
-        bar = bar
-            .child(crate::widgets::layers::LayerPicker::Interleave.render(
-                services,
-                tab.syntax_scope,
-                grid.layers,
-            ))
-            .child(div().flex_1())
-            .child(inspect(services, tab, width));
-        shell = shell
-            .child(bar)
-            .child(interleave::render(services, tab, &grid));
-    } else if let Some(lens) = &model {
-        let options: Vec<_> = lens.available.iter().map(|&a| (a.label(), a)).collect();
-        let svc = services.clone();
-        let picker = segmented(
-            "time-axis",
-            "Compare source order with",
-            lens.clock,
-            &options,
-            move |axis, w, cx| svc.dispatch(AppCommand::SetTimelineAxis(axis), Some(w), cx),
-        );
-        bar = bar
-            .child(picker.flex_none())
+        .flex_col()
+        .gap(metrics().gap)
+        .px(metrics().padding)
+        .py_2()
+        .text_size(metrics().small);
+    let grid = (active == TimingMode::Interleave)
+        .then(|| tab.interleave_window(timing_columns(width, true)))
+        .flatten();
+    let map = tab.record_map();
+    let mut layers = None;
+    if let Some(grid) = grid.as_ref() {
+        layers = Some(grid.layers);
+        details = details
+            .child(data::section("全部记录 · 文件顺序 →"))
+            .child(interleave::render(services, tab, grid))
             .child(
                 div()
-                    .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "Track {}  ·  #{}",
-                        lens.selected().track.0,
-                        lens.selected().id.0
-                    )),
-            )
-            .child(div().flex_1())
-            .when(!filter_open && width >= 970., |el| {
-                el.child(track_controls(services, tab).flex_none())
-            })
-            .child(inspect(services, tab, width));
-        shell = shell.child(bar);
-        if window.viewport_size().height >= px(590.) && lens.clock != Axis::Source {
-            shell = shell.child(order_graph(services, lens));
-        }
-    } else {
-        return shell.child(
-            bar.child(
-                div()
-                    .min_w_0()
-                    .truncate()
                     .text_color(colors::text_secondary())
-                    .child("Select a frame or a mapped packet to compare clocks."),
-            )
-            .when(tab.inspect_view.is_some(), |el| {
-                el.child(inspect(services, tab, width))
-            }),
+                    .child("同一列对应一条记录。点击单元格定位语法，多个块号表示记录跨块。"),
+            );
+    } else if active == TimingMode::ByteMap
+        && let Some(map) = map.as_ref()
+    {
+        layers = Some(map.layers);
+        details =
+            details
+                .child(data::section("所选记录 · 按字节比例对齐"))
+                .child(record_map::render(services, tab, map, width))
+                .child(div().text_color(colors::text_secondary()).child(
+                    "同一列对应相同的媒体字节。点击分段定位字段，在码流中查看完整传输记录。",
+                ));
+    } else if let Some(lens) = model.as_ref() {
+        if lens.available.len() > 1 {
+            let picker = clock_picker(services, lens).flex_none();
+            if width >= 566. {
+                bar = bar.child(picker);
+            } else {
+                details = details.child(picker.self_start());
+            }
+        }
+        if !filter_open && width >= 950. {
+            bar = bar.child(track_controls(services, tab).flex_none());
+        }
+        details = details.child(
+            Order {
+                services,
+                tab,
+                model: lens,
+            }
+            .graph(height < 510.),
+        );
+    } else {
+        details = details.child(data::empty(
+            IconName::Clock,
+            "尚未关联媒体记录",
+            "从时间轴或记录列表选择一帧，比较同轨记录的顺序与时钟。传输头部可直接在码流中查看。",
+        ));
+    }
+    if let Some(available) = layers {
+        let switches = layers::controls(services, tab.syntax_scope, available);
+        if width > 610. {
+            bar = bar.child(switches);
+        } else {
+            details = div().px_2().child(switches).child(details);
+        }
+    }
+    bar = bar
+        .child(div().flex_1())
+        .when(tab.inspect_view.is_some(), |el| {
+            el.child(inspect(services, tab, width))
+        });
+    if let Some(lens) = model.as_ref() {
+        details = details.child(clock_readout(services, tab, lens, width >= 466.));
+    }
+    let mut body = div()
+        .id("timing-tools")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .child(details);
+    if active != TimingMode::ByteMap
+        && let Some(map) = map.as_ref()
+    {
+        body = body.child(
+            div()
+                .w_full()
+                .flex_none()
+                .border_t_1()
+                .border_color(colors::border())
+                .px(metrics().padding)
+                .py_1()
+                .when(active == TimingMode::Track, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(metrics().font)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("所选记录 · 字节映射"),
+                            )
+                            .child(layers::controls(services, tab.syntax_scope, map.layers)),
+                    )
+                })
+                .child(record_map::render(services, tab, map, width)),
         );
     }
-    let svc = services.clone();
-    shell.child(
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when(current.is_some_and(|id| !tab.frame_visible(id)), |el| {
-                el.child(
-                    Button::new("reveal-timing-record")
-                        .xsmall()
-                        .outline()
-                        .label("Clear filters")
-                        .tooltip("Show the selected record again in the list and timeline")
-                        .on_click(move |_, w, cx| {
-                            svc.dispatch(AppCommand::ClearFilter, Some(w), cx)
-                        }),
-                )
-            })
-            .when_some(model.as_ref(), |el, m| el.child(clock_readout(tab, m))),
-    )
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(colors::bg_panel())
+        .child(bar)
+        .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clock_rows_and_interleaved_records_fit_the_actual_pane() {
+        assert_eq!(super::timing_columns(340., false), 3);
+        assert_eq!(super::timing_columns(840., false), 9);
+        assert_eq!(super::timing_columns(840., true), 7);
+        assert_eq!(super::timing_columns(3200., true), 15);
+    }
 }

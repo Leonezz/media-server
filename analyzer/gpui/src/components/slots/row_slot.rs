@@ -1,6 +1,7 @@
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder, px,
+    Pixels, RenderOnce, ScrollStrategy, StatefulInteractiveElement as _, Styled,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::design::colors;
@@ -110,5 +111,74 @@ impl RenderOnce for RowSlot {
             })
             .child(self.left)
             .child(self.right)
+    }
+}
+
+/// GPUI stores a pixel offset for a uniform list. A change of row height
+/// must retain the position in records, even when that list was hidden.
+#[derive(Default)]
+pub struct RowScroll {
+    handle: UniformListScrollHandle,
+    height: Option<Pixels>,
+}
+
+impl RowScroll {
+    pub fn layout(&mut self, height: Pixels, selected: Option<usize>) -> &UniformListScrollHandle {
+        if let Some(old) = self.height.replace(height)
+            && old != height
+            && old > Pixels::ZERO
+        {
+            let base = self.handle.0.borrow().base_handle.clone();
+            let mut offset = base.offset();
+            let (y, reveal) = rescale(offset.y, old, height, base.bounds().size.height, selected);
+            offset.y = y;
+            base.set_offset(offset);
+            // Only follow a selection the user could already see. Browsing a
+            // distant part of a capture should survive a text-size change.
+            if let Some(row) = reveal {
+                self.handle.scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+        &self.handle
+    }
+}
+
+fn rescale(
+    offset: Pixels,
+    old: Pixels,
+    new: Pixels,
+    viewport: Pixels,
+    selected: Option<usize>,
+) -> (Pixels, Option<usize>) {
+    let top = (-offset).max(Pixels::ZERO);
+    let visible = selected.filter(|&row| {
+        let y = old * row;
+        viewport > Pixels::ZERO && y + old > top && y < top + viewport
+    });
+    (-(new * (top / old)), visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn density_changes_keep_a_visible_selection_and_the_fractional_scroll_position() {
+        let offset = px(-24. * 13_479.5);
+        let (position, reveal) = rescale(offset, px(24.), px(37.), px(560.), Some(13_497));
+        assert_eq!(reveal, Some(13_497));
+        assert_eq!(position, px(-37. * 13_479.5));
+        let (restored, reveal) = rescale(position, px(37.), px(24.), px(560.), Some(13_497));
+        assert_eq!(restored, offset);
+        assert_eq!(reveal, None);
+    }
+
+    #[test]
+    fn manual_scroll_does_not_snap_back_to_an_offscreen_selection() {
+        let (position, reveal) = rescale(px(-960.), px(24.), px(28.), px(240.), Some(50));
+        assert_eq!((position, reveal), (px(-1120.), None));
+        let (position, reveal) = rescale(px(-960.), px(24.), px(28.), px(240.), Some(39));
+        assert_eq!((position, reveal), (px(-1120.), None));
+        assert_eq!(rescale(px(5.), px(24.), px(28.), px(240.), None).0, px(0.));
     }
 }

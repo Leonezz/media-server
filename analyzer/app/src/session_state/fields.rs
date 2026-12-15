@@ -1,0 +1,265 @@
+//! An explicit, read-only field comparison. Parsing another record never
+//! replaces the selected tree or requests a picture decode.
+use std::sync::Arc;
+
+use analyzer_core::{
+    AnalysisSession, EntityAnchor, FrameId, InspectTarget, LayerRole, inspect_lineage_node,
+};
+use wire_codec::SyntaxValue;
+
+use super::{SelectionState, SessionState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldPeer {
+    Previous,
+    Next,
+    Candidate,
+}
+
+#[derive(Debug)]
+pub struct FieldReading {
+    pub anchor: EntityAnchor,
+    pub peer: FieldPeer,
+    pub value: Option<String>,
+    pub bits: Option<u32>,
+    pub chunk: Option<usize>,
+}
+
+pub struct FieldComparison {
+    pub path: String,
+    pub current: String,
+    pub readings: Vec<FieldReading>,
+}
+
+/// Captured at the point of an explicit compare action. Keep all parsing
+/// and reference traversal on the worker, even for a single sibling.
+pub struct FieldQuery {
+    session: Arc<AnalysisSession>,
+    anchor: EntityAnchor,
+    target: InspectTarget,
+    role: LayerRole,
+    path: String,
+    current: String,
+}
+
+impl SessionState {
+    fn comparable_anchor(&self) -> Option<EntityAnchor> {
+        let view = self.inspect_view.as_ref()?;
+        let node = view.tree.get(self.selection.selected_node_id?)?;
+        if matches!(node.value, SyntaxValue::Group) {
+            return None;
+        }
+        if let EntityAnchor::Transport(id) = self.selection.anchor
+            && self
+                .session
+                .transport_event(id)?
+                .http
+                .as_ref()?
+                .chunk_number
+                .is_some()
+        {
+            return Some(self.selection.anchor);
+        }
+        self.inspected_frame().map(EntityAnchor::Frame)
+    }
+
+    /// Keep the toolbar predicate and command in agreement without
+    /// allocating a path or formatting a value on every repaint.
+    pub fn can_compare_field(&self) -> bool {
+        self.comparable_anchor().is_some()
+    }
+
+    pub fn field_query(&self) -> Option<FieldQuery> {
+        let origin = self.comparable_anchor()?;
+        let view = self.inspect_view.as_ref()?;
+        let node = view.tree.get(self.selection.selected_node_id?)?;
+        let (anchor, target, path) = if let Some((packet, field)) = self.mounted_packet_field() {
+            (
+                EntityAnchor::Frame(self.session.packet(packet)?.frame_id?),
+                field.target,
+                field.path,
+            )
+        } else {
+            (origin, view.target, view.tree.node_path(node.id))
+        };
+        Some(FieldQuery {
+            session: self.session.clone(),
+            anchor,
+            target,
+            role: self.selection.preferred_role,
+            path,
+            current: node.formatted_value(),
+        })
+    }
+}
+
+impl FieldQuery {
+    fn adjacent(&self, frame: FrameId) -> Vec<(FieldPeer, EntityAnchor)> {
+        let mut peers = Vec::with_capacity(4);
+        let Some(f) = self.session.frame(frame) else {
+            return peers;
+        };
+        let ids = self.session.track_frames(f.track_id);
+        let index = ids.partition_point(|&id| id < frame);
+        for (kind, at) in [
+            (FieldPeer::Previous, index.checked_sub(1)),
+            (FieldPeer::Next, index.checked_add(1)),
+        ] {
+            if let Some(id) = at.and_then(|i| ids.get(i)) {
+                peers.push((kind, EntityAnchor::Frame(*id)));
+            }
+        }
+        // One candidate per list. A syntax candidate does not establish use
+        // by the selected block. Actual usage is displayed by the video view.
+        if let Some(picture) = self.session.picture_references(frame) {
+            for list in 0..2 {
+                if let Some(&id) = picture
+                    .slices
+                    .iter()
+                    .flat_map(|s| s.lists[list].iter().flatten())
+                    .find(|&&id| {
+                        id != frame && peers.iter().all(|(_, a)| *a != EntityAnchor::Frame(id))
+                    })
+                {
+                    peers.push((FieldPeer::Candidate, EntityAnchor::Frame(id)));
+                }
+            }
+        }
+        peers
+    }
+
+    pub fn run(self) -> FieldComparison {
+        let peers = match self.anchor {
+            EntityAnchor::Frame(frame) => self.adjacent(frame),
+            EntityAnchor::Transport(id) => {
+                let mut result = vec![];
+                for (kind, at) in [
+                    (FieldPeer::Previous, id.0.checked_sub(1)),
+                    (FieldPeer::Next, id.0.checked_add(1)),
+                ] {
+                    if let Some(record) = at.and_then(|i| self.session.transport.get(i as usize))
+                        && record.http.as_ref().is_some_and(|h| {
+                            h.chunk_number.is_some() && InspectTarget::Http(h.kind) == self.target
+                        })
+                    {
+                        result.push((kind, EntityAnchor::Transport(record.id)));
+                    }
+                }
+                result
+            }
+            _ => vec![],
+        };
+        let readings = peers
+            .into_iter()
+            .map(|(peer, anchor)| {
+                let chunk = match anchor {
+                    EntityAnchor::Transport(id) => self
+                        .session
+                        .transport_event(id)
+                        .and_then(|e| e.http.as_ref()?.chunk_number),
+                    _ => None,
+                };
+                let selection = SelectionState::resolve(&self.session, anchor, self.role);
+                let hit = selection
+                    .inspect_root()
+                    .filter(|root| root.target == self.target)
+                    .and_then(|root| inspect_lineage_node(&self.session, root).ok())
+                    .and_then(|v| {
+                        let node = v.tree.find_by_path(&self.path)?;
+                        if v.tree.node_path(node.id) != self.path
+                            || matches!(node.value, SyntaxValue::Group)
+                        {
+                            return None;
+                        }
+                        Some((node.formatted_value(), node.span.effective_bits))
+                    });
+                FieldReading {
+                    anchor,
+                    peer,
+                    chunk,
+                    value: hit.as_ref().map(|p| p.0.clone()),
+                    bits: hit.map(|p| p.1),
+                }
+            })
+            .collect();
+        FieldComparison {
+            path: self.path,
+            current: self.current,
+            readings,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppCommand, WorkspaceEngine};
+    use analyzer_core::demo;
+
+    #[test]
+    fn comparing_a_dts_is_read_only_and_does_not_use_the_interleaved_audio() {
+        let source = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let id = source
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "DTS_ROLLBACK")
+            .unwrap()
+            .frame_id
+            .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("http".into(), None, source)]);
+        engine.reduce(AppCommand::TraceDecodeTime(id));
+        let tab = engine.active_tab();
+        let snapshot = tab.current_position();
+        let report = tab.field_query().unwrap().run();
+        assert!(report.path.ends_with("timestamp_low24"));
+        // The small unit fixture rolls back from 99 to 90. The native
+        // demo uses a different, independently encoded GOP.
+        assert_eq!(report.current, "90");
+        let prev = &report.readings[0];
+        assert_eq!(prev.peer, FieldPeer::Previous);
+        assert_eq!(prev.value.as_deref(), Some("99"));
+        assert_eq!(prev.bits, Some(24));
+        assert_eq!(tab.current_position(), snapshot);
+    }
+
+    #[test]
+    fn folding_a_split_packet_keeps_its_selected_field_and_wire_byte() {
+        let source = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let id = source
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "CORRUPTED_FRAME")
+            .unwrap()
+            .frame_id
+            .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("http".into(), None, source)]);
+        engine.reduce(AppCommand::TraceFrame {
+            frame: id,
+            http: true,
+        });
+        let before = engine.active_tab().current_position();
+        let field = engine.active_tab().selection.selected_node_id.unwrap();
+        let report = engine.active_tab().field_query().unwrap().run();
+        assert!(report.path.ends_with("nalu_length"));
+        assert_eq!(report.current, "64");
+        assert!(report.readings.iter().any(|row| row.value.is_some()));
+        engine.reduce(AppCommand::FoldSyntaxRoots);
+        assert!(
+            engine
+                .active_tab()
+                .syntax_rows()
+                .iter()
+                .all(|row| row.depth == 0)
+        );
+        assert_eq!(engine.active_tab().current_position(), before);
+        engine.reduce(AppCommand::RevealSyntaxField);
+        assert!(
+            engine
+                .active_tab()
+                .syntax_rows()
+                .iter()
+                .any(|row| !row.enclosing && row.id == field)
+        );
+        assert_eq!(engine.active_tab().current_position(), before);
+    }
+}

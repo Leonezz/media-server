@@ -1,176 +1,209 @@
+//! Keep reference controls local to the stage. Changing the scope or
+//! comparing a slot never selects another record.
 use super::*;
+use crate::components::{control_group, icon_button, toggle, tool};
 
-pub(in crate::views::video) fn initial_view(
-    tab: &SessionState,
-    graph: &ReferenceGraph<'_>,
-) -> ReferenceViewport {
-    ReferenceViewport::new(
-        tab.session.source_id,
-        graph.frame,
-        graph.slice().map(|s| s.sub_unit_id),
-    )
-}
-
-pub(in crate::views::video) fn render_strip(
+pub(in crate::views::video) fn controls(
     services: &AppServices,
     tab: &SessionState,
-    graph: &ReferenceGraph<'_>,
-    usage: Option<&ReferenceUsage>,
+    window: &ReferenceWindow<'_>,
     cx: &App,
-) -> AnyElement {
-    let pairing = services
-        .engine
-        .read(cx)
+) -> gpui::Div {
+    let store = services.engine.read(cx);
+    let graph_open = tab.video_focus.graph.is_some();
+    let viewport = services.viewport.clone();
+    let handler = services.clone();
+    let view = window.view;
+    let button = toggle(tool("reference-graph").label("引用图"), graph_open)
+        .tooltip("选择参考来源、检查使用证据和后续使用者")
+        .on_click(move |_, w, cx| {
+            viewport.update(cx, |vp, cx| {
+                vp.video.reference_graph = (!graph_open).then_some(view);
+                cx.notify();
+            });
+            handler.dispatch(
+                AppCommand::SetReferenceScope((!graph_open).then_some(ReferenceScope::Picture)),
+                Some(w),
+                cx,
+            )
+        });
+    let pair = store
         .active_pair()
         .and_then(|pair| pair.comparison.reference());
-    let slice_index = pairing.map(|s| s.slice).or(graph.slice_index);
-    let viewport = services.viewport.clone();
-    let view = initial_view(tab, graph);
-    let tooltip = detail(graph);
-    let can_pair = matches!(
-        services.engine.read(cx).active_decode_state(),
-        Some(analyzer_decode::DecodeState::Ready(_))
-    );
-    let mut strip = div()
-        .id(("video-reference-lists", graph.frame.0 as usize))
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap_1()
-        .overflow_x_scroll()
-        .child(
-            div()
-                .id("reference-summary")
-                .flex_none()
-                .whitespace_nowrap()
-                .text_color(colors::text_secondary())
-                .child(graph.picture.to_string())
-                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)),
-        );
-    if let Some(i) = slice_index
-        && let Some(slice) = graph.picture.slices.get(i)
-    {
-        strip = strip.child(div().flex_none().whitespace_nowrap().child(format!(
-            "· Slice {}/{} · {:?}{}",
-            i + 1,
-            graph.picture.slices.len(),
-            slice.slice_type,
-            if slice.dependent { " (dependent)" } else { "" }
-        )));
-        for (list, slots) in slice
-            .lists
-            .iter()
-            .enumerate()
-            .filter(|(_, list)| !list.is_empty())
-        {
-            strip = strip.child(
-                div()
-                    .flex_none()
-                    .ml_1()
-                    .text_color(colors::config())
-                    .child(format!("L{list}")),
-            );
-            for (index, id) in slots.iter().enumerate() {
-                strip = if let Some(id) = id {
-                    let slot = ReferenceSlot {
-                        slice: i,
-                        list,
-                        index,
-                    };
-                    let readout = slot_readout(tab, usage, slot, *id, can_pair);
-                    let button = Button::new((
-                        if list == 0 {
-                            "reference-l0"
-                        } else {
-                            "reference-l1"
-                        },
-                        index,
-                    ))
-                    .xsmall()
-                    .flex_none();
-                    if can_pair {
-                        let engine = services.engine.clone();
-                        let button = button
-                            .label(format!("[{index}] {}", readout.label))
-                            .tooltip(readout.hint)
-                            .selected(Some(slot) == pairing)
-                            .toggled(Some(slot) == pairing)
-                            .on_click(move |_, _, cx| {
-                                engine.update(cx, |store, cx| store.compare_reference(slot, cx));
-                            });
-                        strip.child(if Some(slot) == pairing {
-                            button.primary()
-                        } else {
-                            button.outline()
-                        })
+    let selected = pair.or_else(|| super::super::paired::initial_slot(services, &window.graph, cx));
+    control_group()
+        .child(button)
+        .when_some(selected, |el, slot| {
+            let engine = services.engine.clone();
+            el.child(
+                toggle(
+                    tool("pair-reference").label(if pair.is_some() {
+                        "结束对照"
                     } else {
-                        strip.child(jump(
-                            services,
-                            button.outline().label(readout.label).tooltip(readout.hint),
-                            EntityAnchor::Frame(*id),
-                        ))
-                    }
-                } else {
-                    strip.child(missing(graph, format!("L{list}[{index}]"), true))
-                };
-            }
-        }
-    }
-    let row = div()
-        .w_full()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_2()
-        .text_xs()
-        .child(strip);
-    let engine = services.engine.clone();
-    let compare = super::super::paired::initial_slot(services, graph, cx);
-    let can_show_graph = tab.analysis_view == analyzer_app::AnalysisView::Video;
-    let graph_open = tab.video_focus.graph.is_some();
-    let svc = services.clone();
-    row.when_some(compare.or(pairing), |row, slot| {
-        let comparing = pairing.is_some();
-        let control = Button::new("pair-reference")
-            .label(if comparing { "Close ref" } else { "Compare ref" })
-            .xsmall()
-            .outline()
-            .flex_none()
-            .tooltip(if comparing {
-                "Close the reference comparison and keep the current picture"
+                        "对照参考帧"
+                    }),
+                    pair.is_some(),
+                )
+                .tooltip("并排查看参考帧。点选引用图中的槽位可以切换对照，当前帧保持不变")
+                .on_click(move |_, _, cx| {
+                    engine.update(cx, |store, cx| {
+                        if pair.is_some() {
+                            store.dispatch(AppCommand::SetVideoComparison(None), None, cx);
+                        } else {
+                            store.compare_reference(slot, cx)
+                        }
+                    })
+                }),
+            )
+        })
+}
+
+fn pages(
+    services: &AppServices,
+    window: &ReferenceWindow<'_>,
+    right: bool,
+    label: &'static str,
+) -> impl IntoElement {
+    let count = window.count(right);
+    let range = window.range(right);
+    let step = |next: bool| {
+        let viewport = services.viewport.clone();
+        let mut dest = window.view;
+        let page = range.start / ReferenceWindow::PAGE;
+        dest.pages[usize::from(right)] = if next {
+            page + 1
+        } else {
+            page.saturating_sub(1)
+        };
+        icon_button(
+            (
+                "references-page",
+                usize::from(right) * 2 + usize::from(next),
+            ),
+            if next {
+                IconName::ChevronRight
             } else {
-                "Show a reference beside this picture. Selecting a slot keeps the current picture in place."
+                IconName::ChevronLeft
+            },
+            format!("{label} · {}", if next { "下一页" } else { "上一页" }),
+        )
+        .disabled(if next {
+            range.end == count
+        } else {
+            range.start == 0
+        })
+        .on_click(move |_, _, cx| {
+            viewport.update(cx, |vp, cx| {
+                vp.video.reference_graph = Some(dest);
+                cx.notify()
             })
-            .on_click(move |_, _, cx| {
-                engine.update(cx, |store, cx| {
-                    if comparing {
-                        store.dispatch(AppCommand::SetVideoComparison(None), None, cx);
-                    } else {
-                        store.compare_reference(slot, cx)
-                    }
-                })
-            });
-        row.child(control)
-    })
-    .when(can_show_graph, |row| {
-        let control = Button::new("reference-graph")
-            .label("References")
-            .xsmall()
-            .outline()
-            .flex_none()
-            .selected(graph_open)
-            .toggled(graph_open)
-            .tooltip("Inspect reference sources, measured use and later pictures")
-            .on_click(move |_, window, cx| {
-                viewport.update(cx, |vp, cx| {
-                    vp.video.reference_graph = (!graph_open).then_some(view);
-                    cx.notify();
-                });
-                let scope = (!graph_open).then_some(ReferenceScope::Picture);
-                svc.dispatch(AppCommand::SetReferenceScope(scope), Some(window), cx);
-            });
-        row.child(control)
-    })
-    .into_any_element()
+        })
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .text_color(colors::text_secondary())
+        .child(if count > ReferenceWindow::PAGE {
+            format!("{label} {}–{}/{count}", range.start + 1, range.end)
+        } else {
+            format!("{label} {count}")
+        })
+        .when(count > ReferenceWindow::PAGE, |el| {
+            el.child(step(false)).child(step(true))
+        })
+}
+
+fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
+    let row = div().flex().items_center().flex_none();
+    let slices = &graph.picture.slices;
+    let Some(index) = graph.slice_index else {
+        return row.when_some(slices.first(), |el, first| {
+            el.child(jump(
+                services,
+                tool("graph-first-slice").label("定位首个切片"),
+                EntityAnchor::SubUnit(first.sub_unit_id),
+            ))
+        });
+    };
+    if slices.len() <= 1 {
+        return row;
+    }
+    let step = |next: bool| {
+        let target = if next {
+            slices.get(index + 1)
+        } else {
+            index.checked_sub(1).and_then(|i| slices.get(i))
+        };
+        let btn = icon_button(
+            ("graph-slice", usize::from(next)),
+            if next {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronLeft
+            },
+            if next { "下一切片" } else { "上一切片" },
+        );
+        match target {
+            Some(s) => jump(services, btn, EntityAnchor::SubUnit(s.sub_unit_id)),
+            None => btn.disabled(true),
+        }
+    };
+    row.child(step(false))
+        .child(format!("切片 {}/{}", index + 1, slices.len()))
+        .child(step(true))
+}
+
+pub(super) fn header(
+    services: &AppServices,
+    window: &ReferenceWindow<'_>,
+    scope: ReferenceScope,
+    cx: &App,
+) -> impl IntoElement {
+    let svc = services.clone();
+    let picker = crate::components::segmented(
+        "coverage-scope",
+        "引用证据范围",
+        scope,
+        &[
+            ("所选块", ReferenceScope::Block),
+            ("当前帧", ReferenceScope::Picture),
+            ("GOP", ReferenceScope::Gop),
+        ],
+        move |scope, w, cx| svc.dispatch(AppCommand::SetReferenceScope(Some(scope)), Some(w), cx),
+    );
+    div()
+        .id("reference-controls")
+        .flex()
+        .flex_none()
+        .w_full()
+        .items_center()
+        .whitespace_nowrap()
+        .overflow_x_scroll()
+        .gap_2()
+        .child(picker)
+        .child(slices(services, &window.graph))
+        .child(pages(
+            services,
+            window,
+            false,
+            if scope == ReferenceScope::Block {
+                "块参考槽"
+            } else {
+                "切片参考槽"
+            },
+        ))
+        .child(div().text_color(colors::text_muted()).child("→"))
+        .child(pages(
+            services,
+            window,
+            true,
+            if window.users.is_some() {
+                "已证实使用"
+            } else {
+                "后续候选"
+            },
+        ))
+        .child(div().flex_1())
+        .child(reverse::controls(services, window.view, cx))
 }

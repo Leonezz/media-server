@@ -289,11 +289,21 @@ impl VideoComparison {
 }
 
 /// Hover, drag, pan and decoded surfaces are owned by the presentation layer.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoFocus {
     pub graph: Option<ReferenceScope>,
     pub probe: Option<(u32, u32)>,
     pub comparison: Option<VideoComparison>,
+}
+
+impl Default for VideoFocus {
+    fn default() -> Self {
+        Self {
+            graph: Some(ReferenceScope::Picture),
+            probe: None,
+            comparison: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

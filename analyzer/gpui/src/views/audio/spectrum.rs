@@ -117,15 +117,34 @@ fn bin_at(fraction: f32, bin_hz: f32, last: usize) -> usize {
     ((hz / bin_hz).round() as usize).min(last)
 }
 
+/// The shared cursor follows one measured bin across all channels. The
+/// interpolated peak for each channel remains a separate estimate.
+pub(super) fn dominant(analysis: &analyzer_decode::AudioAnalysis) -> Option<usize> {
+    analysis
+        .channels
+        .iter()
+        .flat_map(|ch| ch.spectrum.magnitudes.iter().copied().enumerate().skip(1))
+        .filter(|(_, v)| v.is_finite() && *v >= 10_f32.powf(SPECTRUM_FLOOR_DB / 20.))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(bin, _)| bin)
+}
+
 pub(super) fn spectrum_control(
     services: &AppServices,
     spectrum: &Spectrum,
     bin: Option<usize>,
+    fixed: bool,
 ) -> gpui::Div {
     let hz = spectrum.bin_hz;
     let caption = bin.map_or_else(
-        || "Click a frequency to measure each channel".to_owned(),
-        |i| format!("Bin {i} · {:.3} Hz", i as f32 * hz),
+        || "没有高于显示下限的非直流峰值，可点击选择频点".to_owned(),
+        |i| {
+            format!(
+                "{} · 频点 {i} · {:.3} Hz",
+                if fixed { "固定" } else { "跟随主峰" },
+                i as f32 * hz
+            )
+        },
     );
     super::controls::probe_controls(
         services,
@@ -133,7 +152,7 @@ pub(super) fn spectrum_control(
         bin,
         spectrum.magnitudes.len(),
         caption,
-        format!("Hann · {hz:.3} Hz/bin · −96 to 0 dBFS"),
+        format!("Hann · 间隔 {hz:.3} Hz · −96 至 0 dBFS"),
     )
 }
 

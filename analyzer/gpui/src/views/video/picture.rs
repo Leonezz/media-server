@@ -27,7 +27,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(colors::danger())
-                        .child("Picture unavailable"),
+                        .child("当前画面无法解码"),
                 )
                 .child(
                     div()
@@ -43,7 +43,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
                 .when_some(key_opt, |el, key_id| {
                     el.child(
                         Button::new("jump-nearest-idr")
-                            .label(format!("Jump to Previous Keyframe (#{})", key_id.0))
+                            .label(format!("查看最近的关键帧 #{}", key_id.0))
                             .xsmall()
                             .primary()
                             .on_click(move |_ev, window, cx| {
@@ -82,7 +82,7 @@ pub(super) fn render_viewport_content(services: &AppServices, cx: &App) -> AnyEl
         None => div()
             .text_xs()
             .text_color(colors::text_muted())
-            .child("Decoding video frame...")
+            .child("正在解码视频帧…")
             .into_any_element(),
     }
 }
@@ -127,9 +127,7 @@ pub(super) fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoE
         .flex_1()
         .min_h_0()
         .rounded_md()
-        .bg(colors::bg_panel())
-        .border_1()
-        .border_color(colors::border())
+        .bg(colors::screen())
         .overflow_hidden()
         .cursor_crosshair()
         .when(vp.read(cx).video.panning(), |el| el.cursor_grabbing())

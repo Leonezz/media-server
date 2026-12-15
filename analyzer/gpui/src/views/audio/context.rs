@@ -3,6 +3,7 @@ use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 use analyzer_app::AppCommand;
 use analyzer_core::{EntityAnchor, FrameId};
 use analyzer_decode::AudioContext;
+use gpui::StatefulInteractiveElement as _;
 use gpui::{
     App, Bounds, ContentMask, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
     PathBuilder, Pixels, RenderImage, RenderOnce, Styled, TextAlign, Window, canvas, div, fill,
@@ -12,8 +13,7 @@ use image::{Rgba, RgbaImage};
 
 use crate::{design::colors, stores::AppServices};
 
-const WAVEFORM_HEIGHT: f32 = 60.;
-const SPECTROGRAM_HEIGHT: usize = 224;
+const SPECTROGRAM_HEIGHT: usize = 384;
 
 fn frequency_fraction(hz: f32, nyquist: f32) -> f32 {
     (hz / 700.).ln_1p() / (nyquist / 700.).ln_1p()
@@ -62,8 +62,10 @@ pub(crate) fn spectrogram_image(data: &AudioContext) -> RgbaImage {
     RgbaImage::from_fn(data.columns as u32, rows as u32, |x, y| {
         let band = &bands[rows - 1 - y as usize];
         let offset = x as usize * data.bins;
-        let level = data.spectrogram[offset + band.start..offset + band.end]
+        let level = data
+            .channels
             .iter()
+            .flat_map(|ch| &ch.spectrogram[offset + band.start..offset + band.end])
             .copied()
             .max()
             .unwrap_or(0);
@@ -133,7 +135,7 @@ fn rectangle(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
 
 fn label(window: &mut Window, cx: &mut App, x: f32, y: f32, align: f32, text: &str) {
     let mut style = window.text_style();
-    style.color = colors::text_secondary();
+    style.color = rgb(0xc3d0db).into();
     let rem = window.rem_size();
     let line = window.text_system().shape_line(
         text.to_owned().into(),
@@ -165,63 +167,123 @@ fn waveform_columns(
     data: &AudioContext,
     axis: Axis,
     count: usize,
+    channel: usize,
 ) -> impl Iterator<Item = (f32, f32)> {
-    // At high zoom a single overview bin can cover most of a frame. Recover
-    // the individual samples, bounding that extra work regardless of duration.
+    // Resolve small windows from PCM. A zoomed-out view touches at most
+    // the envelope bins of this channel, regardless of recording length.
     let len = axis.end - axis.start;
-    let stride = usize::from(data.pcm.channels);
     let exact = len <= 16_384;
-    let scale = if exact {
-        1.
-    } else {
-        data.waveform.len() as f64 / data.samples() as f64
-    };
-    let index = move |i: usize| (axis.start as f64 + len as f64 * i as f64 / count as f64) * scale;
+    let bins = &data.channels[channel].waveform;
+    let stride = usize::from(data.pcm.channels);
+    let full = data.samples();
     (0..count).map(move |i| {
-        let start = index(i) as usize;
-        let end = index(i + 1).ceil() as usize;
-        let mut limits = (f32::INFINITY, f32::NEG_INFINITY);
+        let edge = |n: usize| axis.start + (len as u64 * n as u64 / count as u64) as usize;
+        let range = edge(i)..edge(i + 1).max(edge(i) + 1).min(axis.end);
+        let extremes = (f32::INFINITY, f32::NEG_INFINITY);
         if exact {
-            for &sample in &data.pcm.samples[start * stride..end.min(axis.end) * stride] {
-                limits.0 = limits.0.min(sample);
-                limits.1 = limits.1.max(sample);
-            }
+            data.pcm.samples[range.start * stride..range.end * stride]
+                .chunks_exact(stride)
+                .fold(extremes, |(lo, hi), v| {
+                    (lo.min(v[channel]), hi.max(v[channel]))
+                })
         } else {
-            for &(lo, hi) in &data.waveform[start..end.min(data.waveform.len())] {
-                limits.0 = limits.0.min(lo);
-                limits.1 = limits.1.max(hi);
-            }
+            let at = |n: usize| (((n as u64 + 1) * bins.len() as u64 - 1) / full as u64) as usize;
+            bins[at(range.start)..=at(range.end - 1)]
+                .iter()
+                .fold(extremes, |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)))
         }
-        limits
     })
 }
 
-fn paint_waveform(data: &AudioContext, axis: Axis, top: f32, height: f32, window: &mut Window) {
-    let center = top + height * 0.5;
-    window.paint_quad(fill(
-        rectangle(axis.left, top, axis.width, height),
-        colors::bg_panel(),
-    ));
-    window.paint_quad(fill(
-        rectangle(axis.left, center, axis.width, 1.),
-        colors::border_bright(),
-    ));
-    let count = (axis.width as usize).min(2048);
-    let y = |v: f32| center - v.clamp(-1., 1.) * (height - 1.) * 0.5 - 0.5;
-    for (i, (lo, hi)) in waveform_columns(data, axis, count).enumerate() {
-        let x0 = (axis.width * i as f32 / count as f32).round();
-        let x1 = (axis.width * (i + 1) as f32 / count as f32).round();
-        window.paint_quad(fill(
-            rectangle(axis.left + x0, y(hi), x1 - x0, y(lo) - y(hi) + 1.),
-            colors::audio(),
-        ));
+fn paint_waveform(
+    data: &AudioContext,
+    axis: Axis,
+    top: f32,
+    height: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let count = (axis.width as usize).clamp(1, 2048);
+    let lane_height = height / data.channels.len() as f32;
+    let mut lanes: Vec<_> = (0..data.channels.len())
+        .map(|ch| waveform_columns(data, axis, count, ch).collect::<Vec<_>>())
+        .collect();
+    let peak = lanes
+        .iter()
+        .flatten()
+        .fold(0_f32, |p, (lo, hi)| p.max(lo.abs()).max(hi.abs()));
+    // A common power-of-two display gain preserves the stereo balance,
+    // never amplifies silence, and never changes measurements or output.
+    let gain = display_gain(peak);
+    if gain > 1. {
+        label(
+            window,
+            cx,
+            axis.left + axis.width + 7.,
+            top + 9.,
+            0.,
+            &format!("×{gain:.0}"),
+        );
     }
+    for (channel, lane) in lanes.drain(..).enumerate() {
+        let y0 = top + lane_height * channel as f32;
+        let center = y0 + lane_height * 0.5;
+        let ink = if channel == 0 {
+            rgb(0x4adecb)
+        } else {
+            rgb(0x80baff)
+        };
+        let title = if data.pcm.channels == 1 {
+            "M"
+        } else if channel == 0 {
+            "L"
+        } else {
+            "R"
+        };
+        label(window, cx, axis.left - 10., center, 1., title);
+        window.paint_quad(fill(
+            rectangle(axis.left, y0, axis.width, lane_height - 1.),
+            rgb(0x152027),
+        ));
+        window.paint_quad(fill(
+            rectangle(axis.left, center, axis.width, 1.),
+            rgb(0x52646d),
+        ));
+        let y = |v: f32| center - (v * gain).clamp(-1., 1.) * (lane_height - 5.) * 0.5 - 0.5;
+        let mut path = PathBuilder::stroke(px(1.15));
+        for (i, (lo, hi)) in lane.into_iter().enumerate() {
+            let x0 = (axis.width * i as f32 / count as f32).round();
+            let x1 = (axis.width * (i + 1) as f32 / count as f32).round();
+            if axis.end - axis.start < count * 2 {
+                let at = point(px(axis.left + x0), px(y((lo + hi) * 0.5)));
+                if i == 0 {
+                    path.move_to(at)
+                } else {
+                    path.line_to(at)
+                }
+            }
+            window.paint_quad(fill(
+                rectangle(axis.left + x0, y(hi), x1 - x0, y(lo) - y(hi) + 1.),
+                ink,
+            ));
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, ink);
+        }
+    }
+}
+
+fn display_gain(peak: f32) -> f32 {
+    if !peak.is_finite() || peak <= 0. {
+        return 1.;
+    }
+    2_f32.powi((-peak.log2()).floor().clamp(0., 4.) as i32)
 }
 
 fn paint_gap(window: &mut Window, left: f32, right: f32, top: f32, height: f32) {
     window.paint_quad(fill(
         rectangle(left, top, (right - left).max(1.), height),
-        colors::bg_elevated(),
+        rgb(0x26323c),
     ));
     if right - left < 3. {
         return;
@@ -236,7 +298,7 @@ fn paint_gap(window: &mut Window, left: f32, right: f32, top: f32, height: f32) 
         x += 9.;
     }
     if let Ok(path) = lines.build() {
-        window.paint_path(path, colors::border_bright());
+        window.paint_path(path, rgb(0x3d4b55));
     }
 }
 
@@ -270,11 +332,11 @@ fn paint_playhead(window: &mut Window, x: f32, top: f32, bottom: f32) {
     if line < bottom {
         window.paint_quad(fill(
             rectangle(x - 2., line, 4., bottom - line),
-            colors::bg_canvas().opacity(0.78),
+            gpui::black().opacity(0.65),
         ));
         window.paint_quad(fill(
             rectangle(x - 0.875, line, 1.75, bottom - line),
-            colors::text_primary(),
+            rgb(0xff728b),
         ));
     }
     let mut cap = PathBuilder::fill();
@@ -289,6 +351,139 @@ fn paint_playhead(window: &mut Window, x: f32, top: f32, bottom: f32) {
     }
 }
 
+/// Leave one line for the cursor, the time ruler and dBFS, five level
+/// ticks, and a readable waveform for each channel. A larger stage uses
+/// all remaining room. Only a smaller stage needs vertical scrolling.
+pub(super) fn minimum_height(rem: Pixels, channels: usize) -> Pixels {
+    rem * 9. + px(24. * channels as f32)
+}
+
+/// Display and hit testing share exactly the same time and frequency axes.
+#[derive(Clone, Copy)]
+struct ChartLayout {
+    top: f32,
+    bottom: f32,
+    wave_height: f32,
+    heat_top: f32,
+}
+impl ChartLayout {
+    fn new(bounds: Bounds<Pixels>, rem: f32, channels: usize) -> Self {
+        let top = f32::from(bounds.top()) + rem * 1.85;
+        let bottom = f32::from(bounds.bottom()) - rem * 1.6;
+        let available = bottom - top - rem;
+        let wave_height = (available * 0.32)
+            .min(available - rem * 4.5)
+            .clamp(24. * channels as f32, 73. * channels as f32);
+        Self {
+            top,
+            bottom,
+            wave_height,
+            heat_top: top + wave_height + rem,
+        }
+    }
+    fn inside(self, y: f32) -> bool {
+        (self.top..self.top + self.wave_height).contains(&y)
+            || (self.heat_top..self.bottom).contains(&y)
+    }
+    fn cursor(self, data: &AudioContext, axis: Axis, window: &mut Window, cx: &mut App) {
+        let mouse = window.mouse_position();
+        let (x, y) = (f32::from(mouse.x), f32::from(mouse.y));
+        let caption = if (axis.left..axis.left + axis.width).contains(&x)
+            && self.inside(y)
+            && window.content_mask().bounds.contains(&mouse)
+        {
+            let sample = axis.sample(x).min(axis.end - 1);
+            let point = if y >= self.heat_top {
+                window.paint_quad(fill(
+                    rectangle(axis.left, y, axis.width, 1.),
+                    gpui::white().opacity(0.49),
+                ));
+                Some(frequency_bin(
+                    (self.bottom - y) / (self.bottom - self.heat_top),
+                    data.pcm.sample_rate,
+                    data.bins,
+                ))
+            } else {
+                None
+            };
+            window.paint_quad(fill(
+                rectangle(x, self.top, 1., self.bottom - self.top),
+                gpui::white().opacity(0.72),
+            ));
+            probe_description(data, sample, point)
+        } else {
+            "波形 · 声道共用显示增益      时频图 · 各声道频带峰值      斜线 · 无样本".to_owned()
+        };
+        let txt = if axis.width < 420. {
+            caption.split("      ").next().unwrap_or(&caption)
+        } else {
+            &caption
+        };
+        label(
+            window,
+            cx,
+            axis.left,
+            self.top - f32::from(window.rem_size()) * 0.95,
+            0.,
+            txt,
+        );
+    }
+}
+
+fn frequency_bin(fraction: f32, sample_rate: u32, bins: usize) -> usize {
+    let nyquist = sample_rate as f32 * 0.5;
+    let hz = (fraction.clamp(0., 1.) * (nyquist / 700.).ln_1p()).exp_m1() * 700.;
+    let last = bins.saturating_sub(1);
+    ((hz / nyquist * last as f32).round() as usize).min(last)
+}
+
+pub(super) fn probe_description(data: &AudioContext, sample: usize, bin: Option<usize>) -> String {
+    let time = clock(data.start_us as f64 / 1e6 + sample as f64 / f64::from(data.pcm.sample_rate));
+    let Some(frame) = data.frame_at(sample) else {
+        return format!("{time} · 此处无解码样本，无法测量");
+    };
+    let count = usize::from(data.pcm.channels);
+    let mut caption = format!("{time} · #{}", frame.0);
+    if let Some(i) = bin {
+        let Some(hz) = data.frequency_hz(i) else {
+            return caption;
+        };
+        caption.push_str(&format!(" · {hz:.2} Hz · 列峰值"));
+    } else {
+        caption.push_str(" · PCM");
+    }
+    for ch in 0..count {
+        let name = if count == 1 {
+            "M"
+        } else if ch == 0 {
+            "L"
+        } else {
+            "R"
+        };
+        let value = match bin {
+            Some(i) => data
+                .spectrum_at(sample, ch)
+                .and_then(|s| s.get(i))
+                .map(|&level| {
+                    if level == 0 {
+                        "≤−96 dBFS".to_string()
+                    } else {
+                        format!("{:.1} dBFS", f32::from(level) * 96. / 255. - 96.)
+                    }
+                }),
+            None => data
+                .pcm
+                .samples
+                .get(sample * count + ch)
+                .map(|v| format!("{v:+.4}")),
+        };
+        if let Some(text) = value {
+            caption.push_str(&format!(" · {name} {text}"));
+        }
+    }
+    caption
+}
+
 impl Charts {
     fn paint(
         self,
@@ -300,18 +495,20 @@ impl Charts {
         cx: &mut App,
     ) {
         let rem = f32::from(window.rem_size());
-        let top = f32::from(bounds.origin.y) + rem * 0.75;
-        let bottom = f32::from(bounds.bottom()) - rem * 1.5;
-        // In Workbench the inspector shares the window with this panel.
-        // Keep the low frequencies and time axis in view as the pane grows.
-        let wave_h = ((bottom - top - rem) * 0.215).clamp(36., WAVEFORM_HEIGHT);
-        let heat_top = top + wave_h + rem;
+        let layout = ChartLayout::new(bounds, rem, self.data.channels.len());
+        let ChartLayout {
+            top,
+            bottom,
+            heat_top,
+            ..
+        } = layout;
+        let wave_h = layout.wave_height;
         let heat_h = bottom - heat_top;
         let right = axis.left + axis.width;
         let duration = (axis.end - axis.start) as f64 / self.data.pcm.sample_rate as f64;
         let start_s = self.data.start_us as f64 / 1_000_000.
             + axis.start as f64 / self.data.pcm.sample_rate as f64;
-        paint_waveform(&self.data, axis, top, wave_h, window);
+        paint_waveform(&self.data, axis, top, wave_h, window, cx);
 
         // Clip the original texture rather than cropping to integer image
         // columns. Zoomed-in frame markers must still line up with the waveform.
@@ -326,10 +523,7 @@ impl Charts {
             let _ = window.paint_image(whole, whole, Corners::all(px(0.)), self.image, 0, false);
         });
 
-        let label_x = axis.left - 5.;
-        for (fraction, text) in [(0., "+1"), (0.5, "0"), (1., "−1")] {
-            label(window, cx, label_x, top + wave_h * fraction, 1., text);
-        }
+        let label_x = axis.left - 7.;
         let nyquist = self.data.pcm.sample_rate as f32 * 0.5;
         let mut last_y = bottom;
         for hz in [
@@ -356,7 +550,7 @@ impl Charts {
             if hz > 0. && hz < nyquist {
                 window.paint_quad(fill(
                     rectangle(axis.left, y, axis.width, 1.),
-                    colors::text_secondary().opacity(0.11),
+                    gpui::white().opacity(0.13),
                 ));
             }
             last_y = y;
@@ -386,7 +580,7 @@ impl Charts {
             if i > 0 && i < intervals {
                 window.paint_quad(fill(
                     rectangle(x, top, 1., bottom - top),
-                    colors::text_secondary().opacity(0.18),
+                    gpui::white().opacity(0.16),
                 ));
             }
             if i == 0 || axis.width > 1.5 * spacing * rem {
@@ -424,10 +618,10 @@ impl Charts {
         }
 
         if let Some((a, b)) = self.selection.and_then(|s| axis.clipped(s)) {
-            let edge = colors::config();
+            let edge: gpui::Hsla = rgb(0x84beff).into();
             window.paint_quad(fill(
                 rectangle(a, top, b - a, bottom - top),
-                colors::field().opacity(0.26),
+                edge.opacity(0.21),
             ));
             for x in [a, b] {
                 window.paint_quad(fill(rectangle(x - 0.75, top, 1.5, bottom - top), edge));
@@ -435,7 +629,7 @@ impl Charts {
             }
         }
         if let Some((a, b)) = self.data.span(self.selected).and_then(|s| axis.clipped(s)) {
-            let mark = colors::warning();
+            let mark: gpui::Hsla = rgb(0xffd068).into();
             window.paint_quad(fill(
                 rectangle(a, top, b - a, bottom - top),
                 mark.opacity(0.16),
@@ -443,6 +637,23 @@ impl Charts {
             window.paint_quad(fill(rectangle(a, top, 1.5, bottom - top), mark));
             window.paint_quad(fill(rectangle(a, top - 2., (b - a).max(3.), 2.), mark));
         }
+        if let Some((n, bin)) = self
+            .services
+            .audio_context
+            .read(cx)
+            .plot
+            .as_ref()
+            .and_then(|plot| plot.probe)
+            && let Some(x) = axis.playhead_x(n)
+        {
+            let ink = rgb(0xffdc83);
+            window.paint_quad(fill(rectangle(x - 0.75, top, 1.5, bottom - top), ink));
+            if let Some(hz) = bin.and_then(|i| self.data.frequency_hz(i)) {
+                let y = bottom - heat_h * frequency_fraction(hz as f32, nyquist);
+                window.paint_quad(fill(rectangle(x - 6., y - 1., 12., 2.), ink));
+            }
+        }
+        layout.cursor(&self.data, axis, window, cx);
         if let Some(x) = playhead.and_then(|sample| axis.playhead_x(sample)) {
             paint_playhead(window, x, top, bottom);
         }
@@ -481,6 +692,7 @@ impl RenderOnce for Charts {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let sid = self.services.engine.read(cx).active_tab().id;
         let playhead = self.services.audio_context.read(cx).playhead();
+        let channels = self.data.channels.len();
         let first = self.visible.start;
         let last = self.visible.end.min(self.data.samples());
         let gesture_key = format!("context-{:p}-{first}-{last}", Arc::as_ptr(&self.data));
@@ -491,6 +703,9 @@ impl RenderOnce for Charts {
             .read(cx)
             .clone();
         let hit = Rc::new(Cell::new(None::<Axis>));
+        let drawing = Rc::new(Cell::new(None::<ChartLayout>));
+        let mouse_area = drawing.clone();
+        let release_area = drawing.clone();
         let focus = self.services.audio_context.read(cx).focus.clone();
         let down = press.clone();
         let down_hit = hit.clone();
@@ -518,7 +733,7 @@ impl RenderOnce for Charts {
                     })
         };
         let move_current = is_current.clone();
-        let release = move |x: f32, inside: bool, window: &mut Window, cx: &mut App| {
+        let release = move |x: f32, y: f32, inside: bool, window: &mut Window, cx: &mut App| {
             let (Some(from), Some(axis)) = (press.take(), up_hit.get()) else {
                 return;
             };
@@ -536,6 +751,19 @@ impl RenderOnce for Charts {
                     .audio_context
                     .update(cx, |state, cx| state.select(gap, cx));
                 if let Some(frame) = up_data.frame_at(sample) {
+                    let bin = release_area
+                        .get()
+                        .filter(|r| y >= r.heat_top && y <= r.bottom)
+                        .map(|r| {
+                            frequency_bin(
+                                (r.bottom - y) / (r.bottom - r.heat_top),
+                                up_data.pcm.sample_rate,
+                                up_data.bins,
+                            )
+                        });
+                    up_svc
+                        .audio_context
+                        .update(cx, |state, cx| state.measure(sample, bin, cx));
                     up_svc.dispatch(
                         AppCommand::SelectAnchor(EntityAnchor::Frame(frame)),
                         Some(window),
@@ -545,12 +773,17 @@ impl RenderOnce for Charts {
             }
         };
         let release_out = release.clone();
+        // Capture the owning view during layout. A deferred hover callback
+        // runs outside the paint stack and cannot call Window::current_view.
+        let chart_view = window.current_view();
         div()
             .id("audio-context-charts")
             .w_full()
-            .h(px(WAVEFORM_HEIGHT + SPECTROGRAM_HEIGHT as f32) + window.rem_size() * 3.25)
-            .min_h(px(180.))
-            .flex_initial()
+            .flex_1()
+            .min_h_0()
+            .bg(colors::screen())
+            .role(gpui::Role::Group)
+            .aria_label("多声道波形与时频图，横轴为媒体时间，颜色表示频带峰值。斜线区无样本。")
             .overflow_hidden()
             .cursor_crosshair()
             .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
@@ -558,11 +791,16 @@ impl RenderOnce for Charts {
                 let x = f32::from(ev.position.x);
                 if let Some(axis) = down_hit.get()
                     && (axis.left..=axis.left + axis.width).contains(&x)
+                    && mouse_area
+                        .get()
+                        .is_some_and(|r| r.inside(f32::from(ev.position.y)))
                 {
                     down.set(Some(x));
                 }
             })
+            .on_hover(move |_, _, cx| cx.notify(chart_view))
             .on_mouse_move(move |ev, _, cx| {
+                cx.notify(chart_view);
                 if ev.pressed_button == Some(MouseButton::Left)
                     && let (Some(from), Some(axis)) = (moving.get(), move_hit.get())
                     && let Some(range) = axis.drag(from, ev.position.x.into())
@@ -574,10 +812,10 @@ impl RenderOnce for Charts {
                 }
             })
             .on_mouse_up(MouseButton::Left, move |ev, w, cx| {
-                release(ev.position.x.into(), true, w, cx)
+                release(ev.position.x.into(), ev.position.y.into(), true, w, cx)
             })
             .on_mouse_up_out(MouseButton::Left, move |ev, w, cx| {
-                release_out(ev.position.x.into(), false, w, cx)
+                release_out(ev.position.x.into(), ev.position.y.into(), false, w, cx)
             })
             .child(
                 canvas(
@@ -591,6 +829,7 @@ impl RenderOnce for Charts {
                             start: first,
                             end: last,
                         };
+                        drawing.set(Some(ChartLayout::new(bounds, rem, channels)));
                         hit.set((axis.width > 1. && first < last).then_some(axis));
                         (hit.get(), legend)
                     },
@@ -612,6 +851,25 @@ mod tests {
     use super::*;
     use analyzer_decode::DecodedAudioChunk;
 
+    #[test]
+    fn a_short_plot_still_exposes_both_waveforms_and_the_full_frequency_axis() {
+        for rem in [14., 16., 20.] {
+            for channels in [1, 2] {
+                let minimum = f32::from(minimum_height(px(rem), channels));
+                assert!(minimum <= 240.);
+                for h in [minimum, 244., 390., 640.] {
+                    let layout = ChartLayout::new(rectangle(10., 12., 748., h), rem, channels);
+                    assert!(layout.bottom - layout.heat_top >= rem * 4.5);
+                    assert!(layout.wave_height >= 24. * channels as f32);
+                    assert!(layout.inside(layout.top + 0.5));
+                    assert!(!layout.inside(layout.heat_top - 1.));
+                    assert!(layout.inside(layout.bottom - 0.5));
+                    assert!(layout.bottom + rem < 12. + h);
+                }
+            }
+        }
+    }
+
     fn fixture() -> AudioContext {
         AudioContext {
             start_us: -100_000,
@@ -621,8 +879,13 @@ mod tests {
                 samples: vec![1., -1., -0.5, 0.25, 0.25, 0.1, 0., 0.],
             },
             spans: Vec::new(),
-            waveform: vec![(-1., 1.)],
-            spectrogram: vec![0; 2 * 513],
+            channels: vec![
+                analyzer_decode::AudioChannelPlot {
+                    waveform: vec![(-1., 1.)],
+                    spectrogram: vec![0; 2 * 513]
+                };
+                2
+            ],
             columns: 2,
             bins: 513,
             skipped: 0,
@@ -635,13 +898,20 @@ mod tests {
         data.spans = vec![
             analyzer_decode::AudioSpan {
                 frame_id: FrameId(1),
+                first_sample: 0,
                 samples: 1..2,
             },
             analyzer_decode::AudioSpan {
                 frame_id: FrameId(3),
+                first_sample: 0,
                 samples: 3..4,
             },
         ];
+        assert_eq!(data.span_rms(FrameId(1), 0), Some(0.5));
+        assert_eq!(data.span_rms(FrameId(1), 1), Some(0.25));
+        assert_eq!(data.span_rms(FrameId(1), 2), None);
+        assert_eq!(data.span_rms(FrameId(2), 0), None);
+        assert_eq!(data.span_rms(FrameId(3), 0), Some(0.));
         assert_eq!(gap_at(&data, 0..4, 0), Some(0..1));
         assert_eq!(gap_at(&data, 0..4, 2), Some(2..3));
         assert_eq!(gap_at(&data, 0..4, 3), None);
@@ -700,17 +970,54 @@ mod tests {
             end: 3,
         };
         assert_eq!(
-            waveform_columns(&data, axis, 2).collect::<Vec<_>>(),
-            [(-0.5, 0.25), (0.1, 0.25)]
+            waveform_columns(&data, axis, 2, 0).collect::<Vec<_>>(),
+            [(-0.5, -0.5), (0.25, 0.25)]
         );
+        assert_eq!(
+            waveform_columns(&data, axis, 2, 1).collect::<Vec<_>>(),
+            [(0.25, 0.25), (0.1, 0.1)]
+        );
+    }
+
+    #[test]
+    fn signed_context_gain_is_shared_and_never_changes_silence() {
+        assert_eq!(display_gain(0.), 1.);
+        assert_eq!(display_gain(0.4), 2.);
+        assert_eq!(display_gain(0.001), 16.);
+        let layout = ChartLayout::new(rectangle(0., 0., 800., 390.), 16., 2);
+        assert!(layout.bottom - layout.heat_top >= 210.);
+        assert!(!layout.inside(layout.bottom + 1.));
+    }
+
+    #[test]
+    fn matching_context_readings_distinguish_left_right_and_gaps() {
+        let mut data = fixture();
+        data.spans.push(analyzer_decode::AudioSpan {
+            frame_id: FrameId(3),
+            first_sample: 0,
+            samples: 0..2,
+        });
+        let bin = frequency_bin(frequency_fraction(750., 24000.), 48_000, 513);
+        assert_eq!(bin, 16);
+        data.channels[0].spectrogram[bin] = 255;
+        data.channels[1].spectrogram[bin] = 128;
+        let probe = probe_description(&data, 1, Some(bin));
+        assert!(
+            probe.contains("750.00 Hz")
+                && probe.contains("L 0.0 dBFS")
+                && probe.contains("R -47.8 dBFS"),
+            "{probe}"
+        );
+        assert!(probe_description(&data, 2, Some(bin)).contains("无解码样本"));
+        assert!(!probe_description(&data, 2, None).contains("PCM"));
     }
 
     #[test]
     fn texture_runs_from_nyquist_to_dc_and_preserves_a_single_bin_peak() {
         let mut data = fixture();
-        data.spectrogram[0] = 255;
-        data.spectrogram[513 + 512] = 255;
-        data.spectrogram[300] = 255;
+        data.channels[0].spectrogram[0] = 255;
+        data.channels[1].spectrogram[513 + 512] = 255;
+        data.channels[0].spectrogram[300] = 255;
         let image = spectrogram_image(&data);
         assert_eq!(image.height(), SPECTROGRAM_HEIGHT as u32);
         let top = 0;
@@ -730,8 +1037,8 @@ mod tests {
         let nyquist = data.pcm.sample_rate as f32 * 0.5;
         for hz in [250., 500., 1000., 2000., 4000., 8000., 12_000., 16_000.] {
             let bin = (hz / nyquist * (data.bins - 1) as f32).round() as usize;
-            data.spectrogram.fill(0);
-            data.spectrogram[bin] = 255;
+            data.channels[0].spectrogram.fill(0);
+            data.channels[0].spectrogram[bin] = 255;
             let image = spectrogram_image(&data);
             let y = (1. - frequency_fraction(hz, nyquist)) * image.height() as f32;
             assert!(

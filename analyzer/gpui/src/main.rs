@@ -1,7 +1,7 @@
 extern crate gpui_kit as gpui;
 
 mod actions;
-use analyzer_gpui::{components, design};
+use analyzer_gpui::{components, design, interaction};
 mod layout;
 mod presenters;
 mod stores;
@@ -28,6 +28,7 @@ fn main() {
             PresenterRegistry::install_defaults(cx);
             design::Appearance::default().apply(cx);
             actions::register_keybindings(cx);
+            cx.on_action(|_: &actions::Quit, cx| cx.quit());
 
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             gpui_kit::open_window(

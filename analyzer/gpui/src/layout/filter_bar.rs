@@ -1,7 +1,7 @@
-use analyzer_app::{AppCommand, FilterPreset};
-use analyzer_core::{EntityAnchor, FieldRegistry, FilterMode, TrackKind};
+use analyzer_app::{AppCommand, FilterPreset, FilterState, SessionState};
+use analyzer_core::{EntityAnchor, FieldRegistry, FilterMode, MediaTrack, TrackKind};
 use gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
+    App, AppContext as _, Context, Div, Entity, Focusable as _, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement as _, Styled, Subscription, Window,
     assets::IconName, div, prelude::FluentBuilder, px, relative,
 };
@@ -13,7 +13,11 @@ use gpui_kit::component::{
     separator::Separator,
 };
 
-use crate::{actions::ToggleFilterMode, design::colors, stores::AppServices};
+use crate::{
+    components::segmented,
+    design::{colors, metrics},
+    stores::AppServices,
+};
 
 pub struct FilterBar {
     services: AppServices,
@@ -33,7 +37,7 @@ impl FilterBar {
 
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter frames (⌘F)  ·  frame.type == \"key\"")
+                .placeholder("筛选记录 (⌘F)  ·  frame.type == \"key\"")
                 .default_value(initial_value)
         });
 
@@ -128,59 +132,268 @@ impl FilterBar {
     }
 }
 
+impl FilterBar {
+    fn track(&self, track: &MediaTrack, visible: bool) -> impl IntoElement + use<> {
+        let id = track.id;
+        let (prefix, icon) = match track.kind {
+            TrackKind::Video => ("V", IconName::Video),
+            TrackKind::Audio => ("A", IconName::AudioLines),
+            TrackKind::Script => ("M", IconName::Layers),
+            TrackKind::Signaling => ("S", IconName::Layers),
+        };
+        let detail = match (track.width, track.height, track.sample_rate) {
+            (Some(w), Some(h), _) => format!(" {w}×{h}"),
+            (_, _, Some(rate)) => format!(" {rate} Hz"),
+            _ => String::new(),
+        };
+        let label = format!("{prefix}#{} {}{detail}", id.0, track.codec.short_name());
+        let toggle = self.services.clone();
+        let services = self.services.clone();
+        let button = Button::new(("filter-track", id.0 as usize))
+            .xsmall()
+            .icon(icon)
+            .accessibility_label(format!("{label} · 轨道可见性"))
+            .label(label)
+            .selected(visible)
+            .toggled(visible)
+            .tooltip(if visible {
+                "在列表和时间轴隐藏该轨道 · 右键查看配置"
+            } else {
+                "在列表和时间轴显示该轨道 · 右键查看配置"
+            })
+            .on_click(move |_, w, cx| {
+                toggle.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx)
+            });
+        div()
+            .id(("track-chip-ctx", id.0 as usize))
+            .flex_none()
+            .child(if visible {
+                button.outline()
+            } else {
+                button.ghost().text_color(colors::text_muted())
+            })
+            .context_menu(move |menu, _, _| {
+                let change = services.clone();
+                let inspect = services.clone();
+                let toggle = if visible {
+                    "隐藏轨道"
+                } else {
+                    "显示轨道"
+                };
+                menu.item(PopupMenuItem::new(toggle).on_click(move |_, w, cx| {
+                    change.dispatch(AppCommand::ToggleTrackFilter(id), Some(w), cx);
+                }))
+                .item(
+                    PopupMenuItem::new("查看轨道配置").on_click(move |_, w, cx| {
+                        inspect.dispatch(
+                            AppCommand::OpenInView {
+                                view: analyzer_app::AnalysisView::Bitstream,
+                                anchor: EntityAnchor::TrackConfig(id),
+                            },
+                            Some(w),
+                            cx,
+                        );
+                    }),
+                )
+            })
+    }
+
+    fn presets(&self, filter: &FilterState) -> impl IntoElement + use<> {
+        let presets = [
+            ("关键帧", FilterPreset::Keyframes),
+            ("错误", FilterPreset::Errors),
+            ("视频", FilterPreset::VideoOnly),
+            ("CTS != 0", FilterPreset::NonZeroCts),
+        ];
+        let has_text = !filter.filter_input.is_empty();
+        let can_reset =
+            has_text || !filter.hidden_tracks.is_empty() || !filter.quick_filter.is_empty();
+        let active = filter.filter_preset;
+        let label = presets
+            .iter()
+            .find(|(_, value)| *value == active && has_text)
+            .map(|(name, _)| *name);
+        let services = self.services.clone();
+        let button = Button::new("filter-presets-btn")
+            .icon(IconName::Funnel)
+            .label(label.unwrap_or("预设"))
+            .dropdown_caret(true)
+            .xsmall()
+            .tooltip("应用预设或重置筛选");
+        let button = if label.is_some() {
+            button.primary()
+        } else {
+            button.outline()
+        };
+        button.dropdown_menu(move |mut menu, _, _| {
+            for (name, preset) in presets {
+                let svc = services.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(name)
+                        .checked(has_text && active == preset)
+                        .on_click(move |_, w, cx| {
+                            svc.dispatch(AppCommand::ApplyFilterPreset(preset), Some(w), cx)
+                        }),
+                );
+            }
+            let clear = services.clone();
+            let reset = services.clone();
+            menu.separator()
+                .item(
+                    PopupMenuItem::new("清空表达式")
+                        .disabled(!has_text)
+                        .on_click(move |_, w, cx| {
+                            clear.dispatch(
+                                AppCommand::ApplyFilterPreset(FilterPreset::None),
+                                Some(w),
+                                cx,
+                            );
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("重置全部筛选")
+                        .disabled(!can_reset)
+                        .on_click(move |_, w, cx| {
+                            reset.dispatch(AppCommand::ClearFilter, Some(w), cx);
+                        }),
+                )
+        })
+    }
+
+    fn match_controls(&self, filter: &FilterState) -> Div {
+        let count = filter.filter_matches.len();
+        let mode = filter.filter_mode;
+        let step = |forward| {
+            let svc = self.services.clone();
+            let (id, icon, name, hint) = if forward {
+                (
+                    "match-next-btn",
+                    IconName::ChevronDown,
+                    "下一匹配项",
+                    "下一项 · Enter",
+                )
+            } else {
+                (
+                    "match-prev-btn",
+                    IconName::ChevronUp,
+                    "上一匹配项",
+                    "上一项 · Shift+Enter",
+                )
+            };
+            Button::new(id)
+                .icon(icon)
+                .accessibility_label(name)
+                .tooltip(hint)
+                .disabled(count == 0)
+                .on_click(move |_, w, cx| {
+                    svc.dispatch(AppCommand::StepFilterMatch { forward }, Some(w), cx)
+                })
+        };
+        let svc = self.services.clone();
+        let mode_control = segmented(
+            "filter-mode",
+            "不匹配的记录",
+            mode,
+            &[
+                ("隐藏", FilterMode::Filter),
+                ("淡化", FilterMode::Highlight),
+            ],
+            move |value, w, cx| {
+                if value != mode {
+                    svc.dispatch(AppCommand::ToggleFilterMode, Some(w), cx);
+                }
+            },
+        );
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_color(colors::text_secondary())
+            .when(filter.has_active_query(), |el| {
+                let label = match (count, filter.filter_match_cursor) {
+                    (0, _) => "没有匹配项".to_owned(),
+                    (_, Some(i)) => format!("{}/{count}", i + 1),
+                    _ => format!("{count} 条"),
+                };
+                el.child(label)
+                    .child(
+                        ButtonGroup::new("match-nav")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .child(step(false))
+                            .child(step(true)),
+                    )
+                    .child(Separator::vertical().h(px(14.)))
+            })
+            .child("未匹配")
+            .child(mode_control)
+    }
+
+    fn controls(&self, tab: &SessionState, window: &Window) -> Div {
+        let width = window.viewport_size().width;
+        let scale = crate::design::current().text_size.factor();
+        // Keep expression and results together. Move the track strip to
+        // its own line before a large font can squeeze the editable area.
+        let separate = width < px(1020. * scale);
+        let filter = &tab.filter;
+        let search = div()
+            .flex_1()
+            .min_w(px(300. * scale).min((width - px(32.)).max(px(0.))))
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Icon::new(IconName::Search)
+                    .xsmall()
+                    .text_color(colors::text_muted()),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.filter_input)
+                        .aria_label("筛选媒体记录")
+                        .small()
+                        .cleanable(true),
+                ),
+            )
+            .child(self.presets(filter));
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .when(!tab.session.tracks.is_empty(), |el| {
+                let tracks =
+                    div()
+                        .id("filter-tracks")
+                        .flex_none()
+                        .when(separate, |d| d.w_full())
+                        .when(!separate, |d| d.max_w(relative(0.40)))
+                        .overflow_x_scroll()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(tab.session.tracks.iter().map(|track| {
+                            self.track(track, !filter.hidden_tracks.contains(&track.id))
+                        }));
+                el.child(tracks)
+                    .when(!separate, |d| d.child(Separator::vertical().h(px(14.))))
+            })
+            .child(search)
+            .child(self.match_controls(filter))
+    }
+}
+
 impl Render for FilterBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (
-            sync_rev,
-            target_text,
-            filter_error,
-            active_preset,
-            filter_mode,
-            active_query,
-            match_count,
-            match_cursor,
-            can_reset,
-            track_specs,
-        ) = {
-            let store = self.services.engine.read(cx);
-            let tab = store.active_tab();
-            let track_specs: Vec<_> = tab
-                .session
-                .tracks
-                .iter()
-                .map(|t| {
-                    let prefix = match t.kind {
-                        TrackKind::Video => "V",
-                        TrackKind::Audio => "A",
-                        TrackKind::Script => "M",
-                        TrackKind::Signaling => "S",
-                    };
-                    let extra = match (t.width, t.height, t.sample_rate) {
-                        (Some(w), Some(h), _) => format!(" {w}×{h}"),
-                        (_, _, Some(sr)) => format!(" {}k", sr / 1000),
-                        _ => String::new(),
-                    };
-                    let label = format!("{prefix}#{} {}{extra}", t.id.0, t.codec.short_name());
-                    let is_visible = !tab.filter.hidden_tracks.contains(&t.id);
-                    (t.id, t.kind, label, is_visible)
-                })
-                .collect();
-            (
-                store.engine.filter_sync_rev,
-                tab.filter.filter_input.clone(),
-                tab.filter.filter_error.clone(),
-                tab.filter.filter_preset,
-                tab.filter.filter_mode,
-                tab.filter.has_active_query(),
-                tab.filter.filter_matches.len(),
-                tab.filter.filter_match_cursor,
-                !tab.filter.filter_input.is_empty()
-                    || !tab.filter.hidden_tracks.is_empty()
-                    || !tab.filter.quick_filter.is_empty(),
-                track_specs,
-            )
-        };
-
+        let store = self.services.engine.read(cx);
+        let sync_rev = store.engine.filter_sync_rev;
+        let filter = &store.active_tab().filter;
+        let target_text = filter.filter_input.clone();
+        let filter_error = filter.filter_error.clone();
+        let has_matches = filter.has_active_query() && !filter.filter_matches.is_empty();
         if sync_rev != self.last_sync_rev {
             self.last_sync_rev = sync_rev;
             self.selected_suggestion = 0;
@@ -191,13 +404,6 @@ impl Render for FilterBar {
                 });
             }
         }
-
-        let presets = [
-            ("Keyframes", FilterPreset::Keyframes),
-            ("Errors", FilterPreset::Errors),
-            ("Video", FilterPreset::VideoOnly),
-            ("CTS != 0", FilterPreset::NonZeroCts),
-        ];
 
         let editing = self.is_focused(window, cx);
         let suggestions = if editing {
@@ -211,34 +417,6 @@ impl Render for FilterBar {
         let completion = suggestions
             .get(active_sug_idx)
             .map(|s| s.insert_text.clone());
-        let has_text = !target_text.is_empty();
-
-        let svc_prev_match = self.services.clone();
-        let svc_next_match = self.services.clone();
-        let svc_preset_menu = self.services.clone();
-        let svc_mode_filter = self.services.clone();
-        let svc_mode_highlight = self.services.clone();
-
-        let preset_active = active_preset != FilterPreset::None && has_text;
-        let preset_btn_label = if preset_active {
-            presets
-                .iter()
-                .find(|(_, p)| *p == active_preset)
-                .map(|(name, _)| *name)
-                .unwrap_or("Presets")
-        } else {
-            "Presets"
-        };
-
-        let match_label = match (match_count, match_cursor) {
-            (0, _) => "No matches".to_owned(),
-            (_, Some(idx)) => format!("{}/{match_count}", idx + 1),
-            (1, None) => "1 match".to_owned(),
-            _ => format!("{match_count} matches"),
-        };
-
-        let has_tracks = !track_specs.is_empty();
-
         div()
             .w_full()
             // Input actions run before raw key listeners. Leave Shift+Tab and
@@ -269,285 +447,20 @@ impl Render for FilterBar {
             .flex()
             .flex_col()
             .gap_1()
-            .text_xs()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(has_tracks, |el| {
-                        el.child(
-                            div()
-                                .id("filter-tracks")
-                                .max_w(relative(0.42))
-                                .overflow_x_scroll()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .children(track_specs.into_iter().map(
-                                    |(tid, kind, label, is_visible)| {
-                                        let svc_toggle = self.services.clone();
-                                        let svc_ctx = self.services.clone();
-                                        let svc_cfg = self.services.clone();
-                                        let icon = match kind {
-                                            TrackKind::Video => IconName::Video,
-                                            TrackKind::Audio => IconName::AudioLines,
-                                            TrackKind::Script | TrackKind::Signaling => {
-                                                IconName::Layers
-                                            }
-                                        };
-                                        let btn = Button::new(("filter-track", tid.0 as usize))
-                                            .icon(icon)
-                                            .accessibility_label(format!("{label} · track visibility"))
-                                            .label(label)
-                                            .selected(is_visible)
-                                            .toggled(is_visible)
-                                            .tooltip(if is_visible {
-                                                "Hide this track in the list and timeline · Right-click for config"
-                                            } else {
-                                                "Show this track in the list and timeline · Right-click for config"
-                                            })
-                                            .xsmall()
-                                            .on_click(move |_ev, window, cx| {
-                                                svc_toggle.dispatch(
-                                                    AppCommand::ToggleTrackFilter(tid),
-                                                    Some(window),
-                                                    cx,
-                                                );
-                                            });
-                                        let styled_btn = if is_visible {
-                                            btn.outline()
-                                        } else {
-                                            btn.ghost()
-                                        };
-                                        div()
-                                            .id(("track-chip-ctx", tid.0 as usize))
-                                            .flex_none()
-                                            .when(!is_visible, |d| d.opacity(0.38))
-                                            .child(styled_btn)
-                                            .context_menu(move |menu, _w, _cx| {
-                                                let s1 = svc_ctx.clone();
-                                                let s2 = svc_cfg.clone();
-                                                let toggle_lbl = if is_visible {
-                                                    "Hide Track"
-                                                } else {
-                                                    "Show Track"
-                                                };
-                                                menu.item(PopupMenuItem::new(toggle_lbl).on_click(
-                                                    move |_, w, cx| {
-                                                        s1.dispatch(
-                                                            AppCommand::ToggleTrackFilter(tid),
-                                                            Some(w),
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .item(
-                                                    PopupMenuItem::new("Inspect Track Config")
-                                                        .on_click(move |_, w, cx| {
-                                                            s2.dispatch(
-                                                                AppCommand::OpenInView {
-                                                                    view: analyzer_app::AnalysisView::Bitstream,
-                                                                    anchor: EntityAnchor::TrackConfig(tid),
-                                                                },
-                                                                Some(w),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                )
-                                            })
-                                    },
-                                )),
-                        )
-                        .child(Separator::vertical().h(px(14.)))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .xsmall()
-                                    .text_color(colors::text_muted()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.filter_input).xsmall().cleanable(true)),
-                            )
-                            .child({
-                                let btn = Button::new("filter-presets-btn")
-                                    .icon(IconName::Funnel)
-                                    .label(preset_btn_label)
-                                    .dropdown_caret(true)
-                                    .xsmall()
-                                    .tooltip("Filter presets and reset options");
-                                let btn = if preset_active {
-                                    btn.primary()
-                                } else {
-                                    btn.outline()
-                                };
-                                btn.dropdown_menu(move |mut menu, _w, _cx| {
-                                    for (name, preset) in presets {
-                                        let svc = svc_preset_menu.clone();
-                                        let is_checked = active_preset == preset && has_text;
-                                        menu = menu.item(
-                                            PopupMenuItem::new(name).checked(is_checked).on_click(
-                                                move |_, w, cx| {
-                                                    svc.dispatch(
-                                                        AppCommand::ApplyFilterPreset(preset),
-                                                        Some(w),
-                                                        cx,
-                                                    );
-                                                },
-                                            ),
-                                        );
-                                    }
-                                    let clear = svc_preset_menu.clone();
-                                    let reset = svc_preset_menu.clone();
-                                    menu.separator()
-                                        .item(
-                                            PopupMenuItem::new("Clear query")
-                                                .disabled(!has_text)
-                                                .on_click(move |_, w, cx| {
-                                                    clear.dispatch(
-                                                        AppCommand::ApplyFilterPreset(
-                                                            FilterPreset::None,
-                                                        ),
-                                                        Some(w),
-                                                        cx,
-                                                    );
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("Reset all filters")
-                                                .disabled(!can_reset)
-                                                .on_click(move |_, w, cx| {
-                                                    reset.dispatch(
-                                                        AppCommand::ClearFilter,
-                                                        Some(w),
-                                                        cx,
-                                                    );
-                                                }),
-                                        )
-                                })
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(active_query, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(colors::text_secondary())
-                                        .child(match_label),
-                                )
-                                .child(
-                                    ButtonGroup::new("match-nav")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .child(
-                                            Button::new("match-prev-btn")
-                                                .icon(IconName::ChevronUp)
-                                                .tooltip("Previous match (Shift+Enter)")
-                                                .disabled(match_count == 0)
-                                                .on_click(move |_ev, window, cx| {
-                                                    svc_prev_match.dispatch(
-                                                        AppCommand::StepFilterMatch {
-                                                            forward: false,
-                                                        },
-                                                        Some(window),
-                                                        cx,
-                                                    );
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("match-next-btn")
-                                                .icon(IconName::ChevronDown)
-                                                .tooltip("Next match (Enter)")
-                                                .disabled(match_count == 0)
-                                                .on_click(move |_ev, window, cx| {
-                                                    svc_next_match.dispatch(
-                                                        AppCommand::StepFilterMatch {
-                                                            forward: true,
-                                                        },
-                                                        Some(window),
-                                                        cx,
-                                                    );
-                                                }),
-                                        ),
-                                )
-                                .child(Separator::vertical().h(px(14.)))
-                            })
-                            .child(
-                                ButtonGroup::new("filter-mode-group")
-                                    .xsmall()
-                                    .child({
-                                        let is_sel = filter_mode == FilterMode::Filter;
-                                        let btn = Button::new("fm-filter")
-                                            .label("Filter")
-                                            .selected(is_sel)
-                                            .tooltip_with_action(
-                                                "Hide non-matching rows",
-                                                &ToggleFilterMode,
-                                                Some("AnalyzerWorkbench"),
-                                            )
-                                            .on_click(move |_ev, window, cx| {
-                                                if filter_mode != FilterMode::Filter {
-                                                    svc_mode_filter.dispatch(
-                                                        AppCommand::ToggleFilterMode,
-                                                        Some(window),
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        if is_sel { btn.primary() } else { btn.outline() }
-                                    })
-                                    .child({
-                                        let is_sel = filter_mode == FilterMode::Highlight;
-                                        let btn = Button::new("fm-highlight")
-                                            .label("Highlight")
-                                            .selected(is_sel)
-                                            .tooltip_with_action(
-                                                "Dim non-matching rows",
-                                                &ToggleFilterMode,
-                                                Some("AnalyzerWorkbench"),
-                                            )
-                                            .on_click(move |_ev, window, cx| {
-                                                if filter_mode != FilterMode::Highlight {
-                                                    svc_mode_highlight.dispatch(
-                                                        AppCommand::ToggleFilterMode,
-                                                        Some(window),
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        if is_sel { btn.primary() } else { btn.outline() }
-                                    }),
-                            ),
-                    ),
-            )
+            .text_size(metrics().small)
+            .child(self.controls(self.services.engine.read(cx).active_tab(), window))
             .when(editing || filter_error.is_some(), |el| {
                 let (hint, color) = match filter_error {
                     Some(error) => (
-                        format!("Showing previous results · {error}"),
+                        format!("表达式无效，保留上次结果 · {error}"),
                         colors::danger(),
                     ),
-                    None if active_query && match_count > 0 => (
-                        "Enter for next · Shift+Enter for previous · Esc to exit".into(),
+                    None if has_matches => (
+                        "Enter 下一项 · Shift+Enter 上一项 · Esc 退出输入".into(),
                         colors::text_muted(),
                     ),
                     None => (
-                        "Type a field or choose a preset · Esc to exit".into(),
+                        "输入字段或选择预设 · Esc 退出输入".into(),
                         colors::text_muted(),
                     ),
                 };
@@ -557,13 +470,14 @@ impl Render for FilterBar {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .overflow_hidden()
+                        .id("filter-suggestions")
+                        .overflow_x_scroll()
                         .when(count > 0, |el| {
                             el.child(
                                 div()
                                     .flex_none()
                                     .text_color(colors::text_muted())
-                                    .child("↑↓ to select · Tab to complete"),
+                                    .child("↑ ↓ 选择 · Tab 补全"),
                             )
                         })
                         .children(suggestions.into_iter().enumerate().map(|(i, sug)| {

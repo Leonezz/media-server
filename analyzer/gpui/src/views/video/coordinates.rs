@@ -45,12 +45,12 @@ fn coordinates(s: &str, w: u32, h: u32) -> Result<(u32, u32), &'static str> {
         field
             .trim()
             .parse::<u32>()
-            .map_err(|_| "Enter two whole numbers, such as 128, 72.")
+            .map_err(|_| "请输入两个非负整数，例如 128, 72。")
     };
-    let (x, y) = s.split_once(',').ok_or("Separate X and Y with a comma.")?;
+    let (x, y) = s.split_once(',').ok_or("用逗号分开 X 和 Y。")?;
     let (x, y) = (parse(x)?, parse(y)?);
     if x >= w || y >= h {
-        return Err("Outside the visible picture.");
+        return Err("坐标超出可见画面。");
     }
     Ok((x, y))
 }
@@ -94,7 +94,7 @@ pub(super) fn open(services: AppServices, w: &mut Window, cx: &mut App) {
                 .clone()
                 .update(cx, |input, cx| input.focus(w, cx));
         }
-        d.title(format!("Lock pixel · #{}", destination.id.0))
+        d.title(format!("锁定像素 · #{}", destination.id.0))
             .centered()
             .w(px(370.))
             .on_ok(|_, _, _| false)
@@ -111,7 +111,7 @@ struct PixelForm {
 impl PixelForm {
     fn position(&self, cx: &App) -> Result<(u32, u32), &'static str> {
         if target(&self.services, cx) != Some(self.destination) {
-            return Err("Picture changed. Reopen the pixel editor.");
+            return Err("画面已切换，请重新打开坐标输入。");
         }
         coordinates(
             &self.input.read(cx).value(),
@@ -137,7 +137,7 @@ impl Render for PixelForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let position = self.position(cx);
         let hint = match position {
-            Ok((x, y)) => format!("X {x} · Y {y} · Measured from the top left"),
+            Ok((x, y)) => format!("X {x} · Y {y} · 以画面左上角为原点"),
             Err(error) => error.to_owned(),
         };
         div()
@@ -149,7 +149,7 @@ impl Render for PixelForm {
                 self.destination.width - 1,
                 self.destination.height - 1
             ))
-            .child(Input::new(&self.input).aria_label("Visible pixel coordinates, X and Y"))
+            .child(Input::new(&self.input).aria_label("可见画面像素坐标 X 和 Y"))
             .child(
                 div()
                     .text_xs()
@@ -164,7 +164,7 @@ impl Render for PixelForm {
                 Button::new("lock-entered-pixel")
                     .small()
                     .primary()
-                    .label("Lock pixel")
+                    .label("锁定像素")
                     .disabled(position.is_err())
                     .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
             )

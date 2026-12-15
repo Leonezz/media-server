@@ -48,12 +48,21 @@ pub enum SignalingDirection {
 impl SignalingDirection {
     pub const fn badge(self) -> &'static str {
         match self {
-            Self::ClientToServer => "Client → Server",
-            Self::ServerToClient => "Server → Client",
-            Self::LocalMeta => "Container Meta",
-            Self::NetworkPacket => "Network / Control",
+            Self::ClientToServer => "客户端 → 服务端",
+            Self::ServerToClient => "服务端 → 客户端",
+            Self::LocalMeta => "容器元数据",
+            Self::NetworkPacket => "网络控制",
         }
     }
+}
+
+/// A packet without an assembled frame, container script and non-VCL
+/// metadata have different evidence, even when the labels change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataKind {
+    Packet,
+    Container,
+    Codec,
 }
 
 /// Pure-data projection driving stage presentation dispatch.
@@ -67,6 +76,7 @@ pub enum StageDataKind {
         frame_id: FrameId,
         params: AudioMetaSummary,
         av_offset_ms: Option<i64>,
+        nearest_video: Option<FrameId>,
     },
     Config {
         title: String,
@@ -75,7 +85,7 @@ pub enum StageDataKind {
         sub_units: Vec<(SubUnitId, String)>,
     },
     Metadata {
-        label: &'static str,
+        kind: MetadataKind,
         protocol: String,
         headline: String,
         sections: Vec<SummarySection>,
@@ -103,14 +113,14 @@ pub enum StageDataKind {
 fn http_preview(record: &HttpRecord) -> Option<(&'static str, String)> {
     match record.kind {
         HttpPartKind::Request | HttpPartKind::Response => Some((
-            "HTTP · raw text",
+            "HTTP 原文",
             std::str::from_utf8(&record.bytes).ok()?.to_owned(),
         )),
         HttpPartKind::Chunk => {
             // The rest can be binary media. Keep the size line and any extensions verbatim.
             let (line, _) = record.bytes.split_at_checked(record.data_range.start)?;
             let line = std::str::from_utf8(line).ok()?.strip_suffix("\r\n")?;
-            Some(("Chunk size in hex · extensions", line.to_owned()))
+            Some(("分块大小（十六进制）与扩展", line.to_owned()))
         }
         HttpPartKind::Body => None,
     }
@@ -119,28 +129,25 @@ fn http_preview(record: &HttpRecord) -> Option<(&'static str, String)> {
 fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKind {
     let Some(event) = session.transport_event(id) else {
         return StageDataKind::Empty {
-            hint: "Transport event not found",
+            hint: "找不到这条传输记录",
         };
     };
     let direction = match event.direction.as_str() {
-        "Tx" | "TX" => "Client → Server",
-        "Rx" | "RX" => "Server → Client",
-        _ => "Connection",
+        "Tx" | "TX" => "客户端 → 服务端",
+        "Rx" | "RX" => "服务端 → 客户端",
+        _ => "连接",
     };
     let http = event.http.as_ref();
-    let size = http.map_or_else(|| event.byte_range.len(), |record| record.bytes.len());
+    let size = event.wire_len();
     let mut rows = vec![
         SummaryRow {
-            key: "Arrival".into(),
-            value: format!("{:.2} ms", event.timestamp_us as f64 / 1000.),
+            key: "到达时间".into(),
+            value: super::event_time(session, event.timestamp_us)
+                .unwrap_or_else(|| "未采集".into()),
         },
         SummaryRow {
-            key: "Record".into(),
-            value: if size == 0 {
-                "Metadata only".into()
-            } else {
-                format!("{size} B")
-            },
+            key: "记录大小".into(),
+            value: size.map_or_else(|| "仅元数据".into(), |len| format!("{len} B")),
         },
     ];
     if let Some(record) = http
@@ -148,12 +155,12 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
     {
         let payload = record.data_range.len();
         rows.push(SummaryRow {
-            key: "Chunk data".into(),
+            key: "分块数据".into(),
             value: format!("{payload} B"),
         });
         rows.push(SummaryRow {
-            key: "Framing".into(),
-            value: format!("{} B", size.saturating_sub(payload)),
+            key: "分块开销".into(),
+            value: format!("{} B", record.bytes.len().saturating_sub(payload)),
         });
     }
     StageDataKind::Transport {
@@ -162,7 +169,7 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
         protocol: event.protocol.clone(),
         headline: event.summary.clone(),
         sections: vec![SummarySection {
-            title: "Transport".into(),
+            title: "传输层".into(),
             rows,
         }],
         preview: http.and_then(http_preview),
@@ -174,10 +181,10 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
     match anchor {
         EntityAnchor::ContainerHeader => project_container_header_stage(session),
         EntityAnchor::TrackTime { .. } => StageDataKind::Empty {
-            hint: "No record covers this time on the selected track.",
+            hint: "当前轨道在此时间没有记录。",
         },
         EntityAnchor::SourceBytes(_) => StageDataKind::Empty {
-            hint: "Inspect container framing and source bytes in Bitstream.",
+            hint: "可在码流中检查容器结构和源字节。",
         },
         EntityAnchor::TrackConfig(tid) => project_track_config_stage(session, tid),
         EntityAnchor::Frame(fid) => project_frame_stage(session, fid),
@@ -188,25 +195,29 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                     return project_frame_stage(session, fid);
                 }
                 return StageDataKind::Metadata {
-                    label: "Packet",
+                    kind: MetadataKind::Packet,
                     protocol: pkt.protocol.clone(),
-                    headline: format!("Packet #{} · {}", pkt.index, pkt.summary),
+                    headline: format!("包 #{} · {}", pkt.index, pkt.summary),
                     sections: vec![SummarySection {
-                        title: "Packet Metadata".to_owned(),
+                        title: "包信息".to_owned(),
                         rows: vec![
                             SummaryRow {
-                                key: "Arrival".to_owned(),
-                                value: format!("{:.2} ms", pkt.arrival_us as f64 / 1000.0),
+                                key: "到达时间".to_owned(),
+                                value: if session.has_packet_arrivals {
+                                    super::format_micros(pkt.arrival_us)
+                                } else {
+                                    "未采集".into()
+                                },
                             },
                             SummaryRow {
-                                key: "Sequence".to_owned(),
+                                key: "序列号".to_owned(),
                                 value: pkt
                                     .seq
                                     .map(|s| s.to_string())
                                     .unwrap_or_else(|| "—".to_owned()),
                             },
                             SummaryRow {
-                                key: "Byte Range".to_owned(),
+                                key: "字节范围".to_owned(),
                                 value: format!(
                                     "0x{:06x}..0x{:06x} ({} B)",
                                     pkt.byte_range.start,
@@ -219,14 +230,14 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 };
             }
             StageDataKind::Empty {
-                hint: "Packet not found in session",
+                hint: "当前来源没有这个包",
             }
         }
         EntityAnchor::Transport(id) => project_transport(session, id),
         EntityAnchor::Signaling(sig_id) => {
             let Some(sig) = session.signaling_event(sig_id) else {
                 return StageDataKind::Empty {
-                    hint: "Signaling event not found",
+                    hint: "找不到这条信令",
                 };
             };
             let dir = match sig.direction.as_str() {
@@ -241,22 +252,22 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
             };
             let (source, preview) = if let Some(text) = sig.redacted_transcript() {
                 (
-                    format!("{} B · redacted transcript", text.len()),
-                    Some(("Redacted transcript · local offsets only", text.to_owned())),
+                    format!("{} B · 脱敏文本", text.len()),
+                    Some(("脱敏文本 · 仅有局部偏移", text.to_owned())),
                 )
             } else if sig.byte_range.is_empty() {
                 (
-                    "Metadata only".to_owned(),
-                    sig.raw_text.clone().map(|t| ("Event summary", t)),
+                    "仅元数据".to_owned(),
+                    sig.raw_text.clone().map(|t| ("事件摘要", t)),
                 )
             } else {
                 let label = if dir == SignalingDirection::LocalMeta {
-                    "Decoded metadata"
+                    "已解析的元数据"
                 } else {
-                    "Message text"
+                    "报文原文"
                 };
                 (
-                    format!("{} B · source", sig.byte_range.len()),
+                    format!("{} B · 源字节", sig.byte_range.len()),
                     sig.raw_text.clone().map(|t| (label, t)),
                 )
             };
@@ -265,22 +276,23 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 protocol: sig.protocol.clone(),
                 headline: sig.summary.clone(),
                 sections: vec![SummarySection {
-                    title: "Signaling Event".to_owned(),
+                    title: "协议信令".to_owned(),
                     rows: vec![
                         SummaryRow {
-                            key: "Protocol".to_owned(),
+                            key: "协议".to_owned(),
                             value: sig.protocol.clone(),
                         },
                         SummaryRow {
-                            key: "Direction".to_owned(),
+                            key: "方向".to_owned(),
                             value: sig.direction.clone(),
                         },
                         SummaryRow {
-                            key: "Timestamp".to_owned(),
-                            value: format!("{:.2} ms", sig.timestamp_us as f64 / 1000.0),
+                            key: "时间戳".to_owned(),
+                            value: super::event_time(session, sig.timestamp_us)
+                                .unwrap_or_else(|| "未采集".into()),
                         },
                         SummaryRow {
-                            key: "Bytes".to_owned(),
+                            key: "字节来源".to_owned(),
                             value: source,
                         },
                     ],
@@ -291,7 +303,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
         EntityAnchor::Issue(diag_id) => {
             let Some(issue) = session.diagnostics.get(diag_id.0 as usize) else {
                 return StageDataKind::Empty {
-                    hint: "Diagnostic issue not found",
+                    hint: "找不到该问题",
                 };
             };
             if let Some(fid) = issue.frame_id {
@@ -300,7 +312,7 @@ pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> St
                 project_stage_data(session, EntityAnchor::Packet(pkt_id))
             } else {
                 StageDataKind::Empty {
-                    hint: "Select a diagnostic bound to a frame or packet",
+                    hint: "请选择有关联记录或包的问题",
                 }
             }
         }
@@ -312,13 +324,13 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
         .container_header_range
         .as_ref()
         .map(|r| format!("0x{:06x}..0x{:06x} ({} B)", r.start, r.end, r.len()))
-        .unwrap_or_else(|| "None".to_owned());
+        .unwrap_or_else(|| "无".to_owned());
 
     let track_rows: Vec<SummaryRow> = session
         .tracks
         .iter()
         .map(|t| SummaryRow {
-            key: format!("Track #{}", t.id.0),
+            key: format!("轨道 #{}", t.id.0),
             value: format!(
                 "{} · {}{}",
                 t.label,
@@ -333,9 +345,9 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
         .collect();
 
     StageDataKind::Config {
-        title: format!("{} Container Header", session.format.short_label()),
+        title: format!("{} 容器头", session.format.short_label()),
         subtitle: format!(
-            "{} · {} B · {} frames · {} ms",
+            "{} · {} B · {} 条记录 · {} ms",
             session.name,
             session.summary.total_bytes,
             session.summary.frame_count,
@@ -343,36 +355,43 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
         ),
         sections: vec![
             SummarySection {
-                title: "Container & Stream".to_owned(),
+                title: "封装与码流".to_owned(),
                 rows: vec![
                     SummaryRow {
-                        key: "Format".to_owned(),
+                        key: "格式".to_owned(),
                         value: session.format.short_label().to_owned(),
                     },
                     SummaryRow {
-                        key: "Header Bytes".to_owned(),
+                        key: "头部字节".to_owned(),
                         value: range_str,
                     },
                     SummaryRow {
-                        key: "Packets".to_owned(),
+                        key: "包数".to_owned(),
                         value: session.summary.packet_count.to_string(),
                     },
                     SummaryRow {
-                        key: "Diagnostics".to_owned(),
+                        key: "问题".to_owned(),
                         value: format!(
-                            "{} errors, {} warnings",
+                            "{} 个错误、{} 个警告",
                             session.summary.error_count, session.summary.warning_count
                         ),
                     },
                 ],
             },
             SummarySection {
-                title: "Media Tracks".to_owned(),
+                title: "媒体轨道".to_owned(),
                 rows: track_rows,
             },
         ],
         sub_units: Vec::new(),
     }
+}
+
+fn audio_format(rate: u32, channels: Option<u16>) -> String {
+    channels.map_or_else(
+        || format!("{rate} Hz"),
+        |count| format!("{rate} Hz · {count} 声道"),
+    )
 }
 
 fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> StageDataKind {
@@ -381,40 +400,40 @@ fn project_track_config_stage(session: &AnalysisSession, track_id: TrackId) -> S
     }
     let Some(track) = session.track(track_id) else {
         return StageDataKind::Empty {
-            hint: "Track not found",
+            hint: "找不到该轨道",
         };
     };
     let mut rows = vec![
         SummaryRow {
-            key: "Track".to_owned(),
+            key: "轨道".to_owned(),
             value: track.label.clone(),
         },
         SummaryRow {
-            key: "Codec".to_owned(),
+            key: "编码".to_owned(),
             value: track.codec.short_name().to_owned(),
         },
         SummaryRow {
-            key: "Timescale".to_owned(),
+            key: "时间基准".to_owned(),
             value: format!("{} Hz", track.timescale),
         },
     ];
     if let (Some(w), Some(h)) = (track.width, track.height) {
         rows.push(SummaryRow {
-            key: "Dimensions".to_owned(),
+            key: "分辨率".to_owned(),
             value: format!("{w} × {h}"),
         });
     }
     if let Some(sr) = track.sample_rate {
         rows.push(SummaryRow {
-            key: "Audio Params".to_owned(),
-            value: format!("{sr} Hz · {} ch", track.channels.unwrap_or(0)),
+            key: "音频参数".to_owned(),
+            value: audio_format(sr, track.channels),
         });
     }
     StageDataKind::Config {
-        title: format!("Track Config · {}", track.label),
+        title: format!("轨道配置 · {}", track.label),
         subtitle: track.codec.short_name().to_owned(),
         sections: vec![SummarySection {
-            title: "Track Parameters".to_owned(),
+            title: "轨道参数".to_owned(),
             rows,
         }],
         sub_units: Vec::new(),
@@ -808,10 +827,24 @@ fn describe(block: VideoBlock) -> (String, String) {
     }
 }
 
+fn frame_clocks(session: &AnalysisSession, frame: FrameId) -> String {
+    let Some(time) = session.frame_time(frame) else {
+        return "无媒体时间戳".into();
+    };
+    let pts = super::format_micros(time.micros());
+    if session.format == analyzer_core::InputFormat::Flv
+        && let Some(record) = session.frame(frame)
+    {
+        format!("DTS {} ms · PTS {pts}", record.dts_ms)
+    } else {
+        format!("PTS {pts}")
+    }
+}
+
 fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDataKind {
     let Some(frame) = session.frame(frame_id) else {
         return StageDataKind::Empty {
-            hint: "Select a frame from Timeline or List",
+            hint: "请从时间轴或列表选择一帧",
         };
     };
     let track = session.track(frame.track_id);
@@ -832,10 +865,10 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                 u32::try_from((session.frame_byte_len(frame.id) as u64).saturating_mul(8000) / d)
                     .ok()
             });
-            let av_offset_ms = (session.format == analyzer_core::InputFormat::Flv)
+            let nearest = (session.format == analyzer_core::InputFormat::Flv)
                 .then(|| nearest_video_pts(session, frame.pts_ms))
-                .flatten()
-                .map(|v_pts| frame.pts_ms.saturating_sub(v_pts));
+                .flatten();
+            let av_offset_ms = nearest.map(|(_, v_pts)| frame.pts_ms.saturating_sub(v_pts));
 
             StageDataKind::Audio {
                 frame_id,
@@ -848,28 +881,29 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                     approx_kbps,
                 },
                 av_offset_ms,
+                nearest_video: nearest.map(|(id, _)| id),
             }
         }
         FrameKind::Config => {
             let mut rows = vec![
                 SummaryRow {
-                    key: "Codec".to_owned(),
+                    key: "编码".to_owned(),
                     value: frame.codec.short_name().to_owned(),
                 },
                 SummaryRow {
-                    key: "Track".to_owned(),
+                    key: "轨道".to_owned(),
                     value: track
                         .map(|t| t.label.clone())
                         .unwrap_or_else(|| format!("#{}", frame.track_id.0)),
                 },
                 SummaryRow {
-                    key: "DTS / PTS".to_owned(),
-                    value: format!("{} ms / {} ms", frame.dts_ms, frame.pts_ms),
+                    key: "媒体时间".to_owned(),
+                    value: frame_clocks(session, frame_id),
                 },
                 SummaryRow {
-                    key: "Size".to_owned(),
+                    key: "大小".to_owned(),
                     value: format!(
-                        "{} B (payload {} B)",
+                        "{} B（载荷 {} B）",
                         session.frame_byte_len(frame.id),
                         frame.payload_range.len()
                     ),
@@ -878,14 +912,14 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             if let Some(t) = track {
                 if let (Some(w), Some(h)) = (t.width, t.height) {
                     rows.push(SummaryRow {
-                        key: "Picture".to_owned(),
+                        key: "分辨率".to_owned(),
                         value: format!("{w} × {h}"),
                     });
                 }
                 if let Some(sr) = t.sample_rate {
                     rows.push(SummaryRow {
-                        key: "Audio Format".to_owned(),
-                        value: format!("{sr} Hz · {} ch", t.channels.unwrap_or(0)),
+                        key: "音频格式".to_owned(),
+                        value: audio_format(sr, t.channels),
                     });
                 }
             }
@@ -897,14 +931,10 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                 .collect();
 
             StageDataKind::Config {
-                title: format!(
-                    "Decoder Config #{} · {}",
-                    frame.index,
-                    frame.codec.short_name()
-                ),
+                title: format!("解码配置 #{} · {}", frame.index, frame.codec.short_name()),
                 subtitle: frame.summary.clone(),
                 sections: vec![SummarySection {
-                    title: "Configuration Record".to_owned(),
+                    title: "配置记录".to_owned(),
                     rows,
                 }],
                 sub_units,
@@ -917,24 +947,24 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             let headline = frame.summary.clone();
             let sections = vec![SummarySection {
                 title: if codec_meta {
-                    "Non-VCL NAL units"
+                    "非 VCL 单元"
                 } else if script {
-                    "Script Metadata"
+                    "脚本元数据"
                 } else {
-                    "Control Frame"
+                    "控制帧"
                 }
                 .into(),
                 rows: vec![
                     SummaryRow {
-                        key: "Frame Index".to_owned(),
+                        key: "记录编号".to_owned(),
                         value: format!("#{}", frame.index),
                     },
                     SummaryRow {
-                        key: "Timestamp".to_owned(),
-                        value: format!("DTS {} ms · PTS {} ms", frame.dts_ms, frame.pts_ms),
+                        key: "时间戳".to_owned(),
+                        value: frame_clocks(session, frame_id),
                     },
                     SummaryRow {
-                        key: "Byte Range".to_owned(),
+                        key: "字节范围".to_owned(),
                         value: format!(
                             "0x{:06x}..0x{:06x} ({} B)",
                             frame.byte_range.start,
@@ -946,10 +976,10 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             }];
             if script {
                 StageDataKind::Metadata {
-                    label: if codec_meta {
-                        "Codec Meta"
+                    kind: if codec_meta {
+                        MetadataKind::Codec
                     } else {
-                        "Container Meta"
+                        MetadataKind::Container
                     },
                     protocol,
                     headline,
@@ -971,7 +1001,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
 fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageDataKind {
     let Some(sub) = session.sub_unit(su_id) else {
         return StageDataKind::Empty {
-            hint: "Sub-unit not found",
+            hint: "找不到该编码单元",
         };
     };
     match sub.inspect_target {
@@ -986,20 +1016,20 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
         | InspectTarget::AacAudioSpecificConfig => StageDataKind::Config {
             title: sub.label.clone(),
             subtitle: format!(
-                "Codec Config Sub-Unit · {} B (0x{:06x}..0x{:06x})",
+                "编码配置单元 · {} B (0x{:06x}..0x{:06x})",
                 sub.byte_range.len(),
                 sub.byte_range.start,
                 sub.byte_range.end
             ),
             sections: vec![SummarySection {
-                title: "Unit Location".to_owned(),
+                title: "单元位置".to_owned(),
                 rows: vec![
                     SummaryRow {
-                        key: "Parent Frame".to_owned(),
+                        key: "所属记录".to_owned(),
                         value: format!("#{}", sub.frame_id.0),
                     },
                     SummaryRow {
-                        key: "Size".to_owned(),
+                        key: "大小".to_owned(),
                         value: format!("{} B", sub.byte_range.len()),
                     },
                 ],
@@ -1017,27 +1047,27 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
                 protocol: analyzer_core::model::sub_unit_badge(&sub.kind).to_owned(),
                 headline: sub.label.clone(),
                 sections: vec![SummarySection {
-                    title: "Signaling Payload".to_owned(),
+                    title: "信令载荷".to_owned(),
                     rows: vec![SummaryRow {
-                        key: "Size".to_owned(),
+                        key: "大小".to_owned(),
                         value: format!("{} B", sub.byte_range.len()),
                     }],
                 }],
-                preview: preview.map(|text| ("Message text", text)),
+                preview: preview.map(|text| ("报文原文", text)),
             }
         }
         _ => project_frame_stage(session, sub.frame_id),
     }
 }
 
-fn nearest_video_pts(session: &AnalysisSession, audio_pts: i64) -> Option<i64> {
+fn nearest_video_pts(session: &AnalysisSession, audio_pts: i64) -> Option<(FrameId, i64)> {
     session
         .tracks
         .iter()
         .filter(|track| track.kind == analyzer_core::TrackKind::Video)
         .filter_map(|track| session.frame(session.nearest_presentation(track.id, audio_pts)?))
         .min_by_key(|frame| frame.pts_ms.abs_diff(audio_pts))
-        .map(|frame| frame.pts_ms)
+        .map(|frame| (frame.id, frame.pts_ms))
 }
 
 #[cfg(test)]
@@ -1052,6 +1082,48 @@ mod order_tests {
             .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
             .map(|f| f.id)
             .collect()
+    }
+
+    #[test]
+    fn http_wire_size_includes_framing_without_inventing_an_arrival_time() {
+        let mut session = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let event = session
+            .transport
+            .iter()
+            .find(|event| {
+                event
+                    .http
+                    .as_ref()
+                    .is_some_and(|r| r.kind == HttpPartKind::Chunk && !r.data_range.is_empty())
+            })
+            .unwrap();
+        let id = event.id;
+        let record = event.http.as_ref().unwrap();
+        let wire = record.bytes.len();
+        let data = record.data_range.len();
+        assert_eq!(event.wire_len(), Some(wire));
+        assert!(wire > data);
+        let summary = |session: &AnalysisSession| {
+            let StageDataKind::Transport { sections, .. } = project_transport(session, id) else {
+                panic!("expected HTTP transport");
+            };
+            sections[0]
+                .rows
+                .iter()
+                .map(|row| row.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            summary(&session),
+            [
+                "未采集".to_owned(),
+                format!("{wire} B"),
+                format!("{data} B"),
+                format!("{} B", wire - data)
+            ]
+        );
+        session.has_packet_arrivals = true;
+        assert_eq!(summary(&session)[0], "0 ms");
     }
 
     #[test]

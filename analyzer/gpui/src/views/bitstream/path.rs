@@ -40,19 +40,19 @@ impl BitstreamView {
                             .text_color(colors::field())
                             .font_weight(gpui::FontWeight::SEMIBOLD);
                         span_readout = Some(if node.span.effective_bits == 0 {
-                            "Derived · no bytes".to_string()
+                            "派生值 · 无存储字节".to_string()
                         } else if let Some(byte) =
                             projection.to_display(node.span.start.byte as usize)
                         {
                             format!(
-                                "{} · 0x{byte:06x}:{} · {}b",
+                                "{} · 0x{byte:06X}:{} · {} bit",
                                 projection.domain.label(),
                                 node.span.start.bit,
                                 node.span.effective_bits
                             )
                         } else {
                             format!(
-                                "No {} offset · {}b",
+                                "无 {} 偏移 · {} bit",
                                 projection.domain.label(),
                                 node.span.effective_bits
                             )
@@ -61,10 +61,10 @@ impl BitstreamView {
                     breadcrumb = breadcrumb.child(item);
                 }
             } else {
-                breadcrumb = breadcrumb.child(BreadcrumbItem::new("Select a field or byte"));
+                breadcrumb = breadcrumb.child(BreadcrumbItem::new("选择一个字段或字节"));
             }
         } else {
-            breadcrumb = breadcrumb.child(BreadcrumbItem::new("Syntax Path"));
+            breadcrumb = breadcrumb.child(BreadcrumbItem::new("语法路径"));
         }
 
         div()
@@ -116,7 +116,7 @@ impl BitstreamView {
             let previous = tab.prev_watch_values.get(path);
             let changed = matches!((&current, previous), (Some(c), Some(p)) if c != p);
             let value = match (current, previous, changed) {
-                (Some(c), Some(p), true) => format!("{c} (Δ from {p})"),
+                (Some(c), Some(p), true) => format!("{c} (先前 {p})"),
                 (Some(c), _, _) => c,
                 _ => "—".to_owned(),
             };
@@ -127,9 +127,9 @@ impl BitstreamView {
                 .map(|n| n.display_name().into_owned())
                 .unwrap_or_else(|| path.clone());
             let tooltip = if node.is_some() {
-                format!("Reveal {path}")
+                format!("定位 {path}")
             } else {
-                format!("{path} is unavailable")
+                format!("当前记录没有 {path}")
             };
             let row = KeyValueRow::new(format!("{label} ="), value).accent(if changed {
                 colors::warning()
@@ -156,7 +156,7 @@ impl BitstreamView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::X)
-                        .tooltip("Unpin from Watch")
+                        .tooltip("取消关注")
                         .on_click(move |_, window, cx| {
                             unpin.dispatch(
                                 AppCommand::ToggleWatchPath(path.clone()),
@@ -182,8 +182,140 @@ impl BitstreamView {
                 div()
                     .text_xs()
                     .text_color(colors::text_muted())
-                    .child("Watch"),
+                    .child("关注"),
             )
             .children(items)
     }
+}
+
+impl BitstreamView {
+    pub(super) fn toggle_comparison(&mut self, cx: &mut Context<Self>) {
+        if self.comparison.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let tab = self.services.engine.read(cx).active_tab();
+        let (Some(tree), Some(node), Some(query)) = (
+            tab.inspect_view.as_ref(),
+            tab.selection.selected_node_id,
+            tab.field_query(),
+        ) else {
+            return;
+        };
+        let session = tab.id;
+        let view = Arc::downgrade(tree);
+        let task = cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { query.run() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(request) = &mut this.comparison
+                    && this
+                        .services
+                        .engine
+                        .read(cx)
+                        .engine
+                        .try_active_tab()
+                        .is_some_and(|tab| request.matches(tab))
+                {
+                    request.result = Some(report);
+                    cx.notify();
+                }
+            });
+        });
+        self.comparison = Some(ComparedField {
+            session,
+            view,
+            node,
+            result: None,
+            _task: task,
+        });
+        cx.notify();
+    }
+}
+
+/// All cells use an exact path. Never infer equality from matching leaf names.
+pub(super) fn comparison_strip(job: &ComparedField) -> gpui::Stateful<gpui::Div> {
+    use analyzer_app::session_state::FieldPeer;
+    let strip = div()
+        .id("field-comparison-strip")
+        .flex_none()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_2()
+        .py_2()
+        .text_size(crate::design::metrics().small)
+        .overflow_x_scroll()
+        .whitespace_nowrap()
+        .border_b_1()
+        .border_color(colors::border())
+        .bg(colors::bg_panel());
+    let Some(report) = &job.result else {
+        return strip.child("正在读取同路径字段…");
+    };
+    let Some((first, rest)) = report.readings.split_first() else {
+        return strip.child("没有同轨相邻记录或同类分块可供对照");
+    };
+    let cell = |label: String, value: String, ink: gpui::Hsla| {
+        let hint = format!("{}\n{label} · {value}", report.path);
+        crate::components::readout(label.clone(), hint.clone())
+            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_w(px(184.))
+            .child(
+                div()
+                    .truncate()
+                    .text_color(colors::text_secondary())
+                    .child(label),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(ink)
+                    .child(value),
+            )
+    };
+    strip
+        .child(cell(
+            "当前值".to_owned(),
+            report.current.clone(),
+            colors::accent(),
+        ))
+        .children(std::iter::once(first).chain(rest).map(|row| {
+            let relation = match row.peer {
+                FieldPeer::Previous => "上一条",
+                FieldPeer::Next => "下一条",
+                FieldPeer::Candidate => "候选参考",
+            };
+            let label = match (row.anchor, row.chunk) {
+                (EntityAnchor::Frame(id), _) => format!("{relation} #{}", id.0),
+                (_, Some(number)) => format!("{relation} Chunk #{number}"),
+                _ => relation.to_owned(),
+            };
+            let Some(value) = row.value.as_deref() else {
+                return cell(label, "无匹配字段".into(), colors::text_muted());
+            };
+            let changed = value != report.current;
+            let bits = row
+                .bits
+                .filter(|&bits| bits > 0)
+                .map(|bits| format!(" · {bits} bit"))
+                .unwrap_or_default();
+            cell(
+                label,
+                format!("{value}{bits}"),
+                if changed {
+                    colors::field()
+                } else {
+                    colors::text_primary()
+                },
+            )
+        }))
 }

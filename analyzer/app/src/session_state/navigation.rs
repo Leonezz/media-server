@@ -369,12 +369,15 @@ impl SessionState {
         effects
     }
 
-    pub fn position_count(&self) -> usize {
+    pub fn position_marks(&self) -> impl Iterator<Item = &NavEntry> {
         self.navigation
             .positions
             .iter()
             .filter(|entry| self.navigation.history.visible(entry))
-            .count()
+    }
+
+    pub fn position_count(&self) -> usize {
+        self.position_marks().count()
     }
 
     pub fn position_marked(&self) -> bool {
@@ -409,6 +412,22 @@ impl SessionState {
         else {
             return Vec::new();
         };
+        self.visit_mark(current, index)
+    }
+
+    /// Resolve the captured identity again at activation. Closing the source,
+    /// hiding Transport or deleting a mark can invalidate an open menu.
+    pub(crate) fn recall_mark(&mut self, entry: &NavEntry) -> Option<Vec<AppEffect>> {
+        let index = self
+            .navigation
+            .positions
+            .iter()
+            .position(|e| e == entry && self.navigation.history.visible(e))?;
+        Some(self.visit_mark(self.current_position(), index))
+    }
+
+    fn visit_mark(&mut self, current: NavEntry, index: usize) -> Vec<AppEffect> {
+        let nav = &mut self.navigation;
         nav.last_position = Some(index);
         let next = nav.positions[index].clone();
         if current == next {

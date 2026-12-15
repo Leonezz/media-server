@@ -1,5 +1,6 @@
 //! An export is planned against one immutable session. Previewing a long
-//! recording only visits the two partial blocks and the source headers.
+//! recording visits bounded partial blocks and the source headers. Cumulative
+//! counts also pinpoint a first picture or damaged record without a full scan.
 use std::ops::Range;
 
 use super::{ExportCapability, ExportRange};
@@ -16,12 +17,21 @@ struct Totals {
     config_bytes: usize,
     configs: usize,
     damaged: usize,
+    pictures: usize,
+}
+
+fn damaged(frame: &MediaFrame) -> bool {
+    frame.is_corrupted || frame.is_error_propagated
+}
+fn picture(frame: &MediaFrame) -> bool {
+    matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
 }
 
 impl Totals {
     fn add(&mut self, frame: &MediaFrame) {
         self.bytes += frame.byte_range.len();
-        self.damaged += usize::from(frame.is_corrupted || frame.is_error_propagated);
+        self.damaged += usize::from(damaged(frame));
+        self.pictures += usize::from(picture(frame));
         if frame.kind == FrameKind::Config {
             self.configs += 1;
             self.config_bytes += frame.byte_range.len();
@@ -81,6 +91,29 @@ impl ExportIndex {
         }
         sums
     }
+    /// The first block whose cumulative count increases contains the answer.
+    /// The final, incomplete block is intentionally absent from the index.
+    fn first_in(
+        &self,
+        session: &AnalysisSession,
+        range: Range<usize>,
+        before: usize,
+        count: fn(&Totals) -> usize,
+        matches: fn(&MediaFrame) -> bool,
+    ) -> Option<FrameId> {
+        let block = self.blocks.partition_point(|t| count(t) <= before);
+        let start = range.start.max(block * BLOCK);
+        let end = range.end.min((block + 1) * BLOCK);
+        if start >= end {
+            return None;
+        }
+        session
+            .frames
+            .range(start..end)
+            .find(|frame| matches(frame))
+            .map(|f| f.id)
+    }
+
     fn validate(&self, first: usize, last: usize) -> AnalyzerResult<()> {
         let i = self.invalid.partition_point(|id| (id.0 as usize) < first);
         if let Some(id) = self.invalid.get(i).filter(|id| id.0 as usize <= last) {
@@ -119,6 +152,10 @@ pub struct ExportPlan {
     pub config_count: usize,
     pub prefix_units: usize,
     pub damaged_records: usize,
+    /// First affected record within output, excluding injected headers.
+    pub first_damaged: Option<FrameId>,
+    /// The first displayable video record can follow audio and configuration.
+    pub first_picture: Option<FrameId>,
     pub(super) layout: Layout,
 }
 
@@ -264,6 +301,20 @@ impl AnalysisSession {
             config_count,
             prefix_units,
             damaged_records: b.damaged - a.damaged,
+            first_damaged: index.first_in(
+                self,
+                snapped_start..end + 1,
+                a.damaged,
+                |s| s.damaged,
+                damaged,
+            ),
+            first_picture: index.first_in(
+                self,
+                snapped_start..end + 1,
+                a.pictures,
+                |s| s.pictures,
+                picture,
+            ),
             layout,
         })
     }
@@ -335,6 +386,14 @@ mod tests {
                             .filter(|f| f.is_corrupted || f.is_error_propagated)
                             .count()
                     );
+                    let first = |predicate: fn(&MediaFrame) -> bool| {
+                        s.frames
+                            .range(plan.output.start_frame..=end)
+                            .find(|f| predicate(f))
+                            .map(|f| f.id)
+                    };
+                    assert_eq!(plan.first_damaged, first(damaged));
+                    assert_eq!(plan.first_picture, first(picture));
                     if start == 4 && end == 7 {
                         assert_eq!(plan.flv_configs(), &[FrameId(1), FrameId(2)]);
                         assert_eq!(write_sample(&s, range, &path, &[]).unwrap(), bytes.len());
@@ -342,6 +401,50 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn damaged_counts_include_propagation_across_full_and_partial_index_blocks() {
+        let sample = demo::build_demo_flv_bytes();
+        let mut bytes = sample[..13].to_vec();
+        for _ in 0..22 {
+            bytes.extend_from_slice(&sample[13..]);
+        }
+        let s = AnalysisSession::from_bytes("multi.flv", bytes.into(), None).unwrap();
+        assert!(s.frames.len() > 2 * BLOCK);
+        assert!(s.frames.iter().any(|f| f.is_error_propagated));
+        for (start_frame, end_frame) in [
+            (0, 127),
+            (0, 255),
+            (100, 127),
+            (126, 256),
+            (128, 250),
+            (121, 310),
+            (255, 321),
+        ] {
+            let plan = s
+                .export_plan(ExportRange {
+                    start_frame,
+                    end_frame,
+                    snap_to_gop_idr: false,
+                })
+                .unwrap();
+            let records = || s.frames.range(start_frame..=end_frame);
+            let actual = records()
+                .filter(|f| damaged(f))
+                .map(|f| f.id)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                plan.damaged_records,
+                actual.len(),
+                "{start_frame}..={end_frame}"
+            );
+            assert_eq!(plan.first_damaged, actual.first().copied());
+            assert_eq!(
+                plan.first_picture,
+                records().find(|f| picture(f)).map(|f| f.id)
+            );
         }
     }
 
@@ -365,6 +468,8 @@ mod tests {
                 snap_to_gop_idr: true,
             };
             let plan = s.export_plan(range).unwrap();
+            assert_eq!(plan.first_picture, None);
+            assert_eq!(plan.first_damaged, None);
             let original = &raw[s.frames[start].byte_range.start..s.frames[end].byte_range.end];
             assert_eq!(plan.total_bytes, original.len());
             assert_eq!(export_sample_bytes(&s, range).unwrap(), original);

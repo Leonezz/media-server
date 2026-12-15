@@ -46,11 +46,11 @@ impl DependencyView {
 
     pub fn empty_message(&self) -> &str {
         if self.stopping() {
-            "Stopping…"
+            "正在停止…"
         } else if self.pending.is_some() {
-            "Replaying inputs…"
+            "正在重放输入…"
         } else {
-            self.error.as_deref().unwrap_or("No input observations")
+            self.error.as_deref().unwrap_or("暂无采样输入记录")
         }
     }
 
@@ -476,9 +476,9 @@ mod tests {
         assert!(!state.can_replay());
         assert_eq!(state.empty_message(), "No chroma inputs");
         state.pending = Some((Limits::default(), Arc::new(AtomicBool::new(false))));
-        assert_eq!(state.empty_message(), "Replaying inputs…");
+        assert_eq!(state.empty_message(), "正在重放输入…");
         state.stop();
-        assert_eq!(state.empty_message(), "Stopping…");
+        assert_eq!(state.empty_message(), "正在停止…");
         state.pending = None;
         assert_eq!(state.empty_message(), "No chroma inputs");
     }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::presenters::style::VisualStyleResolver;
 use analyzer_app::SessionId;
 use analyzer_core::{TrackKind, demo};
 
@@ -13,12 +12,12 @@ fn demo_tab() -> SessionState {
 fn only_explicit_markers_appear_on_the_original_frame_numbers() {
     let mut tab = demo_tab();
     tab.set_frame_range((5, 9));
-    assert_eq!(frame_marker(&tab, 5), Some("Start"));
+    assert_eq!(frame_marker(&tab, 5), Some("起点"));
     assert_eq!(frame_marker(&tab, tab.session.frames.len() - 1), None);
     tab.set_frame_range((5, 5));
-    assert_eq!(frame_marker(&tab, 5), Some("Start + end"));
+    assert_eq!(frame_marker(&tab, 5), Some("起止"));
     tab.set_frame_range((5, 9));
-    assert_eq!(frame_marker(&tab, 9), Some("End"));
+    assert_eq!(frame_marker(&tab, 9), Some("终点"));
     assert_eq!(frame_marker(&tab, 6), None);
     tab.clear_range();
     assert_eq!(frame_marker(&tab, 5), None);
@@ -39,9 +38,9 @@ fn frame_descriptions_explain_unknown_slices_and_only_report_source_clocks() {
         )
     };
     let text = describe(&tab.session, damaged);
-    assert!(text.contains("Slice type unavailable") && text.contains("Damaged"));
+    assert!(text.contains("无法确定切片类型") && text.contains("帧损坏"));
     assert!(
-        text.contains("DTS 90 ms · PTS 90 ms") && text.contains("24 bytes"),
+        text.contains("DTS 90 ms · PTS 90 ms") && text.contains("24 B"),
         "{text}"
     );
     let sample = include_bytes!("../../../../decode/tests/translation.h265");
@@ -49,7 +48,7 @@ fn frame_descriptions_explain_unknown_slices_and_only_report_source_clocks() {
         AnalysisSession::from_bytes("translation.h265", sample.as_slice().into(), None).unwrap();
     let text = describe(&raw, raw.frames.last().unwrap());
     assert!(
-        text.contains("No media timestamp") && text.contains("POC 2"),
+        text.contains("无媒体时间戳") && text.contains("POC 2"),
         "{text}"
     );
     assert!(!text.contains("DTS") && !text.contains("PTS"));
@@ -57,18 +56,17 @@ fn frame_descriptions_explain_unknown_slices_and_only_report_source_clocks() {
 
 #[test]
 fn list_columns_follow_available_width() {
-    assert_eq!(ListColumns::for_width(220.), ListColumns::Narrow);
-    assert_eq!(ListColumns::for_width(320.), ListColumns::Codec);
-    assert_eq!(ListColumns::for_width(400.), ListColumns::Size);
-    assert_eq!(ListColumns::for_width(540.), ListColumns::Full);
+    assert_eq!(ListColumns::for_width(190.), ListColumns::Narrow);
+    assert_eq!(ListColumns::for_width(254.), ListColumns::Standard);
+    assert_eq!(ListColumns::for_width(304.), ListColumns::Wide);
+    let mut tab = demo_tab();
+    assert_eq!(RecordClock::for_tab(&tab), RecordClock::Pts);
+    tab.analysis_view = analyzer_app::AnalysisView::Timing;
+    assert_eq!(RecordClock::for_tab(&tab), RecordClock::Dts);
 }
 
 fn expanded_frame_rows(tab: &SessionState, frame: &MediaFrame) -> Vec<ListDisplayRow> {
-    let rows = build_children(
-        tab,
-        EntityAnchor::Frame(frame.id),
-        &VisualStyleResolver::default(),
-    );
+    let rows = build_children(tab, EntityAnchor::Frame(frame.id));
     assert_eq!(FrameChildren::new(&tab.session, frame).len(), rows.len());
     rows
 }
@@ -94,13 +92,13 @@ fn frame_disclosure_counts_each_rtp_fragment_once() {
     assert!(matches!(
         rows.as_slice(),
         [
-            ListDisplayRow::PacketChild {
-                packet_id: PacketId(0),
+            ListDisplayRow::Linked {
+                target: RecordLink::Packet(PacketId(0)),
                 is_last: false,
                 ..
             },
-            ListDisplayRow::PacketChild {
-                packet_id: PacketId(1),
+            ListDisplayRow::Linked {
+                target: RecordLink::Packet(PacketId(1)),
                 is_last: true,
                 ..
             },
@@ -124,18 +122,17 @@ fn assert_paired_disclosure(name: &str, aud: &[u8], idr: &[u8]) {
     )
     .unwrap();
     let (tab, _) = SessionState::new(SessionId(1), "paired".into(), None, false, session);
-    let style = VisualStyleResolver::default();
     let frame = &tab.session.frames[0];
     assert_eq!(frame.packet_ids, [PacketId(1), PacketId(2)]);
     for (packet, unit) in [(PacketId(1), SubUnitId(0)), (PacketId(2), SubUnitId(1))] {
-        let rows = build_children(&tab, EntityAnchor::Packet(packet), &style);
+        let rows = build_children(&tab, EntityAnchor::Packet(packet));
         assert_eq!(
             rows.len(),
             1 + packet_unit_ids(tab.session.format, frame, packet).len()
         );
         assert!(matches!(rows.as_slice(), [
-            ListDisplayRow::FrameChild { frame_id: FrameId(0), is_last: false, .. },
-            ListDisplayRow::SubUnitChild { sub_unit_id, is_last: true, .. },
+            ListDisplayRow::Linked { target: RecordLink::Frame(FrameId(0)), is_last: false, .. },
+            ListDisplayRow::Linked { target: RecordLink::Unit(sub_unit_id), is_last: true, .. },
         ] if *sub_unit_id == unit));
     }
 }
@@ -155,7 +152,11 @@ fn single_packet_is_exposed_for_live_transport_only() {
     let rows = expanded_frame_rows(&tab, &tab.session.frames[0]);
     assert!(matches!(
         rows.as_slice(),
-        [ListDisplayRow::PacketChild { is_last: true, .. }]
+        [ListDisplayRow::Linked {
+            target: RecordLink::Packet(_),
+            is_last: true,
+            ..
+        }]
     ));
 }
 
@@ -171,9 +172,8 @@ fn frame_rows_resolve_visible_indices_around_expanded_children() {
         .unwrap()
         .id;
     tab.expanded_frame = Some(parent);
-    let style = VisualStyleResolver::default();
     let mut cache = None;
-    let rows = ListRows::cached(&mut cache, &tab, &style);
+    let rows = ListRows::cached(&mut cache, &tab);
     assert!(!rows.children.is_empty());
     assert_eq!(
         rows.len(),
@@ -190,7 +190,7 @@ fn frame_rows_resolve_visible_indices_around_expanded_children() {
     }
     let track = tab.session.frame(parent).unwrap().track_id;
     tab.toggle_track_filter(track);
-    let filtered = ListRows::cached(&mut cache, &tab, &style);
+    let filtered = ListRows::cached(&mut cache, &tab);
     assert!(filtered.children.is_empty());
     assert!(
         filtered
@@ -205,8 +205,7 @@ fn packet_rows_keep_the_header_and_only_index_filtered_gaps() {
     let mut tab = demo_tab();
     tab.list_tab = ListViewTab::Packets;
     let mut cache = None;
-    let style = VisualStyleResolver::default();
-    let all = ListRows::cached(&mut cache, &tab, &style);
+    let all = ListRows::cached(&mut cache, &tab);
     assert!(matches!(
         all.item(&tab, 0),
         Some(ListDisplayRow::ContainerHeader)
@@ -228,7 +227,7 @@ fn packet_rows_keep_the_header_and_only_index_filtered_gaps() {
         .iter()
         .find(|pkt| pkt.all_frame_ids().any(|id| tab.frame_visible(id)))
         .map(|pkt| pkt.id);
-    let rows = ListRows::cached(&mut cache, &tab, &style);
+    let rows = ListRows::cached(&mut cache, &tab);
     assert!(!rows.children.is_empty());
     assert!(rows.packets.len() < all.packets.len());
     for packet in &tab.session.packets {
@@ -292,15 +291,24 @@ fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_
             .name(),
         "chunk_data"
     );
-    let rows = ListRows::cached(&mut None, tab, &VisualStyleResolver::default());
+    let rows = ListRows::cached(&mut None, tab);
     assert_eq!(rows.len(), 3);
+    assert_eq!(rows.cursor(tab), Some(0));
+    assert!(matches!(
+        rows.branch(tab, true),
+        Some(AppCommand::SelectAnchor(EntityAnchor::Packet(PacketId(0))))
+    ));
+    assert!(matches!(
+        rows.branch(tab, false),
+        Some(AppCommand::ToggleExpandedTransport(TransportId(0)))
+    ));
     assert!(
         matches!(rows.item(tab,0), Some(ListDisplayRow::Transport{ transport_id }) if transport_id == id)
     );
     assert!(matches!(
         rows.item(tab, 1),
-        Some(ListDisplayRow::PacketChild {
-            packet_id: PacketId(0),
+        Some(ListDisplayRow::Linked {
+            target: RecordLink::Packet(PacketId(0)),
             byte_len: 3,
             is_last: false,
             ..
@@ -308,8 +316,8 @@ fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_
     ));
     assert!(matches!(
         rows.item(tab, 2),
-        Some(ListDisplayRow::PacketChild {
-            packet_id: PacketId(1),
+        Some(ListDisplayRow::Linked {
+            target: RecordLink::Packet(PacketId(1)),
             byte_len: 2,
             is_last: true,
             ..
@@ -341,6 +349,25 @@ fn transport_disclosure_resolves_partial_packet_rows_and_preserves_the_chunk_on_
     // first two bytes are present in this chunk.
     engine.reduce(AppCommand::SelectByteOffset(end - 1));
     let tab = engine.active_tab();
+    assert_eq!(rows.cursor(tab), Some(2));
+    assert!(rows.step(tab, true).is_none());
+    assert!(matches!(
+        rows.step(tab, false),
+        Some(AppCommand::SelectAnchor(EntityAnchor::Packet(PacketId(0))))
+    ));
+    assert!(matches!(
+        rows.branch(tab, false),
+        Some(AppCommand::SelectAnchor(EntityAnchor::Transport(
+            TransportId(0)
+        )))
+    ));
+    assert!(matches!(
+        rows.item(tab, rows.cursor(tab).unwrap()),
+        Some(ListDisplayRow::Linked {
+            target: RecordLink::Packet(PacketId(1)),
+            ..
+        })
+    ));
     let view = tab.inspect_view.as_ref().unwrap();
     assert_eq!(
         view.transport_packet(tab.selection.selected_node_id.unwrap()),
@@ -376,8 +403,13 @@ fn signaling_rows_insert_only_the_selected_transcript_details() {
     let session = AnalysisSession::from_bytes("test.rtsp", raw.to_vec().into(), None).unwrap();
     let (mut tab, _) = SessionState::new(SessionId(1), "rtsp".into(), None, false, session);
     tab.list_tab = ListViewTab::Signaling;
+    tab.select_anchor(EntityAnchor::Signaling(SignalingId(0)), false);
+    assert!(matches!(
+        ListRows::cached(&mut None, &tab).branch(&tab, true),
+        Some(AppCommand::ToggleExpandedSignaling(SignalingId(0)))
+    ));
     tab.expanded_signaling = Some(SignalingId(0));
-    let rows = ListRows::cached(&mut None, &tab, &VisualStyleResolver::default());
+    let rows = ListRows::cached(&mut None, &tab);
     assert!(!rows.children.is_empty());
     assert!(matches!(
         rows.item(&tab, 1),
@@ -389,4 +421,166 @@ fn signaling_rows_insert_only_the_selected_transcript_details() {
             signaling_id: SignalingId(1)
         })
     ));
+
+    // RTSP includes the actual protocol frame after the transcript lines.
+    let frame = tab.session.signaling[0].frame_id.unwrap();
+    assert!(
+        matches!(rows.branch(&tab, true), Some(AppCommand::SelectAnchor(EntityAnchor::Frame(f))) if f == frame)
+    );
+    assert!(
+        matches!(rows.step(&tab, true), Some(AppCommand::SelectAnchor(EntityAnchor::Frame(f))) if f == frame)
+    );
+    tab.select_anchor(EntityAnchor::Frame(frame), false);
+    assert_eq!(rows.cursor(&tab), Some(rows.len() - 2));
+    assert!(matches!(
+        rows.step(&tab, false),
+        Some(AppCommand::SelectAnchor(EntityAnchor::Signaling(
+            SignalingId(0)
+        )))
+    ));
+    assert!(matches!(
+        rows.step(&tab, true),
+        Some(AppCommand::SelectAnchor(EntityAnchor::Signaling(
+            SignalingId(1)
+        )))
+    ));
+    tab.select_anchor(EntityAnchor::Signaling(SignalingId(1)), false);
+    assert_eq!(rows.cursor(&tab), Some(rows.len() - 1));
+    assert!(
+        matches!(rows.step(&tab, false), Some(AppCommand::SelectAnchor(EntityAnchor::Frame(f))) if f == frame)
+    );
+    assert!(rows.step(&tab, true).is_none());
+
+    // With only a transcript, Right must not jump to the next top-level record.
+    std::sync::Arc::make_mut(&mut tab.session).signaling[0].frame_id = None;
+    tab.select_anchor(EntityAnchor::Signaling(SignalingId(0)), false);
+    let rows = ListRows::cached(&mut None, &tab);
+    assert!(rows.branch(&tab, true).is_none());
+    assert!(matches!(
+        rows.step(&tab, true),
+        Some(AppCommand::SelectAnchor(EntityAnchor::Signaling(
+            SignalingId(1)
+        )))
+    ));
+}
+
+#[test]
+fn keyboard_selection_follows_visible_packets_including_the_header() {
+    let mut tab = demo_tab();
+    tab.list_tab = ListViewTab::Packets;
+    let audio = tab
+        .session
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Audio)
+        .unwrap()
+        .id;
+    tab.toggle_track_filter(audio);
+    tab.select_anchor(EntityAnchor::ContainerHeader, false);
+    let rows = ListRows::cached(&mut None, &tab);
+    assert_eq!(rows.cursor(&tab), Some(0));
+    assert!(rows.step(&tab, false).is_none());
+    assert!(rows.branch(&tab, true).is_none());
+    let expected: Vec<_> = tab
+        .session
+        .packets
+        .iter()
+        .filter(|p| p.frame_id.is_none() || p.all_frame_ids().any(|id| tab.frame_visible(id)))
+        .map(|p| p.id)
+        .collect();
+    assert!(expected.len() < tab.session.packets.len());
+    for (i, id) in expected.into_iter().enumerate() {
+        let Some(AppCommand::SelectAnchor(anchor)) = rows.step(&tab, true) else {
+            panic!()
+        };
+        assert_eq!(anchor, EntityAnchor::Packet(id));
+        tab.select_anchor(anchor, true);
+        assert_eq!(rows.cursor(&tab), Some(i + 1));
+        if i == 0 {
+            assert!(matches!(
+                rows.step(&tab, false),
+                Some(AppCommand::SelectAnchor(EntityAnchor::ContainerHeader))
+            ));
+        }
+    }
+    assert!(rows.step(&tab, true).is_none());
+}
+
+#[test]
+fn keyboard_can_enter_and_leave_subunits_and_packet_frames() {
+    let mut tab = demo_tab();
+    let frame = tab
+        .session
+        .frames
+        .iter()
+        .find(|f| !f.sub_units.is_empty() && !f.packet_ids.is_empty())
+        .unwrap();
+    let id = frame.id;
+    let packet = frame.packet_ids[0];
+    let unit = frame.sub_units[0];
+    let mut cache = None;
+    tab.list_tab = ListViewTab::MediaFrames;
+    tab.select_anchor(EntityAnchor::Frame(id), false);
+    let collapsed = ListRows::cached(&mut cache, &tab);
+    assert!(collapsed.branch(&tab, false).is_none());
+    assert!(
+        matches!(collapsed.branch(&tab, true), Some(AppCommand::ToggleExpandedFrame(f)) if f == id)
+    );
+    tab.expanded_frame = Some(id);
+    let rows = ListRows::cached(&mut cache, &tab);
+    assert!(
+        matches!(rows.branch(&tab, true), Some(AppCommand::SelectAnchor(EntityAnchor::SubUnit(s))) if s == unit)
+    );
+    tab.select_anchor(EntityAnchor::SubUnit(unit), true);
+    assert_eq!(rows.cursor(&tab), Some(rows.children_at));
+    assert!(
+        matches!(rows.branch(&tab, false), Some(AppCommand::SelectAnchor(EntityAnchor::Frame(f))) if f == id)
+    );
+    tab.list_tab = ListViewTab::Packets;
+    tab.select_anchor(EntityAnchor::Packet(packet), false);
+    assert!(
+        matches!(ListRows::cached(&mut cache, &tab).branch(&tab, true), Some(AppCommand::ToggleExpandedPacket(p)) if p == packet)
+    );
+    tab.expanded_packet = Some(packet);
+    let rows = ListRows::cached(&mut cache, &tab);
+    assert!(
+        matches!(rows.step(&tab, true), Some(AppCommand::SelectAnchor(EntityAnchor::Frame(f))) if f == id)
+    );
+    tab.select_anchor(EntityAnchor::Frame(id), true);
+    assert_eq!(rows.cursor(&tab), Some(rows.children_at));
+    assert!(
+        matches!(rows.step(&tab, true), Some(AppCommand::SelectAnchor(EntityAnchor::SubUnit(s))) if s == unit)
+    );
+    assert!(
+        matches!(rows.branch(&tab, false), Some(AppCommand::SelectAnchor(EntityAnchor::Packet(p))) if p == packet)
+    );
+}
+
+#[test]
+fn a_linked_cursor_falls_back_to_its_parent_on_collapse_and_survives_reopening() {
+    let mut tab = demo_tab();
+    tab.list_tab = ListViewTab::MediaFrames;
+    let parent = tab
+        .session
+        .frames
+        .iter()
+        .find(|f| !f.sub_units.is_empty())
+        .unwrap();
+    let id = parent.id;
+    let unit = parent.sub_units[0];
+    tab.select_anchor(EntityAnchor::SubUnit(unit), false);
+    let mut cache = None;
+    for expanded in [true, false, true] {
+        tab.expanded_frame = expanded.then_some(id);
+        let rows = ListRows::cached(&mut cache, &tab);
+        let selected = rows.item(&tab, rows.cursor(&tab).unwrap()).unwrap();
+        if expanded {
+            assert!(
+                matches!(selected, ListDisplayRow::Linked { target: RecordLink::Unit(selected_unit), .. } if selected_unit == unit)
+            );
+        } else {
+            assert!(matches!(selected, ListDisplayRow::Frame { frame_id, .. } if frame_id == id));
+        }
+        assert_eq!(tab.selection.anchor, EntityAnchor::SubUnit(unit));
+    }
 }

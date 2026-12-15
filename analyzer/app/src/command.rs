@@ -46,6 +46,10 @@ pub enum AppCommand {
     },
     TogglePositionMark,
     NextPositionMark,
+    RecallPositionMark {
+        session: SessionId,
+        position: Box<crate::NavEntry>,
+    },
     SetListTab(ListViewTab),
     /// Enter Timing from an explicit layer action in the source overview.
     BrowseRecords(ListViewTab),
@@ -106,12 +110,15 @@ pub enum AppCommand {
         delta: isize,
     },
     SelectSyntaxNode(NodeId),
+    /// Follow a rollback to its actual DTS field in a single history step.
+    TraceDecodeTime(FrameId),
     TraceFrame {
         frame: FrameId,
         http: bool,
     },
     SetSyntaxScope(crate::SyntaxScope),
     RevealSyntaxField,
+    FoldSyntaxRoots,
     LeavePacket,
     /// Lazily inspect a complete FLV packet, even when it crosses HTTP chunks.
     ExpandTransportPacket(NodeId),

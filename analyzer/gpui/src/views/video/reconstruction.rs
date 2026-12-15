@@ -6,27 +6,28 @@ use gpui::{
     AnyElement, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement as _,
     Styled, assets::IconName, div, prelude::FluentBuilder, px,
 };
-use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
-};
+use gpui_kit::component::button::Button;
 
-use super::matrix::{Grid, component_picker, select, sign_key, toggle};
-use crate::{design::colors, stores::AppServices};
+use super::matrix::{Grid, component_picker, select, sign_key};
+use crate::{
+    components::{choice, control_group, icon_button, toggle, tool},
+    design::colors,
+    stores::AppServices,
+};
 
 const GRID: f32 = 160.;
 
 fn stage_tip(stage: MatrixStage) -> &'static str {
     match stage {
-        MatrixStage::Prediction => "Native prediction before adding the residual",
-        MatrixStage::Inverse => "Values before residual rotation or differential reconstruction",
-        MatrixStage::Residual => "Signed output added to the prediction before clipping",
-        MatrixStage::PreFilter => "Reconstructed samples before in-loop filtering",
-        MatrixStage::Levels => "Signed levels in raster layout · Arrows follow scan order",
-        MatrixStage::Dequant => "Scaled coefficients entering the inverse step",
-        MatrixStage::DcLevels => "Separately coded AVC DC levels",
-        MatrixStage::Hadamard => "DC group after the Hadamard transform",
-        MatrixStage::DcOutput => "Scaled DC outputs · The gold cell feeds this block",
+        MatrixStage::Prediction => "加入残差前的预测值",
+        MatrixStage::Inverse => "在残差旋转或差分重建前的数值",
+        MatrixStage::Residual => "加到预测值上的有符号残差，求和后再限幅",
+        MatrixStage::PreFilter => "在环路滤波之前重建的采样值",
+        MatrixStage::Levels => "按空间位置展示有符号系数，箭头按扫描顺序移动",
+        MatrixStage::Dequant => "反量化后进入逆变换的系数",
+        MatrixStage::DcLevels => "AVC 单独编码的直流系数",
+        MatrixStage::Hadamard => "Hadamard 变换后的 DC 分组",
+        MatrixStage::DcOutput => "缩放后的 DC 输出，高亮格用于当前块",
     }
 }
 
@@ -40,25 +41,25 @@ fn step(
     let next = selection.cell(stage, matrix.adjacent[usize::from(forward)]);
     let svc = services.clone();
     let tip = match (stage.is_sample(), forward) {
-        (true, true) => "Next sample in raster order",
-        (true, false) => "Previous sample in raster order",
-        (false, true) if stage.is_dc_output() => "Next DC output in block raster order",
-        (false, false) if stage.is_dc_output() => "Previous DC output in block raster order",
-        (false, true) => "Next coefficient in scan order",
-        (false, false) => "Previous coefficient in scan order",
+        (true, true) => "按行查看下一采样",
+        (true, false) => "按行查看上一采样",
+        (false, true) if stage.is_dc_output() => "按块顺序查看下一项 DC 输出",
+        (false, false) if stage.is_dc_output() => "按块顺序查看上一项 DC 输出",
+        (false, true) => "按扫描顺序查看下一系数",
+        (false, false) => "按扫描顺序查看上一系数",
     };
-    Button::new((
-        "matrix-step",
-        2 * usize::from(stage.is_sample()) + usize::from(forward),
-    ))
-    .icon(if forward {
-        IconName::ChevronRight
-    } else {
-        IconName::ChevronLeft
-    })
-    .tooltip(tip)
-    .xsmall()
-    .outline()
+    icon_button(
+        (
+            "matrix-step",
+            2 * usize::from(stage.is_sample()) + usize::from(forward),
+        ),
+        if forward {
+            IconName::ChevronRight
+        } else {
+            IconName::ChevronLeft
+        },
+        tip,
+    )
     .on_click(move |_, _, cx| select(&svc, next, cx))
 }
 
@@ -86,18 +87,15 @@ fn matrix_panel(
         matrix.stage,
         MatrixStage::Prediction | MatrixStage::PreFilter
     );
-    let title = if samples { "Samples" } else { "Coefficients" };
-    let mut stages = ButtonGroup::new(("matrix-stage", usize::from(samples))).xsmall();
+    let title = if samples { "采样" } else { "系数" };
+    let mut stages = control_group().flex_wrap();
     for &stage in &matrix.choices {
-        let button = Button::new(("matrix-value", stage as usize))
+        let svc = services.clone();
+        let button = choice(("matrix-value", stage as usize), stage == matrix.stage)
             .label(stage.label())
-            .tooltip(stage_tip(stage));
-        stages = stages.child(toggle(
-            services,
-            button,
-            stage == matrix.stage,
-            selection.stage(stage),
-        ));
+            .tooltip(stage_tip(stage))
+            .on_click(move |_, _, cx| select(&svc, selection.stage(stage), cx));
+        stages = stages.child(button);
     }
     let heading = div()
         .w_full()
@@ -117,15 +115,17 @@ fn matrix_panel(
             let active = *zoom;
             *zoom = !active;
             let tip = if active {
-                "Show the whole block"
+                "显示完整块"
             } else {
-                "Magnify the selected 4×4 region to read exact values"
+                "放大所选的 4×4 区域，查看精确值"
             };
-            let button = Button::new(("matrix-zoom", usize::from(samples)))
-                .label("4×4")
-                .xsmall()
-                .tooltip(tip);
-            el.child(toggle(services, button, active, next))
+            let svc = services.clone();
+            el.child(
+                toggle(tool(("matrix-zoom", usize::from(samples))), active)
+                    .label("4×4")
+                    .tooltip(tip)
+                    .on_click(move |_, _, cx| select(&svc, next, cx)),
+            )
         })
         .child(step(services, selection, &matrix, false))
         .child(step(services, selection, &matrix, true));
@@ -136,12 +136,8 @@ fn matrix_panel(
         .flex_col()
         .gap_1()
         .child(heading)
-        .children(matrix.fields.iter().map(|(key, value)| {
-            let active = match matrix.stage {
-                MatrixStage::Levels | MatrixStage::DcLevels => *key == "Level",
-                MatrixStage::DcOutput => *key == "Dequant",
-                _ => *key == matrix.stage.label(),
-            };
+        .children(matrix.fields.iter().map(|field| {
+            let active = field.stage == Some(matrix.stage);
             div()
                 .w_full()
                 .flex()
@@ -152,11 +148,11 @@ fn matrix_panel(
                 } else {
                     colors::text_secondary()
                 })
-                .child(*key)
+                .child(field.label)
                 .child(
                     div()
                         .when(!active, |el| el.text_color(colors::text_primary()))
-                        .child(value.clone()),
+                        .child(field.value.clone()),
                 )
         }))
         .child(
@@ -169,17 +165,11 @@ fn matrix_panel(
             |el, marker| {
                 let svc = services.clone();
                 let next = selection.cell(matrix.stage, marker);
-                let label = if samples {
-                    "Locked sample"
-                } else {
-                    "Routed DC"
-                };
+                let label = if samples { "锁定点" } else { "当前块 DC" };
                 el.child(
-                    Button::new(("matrix-marker", usize::from(samples)))
+                    tool(("matrix-marker", usize::from(samples)))
                         .icon(IconName::LocateFixed)
                         .label(label)
-                        .xsmall()
-                        .ghost()
                         .on_click(move |_, _, cx| select(&svc, next, cx)),
                 )
             },
@@ -247,7 +237,7 @@ pub(super) fn render(
         .child(
             div()
                 .text_color(colors::warning())
-                .child(format!("Pixel ({x}, {y})")),
+                .child(format!("像素 ({x}, {y})")),
         );
     let mut content = div()
         .w_full()
@@ -275,7 +265,7 @@ pub(super) fn render(
                     .p_3()
                     .gap_2()
                     .justify_center()
-                    .child("No coefficients")
+                    .child("无变换系数")
                     .child(div().text_color(colors::text_secondary()).child(reason))
                     .into_any_element(),
             };
@@ -299,7 +289,7 @@ pub(super) fn render(
                         .gap_3()
                         .text_color(colors::text_secondary())
                         .when(show_signs, |el| el.child(sign_key()))
-                        .child("Click for exact values · Arrows follow raster or scan order"),
+                        .child("点击格子查看数值。箭头按行移动采样点，按扫描顺序移动系数。"),
                 );
         }
         Err(reason) => {

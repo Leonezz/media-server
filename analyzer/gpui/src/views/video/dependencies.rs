@@ -7,15 +7,12 @@ use gpui::{
     AnyElement, Div, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, assets::IconName, div, prelude::FluentBuilder, px,
 };
-use gpui_kit::component::{
-    Disableable as _, Selectable as _, Sizable as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
-    tooltip::Tooltip,
-};
+use gpui_kit::component::{Disableable as _, button::Button, tooltip::Tooltip};
 
 use super::matrix::component_picker;
 use crate::{
-    design::colors,
+    components::{action, choice, control_group, toggle, tool},
+    design::{colors, metrics},
     stores::{AppServices, engine_store::PredictionView},
 };
 
@@ -31,47 +28,38 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
         .filter(|_| !stopping)
         .or_else(|| state.graph.as_ref().map(|g| g.limits))
         .unwrap_or_default();
-    let choice = |button: Button, next: Limits| {
+    let request = |button: Button, next: Limits| {
         let engine = services.engine.clone();
-        let button = button
-            .selected(limits == next)
+        button
             .disabled(!state.can_replay())
             .on_click(move |_, _, cx| {
                 if limits != next {
                     engine.update(cx, |store, cx| store.follow_dependencies(next, cx));
                 }
-            });
-        if next == limits {
-            button.primary()
-        } else {
-            button.outline()
-        }
+            })
     };
-    let mut region = ButtonGroup::new("dependency-area").xsmall();
+    let mut region = control_group();
     for side in [1, 2, 4] {
-        let button = Button::new(("dependency-side", side as usize))
+        let button = choice(("dependency-side", side as usize), limits.side == side)
             .label(format!("{side}×{side}"))
-            .tooltip("Inspect a square around the locked sample on this component's coded grid");
-        region = region.child(choice(button, Limits { side, ..limits }));
+            .tooltip("在该分量的编码坐标中，以锁定点为中心查看方形区域");
+        region = region.child(request(button, Limits { side, ..limits }));
     }
-    let mut depth = ButtonGroup::new("dependency-depth").xsmall();
-    for (n, label) in ["Direct", "1 hop", "2 hops", "3 hops"]
-        .into_iter()
-        .enumerate()
-    {
+    let mut depth = control_group();
+    for (n, label) in ["直接输入", "1 层", "2 层", "3 层"].into_iter().enumerate() {
         let tip = if n == 0 {
-            "Show the inputs read by the selected region".to_owned()
+            "显示选中区域直接读取的输入".to_owned()
         } else {
             format!(
-                "Replay upstream inputs. Stop after {} sample probes or {} KiB of exported data",
+                "继续追踪上游采样，最多测量 {} 个采样点或读取 {} KiB 数据",
                 limits.probes,
                 limits.bytes / 1024
             )
         };
-        let button = Button::new(("dependency-depth", n))
+        let button = choice(("dependency-depth", n), usize::from(limits.depth) == n)
             .label(label)
             .tooltip(tip);
-        depth = depth.child(choice(
+        depth = depth.child(request(
             button,
             Limits {
                 depth: n as u8,
@@ -92,56 +80,51 @@ fn controls(services: &AppServices, view: &PredictionView) -> Div {
         .child(
             div()
                 .text_color(colors::warning())
-                .child(format!("Visible Y ({}, {})", view.point.0, view.point.1)),
+                .child(format!("可见 Y ({}, {})", view.point.0, view.point.1)),
         );
     if state.graph.as_ref().is_some_and(|g| g.focused) {
         let engine = engine.clone();
         toolbar = toolbar
             .child(
-                Button::new("dependency-return")
-                    .xsmall()
+                action("dependency-return")
                     .outline()
-                    .label("Back to results")
-                    .tooltip("Return to the original sample and scan without replaying")
+                    .label("返回区域结果")
+                    .tooltip("回到原始采样点和扫描结果，不重复解码")
                     .disabled(pending.is_some())
                     .on_click(move |_, _, cx| {
                         engine.update(cx, |store, cx| store.restore_dependencies(cx));
                     }),
             )
-            .child("Single path · Up to 3 hops");
+            .child("单条路径 · 最多 3 层");
     } else {
         toolbar = toolbar
-            .child("Area")
+            .child("区域")
             .child(region)
-            .child("Follow")
+            .child("追踪深度")
             .child(depth);
     }
     toolbar = toolbar.child(div().flex_1());
     if pending.is_some() {
         toolbar = toolbar.child(
-            Button::new("stop-dependencies")
-                .xsmall()
+            action("stop-dependencies")
                 .outline()
                 .label(if stopping {
-                    "Stopping…"
+                    "正在停止…"
                 } else {
-                    "Stop replay"
+                    "停止重放"
                 })
                 .disabled(stopping)
-                .tooltip("Keep the previous graph")
+                .tooltip("停止后保留上一次的结果")
                 .on_click(move |_, _, cx| {
                     engine.update(cx, |store, cx| store.stop_dependencies(cx))
                 }),
         );
     } else {
-        let export = Button::new("export-dependencies")
-            .xsmall()
+        let export = action("export-dependencies")
             .outline()
-            .label("Export JSON")
+            .label("导出 JSON")
             .disabled(state.graph.is_none())
-            .tooltip(
-                "Save this graph with native reads, frame IDs, coordinates and traversal limits",
-            )
+            .tooltip("保存实际读取、帧编号、坐标和追踪上限")
             .on_click(move |_, _, cx| engine.update(cx, |store, cx| store.export_dependencies(cx)));
         toolbar = toolbar.child(export);
     }
@@ -154,7 +137,7 @@ fn navigation(
     selected: usize,
 ) -> impl IntoElement {
     div()
-        .w(px(191.))
+        .w(px(191.) * crate::design::current().text_size.factor())
         .flex_none()
         .h_full()
         .flex()
@@ -195,12 +178,9 @@ fn navigation(
                                 })
                                 .when(i == selected, |el| el.bg(colors::field_dim()))
                                 .child(
-                                    Button::new(("dependency-node", i))
-                                        .xsmall()
-                                        .ghost()
-                                        .selected(i == selected)
+                                    toggle(tool(("dependency-node", i)), i == selected)
                                         .label(location.clone())
-                                        .tooltip("Inspect this sample's upstream inputs")
+                                        .tooltip("检查这个采样点的上游输入")
                                         .on_click(move |_, _, cx| {
                                             engine.update(cx, |store, cx| {
                                                 store.select_dependency(i, cx)
@@ -246,17 +226,16 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 .px_2()
                 .py_1()
                 .text_color(colors::text_secondary())
-                .child(div().w(px(144.)).flex_none().child("Coded input"))
-                .child(div().w(px(54.)).child("Value"))
-                .child(div().flex_1().child("Role / weights"))
-                .child(div().w(px(104.)).child("Source")),
+                .child(div().w(px(144.)).flex_none().child("输入坐标"))
+                .child(div().w(px(54.)).child("数值"))
+                .child(div().flex_1().child("用途 / 权重"))
+                .child(div().w(px(104.)).child("来源")),
         );
     }
     content.children(group.rows.into_iter().enumerate().map(|(i, read)| {
         let link = if let Some(target) = read.target {
             let engine = services.engine.clone();
-            Button::new(("dependency-input", index * 256 + i))
-                .xsmall()
+            action(("dependency-input", index * 256 + i))
                 .outline()
                 .label(read.status)
                 .icon(IconName::ChevronRight)
@@ -266,12 +245,11 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
                 .into_any_element()
         } else if let Some(input) = read.follow {
             let engine = services.engine.clone();
-            Button::new(("dependency-follow", index * 256 + i))
-                .xsmall()
+            action(("dependency-follow", index * 256 + i))
                 .outline()
-                .label("Trace input")
+                .label("追踪输入")
                 .tooltip(format!(
-                    "{} · Replay only the input at {} and keep the original results",
+                    "{} · 仅重放 {} 的输入，保留原结果",
                     read.status, read.position
                 ))
                 .disabled(pending)
@@ -288,7 +266,7 @@ fn group(services: &AppServices, group: DependencyGroup, index: usize, pending: 
         let position = read.position.clone();
         row()
             .px_2()
-            .min_h(px(24.))
+            .min_h(metrics().row)
             .when(i % 2 == 0, |el| el.bg(colors::bg_panel()))
             .child(
                 div()
@@ -339,7 +317,7 @@ fn details(
         panel = panel.child(
             div()
                 .text_color(colors::config())
-                .child("Replaying inputs… Showing the previous graph."),
+                .child("正在重放输入，当前显示上次的结果。"),
         );
     }
     for notice in report.notices.into_iter().chain(state.error.clone()) {
@@ -354,7 +332,7 @@ fn details(
         panel = panel.child(
             div()
                 .text_color(colors::text_secondary())
-                .child("Raw sample · No prediction or filter inputs"),
+                .child("原始采样 · 没有预测或滤波输入"),
         );
     }
     panel.children(
@@ -371,11 +349,11 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
     let mut body = div()
         .w_full()
         .h_full()
-        .min_w(px(660.))
+        .min_w(px(660.) * crate::design::current().text_size.factor())
         .min_h(px(178.))
         .flex()
         .flex_col()
-        .text_xs()
+        .text_size(metrics().small)
         .child(controls(services, view));
     if let Some(report) = state
         .graph
@@ -384,9 +362,9 @@ pub(super) fn render(services: &AppServices, view: &PredictionView) -> AnyElemen
     {
         let list = navigation(services, &report, state.selected);
         let hint = if state.graph.as_ref().is_some_and(|g| g.focused) {
-            "Trace another input to change the path. An arrow between coordinates shows edge extension."
+            "选择其他输入可切换路径。两个坐标之间的箭头表示边界延拓。"
         } else {
-            "Trace input follows one row. Follow expands the area. A read can leave the output unchanged."
+            "「追踪输入」沿单条路径展开。调整追踪深度会应用到整个区域。读取输入后，输出值也可能不变。"
         };
         let main = div()
             .w_full()

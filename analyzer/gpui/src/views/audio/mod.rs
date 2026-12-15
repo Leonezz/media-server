@@ -4,7 +4,8 @@ pub(crate) mod inspector;
 mod spectrum;
 mod waveform;
 mod window;
-use controls::view_selector;
+use controls::{AudioTools, view_selector};
+use gpui_kit::component::tooltip::Tooltip;
 use window::render_audio;
 pub(crate) mod context;
 
@@ -17,14 +18,14 @@ use gpui::{
     assets::IconName, canvas, div, fill, point, prelude::FluentBuilder as _, px, rems, size,
 };
 use gpui_kit::component::{
-    Disableable as _, Selectable as _, Sizable as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
     theme::ActiveTheme as _,
 };
 
 use crate::{
+    components::segmented,
     components::slots::{StageShell, StageSlotContribution},
-    components::{StatusBadge, segmented},
     design::colors,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
@@ -44,7 +45,7 @@ impl StagePresenter for AudioStagePresenter {
         &self,
         ctx: &StageRenderContext<'_>,
         contributions: Vec<StageSlotContribution>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
         let StageDataKind::Audio {
@@ -66,67 +67,85 @@ impl StagePresenter for AudioStagePresenter {
                 )
             },
         );
-        let scroll_id = if tab.analysis_view == AnalysisView::Audio
-            && tab.audio_focus.scope == AudioScope::Context
-        {
-            (
-                "audio-context-scroll",
-                ctx.services.engine.read(cx).active_tab().id.0 as usize,
-            )
-        } else {
-            ("audio-stage-scroll", frame_id.0 as usize)
-        };
+        let width = ctx.services.viewport.read(cx).stage_size.get().width;
+        let tools = AudioTools::for_width(width / crate::design::current().text_size.factor());
+        let full = tab.analysis_view == AnalysisView::Audio;
+        let ctx_view = full && tab.audio_focus.scope == AudioScope::Context;
         let mut body = div()
-            .id(scroll_id)
-            .flex_1()
-            .min_h_0()
+            .id((
+                if ctx_view {
+                    "audio-context-scroll"
+                } else {
+                    "audio-stage-scroll"
+                },
+                tab.id.0 as usize,
+            ))
+            .size_full()
             .overflow_y_scroll()
-            .p_2()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(render_audio(ctx.services, *frame_id, cx));
-
+            .child(render_audio(ctx.services, *frame_id, window.rem_size(), cx));
         if let Some(diag) = render_entity_diagnostics(ctx.services, cx) {
             body = body.child(diag);
         }
-
-        let mut shell = StageShell::new(body)
-            .header_left(StatusBadge::new("AUDIO").audio())
-            .header_left(
-                div()
-                    .text_xs()
-                    .text_color(colors::text_primary())
-                    .child(format!("Frame #{} · {}", frame_id.0, params.codec)),
-            )
-            .header_right(
-                div()
-                    .text_xs()
-                    .text_color(colors::text_secondary())
-                    .child(summary),
-            );
-
+        let mut shell = StageShell::new(body);
+        if full {
+            shell = shell.header_left(controls::scope_selector(
+                ctx.services,
+                tab.audio_focus.scope,
+            ));
+            if ctx_view {
+                shell = shell.header_left(window::duration_selector(
+                    ctx.services,
+                    tab.audio_focus.seconds,
+                    tools,
+                    cx,
+                ));
+            } else {
+                shell = shell.header_left(view_selector(ctx.services, tab.audio_focus.plot));
+            }
+        }
+        let details = format!("#{} · {} · {summary}", frame_id.0, params.codec);
+        shell = shell.header_right(
+            crate::components::readout("audio-frame-summary", details.clone())
+                .text_size(crate::design::metrics().small)
+                .text_color(colors::text_secondary())
+                .min_w_0()
+                .truncate()
+                .child(if tools.narrow() {
+                    format!("#{}", frame_id.0)
+                } else {
+                    details.clone()
+                })
+                .tooltip(move |w, cx| Tooltip::new(details.clone()).build(w, cx)),
+        );
+        if ctx_view && let Some(actions) = window::transport(ctx.services, *frame_id, tools, cx) {
+            shell = shell.footer(actions);
+        }
         if let Some(tid) = track_id {
             let svc_cfg = ctx.services.clone();
             shell = shell.header_right(
-                Button::new("aud-track-cfg")
-                    .icon(IconName::FileCode)
-                    .label("Track Config")
-                    .xsmall()
-                    .ghost()
-                    .on_click(move |_ev, window, cx| {
-                        svc_cfg.dispatch(
-                            AppCommand::OpenInView {
-                                view: analyzer_app::AnalysisView::Bitstream,
-                                anchor: EntityAnchor::TrackConfig(tid),
-                            },
-                            Some(window),
-                            cx,
-                        );
-                    }),
+                crate::components::icon_button(
+                    "aud-track-cfg",
+                    IconName::FileCode,
+                    "查看音频轨道配置",
+                )
+                .on_click(move |_ev, window, cx| {
+                    svc_cfg.dispatch(
+                        AppCommand::OpenInView {
+                            view: analyzer_app::AnalysisView::Bitstream,
+                            anchor: EntityAnchor::TrackConfig(tid),
+                        },
+                        Some(window),
+                        cx,
+                    );
+                }),
             );
         }
 
-        shell.with_contributions(contributions).into_any_element()
+        shell
+            .header_right(crate::widgets::inspector::stepper(ctx.services, true))
+            .with_contributions(contributions)
+            .into_any_element()
     }
 }

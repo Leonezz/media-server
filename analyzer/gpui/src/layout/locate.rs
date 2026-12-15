@@ -3,19 +3,19 @@
 use std::cell::Cell;
 
 use analyzer_app::{AppCommand, Location, SessionId, SessionState, TimeMatch};
-use analyzer_core::FrameId;
+use analyzer_core::{EntityAnchor, FrameId};
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
+    Render, Styled, Subscription, Window, assets::IconName, div, px,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
+    Disableable as _, WindowExt as _,
+    command::{CommandGroup, CommandItem},
+    input::{Input, InputEvent, InputState, MoveDown, MoveUp},
 };
 
 use crate::{
-    components::{readout, segmented},
+    components::{primary, readout, segmented, tool},
     design::colors,
     stores::AppServices,
 };
@@ -31,26 +31,26 @@ enum Kind {
 impl Kind {
     fn hint(self, tab: &SessionState) -> String {
         match self {
-            Self::Record if tab.session.frames.is_empty() => {
-                "This source has no media records.".into()
-            }
+            Self::Record if tab.session.frames.is_empty() => "此来源没有媒体记录。".into(),
             Self::Record => format!(
-                "Record number · #0 – #{} · Include or omit #",
+                "记录编号 · #0 – #{} · 可省略 #",
                 tab.session.frames.len() - 1
             ),
-            Self::Time => "Presentation time · 132 ms, 5.083s, 01:24 or 00:01:24.500".into(),
+            Self::Time => {
+                "呈现时间 · 纯整数按毫秒计算。也可输入 5.083s、01:24 或 00:01:24.500。".into()
+            }
             Self::Byte => {
                 let bytes = tab.navigation_bytes();
                 if bytes.source.is_empty() {
-                    return "No recorded bytes here".into();
+                    return "当前位置没有已采集的字节".into();
                 }
                 format!(
-                    "{} · 0x0 – 0x{:X} · Hex with 0x or decimal",
+                    "{} · 0x0 – 0x{:X} · 输入十进制偏移或带 0x 的十六进制数",
                     bytes.domain.label(),
                     bytes.source.len() - 1
                 )
             }
-            Self::Field => "Field name or dotted path in the current syntax tree".into(),
+            Self::Field => "当前语法树中的字段名或路径，层级之间用点分隔。".into(),
         }
     }
 }
@@ -133,6 +133,7 @@ fn parse_time(input: &str) -> Option<i64> {
         .checked_mul(sign)
 }
 
+#[derive(PartialEq, Eq)]
 struct Destination {
     label: String,
     location: Location,
@@ -145,7 +146,7 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
         return Ok(vec![]);
     }
     let describe = |id: FrameId| {
-        let f = tab.session.frame(id).ok_or("Record is not available")?;
+        let f = tab.session.frame(id).ok_or("该记录不可用")?;
         let time = tab
             .session
             .frame_time(id)
@@ -154,12 +155,12 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
         let visibility = if tab.frame_visible(id) {
             ""
         } else {
-            " · Hidden by filter"
+            " · 当前筛选已隐藏此记录"
         };
         Ok::<_, &'static str>(format!(
-            "#{} · {} · Track {}{time}{visibility}",
+            "#{} · {} · 轨道 {}{time}{visibility}",
             f.index,
-            f.kind.filter_name(),
+            analyzer_app::frame_badge(&tab.session, f),
             f.track_id.0
         ))
     };
@@ -168,20 +169,20 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
             let number = input.strip_prefix('#').unwrap_or(input).trim_start();
             let index = decimal(number)
                 .and_then(|v| usize::try_from(v).ok())
-                .ok_or("Enter a whole record number")?;
+                .ok_or("请填写有效的整数编号")?;
             let id = tab
                 .session
                 .frames
                 .get(index)
-                .ok_or("Outside the available record range")?
+                .ok_or("编号超出了已索引范围")?
                 .id;
             (Location::Record(id), describe(id)?)
         }
         Kind::Time => {
-            let time = parse_time(input).ok_or("Enter a time such as 132 ms, 5.083s or 01:24")?;
+            let time = parse_time(input).ok_or("请输入时间，如 132 ms、5.083s 或 01:24")?;
             let target = tab
                 .time_target(time)
-                .ok_or("No media clock on this track. Choose a record instead.")?;
+                .ok_or("这条轨道没有媒体时间，请使用记录编号。")?;
             let location = Location::Time(target);
             let desc = match tab.resolve_time(target) {
                 TimeMatch::Nearest(id) => {
@@ -190,23 +191,20 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
                         .frame(id)
                         .is_some_and(|f| f.kind == analyzer_core::FrameKind::Audio)
                     {
-                        "Covering samples"
+                        "覆盖该时刻的音频帧"
                     } else {
-                        "Nearest"
+                        "最接近的画面"
                     };
                     format!("{hint} · {}", describe(id)?)
                 }
-                TimeMatch::Gap => format!(
-                    "Audio gap at {} · Show adjacent frames",
-                    clock(target.pts_ms)
-                ),
-                TimeMatch::NoClock => return Err("Presentation time is unavailable"),
-                TimeMatch::Outside => return Err("Outside this track’s indexed presentation time"),
+                TimeMatch::Gap => format!("{} 处没有音频样本 · 查看前后帧", clock(target.pts_ms)),
+                TimeMatch::NoClock => return Err("没有可用的呈现时间"),
+                TimeMatch::Outside => return Err("超出当前轨道已索引的时间范围"),
                 TimeMatch::Indexing => {
                     return Ok(vec![Destination {
                         location,
                         label: format!(
-                            "Notify at {} · Track {} · Keep current selection",
+                            "索引到 {} 时提醒 · 轨道 {} · 保留当前选择",
                             clock(time),
                             target.track.0
                         ),
@@ -225,34 +223,29 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
             } else {
                 decimal(input).and_then(|n| usize::try_from(n).ok())
             }
-            .ok_or("Enter a decimal offset or 0x followed by hex digits")?;
-            let location = tab
-                .byte_location(offset)
-                .ok_or("No indexed byte at that address in this stream")?;
+            .ok_or("请输入十进制偏移或以 0x 开头的十六进制偏移")?;
+            let location = tab.byte_location(offset).ok_or("此地址没有已索引的字节")?;
             let bytes = tab.navigation_bytes();
             let value = bytes
                 .source
                 .slice(offset..offset + 1)
-                .map_err(|_| "Byte unavailable")?[0];
+                .map_err(|_| "该字节不可用")?[0];
             (
                 location,
                 format!(
-                    "{} · 0x{offset:X} · {offset} B from start · Value 0x{value:02X}",
+                    "{} · 0x{offset:X} · 距起点 {offset} B · 值 0x{value:02X}",
                     bytes.domain.label()
                 ),
             )
         }
         Kind::Field => {
-            let view = tab
-                .inspect_view
-                .as_ref()
-                .ok_or("Select a record with syntax data")?;
+            let view = tab.inspect_view.as_ref().ok_or("请先选择有语法树的记录")?;
             let pattern = input.to_lowercase();
             let root = view.tree.root().map(|node| node.name()).unwrap_or("");
             let root_prefix = format!("{}.", root.to_lowercase());
             let pattern = pattern.strip_prefix(&root_prefix).unwrap_or(&pattern);
             if pattern.is_empty() {
-                return Err("Add a field after the dot");
+                return Err("请在点号后填写字段名");
             }
             let suffix = format!(".{pattern}");
             let dotted = pattern.contains('.');
@@ -299,7 +292,7 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
                 }
             }
             if choices.is_empty() {
-                return Err("No match in this tree. Expand a packet to search its fields.");
+                return Err("当前语法树中没有匹配项。包内字段需先展开对应的包。");
             }
             return Ok(choices.into_iter().map(|(_, choice)| choice).collect());
         }
@@ -311,6 +304,84 @@ fn preview(tab: &SessionState, kind: Kind, raw: &str) -> Result<Vec<Destination>
     }])
 }
 
+/// The palette and the full form share one resolution and ranking path.
+/// Bare numbers are record IDs here. Explicit units and 0x disambiguate the
+/// other coordinate systems without turning names like "sps" into times.
+pub(super) struct QuickMatches {
+    session: SessionId,
+    anchor: EntityAnchor,
+    query: String,
+    kind: Kind,
+    rows: Vec<Destination>,
+}
+
+impl QuickMatches {
+    pub fn search(tab: &SessionState, query: &str) -> Option<Self> {
+        let query = query.trim();
+        let kind = if query.starts_with('#') || decimal(query).is_some() {
+            Kind::Record
+        } else if query.starts_with("0x") || query.starts_with("0X") {
+            Kind::Byte
+        } else if parse_time(query).is_some() {
+            Kind::Time
+        } else if query.len() >= 2 && query.is_ascii() && !query.contains(char::is_whitespace) {
+            Kind::Field
+        } else {
+            return None;
+        };
+        let rows = preview(tab, kind, query).ok()?;
+        (!rows.is_empty()).then(|| Self {
+            session: tab.id,
+            anchor: tab.selection.anchor,
+            query: query.to_owned(),
+            kind,
+            rows,
+        })
+    }
+
+    pub fn group(&self) -> CommandGroup {
+        let (title, icon) = match self.kind {
+            Kind::Field => ("当前语法树", IconName::Binary),
+            Kind::Byte => ("字节偏移", IconName::Binary),
+            Kind::Time => ("呈现时间", IconName::Clock),
+            Kind::Record => ("媒体记录", IconName::List),
+        };
+        let mut group = CommandGroup::new().label(title);
+        for row in &self.rows {
+            // A normalised label need not contain the input, e.g. 0x000a or 54ms.
+            group = group.item(
+                CommandItem::new()
+                    .label(row.label.clone())
+                    .icon(icon)
+                    .keywords([self.query.clone()]),
+            );
+        }
+        group
+    }
+
+    pub fn resolve(&self, tab: &SessionState, query: &str, row: usize) -> Option<Location> {
+        if self.session != tab.id || self.query != query.trim() {
+            return None;
+        }
+        let choice = self.rows.get(row)?;
+        // A live source may have advanced while the palette was open. Local
+        // addresses and node IDs can be reused by an entirely different frame.
+        if matches!(
+            choice.location,
+            Location::Field { .. }
+                | Location::Byte {
+                    domain: analyzer_app::ByteDomain::Local,
+                    ..
+                }
+        ) && self.anchor != tab.selection.anchor
+        {
+            return None;
+        }
+        let current = preview(tab, self.kind, query).ok()?;
+        (current.get(row) == Some(choice)).then_some(choice.location)
+    }
+}
+
 pub(super) fn open(services: AppServices, byte: bool, window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
         return;
@@ -320,13 +391,17 @@ pub(super) fn open(services: AppServices, byte: bool, window: &mut Window, cx: &
     let form = cx.new(|cx: &mut Context<Form>| {
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event, w, cx| match event {
-                InputEvent::PressEnter { .. } => this.submit(0, w, cx),
-                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit(this.active, w, cx),
+                InputEvent::Change => {
+                    this.active = 0;
+                    cx.notify();
+                }
                 _ => {}
             }),
             cx.observe(&services.engine, |_, _, cx| cx.notify()),
         ];
         Form {
+            active: 0,
             kind: if byte { Kind::Byte } else { Kind::Record },
             input,
             services,
@@ -342,15 +417,16 @@ pub(super) fn open(services: AppServices, byte: bool, window: &mut Window, cx: &
                 .clone()
                 .update(cx, |i, cx| i.focus(w, cx));
         }
-        d.title("Go to")
+        d.title("定位")
             .centered()
-            .w(px(560.))
+            .w(px(560.) * crate::design::current().text_size.factor())
             .on_ok(|_, _, _| false)
             .child(form.clone())
     });
 }
 
 struct Form {
+    active: usize,
     kind: Kind,
     session: SessionId,
     services: AppServices,
@@ -366,9 +442,9 @@ impl Form {
             .read(cx)
             .engine
             .try_active_tab()
-            .ok_or("The source was closed.")?;
+            .ok_or("来源已关闭。")?;
         if self.session != tab.id {
-            return Err("Source changed. Reopen Go to for the new source.");
+            return Err("来源已切换，请重新打开定位。");
         }
         preview(tab, self.kind, &self.input.read(cx).value())
     }
@@ -398,17 +474,18 @@ impl Render for Form {
         let form = cx.entity().downgrade();
         let kind = segmented(
             "goto-kind",
-            "Go to",
+            "定位",
             self.kind,
             &[
-                ("Record", Kind::Record),
-                ("Time", Kind::Time),
-                ("Byte", Kind::Byte),
-                ("Field", Kind::Field),
+                ("记录", Kind::Record),
+                ("时间", Kind::Time),
+                ("字节", Kind::Byte),
+                ("字段", Kind::Field),
             ],
             move |kind, w, cx| {
                 let _ = form.update(cx, |this, cx| {
                     this.kind = kind;
+                    this.active = 0;
                     this.input.update(cx, |input, cx| {
                         input.focus(w, cx);
                         input.select_all(w, cx);
@@ -418,11 +495,14 @@ impl Render for Form {
             },
         );
         let choices = self.destinations(cx);
-        let first = choices.as_ref().ok().and_then(|list| list.first());
+        let count = choices.as_ref().map_or(0, Vec::len);
+        self.active = self.active.min(count.saturating_sub(1));
+        let active = self.active;
+        let first = choices.as_ref().ok().and_then(|list| list.get(active));
         let label = if first.is_some_and(|item| item.waiting) {
-            "Wait for time"
+            "索引完成时提醒"
         } else {
-            "Go to"
+            "定位"
         };
         let results = match choices.as_ref() {
             Err(error) => div().child(
@@ -436,11 +516,10 @@ impl Render for Form {
                     .flex_col()
                     .gap_1()
                     .children(choices.iter().enumerate().map(|(index, choice)| {
-                        Button::new(("goto-result", index))
-                            .ghost()
-                            .small()
+                        crate::components::toggle(tool(("goto-result", index)), index == active)
                             .w_full()
-                            .accessibility_label(format!("Go to {}", choice.label))
+                            .tooltip(choice.label.clone())
+                            .accessibility_label(format!("定位到 {}", choice.label))
                             .child(
                                 div()
                                     .min_w_0()
@@ -457,7 +536,21 @@ impl Render for Form {
                     .child(choice.label.clone())
             })),
         };
+        use gpui::prelude::FluentBuilder as _;
         div()
+            .when(count > 1, |panel| {
+                panel
+                    .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+                        this.active = (active + 1) % count;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                        this.active = (active + count - 1) % count;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+            })
             .flex()
             .flex_col()
             .gap_3()
@@ -471,7 +564,7 @@ impl Render for Form {
             )
             .child(
                 Input::new(&self.input)
-                    .aria_label("Go to destination")
+                    .aria_label("定位目标")
                     .cleanable(true),
             )
             .child(results.min_h(px(22.)).text_xs())
@@ -485,22 +578,24 @@ impl Render for Form {
                             .flex_1()
                             .text_xs()
                             .text_color(colors::text_secondary())
-                            .child("Enter to confirm · Esc to cancel"),
+                            .child(if count > 1 {
+                                "↑ ↓ 选择 · Enter 确认 · Esc 取消"
+                            } else {
+                                "Enter 确认 · Esc 取消"
+                            }),
                     )
                     .child(
-                        Button::new("goto-cancel")
-                            .ghost()
-                            .small()
-                            .label("Cancel")
+                        tool("goto-cancel")
+                            .label("取消")
                             .on_click(|_, w, cx| w.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("goto-confirm")
-                            .primary()
-                            .small()
+                        primary("goto-confirm")
                             .label(label)
                             .disabled(first.is_none())
-                            .on_click(cx.listener(|this, _, w, cx| this.submit(0, w, cx))),
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.submit(this.active, w, cx)),
+                            ),
                     ),
             )
     }
@@ -542,6 +637,77 @@ mod tests {
         ] {
             assert_eq!(parse_time(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn palette_previews_share_the_forms_coordinates_and_reject_stale_results() {
+        let session =
+            analyzer_core::demo::http_flv_demo(analyzer_core::demo::build_demo_flv_bytes())
+                .unwrap();
+        let (tab, _) = SessionState::new(SessionId(1), "demo".into(), None, false, session.clone());
+        let (other, _) = SessionState::new(SessionId(2), "other".into(), None, false, session);
+        let before = tab.current_position();
+        for (input, kind) in [
+            ("#7", Kind::Record),
+            ("7", Kind::Record),
+            ("0X000A", Kind::Byte),
+            ("54 ms", Kind::Time),
+            ("0.054s", Kind::Time),
+            ("00:00.054", Kind::Time),
+            ("tag", Kind::Field),
+        ] {
+            let results = QuickMatches::search(&tab, input).expect(input);
+            assert_eq!(results.kind, kind);
+            assert_eq!(
+                results.resolve(&tab, input, 0),
+                Some(preview(&tab, kind, input).unwrap()[0].location)
+            );
+            assert_eq!(results.resolve(&other, input, 0), None);
+            assert_eq!(results.resolve(&tab, "sps", 0), None);
+            assert_eq!(results.resolve(&tab, input, 99), None);
+        }
+        for input in [
+            "",
+            "  ",
+            "#9999",
+            "0x",
+            "打开",
+            "01:02:03:04",
+            "no_such_field",
+        ] {
+            assert!(QuickMatches::search(&tab, input).is_none(), "{input}");
+        }
+        assert_eq!(tab.current_position(), before);
+    }
+
+    #[test]
+    fn palette_field_then_recall_restores_a_video_probe_in_one_step() {
+        use analyzer_app::{AnalysisView, WorkspaceEngine};
+        let session =
+            analyzer_core::demo::http_flv_demo(analyzer_core::demo::build_demo_flv_bytes())
+                .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("demo".into(), None, session)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Video,
+            anchor: EntityAnchor::Frame(FrameId(3)),
+        });
+        engine.active_tab_mut().video_focus.probe = Some((18, 23));
+        let original = engine.active_tab().current_position();
+        engine.reduce(AppCommand::TogglePositionMark);
+        let query = "nalu_length";
+        let matches = QuickMatches::search(engine.active_tab(), query).unwrap();
+        let location = matches.resolve(engine.active_tab(), query, 0).unwrap();
+        assert!(matches!(location, Location::Field { .. }));
+        engine.reduce(AppCommand::Locate(location));
+        let field = engine.active_tab().current_position();
+        assert_eq!(field.view, AnalysisView::Bitstream);
+        assert!(field.field.is_some());
+        engine.reduce(AppCommand::NextPositionMark);
+        assert_eq!(engine.active_tab().current_position(), original);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), field);
+        engine.reduce(AppCommand::Locate(Location::Record(FrameId(7))));
+        assert!(matches.resolve(engine.active_tab(), query, 0).is_none());
     }
 
     #[test]

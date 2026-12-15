@@ -3,7 +3,7 @@ use super::*;
 impl RecordList {
     pub(super) fn render_packet_row(
         &self,
-        row_idx: usize,
+        position: RowPosition,
         pkt_id: PacketId,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -12,12 +12,6 @@ impl RecordList {
         let Some(pkt) = tab.session.packet(pkt_id) else {
             return div().into_any_element();
         };
-        let is_selected = tab.inspected_packet() == Some(pkt_id)
-            || (tab.inspected_packet().is_none()
-                && tab.selection.anchor != EntityAnchor::ContainerHeader
-                && pkt
-                    .all_frame_ids()
-                    .any(|fid| Some(fid) == tab.inspected_frame()));
         let is_expanded = tab.expanded_packet == Some(pkt_id);
         let child_cnt: usize = pkt
             .all_frame_ids()
@@ -25,23 +19,25 @@ impl RecordList {
             .map(|frame| 1 + packet_unit_ids(tab.session.format, frame, pkt_id).len())
             .sum();
         let pkt_index = pkt.index;
-        let proto = pkt.protocol.clone();
-        let pkt_summary = pkt.summary.clone();
         let pkt_len = pkt.byte_range.len();
         let narrow = self.columns.get() == ListColumns::Narrow;
         let mono_font = cx.theme().mono_font_family.clone();
         let svc_pkt = self.services.clone();
         let svc_exp = self.services.clone();
 
+        let hint = format!(
+            "包 #{pkt_index} · {} · {} · {pkt_len} B",
+            pkt.protocol, pkt.summary
+        );
         let left = div()
             .flex_1()
             .min_w_0()
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(3.))
             .child(disclosure(
-                row_idx,
+                position.index,
                 child_cnt,
                 is_expanded,
                 svc_exp,
@@ -49,59 +45,56 @@ impl RecordList {
             ))
             .child(
                 div()
-                    .w(px(54.))
-                    .flex_none()
+                    .max_w(crate::design::metrics().small * if narrow { 4. } else { 5.5 })
+                    .truncate()
                     .font_family(mono_font.clone())
-                    .text_color(colors::text_muted())
-                    .child(format!("#{pkt_index:03}")),
+                    .text_color(colors::text_secondary())
+                    .child(format!("#{pkt_index}")),
             )
             .child(
-                div().flex_none().child(
-                    StatusBadge::custom(proto, colors::config().opacity(0.15), colors::config())
-                        .fixed_w(px(if narrow { 50. } else { 78. })),
-                ),
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors::config())
+                    .child(pkt.protocol.clone()),
             )
             .when(!narrow, |el| {
                 el.child(
                     div()
-                        .text_color(colors::text_primary())
+                        .flex_1()
+                        .min_w_0()
                         .truncate()
-                        .child(pkt_summary),
+                        .text_color(colors::text_secondary())
+                        .child(pkt.summary.clone()),
                 )
             });
         let right = div()
-            .w(px(if narrow { 56. } else { 68. }))
-            .truncate()
             .flex_none()
             .font_family(mono_font)
             .text_right()
             .text_color(colors::text_secondary())
             .child(format!("{pkt_len} B"));
-
-        RowSlot::new(
-            ("pkt-row", row_idx),
-            format!(
-                "Packet #{pkt_index} · {} · {} · {pkt_len} bytes",
-                pkt.protocol, pkt.summary
-            ),
-            left,
-            right,
-        )
-        .expanded((child_cnt > 0).then_some(is_expanded))
-        .selected(is_selected)
-        .on_click(move |_ev, window, cx| {
-            svc_pkt.dispatch(
-                AppCommand::SelectAnchor(EntityAnchor::Packet(pkt_id)),
-                Some(window),
-                cx,
-            );
-        })
-        .into_any_element()
+        let row = RowSlot::new(("pkt-row", position.index), hint.clone(), left, right)
+            .expanded((child_cnt > 0).then_some(is_expanded))
+            .selected(position.selected)
+            .on_click(move |_ev, window, cx| {
+                svc_pkt.dispatch(
+                    AppCommand::SelectAnchor(EntityAnchor::Packet(pkt_id)),
+                    Some(window),
+                    cx,
+                );
+            });
+        div()
+            .id(("packet-row-hint", position.index))
+            .w_full()
+            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            .child(row)
+            .into_any_element()
     }
 
     pub(super) fn render_event_row(
         &self,
-        row_idx: usize,
+        position: RowPosition,
         anchor: EntityAnchor,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -113,11 +106,11 @@ impl RecordList {
                         return div().into_any_element();
                     };
                     let source = if event.http.is_some() {
-                        "Raw HTTP bytes"
+                        "HTTP 原始字节"
                     } else if event.byte_range.is_empty() {
-                        "Metadata only"
+                        "仅元数据"
                     } else {
-                        "Source bytes"
+                        "源字节"
                     };
                     (
                         &event.protocol,
@@ -135,11 +128,11 @@ impl RecordList {
                         return div().into_any_element();
                     };
                     let source = if sig.redacted_transcript().is_some() {
-                        "Redacted transcript"
+                        "脱敏文本"
                     } else if sig.byte_range.is_empty() {
-                        "Metadata only"
+                        "仅元数据"
                     } else {
-                        "Source bytes"
+                        "源字节"
                     };
                     let lines = signaling_lines(sig.raw_text.as_deref()).count().max(1);
                     (
@@ -155,14 +148,28 @@ impl RecordList {
                 }
                 _ => return div().into_any_element(),
             };
-        let is_selected = tab.selection.anchor == anchor;
         let narrow = self.columns.get() == ListColumns::Narrow;
         let handshake = direction == "HANDSHAKE";
+        let timestamp = analyzer_app::event_time(&tab.session, timestamp_us);
+        let wire_size = match anchor {
+            EntityAnchor::Transport(id) => tab
+                .session
+                .transport_event(id)
+                .and_then(analyzer_core::TransportEvent::wire_len)
+                .map(|len| format!("{len} B")),
+            _ => None,
+        };
+
         let hint = format!(
-            "{protocol} · {direction} · {summary} · {:.2} ms · {source}",
-            timestamp_us as f64 / 1000.
+            "{protocol} · {direction} · {summary} · {source}{}{}",
+            wire_size
+                .as_ref()
+                .map_or_else(String::new, |s| format!(" · {s}")),
+            timestamp
+                .as_ref()
+                .map_or_else(String::new, |s| format!(" · {s}"))
         );
-        let ts_ms = timestamp_us / 1000;
+        let measurement = wire_size.or(timestamp).unwrap_or_default();
         let mono_font = cx.theme().mono_font_family.clone();
         let svc_select = self.services.clone();
         let svc_exp = self.services.clone();
@@ -174,8 +181,14 @@ impl RecordList {
             .flex()
             .items_center()
             .gap(px(4.))
-            .child(disclosure(row_idx, child_cnt, is_expanded, svc_exp, toggle))
-            .when(!narrow || handshake, |el| {
+            .child(disclosure(
+                position.index,
+                child_cnt,
+                is_expanded,
+                svc_exp,
+                toggle,
+            ))
+            .when(self.columns.get() == ListColumns::Wide || handshake, |el| {
                 el.child(
                     div()
                         .flex_none()
@@ -189,7 +202,7 @@ impl RecordList {
             })
             .child(
                 div()
-                    .min_w(px(if narrow { 26. } else { 48. }))
+                    .min_w(px(22.))
                     .flex_none()
                     .font_family(mono_font.clone())
                     .text_color(colors::config())
@@ -206,22 +219,22 @@ impl RecordList {
                 )
             });
         let right = div()
-            .w(px(if narrow { 52. } else { 80. }))
+            .max_w(crate::design::metrics().small * 6.5)
             .truncate()
             .flex_none()
             .font_family(mono_font)
             .text_right()
             .text_color(colors::text_muted())
-            .child(format!("{ts_ms} ms"));
+            .when(!narrow || !handshake, |el| el.child(measurement));
 
-        let row = RowSlot::new(("event-row", row_idx), hint.clone(), left, right)
+        let row = RowSlot::new(("event-row", position.index), hint.clone(), left, right)
             .expanded((child_cnt > 0).then_some(is_expanded))
-            .selected(is_selected)
+            .selected(position.selected)
             .on_click(move |_ev, window, cx| {
                 svc_select.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);
             });
         div()
-            .id(("event-row-hint", row_idx))
+            .id(("event-row-hint", position.index))
             .w_full()
             .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
             .child(row)

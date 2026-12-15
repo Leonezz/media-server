@@ -7,11 +7,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
     rems,
 };
-use gpui_kit::component::{
-    Selectable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    tooltip::Tooltip,
-};
+use gpui_kit::component::{button::Button, tooltip::Tooltip};
 
 use crate::{
     components::readout,
@@ -21,14 +17,13 @@ use crate::{
 
 pub fn toggle(services: &AppServices, tab: &SessionState) -> Button {
     let svc = services.clone();
-    Button::new("byte-map-toggle")
-        .xsmall()
-        .ghost()
-        .label("Byte map")
-        .selected(tab.record_map_open)
-        .toggled(tab.record_map_open)
-        .tooltip("Align transport, container and codec bytes within this record")
-        .on_click(move |_, w, cx| svc.dispatch(AppCommand::ToggleRecordMap, Some(w), cx))
+    crate::components::toggle(
+        crate::components::tool("byte-map-toggle"),
+        tab.record_map_open,
+    )
+    .label("字节映射")
+    .tooltip("按媒体字节位置对齐当前记录的传输、容器和编码结构")
+    .on_click(move |_, w, cx| svc.dispatch(AppCommand::ToggleRecordMap, Some(w), cx))
 }
 
 fn ink(layer: SyntaxLayer) -> Hsla {
@@ -39,14 +34,77 @@ fn ink(layer: SyntaxLayer) -> Hsla {
     }
 }
 
-fn lane(services: &AppServices, map: &RecordMap, row: &RecordLane) -> gpui::Stateful<Div> {
+fn part_label(kind: analyzer_app::RecordPartKind, compact: bool) -> String {
+    use analyzer_app::RecordPartKind::*;
+    match kind {
+        Http(kind, number) => return format!("{} #{number}", kind.label()),
+        TagHeader => "标签头",
+        MediaHeader if compact => "头部",
+        MediaHeader => "媒体头",
+        Header => "头部",
+        ScriptData => "脚本数据",
+        Payload => "载荷",
+        Stored => "记录字节",
+        AdtsHeader => "ADTS 头",
+        AacPayload => "AAC 载荷",
+        NaluLength if compact => "长度",
+        NaluLength => "NAL 长度",
+        Nalu => "NAL",
+        TruncatedNalu if compact => "NAL !",
+        TruncatedNalu => "截断的 NAL",
+        Obu => "OBU",
+        Configuration => "配置",
+        StartCode => "起始码",
+    }
+    .to_owned()
+}
+
+/// The same byte fraction can have very different amounts of room in the
+/// timing inspector and full bitstream view. Prefer a complete short name
+/// or byte count to a one-character ellipsis inside a sliver.
+fn caption(kind: analyzer_app::RecordPartKind, len: usize, full: String, em: f32) -> String {
+    let fits = |s: &str| {
+        s.chars()
+            .map(|c| if c.is_ascii() { 0.65 } else { 1.0 })
+            .sum::<f32>()
+            + 0.45
+            <= em
+    };
+    if fits(&full) {
+        return full;
+    }
+    let name = part_label(kind, true);
+    let shortened = format!("{name} · {len} B");
+    if fits(&shortened) {
+        return shortened;
+    }
+    if fits(&name) {
+        return name;
+    }
+    let size = format!("{len} B");
+    if fits(&size) {
+        return size;
+    }
+    String::new()
+}
+
+fn lane(
+    services: &AppServices,
+    map: &RecordMap,
+    row: &RecordLane,
+    width: f32,
+) -> gpui::Stateful<Div> {
+    let m = metrics();
+    // Width is in unscaled points and includes the lane title and gutters.
+    let em =
+        (width - 110.).max(0.) * crate::design::current().text_size.factor() / f32::from(m.small);
     let frame = map.frame;
     let color = ink(row.layer);
     let offset = |start: usize| (start - map.range.start) as f32 / map.range.len() as f32;
     let title = if row.omitted == 0 {
         row.label.clone()
     } else {
-        format!("{} · {} parts omitted", row.label, row.omitted)
+        format!("{} · 省略 {} 段", row.label, row.omitted)
     };
     let axis = div()
         .relative()
@@ -62,26 +120,23 @@ fn lane(services: &AppServices, map: &RecordMap, row: &RecordLane) -> gpui::Stat
             let len = part.range.len();
             let selected = map.cursor.is_some_and(|byte| part.range.contains(&byte));
             let overlap = map.field_overlap(part);
-            let coverage = overlap.as_ref().map_or_else(String::new, |r| {
-                format!(" · {} B of selected field", r.len())
-            });
-            let tint = if part.damaged {
-                colors::danger()
-            } else {
-                color
-            };
+            let coverage = overlap
+                .as_ref()
+                .map_or_else(String::new, |r| format!(" · 所选字段覆盖 {} B", r.len()));
+            let damaged = part.kind == analyzer_app::RecordPartKind::TruncatedNalu;
+            let tint = if damaged { colors::danger() } else { color };
             let rx = part
                 .received_at
                 .map(|v| format!(" · Rx 0x{v:X}"))
                 .unwrap_or_default();
             let transport = match part.field {
-                analyzer_app::TimingField::Http(id) => format!(" · Transport #{}", id.0),
+                analyzer_app::TimingField::Http(id) => format!(" · 传输记录 #{}", id.0),
                 _ => String::new(),
             };
-            let status = if selected { " · selected" } else { "" };
-            let label = format!("{} · {len} B", part.label);
+            let status = if selected { " · 已选" } else { "" };
+            let label = format!("{} · {len} B", part_label(part.kind, false));
             let hint = format!(
-                "{} · {label}{transport} · Record #{} +{} · Media 0x{:X}{rx}{coverage}{status}",
+                "{} · {label}{transport} · 记录 #{} +{} · 媒体 0x{:X}{rx}{coverage}{status}",
                 row.label,
                 frame.0,
                 start - map.range.start,
@@ -90,22 +145,7 @@ fn lane(services: &AppServices, map: &RecordMap, row: &RecordLane) -> gpui::Stat
             // The span stays proportional even when it cannot fit a name.
             // Preserve the full name and both offsets in the tip and AX label.
             let width = len as f32 / map.range.len() as f32;
-            let visible_label = if width < 0.06 {
-                if width < 0.025 {
-                    String::new()
-                } else {
-                    format!("{len} B")
-                }
-            } else if width < 0.22 {
-                match part.label.as_str() {
-                    "NAL length" => format!("Length · {len} B"),
-                    "Truncated NAL" => format!("NAL ! · {len} B"),
-                    "Media header" => format!("Header · {len} B"),
-                    _ => label,
-                }
-            } else {
-                label
-            };
+            let visible_label = caption(part.kind, len, label, width * em);
             let svc = services.clone();
             gpui::base::Button::new(("map-part", idx))
                 .tab_stop(true)
@@ -125,7 +165,7 @@ fn lane(services: &AppServices, map: &RecordMap, row: &RecordLane) -> gpui::Stat
                 } else {
                     0.07
                 }))
-                .text_color(if selected || part.damaged {
+                .text_color(if selected || damaged {
                     tint
                 } else {
                     colors::text_primary()
@@ -181,7 +221,11 @@ fn lane(services: &AppServices, map: &RecordMap, row: &RecordLane) -> gpui::Stat
         .flex()
         .items_center()
         .w_full()
-        .h(rems(1.25))
+        .h(if width < 690. {
+            (m.small * 1.65).ceil()
+        } else {
+            m.row - px(4.)
+        })
         .child(
             readout("lane-label", title.clone())
                 .w(rems(4.7))
@@ -193,25 +237,25 @@ fn lane(services: &AppServices, map: &RecordMap, row: &RecordLane) -> gpui::Stat
         .child(axis)
 }
 
-pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap) -> Div {
+pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap, width: f32) -> Div {
     let layers = tab.syntax_scope.layers.effective(map.layers);
     let damage = tab.damaged_length().map(|(_, declared, available)| {
         format!(
-            "{declared} B declared · {available} B present · {} B missing",
+            "声明 {declared} B · 仅有 {available} B · 缺少 {} B",
             declared - available as u64
         )
     });
     let summary = damage.clone().unwrap_or_else(|| {
         map.field_span.as_ref().map_or_else(
-            || "Byte scale".to_owned(),
-            |r| format!("Field +{} · {} B", r.start - map.range.start, r.len()),
+            || "按字节比例".to_owned(),
+            |r| format!("字段 +{} · {} B", r.start - map.range.start, r.len()),
         )
     });
     let address = map.cursor.map_or_else(
-        || "No mapped byte".to_owned(),
-        |b| format!("+{}  ·  Media 0x{b:X}", b - map.range.start),
+        || "无映射字节".to_owned(),
+        |b| format!("+{}  ·  媒体 0x{b:X}", b - map.range.start),
     );
-    let label = format!("Record #{}  ·  {} B", map.frame.0, map.range.len());
+    let label = format!("记录 #{}  ·  {} B", map.frame.0, map.range.len());
     let omitted: usize = map
         .lanes
         .iter()
@@ -229,7 +273,7 @@ pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap) -> Di
         .child(
             readout(
                 "map-range",
-                format!("{label} · {address} · {summary} · Proportional byte scale"),
+                format!("{label} · {address} · {summary} · 按字节比例"),
             )
             .flex()
             .items_center()
@@ -254,7 +298,7 @@ pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap) -> Di
                 el.child(
                     div()
                         .text_color(colors::warning())
-                        .child(format!("{omitted} parts omitted")),
+                        .child(format!("省略 {omitted} 段")),
                 )
             })
             .child(
@@ -273,6 +317,28 @@ pub fn render(services: &AppServices, tab: &SessionState, map: &RecordMap) -> Di
             map.lanes
                 .iter()
                 .filter(|r| layers.contains(r.layer))
-                .map(|r| lane(services, map, r)),
+                .map(|r| lane(services, map, r, width)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{caption, part_label};
+    use analyzer_app::RecordPartKind;
+
+    #[test]
+    fn small_spans_drop_text_before_losing_the_byte_axis() {
+        let label = |em| {
+            let kind = RecordPartKind::NaluLength;
+            caption(kind, 4, format!("{} · 4 B", part_label(kind, false)), em)
+        };
+        assert_eq!(label(20.), "NAL 长度 · 4 B");
+        assert_eq!(label(7.), "长度 · 4 B");
+        assert_eq!(label(4.), "长度");
+        assert!(label(1.).is_empty());
+        assert_eq!(
+            caption(RecordPartKind::TagHeader, 11, "标签头 · 11 B".into(), 3.2),
+            "11 B"
+        );
+    }
 }

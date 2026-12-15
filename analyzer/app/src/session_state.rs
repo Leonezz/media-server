@@ -16,6 +16,8 @@ use crate::{
     build_timeline_model, project_stage_data,
 };
 
+mod fields;
+pub use fields::{FieldComparison, FieldPeer, FieldQuery, FieldReading};
 mod inspection;
 mod live;
 mod locate;
@@ -228,7 +230,7 @@ impl SessionState {
             inspector_tab: InspectorTab::SyntaxHex,
             timeline_axis: TimelineAxisMode::Decode,
             timing_mode: crate::TimingMode::default(),
-            record_map_open: false,
+            record_map_open: true,
             timeline_dimension,
             timeline_type_filter: TimelineTypeFilter::default(),
             timeline_curve: TimelineCurveOverlay::None,

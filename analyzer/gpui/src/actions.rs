@@ -14,6 +14,7 @@ gpui_kit::actions!(
         NextPosition,
         ToggleFocus,
         ToggleGuide,
+        KeyboardHelp,
         NextRegion,
         PrevRegion,
         ToggleSingleKeys,
@@ -79,198 +80,184 @@ fn item(
 
 pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)> {
     let key_label = if single_keys {
-        "Disable Single-Key Shortcuts"
+        "关闭单键快捷操作"
     } else {
-        "Enable Single-Key Shortcuts"
+        "开启单键快捷操作"
     };
     vec![
         (
-            "Stream & Export",
+            "来源与导出",
             vec![
                 item(
                     OpenFile,
-                    "Open Media File…",
+                    "打开媒体文件…",
                     IconName::FolderOpen,
                     &["open", "file", "flv", "pcap", "h264"],
                 ),
-                item(
-                    CloseSource,
-                    "Close Current Source",
-                    IconName::X,
-                    &["tab", "close"],
-                ),
+                item(CloseSource, "关闭当前来源", IconName::X, &["tab", "close"]),
                 item(
                     ToggleLiveBar,
-                    "Toggle Live Stream Pull",
+                    "展开或收起直播栏",
                     IconName::Radio,
                     &["live", "rtmp", "rtsp", "http", "stream"],
                 ),
                 item(
                     ExportSlice,
-                    "Export Video or Audio Clip…",
+                    "导出媒体范围…",
                     IconName::Scissors,
                     &["export", "clip", "range", "slice", "trim"],
                 ),
                 item(
                     ExportReport,
-                    "Export Doctor Report (Markdown / JSON)…",
+                    "导出分析报告 · Markdown / JSON…",
                     IconName::FileText,
                     &["doctor", "report", "markdown", "json", "export"],
                 ),
             ],
         ),
         (
-            "Analysis views",
+            "分析视图",
             vec![
-                item(ShowOverview, "Overview", IconName::LayoutDashboard, &[]),
-                item(ShowTiming, "Timing", IconName::ChartGantt, &[]),
-                item(
-                    ShowBitstream,
-                    "Bitstream · Syntax & Hex",
-                    IconName::Binary,
-                    &[],
-                ),
-                item(ShowVideo, "Video", IconName::Film, &[]),
-                item(ShowAudio, "Audio", IconName::AudioLines, &[]),
+                item(ShowOverview, "概览", IconName::LayoutDashboard, &[]),
+                item(ShowTiming, "时序", IconName::ChartGantt, &[]),
+                item(ShowBitstream, "码流 · 语法树与 Hex", IconName::Binary, &[]),
+                item(ShowVideo, "视频", IconName::Film, &[]),
+                item(ShowAudio, "音频", IconName::AudioLines, &[]),
             ],
         ),
         (
-            "Navigation & Filter",
+            "定位与筛选",
             vec![
                 item(
                     GoTo,
-                    "Go to Record, Time, Byte or Field…",
+                    "定位到记录、时间、字节或字段…",
                     IconName::Search,
                     &["locate", "jump", "seek", "timecode", "goto", "pts"],
                 ),
                 item(
                     GoToByte,
-                    "Go to Byte Offset…",
+                    "定位到字节偏移…",
                     IconName::Binary,
                     &["address", "offset", "hex"],
                 ),
                 item(
                     FocusFilter,
-                    "Focus Filter Input",
+                    "筛选记录",
                     IconName::Search,
                     &["filter", "search", "query"],
                 ),
                 item(
                     ToggleFilterMode,
-                    "Toggle Filter / Highlight Mode",
+                    "切换筛选或高亮",
                     IconName::Funnel,
                     &["filter", "highlight", "dim", "hide"],
                 ),
                 item(
                     ClearRecordFilter,
-                    "Clear Record Filters",
+                    "清除记录筛选",
                     IconName::Funnel,
                     &["hidden", "show all", "tracks"],
                 ),
                 item(
                     NextKeyframe,
-                    "Next Keyframe",
+                    "下一关键帧",
                     IconName::ChevronRight,
                     &["next", "keyframe", "idr"],
                 ),
                 item(
                     PrevKeyframe,
-                    "Previous Keyframe",
+                    "上一关键帧",
                     IconName::ChevronLeft,
                     &["prev", "previous", "keyframe", "idr"],
                 ),
                 item(
                     NextProblem,
-                    "Next Diagnostic Problem",
+                    "下一个问题",
                     IconName::Activity,
                     &["problem", "issue", "error", "warning"],
                 ),
                 item(
                     PrevProblem,
-                    "Previous Diagnostic Problem",
+                    "上一个问题",
                     IconName::Activity,
                     &["problem", "issue", "error", "warning"],
                 ),
-                item(HistoryBack, "Back", IconName::ChevronLeft, &["history"]),
-                item(
-                    HistoryForward,
-                    "Forward",
-                    IconName::ChevronRight,
-                    &["history"],
-                ),
+                item(HistoryBack, "后退", IconName::ChevronLeft, &["history"]),
+                item(HistoryForward, "前进", IconName::ChevronRight, &["history"]),
                 item(
                     TogglePosition,
-                    "Mark / Unmark Position",
+                    "标记或移除当前位置",
                     IconName::Bookmark,
                     &[],
                 ),
-                item(
-                    NextPosition,
-                    "Go to Next Marked Position",
-                    IconName::BookmarkCheck,
-                    &[],
-                ),
+                item(NextPosition, "下一个标记", IconName::BookmarkCheck, &[]),
                 item(
                     ClearSelection,
-                    "Clear Field and Byte Selection",
+                    "清除字段和字节选择",
                     IconName::X,
                     &["syntax", "hex"],
                 ),
                 item(
                     ClearRange,
-                    "Clear Timeline Range",
+                    "清除时间轴选区",
                     IconName::X,
                     &["clear", "range", "export"],
                 ),
             ],
         ),
         (
-            "Video",
+            "视频",
             vec![
                 item(
                     SelectChannelRgb,
-                    "RGB Preview",
+                    "RGB 预览",
                     IconName::Film,
                     &["video", "channel"],
                 ),
                 item(
                     SelectChannelY,
-                    "Luma · Y",
+                    "亮度 · Y",
                     IconName::Film,
                     &["video", "channel"],
                 ),
                 item(
                     SelectChannelU,
-                    "Chroma · U",
+                    "色度 · U",
                     IconName::Film,
                     &["video", "channel", "cb"],
                 ),
                 item(
                     SelectChannelV,
-                    "Chroma · V",
+                    "色度 · V",
                     IconName::Film,
                     &["video", "channel", "cr"],
                 ),
                 item(
                     ToggleHistogram,
-                    "Toggle Video Histogram",
+                    "显示或隐藏亮度直方图",
                     IconName::ChartColumn,
                     &["histogram", "luma", "video"],
                 ),
                 item(
                     ResetZoom,
-                    "Reset Canvas Zoom",
+                    "恢复画布缩放",
                     IconName::RefreshCw,
                     &["zoom", "reset", "100%"],
                 ),
             ],
         ),
         (
-            "Layout & Keyboard",
+            "布局与键盘",
             vec![
                 item(
+                    KeyboardHelp,
+                    "快捷键与区域导航",
+                    IconName::Keyboard,
+                    &["keyboard", "shortcuts", "help"],
+                ),
+                item(
                     Preferences,
-                    "Appearance & Layout…",
+                    "外观与布局…",
                     IconName::Settings,
                     &[
                         "density", "layout", "accent", "theme", "contrast", "motion", "keyboard",
@@ -278,11 +265,11 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
                 ),
                 item(
                     ToggleGuide,
-                    "Toggle Context Guide",
+                    "显示或隐藏上下文讲解",
                     IconName::BookOpen,
                     &["help", "explain", "learn", "field"],
                 ),
-                item(ToggleFocus, "Toggle Focus", IconName::Maximize, &[]),
+                item(ToggleFocus, "切换专注视图", IconName::Maximize, &[]),
                 item(
                     ToggleSingleKeys,
                     key_label,
@@ -304,6 +291,7 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         // Always-available Cmd shortcuts & Escape
         KeyBinding::new("cmd-,", Preferences, nav_ctx),
         KeyBinding::new("f1", ToggleGuide, nav_ctx),
+        KeyBinding::new("shift-/", KeyboardHelp, single_ctx),
         KeyBinding::new("cmd-o", OpenFile, global_ctx),
         KeyBinding::new("cmd-w", CloseSource, global_ctx),
         KeyBinding::new("cmd-g", GoTo, nav_ctx),

@@ -571,13 +571,9 @@ mod tests {
             Some("Incomplete filter window")
         );
         assert!(analyzer_app::project_prediction(&input, &missing).is_some());
-        assert!(
-            reconstruction
-                .samples
-                .fields
-                .iter()
-                .any(|(name, value)| { *name == "Residual" && value == "+0" })
-        );
+        assert!(reconstruction.samples.fields.iter().any(|field| field.stage
+            == Some(analyzer_app::MatrixStage::Residual)
+            && field.value == "+0"));
         let Some(analyzer_app::DecisionLink::Pair(slot, target)) =
             report.motion.unwrap().rows[0].link
         else {

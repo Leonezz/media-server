@@ -8,11 +8,13 @@ use gpui::{
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
 
-use crate::{components::readout, design::colors};
+use crate::{
+    components::{action, bytes, primary, readout, tool},
+    design::{colors, metrics},
+};
 
 pub(crate) fn available(tab: &SessionState) -> bool {
     !tab.session.frames.is_empty()
@@ -48,27 +50,27 @@ fn preview(
     align: bool,
 ) -> Result<ExportPlan, String> {
     let Some(max) = session.frames.len().checked_sub(1) else {
-        return Err("No frames to export.".into());
+        return Err("当前来源没有可导出的媒体记录。".into());
     };
     let parse = |name: &str, text: &str| {
         let text = text.trim();
         let digits = text.strip_prefix('#').unwrap_or(text);
         if digits.is_empty() {
-            return Err(format!("Enter the {name} frame."));
+            return Err(format!("请输入{name}。"));
         }
         if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("Use a whole number for the {name} frame."));
+            return Err(format!("{name}须为非负整数，可带 # 前缀。"));
         }
         digits
             .parse::<usize>()
             .ok()
             .filter(|&n| n <= max)
-            .ok_or_else(|| format!("The {name} frame must be between 0 and {max}."))
+            .ok_or_else(|| format!("{name}超出了可用范围，请输入 0 至 {max}。"))
     };
-    let start = parse("start", first)?;
-    let end = parse("end", last)?;
+    let start = parse("起始记录", first)?;
+    let end = parse("结束记录", last)?;
     if start > end {
-        return Err("The end frame must be at or after the start frame.".into());
+        return Err("结束记录不能小于起始记录。".into());
     }
     session
         .export_plan(ExportRange {
@@ -79,90 +81,143 @@ fn preview(
         .map_err(|err| err.to_string())
 }
 
-fn plan_details(session: &AnalysisSession, plan: ExportPlan, align: bool) -> gpui::Div {
+fn source_hint(tab: &SessionState) -> String {
+    let session = &tab.session;
+    let format = session.format.short_label();
+    let source = match session.export_capability() {
+        ExportCapability::ReconstructedFlv => "从采集快照重建 FLV",
+        ExportCapability::Original => "使用原始媒体记录",
+        ExportCapability::Unavailable => "此来源不支持导出媒体，可导出分析报告",
+    };
+    let scope = if tab.coverage.is_some() {
+        " · 仅限当前已索引部分"
+    } else if tab.live.is_live {
+        " · 仅限打开表单时的快照"
+    } else {
+        ""
+    };
+    let layer = if session
+        .http_stream(analyzer_core::HttpDirection::Rx)
+        .is_some()
+    {
+        " · 排除 HTTP 头和分块"
+    } else {
+        ""
+    };
+    format!("{format} · {source}{layer}{scope}")
+}
+
+fn range_label(first: usize, last: usize) -> String {
+    if first == last {
+        format!("#{first} · 1 条")
+    } else {
+        format!("#{first}–#{last} · {} 条", last - first + 1)
+    }
+}
+
+fn plan_warnings(session: &AnalysisSession, plan: &ExportPlan) -> Vec<String> {
+    let mut warnings = vec![];
+    if let Some(first) = plan.first_damaged {
+        warnings.push(format!(
+            "从 #{} 起共 {} 条记录受损或受前序错误影响，导出会保留原内容。",
+            first.0, plan.damaged_records
+        ));
+    }
+    if let Some(first) = plan.first_picture.and_then(|id| session.frame(id))
+        && first.kind == analyzer_core::FrameKind::VideoDelta
+    {
+        warnings.push(format!(
+            "首张画面 #{} 可能依赖片段之前的参考帧，无法保证独立解码。",
+            first.id.0
+        ));
+    }
+    warnings
+}
+
+fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
     let start = plan.output.start_frame;
     let end = plan.output.end_frame;
     let requested = plan.requested_start;
-    let actual = if start < requested {
-        format!("#{start}–#{end} · keyframe · {} extra", requested - start)
-    } else if start == end {
-        format!("#{start} · 1 record")
-    } else {
-        format!("#{start}–#{end} · {} records", end - start + 1)
-    };
     let mut configs = match plan.config_count {
-        0 => "None".to_owned(),
-        1 if plan.flv_configs().is_empty() => "1 configuration record".to_owned(),
-        n if plan.flv_configs().is_empty() => format!("{n} configuration records"),
+        0 => "无".to_owned(),
+        n if plan.flv_configs().is_empty() => format!("{n} 条配置记录"),
         _ => plan
             .flv_configs()
             .iter()
             .filter_map(|id| session.frame(*id))
-            .map(|frame| format!("#{} {}", frame.index, frame.codec.short_name()))
+            .map(|f| format!("#{} {}", f.index, f.codec.short_name()))
             .collect::<Vec<_>>()
             .join("  ·  "),
     };
-    if plan.prefix_units == 1 {
-        configs.push_str(" · 1 prefix unit");
-    } else if plan.prefix_units > 1 {
-        configs.push_str(&format!(" · {} prefix units", plan.prefix_units));
+    if plan.prefix_units > 0 {
+        configs.push_str(&format!(" · {} 个前缀单元", plan.prefix_units));
     }
-    let row = |label: &'static str, value: String, color| {
+    let row = |label: &'static str, value: String, emphasis: bool| {
         readout(label, format!("{label} · {value}"))
+            .w_full()
             .flex()
             .gap_2()
             .items_start()
+            .min_h(metrics().row - px(3.))
+            .text_size(metrics().font)
             .child(
                 div()
-                    .w(px(126.))
                     .flex_none()
+                    .w(metrics().font * 6.)
                     .text_color(colors::text_secondary())
                     .child(label),
             )
-            .child(div().min_w_0().flex_1().text_color(color).child(value))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_right()
+                    .font_weight(if emphasis {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if emphasis {
+                        colors::accent()
+                    } else {
+                        colors::text_primary()
+                    })
+                    .child(value),
+            )
+    };
+    let size = if plan.total_bytes < 1024 {
+        bytes(plan.total_bytes)
+    } else {
+        format!("{} · {} B", bytes(plan.total_bytes), plan.total_bytes)
     };
     let mut details = div()
+        .w_full()
         .flex()
         .flex_col()
         .gap_1()
-        .text_sm()
-        .child(row(
-            "Requested",
-            format!("#{requested}–#{end} · inclusive"),
-            colors::text_primary(),
-        ))
-        .child(row("Written range", actual, colors::accent()))
-        .child(row("Added config", configs, colors::text_primary()))
-        .child(row(
-            "Output size",
-            format!("{} B · all tracks", plan.total_bytes),
-            colors::text_primary(),
+        .child(row("请求范围", range_label(requested, end), false))
+        .child(row("实际范围", range_label(start, end), true));
+    if start < requested {
+        details = details.child(row(
+            "关键帧对齐",
+            format!("起点提前 {} 条，至 #{start}", requested - start),
+            false,
         ));
-    let warning = |id: &'static str, message: String| {
-        readout(id, message.clone())
-            .text_xs()
-            .text_color(colors::warning())
-            .child(message)
-    };
-    if plan.damaged_records > 0 {
-        let message = match plan.damaged_records {
-            1 => "This clip includes 1 damaged or dependent record.".to_owned(),
-            count => format!("This clip includes {count} damaged or dependent records."),
-        };
-        details = details.child(warning("export-damage", message));
-    }
-    if matches!(
-        session.frames[start].kind,
-        analyzer_core::FrameKind::VideoDelta
-    ) {
-        let message = if align {
-            "No earlier clean keyframe. The clip may require preceding pictures."
-        } else {
-            "The first picture may depend on earlier pictures outside this clip."
-        };
-        details = details.child(warning("export-dependency", message.to_owned()));
     }
     details
+        .child(row("另带配置", configs, false))
+        .child(row("预计大小", size, false))
+        .children(
+            plan_warnings(session, &plan)
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    readout(("export-warning", i), text.clone())
+                        .text_size(metrics().small)
+                        .text_color(colors::warning())
+                        .child(text)
+                }),
+        )
 }
 
 type Completion = Box<dyn FnOnce(Option<ExportRange>, &mut App)>;
@@ -170,6 +225,7 @@ type Completion = Box<dyn FnOnce(Option<ExportRange>, &mut App)>;
 struct ExportDialog {
     session: Arc<AnalysisSession>,
     title: String,
+    source_hint: String,
     align: bool,
     presets: Presets,
     start: Entity<InputState>,
@@ -203,6 +259,7 @@ pub(crate) fn open(
         ExportDialog {
             session: tab.session.clone(),
             title: tab.title.clone(),
+            source_hint: source_hint(tab),
             align: true,
             presets,
             start,
@@ -218,9 +275,9 @@ pub(crate) fn open(
             focus_input(&start, window, cx);
         }
         dialog
-            .title("Export frame range")
+            .title("导出媒体片段")
             .centered()
-            .w(px(520.))
+            .w(px(522.) * crate::design::current().text_size.factor())
             .overlay_closable(false)
             .on_ok(|_, _, _| false)
             .child(form.clone())
@@ -291,12 +348,12 @@ impl Render for ExportDialog {
         let preview = self.preview(cx);
         let enabled = preview.is_ok() && self.complete.is_some();
         let presets = [
-            ("All frames", Some(self.presets.all)),
-            ("Selected frame", self.presets.selected),
-            ("Timeline range", self.presets.marked),
+            ("全部记录", Some(self.presets.all)),
+            ("当前记录", self.presets.selected),
+            ("时间轴选区", self.presets.marked),
         ];
         let details = match preview {
-            Ok(plan) => plan_details(&self.session, plan, self.align),
+            Ok(plan) => plan_details(&self.session, plan),
             Err(message) => div().child(
                 readout("invalid-range", message.clone())
                     .text_color(colors::danger())
@@ -313,13 +370,7 @@ impl Render for ExportDialog {
                 .child(div().text_xs().child(label))
                 .child(Input::new(state).small().aria_label(label))
         };
-        let format = self.session.format.short_label();
-        let snapshot = if self.session.origin == analyzer_core::SessionOrigin::ReconstructedFlv {
-            " · Captured snapshot"
-        } else {
-            ""
-        };
-        let source = format!("{format} · Frames #0–#{}{snapshot}", self.presets.all.1);
+        let source = format!("{} · #0–#{}", self.source_hint, self.presets.all.1);
         div()
             .w_full()
             .flex()
@@ -346,19 +397,26 @@ impl Render for ExportDialog {
                     .gap_2()
                     .children(presets.into_iter().filter_map(|(label, range)| {
                         let range = range?;
-                        Some(Button::new(label).small().outline().label(label).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.set_range(range, window, cx)
-                            }),
-                        ))
+                        Some(action(label).outline().label(label).on_click(cx.listener(
+                            move |this, _, window, cx| this.set_range(range, window, cx),
+                        )))
                     })),
             )
             .child(
                 div()
                     .flex()
                     .gap_3()
-                    .child(input("Start frame", &self.start))
-                    .child(input("End frame", &self.end)),
+                    .child(input("起始记录（含）", &self.start))
+                    .child(input("结束记录（含）", &self.end)),
+            )
+            .child(
+                readout(
+                    "export-rules",
+                    "两端都包含，写入范围内的全部轨道。预览不会修改当前选择或标记。",
+                )
+                .text_size(metrics().small)
+                .text_color(colors::text_secondary())
+                .child("两端都包含，写入范围内的全部轨道。预览不会修改当前选择或标记。"),
             )
             .children(
                 self.session
@@ -369,9 +427,9 @@ impl Render for ExportDialog {
                         let form = cx.entity();
                         crate::components::segmented(
                             "export-align",
-                            "Clip start",
+                            "写入起点",
                             self.align,
-                            &[("Previous clean keyframe", true), ("Exact record", false)],
+                            &[("回退到关键帧", true), ("精确到记录", false)],
                             move |value, _, cx| {
                                 form.update(cx, |this, cx| {
                                     this.align = value;
@@ -387,6 +445,8 @@ impl Render for ExportDialog {
                     .p_3()
                     .min_h(px(68.))
                     .bg(colors::bg_surface())
+                    .border_1()
+                    .border_color(colors::border())
                     .child(details),
             )
             .child(
@@ -395,17 +455,13 @@ impl Render for ExportDialog {
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("cancel-export")
-                            .small()
-                            .ghost()
-                            .label("Cancel")
+                        tool("cancel-export")
+                            .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("save-export")
-                            .small()
-                            .primary()
-                            .label("Save as…")
+                        primary("save-export")
+                            .label("选择保存位置…")
                             .disabled(!enabled)
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
@@ -442,6 +498,8 @@ mod tests {
         assert!(matches!(tab.selection.anchor, EntityAnchor::Transport(_)));
         assert!(tab.inspected_packet().is_some());
         assert_eq!(Presets::new(tab).initial(), (9, 9));
+        assert!(source_hint(tab).contains("HTTP"));
+        assert!(source_hint(tab).contains("重建 FLV"));
         assert_eq!(tab.effective_export_range().unwrap().end_frame, 9);
     }
 
@@ -492,6 +550,27 @@ mod tests {
         );
         let single = preview(&tab.session, "#3", " 3 ").unwrap();
         assert_eq!((single.output.start_frame, single.output.end_frame), (3, 3));
+    }
+
+    #[test]
+    fn first_picture_dependencies_are_visible_even_when_the_range_starts_with_audio() {
+        // The shipped demo has a shorter first GOP than the parser fixture.
+        let s = demo::http_flv_demo(analyzer_decode::build_decodable_demo_flv_bytes()).unwrap();
+        let plan = super::preview(&s, "4", "9", false).unwrap();
+        let first = plan.first_picture.unwrap();
+        assert!(first.0 > 4);
+        assert_eq!(
+            s.frame(first).unwrap().kind,
+            analyzer_core::FrameKind::VideoDelta
+        );
+        let warnings = plan_warnings(&s, &plan);
+        assert!(
+            warnings
+                .iter()
+                .any(|s| s.contains(&format!("首张画面 #{}", first.0)))
+        );
+        assert!(warnings.iter().any(|s| s.contains("#9")));
+        assert!(plan_warnings(&s, &preview(&s, "4", "7").unwrap()).is_empty());
     }
 
     #[test]

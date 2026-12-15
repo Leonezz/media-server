@@ -86,24 +86,24 @@ fn note(title: &'static str, body: &'static str) -> ContextGuide {
 fn comparison(mode: SyncMode) -> ContextGuide {
     match mode {
         SyncMode::Off => note(
-            "Independent positions",
-            "Each tab keeps its own selection. Choose a shared clock to match B to A as you step through records.",
+            "独立定位",
+            "A 和 B 各自保留当前位置。选择共同的时钟，逐帧浏览 A 时就能在 B 中找到时间最接近的记录。",
         ),
         SyncMode::Pts => note(
-            "Compare presentation times",
-            "B shows the nearest presentation timestamp for the same media type. A positive B − A means the matched record starts later in B.",
+            "按呈现时间对齐",
+            "在 B 中匹配相同媒体类型、PTS 最接近的帧。B − A 为正值，表示匹配帧在 B 中更晚呈现。",
         ),
         SyncMode::Dts => note(
-            "Compare decode times",
-            "B follows the nearest decode timestamp of the same media type. Reordering can put these pictures at different display times.",
+            "按解码时间对齐",
+            "在 B 中匹配相同媒体类型、DTS 最接近的帧。帧重排可能使它们的呈现时间不同。",
         ),
         SyncMode::ArrivalUs => note(
-            "Compare packet arrivals",
-            "B follows the nearest recorded arrival on the receiver clock. The difference is between matched packets, including individual fragments.",
+            "按接收时间对齐",
+            "使用接收端记录的时钟，在 B 中找到到达时间最接近的包。差值按包计算，每个分片都有自己的接收时间。",
         ),
         SyncMode::FrameIndex => note(
-            "Compare record numbers",
-            "Match the same record number in each source, stopping at the last record in B. Equal record numbers can represent different times or tracks.",
+            "按记录编号对齐",
+            "在 B 中选择编号相同的记录，最多到 B 的最后一条。相同编号的记录可能属于不同的轨道，时间也可能不同。",
         ),
     }
 }
@@ -111,21 +111,25 @@ fn comparison(mode: SyncMode) -> ContextGuide {
 fn overlay_note(mode: BlockOverlay) -> Option<ContextGuide> {
     Some(match mode {
         BlockOverlay::Off => return None,
+        BlockOverlay::Motion => note(
+            "运动矢量",
+            "箭头从当前取样点指向预测来源。圆点表示零位移。全图按屏幕间距取样，锁定像素后读取该 4×4 单元的精确值。",
+        ),
         BlockOverlay::Grid => note(
-            "Coding blocks",
-            "Lock a pixel to inspect its block. Zoom in to resolve individual boundaries. The grid overlays the decoded picture without changing its sample values.",
+            "编码块",
+            "点击像素可以锁定所在的块。放大画面便于分辨边界，显示边界不会改变解码采样值。",
         ),
         BlockOverlay::Qp => note(
-            "Quantization parameter",
-            "Higher QP generally means coarser quantization. Blue marks lower luma QP and red marks higher values. Lock a pixel for its block’s exact value.",
+            "量化参数 QP",
+            "QP 越大，通常量化越粗。蓝色表示较低的亮度 QP，红色表示较高的值。点击像素可读取所在块的准确值。",
         ),
         BlockOverlay::References => note(
-            "Reference lists",
-            "The overlay shows which prediction lists each measured cell uses. L0 and L1 can contribute to the same cell. Open References to identify the source pictures.",
+            "参考列表",
+            "颜色标出每个已测单元使用的预测列表。同一个单元可以同时使用 L0 和 L1。展开引用图可以找到具体来源。",
         ),
         BlockOverlay::Prediction => note(
-            "Prediction modes",
-            "Intra prediction uses neighbors in this picture. Inter prediction uses reference pictures. A skipped block can still contain predicted detail.",
+            "预测模式",
+            "帧内预测使用当前图像的相邻像素，帧间预测使用参考图像。跳过块也可能含有预测出的细节。",
         ),
     })
 }
@@ -133,20 +137,20 @@ fn overlay_note(mode: BlockOverlay) -> Option<ContextGuide> {
 fn trace_note(page: TracePage) -> ContextGuide {
     match page {
         TracePage::Prediction => note(
-            "Prediction",
-            "Start at the selected sample. Follow the coding decisions and reference coordinates that produced its predictor. Fractional positions require interpolation.",
+            "预测",
+            "从当前采样出发，查看编码决策和参考坐标如何决定预测值。参考位置落在分数像素时需要插值。",
         ),
         TracePage::Reconstruction => note(
-            "Reconstruction",
-            "The decoder adds a signed residual to the predictor, then clips to the sample range. Compare the same matrix position at each stage.",
+            "重建",
+            "解码器把带符号的残差加到预测值上，再将结果限制在合法范围内。可以对照各矩阵中同一位置的数值。",
         ),
         TracePage::Filters => note(
-            "In-loop filtering",
-            "Compare a sample before and after each recorded filter. A filter can consult neighboring samples and still leave the value unchanged.",
+            "环路滤波",
+            "对比每一步滤波前后的同一采样。即使滤波读取了相邻像素，输出值也可能保持不变。",
         ),
         TracePage::Dependencies => note(
-            "Sample dependencies",
-            "Each link represents an observed input to a decoding step. A deferred branch is still unexplored. Replay that input to inspect its own sources.",
+            "采样依赖",
+            "每条连线都代表解码步骤实际读取的一项输入。尚未展开的分支可以按需重放，继续追踪它的来源。",
         ),
     }
 }

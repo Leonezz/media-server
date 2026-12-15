@@ -15,6 +15,27 @@ pub enum OverviewClock {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverviewSource {
+    Indexing,
+    Partial,
+    Frozen,
+    Following,
+    Pinned,
+    Captured,
+    Reconstructed,
+    Elementary,
+    Recording,
+}
+
+/// The poster has its own frame identity. Displaying a clean precedent
+/// must not change the damaged record being investigated.
+pub struct OverviewImages {
+    pub selected: Option<FrameId>,
+    pub poster: Option<FrameId>,
+    pub keyframes: Vec<FrameId>,
+}
+
 pub struct OverviewTrack<'a> {
     pub track: &'a MediaTrack,
     pub records: usize,
@@ -28,7 +49,7 @@ pub struct OverviewList {
 }
 
 pub struct OverviewProjection<'a> {
-    pub source_label: &'static str,
+    pub source: OverviewSource,
     pub summary: &'a SessionSummary,
     pub clock: OverviewClock,
     pub tracks: Vec<OverviewTrack<'a>>,
@@ -43,28 +64,89 @@ pub struct EvidenceAction {
 }
 
 impl SessionState {
+    pub fn overview_images(&self) -> OverviewImages {
+        let selected = match self.stage_data {
+            crate::StageDataKind::Video { frame_id, .. } => Some(frame_id),
+            _ => None,
+        };
+        // A source with issues has evidence in place of the thumbnail
+        // strip. Do not queue any of the hidden keyframes.
+        let show_strip = self.session.diagnostics.is_empty();
+        let mut keyframes = if show_strip || selected.is_none() {
+            self.overview_pictures()
+        } else {
+            Vec::new()
+        };
+        let poster = match selected {
+            Some(id) if self.session.frame(id).is_some_and(|f| f.is_corrupted) => {
+                self.session.nearest_keyframe_before(id).or(Some(id))
+            }
+            Some(id) => Some(id),
+            None => keyframes.first().copied(),
+        };
+        if !show_strip {
+            keyframes.clear();
+        }
+        OverviewImages {
+            selected,
+            poster,
+            keyframes,
+        }
+    }
+
+    /// A bounded sample of the selected video track or the first track
+    /// with indexed keyframes. Never walk every frame on the UI thread.
+    fn overview_pictures(&self) -> Vec<FrameId> {
+        let session = &self.session;
+        let selected = self
+            .inspected_frame()
+            .and_then(|id| session.frame(id))
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta));
+        let Some(keys) = selected
+            .map(|f| f.track_id)
+            .into_iter()
+            .chain(
+                session
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .map(|t| t.id),
+            )
+            .map(|track| session.clean_keyframes(track))
+            .find(|k| !k.is_empty())
+        else {
+            return Vec::new();
+        };
+        let n = keys.len().min(6);
+        (0..n)
+            .map(|i| keys[i * (keys.len() - 1) / (n - 1).max(1)])
+            .collect()
+    }
+
     pub fn overview(&self) -> OverviewProjection<'_> {
         let session = &self.session;
-        let source_label = if let Some(coverage) = self.coverage {
+        let source = if let Some(coverage) = self.coverage {
             if coverage.task.is_some() {
-                "Indexing · partial"
+                OverviewSource::Indexing
             } else {
-                "Partial index"
+                OverviewSource::Partial
             }
         } else if self.live.is_live {
             if self.live.paused {
-                "Live · frozen snapshot"
+                OverviewSource::Frozen
             } else if self.live.following {
-                "Live · following"
+                OverviewSource::Following
             } else {
-                "Live · pinned"
+                OverviewSource::Pinned
             }
         } else {
             match session.origin {
-                SessionOrigin::LiveTransport => "Captured stream",
-                SessionOrigin::ReconstructedFlv => "Reconstructed FLV",
-                SessionOrigin::Recording if session.format.is_annex_b() => "Elementary stream",
-                SessionOrigin::Recording => "Recording",
+                SessionOrigin::LiveTransport => OverviewSource::Captured,
+                SessionOrigin::ReconstructedFlv => OverviewSource::Reconstructed,
+                SessionOrigin::Recording if session.format.is_annex_b() => {
+                    OverviewSource::Elementary
+                }
+                SessionOrigin::Recording => OverviewSource::Recording,
             }
         };
         let multiple = |kind| {
@@ -139,7 +221,7 @@ impl SessionState {
             .filter(|d| matches!(d.code.as_str(), "CORRUPTED_FRAME" | "DTS_ROLLBACK"))
             .find_map(|d| d.frame_id);
         OverviewProjection {
-            source_label,
+            source,
             summary: &session.summary,
             clock: self.overview_clock(),
             tracks,
@@ -285,9 +367,13 @@ impl SessionState {
                 .any(|d| d.code == "DTS_ROLLBACK");
             actions.push(EvidenceAction {
                 label: if rollback { "DTS rollback" } else { "Timing" }.into(),
-                command: AppCommand::OpenInView {
-                    view: AnalysisView::Timing,
-                    anchor: EntityAnchor::Frame(frame),
+                command: if rollback && self.session.format == InputFormat::Flv {
+                    AppCommand::TraceDecodeTime(frame)
+                } else {
+                    AppCommand::OpenInView {
+                        view: AnalysisView::Timing,
+                        anchor: EntityAnchor::Frame(frame),
+                    }
                 },
             });
         }
@@ -316,6 +402,56 @@ mod tests {
 
     fn tab(session: AnalysisSession) -> SessionState {
         SessionState::new(SessionId(1), "test".into(), None, false, session).0
+    }
+
+    #[test]
+    fn a_damaged_poster_falls_back_without_selecting_or_decoding_hidden_pictures() {
+        let mut tab = tab(demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap());
+        let bad = tab
+            .session
+            .frames
+            .iter()
+            .find(|f| f.is_corrupted)
+            .unwrap()
+            .id;
+        tab.select_anchor(EntityAnchor::Frame(bad), true);
+        let images = tab.overview_images();
+        assert_eq!(images.selected, Some(bad));
+        assert!(images.keyframes.is_empty());
+        let previous = images.poster.unwrap();
+        assert!(previous < bad);
+        assert_eq!(
+            tab.session.frame(previous).unwrap().track_id,
+            tab.session.frame(bad).unwrap().track_id
+        );
+        assert_eq!(tab.selection.anchor, EntityAnchor::Frame(bad));
+
+        tab.select_anchor(EntityAnchor::ContainerHeader, true);
+        let header = tab.overview_images();
+        assert_eq!(header.selected, None);
+        assert_eq!(header.poster, Some(previous));
+        assert!(header.keyframes.is_empty());
+    }
+
+    #[test]
+    fn overview_samples_the_keyframe_index_without_duplicates_or_damaged_records() {
+        let tab = tab(
+            AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap(),
+        );
+        let pictures = tab.overview_pictures();
+        assert!(!pictures.is_empty() && pictures.len() <= 6);
+        assert!(pictures.windows(2).all(|p| p[0] < p[1]));
+        let keys = tab
+            .session
+            .clean_keyframes(tab.session.frame(pictures[0]).unwrap().track_id);
+        assert_eq!(
+            (pictures.first(), pictures.last()),
+            (keys.first(), keys.last())
+        );
+        assert!(pictures.iter().all(|&id| {
+            let frame = tab.session.frame(id).unwrap();
+            frame.kind == FrameKind::VideoKey && !frame.is_corrupted
+        }));
     }
 
     #[test]
@@ -370,9 +506,9 @@ mod tests {
             task: Some(TaskId(1)),
             total_bytes: 100_000,
         });
-        assert_eq!(tab.overview().source_label, "Indexing · partial");
+        assert_eq!(tab.overview().source, OverviewSource::Indexing);
         tab.coverage.as_mut().unwrap().task = None;
-        assert_eq!(tab.overview().source_label, "Partial index");
+        assert_eq!(tab.overview().source, OverviewSource::Partial);
     }
 
     #[test]

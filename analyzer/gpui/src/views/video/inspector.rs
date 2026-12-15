@@ -15,7 +15,7 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
     let Some(frame) = state.and_then(DecodeState::frame) else {
         let reason = match state {
             Some(DecodeState::Undecodable { missing_prereq, .. }) => missing_prereq.clone(),
-            _ => "Decoding picture…".to_owned(),
+            _ => "正在解码画面…".to_owned(),
         };
         return group().child(note(reason));
     };
@@ -29,9 +29,9 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                 .items_center()
                 .justify_between()
                 .child(heading(if locked {
-                    "Locked pixel"
+                    "已锁定像素"
                 } else {
-                    "Pixel probe"
+                    "像素探针"
                 }))
                 .when(interactive, |row| {
                     let svc = services.clone();
@@ -39,26 +39,24 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                         Button::new("edit-coordinates")
                             .xsmall()
                             .outline()
-                            .label("Set X, Y")
-                            .tooltip("Lock a pixel by its visible coordinates")
+                            .label("输入坐标")
+                            .tooltip("按可见画面坐标锁定像素")
                             .on_click(move |_, w, cx| super::coordinates::open(svc.clone(), w, cx)),
                     )
                 }),
         )
         .child(value(
-            "Dimensions",
+            "分辨率",
             format!("{} × {}", frame.width, frame.height),
         ));
     if frame.source_bit_depth != 8 {
         probe = probe.child(note(format!(
-            "{}-bit source · 8-bit preview samples",
+            "原始位深 {} bit · 预览取样 8 bit",
             frame.source_bit_depth
         )));
     }
     if matches!(state, Some(DecodeState::CorruptedBestEffort { .. })) {
-        probe = probe.child(note(
-            "Best-effort picture · Sample values may be affected by damage.",
-        ));
+        probe = probe.child(note("容错预览 · 取样值可能受到码流损坏影响。"));
     }
     let mut content = div().w_full().flex_none().flex().flex_col();
     let sampled = video.probe().and_then(|(x, y)| frame.probe_pixel(x, y));
@@ -91,7 +89,7 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
                         .flex_1(),
                     ),
             )
-            .child(note("RGB preview · BT.709 limited range"));
+            .child(note("RGB 预览 · BT.709 有限范围"));
         content = content.child(probe);
         if let Some(block) = frame.blocks.as_ref().and_then(|m| m.at(pixel.x, pixel.y)) {
             content = content.child(block_details(
@@ -104,18 +102,18 @@ pub(crate) fn measurements(services: &AppServices, id: FrameId, cx: &App) -> Div
         }
     } else {
         content = content.child(probe.child(note(if interactive {
-            "Hover over the picture to sample. Click to lock this position."
+            "悬停取样，点击画面锁定像素。锁定后可查看预测和重建过程。"
         } else {
-            "The probe belongs to the current picture."
+            "探针对应当前画面。"
         })));
     }
     if frame.blocks.is_none() {
         content = content.child(
-            group().child(heading("Blocks unavailable")).child(note(
+            group().child(heading("块数据不可用")).child(note(
                 frame
                     .block_error
                     .clone()
-                    .unwrap_or_else(|| "No verified block map for this picture.".to_owned()),
+                    .unwrap_or_else(|| "没有可核实的解码块数据。".to_owned()),
             )),
         );
     }
@@ -135,15 +133,18 @@ fn block_details(
         .picture_references(id)
         .and_then(|p| p.slices.get(b.slice_index));
     let title = match b.details {
-        BlockDetails::Avc { .. } => format!("Macroblock #{}", b.address),
+        BlockDetails::Avc { .. } => format!("宏块 #{}", b.address),
         BlockDetails::Hevc { .. } => format!("CTU #{}", b.address),
     };
     let mut section = group()
         .child(heading(title))
-        .child(value("Mode", format!("{:?}", b.mode)))
-        .child(value("Unit", format!("{} × {}", b.unit_size, b.unit_size)))
+        .child(value("预测模式", format!("{:?}", b.mode)))
         .child(value(
-            "QP / slice QP",
+            "编码单元",
+            format!("{} × {}", b.unit_size, b.unit_size),
+        ))
+        .child(value(
+            "QP / 切片 QP",
             format!("{} / {}", b.qp_y, b.slice_qp_y),
         ));
     for (list, mv) in b.motion.into_iter().enumerate() {
@@ -168,12 +169,12 @@ fn block_details(
                 Button::new(("inspect-slot", list))
                     .small()
                     .ghost()
-                    .label(format!("Compare reference #{}", target.0))
+                    .label(format!("对照参考帧 #{}", target.0))
                     .disabled(!can_act)
                     .tooltip(if can_act {
-                        "Follow this motion vector in the paired view"
+                        "沿运动矢量对照采样位置"
                     } else {
-                        "Lock the pixel first"
+                        "请先锁定像素"
                     })
                     .on_click(move |_, _, cx| {
                         engine.update(cx, |store, cx| store.compare_reference(slot, cx))
@@ -185,17 +186,31 @@ fn block_details(
             {
                 section = section
                     .child(value(
-                        format!("L{list} · 4×4 cells in slice"),
+                        format!("L{list} · 切片 4×4 单元"),
                         format!("{} / {}", usage.used_cells, usage.total_cells),
                     ))
                     .child(value(
-                        format!("L{list} · Luma samples"),
+                        format!("L{list} · 亮度样本"),
                         format!("{} / {}", usage.used, usage.total),
                     ));
             }
         } else {
-            section = section.child(note("Source picture unavailable"));
+            section = section.child(note("参考来源不可用"));
         }
+    }
+    if can_act && let Some(point) = services.viewport.read(cx).video.locked {
+        let engine = services.engine.clone();
+        section = section.child(
+            crate::components::action("probe-trace-inspector")
+                .w_full()
+                .outline()
+                .label("追踪像素重建")
+                .tooltip("按需解码这个位置的预测、残差、环路滤波与样本依赖")
+                .disabled(store.prediction_busy())
+                .on_click(move |_, _, cx| {
+                    engine.update(cx, |store, cx| store.start_prediction(point, cx))
+                }),
+        );
     }
     let mut links = div().flex().flex_wrap().items_center().gap_1();
     if let Some(s) = slice {
@@ -205,7 +220,7 @@ fn block_details(
             Button::new("inspect-block-slice")
                 .xsmall()
                 .outline()
-                .label(format!("Slice {}", b.slice_index + 1))
+                .label(format!("切片 {}", b.slice_index + 1))
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         AppCommand::OpenInView {

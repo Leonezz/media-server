@@ -72,22 +72,19 @@ fn projection(
     current: &DecodedVideoFrame,
     reference: &DecodedVideoFrame,
 ) -> Result<(ReferencePoint, MotionVector), &'static str> {
-    let (x, y) = pixel.ok_or("Select a pixel on the left")?;
-    let map = current.blocks.as_ref().ok_or("Motion unavailable")?;
-    let cell = map.prediction_at(x, y).ok_or("Motion unavailable")?;
+    let (x, y) = pixel.ok_or("在左图选择像素")?;
+    let map = current.blocks.as_ref().ok_or("缺少运动测量")?;
+    let cell = map.prediction_at(x, y).ok_or("缺少运动测量")?;
     if slot.slice != cell.slice_index {
-        return Err("Different slice");
+        return Err("不属于同一切片");
     }
     if cell.motion.iter().all(Option::is_none)
         && !matches!(cell.mode, Prediction::Intra | Prediction::Pcm)
     {
-        return Err("Motion unavailable");
+        return Err("缺少运动测量");
     }
-    let mv = slot.motion(cell).ok_or("Unused at this pixel")?;
-    let target = reference
-        .blocks
-        .as_ref()
-        .ok_or("Reference geometry unavailable")?;
+    let mv = slot.motion(cell).ok_or("该像素未用此槽")?;
+    let target = reference.blocks.as_ref().ok_or("参考帧几何信息不可用")?;
     project_reference_point(
         (x, y),
         mv,
@@ -95,7 +92,7 @@ fn projection(
         target.picture_geometry(),
     )
     .map(|p| (p, mv))
-    .ok_or("Invalid picture geometry")
+    .ok_or("画面几何信息无效")
 }
 
 pub(super) fn render(
@@ -112,26 +109,22 @@ pub(super) fn render(
     let viewport = services.viewport.clone();
     let locked = viewport.read(cx).video.locked;
     let mut source = match locked {
-        Some((x, y)) => format!("Current #{} · ({x}, {y})", frame_id.0),
-        None => format!("Current #{} · Click to lock a pixel", frame_id.0),
+        Some((x, y)) => format!("当前 #{} · ({x}, {y})", frame_id.0),
+        None => format!("当前 #{} · 单击锁定像素", frame_id.0),
     };
     let available = match state {
         Some(DecodeState::Ready(frame)) => Ok(frame),
         Some(DecodeState::CorruptedBestEffort { reason, .. }) => Err(reason.as_str()),
         Some(DecodeState::Undecodable { missing_prereq, .. }) => Err(missing_prereq.as_str()),
-        None => Err("Decoding…"),
+        None => Err("正在解码…"),
     };
     let svc = services.clone();
     let (title, projected, detail, follow) = match pair.comparison {
         VideoComparison::Pinned(pinned) => {
             let point = available.and_then(|frame| {
-                let (x, y) = locked.ok_or("Select a pixel on the left")?;
-                let target = frame
-                    .probe_pixel(x, y)
-                    .ok_or("Outside the pinned picture")?;
-                let sample = current
-                    .probe_pixel(x, y)
-                    .ok_or("Outside the current picture")?;
+                let (x, y) = locked.ok_or("在左图选择像素")?;
+                let target = frame.probe_pixel(x, y).ok_or("超出固定画面")?;
+                let sample = current.probe_pixel(x, y).ok_or("超出当前画面")?;
                 Ok((
                     ReferencePoint {
                         x_quarters: i64::from(x) * 4,
@@ -139,7 +132,7 @@ pub(super) fn render(
                         region: ReferenceRegion::Visible,
                     },
                     format!(
-                        "Y {} · ΔY {:+} (current − pin)",
+                        "Y {} · ΔY {:+} (当前 − 固定)",
                         target.luma_y,
                         i16::from(sample.luma_y) - i16::from(target.luma_y)
                     ),
@@ -152,10 +145,8 @@ pub(super) fn render(
             let button = Button::new("swap-fixed")
                 .xsmall()
                 .outline()
-                .label("Swap pictures")
-                .tooltip(
-                    "Open this pinned picture and pin the current one. Back restores this pair.",
-                )
+                .label("交换画面")
+                .tooltip("打开固定画面并固定原画面。后退可恢复这组对照。")
                 .on_click(move |_, w, cx| {
                     svc.dispatch(
                         analyzer_app::AppCommand::SwapPinnedFrame {
@@ -166,7 +157,7 @@ pub(super) fn render(
                         cx,
                     )
                 });
-            (format!("Pinned #{}", pinned.0), marker, detail, button)
+            (format!("固定 #{}", pinned.0), marker, detail, button)
         }
         VideoComparison::Reference(slot) => {
             let result = available.and_then(|frame| projection(locked, slot, current, frame));
@@ -179,8 +170,8 @@ pub(super) fn render(
                     ));
                     let text = match p.region {
                         ReferenceRegion::Visible => format!("→ {p}"),
-                        ReferenceRegion::Cropped => format!("{p} · Outside crop"),
-                        ReferenceRegion::Extended => format!("{p} · Boundary extension"),
+                        ReferenceRegion::Cropped => format!("{p} · 裁剪区外"),
+                        ReferenceRegion::Extended => format!("{p} · 边界扩展"),
                     };
                     (Some(p), text)
                 }
@@ -191,14 +182,14 @@ pub(super) fn render(
                 point.nearest_sample(frame.width, frame.height)
             });
             let action = if sample.is_some() {
-                "Follow sample"
+                "追到来源像素"
             } else {
-                "Open picture"
+                "查看候选画面"
             };
             let hint = if sample.is_some() {
-                "Inspect the nearest visible sample in the reference. Back restores the probe and slot."
+                "定位到参考帧中最近的可见样本，后退可恢复像素和参考槽。"
             } else {
-                "Open this candidate. There is no verified visible sample to follow."
+                "仅打开候选帧，没有已核实的可见来源样本。"
             };
             let follow = Button::new("follow-reference")
                 .xsmall()
@@ -214,10 +205,7 @@ pub(super) fn render(
                     svc.dispatch(command, Some(w), cx)
                 });
             (
-                format!(
-                    "Reference #{} · L{}[{}]",
-                    pair.target.0, slot.list, slot.index
-                ),
+                format!("参考 #{} · L{}[{}]", pair.target.0, slot.list, slot.index),
                 marker,
                 detail,
                 follow,
@@ -225,7 +213,7 @@ pub(super) fn render(
         }
     };
     let label = format!("{title} · {detail}");
-    let pane = |id: &'static str, label: String, color| {
+    let pane = |id: &'static str, label: String, color: gpui::Hsla| {
         div()
             .flex_1()
             .min_w_0()
@@ -251,9 +239,9 @@ pub(super) fn render(
         .flex_1()
         .min_h_0()
         .rounded_md()
-        .bg(colors::bg_panel())
+        .bg(colors::screen())
         .border_1()
-        .border_color(colors::border())
+        .border_color(gpui::white().opacity(0.18))
         .overflow_hidden();
     if let (Some(frame), Some(img)) = (state.and_then(DecodeState::frame), pair.image.cloned()) {
         let dims = (frame.width, frame.height);
@@ -304,7 +292,7 @@ pub(super) fn render(
             .justify_center()
             .p_3()
             .text_xs()
-            .text_color(colors::text_secondary())
+            .text_color(gpui::white().opacity(0.80))
             .child(detail);
     }
     let warning = matches!(
@@ -312,9 +300,9 @@ pub(super) fn render(
         Some(DecodeState::CorruptedBestEffort { .. } | DecodeState::Undecodable { .. })
     );
     let color = if warning {
-        colors::warning()
+        rgb(0xffbc80).into()
     } else {
-        colors::config()
+        rgb(0x97e7dd).into()
     };
     Some(
         div()
@@ -324,7 +312,7 @@ pub(super) fn render(
             .min_h_0()
             .gap_2()
             .child(
-                pane("pair-source", source, colors::warning())
+                pane("pair-source", source, rgb(0xfcd895).into())
                     .child(super::render_image_frame(services, cx))
                     .child(
                         div()
@@ -332,11 +320,11 @@ pub(super) fn render(
                             .flex_none()
                             .truncate()
                             .text_xs()
-                            .text_color(colors::text_muted())
+                            .text_color(gpui::white().opacity(0.72))
                             .child(if locked.is_some() {
-                                "Click to move the locked sample"
+                                "单击左侧画面可移动取样点"
                             } else {
-                                "Click the picture to lock a sample"
+                                "点击左图锁定取样点"
                             }),
                     ),
             )

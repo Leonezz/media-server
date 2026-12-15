@@ -16,6 +16,12 @@ impl Axis {
     }
 }
 
+/// A captured first event can legitimately arrive at zero. For imported
+/// events without an arrival clock the default zero is unmeasured.
+pub fn event_time(session: &AnalysisSession, timestamp_us: i64) -> Option<String> {
+    (session.has_packet_arrivals || timestamp_us != 0).then(|| format_micros(timestamp_us))
+}
+
 pub fn format_micros(us: i64) -> String {
     if us % 1000 == 0 {
         format!("{} ms", us / 1000)
@@ -119,6 +125,25 @@ impl TimingWindow {
     }
 }
 
+/// The previous media record is determined in source order and never
+/// crosses a track boundary. Shared by issue summaries and the timing view.
+pub fn previous_media(session: &AnalysisSession, id: FrameId) -> Option<TimingPoint> {
+    let frames = session.track_frames(session.frame(id)?.track_id);
+    let index = frames.partition_point(|&fid| fid < id);
+    frames
+        .range(..index)
+        .rev()
+        .find(|&&fid| {
+            session.frame(fid).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+                )
+            })
+        })
+        .and_then(|&fid| TimingPoint::new(session, fid))
+}
+
 pub fn timing_window(tab: &SessionState, count: usize) -> Option<TimingWindow> {
     let session = &tab.session;
     let id = tab.inspected_frame()?;
@@ -173,18 +198,7 @@ pub fn timing_window(tab: &SessionState, count: usize) -> Option<TimingWindow> {
     });
     // Skip configuration records. Use adjacent media on this track even if
     // the record list is filtered or the predecessor is outside the viewport.
-    let previous = frames
-        .range(..index)
-        .rev()
-        .find(|&&fid| {
-            session.frame(fid).is_some_and(|f| {
-                matches!(
-                    f.kind,
-                    FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
-                )
-            })
-        })
-        .and_then(|&fid| TimingPoint::new(session, fid));
+    let previous = previous_media(session, id);
     Some(TimingWindow {
         points,
         order,

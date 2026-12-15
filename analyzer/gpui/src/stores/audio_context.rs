@@ -85,6 +85,8 @@ pub(crate) struct ContextPlot {
     pub image: Arc<RenderImage>,
     pub visible: Range<usize>,
     pub selection: Option<Range<usize>>,
+    /// Exact time and nearest frequency bin in this particular window.
+    pub probe: Option<(usize, Option<usize>)>,
 }
 
 impl ContextPlot {
@@ -96,9 +98,11 @@ impl ContextPlot {
     /// silence at gaps. An interval entirely inside a gap has no audio.
     pub(crate) fn covered_samples(&self) -> usize {
         let range = self.range();
-        self.data
-            .spans
+        let spans = &self.data.spans;
+        let from = spans.partition_point(|span| span.samples.end <= range.start);
+        spans[from..]
             .iter()
+            .take_while(|span| span.samples.start < range.end)
             .map(|span| {
                 span.samples
                     .end
@@ -108,7 +112,26 @@ impl ContextPlot {
             .sum()
     }
 
+    pub(crate) fn gap_selection(&self) -> Option<Range<usize>> {
+        let range = self.selection.as_ref()?;
+        let spans = &self.data.spans;
+        let first = spans.partition_point(|span| span.samples.end <= range.start);
+        spans
+            .get(first)
+            .is_none_or(|span| span.samples.start >= range.end)
+            .then(|| range.clone())
+    }
+
     fn follow(&mut self, frame: FrameId) {
+        if self.gap_selection().is_some() {
+            self.selection = None;
+        }
+        if self
+            .probe
+            .is_some_and(|(sample, _)| self.data.frame_at(sample) != Some(frame))
+        {
+            self.probe = None;
+        }
         if let Some(span) = self.data.span(frame)
             && (span.end <= self.visible.start || span.start >= self.visible.end)
         {
@@ -264,6 +287,7 @@ impl AudioContextStore {
                             data: Arc::new(data),
                             image: render_image(pixels),
                             selection: None,
+                            probe: None,
                         });
                     }
                     Err(message) => store.error = Some(message),
@@ -277,9 +301,21 @@ impl AudioContextStore {
     pub(crate) fn select(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
         self.stop_preview();
         if let Some(plot) = &mut self.plot {
+            plot.probe = None;
             plot.selection = range.filter(|r| {
                 !r.is_empty() && plot.visible.start <= r.start && r.end <= plot.visible.end
             });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn measure(&mut self, sample: usize, bin: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(plot) = &mut self.plot
+            && plot.visible.contains(&sample)
+            && plot.data.frame_at(sample).is_some()
+            && bin.is_none_or(|i| i < plot.data.bins)
+        {
+            plot.probe = Some((sample, bin));
             cx.notify();
         }
     }
@@ -288,6 +324,7 @@ impl AudioContextStore {
         self.stop_preview();
         if let Some(plot) = &mut self.plot {
             let selection = plot.selection.take();
+            plot.probe = None;
             plot.visible = if reset {
                 0..plot.data.samples()
             } else {
@@ -446,14 +483,17 @@ mod tests {
             data: Arc::new(data),
             visible: gap.start - 20..gap.end + 10,
             selection: None,
+            probe: None,
         };
         assert_eq!(plot.range(), &plot.visible);
         assert_eq!(plot.covered_samples(), 30);
         plot.selection = Some(gap.clone());
         assert_eq!(plot.range(), &gap);
         assert_eq!(plot.covered_samples(), 0);
+        assert_eq!(plot.gap_selection(), Some(gap.clone()));
         plot.selection = Some(gap.end - 1..gap.end + 1);
         assert_eq!(plot.covered_samples(), 1);
+        assert_eq!(plot.gap_selection(), None);
         plot.follow(FrameId(0));
         assert!(plot.selection.is_some());
         plot.follow(FrameId(3));

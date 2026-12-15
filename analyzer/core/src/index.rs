@@ -121,7 +121,6 @@ impl SessionIndex {
                     count,
                 })?;
             }
-            index.export.push(format, source, frame);
             if matches!(frame.codec, crate::CodecKind::H264 | crate::CodecKind::Hevc) {
                 for unit in frame
                     .sub_units
@@ -367,6 +366,12 @@ impl AnalysisSession {
 
     pub fn track_frames(&self, track: TrackId) -> &SnapshotVec<FrameId> {
         self.index.track_frames.get(&track).unwrap_or(&NO_FRAMES)
+    }
+
+    /// Indexed, undamaged random-access candidates in source order. Their
+    /// presence does not imply that the picture decoder can render them.
+    pub fn clean_keyframes(&self, track: TrackId) -> &SnapshotVec<FrameId> {
+        self.index.clean_keys.get(&track).unwrap_or(&NO_FRAMES)
     }
 
     /// Last media frame starting at or before this presentation instant.

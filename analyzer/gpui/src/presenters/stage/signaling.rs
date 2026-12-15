@@ -1,14 +1,14 @@
-use analyzer_app::{AnalysisView, AppCommand, InspectorTab, StageDataKind};
+use analyzer_app::{AnalysisView, AppCommand, InspectorTab, MetadataKind, StageDataKind};
 use analyzer_core::{ByteBacking, InspectTarget};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder,
 };
-use gpui_kit::component::{Sizable as _, button::Button, theme::ActiveTheme as _};
+use gpui_kit::component::theme::ActiveTheme as _;
 
 use crate::{
-    components::StatusBadge,
     components::slots::{StageShell, StageSlotContribution},
+    components::{StatusBadge, action},
     design::colors,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
@@ -42,11 +42,18 @@ impl StagePresenter for MessageStagePresenter {
         // Connection records and protocol messages share the same field viewer.
         let (direction, protocol, headline, sections, preview, transport) = match ctx.stage {
             StageDataKind::Metadata {
-                label,
+                kind,
                 protocol,
                 headline,
                 sections,
-            } => (*label, protocol, headline, sections, None, None),
+            } => {
+                let label = match kind {
+                    MetadataKind::Packet => "包",
+                    MetadataKind::Container => "容器元数据",
+                    MetadataKind::Codec => "编码元数据",
+                };
+                (label, protocol, headline, sections, None, None)
+            }
             StageDataKind::Transport {
                 id,
                 direction,
@@ -100,7 +107,7 @@ impl StagePresenter for MessageStagePresenter {
                         .tree
                         .nodes
                         .first()
-                        .map(|node| ("Inspect HTTP", node.id));
+                        .map(|node| ("检查 HTTP 字段", node.id));
                 }
                 if view.target != InspectTarget::FlvTag {
                     return None;
@@ -110,7 +117,7 @@ impl StagePresenter for MessageStagePresenter {
                     .iter()
                     .skip_while(|node| node.name() != "script_data")
                     .find(|node| node.name() == "marker")
-                    .map(|node| ("Inspect AMF0", node.id))
+                    .map(|node| ("展开 AMF0", node.id))
             });
 
         let mut body = div()
@@ -127,45 +134,46 @@ impl StagePresenter for MessageStagePresenter {
             body = body.child(diag);
         }
 
-        body = body
-            .when_some(inspect_action, |el, (label, id)| {
+        if let Some((label, id)) = inspect_action {
+            let svc = ctx.services.clone();
+            let inspect = action("inspect-message")
+                .outline()
+                .label(label)
+                .tooltip("在码流中展开字段和对应字节")
+                .on_click(move |_, w, cx| {
+                    svc.dispatch(
+                        AppCommand::SetAnalysisView(AnalysisView::Bitstream),
+                        Some(w),
+                        cx,
+                    );
+                    svc.dispatch(
+                        AppCommand::SetInspectorTab(InspectorTab::SyntaxHex),
+                        Some(w),
+                        cx,
+                    );
+                    svc.dispatch(AppCommand::SelectSyntaxNode(id), Some(w), cx);
+                });
+            let mut actions = div().flex().gap_2().flex_wrap().child(inspect);
+            if let Some((id, count)) = packet_links {
                 let svc = ctx.services.clone();
-                el.child(
-                    div().flex().child(
-                        Button::new("inspect-message")
-                            .small()
-                            .outline()
-                            .label(label)
-                            .tooltip("Open fields and their bytes in Syntax & Hex")
-                            .on_click(move |_, window, cx| {
-                                svc.dispatch(AppCommand::SetAnalysisView(AnalysisView::Bitstream), Some(window), cx);
-                                svc.dispatch(
-                                    AppCommand::SetInspectorTab(InspectorTab::SyntaxHex),
-                                    Some(window),
-                                    cx,
-                                );
-                                svc.dispatch(AppCommand::SelectSyntaxNode(id), Some(window), cx);
-                            }),
-                    )
-                    .gap_2()
-                    .flex_wrap()
-                    .when_some(packet_links, |row, (id, count)| {
-                        let svc = ctx.services.clone();
-                        row.child(
-                            Button::new("show-transport-packets")
-                                .label(if count == 1 { "View 1 FLV packet in tree".to_owned() } else { format!("View {count} FLV packets in tree") })
-                                .small()
-                                .outline()
-                                .tooltip("Expand the data in Syntax & Hex and the Transport list. The count includes partial packets.")
-                                .on_click(move |_, window, cx| {
-                                    svc.dispatch(AppCommand::SetAnalysisView(AnalysisView::Bitstream), Some(window), cx);
-                                svc.dispatch(AppCommand::RevealTransportPackets(id), Some(window), cx);
-                                }),
-                        )
-                    }),
-                )
-            })
-            .children(sections.iter().map(|sec| render_summary_section(sec, cx)))
+                let expand = action("show-transport-packets")
+                    .outline()
+                    .label(format!("展开关联的 {count} 个 FLV 包"))
+                    .tooltip("在码流树内展开分块数据，计数包含跨块包的片段。")
+                    .on_click(move |_, w, cx| {
+                        svc.dispatch(
+                            AppCommand::SetAnalysisView(AnalysisView::Bitstream),
+                            Some(w),
+                            cx,
+                        );
+                        svc.dispatch(AppCommand::RevealTransportPackets(id), Some(w), cx);
+                    });
+                actions = actions.child(expand);
+            }
+            body = body.child(actions);
+        }
+        body = body
+            .children(sections.iter().map(render_summary_section))
             .when_some(preview.cloned(), |el, (label, text)| {
                 el.child(
                     div()

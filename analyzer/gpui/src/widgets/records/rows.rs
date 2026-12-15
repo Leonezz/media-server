@@ -1,5 +1,24 @@
 use super::*;
 
+/// An expanded record is cached by identity. Resolve its selection and
+/// semantic color when it becomes visible, including after a theme change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RecordLink {
+    Unit(SubUnitId),
+    Packet(PacketId),
+    Frame(FrameId),
+}
+
+impl RecordLink {
+    pub(super) fn anchor(self) -> EntityAnchor {
+        match self {
+            Self::Unit(id) => EntityAnchor::SubUnit(id),
+            Self::Packet(id) => EntityAnchor::Packet(id),
+            Self::Frame(id) => EntityAnchor::Frame(id),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum ListDisplayRow {
     ContainerHeader,
@@ -7,21 +26,8 @@ pub(super) enum ListDisplayRow {
         frame_id: FrameId,
         matched: bool,
     },
-    SubUnitChild {
-        sub_unit_id: SubUnitId,
-        label: String,
-        byte_len: usize,
-        accent: gpui::Hsla,
-        is_last: bool,
-    },
-    PacketChild {
-        packet_id: PacketId,
-        label: String,
-        byte_len: usize,
-        is_last: bool,
-    },
-    FrameChild {
-        frame_id: FrameId,
+    Linked {
+        target: RecordLink,
         label: String,
         byte_len: usize,
         is_last: bool,
@@ -139,15 +145,14 @@ pub(super) struct ListRows {
     pub(super) primary_count: usize,
     pub(super) children_at: usize,
     pub(super) children: Vec<ListDisplayRow>,
+    // Linked children are sparse and can be numerous for fragmented frames.
+    // Build the lookup once per expansion, never in the virtual list callback.
+    links: std::collections::HashMap<EntityAnchor, usize>,
     pub(super) transport_packets: std::ops::Range<usize>,
 }
 
 impl ListRows {
-    pub(super) fn cached(
-        cache: &mut Option<Rc<Self>>,
-        tab: &SessionState,
-        style: &crate::presenters::style::VisualStyleResolver,
-    ) -> Rc<Self> {
+    pub(super) fn cached(cache: &mut Option<Rc<Self>>, tab: &SessionState) -> Rc<Self> {
         let key = RowsKey::new(tab);
         if let Some(existing) = cache
             && existing.key == key
@@ -161,6 +166,7 @@ impl ListRows {
                 primary_count: 0,
                 children_at: 0,
                 children: Vec::new(),
+                links: Default::default(),
                 transport_packets: 0..0,
             })
         });
@@ -191,9 +197,21 @@ impl ListRows {
         if !reuse_children || after_parent != Some(rows.children_at) {
             rows.children_at = after_parent.unwrap_or(rows.primary_count);
             rows.children = match (key.expanded, after_parent) {
-                (Some(anchor), Some(_)) => build_children(tab, anchor, style),
+                (Some(anchor), Some(_)) => build_children(tab, anchor),
                 _ => Vec::new(),
             };
+            rows.links = rows
+                .children
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    if let ListDisplayRow::Linked { target, .. } = row {
+                        Some((target.anchor(), i))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
         }
         entry.clone()
     }
@@ -220,14 +238,14 @@ impl ListRows {
             let packet = tab.session.packets.get(i)?;
             let overlap = record.packet_overlap(packet)?;
             let partial = if overlap.len() < packet.byte_range.len() {
-                " · partial"
+                " · 跨分块"
             } else {
                 ""
             };
-            return Some(ListDisplayRow::PacketChild {
-                packet_id: packet.id,
+            return Some(ListDisplayRow::Linked {
+                target: RecordLink::Packet(packet.id),
                 label: format!(
-                    "#{} · {}{partial} · @{}",
+                    "#{} · {}{partial} · 块内 +{} B",
                     packet.index, packet.protocol, overlap.start
                 ),
                 byte_len: overlap.len(),
@@ -262,6 +280,7 @@ impl ListRows {
 
     pub(super) fn position(&self, tab: &SessionState, anchor: EntityAnchor) -> Option<usize> {
         match anchor {
+            EntityAnchor::ContainerHeader => tab.session.container_header_range.as_ref().map(|_| 0),
             EntityAnchor::Frame(id) => tab
                 .filter
                 .visible_frame_ids
@@ -293,12 +312,140 @@ impl ListRows {
             }
             _ => return None,
         };
+        self.primary_row(tab, anchor)
+    }
+
+    fn primary_row(&self, tab: &SessionState, anchor: EntityAnchor) -> Option<usize> {
         let row = self.position(tab, anchor)?;
         Some(if row >= self.children_at {
             row + self.child_count()
         } else {
             row
         })
+    }
+
+    /// Resolve the cursor in the same order painted by the virtual list. A
+    /// mounted packet can be selected while the HTTP record stays the root.
+    pub(super) fn cursor(&self, tab: &SessionState) -> Option<usize> {
+        let anchor = tab.selection.anchor;
+        if !self.links.is_empty()
+            && let Some(&child) = self
+                .links
+                .get(&anchor)
+                .or_else(|| {
+                    self.links
+                        .get(&EntityAnchor::SubUnit(tab.selection.selected_sub_unit?))
+                })
+                .or_else(|| {
+                    self.links
+                        .get(&EntityAnchor::Packet(tab.inspected_packet()?))
+                })
+        {
+            return Some(self.children_at + child);
+        }
+        let primary = match tab.list_tab {
+            ListViewTab::MediaFrames => EntityAnchor::Frame(tab.inspected_frame()?),
+            ListViewTab::Packets if anchor == EntityAnchor::ContainerHeader => anchor,
+            ListViewTab::Packets => EntityAnchor::Packet(tab.inspected_packet().or_else(|| {
+                tab.session
+                    .frame(tab.inspected_frame()?)?
+                    .packet_ids
+                    .first()
+                    .copied()
+            })?),
+            ListViewTab::Transport => {
+                if let Some(packet) = tab.inspected_packet()
+                    && self.transport_packets.contains(&(packet.0 as usize))
+                    && (matches!(anchor, EntityAnchor::Packet(_))
+                        || Some(anchor) == self.key.expanded)
+                {
+                    return Some(
+                        self.children_at + (packet.0 as usize - self.transport_packets.start),
+                    );
+                }
+                let EntityAnchor::Transport(_) = anchor else {
+                    return None;
+                };
+                anchor
+            }
+            ListViewTab::Signaling => EntityAnchor::Signaling(tab.selection.selected_signaling?),
+        };
+        self.primary_row(tab, primary)
+    }
+
+    /// Up and down follow displayed rows, including the header and linked
+    /// records. Transcript lines have no action and are skipped in either direction.
+    pub(super) fn step(&self, tab: &SessionState, forward: bool) -> Option<AppCommand> {
+        let mut row = self.cursor(tab);
+        loop {
+            let next = match (row, forward) {
+                (None, true) => 0,
+                (None, false) => self.len().checked_sub(1)?,
+                (Some(i), true) => i + 1,
+                (Some(i), false) => i.checked_sub(1)?,
+            };
+            row = Some(next);
+            let anchor = match self.item(tab, next)? {
+                ListDisplayRow::ContainerHeader => EntityAnchor::ContainerHeader,
+                ListDisplayRow::Frame { frame_id, .. } => EntityAnchor::Frame(frame_id),
+                ListDisplayRow::Packet { packet_id } => EntityAnchor::Packet(packet_id),
+                ListDisplayRow::Transport { transport_id } => EntityAnchor::Transport(transport_id),
+                ListDisplayRow::Signaling { signaling_id } => EntityAnchor::Signaling(signaling_id),
+                ListDisplayRow::Linked { target, .. } => target.anchor(),
+                ListDisplayRow::DetailChild { .. } => continue,
+            };
+            return Some(AppCommand::SelectAnchor(anchor));
+        }
+    }
+
+    pub(super) fn branch(&self, tab: &SessionState, expand: bool) -> Option<AppCommand> {
+        let row = self.cursor(tab)?;
+        let (anchor, toggle) = match self.item(tab, row)? {
+            ListDisplayRow::Linked { .. } if !expand => {
+                return Some(AppCommand::SelectAnchor(self.key.expanded?));
+            }
+            ListDisplayRow::Frame { frame_id, .. }
+                if FrameChildren::new(&tab.session, tab.session.frame(frame_id)?).len() > 0 =>
+            {
+                (
+                    EntityAnchor::Frame(frame_id),
+                    AppCommand::ToggleExpandedFrame(frame_id),
+                )
+            }
+            ListDisplayRow::Packet { packet_id }
+                if tab
+                    .session
+                    .packet(packet_id)?
+                    .all_frame_ids()
+                    .next()
+                    .is_some() =>
+            {
+                (
+                    EntityAnchor::Packet(packet_id),
+                    AppCommand::ToggleExpandedPacket(packet_id),
+                )
+            }
+            ListDisplayRow::Signaling { signaling_id } => (
+                EntityAnchor::Signaling(signaling_id),
+                AppCommand::ToggleExpandedSignaling(signaling_id),
+            ),
+            ListDisplayRow::Transport { transport_id }
+                if !tab.session.transport_packet_range(transport_id).is_empty() =>
+            {
+                (
+                    EntityAnchor::Transport(transport_id),
+                    AppCommand::ToggleExpandedTransport(transport_id),
+                )
+            }
+            _ => return None,
+        };
+        match (expand, self.key.expanded == Some(anchor)) {
+            (true, true) if !self.links.is_empty() || !self.transport_packets.is_empty() => {
+                self.step(tab, true)
+            }
+            (true, false) | (false, true) => Some(toggle),
+            _ => None,
+        }
     }
 }
 
@@ -371,11 +518,7 @@ pub(super) fn signaling_lines(raw: Option<&str>) -> impl Iterator<Item = &str> {
         .filter(|line| !line.is_empty())
 }
 
-pub(super) fn build_children(
-    tab: &SessionState,
-    anchor: EntityAnchor,
-    style: &crate::presenters::style::VisualStyleResolver,
-) -> Vec<ListDisplayRow> {
+pub(super) fn build_children(tab: &SessionState, anchor: EntityAnchor) -> Vec<ListDisplayRow> {
     let mut rows = Vec::new();
     match anchor {
         EntityAnchor::Frame(frame_id) => {
@@ -385,19 +528,17 @@ pub(super) fn build_children(
             let children = FrameChildren::new(&tab.session, frame);
             let mut units = children.units().peekable();
             while let Some(su) = units.next() {
-                let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
-                rows.push(ListDisplayRow::SubUnitChild {
-                    sub_unit_id: su.id,
+                rows.push(ListDisplayRow::Linked {
+                    target: RecordLink::Unit(su.id),
                     label: su.label.clone(),
                     byte_len: su.byte_range.len(),
-                    accent: tok.accent,
                     is_last: children.packets.is_empty() && units.peek().is_none(),
                 });
             }
             for (idx, &id) in children.packets.iter().enumerate() {
                 if let Some(pkt) = tab.session.packet(id) {
-                    rows.push(ListDisplayRow::PacketChild {
-                        packet_id: pkt.id,
+                    rows.push(ListDisplayRow::Linked {
+                        target: RecordLink::Packet(pkt.id),
                         label: format!("{} #{}", pkt.protocol, pkt.index),
                         byte_len: pkt.byte_range.len(),
                         is_last: idx + 1 == children.packets.len(),
@@ -422,8 +563,8 @@ pub(super) fn build_children(
             let mut emitted = 0usize;
             for frame in frames {
                 emitted += 1;
-                rows.push(ListDisplayRow::FrameChild {
-                    frame_id: frame.id,
+                rows.push(ListDisplayRow::Linked {
+                    target: RecordLink::Frame(frame.id),
                     label: format!(
                         "#{} {} {}",
                         frame.index,
@@ -436,12 +577,10 @@ pub(super) fn build_children(
             }
             for su in sub_units {
                 emitted += 1;
-                let tok = style.resolve(&StyleTarget::SubUnit(&su.kind));
-                rows.push(ListDisplayRow::SubUnitChild {
-                    sub_unit_id: su.id,
+                rows.push(ListDisplayRow::Linked {
+                    target: RecordLink::Unit(su.id),
                     label: su.label.clone(),
                     byte_len: su.byte_range.len(),
-                    accent: tok.accent,
                     is_last: emitted == total_children,
                 });
             }
@@ -481,8 +620,8 @@ pub(super) fn build_children(
             if let Some(fid) = sig.frame_id
                 && let Some(frame) = tab.session.frame(fid)
             {
-                rows.push(ListDisplayRow::FrameChild {
-                    frame_id: fid,
+                rows.push(ListDisplayRow::Linked {
+                    target: RecordLink::Frame(fid),
                     label: format!("#{} {}", frame.index, frame.summary),
                     byte_len: tab.session.frame_byte_len(frame.id),
                     is_last: true,

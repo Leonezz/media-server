@@ -2,7 +2,9 @@
 //! scroll the whole media or HTTP stream without changing any syntax spans.
 use std::{ops::Range, sync::Arc};
 
-use analyzer_core::{ByteBacking, ByteSource, EntityAnchor, HttpDirection, InspectView};
+use analyzer_core::{
+    ByteBacking, ByteSource, EntityAnchor, HttpDirection, InspectView, TransportId,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{AppEffect, SessionState, TransportView};
@@ -105,20 +107,20 @@ impl ByteProjection {
     /// A gap in a field never absorbs framing. Preserve even a one-byte split.
     pub fn describe_field(&self, field: Range<usize>) -> String {
         if field.is_empty() {
-            return "No stored bytes".into();
+            return "没有存储字节".into();
         }
         let ranges = self.display_ranges(field.clone());
         if ranges.is_empty() {
-            return format!("No mapping to {}", self.domain.label());
+            return format!("无 {} 映射", self.domain.label());
         }
         let mapped: usize = ranges.iter().map(Range::len).sum();
         let mut label = if mapped < field.len() {
-            format!("{mapped}/{} B mapped", field.len())
+            format!("已映射 {mapped}/{} B", field.len())
         } else {
             format!("{mapped} B")
         };
         if ranges.len() > 1 {
-            label += &format!(" · {} spans", ranges.len());
+            label += &format!(" · {} 段", ranges.len());
         }
         for part in ranges.iter().take(3) {
             label += &if part.len() == 1 {
@@ -147,6 +149,32 @@ impl SessionState {
                 segments: Arc::from([]),
             },
         }
+    }
+
+    /// A split tag stays mounted under the HTTP record where it was
+    /// expanded. The actual byte may come from a different record. Resolve
+    /// only this position, even if the displayed domain is currently FLV.
+    pub fn mounted_byte_record(&self) -> Option<TransportId> {
+        if self.packet_branch.is_none() || self.transport_view != TransportView::Full {
+            return None;
+        }
+        let view = self.inspect_view.as_ref()?;
+        let ByteBacking::StreamSlice { layer_range, .. } = &view.backing else {
+            return None;
+        };
+        let local = self.selection.selected_byte_offset.or_else(|| {
+            let node = view.tree.get(self.selection.selected_node_id?)?;
+            node.parent?;
+            (node.span.effective_bits > 0).then(|| node.span.byte_range().start)
+        })?;
+        let byte = layer_range.start.checked_add(local)?;
+        if byte >= layer_range.end {
+            return None;
+        }
+        self.session
+            .http_media_spans(byte..byte + 1)
+            .first()
+            .map(|s| s.record)
     }
 
     pub fn byte_projection(&self, view: &InspectView) -> ByteProjection {

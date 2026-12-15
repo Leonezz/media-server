@@ -10,30 +10,42 @@ use analyzer_core::{
 
 use crate::SessionState;
 
-/// A keyframe flag alone cannot distinguish the various inter pictures.
+/// The keyframe flag alone cannot distinguish different inter pictures.
+/// Derive the compact timeline group from the same evidence as the full badge.
 pub fn frame_badge(session: &AnalysisSession, frame: &MediaFrame) -> &'static str {
+    picture_label(session, frame).0
+}
+
+pub(super) fn picture_label(
+    session: &AnalysisSession,
+    frame: &MediaFrame,
+) -> (&'static str, Option<super::VideoGroup>) {
+    use super::VideoGroup::*;
     if frame.kind != FrameKind::VideoDelta {
-        return frame.kind.short_badge();
+        return (
+            frame.kind.short_badge(),
+            (frame.kind == FrameKind::VideoKey).then_some(IntraOrKey),
+        );
     }
     let Some(picture) = session.picture_references(frame.id) else {
-        return "Δ";
+        return ("Δ", Some(Other));
     };
     let Some(first) = picture.slices.first() else {
-        return "Δ";
+        return ("Δ", Some(Other));
     };
     if picture
         .slices
         .iter()
         .any(|s| s.slice_type != first.slice_type)
     {
-        return "Mix";
+        return ("Mix", Some(Other));
     }
     match first.slice_type {
-        SliceKind::I => "I",
-        SliceKind::P => "P",
-        SliceKind::B => "B",
-        SliceKind::SP => "SP",
-        SliceKind::SI => "SI",
+        SliceKind::I => ("I", Some(IntraOrKey)),
+        SliceKind::P => ("P", Some(Predicted)),
+        SliceKind::B => ("B", Some(Bidirectional)),
+        SliceKind::SP => ("SP", Some(Predicted)),
+        SliceKind::SI => ("SI", Some(IntraOrKey)),
     }
 }
 

@@ -71,7 +71,8 @@ impl LiveSnapshotBase {
     }
 }
 
-/// Pausing capture and pinning a position while capture continues are independent.
+/// Freezing snapshot publication and pinning a position are independent.
+/// Neither action suspends the receiver.
 #[derive(Default)]
 pub struct LiveState {
     pub is_live: bool,
@@ -828,12 +829,18 @@ mod tests {
             tab.stage_data,
             project_stage_data(&tab.session, tab.selection.anchor)
         );
-        let StageDataKind::Audio { av_offset_ms, .. } = &tab.stage_data else {
+        let StageDataKind::Audio {
+            av_offset_ms,
+            nearest_video,
+            ..
+        } = &tab.stage_data
+        else {
             panic!()
         };
         assert_eq!(tab.decode_gen, generation);
         assert_eq!(tab.decoded_audio_frame, Some(FrameId(0)));
         assert!(tab.pending_decode_frame.is_none());
+        assert_eq!(*nearest_video, Some(FrameId(2)));
         assert_eq!(
             *av_offset_ms,
             Some(tab.session.frames[0].pts_ms - tab.session.frames[2].pts_ms)

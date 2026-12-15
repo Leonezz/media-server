@@ -24,7 +24,7 @@ impl EngineStore {
         if !export_dialog::available(tab) {
             self.finish_export(
                 task_id,
-                "No exportable media in this session".into(),
+                "此来源没有可导出的媒体，可导出分析报告".into(),
                 true,
                 None,
                 cx,
@@ -32,7 +32,7 @@ impl EngineStore {
             return;
         }
         let Some(window) = window else {
-            self.finish_export(task_id, "No window for export".into(), true, None, cx);
+            self.finish_export(task_id, "没有可用的导出窗口".into(), true, None, cx);
             return;
         };
         // Preview and save the same snapshot even if a live capture appends frames
@@ -44,7 +44,7 @@ impl EngineStore {
                 if let Some(range) = result {
                     store.prompt_export(task_id, sid, session, Export::Slice(range), cx);
                 } else {
-                    store.finish_export(task_id, "Export cancelled".into(), false, None, cx);
+                    store.finish_export(task_id, "已取消导出".into(), false, None, cx);
                 }
             });
         });
@@ -91,13 +91,7 @@ impl EngineStore {
                     InputFormat::Ivf => "ivf",
                     InputFormat::AacAdts => "aac",
                     _ => {
-                        self.finish_export(
-                            task_id,
-                            "Unsupported media format".into(),
-                            true,
-                            None,
-                            cx,
-                        );
+                        self.finish_export(task_id, "不支持此媒体格式".into(), true, None, cx);
                         return;
                     }
                 };
@@ -151,14 +145,14 @@ impl EngineStore {
                                 .export
                                 .write(&request.session, &path, &open_recordings)
                             {
-                                Ok(()) => (format!("Saved {}", path.display()), None),
-                                Err(err) => (format!("Export failed · {err}"), Some(request)),
+                                Ok(()) => (format!("已保存至 {}", path.display()), None),
+                                Err(err) => (format!("导出失败 · {err}"), Some(request)),
                             }
                         })
                         .await
                 }
-                Ok(Ok(None)) | Err(_) => ("Export cancelled".to_owned(), None),
-                Ok(Err(err)) => (format!("Save dialog failed · {err}"), Some(request)),
+                Ok(Ok(None)) | Err(_) => ("已取消导出".to_owned(), None),
+                Ok(Err(err)) => (format!("无法打开保存对话框 · {err}"), Some(request)),
             };
             let _ = this.update(cx, |store, cx| {
                 store.finish_export(task_id, message, retry.is_some(), retry, cx)

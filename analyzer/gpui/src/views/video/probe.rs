@@ -88,19 +88,15 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                             .min_w_0()
                             .truncate()
                             .text_color(colors::text_muted())
-                            .child(
-                                "Hover to sample · Click to lock · Scroll to zoom · Drag to pan",
-                            ),
+                            .child("悬停取样 · 单击锁定 · 滚动缩放 · 拖动画面"),
                     )
                 })
                 .when_some(trace_point, |el, point| {
                     el.child(
                         Button::new("trace-prediction")
                             .flex_none()
-                            .label("Trace pixel")
-                            .tooltip(
-                                "Inspect prediction, reconstruction, loop filters and sample dependencies",
-                            )
+                            .label("追踪像素")
+                            .tooltip("查看预测、重建、环路滤波与样本依赖")
                             .xsmall()
                             .outline()
                             .disabled(store.prediction_busy())
@@ -113,8 +109,8 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                     el.child(
                         Button::new("probe-center")
                             .flex_none()
-                            .label("Center")
-                            .tooltip("Bring the locked pixel into view")
+                            .label("居中")
+                            .tooltip("将已锁定的像素移到画面中央")
                             .xsmall()
                             .ghost()
                             .on_click(move |_ev, _w, cx| {
@@ -126,8 +122,8 @@ pub(super) fn render_probe_and_histogram(services: &AppServices, cx: &App) -> im
                     el.child(
                         Button::new("probe-unlock")
                             .flex_none()
-                            .label("Unlock")
-                            .tooltip("Resume sampling under the pointer")
+                            .label("解锁")
+                            .tooltip("恢复跟随指针取样")
                             .xsmall()
                             .warning()
                             .on_click(move |_ev, _w, cx| {

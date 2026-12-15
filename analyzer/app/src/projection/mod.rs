@@ -13,7 +13,8 @@ pub use interleave::{InterleaveWindow, InterleavedRecord, TimingField, Transport
 pub use layers::{SyntaxLayer, SyntaxLayers, SyntaxScope, TimingMode};
 mod overview;
 pub use overview::{
-    EvidenceAction, OverviewClock, OverviewList, OverviewProjection, OverviewTrack,
+    EvidenceAction, OverviewClock, OverviewImages, OverviewList, OverviewProjection,
+    OverviewSource, OverviewTrack,
 };
 mod prediction;
 mod presentation;
@@ -21,7 +22,7 @@ pub use presentation::{
     PresentationIndex, PresentationLanes, PresentationPoint, PresentationTrack, frame_badge,
 };
 mod record_map;
-pub use record_map::{RecordLane, RecordMap, RecordPart};
+pub use record_map::{RecordLane, RecordMap, RecordPart, RecordPartKind};
 mod reconstruction;
 mod reference_usage;
 mod stage;
@@ -33,7 +34,8 @@ pub use prediction::{
     DecisionGroup, DecisionLink, DecisionRow, PredictionReport, project_prediction,
 };
 pub use reconstruction::{
-    BlockMatrix, MatrixStage, ReconstructionReport, ReconstructionSelection, project_reconstruction,
+    BlockMatrix, MatrixField, MatrixStage, ReconstructionReport, ReconstructionSelection,
+    project_reconstruction,
 };
 pub use reference_usage::{
     ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot, ReferenceUsage,
@@ -41,7 +43,9 @@ pub use reference_usage::{
 };
 pub use stage::*;
 pub use timeline::*;
-pub use timing::{TimingPoint, TimingWindow, format_micros, timing_window};
+pub use timing::{
+    TimingPoint, TimingWindow, event_time, format_micros, previous_media, timing_window,
+};
 
 /// Logical navigation target emitted by contextual semantic actions on syntax or metadata nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +168,7 @@ mod tests {
         assert!(matches!(
             project_stage_data(&session, EntityAnchor::Frame(FrameId(3))),
             StageDataKind::Metadata {
-                label: "Codec Meta",
+                kind: MetadataKind::Codec,
                 ..
             }
         ));
@@ -293,7 +297,7 @@ mod tests {
         assert!(matches!(
             project_stage_data(&session, EntityAnchor::Frame(script.id)),
             StageDataKind::Metadata {
-                label: "Container Meta",
+                kind: MetadataKind::Container,
                 ..
             }
         ));

@@ -279,6 +279,7 @@ pub(crate) enum BlockOverlay {
     #[default]
     Off,
     Grid,
+    Motion,
     Qp,
     References,
     Prediction,

@@ -7,6 +7,7 @@ use gpui::{App, Hsla, Pixels, px, rgb, rgba};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 
 pub mod colors;
+pub mod layout;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Density {
@@ -42,7 +43,7 @@ pub enum Accent {
     Plum,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Appearance {
     pub light: bool,
     pub accent: Accent,
@@ -50,6 +51,19 @@ pub struct Appearance {
     pub text_size: TextSize,
     pub high_contrast: bool,
     pub reduce_motion: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            light: true,
+            accent: Accent::default(),
+            density: Density::default(),
+            text_size: TextSize::default(),
+            high_contrast: false,
+            reduce_motion: false,
+        }
+    }
 }
 
 thread_local! {
@@ -76,6 +90,13 @@ pub struct Metrics {
     pub small: Pixels,
     pub gap: Pixels,
     pub padding: Pixels,
+    pub heading: Pixels,
+    pub title: Pixels,
+    pub control: Pixels,
+    pub icon: Pixels,
+    pub masthead: Pixels,
+    pub navigation: Pixels,
+    pub status: Pixels,
 }
 
 pub fn metrics() -> Metrics {
@@ -96,6 +117,13 @@ impl Density {
             small: px(small),
             gap: px(gap),
             padding: px(padding),
+            heading: px(font + 2.),
+            title: px(font + 7.),
+            control: px(row + 2.),
+            icon: px(font + 3.),
+            masthead: px(toolbar + 12.),
+            navigation: px(toolbar + 4.),
+            status: px(toolbar - 2.),
         }
     }
 }
@@ -110,6 +138,13 @@ impl Appearance {
         m.toolbar = (m.toolbar * scale).ceil();
         m.font *= scale;
         m.small *= scale;
+        m.heading *= scale;
+        m.title *= scale;
+        m.icon = (m.icon * scale).ceil();
+        m.control = (m.control * scale).ceil();
+        m.masthead = (m.masthead * scale).ceil();
+        m.navigation = (m.navigation * scale).ceil();
+        m.status = (m.status * scale).ceil();
         m
     }
 
@@ -143,6 +178,16 @@ impl Appearance {
             t.primary_hover = t.primary.blend(colors::text_primary().opacity(0.10));
             t.primary_active = t.primary.blend(colors::text_primary().opacity(0.18));
             t.primary_foreground = colors::on_accent();
+            // The kit resolves control states from button-specific tokens.
+            t.button_primary = t.primary;
+            t.button_primary_hover = t.primary_hover;
+            t.button_primary_active = t.primary_active;
+            t.button_primary_foreground = t.primary_foreground;
+            t.button = colors::bg_panel();
+            t.button_foreground = colors::text_primary();
+            t.button_hover = colors::bg_surface();
+            t.button_active = colors::bg_elevated();
+            t.input = t.border;
             t.secondary = colors::bg_surface();
             t.secondary_hover = colors::bg_elevated();
             t.secondary_active = colors::selected();

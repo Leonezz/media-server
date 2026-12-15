@@ -290,7 +290,7 @@ impl SessionState {
 
     /// Resolve the same field in standalone FLV coordinates. A byte offset
     /// alone is ambiguous for adjacent bit fields such as Filter and TagType.
-    fn mounted_packet_field(&self) -> Option<(PacketId, FieldPosition)> {
+    pub(super) fn mounted_packet_field(&self) -> Option<(PacketId, FieldPosition)> {
         let tree = &self.inspect_view.as_ref()?.tree;
         let id = self.selection.selected_node_id?;
         let (packet, root) = self.mounted_tag(id)?;
@@ -890,7 +890,7 @@ mod tests {
         assert!(matches!(
             &tab.stage_data,
             StageDataKind::Transport {
-                preview: Some(("HTTP · raw text", text)),
+                preview: Some(("HTTP 原文", text)),
                 ..
             } if text == head
         ));
@@ -945,7 +945,7 @@ mod tests {
             tab.stage_data,
             StageDataKind::Signaling {
                 direction: SignalingDirection::ServerToClient,
-                preview: Some(("Redacted transcript · local offsets only", _)),
+                preview: Some(("脱敏文本 · 仅有局部偏移", _)),
                 ..
             }
         ));
@@ -965,7 +965,7 @@ mod tests {
         assert!(matches!(
             tab.stage_data,
             StageDataKind::Metadata {
-                label: "Container Meta",
+                kind: crate::MetadataKind::Container,
                 ..
             }
         ));

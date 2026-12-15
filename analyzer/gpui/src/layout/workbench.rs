@@ -10,7 +10,7 @@ use super::{
     top_bar::{TopBar, TopBarEvent},
 };
 
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 
 use analyzer_app::AnalysisView;
 use analyzer_app::{AppCommand, InspectorTab};
@@ -29,11 +29,10 @@ use crate::{
         ClearRange, ClearRecordFilter, ClearSelection, CloseSource, DismissTransient, ExportReport,
         ExportSlice, FocusFilter, GoTo, GoToByte, HistoryBack, HistoryForward, NextFrame,
         NextInspectorRow, NextKeyframe, NextPosition, NextProblem, NextRegion, OpenCommandPalette,
-        OpenFile, PrevFrame, PrevInspectorRow, PrevKeyframe, PrevProblem, PrevRegion, Quit,
-        ResetZoom, SelectChannelRgb, SelectChannelU, SelectChannelV, SelectChannelY, ShowAudio,
-        ShowBitstream, ShowOverview, ShowTiming, ShowVideo, ToggleFilterMode, ToggleFocus,
-        ToggleGuide, ToggleHistogram, ToggleLiveBar, TogglePosition, ToggleSingleKeys, ZoomIn,
-        ZoomOut,
+        OpenFile, PrevFrame, PrevInspectorRow, PrevKeyframe, PrevProblem, PrevRegion, ResetZoom,
+        SelectChannelRgb, SelectChannelU, SelectChannelV, SelectChannelY, ShowAudio, ShowBitstream,
+        ShowOverview, ShowTiming, ShowVideo, ToggleFilterMode, ToggleFocus, ToggleGuide,
+        ToggleHistogram, ToggleLiveBar, TogglePosition, ToggleSingleKeys, ZoomIn, ZoomOut,
     },
     design::colors,
     stores::{AppServices, EngineStore},
@@ -67,6 +66,7 @@ impl AnalyzerWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let previews = cx.observe(&services.previews, |_, _, cx| cx.notify());
         let top_bar = cx.new(|cx| TopBar::new(services.clone(), cx));
         let filter_bar = cx.new(|cx| FilterBar::new(services.clone(), window, cx));
         let timeline = cx.new(|cx| Timeline::new(services.clone(), cx));
@@ -99,6 +99,9 @@ impl AnalyzerWorkbench {
             // Replacing the contents of the same view can also unmount the
             // focused control (e.g. a channel button when recalling a gap).
             let replaced = next != current;
+            // Timing hosts cross-source previews in the inspector. Reveal
+            // that region once on entering comparison, including in drawers.
+            let reveal_pair = next.1 == AnalysisView::Timing && next.4 && (!current.4 || changed);
             current = next;
             if changed {
                 this.services
@@ -108,6 +111,14 @@ impl AnalyzerWorkbench {
                     .update(cx, |timeline, cx| timeline.cancel_time_drag(cx));
                 this.views.reset_transient();
             }
+            if reveal_pair {
+                this.views.reveal_panel(
+                    next.1,
+                    crate::design::layout::Panel::Inspector,
+                    window.viewport_size().width,
+                    cx,
+                );
+            }
             // A track or diagnostic button can disappear as a result of its
             // own action. Move focus before its subtree is unmounted, without
             // interrupting a dialog, live URL or a filter that remains visible.
@@ -115,8 +126,8 @@ impl AnalyzerWorkbench {
             let filter = this.filter_bar.read(cx).is_focused(window, cx);
             let focus = if live {
                 !live_bar_open
-            } else if filter {
-                changed && next.1 != AnalysisView::Timing
+            } else if filter || this.records.focus_handle(cx).is_focused(window) {
+                changed
             } else {
                 replaced && !window.has_focused_input(cx)
             };
@@ -125,6 +136,25 @@ impl AnalyzerWorkbench {
             }
             cx.notify();
         });
+        let browse = cx.subscribe_in(
+            &services.engine,
+            window,
+            |this, store, event: &crate::stores::engine_store::RecordsRequested, window, cx| {
+                let Some(tab) = store.read(cx).engine.try_active_tab() else {
+                    return;
+                };
+                if tab.id == event.0 && tab.analysis_view == AnalysisView::Timing {
+                    this.views.reveal_panel(
+                        tab.analysis_view,
+                        crate::design::layout::Panel::Records,
+                        window.viewport_size().width,
+                        cx,
+                    );
+                    window.focus(&this.records.focus_handle(cx), cx);
+                    cx.notify();
+                }
+            },
+        );
         let sub_top_bar = cx.subscribe_in(&top_bar, window, Self::on_top_bar_event);
 
         Self {
@@ -140,7 +170,7 @@ impl AnalyzerWorkbench {
             bitstream,
             views: views::ViewShell::new(layout, cx),
             status_bar,
-            _subscriptions: vec![sub_engine, sub_top_bar],
+            _subscriptions: vec![sub_engine, sub_top_bar, browse, previews],
         }
     }
 
@@ -164,8 +194,8 @@ impl AnalyzerWorkbench {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TopBarEvent::Locate => super::locate::open(self.services.clone(), false, window, cx),
-            TopBarEvent::Preferences => self.open_preferences(window, cx),
+            TopBarEvent::Guide => self.toggle_guide(cx),
+            TopBarEvent::Keyboard => self.open_keyboard(window, cx),
             TopBarEvent::ToggleLiveBar => self.toggle_live_bar_and_focus(window, cx),
             TopBarEvent::OpenCommandPalette => self.open_command_palette(window, cx),
             TopBarEvent::ShowProblems(id) => {
@@ -218,32 +248,80 @@ impl AnalyzerWorkbench {
             groups.push(group);
             targets.push(actions);
         }
-        let targets = std::rc::Rc::new(targets);
+        let targets = Rc::new(targets);
+        let services = self.services.clone();
+        // Resolve only on query changes, never for every redraw of the video
+        // or live timeline. Keep stable section indices for static commands.
+        let suggestions = cx.new(|_| None::<Rc<super::locate::QuickMatches>>);
         window.open_dialog(cx, move |dialog, window, cx| {
             if initial_focus.replace(false) {
                 cmd_state.focus_handle(cx).focus(window, cx);
             }
+            let engine = services.engine.clone();
+            let matches = suggestions.read(cx).clone();
+            let results = suggestions.clone();
             let mut command = Command::new(&cmd_state)
                 .bordered(false)
                 .highlight_matches(true)
-                .placeholder("Type a command or search…");
+                .aria_label("命令与定位")
+                .placeholder("搜索命令、字段、#记录、时间或 0x 偏移…")
+                .empty(|_, _, _| {
+                    div()
+                        .p_3()
+                        .child("没有匹配项。可输入 #7、54ms、0x10 或当前语法树的字段名。")
+                })
+                .on_query(move |query, window, cx| {
+                    let found = engine
+                        .read(cx)
+                        .engine
+                        .try_active_tab()
+                        .and_then(|tab| super::locate::QuickMatches::search(tab, query));
+                    results.update(cx, |state, cx| {
+                        *state = found.map(Rc::new);
+                        cx.notify();
+                    });
+                    window.refresh();
+                });
             for group in &groups {
                 command = command.group(group.clone());
             }
+            if let Some(matches) = &matches {
+                command = command.group(matches.group());
+            }
             let targets = targets.clone();
             let focus = focus.clone();
+            let services = services.clone();
+            let state = cmd_state.downgrade();
             // CommandItem::action sends to the focused modal. Handle confirmation
             // exactly once, routing the original (unfiltered) row to the workbench.
             let command = command.on_confirm(move |ix, window, cx| {
-                window.close_dialog(cx);
-                if let Some(action) = targets.get(ix.section).and_then(|rows| rows.get(ix.row)) {
+                if ix.section == targets.len() {
+                    let Some(state) = state.upgrade() else {
+                        return;
+                    };
+                    let query = state.read(cx).query(cx);
+                    let location = services
+                        .engine
+                        .read(cx)
+                        .engine
+                        .try_active_tab()
+                        .and_then(|tab| matches.as_ref()?.resolve(tab, &query, ix.row));
+                    if let Some(location) = location {
+                        window.close_dialog(cx);
+                        focus.focus(window, cx);
+                        services.dispatch(AppCommand::Locate(location), Some(window), cx);
+                    }
+                } else if let Some(action) =
+                    targets.get(ix.section).and_then(|rows| rows.get(ix.row))
+                {
+                    window.close_dialog(cx);
                     focus.focus(window, cx);
                     focus.dispatch_action(action.as_ref(), window, cx);
                 }
             });
 
             dialog
-                .w(px(520.))
+                .w(px(560.) * crate::design::current().text_size.factor())
                 .p_0()
                 .close_button(false)
                 .overlay_closable(true)
@@ -298,14 +376,29 @@ impl AnalyzerWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.records.focus_handle(cx).is_focused(window) {
+            if let Some(command) = self
+                .records
+                .update(cx, |list, cx| list.cursor_command(horizontal, forward, cx))
+            {
+                self.services.dispatch(command, Some(window), cx);
+            }
+            return;
+        }
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
         let step = if forward { 1 } else { -1 };
         let component = self.bitstream.read(cx);
         let in_tree = component.focus_handle(cx).contains_focused(window, cx);
-        let command = if tab.analysis_view != AnalysisView::Bitstream || !in_tree {
+        let command = if !matches!(
+            tab.analysis_view,
+            AnalysisView::Bitstream | AnalysisView::Timing
+        ) || !in_tree
+        {
             AppCommand::StepFrame(step)
-        } else if tab.inspector_tab == InspectorTab::Problems {
+        } else if tab.analysis_view == AnalysisView::Bitstream
+            && tab.inspector_tab == InspectorTab::Problems
+        {
             AppCommand::StepProblem { forward }
         } else if component.hex_focus.contains_focused(window, cx) {
             let delta = if horizontal {
@@ -336,8 +429,9 @@ impl AnalyzerWorkbench {
     }
 
     fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
-        self.views.filter_open = true;
-        self.views.focus_only = false;
+        self.views.state.filter_open = true;
+        self.views.state.focus_only = false;
+        self.views.state.drawer = None;
         self.filter_bar
             .update(cx, |bar, cx| bar.focus_input(window, cx));
         cx.notify();
@@ -468,10 +562,6 @@ impl AnalyzerWorkbench {
             cx.propagate();
         }
     }
-
-    fn on_quit(&mut self, _: &Quit, _w: &mut Window, cx: &mut Context<Self>) {
-        cx.quit();
-    }
 }
 
 impl Focusable for AnalyzerWorkbench {
@@ -495,6 +585,13 @@ impl Render for AnalyzerWorkbench {
         };
 
         let svc_drop = self.services.clone();
+        // A temporary drawer must not reappear after the user returns to a
+        // narrow size, or intercept Escape when it is no longer mounted.
+        let active = self.services.engine.read(cx).active_tab().analysis_view;
+        self.views.state.drawer = self
+            .views
+            .visible(active, window.viewport_size().width, cx)
+            .drawer;
         let body = self.render_workspace(window, cx);
 
         div()
@@ -552,6 +649,11 @@ impl Render for AnalyzerWorkbench {
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleFocus, w, cx| this.toggle_focus(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &crate::actions::KeyboardHelp, w, cx| {
+                    this.open_keyboard(w, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleGuide, _, cx| this.toggle_guide(cx)))
             .on_action(cx.listener(|this, _: &NextRegion, w, cx| this.focus_region(true, w, cx)))
             .on_action(cx.listener(|this, _: &PrevRegion, w, cx| this.focus_region(false, w, cx)))
@@ -629,7 +731,6 @@ impl Render for AnalyzerWorkbench {
                     .dispatch(AppCommand::ClearSelection, Some(w), cx)
             }))
             .on_action(cx.listener(Self::on_open_command_palette))
-            .on_action(cx.listener(Self::on_quit))
             .size_full()
             .bg(colors::bg_canvas())
             .text_size(crate::design::metrics().font)

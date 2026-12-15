@@ -3,7 +3,7 @@
 //! view, and each intersection retains its wire address for inspection.
 use std::ops::Range;
 
-use analyzer_core::{FrameId, FrameKind, InputFormat, MediaFrame, SubUnitKind};
+use analyzer_core::{FrameId, FrameKind, HttpPartKind, InputFormat, MediaFrame, SubUnitKind};
 
 use crate::{
     AppEffect, ByteDomain, ByteProjection, SessionState, SyntaxLayer, SyntaxLayers, TimingField,
@@ -29,27 +29,46 @@ pub struct RecordLane {
     pub omitted: usize,
 }
 
+/// A segment has a structural identity even at zoom levels where the
+/// label does not fit. Keep localization and short labels in the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordPartKind {
+    Http(HttpPartKind, usize),
+    TagHeader,
+    MediaHeader,
+    Header,
+    ScriptData,
+    Payload,
+    Stored,
+    AdtsHeader,
+    AacPayload,
+    NaluLength,
+    Nalu,
+    TruncatedNalu,
+    Obu,
+    Configuration,
+    StartCode,
+}
+
 #[derive(Debug)]
 pub struct RecordPart {
-    pub label: String,
+    pub kind: RecordPartKind,
     pub range: Range<usize>,
     pub field: TimingField,
     pub received_at: Option<usize>,
-    pub damaged: bool,
 }
 
 impl RecordPart {
-    fn media(label: impl Into<String>, range: Range<usize>) -> Self {
+    fn media(kind: RecordPartKind, range: Range<usize>) -> Self {
         let field = TimingField::Media {
             start: range.start,
             end: range.end,
         };
         Self {
-            label: label.into(),
+            kind,
             range,
             field,
             received_at: None,
-            damaged: false,
         }
     }
 }
@@ -191,11 +210,10 @@ impl SessionState {
                 let http = self.session.transport_event(part.record)?.http.as_ref()?;
                 let number = http.chunk_number.unwrap_or(part.record.0 as usize);
                 Some(RecordPart {
-                    label: format!("{} #{number}", http.kind.label()),
+                    kind: RecordPartKind::Http(http.kind, number),
                     field: TimingField::Http(part.record),
                     range: part.media,
                     received_at: Some(part.wire.start),
-                    damaged: false,
                 })
             })
             .collect();
@@ -221,7 +239,7 @@ impl SessionState {
                 {
                     header_end = Some(span.end);
                 } else if node.name() == "nalu_length" && inside(&f.payload_range, &span) {
-                    prefixes.push(RecordPart::media("NAL length", span));
+                    prefixes.push(RecordPart::media(RecordPartKind::NaluLength, span));
                 }
             }
         }
@@ -230,16 +248,22 @@ impl SessionState {
             let start = f.byte_range.start;
             let payload = &f.payload_range;
             if let Some(end) = header_end {
-                parts.push(RecordPart::media("Tag header", start..end));
-                parts.push(RecordPart::media("Media header", end..payload.start));
+                parts.push(RecordPart::media(RecordPartKind::TagHeader, start..end));
+                parts.push(RecordPart::media(
+                    RecordPartKind::MediaHeader,
+                    end..payload.start,
+                ));
             } else {
-                parts.push(RecordPart::media("Header", start..payload.start));
+                parts.push(RecordPart::media(
+                    RecordPartKind::Header,
+                    start..payload.start,
+                ));
             }
             parts.push(RecordPart::media(
                 if f.kind == FrameKind::Script {
-                    "Script data"
+                    RecordPartKind::ScriptData
                 } else {
-                    "Payload"
+                    RecordPartKind::Payload
                 },
                 payload.clone(),
             ));
@@ -261,8 +285,8 @@ impl SessionState {
         if map.lanes.is_empty() {
             map.lane(
                 SyntaxLayer::Container,
-                "Record",
-                vec![RecordPart::media("Stored bytes", map.range.clone())],
+                "记录",
+                vec![RecordPart::media(RecordPartKind::Stored, map.range.clone())],
             );
         }
         Some(map)
@@ -282,8 +306,11 @@ impl SessionState {
         }
         if adts {
             return vec![
-                RecordPart::media("ADTS header", data.start..f.payload_range.start),
-                RecordPart::media("AAC payload", f.payload_range.clone()),
+                RecordPart::media(
+                    RecordPartKind::AdtsHeader,
+                    data.start..f.payload_range.start,
+                ),
+                RecordPart::media(RecordPartKind::AacPayload, f.payload_range.clone()),
             ];
         }
         for id in &f.sub_units {
@@ -307,24 +334,22 @@ impl SessionState {
                         | analyzer_core::InspectTarget::H264Pps
                         | analyzer_core::InspectTarget::HevcNalu
                 );
-            let label = match unit.kind {
-                SubUnitKind::H264Nalu { .. } | SubUnitKind::HevcNalu { .. } => "NAL",
-                SubUnitKind::Av1Obu { .. } => "OBU",
-                _ if truncated => "Truncated NAL",
-                _ if f.kind == FrameKind::Config => "Configuration",
-                _ => "Payload",
+            let kind = match unit.kind {
+                SubUnitKind::H264Nalu { .. } | SubUnitKind::HevcNalu { .. } => RecordPartKind::Nalu,
+                SubUnitKind::Av1Obu { .. } => RecordPartKind::Obu,
+                _ if truncated => RecordPartKind::TruncatedNalu,
+                _ if f.kind == FrameKind::Config => RecordPartKind::Configuration,
+                _ => RecordPartKind::Payload,
             };
-            let mut part = RecordPart::media(label, unit.byte_range.clone());
-            part.damaged = truncated;
-            parts.push(part);
+            parts.push(RecordPart::media(kind, unit.byte_range.clone()));
         }
         parts.sort_by_key(|part| (part.range.start, part.range.end));
         let mut result = Vec::with_capacity(parts.len() + 1);
         let mut cursor = data.start;
         let other = if f.kind == FrameKind::Config {
-            "Configuration"
+            RecordPartKind::Configuration
         } else {
-            "Payload"
+            RecordPartKind::Payload
         };
         for part in parts {
             if part.range.start < cursor {
@@ -332,8 +357,12 @@ impl SessionState {
             }
             if cursor < part.range.start {
                 let bytes = cursor..part.range.start;
-                let label = if annex { "Start code" } else { other };
-                result.push(RecordPart::media(label, bytes));
+                let kind = if annex {
+                    RecordPartKind::StartCode
+                } else {
+                    other
+                };
+                result.push(RecordPart::media(kind, bytes));
             }
             cursor = part.range.end;
             result.push(part);
@@ -457,7 +486,7 @@ mod tests {
             SyntaxLayer::Codec,
             "AV1",
             (32..232)
-                .map(|i| RecordPart::media("OBU", i..i + 1))
+                .map(|i| RecordPart::media(RecordPartKind::Obu, i..i + 1))
                 .collect(),
         );
         let lane = &map.lanes[0];

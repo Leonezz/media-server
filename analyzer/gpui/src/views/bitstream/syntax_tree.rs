@@ -7,7 +7,6 @@ impl BitstreamView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mono_font = cx.theme().mono_font_family.clone();
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
         let data_mode = tab.inspector_data_mode;
@@ -27,197 +26,111 @@ impl BitstreamView {
             self.tree_scroll
                 .scroll_to_item(index, ScrollStrategy::Center);
         }
-        let parents: HashSet<_> = view.tree.nodes.iter().filter_map(|n| n.parent).collect();
-        // Build RFC-style bit-layout bar for active scope (direct children of selected node or its parent)
-        let scope_id = selected_node.and_then(|n| {
-            if parents.contains(&n.id) {
-                Some(n.id)
-            } else {
-                n.parent.or(Some(n.id))
-            }
-        });
-        let bit_layout_blocks: Vec<_> = scope_id
-            .map(|sid| {
-                view.tree
-                    .nodes
-                    .iter()
-                    .filter(|n| n.parent == Some(sid) && n.span.effective_bits > 0)
-                    .take(10)
-                    .map(|n| {
-                        let color = match n.role() {
-                            FieldRole::Transient => colors::text_muted(),
-                            FieldRole::Computed => colors::config(),
-                            FieldRole::Scope => colors::keyframe(),
-                            FieldRole::Stored => colors::field(),
-                        };
-                        (
-                            n.id,
-                            n.display_name().into_owned(),
-                            n.span.effective_bits,
-                            tab.selection.selected_node_id == Some(n.id),
-                            color,
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let services = self.services.clone();
-        let tree_view = view.clone();
-        let enclosing_view = tab.packet_branch.as_ref().map(|b| b.parent.clone());
+        let hidden = selected_node.is_some() && row.is_none();
+        let scope = tab.syntax_scope;
+        let path = self.services.clone();
+        let fold = self.services.clone();
+        let reveal = self.services.clone();
         let tree_width = self.tree_width;
         let panel = cx.entity().downgrade();
-        let scope_picker = crate::widgets::layers::LayerPicker::Tree {
-            hidden_selection: selected_node.is_some() && row.is_none(),
-        }
-        .render(&self.services, tab.syntax_scope, tab.syntax_layers());
-        let has_layout_blocks = !bit_layout_blocks.is_empty()
-            && !(self.compact && tab.record_map_open && tab.can_map_record());
-        let tree_pane =
-            div()
-                .id("syntax-outline")
-                .role(gpui::Role::Tree)
-                .aria_label("Bitstream syntax")
-                .size_full()
-                .border_1()
-                .border_color(if self.focus_handle.is_focused(window) {
-                    colors::accent()
-                } else {
-                    gpui::transparent_black()
-                })
-                .on_prepaint(move |bounds, window, _| {
-                    let width = bounds.size.width;
-                    if width != tree_width {
-                        window.on_next_frame(move |_, cx| {
-                            let _ = panel.update(cx, |panel, cx| {
-                                panel.tree_width = width;
-                                cx.notify();
-                            });
+        let tree_pane = div()
+            .id("syntax-outline")
+            .role(gpui::Role::Tree)
+            .aria_label("码流语法树")
+            .size_full()
+            .border_1()
+            .border_color(if self.focus_handle.is_focused(window) {
+                colors::accent()
+            } else {
+                gpui::transparent_black()
+            })
+            .on_prepaint(move |bounds, window, _| {
+                let width = bounds.size.width;
+                if width != tree_width {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = panel.update(cx, |panel, cx| {
+                            panel.tree_width = width;
+                            cx.notify();
                         });
-                    }
-                })
-                .flex()
-                .flex_col()
-                .bg(colors::bg_panel())
-                .child(
-                    div()
-                        .flex_none()
-                        .h(px(36.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2()
-                        .border_b_1()
-                        .border_color(colors::border())
-                        .id("syntax-layer-options")
-                        .overflow_x_scroll()
-                        .child(scope_picker)
-                        .when(
-                            tree_width > px(530.) * crate::design::current().text_size.factor(),
-                            |el| {
-                                el.child(div().text_xs().text_color(colors::text_muted()).child(
-                                    format!("{} fields · local offsets", visible_nodes.len()),
-                                ))
-                            },
-                        ),
-                )
-                .when(has_layout_blocks, |el| {
-                    el.child(
+                    });
+                }
+            })
+            .flex()
+            .flex_col()
+            .bg(colors::bg_panel())
+            .child(
+                toolbar("syntax-layer-options")
+                    .px_2()
+                    .bg(colors::deck())
+                    .child(
                         div()
-                            .w_full()
-                            .px_2()
-                            .py_1()
-                            .bg(colors::bg_surface())
-                            .border_b_1()
-                            .border_color(colors::border())
-                            .flex()
-                            .items_center()
-                            .gap(px(3.))
-                            .overflow_hidden()
-                            .children(bit_layout_blocks.into_iter().map(
-                                |(nid, label, bits, is_sel, col)| {
-                                    let svc = self.services.clone();
-                                    let weight = (bits as f32).clamp(2.0, 64.0);
-                                    div()
-                                        .id(("bit-block", nid.index()))
-                                        .flex_grow(weight)
-                                        .flex_basis(px(weight * 2.5))
-                                        .min_w(px(40.))
-                                        .h(px(22.))
-                                        .px(px(5.))
-                                        .rounded_sm()
-                                        .bg(if is_sel {
-                                            colors::field_dim()
-                                        } else {
-                                            colors::bg_panel()
-                                        })
-                                        .border_1()
-                                        .border_color(if is_sel { colors::field() } else { col })
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_1()
-                                        .cursor_pointer()
-                                        .on_click(move |_ev, window, cx| {
-                                            svc.dispatch(
-                                                AppCommand::SelectSyntaxNode(nid),
-                                                Some(window),
-                                                cx,
-                                            );
-                                        })
-                                        .child(
-                                            div()
-                                                .font_family(mono_font.clone())
-                                                .text_size(px(10.))
-                                                .text_color(colors::text_primary())
-                                                .truncate()
-                                                .child(label),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .font_family(mono_font.clone())
-                                                .text_size(px(9.))
-                                                .text_color(colors::text_muted())
-                                                .child(format!("{bits}b")),
-                                        )
-                                },
-                            )),
+                            .flex_none()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("语法树"),
                     )
-                })
-                .child(
-                    gpui::uniform_list(
-                        "syntax-tree-scroll",
-                        visible_nodes.len(),
-                        move |range, _, cx| {
-                            let tab = services.engine.read(cx).active_tab();
-                            range
-                                .map(|index| {
-                                    let row = visible_nodes[index];
-                                    let owner = if row.enclosing {
-                                        enclosing_view.as_ref().unwrap_or(&tree_view)
-                                    } else {
-                                        &tree_view
-                                    };
-                                    let node = &owner.tree.nodes[row.id.index()];
-                                    div()
-                                        .h(crate::design::metrics().row + px(2.))
-                                        .w_full()
-                                        .px_2()
-                                        .py(px(1.))
-                                        .child(render_syntax_row(
-                                            &services, tab, owner, node, row, tree_width, cx,
-                                        ))
-                                        .into_any_element()
+                    .when(tree_width > px(554.), |el| {
+                        el.child(
+                            div()
+                                .text_color(colors::text_muted())
+                                .child(format!("{} 行 · 局部偏移", visible_nodes.len())),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when(hidden, |el| {
+                        el.child(
+                            action("reveal-current")
+                                .outline()
+                                .label("显示字段")
+                                .tooltip("当前字段已隐藏，展开所在层和路径")
+                                .on_click(move |_, w, cx| {
+                                    reveal.dispatch(AppCommand::RevealSyntaxField, Some(w), cx)
+                                }),
+                        )
+                    })
+                    .when(tab.can_compare_field(), |el| {
+                        el.child(
+                            toggle(tool("compare-same-field"), self.comparison.is_some())
+                                .label("字段对照")
+                                .tooltip("比较相邻同轨记录、候选参考或相邻分块的同路径字段")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_comparison(cx))),
+                        )
+                    })
+                    .when(selected_node.is_some(), |el| {
+                        el.child(
+                            toggle(tool("syntax-path-only"), scope.path_only)
+                                .label(if scope.path_only {
+                                    "完整树"
+                                } else {
+                                    "仅路径"
                                 })
-                                .collect()
-                        },
-                    )
-                    .track_scroll(&self.tree_scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .w_full(),
-                );
+                                .tooltip("只显示选中字段和各层祖先，保留折叠状态")
+                                .on_click(move |_, w, cx| {
+                                    path.dispatch(
+                                        AppCommand::SetSyntaxScope(analyzer_app::SyntaxScope {
+                                            path_only: !scope.path_only,
+                                            ..scope
+                                        }),
+                                        Some(w),
+                                        cx,
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!scope.path_only, |el| {
+                        el.child(
+                            icon_button(
+                                "fold-roots",
+                                IconName::ChevronUp,
+                                "收起顶层分支，保留字段和字节位置",
+                            )
+                            .on_click(move |_, w, cx| {
+                                fold.dispatch(AppCommand::FoldSyntaxRoots, Some(w), cx)
+                            }),
+                        )
+                    }),
+            )
+            .children(self.comparison.as_ref().map(path::comparison_strip))
+            .child(self.outline_rows(view, visible_nodes, cx));
 
         let ebsp_set: HashSet<u32> = view.tree.ebsp_escapes.iter().copied().collect();
         let right_pane = self.render_right_data_pane(
@@ -234,7 +147,7 @@ impl BitstreamView {
         let err_msg = damage
             .map(|(_, declared, available)| {
                 format!(
-                    "NAL length declares {declared} B · {available} B available · {} B missing",
+                    "NAL 声明 {declared} B · 仅有 {available} B · 缺少 {} B",
                     declared - available as u64
                 )
             })
@@ -277,6 +190,13 @@ impl BitstreamView {
                     .with_state(&self.splits[usize::from(self.stacked)])
                     .child(
                         resizable_panel()
+                            .when(!self.stacked && self.area_width > px(397.), |panel| {
+                                panel.size(
+                                    (self.area_width
+                                        * crate::design::layout::Workspace::TREE_FRACTION)
+                                        .max(px(205.)),
+                                )
+                            })
                             .size_range(px(if self.stacked { 104. } else { 205. })..px(8000.))
                             .child(tree_pane),
                     )
@@ -287,5 +207,172 @@ impl BitstreamView {
                     ),
                 ),
             )
+    }
+
+    fn outline_rows(
+        &self,
+        view: &Arc<InspectView>,
+        visible_nodes: Vec<SyntaxRow>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let services = self.services.clone();
+        let tree_view = view.clone();
+        let tab = services.engine.read(cx).active_tab();
+        let enclosing_view = tab.packet_branch.as_ref().map(|b| b.parent.clone());
+        let tree_width = self.tree_width;
+        gpui::uniform_list(
+            "syntax-tree-scroll",
+            visible_nodes.len(),
+            move |range, _, cx| {
+                let tab = services.engine.read(cx).active_tab();
+                range
+                    .map(|index| {
+                        let row = visible_nodes[index];
+                        let owner = if row.enclosing {
+                            enclosing_view.as_ref().unwrap_or(&tree_view)
+                        } else {
+                            &tree_view
+                        };
+                        let node = &owner.tree.nodes[row.id.index()];
+                        div()
+                            .h(crate::design::metrics().row)
+                            .w_full()
+                            .child(render_syntax_row(
+                                &services, tab, owner, node, row, tree_width, cx,
+                            ))
+                            .into_any_element()
+                    })
+                    .collect()
+            },
+        )
+        .track_scroll(&self.tree_scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+    }
+
+    /// Timing mounts the very same virtual outline, with no hex canvas,
+    /// duplicate node identities or timing-specific copy of the parse tree.
+    pub(super) fn timing_outline(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
+        let panel = cx.weak_entity();
+        let width = self.tree_width;
+        let shell = div()
+            .id("timing-outline")
+            .role(gpui::Role::Tree)
+            .aria_label("记录语法")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(colors::bg_panel())
+            .on_prepaint(move |bounds, w, _| {
+                if width != bounds.size.width {
+                    w.on_next_frame(move |_, cx| {
+                        let _ = panel.update(cx, |this, cx| {
+                            this.tree_width = bounds.size.width;
+                            cx.notify();
+                        });
+                    });
+                }
+            });
+        let Some(view) = tab.inspect_view.as_ref() else {
+            return shell.child(
+                div()
+                    .p_3()
+                    .text_size(crate::design::metrics().small)
+                    .text_color(colors::text_secondary())
+                    .child(
+                        tab.inspect_error
+                            .clone()
+                            .unwrap_or_else(|| "当前记录没有可展开的语法。".into()),
+                    ),
+            );
+        };
+        let rows = tab.syntax_rows();
+        let selected = tab.selection.selected_node_id;
+        let row = rows
+            .iter()
+            .position(|r| !r.enclosing && Some(r.id) == selected);
+        if self
+            .reveal
+            .update(tab, row, store.last_scroll.as_ref())
+            .is_some()
+            && let Some(row) = row
+        {
+            self.tree_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+        let hidden = selected.is_some() && row.is_none();
+        let services = self.services.clone();
+        shell
+            .child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .py_1()
+                    .px_2()
+                    .bg(colors::bg_surface())
+                    .border_b_1()
+                    .border_color(colors::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(crate::design::metrics().small)
+                    .text_color(colors::text_secondary())
+                    .child(div().min_w_0().truncate().child(view.label.clone()))
+                    .when(hidden, |bar| {
+                        bar.child(
+                            crate::components::tool("reveal-timing-field")
+                                .label("显示字段")
+                                .on_click(move |_, w, cx| {
+                                    services.dispatch(AppCommand::RevealSyntaxField, Some(w), cx)
+                                }),
+                        )
+                    }),
+            )
+            .child(self.outline_rows(view, rows, cx))
+            .when_some(selected.and_then(|id| view.tree.get(id)), |el, node| {
+                let value = node.formatted_value();
+                let label = node.display_name().into_owned();
+                let span = crate::components::outline::length(
+                    node.span.effective_bits as usize,
+                    node.span.start.bit,
+                );
+                let caption = format!(
+                    "@{}:{}  ·  {span}",
+                    node.span.start.byte, node.span.start.bit
+                );
+                el.child(
+                    div()
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(colors::border())
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_size(crate::design::metrics().small)
+                        .child(div().truncate().text_color(colors::accent()).child(label))
+                        .when(!value.is_empty(), |el| {
+                            el.child(div().truncate().text_color(colors::field()).child(value))
+                        })
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(colors::text_secondary())
+                                .child(caption),
+                        )
+                        .when_some(node.meaning.as_deref().map(str::to_owned), |el, meaning| {
+                            el.child(div().truncate().child(meaning))
+                        }),
+                )
+            })
+            .when(self.focus_handle.is_focused(window), |el| {
+                el.text_color(colors::text_primary())
+            })
     }
 }

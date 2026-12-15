@@ -1,4 +1,109 @@
+use super::super::viewport::ReferenceViewport;
 use super::*;
+use analyzer_app::{ReferenceGraph, ReferenceScope, project_reference_graph};
+use analyzer_core::SubUnitId;
+
+/// These are the exact endpoints shown on the stage. Page selection,
+/// preview decoding and the arrows all consume the same snapshot.
+pub(crate) struct ReferenceWindow<'a> {
+    pub graph: ReferenceGraph<'a>,
+    pub view: ReferenceViewport,
+    pub users: Option<&'a [FrameId]>,
+}
+
+impl ReferenceWindow<'_> {
+    pub const PAGE: usize = 4;
+
+    pub fn count(&self, right: bool) -> usize {
+        if right {
+            self.users.map_or(self.graph.dependents.len(), <[_]>::len)
+        } else {
+            self.graph
+                .slice()
+                .map_or(0, |s| s.lists[0].len() + s.lists[1].len())
+        }
+    }
+
+    pub fn page_range(page: usize, count: usize) -> std::ops::Range<usize> {
+        let start = page.min(count.saturating_sub(1) / Self::PAGE) * Self::PAGE;
+        start..start.saturating_add(Self::PAGE).min(count)
+    }
+
+    pub fn range(&self, right: bool) -> std::ops::Range<usize> {
+        Self::page_range(self.view.pages[usize::from(right)], self.count(right))
+    }
+
+    pub fn reference(&self, ordinal: usize) -> Option<(ReferenceSlot, Option<FrameId>)> {
+        let slice = self.graph.slice()?;
+        let first = slice.lists[0].len();
+        let list = usize::from(ordinal >= first);
+        let index = if list == 0 { ordinal } else { ordinal - first };
+        let target = *slice.lists[list].get(index)?;
+        Some((
+            ReferenceSlot {
+                slice: self.graph.slice_index?,
+                list,
+                index,
+            },
+            target,
+        ))
+    }
+
+    pub fn dependent(&self, index: usize) -> Option<(FrameId, Option<SubUnitId>)> {
+        if let Some(ids) = self.users {
+            return Some((*ids.get(index)?, None));
+        }
+        let (id, slice) = self.graph.dependent_target(index)?;
+        Some((id, Some(slice)))
+    }
+
+    pub fn pictures(&self) -> Vec<FrameId> {
+        let mut ids = vec![self.graph.frame];
+        ids.extend(self.range(false).filter_map(|i| self.reference(i)?.1));
+        ids.extend(
+            self.range(true)
+                .filter_map(|i| self.dependent(i).map(|p| p.0)),
+        );
+        // A frame can occupy several slots. Decode only once, in source order.
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
+
+impl EngineStore {
+    pub(crate) fn reference_window(
+        &self,
+        viewport: Option<ReferenceViewport>,
+    ) -> Option<ReferenceWindow<'_>> {
+        let tab = self.engine.try_active_tab()?;
+        let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
+            return None;
+        };
+        let mut graph =
+            project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack)?;
+        if let Some((x, y)) = tab.video_focus.probe
+            && tab.video_focus.graph == Some(ReferenceScope::Block)
+            && let Some(DecodeState::Ready(frame)) = self.active_decode_state()
+            && let Some(cell) = frame.blocks.as_ref().and_then(|b| b.prediction_at(x, y))
+            && cell.slice_index < graph.picture.slices.len()
+        {
+            graph.slice_index = Some(cell.slice_index);
+        } else if graph.slice_index.is_none() && graph.picture.slices.len() == 1 {
+            graph.slice_index = Some(0);
+        }
+        let slice = graph.slice().map(|s| s.sub_unit_id);
+        let view = viewport
+            .filter(|v| v.source == tab.session.source_id)
+            .unwrap_or_else(|| ReferenceViewport::new(tab.session.source_id, frame_id, slice))
+            .follow(frame_id, slice);
+        let users = self
+            .active_reference_scan()
+            .filter(|_| !view.show_all_candidates)
+            .map(|data| data.users(frame_id));
+        Some(ReferenceWindow { graph, view, users })
+    }
+}
 
 /// Exactly one auxiliary picture. A manual pin needs no prediction metadata
 /// and remains valid while the current picture advances on the same track.

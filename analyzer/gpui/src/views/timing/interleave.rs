@@ -25,13 +25,13 @@ enum Row {
 impl Row {
     fn label(self, model: &InterleaveWindow) -> &'static str {
         match self {
-            Self::Record => "Record",
+            Self::Record => "记录",
             Self::Transport => model.transport,
             Self::Container => model.container,
-            Self::Codec => "Codec",
+            Self::Codec => "编码",
             Self::Time(Clock::Decode) => "DTS (ms)",
             Self::Time(Clock::Presentation) => "PTS (ms)",
-            Self::Time(Clock::Arrival) => "Rx (ms)",
+            Self::Time(Clock::Arrival) => "到达 (ms)",
             Self::Time(clock) => clock.label(),
         }
     }
@@ -68,8 +68,8 @@ impl Column<'_> {
                 Some(_) => field == self.selected,
                 None => self.selected.is_none() && matches!(self.row, Row::Record),
             };
-        let suffix = if current { " · selected" } else { "" };
-        let title = format!("Record #{} · {hint}{suffix}", frame.0);
+        let suffix = if current { " · 已选" } else { "" };
+        let title = format!("记录 #{} · {hint}{suffix}", frame.0);
         let svc = self.services.clone();
         let action = match field {
             Some(field) => AppCommand::SelectTimingField { frame, field },
@@ -127,11 +127,11 @@ impl Column<'_> {
             .flatten();
         let next = position.map_or(0, |i| (i + 1) % parts.len());
         let label = position.map_or_else(
-            || format!("{} parts", parts.len()),
+            || format!("{} 段", parts.len()),
             |i| format!("#{} · {}/{}", parts[i].number, i + 1, parts.len()),
         );
         let hint = format!(
-            "Open part {} of {} · {}",
+            "打开分段 {} / {} · {}",
             next + 1,
             parts.len(),
             parts[next].description
@@ -169,7 +169,7 @@ impl Column<'_> {
             Row::Record => self.button(
                 0,
                 format!("#{}", point.id.0),
-                format!("Track {} · source order", point.track.0),
+                format!("轨道 {} · 文件顺序", point.track.0),
                 if point.damaged {
                     colors::danger()
                 } else {
@@ -181,7 +181,7 @@ impl Column<'_> {
             Row::Container if let Some(tag) = e.tag => self.button(
                 0,
                 tag.to_owned(),
-                format!("{tag} · container header"),
+                format!("{tag} · 容器头部"),
                 color,
                 Some(TimingField::Container),
             ),
@@ -195,7 +195,7 @@ impl Column<'_> {
                 self.button(
                     0,
                     label.clone(),
-                    format!("{label} · coded payload"),
+                    format!("{label} · 编码载荷"),
                     ink,
                     Some(TimingField::Codec),
                 )
@@ -260,14 +260,14 @@ pub(super) fn render(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(px(4.))
         .py_1()
         .children(rows.into_iter().enumerate().map(|(i, row)| {
             div()
                 .id(("source-layer", i))
                 .flex_none()
                 .w_full()
-                .h(rems(1.32))
+                .h(crate::design::metrics().row + px(4.))
                 .flex()
                 .items_center()
                 .child(

@@ -6,6 +6,7 @@ mod scan;
 
 use analyzer_app::VideoComparison;
 use comparison::FramePair;
+pub(crate) use comparison::ReferenceWindow;
 pub(crate) use prediction::{PredictionView, TracePage};
 
 use std::{cell::OnceCell, collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
@@ -87,6 +88,11 @@ pub struct EngineStore {
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
     pub last_scroll: Option<ScrollRequest>,
 }
+
+/// Explicit panel requests from evidence actions. Scrolling to a selection
+/// alone must never change a user's saved layout.
+pub(crate) struct RecordsRequested(pub SessionId);
+impl gpui::EventEmitter<RecordsRequested> for EngineStore {}
 
 impl EngineStore {
     pub fn new(initial_sessions: Vec<OpenedSession>) -> Self {
@@ -175,7 +181,7 @@ impl EngineStore {
             BlockOverlay::Qp => 0,
             BlockOverlay::References => 1,
             BlockOverlay::Prediction => 2,
-            BlockOverlay::Off | BlockOverlay::Grid => return None,
+            BlockOverlay::Off | BlockOverlay::Grid | BlockOverlay::Motion => return None,
         };
         Some(
             frame.overviews[index]
@@ -224,6 +230,10 @@ impl EngineStore {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let browse = match &cmd {
+            AppCommand::BrowseRecords(list) => Some(*list),
+            _ => None,
+        };
         let closing = match &cmd {
             AppCommand::CloseTab(sid) => Some(*sid),
             _ => None,
@@ -247,6 +257,13 @@ impl EngineStore {
         }
         self.run_effects(effects, window, cx);
         cx.notify();
+        if let Some(list) = browse
+            && self.engine.try_active_tab().is_some_and(|t| {
+                t.analysis_view == analyzer_app::AnalysisView::Timing && t.list_tab == list
+            })
+        {
+            cx.emit(RecordsRequested(self.engine.active_tab));
+        }
     }
 
     fn close_session(
@@ -312,7 +329,7 @@ impl EngineStore {
     pub fn request_live_idr(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.live_handles.get(&self.engine.active_tab) {
             handle.request_keyframe();
-            self.engine.set_status("Requested keyframe", false);
+            self.engine.set_status("已请求关键帧", false);
             cx.notify();
         }
     }

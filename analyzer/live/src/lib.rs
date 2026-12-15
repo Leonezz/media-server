@@ -1039,6 +1039,9 @@ mod tests {
                 Err(e) => panic!("Cannot accept the local HTTP request: {e}"),
             }
         };
+        // Only accept() is polled. On macOS the accepted stream can inherit
+        // O_NONBLOCK and reject read() before the client sends the request.
+        socket.set_nonblocking(false).unwrap();
         socket.set_read_timeout(Some(timeout)).unwrap();
         socket.set_write_timeout(Some(timeout)).unwrap();
         let mut request = [0; 1024];

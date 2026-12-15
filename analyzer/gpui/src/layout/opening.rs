@@ -20,7 +20,7 @@ use super::{
     workbench::{AnalyzerWorkbench, LayoutPreferences},
 };
 use crate::{
-    actions::{DismissTransient, OpenFile, Quit, ToggleLiveBar},
+    actions::{DismissTransient, OpenFile, ToggleLiveBar},
     components::readout,
     design::colors,
     stores::{AppServices, AudioContextStore, EngineStore, ViewportStore},
@@ -46,9 +46,12 @@ impl Focusable for AnalyzerWindow {
 impl AnalyzerWindow {
     pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let engine = cx.new(|_| EngineStore::new(vec![]));
+        let viewport = cx.new(|_| ViewportStore::default());
         let services = AppServices {
             engine: engine.clone(),
-            viewport: cx.new(|_| ViewportStore::default()),
+            viewport: viewport.clone(),
+            previews: cx
+                .new(|cx| crate::stores::previews::Previews::new(engine.clone(), viewport, cx)),
             audio_context: cx.new(|cx| AudioContextStore::new(engine.clone(), cx)),
         };
         let live_bar = cx.new(|cx| LiveBar::new(services.clone(), window, cx));
@@ -119,8 +122,7 @@ fn action(engine: &Entity<EngineStore>, name: &'static str, cmd: AppCommand) -> 
         AppCommand::CancelOpen(task) => task.0 as usize,
         _ => 0,
     };
-    Button::new((name, index))
-        .small()
+    crate::components::action((name, index))
         .outline()
         .label(name)
         .on_click(move |_, w, cx| dispatch(&store, cmd.clone(), w, cx))
@@ -128,17 +130,30 @@ fn action(engine: &Entity<EngineStore>, name: &'static str, cmd: AppCommand) -> 
 
 fn stage(phase: IndexPhase) -> String {
     match phase {
-        IndexPhase::Opening => "Opening source…".to_owned(),
-        IndexPhase::Reading { offset, bytes } => format!("Reading · {} / {} B", offset, bytes),
+        IndexPhase::Opening => "正在打开来源…".to_owned(),
+        IndexPhase::Reading { offset, bytes } => format!("读取 · {} / {} B", offset, bytes),
         IndexPhase::Packets { processed, count } => {
-            format!("Reassembling packets · {processed} / {count}")
+            format!("重组数据包 · {processed} / {count}")
         }
         IndexPhase::Linking { processed, count } => {
-            format!("Indexing records · {processed} / {count}")
+            format!("索引记录 · {processed} / {count}")
         }
-        IndexPhase::Diagnostics => "Checking stream diagnostics…".to_owned(),
-        IndexPhase::Preparing => "Preparing timeline and records…".to_owned(),
+        IndexPhase::Diagnostics => "正在检查码流…".to_owned(),
+        IndexPhase::Preparing => "正在准备时间轴与记录…".to_owned(),
     }
+}
+
+/// Only show a fraction inside a phase with a known total. Linking
+/// records after reading the final byte is still work in progress.
+fn phase_fraction(phase: IndexPhase) -> Option<f32> {
+    let (done, total) = match phase {
+        IndexPhase::Reading { offset, bytes } => (offset as f64, bytes as f64),
+        IndexPhase::Packets { processed, count } | IndexPhase::Linking { processed, count } => {
+            (processed as f64, count as f64)
+        }
+        _ => return None,
+    };
+    (total > 0.).then(|| (done / total).clamp(0., 1.) as f32)
 }
 
 fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui::Div> {
@@ -150,7 +165,7 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
         .get(p.file)
         .and_then(|path| path.file_name())
         .map_or_else(
-            || "Built-in example".into(),
+            || "内置示例".into(),
             |name| name.to_string_lossy().into_owned(),
         );
     let count = paths.len();
@@ -165,12 +180,15 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
         .iter()
         .find(|tab| tab.coverage.is_some_and(|c| c.task == Some(task)));
     let progress = stage(p.phase);
+    let fraction = phase_fraction(p.phase);
     Some(
         div()
             .flex()
             .items_center()
-            .gap_3()
-            .text_xs()
+            .flex_wrap()
+            .gap_x_3()
+            .gap_y_1()
+            .text_size(crate::design::metrics().small)
             .min_w_0()
             .w_full()
             .child(
@@ -188,15 +206,32 @@ fn loading(engine: &Entity<EngineStore>, task: TaskId, cx: &App) -> Option<gpui:
                     .text_color(colors::text_secondary())
                     .child(progress),
             )
+            .when_some(fraction, |el, ratio| {
+                el.child(
+                    div()
+                        .w(px(74.))
+                        .h(px(5.))
+                        .rounded_sm()
+                        .bg(colors::border())
+                        .overflow_hidden()
+                        .child(div().h_full().w(gpui::relative(ratio)).bg(colors::accent())),
+                )
+            })
             .when_some(partial, |el, tab| {
-                el.child(div().truncate().child(format!(
-                    "Available through #{} · {} B",
-                    tab.session.frames.len().saturating_sub(1),
-                    tab.session.source.len()
-                )))
+                let count = tab.session.frames.len();
+                let bytes = crate::components::bytes(tab.session.source.len());
+                let label = match count.checked_sub(1) {
+                    Some(last) => format!("已可查看 #0–#{last} · {bytes}"),
+                    None => format!("已读取 {bytes}，等待完整记录"),
+                };
+                el.child(
+                    readout(("open-coverage", task.0 as usize), label.clone())
+                        .text_color(colors::accent())
+                        .child(label),
+                )
             })
             .child(div().flex_1())
-            .child(action(engine, "Cancel", AppCommand::CancelOpen(task)).xsmall()),
+            .child(action(engine, "取消", AppCommand::CancelOpen(task)).xsmall()),
     )
 }
 
@@ -227,13 +262,13 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                 .items_center()
                 .gap_2()
                 .child(div().text_color(colors::warning()).child(format!(
-                    "Partial recording · {} of {} B available · Export uses this prefix only",
+                    "部分索引 · 当前可用 {} / {} B · 只能导出已索引的部分",
                     tab.session.source.len(),
                     info.total_bytes
                 )))
                 .when_some(tab.source_path.clone(), |el, path| {
                     el.child(
-                        action(engine, "Reopen file", AppCommand::OpenPaths(vec![path])).xsmall(),
+                        action(engine, "重新打开文件", AppCommand::OpenPaths(vec![path])).xsmall(),
                     )
                 }),
         );
@@ -245,27 +280,24 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
         let (label, ready) = match tab.resolve_time(target) {
             TimeMatch::Nearest(id) => (
                 format!(
-                    "Ready · {time} · Track {} · Nearest record #{}",
+                    "{time} 已可定位 · 轨道 {} · 最近的记录 #{}",
                     target.track.0, id.0
                 ),
                 true,
             ),
             TimeMatch::Gap => (
-                format!("Indexed · Audio gap at {time} · Track {}", target.track.0),
+                format!("已索引到 {time} · 轨道 {} 此处有音频缺口", target.track.0),
                 true,
             ),
             TimeMatch::Indexing => (
                 format!(
-                    "Waiting for {time} · Track {} · Your position will stay here",
+                    "正在等待 {time} · 轨道 {} · 完成后保留当前位置",
                     target.track.0
                 ),
                 false,
             ),
             _ => (
-                format!(
-                    "{time} lies outside the indexed part of track {}",
-                    target.track.0
-                ),
+                format!("{time} 不在轨道 {} 的已索引范围内", target.track.0),
                 false,
             ),
         };
@@ -288,14 +320,14 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                     el.child(
                         action(
                             engine,
-                            "Go to time",
+                            "跳到目标时间",
                             AppCommand::Locate(Location::Time(target)),
                         )
                         .xsmall(),
                     )
                 })
                 .child(
-                    action(engine, "Clear target", AppCommand::DismissTimeRequest)
+                    action(engine, "清除目标", AppCommand::DismissTimeRequest)
                         .ghost()
                         .xsmall(),
                 ),
@@ -314,17 +346,17 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                 .flex()
                 .items_center()
                 .gap_2()
-                .child("Some files could not be opened")
+                .child("部分文件未能打开")
                 .child(
                     action(
                         engine,
-                        "Retry failed files",
+                        "重试未打开的文件",
                         AppCommand::OpenPaths(store.engine.retry_paths().to_vec()),
                     )
                     .xsmall(),
                 )
                 .child(
-                    action(engine, "Dismiss", AppCommand::ClearStatus)
+                    action(engine, "关闭", AppCommand::ClearStatus)
                         .ghost()
                         .xsmall(),
                 ),
@@ -357,7 +389,7 @@ impl AnalyzerWindow {
     fn source_actions(&self, live: bool, cx: &Context<Self>) -> gpui::Div {
         let engine = &self.services.engine;
         let paths = engine.read(cx).engine.retry_paths();
-        let hint = "Drop recordings or packet captures here. Each source opens in its own tab.";
+        let hint = "将媒体文件或抓包文件拖到这里。打开后，可从同一个位置检查时序、码流和音视频。";
         let buttons = div()
             .flex()
             .flex_wrap()
@@ -366,24 +398,23 @@ impl AnalyzerWindow {
             .when(!paths.is_empty(), |row| {
                 row.child(action(
                     engine,
-                    "Retry",
+                    "重试",
                     AppCommand::OpenPaths(paths.to_vec()),
                 ))
             })
             .child(
-                action(engine, "Open files…", AppCommand::RequestOpenFileDialog)
+                action(engine, "打开文件…", AppCommand::RequestOpenFileDialog)
                     .icon(IconName::FolderOpen)
-                    .tooltip("Open one or more recordings or captures · ⌘O")
+                    .tooltip("打开一份或多份媒体、抓包文件 · ⌘O")
                     .primary(),
             )
             .when(!live, |row| {
                 row.child(
-                    Button::new("start-live")
-                        .small()
+                    crate::components::action("start-live")
                         .outline()
                         .icon(IconName::Radio)
-                        .label("Open stream…")
-                        .tooltip("Connect to an HTTP-FLV, RTMP, RTSP or MoQ source · ⌘L")
+                        .label("连接直播…")
+                        .tooltip("连接 HTTP-FLV、HTTP-fMP4、HLS、DASH、RTMP、RTSP 或 MoQ · ⌘L")
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_live(w, cx))),
                 )
             });
@@ -410,13 +441,13 @@ impl AnalyzerWindow {
         let failed = message.is_some_and(|m| m.1);
         let live = store.engine.live_bar_open;
         let heading = if opening {
-            "Opening media"
+            "正在打开媒体"
         } else if store.engine.live_start_pending() {
-            "Connecting to stream…"
+            "正在连接直播…"
         } else if failed {
-            "Unable to open source"
+            "无法打开来源"
         } else {
-            "Choose a source"
+            "选择分析来源"
         };
         let start = self.services.engine.clone();
         let drop_target = self.services.engine.clone();
@@ -433,7 +464,6 @@ impl AnalyzerWindow {
                     this.toggle_live(w, cx);
                 }
             }))
-            .on_action(|_: &Quit, _, cx| cx.quit())
             .on_drop(move |files: &ExternalPaths, w, cx| {
                 if !files.0.is_empty() {
                     dispatch(&drop_target, AppCommand::OpenPaths(files.0.to_vec()), w, cx);
@@ -452,7 +482,7 @@ impl AnalyzerWindow {
                     .flex_col()
                     .gap_3()
                     .w_full()
-                    .max_w(px(720.))
+                    .max_w(px(if live { 780. } else { 588. }))
                     .min_h_0()
                     .overflow_y_scroll()
                     .drag_over::<ExternalPaths>(|style, _, _, _| {
@@ -460,21 +490,16 @@ impl AnalyzerWindow {
                             .border_color(colors::accent())
                             .bg(colors::accent_dim())
                     })
-                    .rounded_lg()
-                    .p_5()
+                    .rounded(px(14.))
+                    .p_6()
+                    .shadow_sm()
                     .border_1()
                     .border_color(colors::border())
                     .bg(colors::bg_panel())
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors::accent())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("YAMS   /   ANALYZER"),
-                    )
+                    .child(crate::components::brand(true))
                     .child(
                         readout("source-heading", heading)
-                            .text_xl()
+                            .text_size(crate::design::metrics().title)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(heading),
                     )
@@ -504,8 +529,8 @@ impl AnalyzerWindow {
 }
 
 fn example_row(engine: &Entity<EngineStore>) -> gpui::Div {
-    let title = "HTTP-FLV example";
-    let description = "Trace a timestamp rollback and a truncated NAL unit. Turn on Guide for explanations as you inspect the stream.";
+    let title = "HTTP-FLV 示例";
+    let description = "从一次时间戳回退和一处 NAL 截断开始。打开书本图标，查看当前选择的解释。";
     div()
         .mt_1()
         .pt_4()
@@ -529,5 +554,37 @@ fn example_row(engine: &Entity<EngineStore>) -> gpui::Div {
                         .child(description),
                 ),
         )
-        .child(action(engine, "Open example", AppCommand::OpenExample).icon(IconName::BookOpen))
+        .child(action(engine, "打开示例", AppCommand::OpenExample).icon(IconName::BookOpen))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn indexing_only_shows_progress_when_the_phase_has_a_total() {
+        assert_eq!(phase_fraction(IndexPhase::Opening), None);
+        assert_eq!(phase_fraction(IndexPhase::Diagnostics), None);
+        assert_eq!(phase_fraction(IndexPhase::Preparing), None);
+        assert_eq!(
+            phase_fraction(IndexPhase::Reading {
+                offset: 30,
+                bytes: 120
+            }),
+            Some(0.25)
+        );
+        assert_eq!(
+            phase_fraction(IndexPhase::Linking {
+                processed: 0,
+                count: 0
+            }),
+            None
+        );
+        assert_eq!(
+            phase_fraction(IndexPhase::Packets {
+                processed: 12,
+                count: 12
+            }),
+            Some(1.)
+        );
+    }
 }

@@ -15,31 +15,39 @@ use analyzer_core::{
 };
 use gpui::{
     App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle,
-    Window, div, prelude::FluentBuilder, px, uniform_list,
+    ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_kit::component::{
-    ElementExt as _, Sizable as _,
-    menu::{ContextMenuExt as _, PopupMenuItem},
-    tab::{Tab, TabBar},
+    ElementExt as _,
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
     theme::ActiveTheme as _,
     tooltip::Tooltip,
 };
 use std::{cell::Cell, rc::Rc};
 
 use crate::{
-    components::slots::RowSlot,
-    components::{PanelHeader, StatusBadge},
+    components::slots::{RowScroll, RowSlot},
+    components::{PanelHeader, StatusBadge, tool},
     design::colors,
     presenters::{PresenterRegistry, StyleTarget},
     stores::{AppServices, PanelCache, ViewRevision},
 };
 
+/// One selected row for keyboard movement, paint and accessibility, even
+/// when a child and its parent both refer to the inspected frame.
+#[derive(Clone, Copy)]
+struct RowPosition {
+    index: usize,
+    selected: bool,
+}
+
 pub struct RecordList {
     services: AppServices,
-    scroll_handles: PanelCache<[UniformListScrollHandle; 4]>,
+    scroll_handles: PanelCache<[RowScroll; 4]>,
     columns: Rc<Cell<ListColumns>>,
     rows: PanelCache<Option<Rc<ListRows>>>,
+    keyboard_reveal: Option<(analyzer_app::SessionId, ListViewTab)>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -58,60 +66,61 @@ impl RecordList {
             scroll_handles: PanelCache::default(),
             columns: Rc::new(Cell::new(ListColumns::Narrow)),
             rows: PanelCache::default(),
+            keyboard_reveal: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![sub],
         }
     }
 
+    pub(crate) fn cursor_command(
+        &mut self,
+        horizontal: bool,
+        forward: bool,
+        cx: &App,
+    ) -> Option<AppCommand> {
+        let store = self.services.engine.read(cx);
+        let tab = store.active_tab();
+        let rows = ListRows::cached(self.rows.active(&store.engine), tab);
+        let command = if horizontal {
+            rows.branch(tab, forward)
+        } else {
+            rows.step(tab, forward)
+        }?;
+        self.keyboard_reveal = Some((tab.id, tab.list_tab));
+        Some(command)
+    }
+
     fn render_display_row(
         &self,
-        row_idx: usize,
+        position: RowPosition,
         item: &ListDisplayRow,
+        max_bytes: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         match item {
-            ListDisplayRow::ContainerHeader => self.render_container_header_row(row_idx, cx),
+            ListDisplayRow::ContainerHeader => self.render_container_header_row(position, cx),
             ListDisplayRow::Frame { frame_id, matched } => {
-                self.render_frame_row(row_idx, *frame_id, *matched, cx)
+                self.render_frame_row(position, *frame_id, *matched, max_bytes, cx)
             }
-            ListDisplayRow::SubUnitChild {
-                sub_unit_id,
-                label,
-                byte_len,
-                accent,
-                is_last,
-            } => self.render_sub_unit_child_row(
-                row_idx,
-                *sub_unit_id,
-                label,
-                *byte_len,
-                *accent,
-                *is_last,
-                cx,
-            ),
-            ListDisplayRow::PacketChild {
-                packet_id,
+            ListDisplayRow::Linked {
+                target,
                 label,
                 byte_len,
                 is_last,
-            } => self.render_packet_child_row(row_idx, *packet_id, label, *byte_len, *is_last, cx),
-            ListDisplayRow::FrameChild {
-                frame_id,
-                label,
-                byte_len,
-                is_last,
-            } => self.render_frame_child_row(row_idx, *frame_id, label, *byte_len, *is_last, cx),
+            } => self.render_linked_row(position, *target, label, *byte_len, *is_last, cx),
             ListDisplayRow::DetailChild {
                 label,
                 value,
                 is_last,
-            } => self.render_detail_child_row(row_idx, label, value, *is_last, cx),
-            ListDisplayRow::Packet { packet_id } => self.render_packet_row(row_idx, *packet_id, cx),
+            } => self.render_detail_child_row(position.index, label, value, *is_last),
+            ListDisplayRow::Packet { packet_id } => {
+                self.render_packet_row(position, *packet_id, cx)
+            }
             ListDisplayRow::Transport { transport_id } => {
-                self.render_event_row(row_idx, EntityAnchor::Transport(*transport_id), cx)
+                self.render_event_row(position, EntityAnchor::Transport(*transport_id), cx)
             }
             ListDisplayRow::Signaling { signaling_id } => {
-                self.render_event_row(row_idx, EntityAnchor::Signaling(*signaling_id), cx)
+                self.render_event_row(position, EntityAnchor::Signaling(*signaling_id), cx)
             }
         }
     }
@@ -121,8 +130,7 @@ impl Render for RecordList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
-        let style = &cx.global::<PresenterRegistry>().style;
-        let display_rows = ListRows::cached(self.rows.active(&store.engine), tab, style);
+        let display_rows = ListRows::cached(self.rows.active(&store.engine), tab);
         // A live frame list can be at its tail when the user opens Signaling.
         // Preserve each list's place independently, including across sessions.
         let active_tab = tab.list_tab;
@@ -132,31 +140,32 @@ impl Render for RecordList {
             ListViewTab::Transport => 2,
             ListViewTab::Signaling => 3,
         };
-        let scroll_handle = &self.scroll_handles.active(&store.engine)[scroll_idx];
-        // Scroll slots stay stable when the Transport tab is omitted.
-        let show_transport = tab.transport_view == TransportView::Full;
-        let selected_idx = if !show_transport && active_tab == ListViewTab::Signaling {
-            2
-        } else {
-            scroll_idx
-        };
-
-        if let Some(req) = self.services.engine.read(cx).last_scroll.clone() {
-            let consumed = self.services.viewport.read(cx).last_consumed_scroll_seq >= req.seq;
-            if !consumed && req.session_id == self.services.engine.read(cx).active_tab().id {
-                self.services.viewport.update(cx, |vp, _| {
-                    vp.last_consumed_scroll_seq = req.seq;
-                });
-                let tab = self.services.engine.read(cx).active_tab();
-                let target = display_rows.reveal(tab, req.target);
-                if let Some(row) = target {
-                    scroll_handle.scroll_to_item(row, ScrollStrategy::Center);
-                }
-            }
+        let cursor = display_rows.cursor(tab);
+        let scroll_handle = self.scroll_handles.active(&store.engine)[scroll_idx]
+            .layout(crate::design::metrics().row, cursor);
+        // Resolve after dispatch, since expanding or collapsing rows changes
+        // their indices. Keep an already visible cursor still and let other
+        // panels independently consume the frame or packet reveal.
+        let keyboard = self.keyboard_reveal.take() == Some((tab.id, active_tab));
+        let mut jump = None;
+        if let Some(req) = &store.last_scroll
+            && req.session_id == tab.id
+            && self.services.viewport.read(cx).last_consumed_scroll_seq < req.seq
+        {
+            jump = display_rows.reveal(tab, req.target.clone());
+            let seq = req.seq;
+            self.services
+                .viewport
+                .update(cx, |vp, _| vp.last_consumed_scroll_seq = seq);
         }
 
-        let store = self.services.engine.read(cx);
-        let tab = store.active_tab();
+        let tab = self.services.engine.read(cx).active_tab();
+        if keyboard && let Some(row) = cursor {
+            scroll_handle.scroll_to_item(row, ScrollStrategy::Nearest);
+        } else if let Some(row) = jump {
+            scroll_handle.scroll_to_item(row, ScrollStrategy::Center);
+        }
+
         let frames_cnt = tab.filter.visible_frame_ids.len();
         let packets_cnt = display_rows.packets.len();
         let transport_cnt = tab.session.transport.len();
@@ -165,47 +174,74 @@ impl Render for RecordList {
         let display_rows = Rc::downgrade(&display_rows);
 
         let svc_tab = self.services.clone();
+        let options = [
+            (ListViewTab::MediaFrames, "帧", frames_cnt),
+            (ListViewTab::Packets, "数据包", packets_cnt),
+            (ListViewTab::Transport, "传输", transport_cnt),
+            (ListViewTab::Signaling, "信令", signaling_cnt),
+        ];
+        let (_, title, count) = options[scroll_idx];
+        let transport = tab.transport_view == TransportView::Full;
+        let picker = tool("record-kind")
+            .icon(gpui::assets::IconName::List)
+            .label(title)
+            .accessibility_label(format!("记录列表 · {title} · {count}"))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.label("记录类型");
+                for (kind, label, total) in options {
+                    if kind == ListViewTab::Transport && !transport {
+                        continue;
+                    }
+                    let svc = svc_tab.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{label}     {total}"))
+                            .checked(kind == active_tab)
+                            .on_click(move |_, w, cx| {
+                                svc.dispatch(AppCommand::SetListTab(kind), Some(w), cx)
+                            }),
+                    );
+                }
+                menu
+            });
         let columns = self.columns.get();
         let measured = self.columns.clone();
 
         div()
             .relative()
             .size_full()
-            .min_w(px(220.))
-            .bg(colors::bg_panel())
+            .min_w_0()
+            .bg(colors::deck())
+            .border_r_1()
+            .border_color(colors::border())
             .flex()
             .flex_col()
             .child(
-                PanelHeader::new().left(
-                    TabBar::new("list-tabs")
-                        .underline()
-                        .xsmall()
-                        .selected_index(selected_idx)
-                        .child(columns.tab("Frames", frames_cnt))
-                        .child(columns.tab("Packets", packets_cnt))
-                        .when(show_transport, |tabs| tabs.child(columns.tab("Transport", transport_cnt)))
-                        .child(columns.tab("Signaling", signaling_cnt))
-                        .on_click(move |idx, window, cx| {
-                            let target = match idx {
-                                0 => ListViewTab::MediaFrames,
-                                1 => ListViewTab::Packets,
-                                2 if show_transport => ListViewTab::Transport,
-                                _ => ListViewTab::Signaling,
-                            };
-                            svc_tab.dispatch(AppCommand::SetListTab(target), Some(window), cx);
-                        }),
+                PanelHeader::new().left(picker).right(
+                    div()
+                        .text_size(crate::design::metrics().small)
+                        .text_color(colors::text_muted())
+                        .child(format!("{count} 条")),
                 ),
             )
             .when(visible_len == 0, |el| {
                 let hint = match active_tab {
-                    ListViewTab::Transport => "No transport records. Open a live HTTP-FLV stream to inspect requests, responses and chunks.",
-                    ListViewTab::Signaling => "No protocol control messages. FLV metadata is available under Frames and Packets.",
-                    _ => return el,
+                    ListViewTab::Transport => {
+                        "没有传输记录。采集 HTTP-FLV 时可保留请求、响应和分块。"
+                    }
+                    ListViewTab::Signaling => "没有协议控制信令。FLV 元数据可在帧或数据包中查看。",
+                    _ => "当前没有可见记录，请检查筛选条件。",
                 };
-                el.child(div().p_3().text_xs().text_color(colors::text_secondary()).child(hint))
+                el.child(
+                    div()
+                        .p_3()
+                        .text_xs()
+                        .text_color(colors::text_secondary())
+                        .child(hint),
+                )
             })
             .when(active_tab == ListViewTab::MediaFrames, |el| {
-                el.child(columns.frame_header())
+                el.child(columns.frame_header(tab))
             })
             .child(
                 div().flex_1().min_h_0().w_full().child(
@@ -220,14 +256,29 @@ impl Render for RecordList {
                             {
                                 return Vec::new();
                             }
-                            range
-                                .filter_map(|row_idx| {
-                                    let tab = this.services.engine.read(cx).active_tab();
-                                    let item = rows.item(tab, row_idx)?;
-                                    Some(
-                                        this.render_display_row(row_idx, &item, cx)
-                                            .into_any_element(),
-                                    )
+                            let tab = this.services.engine.read(cx).active_tab();
+                            let items = range
+                                .filter_map(|row_idx| Some((row_idx, rows.item(tab, row_idx)?)))
+                                .collect::<Vec<_>>();
+                            let max_bytes = items
+                                .iter()
+                                .filter_map(|(_, item)| match item {
+                                    ListDisplayRow::Frame { frame_id, .. } => {
+                                        Some(tab.session.frame_byte_len(*frame_id))
+                                    }
+                                    _ => None,
+                                })
+                                .max()
+                                .unwrap_or_default();
+                            items
+                                .into_iter()
+                                .map(|(row_idx, item)| {
+                                    let position = RowPosition {
+                                        index: row_idx,
+                                        selected: Some(row_idx) == cursor,
+                                    };
+                                    this.render_display_row(position, &item, max_bytes, cx)
+                                        .into_any_element()
                                 })
                                 .collect()
                         }),

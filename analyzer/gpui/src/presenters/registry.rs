@@ -48,6 +48,8 @@ pub struct InspectorRenderContext<'a> {
     pub columns: usize,
     pub ascii: bool,
     pub inline_bits: bool,
+    /// Measured independently of the tree, including when the user drags the split.
+    pub pane_height: gpui::Pixels,
     pub hex_scroll_handle: &'a UniformListScrollHandle,
     pub text_scroll_handle: &'a ScrollHandle,
     pub selected_node: Option<&'a SyntaxNode>,

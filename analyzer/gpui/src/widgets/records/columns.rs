@@ -1,42 +1,84 @@
 use super::*;
 
-/// The leftmost disclosure, frame number, type and PTS fit even in a 220 px dock.
-/// Additional columns depend on the record list, not the entire window.
+/// The number, kind, source clock and size always refer to the same row.
+/// Change column geometry from the pane's measured width, not the window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ListColumns {
     Narrow,
-    Codec,
-    Size,
-    Full,
+    Standard,
+    Wide,
 }
 
 pub(super) fn badge_width() -> gpui::Pixels {
-    px(44.) * crate::design::current().text_size.factor()
+    crate::design::metrics().small * 3.3
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum RecordClock {
+    Dts,
+    Pts,
+    Poc,
+}
+impl RecordClock {
+    pub(super) fn for_tab(tab: &SessionState) -> Self {
+        if tab.session.format.is_annex_b() {
+            Self::Poc
+        } else if tab.analysis_view == analyzer_app::AnalysisView::Timing
+            && tab.session.format == InputFormat::Flv
+        {
+            Self::Dts
+        } else {
+            Self::Pts
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dts => "DTS ms",
+            Self::Pts => "PTS ms",
+            Self::Poc => "POC",
+        }
+    }
+
+    pub(super) fn read(self, timing: &analyzer_app::TimingPoint) -> String {
+        let time = match self {
+            Self::Dts => timing.dts,
+            Self::Pts => timing.pts,
+            Self::Poc => return timing.poc.map_or_else(|| "—".into(), |n| n.to_string()),
+        };
+        time.map_or_else(
+            || "—".into(),
+            |us| {
+                analyzer_app::format_micros(us)
+                    .trim_end_matches(" ms")
+                    .to_owned()
+            },
+        )
+    }
 }
 
 impl ListColumns {
     pub(super) fn for_width(width: f32) -> Self {
         match width / crate::design::current().text_size.factor() {
-            w if w >= 464. => Self::Full,
-            w if w >= 368. => Self::Size,
-            w if w >= 292. => Self::Codec,
+            w if w >= 277. => Self::Wide,
+            w if w >= 232. => Self::Standard,
             _ => Self::Narrow,
         }
     }
 
-    pub(super) fn tab(self, title: &'static str, count: usize) -> Tab {
-        Tab::new()
-            .label(title)
-            .aria_label(format!("{title} ({count})"))
-            .when(self == Self::Full, |t| {
-                t.suffix(
-                    div()
-                        .text_size(px(11.) * crate::design::current().text_size.factor())
-                        .text_color(colors::text_secondary())
-                        .child(count.to_string()),
-                )
-            })
-            .tooltip(move |window, cx| Tooltip::new(format!("{count} {title}")).build(window, cx))
+    fn time_width(self) -> f32 {
+        match self {
+            Self::Narrow => 54.,
+            Self::Standard => 67.,
+            Self::Wide => 80.,
+        }
+    }
+    fn bytes_width(self) -> f32 {
+        match self {
+            Self::Narrow => 38.,
+            Self::Standard => 48.,
+            Self::Wide => 60.,
+        }
     }
 
     pub(super) fn identity(
@@ -44,7 +86,6 @@ impl ListColumns {
         disclosure: impl IntoElement,
         index: impl IntoElement,
         kind: impl IntoElement,
-        codec: impl IntoElement,
     ) -> gpui::Div {
         div()
             .flex_1()
@@ -52,30 +93,23 @@ impl ListColumns {
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(2.))
             .child(disclosure)
+            .child(div().min_w_0().flex_1().truncate().child(index))
             .child(
                 div()
-                    .w(px(54.) * crate::design::current().text_size.factor())
                     .flex_none()
-                    .truncate()
-                    .child(index),
+                    .text_center()
+                    .min_w(crate::design::metrics().small * 2.)
+                    .child(kind),
             )
-            .child(div().w(badge_width()).flex_none().text_center().child(kind))
-            .when(self != Self::Narrow, |el| {
-                el.child(div().min_w_0().truncate().child(codec))
-            })
     }
 
-    pub(super) fn metrics(
-        self,
-        dts: impl IntoElement,
-        pts: impl IntoElement,
-        bytes: impl IntoElement,
-    ) -> gpui::Div {
+    pub(super) fn metrics(self, clock: impl IntoElement, bytes: impl IntoElement) -> gpui::Div {
+        let scale = crate::design::current().text_size.factor();
         let cell = |width| {
             div()
-                .w(px(width) * crate::design::current().text_size.factor())
+                .w(px(width) * scale)
                 .flex_none()
                 .text_right()
                 .truncate()
@@ -85,18 +119,16 @@ impl ListColumns {
             .flex()
             .items_center()
             .gap(px(4.))
-            .when(self == Self::Full, |el| el.child(cell(80.).child(dts)))
-            .child(cell(76.).child(pts))
-            .when(matches!(self, Self::Size | Self::Full), |el| {
-                el.child(cell(72.).child(bytes))
-            })
+            .child(cell(self.time_width()).child(clock))
+            .child(cell(self.bytes_width()).child(bytes))
     }
 
-    pub(super) fn frame_header(self) -> impl IntoElement {
+    pub(super) fn frame_header(self, tab: &SessionState) -> impl IntoElement {
+        let m = crate::design::metrics();
         div()
             .flex_none()
             .w_full()
-            .h(px(23.) * crate::design::current().text_size.factor())
+            .h(m.row - px(3.))
             .pl(px(6.))
             .pr(px(4.))
             .border_b_1()
@@ -104,11 +136,11 @@ impl ListColumns {
             .flex()
             .items_center()
             .gap(px(4.))
-            .text_size(px(11.) * crate::design::current().text_size.factor())
+            .text_size(m.small - px(1.))
             .text_color(colors::text_secondary())
             .whitespace_nowrap()
-            .child(self.identity(div().w(px(28.)).flex_none(), "Frame", "Type", "Codec"))
-            .child(self.metrics("DTS (ms)", "PTS (ms)", "Bytes"))
+            .child(self.identity(div().w(m.icon + px(2.)).flex_none(), "编号", "类型"))
+            .child(self.metrics(RecordClock::for_tab(tab).label(), "字节"))
     }
 }
 
@@ -117,9 +149,9 @@ impl ListColumns {
 pub(super) fn frame_marker(tab: &SessionState, index: usize) -> Option<&'static str> {
     let (first, last) = tab.frame_range()?;
     match (first == index, last == index) {
-        (true, true) => Some("Start + end"),
-        (true, false) => Some("Start"),
-        (false, true) => Some("End"),
+        (true, true) => Some("起止"),
+        (true, false) => Some("起点"),
+        (false, true) => Some("终点"),
         (false, false) => None,
     }
 }
@@ -131,34 +163,23 @@ pub(super) fn disclosure(
     services: AppServices,
     command: AppCommand,
 ) -> impl IntoElement {
-    div().w(px(28.)).flex_none().when(count > 0, |el| {
-        el.child(
-            div()
-                .id(("expand", row))
-                .w_full()
-                .truncate()
-                .text_size(px(11.) * crate::design::current().text_size.factor())
-                .text_center()
-                .text_color(if expanded {
-                    colors::text_primary()
-                } else {
-                    colors::text_secondary()
-                })
-                .rounded_sm()
-                .hover(|s| {
-                    s.bg(colors::border_bright())
-                        .text_color(colors::text_primary())
-                })
-                .cursor_pointer()
-                .tooltip(move |window, cx| {
-                    let action = if expanded { "Collapse" } else { "Expand" };
-                    Tooltip::new(format!("{action} {count} items")).build(window, cx)
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    services.dispatch(command.clone(), Some(window), cx);
-                })
-                .child(format!("{}{count}", if expanded { "▾" } else { "▸" })),
-        )
-    })
+    div()
+        .w(crate::design::metrics().icon + px(2.))
+        .flex_none()
+        .when(count > 0, |el| {
+            el.child(
+                crate::components::outline::disclosure(("expand", row), expanded)
+                    .tooltip(move |w, cx| {
+                        Tooltip::new(format!(
+                            "{} {count} 个子项",
+                            if expanded { "折叠" } else { "展开" }
+                        ))
+                        .build(w, cx)
+                    })
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        services.dispatch(command.clone(), Some(w), cx);
+                    }),
+            )
+        })
 }

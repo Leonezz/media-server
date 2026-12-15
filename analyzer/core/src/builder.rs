@@ -168,16 +168,7 @@ impl SessionBuilder {
                 && s.signaling.len() <= draft.signaling.len()
                 && s.source.len() <= source.len()
         });
-        let index = SessionIndex::build_media(
-            self.format,
-            self.has_packet_arrivals(),
-            &source,
-            draft,
-            base,
-            observer,
-        )?;
-        observer.checkpoint(crate::IndexPhase::Diagnostics)?;
-        self.advance(draft, &index);
+        let index = self.index_records(&source, draft, base, observer)?;
         let mut diagnostics = base.map(|s| s.diagnostics.clone()).unwrap_or_default();
         let mut stable = true;
         for issue in &self.issues[diagnostics.len()..] {
@@ -206,21 +197,41 @@ impl SessionBuilder {
         mut draft: IngestDraft,
         observer: &mut dyn crate::IndexObserver,
     ) -> crate::AnalyzerResult<AnalysisSession> {
-        let index = SessionIndex::build_media(
-            self.format,
-            self.has_packet_arrivals(),
-            &source,
-            &draft,
-            None,
-            observer,
-        )?;
-        observer.checkpoint(crate::IndexPhase::Diagnostics)?;
-        self.advance(&mut draft, &index);
+        let index = self.index_records(&source, &mut draft, None, observer)?;
         let mut diagnostics = SnapshotVec::default();
         for issue in std::mem::take(&mut self.issues) {
             diagnostics.push(link_issue(issue, &draft));
         }
         Ok(self.publish(source, draft, index, diagnostics, None, false))
+    }
+
+    fn index_records(
+        &mut self,
+        source: &ByteSource,
+        draft: &mut IngestDraft,
+        base: Option<&AnalysisSession>,
+        observer: &mut dyn crate::IndexObserver,
+    ) -> crate::AnalyzerResult<SessionIndex> {
+        let mut index = SessionIndex::build_media(
+            self.format,
+            self.has_packet_arrivals(),
+            source,
+            draft,
+            base,
+            observer,
+        )?;
+        observer.checkpoint(crate::IndexPhase::Diagnostics)?;
+        self.advance(draft, &index);
+        // The doctor sets is_error_propagated. Full export blocks and
+        // partial blocks must count exactly the same post-diagnostic flags.
+        // Incremental publication processes only the newly appended suffix.
+        for frame in draft.frames.range(base.map_or(0, |s| s.frames.len())..) {
+            if frame.index.is_multiple_of(128) {
+                observer.checkpoint(crate::IndexPhase::Diagnostics)?;
+            }
+            index.export.push(self.format, source, frame);
+        }
+        Ok(index)
     }
 
     fn publish(

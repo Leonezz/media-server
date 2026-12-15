@@ -3,18 +3,13 @@
 
 use std::{cell::Cell, rc::Rc};
 
+use crate::{components::segmented, design::colors, stores::AppServices};
 use analyzer_app::ReconstructionSelection;
 use analyzer_core::reconstruction::Component;
 use gpui::{
     App, BorderStyle, Bounds, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
     Pixels, Point, Styled, TextAlign, Window, canvas, div, fill, outline, point, px, rgb, size,
 };
-use gpui_kit::component::{
-    Selectable as _, Sizable as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
-};
-
-use crate::{design::colors, stores::AppServices};
 
 pub(super) fn select(services: &AppServices, selection: ReconstructionSelection, cx: &mut App) {
     services.engine.update(cx, |store, cx| {
@@ -22,42 +17,22 @@ pub(super) fn select(services: &AppServices, selection: ReconstructionSelection,
     });
 }
 
-pub(super) fn toggle(
-    services: &AppServices,
-    button: Button,
-    active: bool,
-    next: ReconstructionSelection,
-) -> Button {
-    let svc = services.clone();
-    let button = button
-        .selected(active)
-        .on_click(move |_, _, cx| select(&svc, next, cx));
-    if active {
-        button.primary()
-    } else {
-        button.outline()
-    }
-}
-
 pub(super) fn component_picker(
     services: &AppServices,
     selection: ReconstructionSelection,
-) -> ButtonGroup {
-    let mut group = ButtonGroup::new("reconstruction-component").xsmall();
-    for (component, name) in [
-        (Component::Y, "Y"),
-        (Component::Cb, "Cb"),
-        (Component::Cr, "Cr"),
-    ] {
-        let button = Button::new(("component", component as usize)).label(name);
-        group = group.child(toggle(
-            services,
-            button,
-            component == selection.component,
-            selection.component(component),
-        ));
-    }
-    group
+) -> gpui::Div {
+    let svc = services.clone();
+    segmented(
+        "reconstruction-component",
+        "颜色分量",
+        selection.component,
+        &[
+            ("Y", Component::Y),
+            ("Cb", Component::Cb),
+            ("Cr", Component::Cr),
+        ],
+        move |component, _, cx| select(&svc, selection.component(component), cx),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -93,11 +68,9 @@ impl Scale {
             let gray = (t * 255.).round() as u32;
             return (
                 rgb(gray * 0x010101).into(),
-                if t > 0.53 {
-                    colors::bg_canvas()
-                } else {
-                    colors::text_primary()
-                },
+                // These are actual 8-bit gray levels. Use black from 118
+                // upwards, white below it, in both application themes.
+                rgb(if gray >= 118 { 0x000000 } else { 0xffffff }).into(),
             );
         }
         let t = (value.unsigned_abs() as f32 / self.peak).sqrt();
@@ -107,11 +80,7 @@ impl Scale {
             let end = ((color >> shift) & 255u32) as f32;
             ((start + (end - start) * t).round() as u32) << shift
         };
-        let fg = if value == 0 {
-            colors::text_secondary()
-        } else {
-            colors::text_primary()
-        };
+        let fg = rgb(if value == 0 { 0xcbd5e1 } else { 0xffffff }).into();
         (rgb(blend(16) | blend(8) | blend(0)).into(), fg)
     }
 }
@@ -227,7 +196,7 @@ impl Grid {
         ) else {
             return panel
                 .text_color(colors::warning())
-                .child("Matrix unavailable");
+                .child("当前样本没有可用的矩阵数据");
         };
         let bounds = Rc::new(Cell::new(None));
         let target = bounds.clone();
@@ -332,8 +301,8 @@ pub(super) fn sign_key() -> impl IntoElement {
     div()
         .flex()
         .gap_3()
-        .child(legend(signed.color(-1).0, "Negative"))
-        .child(legend(signed.color(1).0, "Positive"))
+        .child(legend(signed.color(-1).0, "负值"))
+        .child(legend(signed.color(1).0, "正值"))
 }
 
 #[cfg(test)]
@@ -384,6 +353,22 @@ mod tests {
         assert_eq!(view.local(40), None);
         assert_eq!(view.local(35), None);
         assert_eq!(view.local(63), Some(15));
+    }
+
+    #[test]
+    fn matrix_text_tracks_the_native_background_for_both_color_schemes() {
+        let samples = Scale::new(false, &[], 8).unwrap();
+        for value in [0, 1, 64, 117, 118, 127, 200, 255] {
+            let (bg, ink) = samples.color(value);
+            let expected = if value >= 118 { 0x000000 } else { 0xffffff };
+            assert_eq!(bg, rgb(value as u32 * 0x010101).into());
+            assert_eq!(ink, rgb(expected).into());
+        }
+        let residuals = Scale::new(true, &[-125, 0, 105], 10).unwrap();
+        for value in [-125, -1, 1, 105] {
+            assert_eq!(residuals.color(value).1, rgb(0xffffff).into());
+        }
+        assert_ne!(residuals.color(0).0, residuals.color(0).1);
     }
 
     #[test]

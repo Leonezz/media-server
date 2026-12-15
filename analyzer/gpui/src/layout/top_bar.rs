@@ -1,267 +1,274 @@
-use analyzer_app::{AppCommand, SessionId, SessionState, SyncLink, SyncMode};
-use analyzer_core::InputFormat;
-use gpui::{
-    Anchor, Context, EventEmitter, IntoElement, ParentElement, Pixels, Render, ScrollHandle,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, assets::IconName, div,
-    prelude::FluentBuilder, px,
-};
-use gpui_kit::component::{
-    Disableable as _, Sizable as _,
-    button::{Button, ButtonGroup, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenuItem},
-    separator::Separator,
-    tab::{Tab, TabBar},
-    tooltip::Tooltip,
-};
-
 use crate::{
-    actions::{OpenFile, ToggleLiveBar},
-    components::StatusBadge,
-    design::colors,
+    components::{
+        divider, icon_button, primary, toggle, tool, toolbar_icon,
+        workspace::{command_button, masthead, source_button, view_name},
+    },
+    design::{colors, layout::Workspace},
     stores::AppServices,
 };
+use analyzer_app::{
+    AnalysisView, AppCommand, SessionId, StageDataKind, SyncLink, SyncMode, VideoComparison,
+};
+use analyzer_core::InputFormat;
+use gpui::{
+    Anchor, Context, EventEmitter, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
+    Subscription, Window, assets::IconName, div, prelude::FluentBuilder as _, px,
+};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TopBarEvent {
     ToggleLiveBar,
     OpenCommandPalette,
-    Locate,
-    Preferences,
+    Guide,
+    Keyboard,
     ShowProblems(SessionId),
 }
 
 pub struct TopBar {
     services: AppServices,
-    tab_scroll: ScrollHandle,
-    revealed: Option<(SessionId, usize, Pixels)>,
-    _subscriptions: Vec<Subscription>,
+    pub(super) guide_open: bool,
+    _subscription: Subscription,
 }
-
 impl EventEmitter<TopBarEvent> for TopBar {}
 
 impl TopBar {
     pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&services.engine, |_, _, cx| cx.notify());
+        let subscription = cx.observe(&services.engine, |_, _, cx| cx.notify());
         Self {
             services,
-            tab_scroll: ScrollHandle::new(),
-            revealed: None,
-            _subscriptions: vec![sub],
+            guide_open: false,
+            _subscription: subscription,
         }
     }
 
-    fn problem_count(tab: &SessionState, cx: &Context<Self>) -> Button {
-        let id = tab.id;
-        let total = tab.session.diagnostics.len();
-        let errors = tab.session.summary.error_count;
-        let warnings = tab.session.summary.warning_count;
-        let info = total.saturating_sub(errors + warnings);
-        let (bg, fg) = if errors > 0 {
-            (colors::danger_dim(), colors::danger())
-        } else if warnings > 0 {
-            (colors::warning_dim(), colors::warning())
+    fn sources(&self, width: Pixels, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        let services = self.services.clone();
+        let current = services.engine.read(cx).active_tab();
+        let title = if services.engine.read(cx).engine.secondary_tab.is_some() {
+            format!("A  ·  {}", current.title)
         } else {
-            (colors::field_dim(), colors::config())
+            current.title.clone()
         };
-        Button::new(("tab-problems", id.0 as usize))
-            .ghost()
-            .compact()
-            .xsmall()
-            .px_0()
-            .child(StatusBadge::custom(total.to_string(), bg, fg))
-            .tooltip(format!(
-                "Show problems · Errors {errors} · Warnings {warnings} · Info {info}"
-            ))
-            .on_click(cx.listener(move |_, _, _, cx| {
-                cx.stop_propagation();
-                cx.emit(TopBarEvent::ShowProblems(id));
-            }))
-    }
-
-    fn session_tabs(
-        &mut self,
-        width: Pixels,
-        compact: bool,
-        narrow: bool,
-        cx: &Context<Self>,
-    ) -> TabBar {
-        let engine = &self.services.engine.read(cx).engine;
-        let active_id = engine.active_tab;
-        // Reveal on external switches and resize, never on every live snapshot.
-        let selected = engine
-            .tabs
-            .iter()
-            .position(|tab| tab.id == active_id)
-            .unwrap_or_default();
-        let reveal = (active_id, engine.tabs.len(), width);
-        if self.revealed != Some(reveal) {
-            self.tab_scroll.scroll_to_item(selected);
-            self.revealed = Some(reveal);
-        }
-        let tabs = engine.tabs.iter().map(|tab| {
-            let id = tab.id;
-            let format = format_badge(tab.session.format);
-            let role = match engine.secondary_tab {
-                Some(_) if id == active_id => Some(("A", "Active timeline", colors::field())),
-                Some(other) if id == other => {
-                    Some(("B", "Reference · Click to swap", colors::config()))
-                }
-                _ => None,
-            };
-            let title = match role {
-                Some((tag, info, _)) => format!("{tag} · {} · {info}", tab.title),
-                None => tab.title.clone(),
-            };
-            let hint = format!("{title} · {format}");
-            let switch = self.services.clone();
-            let close = self.services.clone();
-            let prefix = div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .when_some(role, |el, (tag, _, color)| {
-                    el.child(StatusBadge::custom(
-                        tag,
-                        color.opacity(0.20),
-                        colors::text_primary(),
-                    ))
-                })
-                .when(tab.live.is_live, |el| {
-                    let color = if tab.live.paused {
-                        colors::warning()
-                    } else {
-                        colors::audio()
-                    };
-                    el.child(
-                        gpui_kit::component::Icon::new(IconName::Radio)
-                            .xsmall()
-                            .text_color(color),
+        source_button(title, current.live.is_live, width).dropdown_menu_with_anchor(
+            Anchor::TopLeft,
+            move |menu, _, cx| {
+                let engine = &services.engine.read(cx).engine;
+                let open = services.clone();
+                let live = owner.clone();
+                let mut menu = menu
+                    .scrollable(true)
+                    .item(
+                        PopupMenuItem::new("打开媒体文件…    ⌘O")
+                            .icon(IconName::FolderOpen)
+                            .on_click(move |_, w, cx| {
+                                open.dispatch(AppCommand::RequestOpenFileDialog, Some(w), cx)
+                            }),
                     )
-                })
-                .when(!narrow && role.is_none() && !tab.live.is_live, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(10.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(colors::text_secondary())
-                            .child(format),
-                    )
-                });
-            let actions = div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .when(!tab.session.diagnostics.is_empty(), |el| {
-                    el.child(Self::problem_count(tab, cx))
-                })
-                .child(
-                    Button::new(("close-tab", id.0 as usize))
-                        .icon(IconName::X)
-                        .xsmall()
-                        .ghost()
-                        .compact()
-                        .tooltip(format!("Close {}", tab.title))
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            close.dispatch(AppCommand::CloseTab(id), Some(window), cx);
+                    .item(
+                        PopupMenuItem::new(if engine.live_bar_open {
+                            "收起直播栏"
+                        } else {
+                            "连接直播流…"
+                        })
+                        .icon(IconName::Radio)
+                        .on_click(move |_, _, cx| {
+                            let _ = live.update(cx, |_, cx| cx.emit(TopBarEvent::ToggleLiveBar));
                         }),
-                );
-            Tab::new()
-                .label(tab.title.clone())
-                .aria_label(title)
-                .when(!narrow || role.is_some() || tab.live.is_live, |t| {
-                    t.prefix(prefix)
-                })
-                .suffix(actions)
-                .on_click(move |_, window, cx| {
-                    switch.dispatch(AppCommand::SwitchTab(id), Some(window), cx)
-                })
-                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-        });
-
-        TabBar::new("session-tabs")
-            .underline()
-            .small()
-            .min_w_0()
-            .max_width(px(if compact { 175. } else { 270. }))
-            .selected_index(selected)
-            .track_scroll(&self.tab_scroll)
-            .children(tabs)
+                    )
+                    .separator()
+                    .label("已打开的来源");
+                for tab in &engine.tabs {
+                    let id = tab.id;
+                    let svc = services.clone();
+                    let role = if engine.secondary_tab == Some(id) {
+                        "B · "
+                    } else {
+                        ""
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(format!(
+                            "{role}{}    {}",
+                            tab.title,
+                            format_badge(tab.session.format)
+                        ))
+                        .checked(engine.active_tab == id)
+                        .on_click(move |_, w, cx| {
+                            svc.dispatch(AppCommand::SwitchTab(id), Some(w), cx)
+                        }),
+                    );
+                }
+                let active = engine.active_tab();
+                let id = active.id;
+                let problems = owner.clone();
+                let close = services.clone();
+                let total = active.session.diagnostics.len();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new(format!("查看来源问题  {total}"))
+                            .icon(IconName::ListChecks)
+                            .on_click(move |_, _, cx| {
+                                let _ = problems
+                                    .update(cx, |_, cx| cx.emit(TopBarEvent::ShowProblems(id)));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("关闭当前来源    ⌘W")
+                            .icon(IconName::X)
+                            .on_click(move |_, w, cx| {
+                                close.dispatch(AppCommand::CloseTab(id), Some(w), cx)
+                            }),
+                    )
+            },
+        )
     }
 }
 
 fn export_picker(services: AppServices, compact: bool) -> impl IntoElement {
-    Button::new("top-export-menu")
-        .icon(IconName::Download)
-        .when(!compact, |btn| btn.label("Export").dropdown_caret(true))
-        .tooltip("Choose a frame range or save a Doctor report")
-        .xsmall()
-        .ghost()
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _w, cx| {
-            let slice = services.clone();
-            let report = services.clone();
-            let tab = services.engine.read(cx).active_tab();
-            let available = super::export_dialog::available(tab);
-            menu.item(
-                PopupMenuItem::new(if available {
-                    "Export frame range…"
-                } else {
-                    "No exportable media"
-                })
-                .icon(IconName::Scissors)
-                .disabled(!available)
+    toolbar_icon(
+        primary("top-export-menu"),
+        IconName::Download,
+        "导出",
+        compact,
+    )
+    .tooltip("导出媒体范围或分析报告")
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+        let slice = services.clone();
+        let report = services.clone();
+        let available = super::export_dialog::available(services.engine.read(cx).active_tab());
+        menu.item(
+            PopupMenuItem::new(if available {
+                "导出媒体范围…"
+            } else {
+                "当前来源没有可导出的媒体"
+            })
+            .icon(IconName::Scissors)
+            .disabled(!available)
+            .on_click(move |_, w, cx| slice.dispatch(AppCommand::RequestExportSlice, Some(w), cx)),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("分析报告 · Markdown / JSON…")
+                .icon(IconName::FileText)
                 .on_click(move |_, w, cx| {
-                    slice.dispatch(AppCommand::RequestExportSlice, Some(w), cx);
+                    report.dispatch(AppCommand::RequestExportReport, Some(w), cx)
                 }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new("Doctor Report (Markdown / JSON)…")
-                    .icon(IconName::FileText)
-                    .on_click(move |_, w, cx| {
-                        report.dispatch(AppCommand::RequestExportReport, Some(w), cx);
-                    }),
-            )
-        })
+        )
+    })
 }
 
-fn tab_picker(services: AppServices) -> impl IntoElement {
-    Button::new("session-picker")
-        .icon(IconName::ChevronDown)
-        .xsmall()
-        .ghost()
-        .tooltip("Switch session")
-        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
-            let engine = &services.engine.read(cx).engine;
-            let mut menu = menu.scrollable(true);
-            for (i, tab) in engine.tabs.iter().enumerate() {
-                let id = tab.id;
-                let svc = services.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(format!("{}  {}", i + 1, tab.title))
-                        .checked(id == engine.active_tab)
-                        .on_click(move |_, window, cx| {
-                            svc.dispatch(AppCommand::SwitchTab(id), Some(window), cx);
-                        }),
-                );
-            }
-            menu
-        })
+fn position_list(services: AppServices, count: usize) -> impl IntoElement {
+    icon_button(
+        "position-list",
+        IconName::List,
+        format!("已标记的位置 · {count}"),
+    )
+    .when(count > 0, |b| {
+        b.w_auto().px(px(4.)).label(count.to_string())
+    })
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+        let tab = services.engine.read(cx).active_tab();
+        let session = tab.id;
+        let current = tab.current_position();
+        let mut menu = menu.scrollable(true).label("当前来源的标记");
+        if tab.position_count() == 0 {
+            return menu.label("点击书签图标，保存当前视图和选择");
+        }
+        for mark in tab.position_marks() {
+            let view = view_name(mark.view);
+            let label = super::status_bar::anchor_label(mark.anchor);
+            let location = mark
+                .field
+                .as_ref()
+                .map(|field| {
+                    let name = field.path.rsplit('.').next().unwrap_or(&field.path);
+                    match field.byte {
+                        Some(byte) => format!(" · {name} · 局部偏移 0x{byte:X}"),
+                        None => format!(" · {name}"),
+                    }
+                })
+                .unwrap_or_default();
+            let svc = services.clone();
+            let entry = mark.clone();
+            menu = menu.item(
+                PopupMenuItem::new(format!("{view}    {label}{location}"))
+                    .checked(mark == &current)
+                    .on_click(move |_, w, cx| {
+                        svc.dispatch(
+                            AppCommand::RecallPositionMark {
+                                session,
+                                position: Box::new(entry.clone()),
+                            },
+                            Some(w),
+                            cx,
+                        )
+                    }),
+            );
+        }
+        let svc = services.clone();
+        menu.separator().item(
+            PopupMenuItem::new("下一个标记")
+                .icon(IconName::ChevronRight)
+                .on_click(move |_, w, cx| svc.dispatch(AppCommand::NextPositionMark, Some(w), cx)),
+        )
+    })
 }
 
 fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> impl IntoElement {
-    Button::new("compare-picker")
-        .label(if compact { "A/B" } else { "Compare tabs" })
-        .xsmall()
-        .dropdown_caret(true)
-        .when(comparing, |btn| btn.primary())
-        .when(!comparing, |btn| btn.ghost())
-        .tooltip("Compare two open sources by time or record number")
-        .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
+    let label = if comparing {
+        "比较中"
+    } else {
+        "双帧对照"
+    };
+    let picker = toolbar_icon(tool("compare-picker"), IconName::Columns2, label, compact);
+    toggle(picker, comparing)
+        .accessibility_label("双帧对照与跨来源比较")
+        .tooltip("固定当前帧，或按时间和编号比较两个来源")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
             let engine = &services.engine.read(cx).engine;
+            let tab = engine.active_tab();
+            let pin = services.clone();
+            let (label, comparison, enabled) =
+                if let Some(VideoComparison::Pinned(id)) = tab.video_focus.comparison {
+                    (format!("取消固定 #{}", id.0), None, true)
+                } else if let StageDataKind::Video { frame_id, .. } = tab.stage_data {
+                    (
+                        format!("固定 #{}，与下一张选中的画面对照", frame_id.0),
+                        Some(VideoComparison::Pinned(frame_id)),
+                        true,
+                    )
+                } else {
+                    ("选中视频帧后可固定画面".into(), None, false)
+                };
             let mut menu = menu
                 .scrollable(true)
-                .label("Compare with a second source (B)");
+                .label("同一来源 · 双帧对照")
+                .item(
+                    PopupMenuItem::new(label)
+                        .icon(IconName::Pin)
+                        .disabled(!enabled || engine.secondary_tab.is_some())
+                        .on_click(move |_, w, cx| {
+                            pin.dispatch(
+                                AppCommand::SetAnalysisView(AnalysisView::Video),
+                                Some(w),
+                                cx,
+                            );
+                            pin.dispatch(AppCommand::SetVideoComparison(comparison), Some(w), cx);
+                        }),
+                )
+                .separator()
+                .label("跨来源比较 · 选择参考来源 B");
+            if engine.tabs.len() < 2 {
+                let open = services.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("打开另一份媒体…")
+                        .icon(IconName::FolderOpen)
+                        .on_click(move |_, w, cx| {
+                            open.dispatch(AppCommand::RequestOpenFileDialog, Some(w), cx)
+                        }),
+                );
+            }
             for (i, tab) in engine.tabs.iter().enumerate() {
                 let id = tab.id;
                 if id == engine.active_tab {
@@ -305,7 +312,7 @@ fn comparison_picker(services: AppServices, comparing: bool, compact: bool) -> i
                 menu = menu
                     .separator()
                     .item(
-                        PopupMenuItem::new("Stop comparing").on_click(move |_, window, cx| {
+                        PopupMenuItem::new("结束跨来源比较").on_click(move |_, window, cx| {
                             svc.dispatch(AppCommand::SetSecondaryTab(None), Some(window), cx);
                         }),
                     );
@@ -333,169 +340,68 @@ fn format_badge(format: InputFormat) -> &'static str {
 impl Render for TopBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = window.viewport_size().width;
-        let compact = width < px(940.);
-        let narrow = width < px(760.);
-        let sessions = self.session_tabs(width, compact, narrow, cx);
+        let layout = Workspace::current(width);
         let store = self.services.engine.read(cx);
-        let engine = &store.engine;
-        let live_bar_open = engine.live_bar_open;
-        let can_compare = engine.tabs.len() > 1;
-        let can_back = engine.active_tab().navigation.history.can_back();
-        let can_forward = engine.active_tab().navigation.history.can_forward();
-
-        let svc_back = self.services.clone();
-        let svc_fwd = self.services.clone();
-        let svc_open = self.services.clone();
-
-        div()
-            .h(crate::design::metrics().toolbar + px(6.))
-            .w_full()
-            .px_3()
-            .bg(colors::bg_panel())
-            .border_b_1()
-            .border_color(colors::border())
+        let tab = store.active_tab();
+        let marked = tab.position_marked();
+        let count = tab.position_count();
+        let mark = self.services.clone();
+        let comparing = store.engine.secondary_tab.is_some()
+            || matches!(tab.video_focus.comparison, Some(VideoComparison::Pinned(_)));
+        let actions = div()
+            .flex_none()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_2()
-            .when(narrow, |el| el.px_1().gap_1())
+            .gap(px(if layout.narrow { 1. } else { 4. }))
+            .text_color(colors::text_secondary())
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .when(narrow, |el| el.gap_1())
-                    .when(!narrow, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(colors::accent())
-                                .child("YAMS"),
-                        )
-                        .child(Separator::vertical().h(px(16.)))
-                    })
-                    .child(
-                        ButtonGroup::new("nav-history")
-                            .flex_none()
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .child(
-                                Button::new("nav-back-btn")
-                                    .icon(IconName::ChevronLeft)
-                                    .tooltip("Back · ⌥←")
-                                    .disabled(!can_back)
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_back.dispatch(
-                                            AppCommand::NavigateBack,
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                Button::new("nav-fwd-btn")
-                                    .icon(IconName::ChevronRight)
-                                    .tooltip("Forward · ⌥→")
-                                    .disabled(!can_forward)
-                                    .on_click(move |_ev, window, cx| {
-                                        svc_fwd.dispatch(
-                                            AppCommand::NavigateForward,
-                                            Some(window),
-                                            cx,
-                                        );
-                                    }),
-                            ),
-                    )
-                    .child(sessions)
-                    .when(can_compare, |el| {
-                        el.child(tab_picker(self.services.clone()))
-                            .child(comparison_picker(
-                                self.services.clone(),
-                                engine.secondary_tab.is_some(),
-                                compact,
-                            ))
-                    })
-                    .child(
-                        Button::new("open-file-btn")
-                            .icon(IconName::FolderOpen)
-                            .when(!compact, |btn| btn.label("Open"))
-                            .xsmall()
-                            .ghost()
-                            .tooltip_with_action(
-                                "Open media files · Compare two open sessions",
-                                &OpenFile,
-                                Some("AnalyzerWorkbench"),
-                            )
-                            .on_click(move |_ev, window, cx| {
-                                svc_open.dispatch(
-                                    AppCommand::RequestOpenFileDialog,
-                                    Some(window),
-                                    cx,
-                                );
-                            }),
-                    )
-                    .child({
-                        let btn = Button::new("live-pull-btn")
-                            .icon(IconName::Radio)
-                            .when(!compact, |btn| btn.label("Live"))
-                            .xsmall()
-                            .tooltip_with_action(
-                                "Open a new live stream",
-                                &ToggleLiveBar,
-                                Some("AnalyzerWorkbench"),
-                            )
-                            .on_click(cx.listener(|_this, _ev, _window, cx| {
-                                cx.emit(TopBarEvent::ToggleLiveBar);
-                            }));
-                        if live_bar_open {
-                            btn.primary()
+                toggle(
+                    icon_button(
+                        "mark-position",
+                        if marked {
+                            IconName::BookmarkCheck
                         } else {
-                            btn.ghost()
-                        }
-                    }),
+                            IconName::Bookmark
+                        },
+                        if marked {
+                            "移除当前位置标记"
+                        } else {
+                            "标记当前视图和位置"
+                        },
+                    ),
+                    marked,
+                )
+                .when(!layout.compact, |b| b.w_auto().px(px(6.)).label("标记"))
+                .on_click(move |_, w, cx| {
+                    mark.dispatch(AppCommand::TogglePositionMark, Some(w), cx)
+                }),
+            )
+            .child(position_list(self.services.clone(), count))
+            .when(!layout.narrow, |el| el.child(divider()))
+            .child(
+                toggle(
+                    icon_button("guide", IconName::BookOpen, "上下文讲解 · F1"),
+                    self.guide_open,
+                )
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::Guide))),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .when(narrow, |el| el.gap_1())
-                    .child(
-                        Button::new("locate")
-                            .icon(IconName::Search)
-                            .when(!compact, |button| button.label("Go to"))
-                            .xsmall()
-                            .ghost()
-                            .accessibility_label("Go to record, time, byte or field")
-                            .tooltip("Go to record, time, byte or field · ⌘G")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::Locate))),
-                    )
-                    .child(
-                        Button::new("cmd-palette-btn")
-                            .label(if compact { "⌘K" } else { "Commands  ⌘K" })
-                            .xsmall()
-                            .ghost()
-                            .tooltip("Command Palette (Cmd+K)")
-                            .on_click(cx.listener(|_this, _ev, _w, cx| {
-                                cx.emit(TopBarEvent::OpenCommandPalette);
-                            })),
-                    )
-                    .child(export_picker(self.services.clone(), compact))
-                    .child(
-                        Button::new("preferences")
-                            .icon(IconName::Settings)
-                            .small()
-                            .ghost()
-                            .tooltip("Appearance & layout · ⌘,")
-                            .accessibility_label("Appearance and layout")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::Preferences))),
-                    ),
+                icon_button("keyboard", IconName::Keyboard, "快捷键与区域导航")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::Keyboard))),
             )
+            .when(!layout.narrow, |el| el.child(divider()))
+            .child(comparison_picker(
+                self.services.clone(),
+                comparing,
+                layout.compact,
+            ))
+            .child(export_picker(self.services.clone(), layout.narrow));
+        masthead(
+            width,
+            self.sources((width * 0.22).min(px(315.)), cx),
+            command_button(layout)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(TopBarEvent::OpenCommandPalette))),
+            actions,
+        )
     }
 }

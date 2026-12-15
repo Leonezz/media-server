@@ -39,6 +39,38 @@ mod tests {
     }
 
     #[test]
+    fn choosing_a_mark_restores_exact_evidence_and_rejects_stale_menus() {
+        let mut engine = make_demo_engine();
+        let session = engine.active_tab;
+        let recall = |position: &NavEntry| AppCommand::RecallPositionMark {
+            session,
+            position: Box::new(position.clone()),
+        };
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Bitstream));
+        engine.reduce(AppCommand::SelectByteOffset(1));
+        let marked = engine.active_tab().current_position();
+        engine.reduce(AppCommand::TogglePositionMark);
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Timing));
+        engine.reduce(AppCommand::TogglePositionMark);
+        let origin = engine.active_tab().current_position();
+        assert_eq!(
+            engine.active_tab().position_marks().collect::<Vec<_>>(),
+            [&marked, &origin]
+        );
+        engine.reduce(recall(&marked));
+        assert_eq!(engine.active_tab().current_position(), marked);
+        engine.reduce(AppCommand::TogglePositionMark);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), origin);
+        assert!(engine.reduce(recall(&marked)).is_empty());
+        assert_eq!(engine.active_tab().current_position(), origin);
+        engine.reduce(AppCommand::SwitchTab(engine.tabs[1].id));
+        let other = engine.active_tab().current_position();
+        assert!(engine.reduce(recall(&origin)).is_empty());
+        assert_eq!(engine.active_tab().current_position(), other);
+    }
+
+    #[test]
     fn views_keep_one_selection_and_each_source_has_its_own_history() {
         let mut engine = make_demo_engine();
         let first = engine.active_tab;
@@ -1425,7 +1457,7 @@ mod tests {
         assert!(matches!(
             tab.stage_data,
             StageDataKind::Metadata {
-                label: "Packet",
+                kind: crate::MetadataKind::Packet,
                 ..
             }
         ));

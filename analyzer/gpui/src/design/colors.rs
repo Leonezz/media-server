@@ -131,3 +131,22 @@ pub fn escape() -> Hsla {
 pub fn escape_dim() -> Hsla {
     escape().opacity(0.16)
 }
+
+/// A selection in a mutually exclusive group is a raised neutral surface.
+/// Accents are reserved for actions and the active entity.
+pub fn choice() -> Hsla {
+    pair(0xffffff, 0x393f49)
+}
+pub fn rule() -> Hsla {
+    if current().high_contrast {
+        border()
+    } else {
+        pair(0xeceff2, 0x292e35)
+    }
+}
+pub fn playhead() -> Hsla {
+    pair(0xd43b42, 0xff737d)
+}
+pub fn good() -> Hsla {
+    pair(0x207451, 0x65d69c)
+}

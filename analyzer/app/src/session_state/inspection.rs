@@ -369,6 +369,29 @@ impl SessionState {
         }
     }
 
+    /// Collapse only the roots currently shown by the layer filter. Keep
+    /// the byte cursor and all nested expansion choices for Reveal.
+    pub(crate) fn fold_syntax_roots(&mut self) {
+        if self.syntax_scope.path_only {
+            return;
+        }
+        for row in self
+            .syntax_rows()
+            .into_iter()
+            .filter(|r| r.depth == 0 && r.has_children)
+        {
+            let owner = if row.enclosing {
+                self.packet_branch.as_ref().map(|branch| &branch.parent)
+            } else {
+                self.inspect_view.as_ref()
+            };
+            if let Some(view) = owner {
+                self.collapsed_paths
+                    .insert((view.target, view.tree.node_path(row.id)));
+            }
+        }
+    }
+
     pub fn syntax_rows(&self) -> Vec<SyntaxRow> {
         let Some(view) = &self.inspect_view else {
             return vec![];

@@ -421,6 +421,14 @@ impl WorkspaceEngine {
                 effects.extend(self.active_tab_mut().next_position_mark());
                 self.reveal_selection(&mut effects);
             }
+            AppCommand::RecallPositionMark { session, position } => {
+                if session == self.active_tab
+                    && let Some(next) = self.active_tab_mut().recall_mark(&position)
+                {
+                    effects.extend(next);
+                    self.reveal_selection(&mut effects);
+                }
+            }
             AppCommand::BrowseRecords(list) => {
                 let tab = self.active_tab_mut();
                 if tab.can_browse(list) {
@@ -628,9 +636,16 @@ impl WorkspaceEngine {
                     self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
                 }
             }
+            AppCommand::TraceDecodeTime(frame) => {
+                effects.extend(self.active_tab_mut().trace_decode_time(frame));
+                self.reveal_selection(&mut effects);
+            }
             AppCommand::TraceFrame { frame, http } => {
                 effects.extend(self.active_tab_mut().trace_frame(frame, http));
                 self.reveal_selection(&mut effects);
+            }
+            AppCommand::FoldSyntaxRoots => {
+                self.active_tab_mut().fold_syntax_roots();
             }
             AppCommand::RevealSyntaxField => {
                 self.active_tab_mut().reveal_field();

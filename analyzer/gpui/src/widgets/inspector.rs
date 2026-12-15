@@ -33,7 +33,21 @@ impl Focusable for MediaInspector {
 
 impl MediaInspector {
     pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
+        let mut reading = None;
         let subscriptions = vec![
+            cx.observe(&services.audio_context, move |_, audio, cx| {
+                // Transport ticks repaint the stage, never recompute the
+                // per-frame inspection table while the cursor is unchanged.
+                let next = audio
+                    .read(cx)
+                    .plot
+                    .as_ref()
+                    .map(|p| (p.image.id, p.probe, p.gap_selection()));
+                if next != reading {
+                    reading = next;
+                    cx.notify();
+                }
+            }),
             cx.observe(&services.engine, |_, _, cx| cx.notify()),
             cx.observe(&services.viewport, |this, _, cx| {
                 if this
@@ -59,26 +73,18 @@ impl MediaInspector {
         let tab = self.services.engine.read(cx).active_tab();
         let session = &tab.session;
         let Some(point) = TimingPoint::new(session, id) else {
-            return note("Record unavailable");
+            return note("记录不可用");
         };
         let video = tab.analysis_view == AnalysisView::Video;
         let mut meta = group()
+            .child(heading("记录与时间戳"))
             .child(value(
-                "Record size",
+                "记录大小",
                 format!("{} B", session.frame_byte_len(id)),
             ))
             .child(value(
-                "Track",
-                format!(
-                    "T{} · {} {}",
-                    point.track.0,
-                    point.packets,
-                    if point.packets == 1 {
-                        "packet"
-                    } else {
-                        "packets"
-                    }
-                ),
+                "轨道",
+                format!("T{} · {} 个包", point.track.0, point.packets),
             ))
             .when_some(point.pts, |el, pts| {
                 el.child(value("PTS", format_micros(pts)))
@@ -87,7 +93,7 @@ impl MediaInspector {
                 el.child(value("DTS", format_micros(dts)))
             })
             .when_some(point.arrival, |el, time| {
-                el.child(value("First arrival", format_micros(time)))
+                el.child(value("首包到达", format_micros(time)))
             });
         if video {
             meta = meta
@@ -98,7 +104,7 @@ impl MediaInspector {
                 .when_some(point.poc, |el, poc| el.child(value("POC", poc.to_string())));
         }
         if point.pts.is_none() && point.dts.is_none() {
-            meta = meta.child(note("No media timestamps in this source."));
+            meta = meta.child(note("该来源没有媒体时间戳。"));
         }
         meta
     }
@@ -106,14 +112,14 @@ impl MediaInspector {
     fn gap(&self, cx: &App) -> Div {
         let tab = self.services.engine.read(cx).active_tab();
         let mut content = group()
-            .child(heading("Coverage gap"))
+            .child(heading("时间缺口"))
             .when_some(tab.presentation_position(), |el, (_, time)| {
-                el.child(value("Cursor", format_micros(time)))
+                el.child(value("光标", format_micros(time)))
             })
             .child(note(if tab.analysis_view == AnalysisView::Audio {
-                "No decoded samples at this time. A gap does not establish silence or packet loss."
+                "此处没有解码样本，无法据此判定静音或丢包。"
             } else {
-                "No picture covers this time."
+                "该时刻没有对应画面。"
             }));
         for (i, id) in tab.gap_neighbors().into_iter().enumerate() {
             let Some(id) = id else { continue };
@@ -122,9 +128,9 @@ impl MediaInspector {
             };
             let start = time.micros();
             let (label, at) = match (i, tab.session.audio_duration_us(id)) {
-                (0, Some(duration)) => ("Previous end", start.saturating_add_unsigned(duration)),
-                (0, None) => ("Previous PTS", start),
-                _ => ("Next PTS", start),
+                (0, Some(duration)) => ("前帧结束", start.saturating_add_unsigned(duration)),
+                (0, None) => ("前帧 PTS", start),
+                _ => ("后帧 PTS", start),
             };
             content = content.child(value(label, format_micros(at)));
         }
@@ -153,10 +159,16 @@ impl Render for MediaInspector {
         if tab.media_gap() {
             return outer.child(details.child(self.gap(cx)));
         }
+        if audio
+            && tab.audio_focus.scope == analyzer_app::AudioScope::Context
+            && let Some(gap) = audio::inspector::gap(&self.services, cx)
+        {
+            return outer.child(details.child(gap));
+        }
         let id = match (&tab.stage_data, view) {
             (StageDataKind::Video { frame_id, .. }, AnalysisView::Video)
             | (StageDataKind::Audio { frame_id, .. }, AnalysisView::Audio) => *frame_id,
-            _ => return outer.child(group().child(note("Select a media frame for measurements."))),
+            _ => return outer.child(group().child(note("选中媒体帧后可查看测量。"))),
         };
         let body = if audio {
             audio::inspector::measurements(&self.services, cx)
@@ -166,14 +178,19 @@ impl Render for MediaInspector {
         let svc = self.services.clone();
         outer
             .child(
-                card_title(if audio { "Frame levels" } else { "Picture" }).child(
+                card_title(if audio {
+                    "音频帧测量"
+                } else {
+                    "画面检查器"
+                })
+                .child(
                     div()
                         .text_size(metrics().font)
                         .text_color(colors::accent())
                         .child(format!("#{}", id.0)),
                 ),
             )
-            .child(details.child(self.metadata(id, cx)).child(body))
+            .child(details.child(body).child(self.metadata(id, cx)))
             .child(
                 div()
                     .flex_none()
@@ -185,7 +202,12 @@ impl Render for MediaInspector {
                             .small()
                             .ghost()
                             .w_full()
-                            .label("View bitstream")
+                            .label(if audio {
+                                "核对音频载荷"
+                            } else {
+                                "检查当前帧码流"
+                            })
+                            .icon(gpui::assets::IconName::FileCode)
                             .on_click(move |_, w, cx| {
                                 svc.dispatch(
                                     AppCommand::OpenInView {
@@ -199,6 +221,37 @@ impl Render for MediaInspector {
                     ),
             )
     }
+}
+
+pub(crate) fn stepper(services: &AppServices, audio: bool) -> Div {
+    let frame = if audio { "音频帧" } else { "视频帧" };
+    let step = |forward: bool| {
+        let target = services.clone();
+        let label = format!("{}{}", if forward { "下一" } else { "上一" }, frame);
+        crate::components::icon_button(
+            ("media-step", usize::from(forward)),
+            if forward {
+                gpui::assets::IconName::ChevronRight
+            } else {
+                gpui::assets::IconName::ChevronLeft
+            },
+            label,
+        )
+        .on_click(move |_, w, cx| {
+            target.dispatch(
+                AppCommand::StepFrame(if forward { 1 } else { -1 }),
+                Some(w),
+                cx,
+            )
+        })
+    };
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(step(false))
+        .child(step(true))
 }
 
 pub(crate) fn group() -> Div {

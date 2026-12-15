@@ -7,29 +7,60 @@ use image::{
     imageops::{FilterType, resize},
 };
 
+/// The same frame can appear as a small timeline cell or a large poster.
+/// Include its intended display size in the cache key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThumbnailRequest {
+    Timeline(FrameId),
+    Card(FrameId),
+    Poster(FrameId),
+}
+
+impl From<FrameId> for ThumbnailRequest {
+    fn from(id: FrameId) -> Self {
+        Self::Timeline(id)
+    }
+}
+
+impl ThumbnailRequest {
+    fn size(self, width: u32, height: u32) -> (u32, u32) {
+        let (max_w, max_h) = match self {
+            Self::Timeline(_) => (96., 54.),
+            Self::Card(_) => (256., 144.),
+            Self::Poster(_) => (960., 540.),
+        };
+        let scale = (max_w / width as f32).min(max_h / height as f32).min(1.);
+        let scaled = |dim| ((dim as f32 * scale).round() as u32).max(1);
+        (scaled(width), scaled(height))
+    }
+}
+
 /// One result for each requested record, including unavailable pictures.
 /// Callers supply only the visible rows in source order. Keep one decoder for
 /// adjacent pictures and never run a scan of the rest of the recording.
-pub fn build(
+pub fn build<K: Copy + Into<ThumbnailRequest>>(
     session: &AnalysisSession,
-    ids: &[FrameId],
+    ids: &[K],
     cancelled: &AtomicBool,
-) -> Vec<(FrameId, Option<RgbaImage>)> {
+) -> Vec<(K, Option<RgbaImage>)> {
     let stopped = || cancelled.load(Ordering::Relaxed);
     let mut decoder = HybridVideoDecoder::new();
     ids.iter()
         .copied()
         .take_while(|_| !stopped())
-        .map(|id| (id, thumbnail(session, &mut decoder, id, stopped)))
+        .map(|id| (id, thumbnail(session, &mut decoder, id.into(), stopped)))
         .collect()
 }
 
 fn thumbnail(
     session: &AnalysisSession,
     decoder: &mut HybridVideoDecoder,
-    id: FrameId,
+    request: ThumbnailRequest,
     stopped: impl Fn() -> bool,
 ) -> Option<RgbaImage> {
+    let (ThumbnailRequest::Timeline(id)
+    | ThumbnailRequest::Card(id)
+    | ThumbnailRequest::Poster(id)) = request;
     let record = session.frame(id)?;
     if record.is_corrupted || !matches!(record.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
         return None;
@@ -54,25 +85,28 @@ fn thumbnail(
     if stopped() {
         return None;
     }
-    let scale = (96.0 / frame.width as f32)
-        .min(54.0 / frame.height as f32)
-        .min(1.0);
-    let width = ((frame.width as f32 * scale).round() as u32).max(1);
-    let height = ((frame.height as f32 * scale).round() as u32).max(1);
+    let (width, height) = request.size(frame.width, frame.height);
     // Sample at twice the thumbnail resolution. This avoids allocating and
     // converting a full-size BGRA image for every 4K/8K keyframe.
     let sw = (2 * width).min(frame.width);
     let sh = (2 * height).min(frame.height);
-    let src = RgbaImage::from_fn(sw, sh, |x, y| {
-        let x = (2 * x + 1) * frame.width / (2 * sw);
-        let y = (2 * y + 1) * frame.height / (2 * sh);
-        let pixel = frame
-            .probe_pixel(x, y)
-            .expect("sample inside decoded picture");
-        Rgba([pixel.b, pixel.g, pixel.r, 255])
-    });
-
-    Some(resize(&src, width, height, FilterType::Triangle))
+    let mut src = RgbaImage::new(sw, sh);
+    for (y, row) in src.rows_mut().enumerate() {
+        if y % 16 == 0 && stopped() {
+            return None;
+        }
+        let y = (2 * y as u32 + 1) * frame.height / (2 * sh);
+        for (x, sample) in row.enumerate() {
+            let x = (2 * x as u32 + 1) * frame.width / (2 * sw);
+            let pixel = frame.probe_pixel(x, y)?;
+            *sample = Rgba([pixel.b, pixel.g, pixel.r, 255]);
+        }
+    }
+    if (sw, sh) == (width, height) {
+        Some(src)
+    } else {
+        Some(resize(&src, width, height, FilterType::Triangle))
+    }
 }
 
 #[cfg(test)]
@@ -86,6 +120,17 @@ mod tests {
             .into_iter()
             .filter_map(|(id, image)| Some((id, image?)))
             .collect()
+    }
+
+    #[test]
+    fn preview_geometry_matches_its_surface_without_upscaling() {
+        let id = FrameId(42);
+        let poster = ThumbnailRequest::Poster(id);
+        assert_eq!(poster.size(3840, 2160), (960, 540));
+        assert_eq!(poster.size(640, 360), (640, 360));
+        assert_eq!(poster.size(1080, 1920), (304, 540));
+        assert_eq!(ThumbnailRequest::Card(id).size(3840, 2160), (256, 144));
+        assert_eq!(ThumbnailRequest::from(id).size(3840, 2160), (96, 54));
     }
 
     #[test]

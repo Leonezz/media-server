@@ -1,18 +1,18 @@
 //! Compare two native filter observations and their signed difference.
 
+use super::matrix::{Grid, component_picker, select, sign_key};
+use crate::{
+    components::{choice, control_group, icon_button, tool},
+    design::colors,
+    stores::AppServices,
+};
 use analyzer_app::{FilterReport, FilterStep, ReconstructionSelection, project_filters};
 use analyzer_core::prediction::PredictionTrace;
 use gpui::{
     AnyElement, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement as _, Styled, assets::IconName, div, px,
 };
-use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonGroup},
-};
-
-use super::matrix::{Grid, component_picker, select, sign_key, toggle};
-use crate::{design::colors, stores::AppServices};
+use gpui_kit::component::button::Button;
 
 fn move_to(
     services: &AppServices,
@@ -22,10 +22,7 @@ fn move_to(
 ) -> Button {
     let svc = services.clone();
     selection.filter_cell = index;
-    button
-        .xsmall()
-        .outline()
-        .on_click(move |_, _, cx| select(&svc, selection, cx))
+    button.on_click(move |_, _, cx| select(&svc, selection, cx))
 }
 
 fn row() -> Div {
@@ -42,7 +39,7 @@ fn controls(
     let mut controls = row().child(component_picker(services, selection)).child(
         div()
             .text_color(colors::warning())
-            .child(format!("Pixel ({x}, {y})")),
+            .child(format!("像素 ({x}, {y})")),
     );
     let Some(report) = report else {
         return controls;
@@ -50,41 +47,41 @@ fn controls(
     let side = report.area.width;
     let depth = trace.reconstruction.bit_depth;
     if report.choices.len() > 1 {
-        let mut stages = ButtonGroup::new("filter-step").xsmall();
+        let mut stages = control_group();
         for &step in report.choices {
             let mut next = selection;
             next.filter_step = Some(step);
             let tip = match step {
-                FilterStep::Deblock => "Deblocked minus pre-filter",
-                FilterStep::Sao => "Sample adaptive offset · After SAO minus deblocked",
-                FilterStep::Total => "After SAO minus pre-filter",
+                FilterStep::Deblock => "去块滤波后减去滤波前",
+                FilterStep::Sao => "SAO 后减去去块滤波后",
+                FilterStep::Total => "SAO 后减去滤波前",
             };
-            let button = Button::new(("filter-step", step as usize))
+            let svc = services.clone();
+            let button = choice(("filter-step", step as usize), step == report.step)
                 .label(step.label())
                 .tooltip(tip);
-            stages = stages.child(toggle(services, button, step == report.step, next));
+            stages = stages.child(button.on_click(move |_, _, cx| select(&svc, next, cx)));
         }
         controls = controls.child(stages);
     }
-    controls = controls.child(format!("{}/{} changed", report.changed, side * side));
+    controls = controls.child(format!("变化 {}/{}", report.changed, side * side));
     if let Some([prev, next]) = report.adjacent_changes {
         controls = controls
             .child(move_to(
                 services,
                 selection,
                 Some(prev),
-                Button::new("prev-filter-change")
-                    .icon(IconName::ChevronLeft)
-                    .tooltip("Previous changed sample in raster order"),
+                icon_button("prev-filter-change", IconName::ChevronLeft, "上一处变化")
+                    .tooltip("按行查看上一个有变化的采样点"),
             ))
             .child(move_to(
                 services,
                 selection,
                 Some(next),
-                Button::new("next-filter-change")
+                tool("next-filter-change")
                     .icon(IconName::ChevronRight)
-                    .label("Next change")
-                    .tooltip("Next changed sample in raster order"),
+                    .label("下一处变化")
+                    .tooltip("按行查看下一个有变化的采样点"),
             ));
     }
     if report.locked != report.selected {
@@ -92,17 +89,17 @@ fn controls(
             services,
             selection,
             None,
-            Button::new("filter-lock")
+            tool("filter-lock")
                 .icon(IconName::LocateFixed)
-                .label("Locked sample")
-                .tooltip("Return all three cursors to the gold marker"),
+                .label("返回锁定点")
+                .tooltip("将三个矩阵的光标都移回锁定点"),
         ));
     }
 
     controls
         .child(div().flex_1())
         .child(div().text_color(colors::text_secondary()).child(format!(
-            "{depth}-bit · {side}×{side} from ({}, {})",
+            "{depth}-bit · {side}×{side} · 起点 ({}, {})",
             report.area.x, report.area.y
         )))
 }
@@ -216,7 +213,7 @@ pub(super) fn render(
                         .child(
                             div()
                                 .text_color(colors::text_secondary())
-                                .child("Click or drag to inspect"),
+                                .child("点击或拖动查看同一位置"),
                         )
                         .child(div().text_color(colors::text_secondary()).child(sign_key())),
                 )

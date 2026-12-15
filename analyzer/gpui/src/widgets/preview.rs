@@ -1,7 +1,7 @@
 //! A compact read-only view of the selected media for Timing and A/B.
 //! Full inspection tools belong to the Audio and Video views.
 use crate::{
-    components::StatusBadge,
+    components::{StatusBadge, tool, workspace::view_name},
     design::colors,
     stores::{AppServices, EngineStore},
 };
@@ -11,16 +11,12 @@ use gpui::{
     App, IntoElement, ObjectFit, ParentElement, Styled, StyledImage as _, div, img,
     prelude::FluentBuilder, px,
 };
-use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
-};
 
 #[derive(Clone, Copy)]
 pub(super) enum PreviewRole {
     Timing,
     Primary,
-    Secondary { unmatched: bool },
+    Secondary { unmatched: bool, stacked: bool },
 }
 
 pub(super) fn render(
@@ -31,7 +27,14 @@ pub(super) fn render(
     cx: &App,
 ) -> impl IntoElement {
     let secondary = matches!(role, PreviewRole::Secondary { .. });
-    let unmatched = matches!(role, PreviewRole::Secondary { unmatched: true });
+    let unmatched = matches!(
+        role,
+        PreviewRole::Secondary {
+            unmatched: true,
+            ..
+        }
+    );
+    let stacked = matches!(role, PreviewRole::Secondary { stacked: true, .. });
     let timing_view = matches!(role, PreviewRole::Timing);
     let frame = tab
         .selection
@@ -71,24 +74,24 @@ pub(super) fn render(
                     details.push_str(" · ");
                     details.push_str(channel.label());
                     image = picture;
-                    "Picture unavailable".to_owned()
+                    "无法预览画面".to_owned()
                 }
-                None => "Decoding…".to_owned(),
+                None => "正在解码…".to_owned(),
             }
         } else {
             frame.summary.clone()
         }
     } else if unmatched {
-        "No matching frame. Try frame index or independent selections.".to_owned()
+        "没有匹配的帧。可以按记录编号对齐，或分别定位。".to_owned()
     } else if timing_view {
-        "Select a media frame for a preview, or open the record in Bitstream.".to_owned()
+        "选择媒体帧预览，或在「码流」中查看这条记录。".to_owned()
     } else {
-        "Select a frame to compare".to_owned()
+        "选择要比较的帧".to_owned()
     };
     let badge = if !secondary {
-        StatusBadge::new("A · Active").accent()
+        StatusBadge::new("A · 当前").accent()
     } else {
-        StatusBadge::new("B · Comparison").config()
+        StatusBadge::new("B · 对照").config()
     };
     let canvas = div()
         .relative()
@@ -124,16 +127,18 @@ pub(super) fn render(
         view => view,
     };
     div()
-        .when(timing_view, |el| el.w_full())
+        .when(timing_view, |el| el.size_full())
         .when(!timing_view, |el| el.flex_1())
         .min_w_0()
-        .h_full()
+        .min_h_0()
         .overflow_hidden()
         .flex()
         .flex_col()
         .text_xs()
         .when(secondary, |el| {
-            el.border_l_1().border_color(colors::border())
+            el.when(stacked, |el| el.border_t_1())
+                .when(!stacked, |el| el.border_l_1())
+                .border_color(colors::border())
         })
         .when(!timing_view, |el| {
             el.child(
@@ -176,17 +181,15 @@ pub(super) fn render(
                             colors::text_secondary()
                         })
                         .child(if warning {
-                            format!("Damaged · {details}")
+                            format!("受损 · {details}")
                         } else {
                             details
                         }),
                 )
                 .when(timing_view, |el| {
                     el.child(
-                        Button::new("open-preview-view")
-                            .xsmall()
-                            .ghost()
-                            .label(format!("Open {}", view.label()))
+                        tool("open-preview-view")
+                            .label(format!("查看{}", view_name(view)))
                             .on_click(move |_, w, cx| {
                                 more.dispatch(AppCommand::SetAnalysisView(view), Some(w), cx);
                             }),
