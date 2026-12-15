@@ -148,13 +148,6 @@ pub(crate) fn format_decimal(val: f64) -> String {
     }
 }
 
-pub(crate) const fn is_valid_xml_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
-    )
-}
-
 fn parse_unsigned_digits_f64(num_str: &str, allow_fraction: bool) -> Option<f64> {
     if num_str.is_empty() {
         return None;

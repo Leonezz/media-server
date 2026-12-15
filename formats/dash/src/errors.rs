@@ -40,3 +40,16 @@ pub enum DashFormatError {
 }
 
 pub type DashFormatResult<T> = Result<T, DashFormatError>;
+
+impl From<wire_codec::xml::XmlError> for DashFormatError {
+    fn from(error: wire_codec::xml::XmlError) -> Self {
+        use wire_codec::xml::XmlError;
+        match error {
+            XmlError::NestingTooDeep { max } => Self::NestingTooDeep { max },
+            XmlError::MismatchedClosingTag { expected, found } => {
+                Self::MismatchedClosingTag { expected, found }
+            }
+            XmlError::Invalid(detail) => Self::InvalidXml(detail),
+        }
+    }
+}

@@ -13,6 +13,8 @@ pub mod errors;
 pub mod inspect;
 pub mod nalu;
 pub mod traits;
+#[cfg(feature = "xml")]
+pub mod xml;
 
 pub use bit_reader::{BitRead, LsbBitReader, MsbBitReader, RbspBitReader};
 pub use bit_writer::{BitWrite, LsbBitWriter, MsbBitWriter};

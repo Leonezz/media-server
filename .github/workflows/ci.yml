@@ -33,7 +33,9 @@ jobs:
               exit 1
             fi
           }
-          check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features
+          check_deps wire-codec 'tokio|tokio-util|stream-center|quick-xml' --no-default-features
+          check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
+          cargo test -p wire-codec --no-default-features --features xml
           check_deps webrtc-signaling 'stream-center|webrtc-server|http-server|axum|hyper'
           check_deps rtp-formats 'codec-[a-z0-9-]+|utils|sdp-formats|media-core' --no-default-features
           cargo test -p rtp-formats --no-default-features

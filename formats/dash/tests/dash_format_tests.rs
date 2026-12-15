@@ -587,3 +587,62 @@ fn xml_element_nesting_depth_enforces_max_across_parse_and_inspect() {
     assert_eq!(diag.span.byte_range().start, fail_offset_plain);
     assert_eq!(&too_deep_xml[diag.span.byte_range()], "<ext>");
 }
+
+#[test]
+fn xml_cursor_keeps_raw_utf8_ranges_while_decoding_escaped_values() {
+    let xml = "\u{feff}<?xml version='1.0'?><!--开头--><d:MPD xmlns:d='urn:mpeg:dash:schema:mpd:2011' profiles='x&amp;y' minBufferTime='PT1S'><d:Period id='甲&amp;乙'><BaseURL>前<![CDATA[<a>]]>&amp;&#x4E2D;</BaseURL><Extra value='a>b'><Extra/>text</Extra></d:Period></d:MPD>";
+    let report = Mpd::inspect_text(xml);
+    let parsed = parse_mpd(xml).unwrap();
+    assert_eq!(report.parsed.unwrap(), parsed);
+    assert_eq!(parsed.profiles, "x&y");
+    assert_eq!(parsed.periods[0].base_url.as_deref(), Some("前<a>&中"));
+    for (path, expected) in [
+        ("profiles", "x&amp;y"),
+        ("period[0].id", "甲&amp;乙"),
+        (
+            "period[0]",
+            &xml[xml.find("<d:Period").unwrap()..xml.find("</d:MPD>").unwrap()],
+        ),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(&xml[node.span.byte_range()], expected);
+    }
+}
+
+#[test]
+fn xml_token_errors_in_skipped_subtrees_keep_the_same_failure_offset() {
+    use wire_codec::{InspectTextReader, PlainTextReader, TextCursor};
+    for bad in [
+        "<a:x></b:x>",
+        "<x a='1'a2='2'/>",
+        "<x>&unknown;</x>",
+        "<x>&#1;</x>",
+        "<x><!--a--b--></x>",
+        "<x><![CDATA[bad</x>",
+        "<!DOCTYPE x>",
+    ] {
+        let xml = format!(
+            "<MPD profiles='p' minBufferTime='PT1S'><Period><ext>{bad}</ext></Period></MPD>"
+        );
+        let mut plain = PlainTextReader::new(&xml);
+        let mut inspect = InspectTextReader::new_root(Mpd::SCHEMA.root, &xml);
+        let plain_err = Mpd::decode_text(&mut plain).expect_err(bad);
+        let result = Mpd::decode_text(&mut inspect);
+        assert_eq!(plain.current_offset(), inspect.current_offset(), "{bad}");
+        let report = inspect.finish(result);
+        assert_eq!(
+            report.parsed.unwrap_err().to_string(),
+            plain_err.to_string(),
+            "{bad}"
+        );
+        let diag = report.tree.diagnostics.first().expect("XML error location");
+        assert_eq!(
+            diag.span.byte_range().start,
+            plain.current_offset(),
+            "{bad}"
+        );
+    }
+}

@@ -2,12 +2,14 @@
 
 use std::fmt::Write;
 
+use wire_codec::xml::{is_valid_xml_char, write_escaped};
+
 use crate::{
     errors::{DashFormatError, DashFormatResult},
     mpd::Mpd,
     types::{
         AdaptationSet, IsoDuration, Period, Representation, SegmentTemplate, ServiceDescription,
-        UtcTiming, format_decimal, is_valid_xml_char,
+        UtcTiming, format_decimal,
     },
 };
 
@@ -424,19 +426,4 @@ fn write_text_elem<W: Write>(out: &mut W, indent: &str, tag: &str, text: &str) -
     write!(out, "{indent}<{tag}>")?;
     write_escaped(out, text)?;
     writeln!(out, "</{tag}>")
-}
-
-fn write_escaped<W: Write>(out: &mut W, s: &str) -> std::fmt::Result {
-    for ch in s.chars() {
-        match ch {
-            '&' => out.write_str("&amp;")?,
-            '<' => out.write_str("&lt;")?,
-            '>' => out.write_str("&gt;")?,
-            '"' => out.write_str("&quot;")?,
-            '\'' => out.write_str("&apos;")?,
-            other if is_valid_xml_char(other) => out.write_char(other)?,
-            _ => {}
-        }
-    }
-    Ok(())
 }
