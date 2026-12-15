@@ -354,7 +354,7 @@ impl SessionState {
             self.set_analysis_view(view)
         } else {
             self.navigation.history.push(self.current_position());
-            self.live.following = false;
+            self.live.pin();
             self.analysis_view = view;
             self.select_anchor(anchor, false)
         };

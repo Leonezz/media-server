@@ -85,40 +85,38 @@ impl StagePresenter for MessageStagePresenter {
             ),
             _ => return div().into_any_element(),
         };
+        let tab = ctx.services.engine.read(cx).active_tab();
+        // The selected split tag owns another node namespace. Stage actions
+        // still describe the enclosing HTTP record.
+        let enclosing = tab.packet_branch.as_ref().filter(|_| transport.is_some());
+        let view = enclosing
+            .map(|branch| &branch.parent)
+            .or(tab.inspect_view.as_ref());
         let packet_links = transport.and_then(|id| {
-            let tab = ctx.services.engine.read(cx).active_tab();
-            let view = tab.inspect_view.as_ref()?;
-            let count = view.transport_packet_nodes().count();
+            let count = view?.transport_packet_nodes().count();
             (count != 0).then_some((id, count))
         });
         let mono_font = cx.theme().mono_font_family.clone();
         // Target the first marker so the existing inspector also unfolds both
         // the script_data scope and its first AMF value, even after a collapse.
-        let inspect_action = ctx
-            .services
-            .engine
-            .read(cx)
-            .active_tab()
-            .inspect_view
-            .as_ref()
-            .and_then(|view| {
-                if matches!(view.backing, ByteBacking::Http { .. }) {
-                    return view
-                        .tree
-                        .nodes
-                        .first()
-                        .map(|node| ("检查 HTTP 字段", node.id));
-                }
-                if view.target != InspectTarget::FlvTag {
-                    return None;
-                }
-                view.tree
+        let inspect_action = view.and_then(|view| {
+            if matches!(view.backing, ByteBacking::Http { .. }) {
+                return view
+                    .tree
                     .nodes
-                    .iter()
-                    .skip_while(|node| node.name() != "script_data")
-                    .find(|node| node.name() == "marker")
-                    .map(|node| ("展开 AMF0", node.id))
-            });
+                    .first()
+                    .map(|node| ("检查 HTTP 字段", node.id));
+            }
+            if view.target != InspectTarget::FlvTag {
+                return None;
+            }
+            view.tree
+                .nodes
+                .iter()
+                .skip_while(|node| node.name() != "script_data")
+                .find(|node| node.name() == "marker")
+                .map(|node| ("展开 AMF0", node.id))
+        });
 
         let mut body = div()
             .id((gpui::ElementId::from("message-scroll"), self.key()))
@@ -136,6 +134,7 @@ impl StagePresenter for MessageStagePresenter {
 
         if let Some((label, id)) = inspect_action {
             let svc = ctx.services.clone();
+            let leave_packet = enclosing.is_some();
             let inspect = action("inspect-message")
                 .outline()
                 .label(label)
@@ -151,6 +150,9 @@ impl StagePresenter for MessageStagePresenter {
                         Some(w),
                         cx,
                     );
+                    if leave_packet {
+                        svc.dispatch(AppCommand::LeavePacket, Some(w), cx);
+                    }
                     svc.dispatch(AppCommand::SelectSyntaxNode(id), Some(w), cx);
                 });
             let mut actions = div().flex().gap_2().flex_wrap().child(inspect);

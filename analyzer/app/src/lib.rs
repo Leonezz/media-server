@@ -1191,8 +1191,7 @@ mod tests {
         assert_eq!(live.session.source_id, source.source_id);
     }
 
-    #[test]
-    fn linked_live_secondary_preserves_sync_until_unlocked() {
+    fn linked_live_pair() -> (WorkspaceEngine, AnalysisSession) {
         let mut engine = make_demo_engine();
         let primary = engine.active_tab;
         let target = engine.active_tab().selection.selected_frame;
@@ -1203,7 +1202,7 @@ mod tests {
         let AppEffect::StartLiveCapture { task_id, .. } = effects[0] else {
             panic!()
         };
-        let mut snapshot = (*engine.tabs[1].session).clone();
+        let snapshot = (*engine.tabs[1].session).clone();
         engine.apply_event(AppEvent::LiveSessionStarted {
             task_id,
             title: "live".into(),
@@ -1218,6 +1217,16 @@ mod tests {
             mode: SyncMode::FrameIndex,
             locked: true,
         }));
+        (engine, snapshot)
+    }
+
+    #[test]
+    fn linked_live_secondary_preserves_sync_until_unlocked() {
+        let (mut engine, mut snapshot) = linked_live_pair();
+        let primary = engine.active_tab;
+        let live = engine.secondary_tab.unwrap();
+        let target = engine.active_tab().selection.selected_frame;
+        let tail = snapshot.frames.last().map(|f| f.id);
         snapshot.revision += 1;
         let effects = engine.apply_event(AppEvent::LiveSnapshot {
             session_id: live,
@@ -1244,6 +1253,60 @@ mod tests {
             tail
         );
         assert_eq!(engine.active_tab, primary);
+    }
+
+    #[test]
+    fn switching_to_a_live_reference_holds_the_pair_until_unlock() {
+        for switch in [AppCommand::SwapComparison, AppCommand::SwitchTab] {
+            let (mut engine, mut snapshot) = linked_live_pair();
+            let primary = engine.active_tab;
+            let live = engine.secondary_tab.unwrap();
+            let target = engine.active_tab().inspected_frame();
+            let tail = snapshot.frames.last().map(|f| f.id);
+            engine.reduce(switch(live));
+            assert_eq!(engine.active_tab, live);
+            assert!(!engine.active_tab().live.following);
+            assert_eq!(engine.active_tab().inspected_frame(), target);
+            snapshot.revision += 1;
+            engine.apply_event(AppEvent::LiveSnapshot {
+                session_id: live,
+                session: PreparedSession::new(snapshot),
+            });
+            assert_eq!(engine.active_tab().inspected_frame(), target);
+            assert_eq!(engine.secondary_tab().unwrap().inspected_frame(), target);
+            assert_eq!(engine.secondary_tab, Some(primary));
+            engine.reduce(AppCommand::SetSecondaryTab(None));
+            assert!(engine.active_tab().live.following);
+            assert_eq!(engine.active_tab().inspected_frame(), tail);
+        }
+    }
+
+    #[test]
+    fn reversing_a_swap_restores_follow_unless_the_user_pinned_a_position() {
+        for manual in [false, true] {
+            let (mut engine, snapshot) = linked_live_pair();
+            let primary = engine.active_tab;
+            let live = engine.secondary_tab.unwrap();
+            engine.reduce(AppCommand::SwapComparison(live));
+            if manual {
+                engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(
+                    snapshot.frames[5].id,
+                )));
+            }
+            let aligned = engine.active_tab().inspected_frame();
+            engine.reduce(AppCommand::SwapComparison(primary));
+            assert_eq!(engine.secondary_tab().unwrap().inspected_frame(), aligned);
+            assert_eq!(engine.secondary_tab().unwrap().live.following, !manual);
+            engine.reduce(AppCommand::CloseTab(primary));
+            assert_eq!(
+                engine.tab_by_id(live).unwrap().inspected_frame(),
+                if manual {
+                    aligned
+                } else {
+                    snapshot.frames.last().map(|f| f.id)
+                }
+            );
+        }
     }
 
     #[test]

@@ -303,9 +303,19 @@ impl SessionState {
             .direction()
             .and_then(|dir| self.session.http_record_at(dir, offset))
         {
-            let effects = self.select_anchor(EntityAnchor::Transport(id), record_history);
+            // A split packet has its own byte mapping. Returning to its
+            // enclosing chunk can change trees without changing the anchor.
+            let anchor = EntityAnchor::Transport(id);
+            let before = (record_history && self.selection.anchor == anchor)
+                .then(|| self.current_position());
+            let effects = self.select_anchor(anchor, record_history);
             self.byte_domain = Some(projection.domain);
             self.inspect_payload_byte(local);
+            if let Some(before) = before
+                && before != self.current_position()
+            {
+                self.navigation.history.push(before);
+            }
             return effects;
         }
         if projection.domain == ByteDomain::Media

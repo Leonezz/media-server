@@ -162,7 +162,7 @@ impl SessionState {
         if self.analysis_view == AnalysisView::Bitstream {
             self.ensure_field_visible();
         }
-        self.live.following = false;
+        self.live.pin();
         if self.current_position() != before {
             self.navigation.history.push(before);
         }

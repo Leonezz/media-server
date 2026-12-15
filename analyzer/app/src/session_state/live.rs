@@ -78,6 +78,9 @@ pub struct LiveState {
     pub is_live: bool,
     pub paused: bool,
     pub following: bool,
+    // A linked reference promoted to primary must stay on the displayed
+    // pair. Only an explicit seek should discard its follow preference.
+    follow_after_comparison: bool,
     awaiting_final: bool,
 }
 
@@ -90,11 +93,20 @@ impl LiveState {
         }
     }
 
+    pub(crate) fn hold_comparison(&mut self) {
+        self.follow_after_comparison = std::mem::take(&mut self.following);
+    }
+
+    pub(crate) fn pin(&mut self) {
+        self.following = false;
+        self.follow_after_comparison = false;
+    }
+
     pub(crate) fn stop(&mut self) {
         self.awaiting_final = self.is_live;
         self.is_live = false;
         self.paused = false;
-        self.following = false;
+        self.pin();
     }
 }
 
@@ -110,8 +122,21 @@ impl SessionState {
         if !self.live.is_live {
             return Vec::new();
         }
+        self.live.follow_after_comparison = false;
         self.live.following = following;
         self.follow_live_tail()
+    }
+
+    pub(crate) fn release_comparison(&mut self, still_linked: bool) -> Vec<AppEffect> {
+        if !std::mem::take(&mut self.live.follow_after_comparison) {
+            return Vec::new();
+        }
+        self.live.following = true;
+        if still_linked {
+            Vec::new()
+        } else {
+            self.follow_live_tail()
+        }
     }
 
     fn follow_live_tail(&mut self) -> Vec<AppEffect> {

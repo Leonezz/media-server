@@ -49,6 +49,13 @@ impl SessionState {
         if matches!(node.value, SyntaxValue::Group) {
             return None;
         }
+        if let Some((packet, _)) = self.mounted_tag(node.id) {
+            return self
+                .session
+                .packet(packet)?
+                .frame_id
+                .map(EntityAnchor::Frame);
+        }
         if let EntityAnchor::Transport(id) = self.selection.anchor
             && self
                 .session
@@ -70,23 +77,25 @@ impl SessionState {
     }
 
     pub fn field_query(&self) -> Option<FieldQuery> {
-        let origin = self.comparable_anchor()?;
+        let anchor = self.comparable_anchor()?;
         let view = self.inspect_view.as_ref()?;
         let node = view.tree.get(self.selection.selected_node_id?)?;
-        let (anchor, target, path) = if let Some((packet, field)) = self.mounted_packet_field() {
-            (
-                EntityAnchor::Frame(self.session.packet(packet)?.frame_id?),
-                field.target,
-                field.path,
-            )
+        let (role, target, path) = if let Some((_, field)) = self.mounted_packet_field() {
+            (LayerRole::Container, field.target, field.path)
         } else {
-            (origin, view.target, view.tree.node_path(node.id))
+            // A diagnostic can open a packet even when ordinary frame
+            // navigation prefers the codec layer.
+            (
+                self.selection.inspect_root()?.role,
+                view.target,
+                view.tree.node_path(node.id),
+            )
         };
         Some(FieldQuery {
             session: self.session.clone(),
             anchor,
             target,
-            role: self.selection.preferred_role,
+            role,
             path,
             current: node.formatted_value(),
         })
@@ -197,6 +206,54 @@ mod tests {
     use analyzer_core::demo;
 
     #[test]
+    fn comparing_a_sequence_gap_uses_the_inspected_rtp_layer() {
+        // Three raw IPv4/UDP/RTP packets, each with one H.264 picture.
+        let mut pcap = vec![
+            0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 101, 0, 0,
+            0,
+        ];
+        for seq in [11u16, 13, 14] {
+            pcap.extend_from_slice(&[0; 8]);
+            pcap.extend_from_slice(&[44, 0, 0, 0, 44, 0, 0, 0]);
+            pcap.extend_from_slice(&[
+                0x45, 0, 0, 44, 0, 0, 0, 0, 64, 17, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1, 0, 0, 0, 0,
+                0, 24, 0, 0, 0x80, 0xe0,
+            ]);
+            pcap.extend_from_slice(&seq.to_be_bytes());
+            pcap.extend_from_slice(&(3000 * u32::from(seq)).to_be_bytes());
+            pcap.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a, 0x22, 0x33]);
+        }
+        let source = AnalysisSession::from_bytes("rtp.pcap", pcap.into(), None).unwrap();
+        let issue = source
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "RTP_SEQ_GAP")
+            .unwrap()
+            .id;
+        let (mut engine, _) = WorkspaceEngine::new(vec![("rtp".into(), None, source)]);
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Issue(issue)));
+        let field = engine
+            .active_tab()
+            .inspect_view
+            .as_ref()
+            .unwrap()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.name() == "sequence_number")
+            .unwrap()
+            .id;
+        engine.reduce(AppCommand::SelectSyntaxNode(field));
+        let tab = engine.active_tab();
+        assert_eq!(tab.selection.preferred_role, LayerRole::CodecUnit);
+        assert!(tab.can_compare_field());
+        let comparison = tab.field_query().unwrap().run();
+        assert_eq!(comparison.current, "13");
+        assert_eq!(comparison.readings[0].value.as_deref(), Some("11"));
+        assert_eq!(comparison.readings[1].value.as_deref(), Some("14"));
+    }
+
+    #[test]
     fn comparing_a_dts_is_read_only_and_does_not_use_the_interleaved_audio() {
         let source = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
         let id = source
@@ -261,5 +318,10 @@ mod tests {
                 .any(|row| !row.enclosing && row.id == field)
         );
         assert_eq!(engine.active_tab().current_position(), before);
+        let tab = engine.active_tab_mut();
+        let packet = tab.inspected_packet().unwrap();
+        Arc::make_mut(&mut tab.session).packets[packet.0 as usize].frame_id = None;
+        assert!(!tab.can_compare_field());
+        assert!(tab.field_query().is_none());
     }
 }

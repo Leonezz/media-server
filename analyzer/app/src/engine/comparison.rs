@@ -1,4 +1,4 @@
-use analyzer_core::{EntityAnchor, FrameKind, PacketId};
+use analyzer_core::{EntityAnchor, FrameId, FrameKind, PacketId};
 
 use super::WorkspaceEngine;
 use crate::{AnalysisView, AppEffect, SessionId, SessionState, StageDataKind, SyncMode};
@@ -13,18 +13,21 @@ pub struct ComparisonMatch {
 
 /// The same HTTP chunk can supply more than one inspected packet.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Endpoint {
+pub(super) struct Endpoint {
     id: SessionId,
     anchor: EntityAnchor,
     packet: Option<PacketId>,
+    frame: Option<FrameId>,
 }
 
 impl From<&SessionState> for Endpoint {
     fn from(tab: &SessionState) -> Self {
+        let (packet, frame) = tab.inspected_media();
         Self {
             id: tab.id,
             anchor: tab.selection.anchor,
-            packet: tab.inspected_packet(),
+            packet,
+            frame,
         }
     }
 }
@@ -49,6 +52,11 @@ impl SessionState {
 }
 
 impl WorkspaceEngine {
+    pub(super) fn linked_secondary(&self) -> Option<SessionId> {
+        self.secondary_tab
+            .filter(|_| self.sync_link.locked && self.sync_link.mode != SyncMode::Off)
+    }
+
     /// Nearest-neighbor alignment is asymmetric. Swapping two displayed
     /// pictures must be reversible even with different sample intervals.
     pub(super) fn swapped_pair(&self, id: SessionId) -> Option<SwappedPair> {
@@ -182,6 +190,43 @@ impl WorkspaceEngine {
         Some(ComparisonMatch { anchor, delta })
     }
 
+    /// Syntax navigation can change the packet or frame within one HTTP
+    /// record. Check the final selection once, independently of scroll requests.
+    pub(super) fn update_comparison(
+        &mut self,
+        primary: Endpoint,
+        secondary: SessionId,
+        effects: &mut Vec<AppEffect>,
+    ) {
+        let linked = self.linked_secondary();
+        if linked == Some(secondary) {
+            // Switching sources already aligns the newly active tab.
+            if self.active_tab == primary.id && primary != self.active_tab().into() {
+                self.sync_secondary_if_linked(effects);
+            }
+            return;
+        }
+
+        // Resume a held primary on unlock. An idle capture may never publish
+        // another snapshot, so release the old live reference immediately too.
+        if linked.is_none() && self.active_tab == primary.id {
+            let tab = self.active_tab_mut();
+            effects.extend(tab.release_comparison(false));
+            if primary.anchor != tab.selection.anchor {
+                self.scroll_to_selection(effects);
+            }
+        }
+        if let Some(tab) = self.tab_by_id_mut(secondary)
+            && tab.live.is_live
+            && tab.live.following
+        {
+            effects.extend(tab.set_live_follow(true));
+            if secondary == self.active_tab {
+                self.reveal_selection(effects);
+            }
+        }
+    }
+
     pub(super) fn sync_secondary_if_linked(&mut self, effects: &mut Vec<AppEffect>) {
         self.swapped = self.current_swap();
         if let Some(target) = self.comparison_match()
@@ -202,6 +247,78 @@ mod tests {
 
     use super::*;
     use crate::{AppCommand, SyncLink};
+
+    #[test]
+    fn a_locked_comparison_follows_the_inspected_packet_within_one_chunk() {
+        let http = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let other =
+            AnalysisSession::from_bytes("b.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        let (mut engine, _) =
+            WorkspaceEngine::new(vec![("http".into(), None, http), ("b".into(), None, other)]);
+        let tab = engine.active_tab();
+        let chunk = tab.frame_http_spans(tab.session.frame(FrameId(3)).unwrap())[0].record;
+        engine.reduce(AppCommand::RevealTransportPackets(chunk));
+        engine.reduce(AppCommand::SetSyncLink(SyncLink {
+            mode: SyncMode::FrameIndex,
+            locked: true,
+        }));
+        let tab = engine.active_tab();
+        let view = tab.inspect_view.as_ref().unwrap();
+        let packet = |frame| {
+            let (id, _) = view
+                .transport_packet_nodes()
+                .find(|&(_, p)| tab.session.packet(p).unwrap().frame_id == Some(frame))
+                .unwrap();
+            (id, view.tree.get(id).unwrap().span)
+        };
+        let (first, a) = packet(FrameId(3));
+        let (second, b) = packet(FrameId(5));
+        let aligned = |engine: &WorkspaceEngine, frame| {
+            assert_eq!(
+                engine.active_tab().selection.anchor,
+                EntityAnchor::Transport(chunk)
+            );
+            assert_eq!(engine.active_tab().inspected_frame(), Some(frame));
+            assert_eq!(
+                engine.comparison_match().unwrap().anchor,
+                EntityAnchor::Frame(frame)
+            );
+            assert_eq!(
+                engine.secondary_tab().unwrap().inspected_frame(),
+                Some(frame)
+            );
+        };
+        for (cmd, expected) in [
+            (AppCommand::SelectSyntaxNode(first), FrameId(3)),
+            (AppCommand::SelectSyntaxNode(second), FrameId(5)),
+            (AppCommand::SelectBit(a.start), FrameId(3)),
+            (
+                AppCommand::SelectByteOffset(b.byte_range().start),
+                FrameId(5),
+            ),
+            (
+                AppCommand::ExecuteSemanticAction(crate::ViewTarget::InspectByteRange(
+                    a.byte_range(),
+                )),
+                FrameId(3),
+            ),
+            (AppCommand::StepSyntaxNode { forward: true }, FrameId(4)),
+        ] {
+            engine.reduce(cmd);
+            aligned(&engine, expected);
+        }
+        engine.reduce(AppCommand::MoveWithinTree { expand: false });
+        assert_eq!(engine.comparison_match(), None);
+        engine.reduce(AppCommand::MoveWithinTree { expand: true });
+        aligned(&engine, engine.active_tab().inspected_frame().unwrap());
+        engine.reduce(AppCommand::ClearSelection);
+        assert_eq!(engine.comparison_match(), None);
+        engine.reduce(AppCommand::SelectSyntaxNode(second));
+        aligned(&engine, FrameId(5));
+        let original = engine.active_tab().current_position();
+        engine.reduce(AppCommand::SwapComparison(engine.secondary_tab.unwrap()));
+        assert_eq!(engine.secondary_tab().unwrap().current_position(), original);
+    }
 
     #[test]
     fn swapping_sources_keeps_the_pair_and_stage_until_the_next_seek() {

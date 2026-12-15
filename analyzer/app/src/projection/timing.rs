@@ -198,7 +198,12 @@ pub fn timing_window(tab: &SessionState, count: usize) -> Option<TimingWindow> {
     });
     // Skip configuration records. Use adjacent media on this track even if
     // the record list is filtered or the predecessor is outside the viewport.
-    let previous = previous_media(session, id);
+    let previous = match current.kind {
+        FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio => {
+            previous_media(session, id)
+        }
+        _ => None,
+    };
     Some(TimingWindow {
         points,
         order,
@@ -214,6 +219,30 @@ mod tests {
     use super::*;
     use crate::SessionId;
     use analyzer_core::{EntityAnchor, demo};
+
+    #[test]
+    fn repeated_sequence_header_does_not_report_a_decode_clock_rollback() {
+        let bytes = demo::build_demo_flv_bytes();
+        let original = AnalysisSession::from_bytes("demo.flv", bytes.clone(), None).unwrap();
+        // Include the sequence header's trailing PreviousTagSize.
+        let mut repeated = bytes.to_vec();
+        repeated.extend_from_slice(
+            &bytes[original.frames[1].byte_range.start..original.frames[2].byte_range.start],
+        );
+        let session = AnalysisSession::from_bytes("repeat.flv", repeated.into(), None).unwrap();
+        let config = session.frames.last().unwrap();
+        assert_eq!(config.kind, FrameKind::Config);
+        let id = config.id;
+        assert!(previous_media(&session, id).unwrap().dts.unwrap() > 0);
+        let (mut tab, _) = SessionState::new(SessionId(1), "repeat".into(), None, false, session);
+        tab.analysis_view = crate::AnalysisView::Timing;
+        tab.select_anchor(EntityAnchor::Frame(id), true);
+        let window = timing_window(&tab, 1).unwrap();
+        assert_eq!(window.selected().dts, Some(0));
+        assert!(window.previous.is_none());
+        assert_eq!(window.delta(Axis::Decode), None);
+        assert_ne!(tab.context_guide().title, "DTS 回退");
+    }
 
     #[test]
     fn rollback_reorders_the_clock_row_without_changing_identity_or_crossing_tracks() {

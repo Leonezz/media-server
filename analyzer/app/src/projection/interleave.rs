@@ -123,7 +123,9 @@ impl SessionState {
         let node = view.tree.get(self.selection.selected_node_id?)?;
         node.parent?;
         match node.name() {
-            "timestamp_low24" | "timestamp_extended" => Some(TimingField::Decode),
+            "timestamp_low24" | "timestamp_extended" | "effective_timestamp_ms" => {
+                Some(TimingField::Decode)
+            }
             "composition_time" | "timestamp" => Some(TimingField::Presentation),
             _ => match self.selected_syntax_layer()? {
                 SyntaxLayer::Codec => Some(TimingField::Codec),
@@ -208,7 +210,7 @@ impl SessionState {
         }
         let payload = f.payload_range.clone();
         let effects = self.open_in_view(crate::AnalysisView::Timing, EntityAnchor::Frame(frame));
-        self.live.following = false;
+        self.live.pin();
         self.timeline_axis = crate::TimelineAxisMode::Decode;
         self.timing_mode = crate::TimingMode::Track;
         self.inspector_tab = InspectorTab::SyntaxHex;
@@ -278,7 +280,7 @@ impl SessionState {
                 effects
             }
         };
-        self.live.following = false;
+        self.live.pin();
         self.inspector_tab = InspectorTab::SyntaxHex;
         self.inspector_data_mode = InspectorDataMode::ForceHex;
         self.ensure_field_visible();
@@ -365,6 +367,34 @@ mod tests {
             .get(tab.selection.selected_node_id.unwrap())
             .unwrap()
             .name()
+    }
+
+    #[test]
+    fn both_flv_timestamp_parts_and_the_derived_value_select_decode_time() {
+        let (mut engine, _) = fixture();
+        for name in [
+            "timestamp_low24",
+            "timestamp_extended",
+            "effective_timestamp_ms",
+        ] {
+            let node = engine
+                .active_tab()
+                .inspect_view
+                .as_ref()
+                .unwrap()
+                .tree
+                .nodes
+                .iter()
+                .find(|n| n.name() == name)
+                .unwrap()
+                .id;
+            engine.reduce(AppCommand::SelectSyntaxNode(node));
+            assert_eq!(
+                engine.active_tab().selected_timing_field(),
+                Some(TimingField::Decode),
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -271,7 +271,7 @@ impl SessionState {
 
     /// Resolve the tag root only for fields *below* an HTTP packet row.
     /// Restoring the row itself must not open a split tag.
-    fn mounted_tag(&self, mut id: NodeId) -> Option<(PacketId, NodeId)> {
+    pub(super) fn mounted_tag(&self, mut id: NodeId) -> Option<(PacketId, NodeId)> {
         let view = self.inspect_view.as_ref()?;
         if let Some(branch) = &self.packet_branch {
             return Some((branch.packet, view.tree.root()?.id));
@@ -350,7 +350,7 @@ impl SessionState {
     }
 
     pub(super) fn restore_position(&mut self, entry: &NavEntry) -> Vec<AppEffect> {
-        self.live.following = false;
+        self.live.pin();
         let effects = if self.selection.anchor == entry.anchor
             && self.selection.preferred_role == entry.role
             && self.selection.active_codec_unit() == entry.codec_unit
@@ -432,7 +432,7 @@ impl SessionState {
             return Vec::new();
         }
         if record_history {
-            self.live.following = false;
+            self.live.pin();
             if self.selection.anchor != anchor {
                 self.navigation
                     .history
@@ -603,7 +603,7 @@ impl SessionState {
 
     fn inspect_active_layer(&mut self) {
         self.snapshot_current_watches();
-        self.live.following = false;
+        self.live.pin();
         self.selection.use_active_layer();
         self.inspector_data_mode = InspectorDataMode::Auto;
         self.refresh_inspect_view();
@@ -618,7 +618,7 @@ impl SessionState {
                     .remove(&(view.target, view.tree.node_path(ancestor)));
             }
         }
-        self.live.following = false;
+        self.live.pin();
         self.selection.selected_node_id = Some(id);
         self.selection.selected_byte_offset = None;
         Some(id)

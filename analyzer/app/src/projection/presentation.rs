@@ -106,6 +106,9 @@ impl PresentationTrack {
         &self.points[start..end]
     }
     pub fn visible(&self, window: Range<i64>) -> &[PresentationPoint] {
+        if window.end < window.start {
+            return &[];
+        }
         let lo = if self.kind == TrackKind::Audio {
             window.start.saturating_sub(self.longest.into())
         } else {
@@ -333,6 +336,9 @@ mod tests {
         let track = index.tracks().find(|t| t.kind == TrackKind::Audio).unwrap();
         assert_eq!(track.hit(132_000), None);
         assert_eq!(track.hit(0).unwrap().id, FrameId(4));
+        let at = track.points()[0].at + 3;
+        assert!(track.visible(at..at - 2).is_empty());
+        assert_eq!(track.visible(at..at), &track.points()[..1]);
         assert_eq!(
             track.hit(track.points()[1].at).unwrap().id,
             track.points()[1].id

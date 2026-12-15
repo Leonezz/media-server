@@ -220,7 +220,14 @@ impl WorkspaceEngine {
         if self.secondary_tab == Some(sid) {
             self.secondary_tab = self.tab_by_id(self.active_tab).map(|tab| tab.id);
         }
+        let still_linked = self.linked_secondary() == Some(self.active_tab);
+        if let Some(previous) = self.tab_by_id_mut(self.active_tab) {
+            effects.extend(previous.release_comparison(still_linked));
+        }
         self.active_tab = sid;
+        if self.swapped.is_some() {
+            self.active_tab_mut().live.hold_comparison();
+        }
         self.bump_filter_sync();
         effects.extend(self.active_tab_mut().request_selected_decode());
         self.reveal_selection(effects);
@@ -295,9 +302,9 @@ impl WorkspaceEngine {
         };
         let active = self.active_tab;
         let before = self.tab_by_id(active).map(layout);
-        let linked = self
-            .secondary_tab
-            .filter(|_| self.sync_link.locked && self.sync_link.mode != SyncMode::Off);
+        let comparison = self
+            .linked_secondary()
+            .map(|secondary| (self.active_tab().into(), secondary));
         match cmd {
             AppCommand::SwitchTab(sid) => {
                 if self.tab_by_id(sid).is_some() {
@@ -365,7 +372,7 @@ impl WorkspaceEngine {
                 if self.active_tab().live.is_live {
                     effects.extend(self.active_tab_mut().set_live_follow(follow));
                     if follow {
-                        self.reveal_selection(&mut effects);
+                        self.scroll_to_selection(&mut effects);
                     }
                 }
             }
@@ -384,18 +391,13 @@ impl WorkspaceEngine {
             AppCommand::SetAnalysisView(view) => {
                 if self.active_tab().analysis_view != view && self.active_tab().view_available(view)
                 {
-                    let before = self.active_tab().selection.anchor;
                     effects.extend(self.active_tab_mut().set_analysis_view(view));
-                    if before != self.active_tab().selection.anchor {
-                        self.reveal_selection(&mut effects);
-                    } else {
-                        self.scroll_to_selection(&mut effects);
-                    }
+                    self.scroll_to_selection(&mut effects);
                 }
             }
             AppCommand::OpenInView { view, anchor } => {
                 effects.extend(self.active_tab_mut().open_in_view(view, anchor));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::Locate(location) => {
                 effects.extend(self.active_tab_mut().locate(location));
@@ -403,7 +405,7 @@ impl WorkspaceEngine {
                     .iter()
                     .any(|e| matches!(e, AppEffect::IndexTime { .. }))
                 {
-                    self.reveal_selection(&mut effects);
+                    self.scroll_to_selection(&mut effects);
                 }
             }
             AppCommand::DismissTimeRequest => {
@@ -419,14 +421,14 @@ impl WorkspaceEngine {
             AppCommand::TogglePositionMark => self.active_tab_mut().toggle_position_mark(),
             AppCommand::NextPositionMark => {
                 effects.extend(self.active_tab_mut().next_position_mark());
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::RecallPositionMark { session, position } => {
                 if session == self.active_tab
                     && let Some(next) = self.active_tab_mut().recall_mark(&position)
                 {
                     effects.extend(next);
-                    self.reveal_selection(&mut effects);
+                    self.scroll_to_selection(&mut effects);
                 }
             }
             AppCommand::BrowseRecords(list) => {
@@ -497,7 +499,7 @@ impl WorkspaceEngine {
                         analyzer_core::EntityAnchor::Frame(pinned),
                     ));
                     tab.video_focus.comparison = Some(crate::VideoComparison::Pinned(from));
-                    self.reveal_selection(&mut effects);
+                    self.scroll_to_selection(&mut effects);
                 }
             }
             AppCommand::SetReferenceScope(scope) => {
@@ -520,12 +522,12 @@ impl WorkspaceEngine {
                     ));
                     tab.video_focus.probe = sample;
                     tab.video_focus.comparison = None;
-                    self.reveal_selection(&mut effects);
+                    self.scroll_to_selection(&mut effects);
                 }
             }
             AppCommand::SelectTimingField { frame, field } => {
                 effects.extend(self.active_tab_mut().select_timing_field(frame, field));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::ToggleRecordMap => {
                 let tab = self.active_tab_mut();
@@ -586,31 +588,31 @@ impl WorkspaceEngine {
             AppCommand::SelectAnchor(anchor)
             | AppCommand::ExecuteSemanticAction(ViewTarget::SelectAnchor(anchor)) => {
                 effects.extend(self.active_tab_mut().select_anchor(anchor, true));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::StepFrame(delta) => {
                 effects.extend(self.active_tab_mut().step_frame(delta));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::StepKeyframe { forward } => {
                 effects.extend(self.active_tab_mut().step_keyframe(forward));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::StepProblem { forward } => {
                 effects.extend(self.active_tab_mut().step_problem(forward));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::StepFilterMatch { forward } => {
                 effects.extend(self.active_tab_mut().step_filter_match(forward));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::NavigateBack => {
                 effects.extend(self.active_tab_mut().navigate_back());
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::NavigateForward => {
                 effects.extend(self.active_tab_mut().navigate_forward());
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::ClearSelection => {
                 if !matches!(self.overlay, OverlayState::None) {
@@ -624,11 +626,9 @@ impl WorkspaceEngine {
             }
             AppCommand::SelectLineageSlot(slot_idx) => {
                 self.active_tab_mut().select_lineage_slot(slot_idx);
-                self.sync_secondary_if_linked(&mut effects);
             }
             AppCommand::StepLineageSibling { slot_idx, delta } => {
                 self.active_tab_mut().step_lineage_sibling(slot_idx, delta);
-                self.sync_secondary_if_linked(&mut effects);
             }
             AppCommand::SelectSyntaxNode(id) => {
                 if let Some(id) = self.active_tab_mut().select_syntax_node(id) {
@@ -638,27 +638,27 @@ impl WorkspaceEngine {
             }
             AppCommand::TraceDecodeTime(frame) => {
                 effects.extend(self.active_tab_mut().trace_decode_time(frame));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::TraceFrame { frame, http } => {
                 effects.extend(self.active_tab_mut().trace_frame(frame, http));
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::FoldSyntaxRoots => {
                 self.active_tab_mut().fold_syntax_roots();
             }
             AppCommand::RevealSyntaxField => {
                 self.active_tab_mut().reveal_field();
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::SetSyntaxScope(scope) => {
                 self.active_tab_mut().syntax_scope = scope;
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::LeavePacket => self.active_tab_mut().leave_packet(),
             AppCommand::ExpandTransportPacket(id) => {
                 if self.active_tab_mut().expand_transport_packet(id) {
-                    self.reveal_selection(&mut effects);
+                    self.scroll_to_selection(&mut effects);
                 }
             }
             AppCommand::MoveWithinTree { expand } => {
@@ -690,7 +690,7 @@ impl WorkspaceEngine {
                     if projection.alternative == Some(domain) || projection.domain == domain {
                         tab.byte_domain = Some(domain);
                         tab.inspector_data_mode = crate::InspectorDataMode::ForceHex;
-                        self.reveal_selection(&mut effects);
+                        self.scroll_to_selection(&mut effects);
                     }
                 }
             }
@@ -698,7 +698,7 @@ impl WorkspaceEngine {
                 effects.extend(self.active_tab_mut().select_display_byte(offset));
                 self.active_tab_mut().ensure_field_visible();
                 self.active_tab_mut().inspector_data_mode = crate::InspectorDataMode::ForceHex;
-                self.reveal_selection(&mut effects);
+                self.scroll_to_selection(&mut effects);
             }
             AppCommand::TogglePathCollapsed { target, path } => {
                 self.active_tab_mut().toggle_path_collapsed(target, path);
@@ -762,7 +762,6 @@ impl WorkspaceEngine {
                     .position(|s| s.role == role)
                 {
                     tab.select_lineage_slot(slot_idx);
-                    self.sync_secondary_if_linked(&mut effects);
                 }
             }
             AppCommand::ExecuteSemanticAction(ViewTarget::ApplyFilter(expr_str)) => {
@@ -850,19 +849,8 @@ impl WorkspaceEngine {
                 });
             }
         }
-        // Release a live reference immediately; an idle capture may never publish another snapshot.
-        if let Some(sid) = linked
-            && (self.secondary_tab != linked
-                || !self.sync_link.locked
-                || self.sync_link.mode == SyncMode::Off)
-            && let Some(tab) = self.tab_by_id_mut(sid)
-            && tab.live.is_live
-            && tab.live.following
-        {
-            effects.extend(tab.set_live_follow(true));
-            if sid == self.active_tab {
-                self.reveal_selection(&mut effects);
-            }
+        if let Some((primary, secondary)) = comparison {
+            self.update_comparison(primary, secondary, &mut effects);
         }
         // Filtering and changing lanes move rows without changing the selection. Keep the
         // original selection in view without resyncing the comparison tab or recording history.
@@ -941,9 +929,7 @@ impl WorkspaceEngine {
                 session,
             } => {
                 let active = self.active_tab == session_id;
-                let linked = self.secondary_tab == Some(session_id)
-                    && self.sync_link.locked
-                    && self.sync_link.mode != SyncMode::Off;
+                let linked = self.linked_secondary() == Some(session_id);
                 if let Some(tab) = self.tab_by_id_mut(session_id) {
                     let before = (tab.selection.anchor, tab.selection.selected_frame);
                     let revision = tab.session.revision;

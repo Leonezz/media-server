@@ -79,9 +79,16 @@ impl SessionState {
     /// The navigation anchor remains the HTTP record while a nested tag
     /// supplies the frame for timing, playback and diagnostic evidence.
     pub fn inspected_frame(&self) -> Option<analyzer_core::FrameId> {
-        self.selection
+        self.inspected_media().1
+    }
+
+    pub(crate) fn inspected_media(&self) -> (Option<PacketId>, Option<analyzer_core::FrameId>) {
+        let packet = self.inspected_packet();
+        let frame = self
+            .selection
             .selected_frame
-            .or_else(|| self.session.packet(self.inspected_packet()?)?.frame_id)
+            .or_else(|| self.session.packet(packet?)?.frame_id);
+        (packet, frame)
     }
 
     /// A transport field may be inside a mounted FLV tag. Keep the
@@ -170,12 +177,20 @@ impl SessionState {
     }
 
     pub(crate) fn reveal_transport_payload(&mut self) {
+        self.leave_packet();
         let Some(view) = &self.inspect_view else {
             return;
         };
         let Some(id) = view.transport_payload() else {
             return;
         };
+        // This explicit action reveals both the payload and its packet rows.
+        self.syntax_scope.path_only = false;
+        self.syntax_scope.layers = self
+            .syntax_scope
+            .layers
+            .with(SyntaxLayer::Transport, true)
+            .with(SyntaxLayer::Container, true);
         self.collapsed_paths
             .remove(&(view.target, view.tree.node_path(id)));
         self.select_syntax_node(id);
@@ -213,10 +228,6 @@ impl SessionState {
             }
             self.collapsed_paths
                 .remove(&(child.target, child.tree.node_path(root)));
-            if let Some(parent) = view.transport_payload() {
-                self.collapsed_paths
-                    .remove(&(view.target, view.tree.node_path(parent)));
-            }
             self.packet_branch = Some(PacketBranch {
                 parent: view.clone(),
                 node: id,
@@ -227,6 +238,7 @@ impl SessionState {
             if self.byte_domain.is_none() {
                 self.byte_domain = Some(crate::ByteDomain::Received);
             }
+            self.unfold_packet_ancestors();
             root
         };
         self.select_syntax_node(selected);
@@ -349,6 +361,12 @@ impl SessionState {
         {
             self.syntax_scope.layers = self.syntax_scope.layers.with(layer, true);
         }
+        self.unfold_packet_ancestors();
+    }
+
+    // Remounting an entry from history must also open the enclosing HTTP
+    // root, without changing which layers the saved entry requested.
+    fn unfold_packet_ancestors(&mut self) {
         if let Some(branch) = &self.packet_branch
             && !self.collapsed_paths.is_empty()
         {
@@ -745,6 +763,70 @@ mod tests {
             .find(|f| f.byte_range.contains(&start))
             .unwrap()
             .id
+    }
+
+    #[test]
+    fn wire_history_restores_a_split_field_after_visiting_its_own_chunk_delimiter() {
+        let (mut tab, start) = fixture();
+        let fragment = tab.session.http_media_spans(start..start + 4)[0].clone();
+        let initial = tab.current_position();
+        tab.select_anchor(EntityAnchor::Transport(fragment.record), true);
+        tab.select_display_byte(fragment.wire.start);
+        let field = tab.current_position();
+        assert!(tab.packet_branch.is_some());
+        tab.select_display_byte(fragment.wire.end);
+        let delimiter = tab.current_position();
+        assert_eq!(field.anchor, delimiter.anchor);
+        assert!(
+            delimiter
+                .field
+                .as_ref()
+                .unwrap()
+                .path
+                .ends_with("chunk_delimiter")
+        );
+        assert!(tab.packet_branch.is_none());
+
+        tab.fold_syntax_roots();
+        tab.navigate_back();
+        assert_eq!(tab.current_position(), field);
+        assert!(tab.packet_branch.is_some());
+        assert!(
+            tab.visible_syntax_nodes()
+                .contains(&tab.selection.selected_node_id.unwrap())
+        );
+        tab.navigate_forward();
+        assert_eq!(tab.current_position(), delimiter);
+        assert!(tab.packet_branch.is_none());
+        tab.navigate_back();
+        tab.navigate_back();
+        assert_eq!(tab.current_position(), initial);
+    }
+
+    #[test]
+    fn mounting_a_split_tag_unfolds_the_root_and_reveal_returns_to_the_http_payload() {
+        let (mut tab, start) = fixture();
+        let split = split_frame(&tab, start);
+        let row = lazy_packet(&mut tab, split);
+        let chunk = tab.selection.anchor;
+        tab.fold_syntax_roots();
+        assert_eq!(tab.syntax_rows().len(), 1);
+        assert!(tab.expand_transport_packet(row));
+        assert!(
+            tab.visible_syntax_nodes()
+                .contains(&tab.selection.selected_node_id.unwrap())
+        );
+        tab.syntax_scope = SyntaxScope {
+            layers: SyntaxLayers::NONE.with(SyntaxLayer::Transport, true),
+            path_only: true,
+        };
+        tab.reveal_transport_payload();
+        assert_eq!(tab.selection.anchor, chunk);
+        assert!(tab.packet_branch.is_none());
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(tab.selection.selected_node_id, view.transport_payload());
+        assert!(tab.visible_syntax_nodes().contains(&row));
+        assert!(!tab.syntax_scope.layers.contains(SyntaxLayer::Codec));
     }
 
     #[test]
