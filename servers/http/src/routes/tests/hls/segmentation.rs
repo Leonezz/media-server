@@ -674,7 +674,10 @@ async fn assert_low_fps_timeline(missing: Option<u64>) {
         assert!(media_eos.segments.iter().all(|s| !s.discontinuity));
     }
     assert_eq!(
-        parsed_mpd.media_presentation_duration.unwrap().seconds,
+        parsed_mpd
+            .media_presentation_duration
+            .unwrap()
+            .as_secs_f64(),
         11.88
     );
 

@@ -74,18 +74,15 @@ impl ContentType {
 #[wire(name = "dash_iso_duration")]
 pub struct IsoDuration {
     #[wire(unit = "s")]
-    pub seconds: f64,
+    seconds: f64,
 }
 
 impl IsoDuration {
-    pub fn from_secs_f64(seconds: f64) -> Self {
-        Self {
-            seconds: if seconds.is_finite() && seconds >= 0.0 {
-                seconds
-            } else {
-                0.0
-            },
+    pub fn try_from_secs_f64(seconds: f64) -> DashFormatResult<Self> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(DashFormatError::InvalidDuration(seconds.to_string()));
         }
+        Ok(Self { seconds })
     }
 
     pub fn from_millis(ms: u64) -> Self {
@@ -104,8 +101,8 @@ impl IsoDuration {
         value: &str,
     ) -> DashFormatResult<Self> {
         let secs = c.try_map_float_str(Self::F.seconds, raw, |_| {
-            let parsed = parse_iso8601_duration(value)?;
-            Ok::<_, DashFormatError>((parsed, parsed))
+            let parsed = Self::try_from_secs_f64(parse_iso8601_duration(value)?)?;
+            Ok::<_, DashFormatError>((parsed.seconds, parsed.seconds))
         })?;
         Ok(Self { seconds: secs })
     }
@@ -140,12 +137,12 @@ impl fmt::Display for IsoDuration {
 }
 
 pub(crate) fn format_decimal(val: f64) -> String {
-    let formatted = format!("{val:.6}");
-    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() {
+    // Display uses the shortest round-trippable decimal without an
+    // exponent. An unsigned xs:duration cannot contain a minus on zero.
+    if val == 0.0 {
         "0".to_owned()
     } else {
-        trimmed.to_owned()
+        val.to_string()
     }
 }
 

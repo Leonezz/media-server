@@ -445,7 +445,7 @@ impl WireInspect for TrackFragmentHeaderBox {
         let full_header = c.scope(f.full_header, FullBoxHeader::decode_wire)?;
         if full_header.version > 1 {
             return Err(Mp4FormatError::UnsupportedVersion {
-                box_type: FourCC::TRUN,
+                box_type: FourCC::TFHD,
                 version: full_header.version,
             });
         }
@@ -502,6 +502,12 @@ impl WireEncode for TrackFragmentHeaderBox {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if self.full_header.version > 1 {
+            return Err(Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::TFHD,
+                version: self.full_header.version,
+            });
+        }
         let mut effective_flags = self.full_header.flags
             & (TfhdFlags::DURATION_IS_EMPTY | TfhdFlags::DEFAULT_BASE_IS_MOOF);
         if self.base_data_offset.is_some() {
@@ -611,6 +617,10 @@ impl TrunFlags {
     pub const SAMPLE_SIZE_PRESENT: u32 = 0x00_0200;
     pub const SAMPLE_FLAGS_PRESENT: u32 = 0x00_0400;
     pub const SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT: u32 = 0x00_0800;
+    const PER_SAMPLE: u32 = Self::SAMPLE_DURATION_PRESENT
+        | Self::SAMPLE_SIZE_PRESENT
+        | Self::SAMPLE_FLAGS_PRESENT
+        | Self::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT;
 }
 
 /// Single sample entry inside `TrackRunBox` (`trun`).
@@ -624,6 +634,27 @@ pub struct TrunSample {
     pub flags: Option<SampleFlags>,
     #[wire(unit = "ticks")]
     pub composition_time_offset: Option<i64>,
+}
+
+const MAX_ZERO_FIELD_SAMPLES: u32 = 1_000_000;
+
+impl TrunSample {
+    fn column_flags(&self) -> u32 {
+        let mut flags = 0;
+        if self.duration.is_some() {
+            flags |= TrunFlags::SAMPLE_DURATION_PRESENT;
+        }
+        if self.size.is_some() {
+            flags |= TrunFlags::SAMPLE_SIZE_PRESENT;
+        }
+        if self.flags.is_some() {
+            flags |= TrunFlags::SAMPLE_FLAGS_PRESENT;
+        }
+        if self.composition_time_offset.is_some() {
+            flags |= TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT;
+        }
+        flags
+    }
 }
 
 impl WireInspectWith<(u8, u32)> for TrunSample {
@@ -707,20 +738,11 @@ impl WireInspect for TrackRunBox {
             None
         };
 
-        let per_sample_bytes = [
-            TrunFlags::SAMPLE_DURATION_PRESENT,
-            TrunFlags::SAMPLE_SIZE_PRESENT,
-            TrunFlags::SAMPLE_FLAGS_PRESENT,
-            TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT,
-        ]
-        .into_iter()
-        .filter(|bit| (flags & bit) != 0)
-        .count()
-            * 4;
+        let per_sample_bytes = (flags & TrunFlags::PER_SAMPLE).count_ones() as usize * 4;
 
         let count = sample_count as usize;
         if per_sample_bytes == 0 {
-            if count > 1_000_000 {
+            if sample_count > MAX_ZERO_FIELD_SAMPLES {
                 return Err(Mp4FormatError::SizeOverflow("trun zero-field sample count"));
             }
             return Ok(Self {
@@ -787,75 +809,77 @@ impl WireEncode for TrackRunBox {
         if self.first_sample_flags.is_some() {
             effective_flags |= TrunFlags::FIRST_SAMPLE_FLAGS_PRESENT;
         }
-        let sample_flag_bits = self.full_header.flags
-            & (TrunFlags::SAMPLE_DURATION_PRESENT
-                | TrunFlags::SAMPLE_SIZE_PRESENT
-                | TrunFlags::SAMPLE_FLAGS_PRESENT
-                | TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT);
-        effective_flags |= sample_flag_bits;
-        if let Some(first) = self.samples.first() {
-            if first.duration.is_some() {
-                effective_flags |= TrunFlags::SAMPLE_DURATION_PRESENT;
-            }
-            if first.size.is_some() {
-                effective_flags |= TrunFlags::SAMPLE_SIZE_PRESENT;
-            }
-            if first.flags.is_some() {
-                effective_flags |= TrunFlags::SAMPLE_FLAGS_PRESENT;
-            }
-            if first.composition_time_offset.is_some() {
-                effective_flags |= TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT;
-            }
-        }
-
-        FullBoxHeader::new(self.full_header.version, effective_flags).encode(writer)?;
+        // A trun describes columns, not per-row presence bits. No row may
+        // lose a value or acquire a fabricated zero from another row.
+        let columns = self.full_header.flags & TrunFlags::PER_SAMPLE
+            | self.samples.first().map_or(0, TrunSample::column_flags);
         let count = if self.samples.is_empty() {
+            if self.sample_count != 0 && columns != 0 {
+                return Err(Mp4FormatError::InvalidField {
+                    box_type: FourCC::TRUN,
+                    field: "sample_count",
+                    reason: "sample fields require a row for each sample".into(),
+                });
+            }
             self.sample_count
         } else {
             u32::try_from(self.samples.len())
                 .map_err(|_| Mp4FormatError::SizeOverflow("trun sample count"))?
         };
-        writer.write_u32_be(count);
-        if let Some(off) = self.data_offset {
-            writer.write_i32_be(off);
+        if columns == 0 && count > MAX_ZERO_FIELD_SAMPLES {
+            return Err(Mp4FormatError::SizeOverflow("trun zero-field sample count"));
         }
-        if let Some(flags) = self.first_sample_flags {
-            flags.encode(writer)?;
-        }
-        for sample in &self.samples {
-            if (effective_flags & TrunFlags::SAMPLE_DURATION_PRESENT) != 0 {
-                writer.write_u32_be(sample.duration.unwrap_or(0));
+        writer.transaction(|writer| {
+            FullBoxHeader::new(self.full_header.version, effective_flags | columns)
+                .encode(writer)?;
+            writer.write_u32_be(count);
+            if let Some(off) = self.data_offset {
+                writer.write_i32_be(off);
             }
-            if (effective_flags & TrunFlags::SAMPLE_SIZE_PRESENT) != 0 {
-                writer.write_u32_be(sample.size.unwrap_or(0));
+            if let Some(flags) = self.first_sample_flags {
+                flags.encode(writer)?;
             }
-            if (effective_flags & TrunFlags::SAMPLE_FLAGS_PRESENT) != 0 {
-                sample.flags.unwrap_or_default().encode(writer)?;
-            }
-            if (effective_flags & TrunFlags::SAMPLE_COMPOSITION_TIME_OFFSETS_PRESENT) != 0 {
-                let raw = sample.composition_time_offset.unwrap_or(0);
-                if self.full_header.version == 0 {
-                    let v = u32::try_from(raw).map_err(|_| Mp4FormatError::InvalidField {
+            for sample in &self.samples {
+                if sample.column_flags() != columns {
+                    return Err(Mp4FormatError::InvalidField {
                         box_type: FourCC::TRUN,
-                        field: "composition_time_offset",
-                        reason: format!(
-                            "trun v0 requires unsigned u32 composition_time_offset, got {raw}"
-                        ),
-                    })?;
-                    writer.write_u32_be(v);
-                } else {
-                    let v = i32::try_from(raw).map_err(|_| Mp4FormatError::InvalidField {
-                        box_type: FourCC::TRUN,
-                        field: "composition_time_offset",
-                        reason: format!(
-                            "trun v1 requires signed i32 composition_time_offset, got {raw}"
-                        ),
-                    })?;
-                    writer.write_i32_be(v);
+                        field: "samples",
+                        reason: "all samples must contain the same declared fields".into(),
+                    });
+                }
+                if let Some(duration) = sample.duration {
+                    writer.write_u32_be(duration);
+                }
+                if let Some(size) = sample.size {
+                    writer.write_u32_be(size);
+                }
+                if let Some(flags) = sample.flags {
+                    flags.encode(writer)?;
+                }
+                if let Some(raw) = sample.composition_time_offset {
+                    if self.full_header.version == 0 {
+                        let v = u32::try_from(raw).map_err(|_| Mp4FormatError::InvalidField {
+                            box_type: FourCC::TRUN,
+                            field: "composition_time_offset",
+                            reason: format!(
+                                "trun v0 requires unsigned u32 composition_time_offset, got {raw}"
+                            ),
+                        })?;
+                        writer.write_u32_be(v);
+                    } else {
+                        let v = i32::try_from(raw).map_err(|_| Mp4FormatError::InvalidField {
+                            box_type: FourCC::TRUN,
+                            field: "composition_time_offset",
+                            reason: format!(
+                                "trun v1 requires signed i32 composition_time_offset, got {raw}"
+                            ),
+                        })?;
+                        writer.write_i32_be(v);
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

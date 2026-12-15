@@ -8,8 +8,8 @@ use crate::{
     errors::{DashFormatError, DashFormatResult},
     mpd::Mpd,
     types::{
-        AdaptationSet, IsoDuration, Period, Representation, SegmentTemplate, ServiceDescription,
-        UtcTiming, format_decimal,
+        AdaptationSet, Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
+        format_decimal,
     },
 };
 
@@ -33,16 +33,6 @@ fn check_non_empty_xml_str(
             name: format!("{element}@{attr}"),
             detail: "attribute must not be empty".to_owned(),
         });
-    }
-    Ok(())
-}
-
-fn check_duration(name: &'static str, dur: IsoDuration) -> DashFormatResult<()> {
-    if !dur.seconds.is_finite() || dur.seconds < 0.0 {
-        return Err(DashFormatError::InvalidDuration(format!(
-            "{name}: {}",
-            dur.seconds
-        )));
     }
     Ok(())
 }
@@ -73,24 +63,11 @@ fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
 
 pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
     check_non_empty_xml_str("MPD", "profiles", &mpd.profiles)?;
-    check_duration("minBufferTime", mpd.min_buffer_time)?;
-    if let Some(dur) = mpd.media_presentation_duration {
-        check_duration("mediaPresentationDuration", dur)?;
-    }
     if let Some(ref ast) = mpd.availability_start_time {
         check_xml_str("MPD@availabilityStartTime", ast)?;
     }
     if let Some(ref pt) = mpd.publish_time {
         check_xml_str("MPD@publishTime", pt)?;
-    }
-    if let Some(mup) = mpd.minimum_update_period {
-        check_duration("minimumUpdatePeriod", mup)?;
-    }
-    if let Some(tsb) = mpd.time_shift_buffer_depth {
-        check_duration("timeShiftBufferDepth", tsb)?;
-    }
-    if let Some(spd) = mpd.suggested_presentation_delay {
-        check_duration("suggestedPresentationDelay", spd)?;
     }
     if let Some(ref base) = mpd.base_url {
         check_xml_str("MPD/BaseURL", base)?;
@@ -109,12 +86,6 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
     for period in &mpd.periods {
         if let Some(ref id) = period.id {
             check_xml_str("Period@id", id)?;
-        }
-        if let Some(start) = period.start {
-            check_duration("Period@start", start)?;
-        }
-        if let Some(dur) = period.duration {
-            check_duration("Period@duration", dur)?;
         }
         if let Some(ref base) = period.base_url {
             check_xml_str("Period/BaseURL", base)?;
@@ -378,8 +349,7 @@ fn write_segment_template<W: Write>(
     write!(
         out,
         "{indent}<SegmentTemplate timescale=\"{}\" startNumber=\"{}\"",
-        tpl.timescale.max(1),
-        tpl.start_number
+        tpl.timescale, tpl.start_number
     )?;
     if let Some(dur) = tpl.duration {
         write!(out, " duration=\"{dur}\"")?;

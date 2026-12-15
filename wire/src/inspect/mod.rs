@@ -594,6 +594,18 @@ mod tests {
     }
 
     #[test]
+    fn truncated_scope_counts_the_uncommitted_child_bytes() {
+        let report = EnumPacket::inspect_slice(&[2, 0]);
+        assert!(report.parsed.is_err());
+        let inner = report.tree.find_by_path("inner").unwrap().span;
+        assert_eq!(inner.byte_range(), 1..2);
+        for span in [inner, report.tree.root().unwrap().span] {
+            assert_eq!(span.wire_bits(), u64::from(span.effective_bits));
+            assert!(!span.has_emulation_prevention());
+        }
+    }
+
+    #[test]
     fn test_wire_schema_on_enum() {
         assert_eq!(EnumPacket::SCHEMA.name(), "enum_packet");
         assert_eq!(EnumPacket::SCHEMA.doc(), Some("Demo enum schema."));

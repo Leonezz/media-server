@@ -100,6 +100,78 @@ fn box_header_compact_largesize_eof_uuid_and_invalid() {
 }
 
 #[test]
+fn trun_rejects_inconsistent_columns_and_never_appends_a_partial_record() {
+    let run = |offsets: &[Option<i64>]| TrackRunBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_count: offsets.len() as u32,
+        data_offset: Some(100),
+        first_sample_flags: None,
+        samples: offsets
+            .iter()
+            .map(|&composition_time_offset| TrunSample {
+                composition_time_offset,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let mut missing = run(&[]);
+    missing.full_header.flags = TrunFlags::SAMPLE_DURATION_PRESENT;
+    missing.sample_count = 1;
+    let mut missing_size = run(&[None, None]);
+    missing_size.samples[0].size = Some(10);
+    let mut unexpected_flags = run(&[None, None]);
+    unexpected_flags.samples[1].flags = Some(SampleFlags::non_sync());
+    let mut too_many = run(&[]);
+    too_many.sample_count = 1_000_001;
+    for bad in [
+        run(&[Some(100), Some(-100)]),
+        run(&[None, Some(100)]),
+        run(&[Some(100), None]),
+        missing,
+        missing_size,
+        unexpected_flags,
+        too_many,
+    ] {
+        let mut buffer = bytes::BytesMut::from(&b"prefix"[..]);
+        let result = bad.encode(&mut ByteWriter::new(&mut buffer));
+        assert_eq!(buffer.as_ref(), b"prefix", "partial write {bad:?}");
+        assert!(result.is_err(), "{bad:?}");
+    }
+    let good = run(&[Some(0), Some(100)]);
+    let encoded = good.encode_to_bytes().unwrap();
+    let decoded = TrackRunBox::decode_exact(encoded.clone()).unwrap();
+    assert_eq!(decoded.samples, good.samples);
+    assert_eq!(
+        TrackRunBox::inspect_slice(&encoded).parsed.unwrap(),
+        decoded
+    );
+}
+
+#[test]
+fn unsupported_tfhd_version_identifies_the_correct_box_in_both_paths() {
+    let mut tfhd =
+        TrackFragmentHeaderBox::decode_exact(Bytes::from_static(&[0, 0, 0, 0, 0, 0, 0, 1]))
+            .unwrap();
+    tfhd.full_header.version = 2;
+    let bytes = Bytes::from_static(&[2, 0, 0, 0, 0, 0, 0, 1]);
+    for error in [
+        TrackFragmentHeaderBox::decode_exact(bytes.clone()).unwrap_err(),
+        TrackFragmentHeaderBox::inspect_slice(&bytes)
+            .parsed
+            .unwrap_err(),
+        tfhd.encode_to_bytes().unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            Mp4FormatError::UnsupportedVersion {
+                box_type: FourCC::TFHD,
+                version: 2
+            }
+        ));
+    }
+}
+
+#[test]
 fn expandable_size_and_esds_roundtrip_with_flags() {
     for &sz in &[0u32, 1, 127, 128, 16_383, 16_384, 2_097_152] {
         let mut buf = bytes::BytesMut::new();

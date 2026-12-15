@@ -15,8 +15,8 @@ fn static_vod_mpd_roundtrip() {
     let mpd = Mpd {
         mpd_type: MpdType::Static,
         profiles: "urn:mpeg:dash:profile:isoff-on-demand:2011".to_owned(),
-        min_buffer_time: IsoDuration::from_secs_f64(2.0),
-        media_presentation_duration: Some(IsoDuration::from_secs_f64(12.5)),
+        min_buffer_time: IsoDuration::try_from_secs_f64(2.0).unwrap(),
+        media_presentation_duration: Some(IsoDuration::try_from_secs_f64(12.5).unwrap()),
         availability_start_time: None,
         publish_time: None,
         minimum_update_period: None,
@@ -27,8 +27,8 @@ fn static_vod_mpd_roundtrip() {
         utc_timings: Vec::new(),
         periods: vec![Period {
             id: Some("p0".to_owned()),
-            start: Some(IsoDuration::from_secs_f64(0.0)),
-            duration: Some(IsoDuration::from_secs_f64(12.5)),
+            start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
+            duration: Some(IsoDuration::try_from_secs_f64(12.5).unwrap()),
             base_url: None,
             adaptation_sets: vec![AdaptationSet {
                 id: Some(0),
@@ -91,13 +91,13 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
         mpd_type: MpdType::Dynamic,
         profiles: "urn:mpeg:dash:profile:cmaf:2019,urn:mpeg:dash:profile:isoff-live:2011"
             .to_owned(),
-        min_buffer_time: IsoDuration::from_secs_f64(0.5),
+        min_buffer_time: IsoDuration::try_from_secs_f64(0.5).unwrap(),
         media_presentation_duration: None,
         availability_start_time: Some("2026-12-14T16:00:00Z".to_owned()),
         publish_time: Some("2026-12-14T16:00:02Z".to_owned()),
-        minimum_update_period: Some(IsoDuration::from_secs_f64(0.25)),
-        time_shift_buffer_depth: Some(IsoDuration::from_secs_f64(12.0)),
-        suggested_presentation_delay: Some(IsoDuration::from_secs_f64(0.75)),
+        minimum_update_period: Some(IsoDuration::try_from_secs_f64(0.25).unwrap()),
+        time_shift_buffer_depth: Some(IsoDuration::try_from_secs_f64(12.0).unwrap()),
+        suggested_presentation_delay: Some(IsoDuration::try_from_secs_f64(0.75).unwrap()),
         base_url: None,
         service_descriptions: vec![ServiceDescription {
             id: Some("ll".to_owned()),
@@ -113,7 +113,7 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
         }],
         periods: vec![Period {
             id: Some("p0".to_owned()),
-            start: Some(IsoDuration::from_secs_f64(0.0)),
+            start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
             duration: None,
             base_url: None,
             adaptation_sets: vec![AdaptationSet {
@@ -224,7 +224,32 @@ fn segment_template_expansion_handles_all_standard_identifiers() {
 }
 
 #[test]
+fn duration_and_availability_offset_preserve_small_decimals_and_normalize_zero() {
+    let mut mpd=parse_mpd(r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><SegmentTemplate timescale="1" duration="1" media="seg.m4s" availabilityTimeOffset="0"/></AdaptationSet></Period></MPD>"#).unwrap();
+    for seconds in [-0.0, 0.000000123456789, 1.00000007] {
+        mpd.min_buffer_time = IsoDuration::try_from_secs_f64(seconds).unwrap();
+        mpd.periods[0].adaptation_sets[0]
+            .segment_template
+            .as_mut()
+            .unwrap()
+            .availability_time_offset = Some(seconds);
+        let xml = mpd.try_to_xml().unwrap();
+        assert!(
+            !xml.contains("PT-0S") && !xml.contains("availabilityTimeOffset=\"-0\""),
+            "{xml}"
+        );
+        assert_eq!(parse_mpd(&xml).unwrap(), mpd);
+    }
+}
+
+#[test]
 fn iso_duration_parses_standard_forms_and_rejects_invalid() {
+    for input in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.25] {
+        assert!(matches!(
+            IsoDuration::try_from_secs_f64(input),
+            Err(DashFormatError::InvalidDuration(_))
+        ));
+    }
     assert_eq!(IsoDuration::parse("PT0S").unwrap().as_secs_f64(), 0.0);
     assert_eq!(IsoDuration::parse("PT2.5S").unwrap().as_secs_f64(), 2.5);
     assert_eq!(IsoDuration::parse("PT1M30.5S").unwrap().as_secs_f64(), 90.5);
@@ -332,8 +357,8 @@ fn wire_encode_and_decode_exact_roundtrip() {
     let mpd = Mpd {
         mpd_type: MpdType::Static,
         profiles: "urn:mpeg:dash:profile:cmaf:2019".to_owned(),
-        min_buffer_time: IsoDuration::from_secs_f64(1.0),
-        media_presentation_duration: Some(IsoDuration::from_secs_f64(4.0)),
+        min_buffer_time: IsoDuration::try_from_secs_f64(1.0).unwrap(),
+        media_presentation_duration: Some(IsoDuration::try_from_secs_f64(4.0).unwrap()),
         availability_start_time: None,
         publish_time: None,
         minimum_update_period: None,
@@ -651,6 +676,12 @@ fn xml_rejection_stops_all_cursors_at_the_offending_token_and_covers_it_in_ances
             "{xml}"
         );
         for node in &report.tree.nodes {
+            assert_eq!(
+                node.span.wire_bits(),
+                u64::from(node.span.effective_bits),
+                "{xml}: {node:?}"
+            );
+            assert!(!node.span.has_emulation_prevention());
             if let Some(parent) = node.parent {
                 let scope = report.tree.nodes[parent.index()].span;
                 assert!(
