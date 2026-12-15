@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn fragmented_pcap_idr_matches_the_original_even_with_interleaved_traffic() {
         use analyzer_core::{FrameId, SubUnitKind};
-        use tokio_util::bytes::{BufMut, BytesMut};
+        use tokio_util::bytes::BufMut;
 
         let source =
             AnalysisSession::from_bytes("demo.flv", build_decodable_demo_flv_bytes(), None)
@@ -358,34 +358,12 @@ mod tests {
         start.extend_from_slice(&nal[1..split]);
         end.extend_from_slice(&nal[split..]);
 
-        let mut pcap = BytesMut::new();
-        pcap.extend_from_slice(&[0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0]);
-        pcap.put_u64_le(0);
-        pcap.put_u32_le(65535);
-        pcap.put_u32_le(101); // LINKTYPE_RAW
-        for (ssrc, seq, payload) in [
-            (1, 0, stap),
-            (1, 1, start),
-            (2, 7, vec![0x41, 0xde, 0xad, 0xbe, 0xef]),
-            (1, 2, end),
-        ] {
-            let len = 20 + 8 + 12 + payload.len() as u16;
-            pcap.put_u64_le(0);
-            pcap.put_u32_le(len.into());
-            pcap.put_u32_le(len.into());
-            pcap.extend_from_slice(&[0x45, 0]);
-            pcap.put_u16(len);
-            pcap.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1]);
-            pcap.put_u32(0);
-            pcap.put_u16(len - 20);
-            pcap.put_u16(0);
-            pcap.extend_from_slice(&[0x80, if seq == 2 { 0xe0 } else { 0x60 }]);
-            pcap.put_u16(seq);
-            pcap.put_u32(90000);
-            pcap.put_u32(ssrc);
-            pcap.extend_from_slice(&payload);
-        }
-        let mut capture = AnalysisSession::from_bytes("test.pcap", pcap.freeze(), None).unwrap();
+        let mut capture = rtp_capture([
+            (1, 0, 90000, false, stap.as_slice()),
+            (1, 1, 90000, false, &start),
+            (2, 7, 90000, false, &[0x41, 0xde, 0xad, 0xbe, 0xef]),
+            (1, 2, 90000, true, &end),
+        ]);
         let mut decoder = HybridVideoDecoder::new();
         let original = decoder.decode_frame(&source, key.id);
         let decoded = decoder.decode_frame(&capture, FrameId(0));
@@ -397,6 +375,144 @@ mod tests {
 
         capture.frames[0].packet_ids.pop();
         assert!(decoder.decode_frame(&capture, FrameId(0)).frame().is_none());
+    }
+
+    fn rtp_capture<'a>(
+        packets: impl IntoIterator<Item = (u32, u16, u32, bool, &'a [u8])>,
+    ) -> AnalysisSession {
+        use tokio_util::bytes::{BufMut, BytesMut};
+
+        let mut pcap = BytesMut::new();
+        pcap.extend_from_slice(&[0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0]);
+        pcap.put_u64_le(0);
+        pcap.put_u32_le(65535);
+        pcap.put_u32_le(101); // LINKTYPE_RAW
+        for (ssrc, seq, timestamp, marker, payload) in packets {
+            let len = 20 + 8 + 12 + payload.len() as u16;
+            pcap.put_u64_le(0);
+            pcap.put_u32_le(len.into());
+            pcap.put_u32_le(len.into());
+            pcap.extend_from_slice(&[0x45, 0]);
+            pcap.put_u16(len);
+            pcap.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0, 127, 0, 0, 1, 127, 0, 0, 1]);
+            pcap.put_u32(0);
+            pcap.put_u16(len - 20);
+            pcap.put_u16(0);
+            pcap.extend_from_slice(&[0x80, if marker { 0xe0 } else { 0x60 }]);
+            pcap.put_u16(seq);
+            pcap.put_u32(timestamp);
+            pcap.put_u32(ssrc);
+            pcap.extend_from_slice(payload);
+        }
+        AnalysisSession::from_bytes("test.pcap", pcap.freeze(), None).unwrap()
+    }
+
+    fn single_packet_pcapng(pcap: &AnalysisSession) -> AnalysisSession {
+        use tokio_util::bytes::{BufMut, BytesMut};
+
+        // Reuse the raw IP packet after the classic PCAP file and record headers.
+        assert_eq!(pcap.packets.len(), 1);
+        let ip = &pcap.source.as_slice()[24 + 16..];
+        let mut wire = BytesMut::new();
+        let mut block = |kind: u32, words: &[u32], payload: &[u8]| {
+            let len = 12 + words.len() * 4 + payload.len().next_multiple_of(4);
+            wire.put_u32_le(kind);
+            wire.put_u32_le(len as u32);
+            for &word in words {
+                wire.put_u32_le(word);
+            }
+            wire.extend_from_slice(payload);
+            wire.resize(wire.len().next_multiple_of(4), 0);
+            wire.put_u32_le(len as u32);
+        };
+        block(0x0a0d_0d0a, &[0x1a2b_3c4d, 1, u32::MAX, u32::MAX], &[]);
+        block(1, &[101, 65535], &[]); // LINKTYPE_RAW
+        block(6, &[0, 0, 0, ip.len() as u32, ip.len() as u32], ip);
+        let session = AnalysisSession::from_bytes("test.pcapng", wire.freeze(), None).unwrap();
+        assert_eq!(session.format, analyzer_core::InputFormat::PcapNg);
+        session
+    }
+
+    #[test]
+    fn rtp_picture_identity_is_independent_of_packet_and_slice_counts() {
+        use analyzer_core::FrameId;
+        use tokio_util::bytes::BufMut;
+
+        let stream = include_bytes!("../tests/avc_cavlc.h264");
+        for (first, second, same) in [
+            (&stream[37..209], &stream[213..225], false), // IDR and P
+            (&stream[262..278], &stream[281..], true),    // halves of one IDR
+        ] {
+            let units = [&stream[4..25], &stream[29..34], first, second];
+            let mut stap = vec![0x78];
+            for nal in units {
+                stap.put_u16(nal.len() as u16);
+                stap.extend_from_slice(nal);
+            }
+            let aggregate = rtp_capture([(1, 0, 90000, true, stap.as_slice())]);
+            for capture in [
+                single_packet_pcapng(&aggregate),
+                aggregate,
+                rtp_capture(
+                    units
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, nal)| (1, i as u16, 90000, i == units.len() - 1, nal)),
+                ),
+            ] {
+                assert_eq!(capture.frames.len(), 1);
+                let mut decoder = HybridVideoDecoder::new();
+                for result in [
+                    decoder.decode_frame(&capture, FrameId(0)),
+                    decoder.decode_thumbnail(&capture, FrameId(0), || false),
+                ] {
+                    if same {
+                        let picture = result.frame().unwrap();
+                        assert_eq!(picture.y_plane[..32 * 64], [80; 32 * 64]);
+                        assert_eq!(picture.y_plane[32 * 64..], [160; 32 * 64]);
+                    } else {
+                        assert!(
+                            matches!(result, DecodeState::Undecodable { missing_prereq, .. }
+                            if missing_prereq.contains("multiple AVC pictures"))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rtp_replay_retains_parameter_sets_but_resets_slice_identity_per_timestamp() {
+        use analyzer_core::FrameId;
+
+        let stream = include_bytes!("../tests/weighted.h264");
+        for merged in [false, true] {
+            let capture = rtp_capture([
+                (1, 0, 90000, false, &stream[4..25]),
+                (1, 1, 90000, false, &stream[29..34]),
+                (1, 2, 90000, true, &stream[37..149]),
+                (1, 3, 93000, !merged, &stream[153..162]),
+                (
+                    1,
+                    4,
+                    if merged { 93000 } else { 96000 },
+                    true,
+                    &stream[166..],
+                ),
+            ]);
+            let mut decoder = HybridVideoDecoder::new();
+            assert!(decoder.decode_frame(&capture, FrameId(0)).frame().is_some());
+            let id = capture.frames.last().unwrap().id;
+            let result = decoder.decode_frame(&capture, id);
+            if merged {
+                assert!(
+                    matches!(result, DecodeState::Undecodable { missing_prereq, .. }
+                    if missing_prereq.contains("multiple AVC pictures"))
+                );
+            } else {
+                assert!(result.frame().is_some());
+            }
+        }
     }
 
     #[test]

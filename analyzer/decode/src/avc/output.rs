@@ -16,8 +16,10 @@ struct Output {
     image: Option<DecodedVideoFrame>,
 }
 
-/// OpenH264's display queue holds at most 16 pictures. Bound our copies too.
+/// OpenH264's display queue holds at most 16 pictures. Already returned
+/// pictures consume our copy budget, not a slot in the native decoder.
 const REORDER_LIMIT: usize = 16;
+const READY_LIMIT: usize = 16;
 
 pub(super) struct OutputQueue {
     decoder: Decoder,
@@ -36,8 +38,22 @@ impl OutputQueue {
         })
     }
 
-    pub(super) fn full(&self) -> bool {
-        self.pending.len() >= REORDER_LIMIT
+    pub(super) fn input_limit(&self, has_picture: bool) -> Option<&'static str> {
+        if !has_picture || self.pending.len() < REORDER_LIMIT.min(READY_LIMIT) {
+            return None;
+        }
+        let waiting = self
+            .pending
+            .iter()
+            .filter(|(_, image)| image.is_none())
+            .count();
+        if waiting >= REORDER_LIMIT {
+            Some("OpenH264 reorder window exceeded")
+        } else if self.pending.len() - waiting >= READY_LIMIT {
+            Some("AVC picture cache limit exceeded")
+        } else {
+            None
+        }
     }
 
     pub(super) fn pop(&mut self) -> Option<(FrameId, DecodedVideoFrame)> {
@@ -216,4 +232,51 @@ fn process(
             label: format!("{} (OpenH264)", frame.summary),
         }),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HybridVideoDecoder;
+    use tokio_util::bytes::Bytes;
+
+    #[test]
+    fn only_unreturned_pictures_occupy_decoder_slots() {
+        let session = AnalysisSession::from_bytes(
+            "slices.h264",
+            Bytes::from_static(include_bytes!("../../tests/avc_cavlc.h264")),
+            None,
+        )
+        .unwrap();
+        let state = HybridVideoDecoder::new().decode_thumbnail(
+            &session,
+            session.frames.last().unwrap().id,
+            || false,
+        );
+        let image = state.frame().unwrap();
+        let mut queue = OutputQueue::new(0).unwrap();
+        for id in 0..REORDER_LIMIT {
+            queue.pending.push_back((FrameId(id as u32), None));
+        }
+        assert_eq!(
+            queue.input_limit(true),
+            Some("OpenH264 reorder window exceeded")
+        );
+        assert_eq!(queue.input_limit(false), None);
+        // The first frame is still delayed, but the other pictures have
+        // already been copied out of OpenH264.
+        for slot in queue.pending.iter_mut().skip(1) {
+            slot.1 = Some(image.clone());
+        }
+        assert!(queue.pop().is_none());
+        assert_eq!(queue.input_limit(true), None);
+        queue
+            .pending
+            .push_back((FrameId(REORDER_LIMIT as u32), Some(image.clone())));
+        assert_eq!(
+            queue.input_limit(true),
+            Some("AVC picture cache limit exceeded")
+        );
+        assert_eq!(queue.input_limit(false), None);
+    }
 }

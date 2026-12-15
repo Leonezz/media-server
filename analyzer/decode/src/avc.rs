@@ -13,7 +13,11 @@ use analyzer_core::{
     PictureDetails, SourceId, SubUnitKind, TrackId, ingest::pcap::h264_units,
 };
 pub use blocks::{AvcBlock, AvcBlockMap};
-use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
+use codec_h264::{
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
+    nalu_type::NALUType,
+    slice::{AvcParameterSets, SliceHeader},
+};
 use reconstruct::{AccessUnit, Preview, Reconstructor};
 
 #[derive(Default)]
@@ -35,6 +39,9 @@ struct Probe {
 
 struct Replay {
     output: output::OutputQueue,
+    // Captures index RTP packets, not the individual NALs. Retain parameter
+    // sets across reassembled access units in this track's replay.
+    rtp_parameters: Option<AvcParameterSets>,
     source: SourceId,
     revision: u64,
     track: TrackId,
@@ -147,6 +154,11 @@ impl AvcDecoder {
                 Some(replay) => replay,
                 None => Box::new(Replay {
                     output: output::OutputQueue::new(start)?,
+                    rtp_parameters: matches!(
+                        session.format,
+                        InputFormat::Pcap | InputFormat::PcapNg
+                    )
+                    .then(AvcParameterSets::default),
                     source: session.source_id,
                     revision: session.revision,
                     track: target.track_id,
@@ -290,7 +302,6 @@ impl Replay {
                     && (frame.id <= target.id
                         || (self.output.next_input < request.read_ahead_end
                             && !target.is_corrupted
-                            && !self.output.full()
                             && frame.kind == FrameKind::VideoDelta
                             && frame.codec == CodecKind::H264
                             && !frame.is_corrupted))
@@ -308,9 +319,6 @@ impl Replay {
             };
             let id = frame.id;
             request.reading_ahead = id > target.id;
-            if self.output.full() {
-                return Err("OpenH264 reorder window exceeded".into());
-            }
             self.output.next_input += 1;
             if frame.kind == FrameKind::Signaling {
                 continue;
@@ -338,9 +346,7 @@ impl Replay {
             }
             // Include in-band parameter changes at the first slice. RTP
             // captures carry their own reassembled NALs instead.
-            let mut bytes = if id == self.key
-                && !matches!(session.format, InputFormat::Pcap | InputFormat::PcapNg)
-            {
+            let mut bytes = if id == self.key && self.rtp_parameters.is_none() {
                 session
                     .avc_decoder_parameters(self.key)
                     .ok_or_else(|| permanent("Missing AVC SPS or PPS at keyframe".into()))?
@@ -349,9 +355,18 @@ impl Replay {
                 Vec::new()
             };
             let has_picture =
-                append_access_unit(session, frame, &mut bytes).map_err(&mut permanent)?;
+                append_access_unit(session, frame, &mut bytes, self.rtp_parameters.as_mut())
+                    .map_err(&mut permanent)?;
             if id >= target.id && !has_picture {
                 return Err(format!("Missing AVC picture at frame #{}", id.0));
+            }
+            if let Some(reason) = self.output.input_limit(has_picture) {
+                if request.reading_ahead {
+                    // Stop speculating and drain the inputs already submitted.
+                    self.output.advance(session, target.id, None, keep, |e| e)?;
+                    continue;
+                }
+                return Err(reason.into());
             }
             if !bytes.is_empty() {
                 self.output
@@ -425,15 +440,9 @@ fn append_access_unit(
     session: &AnalysisSession,
     frame: &MediaFrame,
     out: &mut Vec<u8>,
+    rtp_parameters: Option<&mut AvcParameterSets>,
 ) -> Result<bool, String> {
-    // A decoder timestamp belongs to one primary picture, even when
-    // that picture is split across multiple VCL NALs.
-    if frame.sub_units.len() > 1 && session.has_multiple_avc_pictures(frame.id) {
-        return Err(format!(
-            "Frame #{} contains multiple AVC pictures",
-            frame.id.0
-        ));
-    }
+    let multiple = || format!("Frame #{} contains multiple AVC pictures", frame.id.0);
     let mut has_picture = false;
     let mut append = |nalu: &[u8]| {
         has_picture |= nalu
@@ -442,24 +451,41 @@ fn append_access_unit(
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(nalu);
     };
-    if matches!(session.format, InputFormat::Pcap | InputFormat::PcapNg) {
+    if let Some(sets) = rtp_parameters {
+        // A STAP-A packet can contain several pictures, and one picture
+        // can span multiple packets. Compare parsed primary slice headers.
+        let mut first: Option<SliceHeader> = None;
         for unit in h264_units(session, frame.id).ok_or("Incomplete AVC RTP access unit")? {
-            match unit {
-                ByteBacking::StreamSlice { layer_range, .. } => {
-                    append(
-                        session
-                            .source
-                            .slice(layer_range)
-                            .map_err(|e| e.to_string())?,
-                    );
-                }
-                ByteBacking::Reassembled { bytes, .. } => append(&bytes),
+            let nal = match unit {
+                ByteBacking::StreamSlice { layer_range, .. } => session
+                    .source
+                    .slice_bytes(layer_range)
+                    .map_err(|e| e.to_string())?,
+                ByteBacking::Reassembled { bytes, .. } => bytes,
                 ByteBacking::Redacted { .. } | ByteBacking::Http { .. } => {
                     return Err("Unavailable AVC RTP payload".into());
+                }
+            };
+            let kind = NALUType::from_header_byte(*nal.first().ok_or("Empty AVC RTP NAL")?);
+            append(&nal);
+            if matches!(kind, NALUType::SPS | NALUType::PPS) {
+                sets.observe_bytes(nal);
+            } else if kind.is_vcl()
+                && let Ok((slice, _)) = sets.parse_slice(&nal)
+            {
+                if let Some(first) = &first {
+                    if !first.same_picture(&slice) {
+                        return Err(multiple());
+                    }
+                } else {
+                    first = Some(slice);
                 }
             }
         }
     } else {
+        if frame.sub_units.len() > 1 && session.has_multiple_avc_pictures(frame.id) {
+            return Err(multiple());
+        }
         for sub in session.sub_units_of(frame.id) {
             let bytes = session
                 .source
