@@ -8,7 +8,10 @@ use serde::Serialize;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use crate::errors::{ClientError, ClientResult};
+use crate::{
+    errors::{ClientError, ClientResult},
+    tap::ClientTap,
+};
 use sinks::{
     recording::{PreparedRecording, publish_recordings},
     stats::StatsSnapshot,
@@ -69,16 +72,34 @@ pub struct MediaSinkHandle {
 
 impl MediaSinkHandle {
     async fn finish(mut self, cancel: &CancellationToken) -> ClientResult<SinkCompletion> {
-        drop(self.tx);
         let Some(limit) = self.drain_timeout else {
+            drop(self.tx);
             return join_result(self.task.await);
         };
-        // Closing the channel requests normal EOF, including the final upload
-        // response. Only an actual cancellation or expired budget sends Stop.
+        // The pump is now the only sender and will never enqueue again.
+        // One more free slot means the protocol consumed another queued frame.
+        // Protocol drivers own transport write stalls. After closing the
+        // channel, allow a separate idle interval for the final acknowledgement.
+        let idle = async move {
+            loop {
+                let free = self.tx.capacity();
+                if free == self.tx.max_capacity() {
+                    break;
+                }
+                match tokio::time::timeout(limit, self.tx.reserve_many(free + 1)).await {
+                    Ok(Ok(permits)) => drop(permits),
+                    Ok(Err(_)) => break,
+                    Err(_) => return,
+                }
+            }
+            drop(self.tx);
+            tokio::time::sleep(limit).await;
+        };
         let timed_out = tokio::select! {
+            biased;
             result = &mut self.task => return join_result(result),
             () = cancel.cancelled() => false,
-            () = tokio::time::sleep(limit) => true,
+            () = idle => true,
         };
         if timed_out {
             cancel.cancel();
@@ -118,6 +139,7 @@ fn join_result<T>(res: Result<ClientResult<T>, tokio::task::JoinError>) -> Clien
 async fn finish_sinks(
     completed: Vec<SinkCompletion>,
     cancel: CancellationToken,
+    tap: ClientTap,
 ) -> ClientResult<Vec<SinkReport>> {
     let mut files = Vec::new();
     let reports = completed
@@ -130,18 +152,43 @@ async fn finish_sinks(
             }
         })
         .collect();
-    if !files.is_empty() {
-        join_result(tokio::task::spawn_blocking(move || publish_recordings(files, &cancel)).await)?;
+    if !files.is_empty() || matches!(tap, ClientTap::Jsonl(_)) {
+        join_result(
+            tokio::task::spawn_blocking(move || {
+                files.extend(tap.finish()?);
+                publish_recordings(files, &cancel)
+            })
+            .await,
+        )?;
     }
     Ok(reports)
 }
 
 pub async fn run_fanout_pump(
+    source: MediaSourceHandle,
+    sinks: Vec<MediaSinkHandle>,
+    duration: Option<Duration>,
+    max_frames: Option<u64>,
+    cancel: CancellationToken,
+) -> ClientResult<PipelineReport> {
+    run_with_tap(
+        source,
+        sinks,
+        duration,
+        max_frames,
+        cancel,
+        ClientTap::default(),
+    )
+    .await
+}
+
+pub(crate) async fn run_with_tap(
     mut source: MediaSourceHandle,
     sinks: Vec<MediaSinkHandle>,
     duration: Option<Duration>,
     max_frames: Option<u64>,
     cancel: CancellationToken,
+    tap: ClientTap,
 ) -> ClientResult<PipelineReport> {
     let started = Instant::now();
     let deadline = duration.and_then(|d| tokio::time::Instant::now().checked_add(d));
@@ -213,7 +260,7 @@ pub async fn run_fanout_pump(
     if sink_closed {
         return Err(ClientError::Encoder("sink closed during delivery".into()));
     }
-    let sinks = finish_sinks(completed, cancel).await?;
+    let sinks = finish_sinks(completed, cancel, tap).await?;
     Ok(PipelineReport {
         source,
         sinks,
@@ -279,6 +326,63 @@ mod tests {
         .await
         .expect("network shutdown must be bounded");
         assert!(matches!(result, Err(ClientError::Timeout(_))));
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_drain_renews_idle_budget_on_each_frame_then_waits_for_eof_ack() {
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        for timestamp_nano in 0..4 {
+            tx.try_send(MediaFrame::Metadata {
+                timestamp_nano,
+                metadata: Default::default(),
+            })
+            .unwrap();
+        }
+        let sink = MediaSinkHandle {
+            tx,
+            drain_timeout: Some(Duration::from_secs(1)),
+            task: tokio::spawn(async move {
+                for _ in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                    assert!(rx.recv().await.is_some());
+                }
+                assert!(rx.recv().await.is_none());
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                Ok(SinkCompletion::Complete(SinkReport::default()))
+            }),
+        };
+        sink.finish(&cancel).await.unwrap();
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_drain_still_times_out_when_the_next_frame_is_never_read() {
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(2);
+        for timestamp_nano in 0..2 {
+            tx.try_send(MediaFrame::Metadata {
+                timestamp_nano,
+                metadata: Default::default(),
+            })
+            .unwrap();
+        }
+        let stopped = cancel.clone();
+        let sink = MediaSinkHandle {
+            tx,
+            drain_timeout: Some(Duration::from_secs(1)),
+            task: tokio::spawn(async move {
+                rx.recv().await.unwrap();
+                stopped.cancelled().await;
+                drop(rx);
+                Ok(SinkCompletion::Complete(SinkReport::default()))
+            }),
+        };
+        assert!(matches!(
+            sink.finish(&cancel).await,
+            Err(ClientError::Timeout(_))
+        ));
         assert!(cancel.is_cancelled());
     }
 

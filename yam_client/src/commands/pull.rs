@@ -5,14 +5,13 @@ use crate::{
     commands::spawn_ctrl_c_cancel,
     errors::{ClientError, ClientResult},
     pipeline::{
-        PipelineReport, run_fanout_pump,
+        PipelineReport, run_with_tap,
         sinks::{
-            recording::{FileOutput, validate_targets},
+            recording::{FileOutput, prepare_outputs},
             stats::{evaluate_assertions, spawn_stats_sink},
         },
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
     },
-    tap::ClientTap,
     target::{Direction, detect_protocol},
 };
 
@@ -23,13 +22,12 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         .as_deref()
         .map(|path| FileOutput::plan(path, args.out_format))
         .transpose()?;
-    validate_targets(
-        file.iter()
-            .map(FileOutput::path)
-            .chain(global.tap_out.as_deref()),
+    let tap = prepare_outputs(
+        None,
+        file.iter().map(FileOutput::path),
+        global.tap_out.as_deref(),
     )?;
     let cancel = CancellationToken::new();
-    let tap = ClientTap::from_path(global.tap_out.as_deref())?;
 
     let pull_cfg = ProtocolPullConfig {
         url: args.source.clone(),
@@ -50,7 +48,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         ordered: args.output.is_some(),
     };
 
-    let source = spawn_protocol_pull_source(pull_cfg, tap, cancel.clone())?;
+    let source = spawn_protocol_pull_source(pull_cfg, tap.clone(), cancel.clone())?;
     let mut sinks = vec![spawn_stats_sink(if args.discard {
         "discard"
     } else {
@@ -68,7 +66,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         })
     });
 
-    let report = run_fanout_pump(source, sinks, args.duration, args.max_frames, cancel).await;
+    let report = run_with_tap(source, sinks, args.duration, args.max_frames, cancel, tap).await;
     ctrl_c.abort();
     if let Some(t) = timeout_guard {
         t.abort();

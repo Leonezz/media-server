@@ -81,6 +81,10 @@ struct ScriptedUpload {
 }
 
 impl HttpStreamingUpload for ScriptedUpload {
+    fn write_progress(&self) -> crate::http::UploadProgress {
+        Default::default()
+    }
+
     fn early_response(&self) -> Option<&HttpResponseHead> {
         self.early.as_ref()
     }

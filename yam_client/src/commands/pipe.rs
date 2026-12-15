@@ -7,10 +7,10 @@ use crate::{
     commands::spawn_ctrl_c_cancel,
     errors::ClientResult,
     pipeline::{
-        PipelineReport, run_fanout_pump,
+        PipelineReport, run_with_tap,
         sinks::{
             protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
-            recording::{FileOutput, validate_targets},
+            recording::{FileOutput, prepare_outputs},
             stats::spawn_stats_sink,
         },
         sources::{
@@ -20,7 +20,6 @@ use crate::{
             synthetic::spawn_synthetic_source,
         },
     },
-    tap::ClientTap,
     target::{Direction, detect_protocol},
 };
 
@@ -49,18 +48,17 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             })
         })
         .collect::<ClientResult<Vec<_>>>()?;
-    validate_targets(
-        outputs
-            .iter()
-            .filter_map(|output| match output {
-                Output::Recording(file) => Some(file.path()),
-                _ => None,
-            })
-            .chain(global.tap_out.as_deref()),
+    let input = (args.input != "synthetic" && !is_url(&args.input)).then(|| Path::new(&args.input));
+    let tap = prepare_outputs(
+        input,
+        outputs.iter().filter_map(|output| match output {
+            Output::Recording(file) => Some(file.path()),
+            _ => None,
+        }),
+        global.tap_out.as_deref(),
     )?;
 
     let cancel = CancellationToken::new();
-    let tap = ClientTap::from_path(global.tap_out.as_deref())?;
 
     let source = if args.input == "synthetic" {
         spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
@@ -138,7 +136,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         })
         .collect();
 
-    let report = run_fanout_pump(source, sinks, args.duration, args.max_frames, cancel).await;
+    let report = run_with_tap(source, sinks, args.duration, args.max_frames, cancel, tap).await;
     ctrl_c.abort();
     report
 }

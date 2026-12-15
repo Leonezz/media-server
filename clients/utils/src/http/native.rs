@@ -19,7 +19,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
-        HttpResponseHead, HttpStreamingUpload, message::response_header_value,
+        HttpResponseHead, HttpStreamingUpload, UploadProgress, message::response_header_value,
     },
     tap::{
         HttpBodyKind, MAX_HTTP_HEAD_BYTES, NoopTap, TapDir, TapEvent, TapSignalingEvent, WireTap,
@@ -601,6 +601,7 @@ impl HttpClientBackend for NativeHttp1Backend {
             );
         }
         Ok(NativeHttp1Upload {
+            progress: UploadProgress::default(),
             conn,
             write_pos: 0,
             needs_flush: false,
@@ -629,6 +630,7 @@ fn is_peer_close_io_error(err: &std::io::Error) -> bool {
 }
 
 pub struct NativeHttp1Upload<T: WireTap> {
+    progress: UploadProgress,
     conn: NativeHttp1Connection<T>,
     write_pos: usize,
     needs_flush: bool,
@@ -749,6 +751,7 @@ impl<T: WireTap> NativeHttp1Upload<T> {
                         }
                         Poll::Ready(Ok(n)) => {
                             let accepted = n.min(remaining.len());
+                            self.progress.note_write();
                             self.write_pos += accepted;
                             self.needs_flush = true;
                             if self.write_pos >= self.conn.out_buf.len() {
@@ -878,6 +881,10 @@ impl<T: WireTap> NativeHttp1Upload<T> {
 }
 
 impl<T: WireTap> HttpStreamingUpload for NativeHttp1Upload<T> {
+    fn write_progress(&self) -> UploadProgress {
+        self.progress.clone()
+    }
+
     fn early_response(&self) -> Option<&HttpResponseHead> {
         self.early_response.as_ref()
     }

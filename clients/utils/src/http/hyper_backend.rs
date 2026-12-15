@@ -26,7 +26,7 @@ use crate::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{
         HttpClientBackend, HttpClientConnection, HttpEndpoint, HttpMethod, HttpRequest,
-        HttpResponseHead, HttpStreamingUpload, message::response_header_value,
+        HttpResponseHead, HttpStreamingUpload, UploadProgress, message::response_header_value,
     },
     tap::{TapHttpHeadIo, WireTap},
     tls::ClientTlsConfig,
@@ -81,6 +81,7 @@ impl<S: AsyncWrite + Unpin, T: WireTap> AsyncWrite for ResettableTapIo<S, T> {
 /// arrival for [`HyperHttpBackend::start_streaming_upload`].
 struct UploadTransportIo<S, T: WireTap> {
     inner: TapHttpHeadIo<S, T>,
+    progress: UploadProgress,
     tx_crlf_state: u8,
     req_head_flushed: Arc<AtomicBool>,
     rx_probe: Vec<u8>,
@@ -98,6 +99,7 @@ impl<S, T: WireTap> UploadTransportIo<S, T> {
     ) -> Self {
         Self {
             inner,
+            progress: UploadProgress::default(),
             tx_crlf_state: 0,
             req_head_flushed,
             rx_probe: Vec::new(),
@@ -188,6 +190,7 @@ impl<S: AsyncWrite + Unpin, T: WireTap> AsyncWrite for UploadTransportIo<S, T> {
         if let Poll::Ready(Ok(n)) = &res
             && *n > 0
         {
+            self.progress.note_write();
             self.advance_tx_crlf(&buf[..*n]);
         }
         res
@@ -277,6 +280,7 @@ impl HttpClientBackend for HyperHttpBackend {
             sniffed_final_head.clone(),
         );
 
+        let progress = tap_io.progress.clone();
         let method = to_hyper_method(req_head.method);
         let mut builder = Request::builder().method(method).uri(&req_head.target);
         for (k, v) in &req_head.headers {
@@ -344,6 +348,7 @@ impl HttpClientBackend for HyperHttpBackend {
 
             let resp_fut: RespFuture = Box::pin(sender.send_request(hyper_req));
             let mut upload = HyperHttpUpload {
+                progress,
                 _sender: sender,
                 state,
                 conn,
@@ -463,6 +468,7 @@ impl http_body::Body for ChannelBody {
 type RespFuture = Pin<Box<dyn Future<Output = hyper::Result<hyper::Response<Incoming>>> + Send>>;
 
 pub struct HyperHttpUpload<T: WireTap> {
+    progress: UploadProgress,
     _sender: http1::SendRequest<ChannelBody>,
     state: Arc<Mutex<ChannelBodyState>>,
     conn: Pin<Box<dyn Future<Output = hyper::Result<()>> + Send>>,
@@ -540,6 +546,10 @@ impl<T: WireTap> HyperHttpUpload<T> {
 }
 
 impl<T: WireTap> HttpStreamingUpload for HyperHttpUpload<T> {
+    fn write_progress(&self) -> UploadProgress {
+        self.progress.clone()
+    }
+
     fn early_response(&self) -> Option<&HttpResponseHead> {
         self.early_resp.as_ref().map(|(head, _)| head)
     }

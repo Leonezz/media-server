@@ -18,7 +18,7 @@ use client_utils::{
 };
 use media_core::MediaFrame;
 use mp4_adapter::live::Fmp4StreamMuxConfig;
-use tokio::{sync::mpsc, time::timeout};
+use tokio::sync::mpsc;
 use tokio_util::bytes::Bytes;
 use url::Url;
 
@@ -190,22 +190,24 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
 
         let (response_head, _body) = session
             .until_cancelled(async {
-                timeout(write_timeout, async {
-                    if let Some(tail) = engine.flush(Instant::now(), &mut shared_tap)? {
-                        let tail_len = tail.len() as u64;
-                        if let Some(early) = upload.write_chunk(tail).await? {
+                upload
+                    .write_progress()
+                    .timeout(write_timeout, async {
+                        if let Some(tail) = engine.flush(Instant::now(), &mut shared_tap)? {
+                            let tail_len = tail.len() as u64;
+                            if let Some(early) = upload.write_chunk(tail).await? {
+                                return Err(early_server_response_error(early.status, bytes_sent));
+                            }
+                            bytes_sent = bytes_sent.saturating_add(tail_len);
+                        }
+                        if let Some(early) = poll_early_response_once(&mut upload).await? {
                             return Err(early_server_response_error(early.status, bytes_sent));
                         }
-                        bytes_sent = bytes_sent.saturating_add(tail_len);
-                    }
-                    if let Some(early) = poll_early_response_once(&mut upload).await? {
-                        return Err(early_server_response_error(early.status, bytes_sent));
-                    }
-                    let (head, body) = upload.finish().await?;
-                    Ok::<_, CmafClientError>((head, body))
-                })
-                .await
-                .map_err(|_| CmafClientError::WriteStallTimeout(write_timeout))?
+                        let (head, body) = upload.finish().await?;
+                        Ok::<_, CmafClientError>((head, body))
+                    })
+                    .await
+                    .map_err(|_| CmafClientError::WriteStallTimeout(write_timeout))?
             })
             .await?;
         if !(200..300).contains(&response_head.status) {
@@ -254,7 +256,9 @@ async fn write_chunk_with_timeout<U: HttpStreamingUpload>(
 ) -> CmafClientResult<Option<HttpResponseHead>> {
     session
         .until_cancelled(async {
-            let res = timeout(stall_timeout, upload.write_chunk(chunk))
+            let res = upload
+                .write_progress()
+                .timeout(stall_timeout, upload.write_chunk(chunk))
                 .await
                 .map_err(|_| CmafClientError::WriteStallTimeout(stall_timeout))??;
             Ok(res)

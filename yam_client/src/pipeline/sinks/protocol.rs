@@ -56,7 +56,9 @@ pub fn spawn_protocol_push_sink(
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
     let (frame_tx, mut frame_rx) = mpsc::channel::<MediaFrame>(128);
-    let drain_timeout = Some(cfg.global.idle_timeout);
+    // CMAF bounds setup, partial HTTP writes and the final response itself.
+    // A single chunk can span many idle intervals while bytes keep moving.
+    let drain_timeout = (cfg.protocol != ProtocolKind::Cmaf).then_some(cfg.global.idle_timeout);
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let hard_cancel = CancellationToken::new();
@@ -78,10 +80,9 @@ pub fn spawn_protocol_push_sink(
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = RtmpClient::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .push(&cfg.url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;
-                tap.flush();
                 Ok(SinkReport {
                     kind: "rtmp-push".into(),
                     target: Some(redact_url_str(&cfg.url)),
@@ -109,10 +110,9 @@ pub fn spawn_protocol_push_sink(
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = RtspClient::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .push(&cfg.url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;
-                tap.flush();
                 Ok(SinkReport {
                     kind: "rtsp-push".into(),
                     target: Some(redact_url_str(&cfg.url)),
@@ -138,8 +138,7 @@ pub fn spawn_protocol_push_sink(
                     ice_timeout: cfg.global.idle_timeout,
                     ..Default::default()
                 };
-                let client =
-                    WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap.clone());
+                let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
                 let (ctrl_tx, ctrl_rx) = mpsc::channel::<WebRtcControl>(8);
                 let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
@@ -193,7 +192,6 @@ pub fn spawn_protocol_push_sink(
                     if let Some(t) = restart_task {
                         t.abort();
                     }
-                    tap.flush();
                     res?;
                 } else {
                     // Bridge WebRtcControl to ClientControl for single-layer push, or use push_with_spec
@@ -213,7 +211,6 @@ pub fn spawn_protocol_push_sink(
                         if let Some(t) = restart_task {
                             t.abort();
                         }
-                        tap.flush();
                         res?;
                     } else {
                         let (c_tx, c_rx) = mpsc::channel::<ClientControl>(4);
@@ -229,7 +226,6 @@ pub fn spawn_protocol_push_sink(
                         });
                         let res = client.push(&cfg.url, frame_rx, Some(c_rx)).await;
                         forwarder.abort();
-                        tap.flush();
                         res?;
                     }
                 }
@@ -277,7 +273,7 @@ pub fn spawn_protocol_push_sink(
                     })
                 });
                 let res = MoqClient::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .push_with_keyframe_notify(
                         &cfg.url,
                         frame_rx,
@@ -288,7 +284,6 @@ pub fn spawn_protocol_push_sink(
                 if let Some(t) = kf_bridge {
                     t.abort();
                 }
-                tap.flush();
                 res?;
                 Ok(SinkReport {
                     kind: match cfg.protocol {
@@ -318,10 +313,9 @@ pub fn spawn_protocol_push_sink(
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = CmafClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .push(&url, &mut frame_rx, Some(&mut ctrl_rx))
                     .await?;
-                tap.flush();
                 Ok(SinkReport {
                     kind: "cmaf-push".into(),
                     target: Some(redact_url_str(&cfg.url)),

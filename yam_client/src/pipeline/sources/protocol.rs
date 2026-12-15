@@ -106,10 +106,9 @@ pub fn spawn_protocol_pull_source(
                     ClientControl::Stop,
                 );
                 let report = HttpFlvClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                tap.flush();
                 Ok(SourceReport {
                     kind: "httpflv".into(),
                     target: Some(redact_url_str(&cfg.url)),
@@ -143,10 +142,9 @@ pub fn spawn_protocol_pull_source(
                     ClientControl::Stop,
                 );
                 let report = HttpFmp4Client::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                tap.flush();
                 Ok(SourceReport {
                     kind: "httpfmp4".into(),
                     target: Some(redact_url_str(&cfg.url)),
@@ -183,13 +181,12 @@ pub fn spawn_protocol_pull_source(
                 );
                 let sched = spawn_adaptive_http_controls(&cfg, ctrl_tx);
                 let report_res = HlsClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await;
                 for t in sched {
                     t.abort();
                 }
-                tap.flush();
                 let report = report_res?;
                 Ok(SourceReport {
                     kind: "hls".into(),
@@ -229,13 +226,12 @@ pub fn spawn_protocol_pull_source(
                 );
                 let sched = spawn_adaptive_http_controls(&cfg, ctrl_tx);
                 let report_res = DashClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await;
                 for t in sched {
                     t.abort();
                 }
-                tap.flush();
                 let report = report_res?;
                 Ok(SourceReport {
                     kind: "dash".into(),
@@ -269,10 +265,9 @@ pub fn spawn_protocol_pull_source(
                     ClientControl::Stop,
                 );
                 let report = RtmpClient::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&cfg.url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                tap.flush();
                 Ok(SourceReport {
                     kind: "rtmp".into(),
                     target: Some(redact_url_str(&cfg.url)),
@@ -312,13 +307,12 @@ pub fn spawn_protocol_pull_source(
                     })
                 });
                 let report = RtspClient::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&cfg.url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
                 if let Some(t) = kf_task {
                     t.abort();
                 }
-                tap.flush();
                 Ok(SourceReport {
                     kind: "rtsp".into(),
                     target: Some(redact_url_str(&cfg.url)),
@@ -355,13 +349,12 @@ pub fn spawn_protocol_pull_source(
                 );
                 let sched = spawn_whep_controls(&cfg, ctrl_tx);
                 let res = WebRtcClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull_with_webrtc_control(&cfg.url, &mut sink, Some(ctrl_rx))
                     .await;
                 for t in sched {
                     t.abort();
                 }
-                tap.flush();
                 res?;
                 Ok(SourceReport {
                     kind: "whep".into(),
@@ -396,7 +389,7 @@ pub fn spawn_protocol_pull_source(
                     subscription_filter,
                     ..Default::default()
                 };
-                let client = MoqClient::new(client_cfg).with_tap(tap.clone());
+                let client = MoqClient::new(client_cfg).with_tap(tap);
                 if matches!(cfg.moq_fetch, Some(MoqFetchModeChoice::Standalone)) {
                     let batch = client
                         .fetch(
@@ -416,7 +409,6 @@ pub fn spawn_protocol_pull_source(
                             break;
                         }
                     }
-                    tap.flush();
                     return Ok(SourceReport {
                         kind: "moq-fetch".into(),
                         target: Some(redact_url_str(&cfg.url)),
@@ -442,7 +434,6 @@ pub fn spawn_protocol_pull_source(
                 for t in sched {
                     t.abort();
                 }
-                tap.flush();
                 res?;
                 Ok(SourceReport {
                     kind: match cfg.protocol {

@@ -23,6 +23,34 @@ use super::{
 mod redirects;
 mod tls;
 
+#[tokio::test(start_paused = true)]
+async fn upload_idle_deadline_follows_partial_writes_and_stops_at_last_write() {
+    use tokio::time::{Duration, Instant, sleep};
+
+    let progress = super::UploadProgress::default();
+    let idle = Duration::from_secs(1);
+    let start = Instant::now();
+    let mut accepted = 0;
+    let result = progress
+        .timeout(idle, async {
+            for _ in 0..4 {
+                sleep(Duration::from_millis(750)).await;
+                progress.note_write();
+                accepted += 1;
+            }
+            std::future::pending::<()>().await;
+        })
+        .await;
+    assert!(result.is_err());
+    assert_eq!(accepted, 4);
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
+    // A new operation has its own budget even if the previous write is old.
+    progress
+        .timeout(idle, sleep(Duration::from_millis(750)))
+        .await
+        .unwrap();
+}
+
 async fn reject_ambiguous_redirect<B: HttpClientBackend>() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/start", listener.local_addr().unwrap())).unwrap();

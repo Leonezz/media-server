@@ -600,11 +600,17 @@ async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_
 
     let cmaf_url = format!("http://{addr}/cmaf/v1/live/upload_test");
 
+    let tap = dir.path().join("capture.jsonl");
+    fs::write(&tap, sentinel).unwrap();
+    let global = GlobalOpts {
+        tap_out: Some(tap.clone()),
+        ..Default::default()
+    };
     // 1. Delayed HTTP 500: `out.mp4` MUST still contain `sentinel` both BEFORE 500 is sent
     //    and AFTER `commands::pipe::execute` returns `Err`, with zero `.yams-tmp-*` files leaked!
     status_to_return.store(500, Ordering::SeqCst);
     let err = commands::pipe::execute(
-        GlobalOpts::default(),
+        global.clone(),
         default_pipe_args(
             in_mp4.display().to_string(),
             vec![out_mp4.display().to_string(), cmaf_url.clone()],
@@ -623,6 +629,7 @@ async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_
         sentinel,
         "existing out.mp4 must remain intact when sibling CMAF upload fails with HTTP 500"
     );
+    assert_eq!(fs::read(&tap).unwrap(), sentinel);
     assert_no_temp_files(dir.path());
 
     // 2. Delayed HTTP 200: `out.mp4` is still `sentinel` before 200 is sent, and atomically
@@ -630,7 +637,7 @@ async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_
     *observed_before_response.lock().unwrap() = None;
     status_to_return.store(200, Ordering::SeqCst);
     let rep = commands::pipe::execute(
-        GlobalOpts::default(),
+        global,
         default_pipe_args(
             in_mp4.display().to_string(),
             vec![out_mp4.display().to_string(), cmaf_url],
@@ -645,6 +652,13 @@ async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_
         "existing out.mp4 must not be replaced until sibling upload confirms 200 OK"
     );
     assert_eq!(count_recorded_video_frames(&out_mp4).await, 30);
+    let capture = fs::read_to_string(&tap).unwrap();
+    assert!(!capture.is_empty());
+    assert!(
+        capture
+            .lines()
+            .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok())
+    );
     assert_no_temp_files(dir.path());
 }
 
@@ -766,6 +780,108 @@ async fn invalid_or_duplicate_file_targets_fail_before_starting_the_input() {
             "{err}"
         );
         assert_eq!(fs::read(&existing).unwrap(), b"old");
+        assert_no_temp_files(dir.path());
+    }
+}
+
+#[tokio::test]
+async fn local_input_cannot_alias_a_tap_or_recording_in_pipe_or_push() {
+    use clap::Parser;
+    use yam_client::cli::{ClientCli, Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("original.mp4");
+    let link = dir.path().join("alias.mp4");
+    fs::write(&input, b"original").unwrap();
+    fs::hard_link(&input, &link).unwrap();
+    let mut inputs = vec![input.clone(), link];
+    #[cfg(unix)]
+    {
+        let symlink = dir.path().join("symlink.mp4");
+        std::os::unix::fs::symlink(&input, &symlink).unwrap();
+        inputs.push(symlink);
+    }
+    for name in inputs {
+        let global = GlobalOpts {
+            tap_out: Some(input.clone()),
+            ..Default::default()
+        };
+        let path = name.to_str().unwrap();
+        let pipe = default_pipe_args(path.into(), vec!["stats".into()]);
+        let err = commands::pipe::execute(global.clone(), pipe)
+            .await
+            .unwrap_err();
+        assert_eq!(fs::read(&input).unwrap(), b"original");
+        assert!(matches!(err, ClientError::InvalidArgument(_)), "{err}");
+        let record = default_pipe_args(path.into(), vec![input.display().to_string()]);
+        assert!(matches!(
+            commands::pipe::execute(GlobalOpts::default(), record).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        let Command::Push(push) = ClientCli::try_parse_from([
+            "yam_client",
+            "push",
+            "rtmp://127.0.0.1:1/live/test",
+            "--source",
+            "mp4",
+            "-i",
+            path,
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            commands::push::execute(global, push).await,
+            Err(ClientError::InvalidArgument(_))
+        ));
+        assert_eq!(fs::read(&input).unwrap(), b"original");
+        assert_no_temp_files(dir.path());
+    }
+}
+
+#[tokio::test]
+async fn invalid_inputs_do_not_create_or_truncate_tap_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let tap = dir.path().join("capture.jsonl");
+    let global = GlobalOpts {
+        tap_out: Some(tap.clone()),
+        ..Default::default()
+    };
+    let invalid = dir.path().join("invalid.mp4");
+    fs::write(&invalid, b"broken container").unwrap();
+    for existing in [false, true] {
+        if existing {
+            fs::write(&tap, b"previous capture").unwrap();
+        }
+        for input in [
+            invalid.display().to_string(),
+            dir.path().join("missing.flv").display().to_string(),
+            "unsupported://host/media".into(),
+        ] {
+            let args = default_pipe_args(input, vec!["stats".into()]);
+            commands::pipe::execute(global.clone(), args)
+                .await
+                .unwrap_err();
+            assert_eq!(tap.exists(), existing);
+            if existing {
+                assert_eq!(fs::read(&tap).unwrap(), b"previous capture");
+            }
+            assert_no_temp_files(dir.path());
+        }
+        let args = default_pull_args("http://127.0.0.1:1/test.m3u8".into(), None);
+        let bad_headers = GlobalOpts {
+            headers: vec!["bad header".into()],
+            ..global.clone()
+        };
+        commands::pull::execute(bad_headers, args)
+            .await
+            .unwrap_err();
+        assert_eq!(tap.exists(), existing);
+        if existing {
+            assert_eq!(fs::read(&tap).unwrap(), b"previous capture");
+        }
         assert_no_temp_files(dir.path());
     }
 }

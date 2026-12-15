@@ -74,8 +74,45 @@ pub trait HttpClientConnection: Send + 'static {
 /// before proceeding to transmit the chunked request body anyway.
 const EXPECT_CONTINUE_WAIT: Duration = Duration::from_millis(200);
 
+/// The upload driver and the transport share this clock. Hyper may take a
+/// whole body frame long before the socket accepts its last byte.
+#[derive(Clone, Default)]
+pub struct UploadProgress(Arc<Mutex<Option<tokio::time::Instant>>>);
+
+impl UploadProgress {
+    /// Record a positive transport write. Queueing and polling do not count.
+    pub fn note_write(&self) {
+        *self.0.lock().expect("upload clock") = Some(tokio::time::Instant::now());
+    }
+
+    /// Keep polling the same operation across deadlines without resubmitting
+    /// a partially written chunk. No timer or task per transport write.
+    pub async fn timeout<F: Future>(
+        &self,
+        idle: Duration,
+        operation: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        tokio::pin!(operation);
+        let mut remaining = idle;
+        loop {
+            match tokio::time::timeout(remaining, &mut operation).await {
+                Ok(value) => return Ok(value),
+                Err(expired) => {
+                    let last = *self.0.lock().expect("upload clock");
+                    remaining = last.map_or(Duration::ZERO, |at| idle.saturating_sub(at.elapsed()));
+                    if remaining.is_zero() {
+                        return Err(expired);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Streaming chunked HTTP/1.1 upload handle (`POST` / `PUT`) for live ingest protocols.
 pub trait HttpStreamingUpload: Send + 'static {
+    fn write_progress(&self) -> UploadProgress;
+
     /// Returns an early final server response head if one was already received during startup
     /// (`Expect: 100-continue`) or while streaming body chunks.
     fn early_response(&self) -> Option<&HttpResponseHead> {

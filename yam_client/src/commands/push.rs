@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -5,23 +7,28 @@ use crate::{
     commands::spawn_ctrl_c_cancel,
     errors::{ClientError, ClientResult},
     pipeline::{
-        PipelineReport, run_fanout_pump,
-        sinks::protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+        PipelineReport, run_with_tap,
+        sinks::{
+            protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
+            recording::prepare_outputs,
+        },
         sources::{
             flv::spawn_flv_source,
             mp4::{Mp4SourceConfig, spawn_mp4_source},
             synthetic::spawn_synthetic_source,
         },
     },
-    tap::ClientTap,
     target::{Direction, detect_protocol},
 };
 
 pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
     let protocol = detect_protocol(&args.target, args.protocol, Direction::Push)?;
+    let input = match args.source {
+        PushSourceKind::Synthetic => None,
+        PushSourceKind::Flv | PushSourceKind::Mp4 => args.input.as_deref().map(Path::new),
+    };
+    let tap = prepare_outputs(input, [], global.tap_out.as_deref())?;
     let cancel = CancellationToken::new();
-    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
-    let tap = ClientTap::from_path(global.tap_out.as_deref())?;
 
     let source = match args.source {
         PushSourceKind::Synthetic => {
@@ -65,8 +72,9 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
         keyframe_tx: source.keyframe_tx.clone(),
     };
 
-    let sink = spawn_protocol_push_sink(push_cfg, tap, cancel.clone());
-    let report = run_fanout_pump(source, vec![sink], args.duration, None, cancel).await;
+    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
+    let sink = spawn_protocol_push_sink(push_cfg, tap.clone(), cancel.clone());
+    let report = run_with_tap(source, vec![sink], args.duration, None, cancel, tap).await;
     ctrl_c.abort();
     report
 }

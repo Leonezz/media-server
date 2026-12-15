@@ -17,6 +17,7 @@ use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
     errors::{ClientError, ClientResult},
     pipeline::{MediaSinkHandle, SinkCompletion, SinkReport},
+    tap::ClientTap,
 };
 
 use super::{
@@ -57,9 +58,31 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// Check every file identity before starting a producer. The named
+/// destination stays untouched until all workers have completed.
+pub(crate) fn prepare_outputs<'a>(
+    input: Option<&Path>,
+    outputs: impl IntoIterator<Item = &'a Path>,
+    path: Option<&'a Path>,
+) -> ClientResult<ClientTap> {
+    // Only media outputs interpret "-" as stdout.
+    let path = path.map(|p| {
+        if p == Path::new("-") {
+            Path::new("./-")
+        } else {
+            p
+        }
+    });
+    validate_targets(input, outputs.into_iter().chain(path))?;
+    ClientTap::stage(path)
+}
+
 /// Check the entire output set before starting a source, and again after a long recording.
 /// Resolve directory aliases without creating any destination or changing what gets renamed.
-pub(crate) fn validate_targets<'a>(paths: impl IntoIterator<Item = &'a Path>) -> ClientResult<()> {
+fn validate_targets<'a>(
+    input: Option<&Path>,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> ClientResult<()> {
     #[derive(PartialEq, Eq, Hash)]
     enum Target {
         Stdout,
@@ -94,12 +117,38 @@ pub(crate) fn validate_targets<'a>(paths: impl IntoIterator<Item = &'a Path>) ->
             return Err(invalid("duplicate output destination"));
         }
     }
+    // Inputs may be symlinks. Follow them for identity checks, but never
+    // follow a symlink at an output name when installing a replacement.
+    if let Some(src) = input.filter(|p| *p != Path::new("-"))
+        && !seen.is_empty()
+        && src.metadata()?.is_file()
+        && seen.contains(&Target::Existing(Handle::from_path(src)?))
+    {
+        return Err(ClientError::InvalidArgument(
+            "a file destination refers to the input file".into(),
+        ));
+    }
     Ok(())
 }
 
 pub(crate) struct PreparedRecording {
     target: PathBuf,
     temporary: TempPath,
+}
+
+pub(crate) fn stage_file(target: &Path) -> io::Result<BufWriter<NamedTempFile>> {
+    NamedTempFile::with_prefix_in(".yams-tmp-", parent(target)).map(BufWriter::new)
+}
+
+impl PreparedRecording {
+    pub(crate) fn finish(target: PathBuf, writer: BufWriter<NamedTempFile>) -> io::Result<Self> {
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.as_file().sync_all()?;
+        Ok(Self {
+            target,
+            temporary: file.into_temp_path(),
+        })
+    }
 }
 
 /// Rollback is needed only for batches. A hard link preserves a previous recording
@@ -156,7 +205,7 @@ pub(crate) fn publish_recordings(
     files: Vec<PreparedRecording>,
     cancel: &CancellationToken,
 ) -> ClientResult<()> {
-    validate_targets(files.iter().map(|f| f.target.as_path()))?;
+    validate_targets(None, files.iter().map(|f| f.target.as_path()))?;
     let undo = if files.len() > 1 {
         files
             .iter()
@@ -214,26 +263,16 @@ pub(super) fn spawn_recording(
     let (tx, rx) = mpsc::channel(128);
     let task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        let mut writer = BufWriter::new(NamedTempFile::with_prefix_in(
-            ".yams-tmp-",
-            parent(&target),
-        )?);
+        let mut writer = stage_file(&target)?;
         let mut report = write(&mut writer, rx)?;
         report.target = Some(target.display().to_string());
         if report.bytes_sent == 0 {
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             return Ok(SinkCompletion::Complete(report));
         }
-        let file = writer.into_inner().map_err(|e| e.into_error())?;
-        file.as_file().sync_all()?;
+        let file = PreparedRecording::finish(target, writer)?;
         report.elapsed_ms = started.elapsed().as_millis() as u64;
-        Ok(SinkCompletion::Prepared(
-            PreparedRecording {
-                target,
-                temporary: file.into_temp_path(),
-            },
-            report,
-        ))
+        Ok(SinkCompletion::Prepared(file, report))
     });
     MediaSinkHandle {
         tx,
