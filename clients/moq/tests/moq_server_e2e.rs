@@ -894,6 +894,66 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
 mod blocked;
 
 #[tokio::test]
+async fn loss_of_the_final_quic_ack_is_not_a_successful_short_publication() {
+    use tokio::net::UdpSocket;
+    let env = TestMoqEnv::start(None).await;
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = std::net::SocketAddr::from(([127, 0, 0, 1], env.port));
+    let url = format!(
+        "moqt://{}/moq/live/unconfirmed",
+        relay.local_addr().unwrap()
+    );
+    let cfg = MoqClientConfig {
+        idle_timeout: Duration::from_millis(500),
+        setup_timeout: Duration::from_secs(6),
+        ..MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone())
+    };
+    let client = MoqClient::new(cfg);
+    let (tx, rx) = mpsc::channel(2);
+    let (cfg, frame) = build_video_generator(VideoCodecCommon::AVC);
+    tx.send(MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(cfg),
+        layer_id: None,
+    })
+    .await
+    .unwrap();
+    tx.send(frame(0)).await.unwrap();
+    let push = client.push(&url, rx, None);
+    tokio::pin!(push);
+    // The real server accepts the track and sees the first sample. Keep
+    // the relay socket bound, but stop forwarding before the FIN at EOF.
+    let forward = async {
+        let mut buf = vec![0; 65536];
+        let mut publisher = None;
+        loop {
+            let (n, peer) = relay.recv_from(&mut buf).await.unwrap();
+            let dest = if peer == server {
+                publisher.unwrap()
+            } else {
+                publisher = Some(peer);
+                server
+            };
+            relay.send_to(&buf[..n], dest).await.unwrap();
+        }
+    };
+    tokio::select! {
+        _ = forward => unreachable!(),
+        result = &mut push => panic!("published before EOF: {result:?}"),
+        _ = env.wait_stream_ready("live","unconfirmed") => {}
+    }
+    drop(tx);
+    let result = timeout(Duration::from_secs(4), push)
+        .await
+        .expect("retransmissions must not renew the drain timeout");
+    assert!(
+        matches!(result, Err(MoqClientError::Timeout("publish drain"))),
+        "{result:?}"
+    );
+    env.tasks.shutdown().await;
+}
+
+#[tokio::test]
 async fn stop_interrupts_a_blocked_media_sink() {
     let env = TestMoqEnv::start(None).await;
     let push_url = env.raw_quic_url("live", "blocked");

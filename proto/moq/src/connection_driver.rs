@@ -63,6 +63,15 @@ struct PendingUniOpen {
     fin: bool,
 }
 
+/// QUIC stream delivery observations. Packet counts alone include PINGs,
+/// ACK-only traffic and retransmissions when the peer has gone away.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamProgress {
+    pub stream_frames: u64,
+    pub ack_frames: u64,
+    pub pending_fins: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct DriverPoll {
     pub endpoint_events: Vec<EndpointEvent>,
@@ -255,6 +264,15 @@ impl QuicMoqConnectionDriver {
 
     pub fn rtt(&self) -> Duration {
         self.conn.rtt()
+    }
+
+    pub fn stream_progress(&self) -> StreamProgress {
+        let stats = self.conn.stats();
+        StreamProgress {
+            stream_frames: stats.frame_tx.stream,
+            ack_frames: stats.frame_rx.acks,
+            pending_fins: self.in_flight_fin_streams.len(),
+        }
     }
 
     /// Returns `true` if any outbound stream data or `FIN` is still queued locally or awaiting peer QUIC `ACK`.

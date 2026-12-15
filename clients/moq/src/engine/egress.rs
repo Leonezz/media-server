@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use client_utils::tap::{
@@ -19,6 +19,7 @@ use moq_formats::{
         params::{GroupOrder, SubscriptionFilter},
     },
 };
+use moq_proto::connection_driver::StreamProgress;
 use smallvec::smallvec;
 
 use super::{
@@ -47,6 +48,34 @@ struct PeerTrackSubscription {
     group_order: GroupOrder,
 }
 
+struct PublishDrain {
+    last_change: Instant,
+    progress: StreamProgress,
+}
+
+impl PublishDrain {
+    fn deadline(
+        &mut self,
+        now: Instant,
+        progress: StreamProgress,
+        idle: Duration,
+    ) -> MoqClientResult<Instant> {
+        // Renew on stream traffic accompanied by peer acknowledgement,
+        // or when a final stream outstanding at EOF is confirmed. Replays
+        // after a lost peer and unrelated inbound traffic cannot renew it.
+        if progress.pending_fins < self.progress.pending_fins
+            || (progress.stream_frames > self.progress.stream_frames
+                && progress.ack_frames > self.progress.ack_frames)
+        {
+            self.progress = progress;
+            self.last_change = now;
+        }
+        self.last_change
+            .checked_add(idle)
+            .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("idle").into())
+    }
+}
+
 pub(super) struct Publisher {
     packager: MoqEgressEngine,
     queued: VecDeque<MoqEgressEvent>,
@@ -55,7 +84,7 @@ pub(super) struct Publisher {
     next_alias: u64,
     namespace_accepted: bool,
     subscribers: Vec<PeerTrackSubscription>,
-    draining: bool,
+    drain: Option<PublishDrain>,
     subgroups_finished: bool,
 }
 
@@ -69,7 +98,7 @@ impl Publisher {
             next_alias: 1,
             namespace_accepted: false,
             subscribers: Vec::new(),
-            draining: false,
+            drain: None,
             subgroups_finished: false,
         }
     }
@@ -83,7 +112,7 @@ impl Publisher {
     }
 
     fn ready_to_finish(&self, publish_mode: MoqPublishMode) -> bool {
-        if !self.draining || self.subgroups_finished || !self.queued.is_empty() {
+        if self.drain.is_none() || self.subgroups_finished || !self.queued.is_empty() {
             return false;
         }
         match publish_mode {
@@ -170,13 +199,28 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Request graceful push drain after the caller finishes feeding all [`MediaFrame`]s.
     pub fn begin_graceful_push_drain(&mut self, now: Instant) {
-        self.publisher.draining = true;
+        self.publisher.drain.get_or_insert_with(|| PublishDrain {
+            last_change: now,
+            progress: self.driver.stream_progress(),
+        });
         self.drive(now);
+    }
+
+    pub(crate) fn drain_deadline(
+        &mut self,
+        now: Instant,
+        idle: Duration,
+    ) -> MoqClientResult<Option<Instant>> {
+        self.publisher
+            .drain
+            .as_mut()
+            .map(|drain| drain.deadline(now, self.driver.stream_progress(), idle))
+            .transpose()
     }
 
     /// Returns `true` once all pushed media tracks have been bound, closed with `FIN`, and ACKed by the server.
     pub fn is_push_drain_complete(&self) -> bool {
-        if !self.publisher.draining {
+        if self.publisher.drain.is_none() {
             return false;
         }
         if self.publisher.produced.is_empty() {
@@ -496,5 +540,45 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
         self.publisher.subgroups_finished = true;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_needs_confirmed_progress_not_retransmissions_or_control_acknowledgements() {
+        let start = Instant::now();
+        let idle = Duration::from_secs(2);
+        let sample = |stream_frames, ack_frames, pending_fins| StreamProgress {
+            stream_frames,
+            ack_frames,
+            pending_fins,
+        };
+        let mut drain = PublishDrain {
+            last_change: start,
+            progress: sample(1, 1, 2),
+        };
+        for (t, progress, deadline) in [
+            (1, sample(1, 2, 2), 2),
+            (1, sample(2, 2, 2), 3),
+            (2, sample(3, 3, 2), 4),
+            (3, sample(3, 3, 1), 5),
+            (4, sample(4, 3, 1), 5),
+            (5, sample(5, 3, 1), 5),
+        ] {
+            assert_eq!(
+                drain
+                    .deadline(start + Duration::from_secs(t), progress, idle)
+                    .unwrap(),
+                start + Duration::from_secs(deadline)
+            );
+        }
+        assert!(
+            drain
+                .deadline(start, sample(5, 3, 1), Duration::MAX)
+                .is_err()
+        );
     }
 }

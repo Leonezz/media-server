@@ -229,7 +229,7 @@ impl<T: WireTap> MoqClient<T> {
         let mut rx_buf = vec![0u8; 65536];
 
         loop {
-            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+            self.flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
 
             for ev in engine.poll_events() {
                 match ev {
@@ -239,7 +239,7 @@ impl<T: WireTap> MoqClient<T> {
                     }
                     MoqClientEngineEvent::RequestRejected { code, .. } => {
                         engine.close(Instant::now(), "request rejected");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
                     }
                     MoqClientEngineEvent::Closed => {
@@ -254,12 +254,12 @@ impl<T: WireTap> MoqClient<T> {
             }
 
             engine.drive(Instant::now());
-            let next_deadline = flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+            let next_deadline = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
 
             tokio::select! {
                 _ = self.config.session.cancellation.cancelled() => {
                     engine.close(Instant::now(), "client cancelled");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                    let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                     return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
                 }
 
@@ -268,7 +268,7 @@ impl<T: WireTap> MoqClient<T> {
                     DeliveryProgress::RequestKeyframe => { let _ = engine.request_keyframe(Instant::now()); }
                     DeliveryProgress::ConsumerClosed => {
                         engine.close(Instant::now(), "media sink closed");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Ok(());
                     }
                 },
@@ -276,7 +276,7 @@ impl<T: WireTap> MoqClient<T> {
                     match ctrl.map(Into::into) {
                         Some(MoqControl::Client(ClientControl::Stop)) => {
                             engine.close(Instant::now(), "client stop");
-                            let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                            let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                             return Ok(());
                         }
                         Some(MoqControl::Client(ClientControl::RequestKeyFrame)) => {
@@ -333,18 +333,18 @@ impl<T: WireTap> MoqClient<T> {
             .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("idle"))?;
 
         loop {
-            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+            self.flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
 
             for ev in engine.poll_events() {
                 match ev {
                     MoqClientEngineEvent::FetchCompleted(batch) => {
                         engine.close(Instant::now(), "fetch complete");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Ok(batch);
                     }
                     MoqClientEngineEvent::RequestRejected { code, .. } => {
                         engine.close(Instant::now(), "fetch rejected");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
                     }
                     MoqClientEngineEvent::Closed => {
@@ -364,7 +364,8 @@ impl<T: WireTap> MoqClient<T> {
             }
 
             engine.drive(Instant::now());
-            let next_deadline = flush_transmits(&udp, &mut engine, &mut tx_buf)
+            let next_deadline = self
+                .flush_transmits(&udp, &mut engine, &mut tx_buf)
                 .await?
                 .map(|d| d.min(overall_deadline))
                 .or(Some(overall_deadline));
@@ -372,7 +373,7 @@ impl<T: WireTap> MoqClient<T> {
             tokio::select! {
                 _ = self.config.session.cancellation.cancelled() => {
                     engine.close(Instant::now(), "client cancelled");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                    let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                     return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
                 }
                 recv_res = udp.recv_from(&mut rx_buf) => {
@@ -411,18 +412,23 @@ impl<T: WireTap> MoqClient<T> {
             publish_mode: self.config.publish_mode,
             audio_over_datagram: self.config.audio_over_datagram,
         };
-        let (udp, mut engine) = self
-            .config
-            .session
-            .until_cancelled(self.bind_and_connect(url, mode))
-            .await?;
+        let setup_deadline = Instant::now()
+            .checked_add(self.config.setup_timeout)
+            .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("setup"))?;
+        let (udp, mut engine) = tokio::time::timeout_at(
+            setup_deadline.into(),
+            self.config
+                .session
+                .until_cancelled(self.bind_and_connect(url, mode)),
+        )
+        .await
+        .map_err(|_| MoqClientError::Timeout("publish setup"))??;
         let mut tx_buf = Vec::with_capacity(65536);
         let mut rx_buf = vec![0u8; 65536];
         let mut active_frame_rx = Some(frame_rx);
-        let mut drain_deadline: Option<Instant> = None;
 
         loop {
-            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+            self.flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
 
             for ev in engine.poll_events() {
                 match ev {
@@ -433,11 +439,11 @@ impl<T: WireTap> MoqClient<T> {
                     }
                     MoqClientEngineEvent::RequestRejected { code, .. } => {
                         engine.close(Instant::now(), "publish rejected");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
                     }
                     MoqClientEngineEvent::Closed => {
-                        if active_frame_rx.is_none() {
+                        if engine.is_push_drain_complete() {
                             return Ok(());
                         }
                         return Err(MoqClientError::ConnectionClosed);
@@ -451,37 +457,37 @@ impl<T: WireTap> MoqClient<T> {
                 }
             }
 
-            if active_frame_rx.is_none() {
-                if engine.is_push_drain_complete() {
-                    engine.close(Instant::now(), "publish complete");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                    return Ok(());
-                }
-                if let Some(dl) = drain_deadline
-                    && Instant::now() >= dl
-                {
-                    engine.close(Instant::now(), "publish drain timeout");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                    return Ok(());
-                }
-            }
-
             engine.drive(Instant::now());
-            let mut next_deadline = flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
-            if let Some(dl) = drain_deadline {
-                next_deadline = Some(next_deadline.map_or(dl, |d| d.min(dl)));
-            }
-
-            if active_frame_rx.is_none() && engine.is_push_drain_complete() {
-                engine.close(Instant::now(), "publish complete");
-                let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                return Ok(());
+            let mut next_deadline = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
+            let now = Instant::now();
+            let deadline = if !engine.is_setup_completed() {
+                if now >= setup_deadline {
+                    return Err(MoqClientError::Timeout("publish setup"));
+                }
+                Some(setup_deadline)
+            } else if let Some(deadline) = engine.drain_deadline(now, self.config.idle_timeout)? {
+                if engine.is_push_drain_complete() {
+                    engine.close(now, "publish complete");
+                    let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                    return Ok(());
+                }
+                if now >= deadline {
+                    engine.close(now, "publish drain timeout");
+                    let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                    return Err(MoqClientError::Timeout("publish drain"));
+                }
+                Some(deadline)
+            } else {
+                None
+            };
+            if let Some(deadline) = deadline {
+                next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
             }
 
             tokio::select! {
                 _ = self.config.session.cancellation.cancelled() => {
                     engine.close(Instant::now(), "client cancelled");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                    let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                     return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
                 }
 
@@ -489,7 +495,7 @@ impl<T: WireTap> MoqClient<T> {
                     match ctrl {
                         Some(ClientControl::Stop) => {
                             engine.close(Instant::now(), "client stop");
-                            let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                            let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                             return Ok(());
                         }
                         Some(ClientControl::RequestKeyFrame | ClientControl::SelectLayer(_)) => {}
@@ -521,7 +527,6 @@ impl<T: WireTap> MoqClient<T> {
                         None => {
                             active_frame_rx = None;
                             let now = Instant::now();
-                            drain_deadline = Some(now + Duration::from_secs(3));
                             engine.begin_graceful_push_drain(now);
                         }
                     }
@@ -532,6 +537,40 @@ impl<T: WireTap> MoqClient<T> {
                 }
             }
         }
+    }
+
+    async fn flush_transmits<U: WireTap>(
+        &self,
+        udp: &UdpSocket,
+        engine: &mut MoqClientEngine<U>,
+        tx_buf: &mut Vec<u8>,
+    ) -> MoqClientResult<Option<Instant>> {
+        for _ in 0..64 {
+            let Some((dst, size)) = engine.poll_transmit(Instant::now(), tx_buf) else {
+                return Ok(engine.next_timeout());
+            };
+            let packet = &tx_buf[..size];
+            match udp.try_send_to(packet, dst) {
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.config
+                        .session
+                        .until_cancelled(async {
+                            tokio::time::timeout(
+                                self.config.idle_timeout,
+                                udp.send_to(packet, dst),
+                            )
+                            .await
+                            .map_err(|_| MoqClientError::Timeout("datagram write"))??;
+                            Ok::<_, MoqClientError>(())
+                        })
+                        .await?;
+                }
+                other => {
+                    other?;
+                }
+            }
+        }
+        Ok(Some(Instant::now()))
     }
 
     async fn bind_and_connect(
@@ -552,7 +591,13 @@ impl<T: WireTap> MoqClient<T> {
         let quic_cfg = build_quic_client_config(
             &alpns,
             self.config.cert_verification.clone(),
-            self.config.idle_timeout,
+            if matches!(mode, MoqSessionMode::Push { .. }) {
+                // QUIC transport parameters cover the handshake too. The
+                // publication drain below owns the shorter media idle limit.
+                self.config.idle_timeout.max(self.config.setup_timeout)
+            } else {
+                self.config.idle_timeout
+            },
             self.config.keep_alive_interval,
         )?;
 
@@ -613,20 +658,6 @@ impl<T: WireTap> MoqClient<T> {
 
         Ok((udp, engine))
     }
-}
-
-async fn flush_transmits<T: WireTap>(
-    udp: &UdpSocket,
-    engine: &mut MoqClientEngine<T>,
-    tx_buf: &mut Vec<u8>,
-) -> MoqClientResult<Option<Instant>> {
-    for _ in 0..64 {
-        let Some((dst, size)) = engine.poll_transmit(Instant::now(), tx_buf) else {
-            return Ok(engine.next_timeout());
-        };
-        udp.send_to(&tx_buf[..size], dst).await?;
-    }
-    Ok(Some(Instant::now()))
 }
 
 fn drain_inbound_udp<T: WireTap>(
