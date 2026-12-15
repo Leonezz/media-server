@@ -130,6 +130,66 @@ fn partial_segment_promoted_to_full_is_finished_before_the_next_msn() {
 }
 
 #[test]
+fn a_retried_trailing_part_is_resolved_once_by_promotion_or_eviction() {
+    let role = HlsTrackRole::Primary;
+    let url = Url::parse("https://example.org/index.m3u8").unwrap();
+    let first = format!(
+        "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-PART:DURATION=0.5,URI=\"10.0.m4s\",INDEPENDENT=YES\n"
+    );
+    for ordered in [true, false] {
+        for promoted in [true, false] {
+            let mut engine =
+                HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default())
+                    .with_require_complete(ordered);
+            engine.schedule_playlist_for(role, &url, &first).unwrap();
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::FetchPart {
+                    msn: 10,
+                    part: 0,
+                    ..
+                }
+            ));
+            engine.schedule_missing_part(role, 10, 0).unwrap();
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::WaitThenReload { .. }
+            ));
+            let next = if promoted {
+                "10\n#EXTINF:1,\n10.m4s\n"
+            } else {
+                "11\n"
+            };
+            let next = format!(
+                "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:{next}#EXTINF:1,\n11.m4s\n#EXT-X-ENDLIST\n"
+            );
+            let result = engine.schedule_playlist_for(role, &url, &next);
+            if ordered && !promoted {
+                assert!(matches!(
+                    result,
+                    Err(HlsClientError::MissingPart { msn: 10, part: 0 })
+                ));
+                continue;
+            }
+            result.unwrap();
+            if promoted {
+                assert!(matches!(
+                    engine.next_action(),
+                    HlsAction::FetchSegment { msn: 10, .. }
+                ));
+                engine.note_segment_fetched(role, 10);
+            }
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::FetchSegment { msn: 11, .. }
+            ));
+            assert_eq!(engine.parts_skipped(), u64::from(!promoted));
+            assert_eq!(engine.segments_skipped(), 0);
+        }
+    }
+}
+
+#[test]
 fn a_later_gap_does_not_commit_over_an_earlier_part_retry() {
     let role = HlsTrackRole::Primary;
     let url = Url::parse("https://example.org/index.m3u8").unwrap();

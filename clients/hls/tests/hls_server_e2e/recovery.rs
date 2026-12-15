@@ -112,6 +112,11 @@ async fn e2e_hls_endlist_missing_middle_segment_and_missing_part_ordered_vs_live
                             "application/vnd.apple.mpegurl",
                             b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nseg_0.m4s\n#EXTINF:1.0,\nseg_1.m4s\n#EXTINF:1.0,\nseg_2.m4s\n#EXTINF:1.0,\nseg_3.m4s\n#EXT-X-ENDLIST\n",
                         )
+                    } else if target.starts_with("/gap.m3u8") {
+                        (
+                            "application/vnd.apple.mpegurl",
+                            b"#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=1\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-PART:DURATION=1,URI=\"p0.m4s\",INDEPENDENT=YES\n#EXT-X-PART:DURATION=1,URI=\"p1_missing.m4s\",GAP=YES\n#EXTINF:2,\nfull_unused.m4s\n#EXT-X-ENDLIST\n",
+                        )
                     } else if target.starts_with("/parts.m3u8") {
                         (
                             "application/vnd.apple.mpegurl",
@@ -191,16 +196,16 @@ async fn e2e_hls_endlist_missing_middle_segment_and_missing_part_ordered_vs_live
         assert_eq!(consumer.await.unwrap(), 90);
     }
 
-    // 3. VOD missing EXT-X-PART under Ordered vs Live:
+    // Ordered delivers the valid prefix before either a declared gap or a persistent 404.
     let parts_url = Url::parse(&format!("http://{addr}/parts.m3u8")).unwrap();
-    {
+    for ordered_url in [parts_url.clone(), parts_url.join("gap.m3u8").unwrap()] {
         let (mut sink, mut rx) = frame_channel(64);
         let cfg = HlsClientConfig {
             session: SessionOptions::ordered(),
             ..Default::default()
         };
         let err = HlsClient::<NativeHttp1Backend>::new(cfg)
-            .pull_into_sink(&parts_url, &mut sink)
+            .pull_into_sink(&ordered_url, &mut sink)
             .await
             .unwrap_err();
         drop(sink);

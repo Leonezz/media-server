@@ -181,6 +181,9 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     engine.set_preferred_layer(layer);
                 }
                 match engine.next_action() {
+                    HlsAction::MissingPart { msn, part, .. } => {
+                        return Err(HlsClientError::MissingPart { msn, part });
+                    }
                     HlsAction::Finished => {
                         engine.finish_eof()?;
                         driver.drain().await?;

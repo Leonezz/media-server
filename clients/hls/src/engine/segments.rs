@@ -68,7 +68,6 @@ pub(super) struct SegmentPlan<'a> {
     active_map: Option<HlsInit>,
     planned_init: Option<HlsInit>,
     discontinuity_sequence: u64,
-    require_complete: bool,
 }
 
 impl<'a> SegmentPlan<'a> {
@@ -76,14 +75,12 @@ impl<'a> SegmentPlan<'a> {
         base_url: &'a Url,
         media: &MediaPlaylist,
         track: &HlsTrackState,
-        require_complete: bool,
     ) -> HlsClientResult<Self> {
         let mut plan = Self {
             base_url,
             active_map: None,
             planned_init: track.committed_init.clone(),
             discontinuity_sequence: media.discontinuity_sequence.unwrap_or_default(),
-            require_complete,
         };
         plan.advance_map(media.init_map.as_ref(), false)?;
         Ok(plan)
@@ -254,12 +251,6 @@ impl<'a> SegmentPlan<'a> {
                             .is_none_or(|last| (*msn, *part) > last);
                     if !is_newer || track.consumed_parts.contains(&(*msn, *part)) {
                         continue;
-                    }
-                    if *gap && self.require_complete {
-                        return Err(HlsClientError::MissingPart {
-                            msn: *msn,
-                            part: *part,
-                        });
                     }
                     track.next_expected_msn.get_or_insert(*msn);
                     track.next_expected_part.get_or_insert((*msn, *part));

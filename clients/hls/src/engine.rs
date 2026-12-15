@@ -78,6 +78,12 @@ pub enum HlsAction {
         delay: Duration,
         url: Url,
     },
+    /// A declared gap in ordered playback, after the valid prefix.
+    MissingPart {
+        role: HlsTrackRole,
+        msn: u64,
+        part: u32,
+    },
     Finished,
 }
 
@@ -87,6 +93,7 @@ impl HlsAction {
         match self {
             Self::FetchInit { role, .. }
             | Self::FetchPart { role, .. }
+            | Self::MissingPart { role, .. }
             | Self::FetchSegment { role, .. }
             | Self::FetchPlaylist { role, .. }
             | Self::WaitThenReload { role, .. } => Some(*role),
@@ -543,6 +550,9 @@ impl HlsPullEngine {
                     let Some(track) = self.track_mut(role) else {
                         continue;
                     };
+                    if gap && ordered {
+                        return HlsAction::MissingPart { role, msn, part };
+                    }
                     if gap || (!ordered && track.awaiting_independent_part && !independent) {
                         track.missing_part_attempts.remove(&(msn, part));
                         track.mark_part_consumed(msn, part);

@@ -103,11 +103,14 @@ impl HlsPullEngine {
             if track.initial_sync_done {
                 // A whole segment can replace the part that was being retried.
                 // Transfer the work before deciding that the part was evicted.
+                // A whole MSN below the window is accounted for once via
+                // next_expected_part, even when a 404 was already pending.
                 track.missing_part_attempts.retain(|&(msn, _), _| {
-                    !media
-                        .segments
-                        .iter()
-                        .any(|s| s.sequence == msn && s.parts.is_empty())
+                    msn >= first_present_msn
+                        && !media
+                            .segments
+                            .iter()
+                            .any(|s| s.sequence == msn && s.parts.is_empty())
                 });
                 let mut evicted_parts: Vec<(u64, u32)> = track
                     .missing_part_attempts
@@ -250,7 +253,7 @@ impl HlsPullEngine {
             let advanced = track.last_progress != Some(current_progress);
             track.last_progress = Some(current_progress);
 
-            let mut plan = SegmentPlan::new(fetched_url, media, track, require_complete)?;
+            let mut plan = SegmentPlan::new(fetched_url, media, track)?;
             if use_ll {
                 plan.schedule_ll_track(track, media, trailing_msn, &mut new_actions)?;
             } else {
