@@ -482,6 +482,42 @@ async fn cancelling_after_location_before_body_collection_still_deletes() {
 }
 
 #[tokio::test]
+async fn whip_signaling_deadline_cleans_up_a_resource_with_an_unfinished_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
+    let mut config = WebRtcClientConfig::default();
+    config.http.connect_timeout = Duration::from_secs(1);
+    let client = WebRtcClient::<NativeHttp1Backend>::with_backend(config);
+    let (_tx, rx) = mpsc::channel(1);
+    let spec = WhipPublishSpec {
+        video_codec: Some(RtpVideoCodec::Vp8),
+        ..Default::default()
+    };
+    let server = async {
+        let (mut post, request_head) = read_request(&listener).await;
+        assert!(request_head.starts_with("POST /live/stream "));
+        post.write_all(
+            b"HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nContent-Length: 100\r\n\r\nv=0\r\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            request(&listener, NO_CONTENT).await,
+            "DELETE /live/session/1 HTTP/1.1"
+        );
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client.push_with_spec(&url, spec, rx, None), server)
+    })
+    .await
+    .expect("an incomplete answer leaked the resource");
+    assert!(
+        matches!(result, Err(WebRtcClientError::Timeout("signaling"))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn stop_cancels_a_stalled_sdp_body_and_deletes_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/live/stream", listener.local_addr().unwrap());

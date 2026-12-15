@@ -3,7 +3,7 @@
 use std::{
     future::pending,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use client_utils::{
@@ -128,11 +128,19 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
     ) -> WebRtcClientResult<()> {
         let target = Url::parse(url)?;
         let http = Arc::new(HttpClient::<B>::new(self.config.http.clone(), &target)?);
+        // OPTIONS, POST and answer processing share a signaling deadline.
+        // Keep the resource owner outside this timeout so an incomplete
+        // response body still results in exactly one bounded DELETE.
+        let deadline = time::Instant::now()
+            .checked_add(self.config.http.connect_timeout)
+            .ok_or(WebRtcClientError::Timeout("signaling"))?;
         let mut controls = Inbox::new(controls);
         let Some(options_servers) = self
             .config
             .session
-            .until_cancelled(controls.during_setup(self.discover_ice_servers(&http, &target)))
+            .until_cancelled(
+                controls.during_setup(deadline, self.discover_ice_servers(&http, &target)),
+            )
             .await?
         else {
             return Ok(());
@@ -155,11 +163,14 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         }) = self
             .config
             .session
-            .until_cancelled(controls.during_setup(self.post_sdp_offer(
-                http,
-                &target,
-                offer.as_ref().map(|s| (s.role, s.local_sdp.as_str())),
-            )))
+            .until_cancelled(controls.during_setup(
+                deadline,
+                self.post_sdp_offer(
+                    http,
+                    &target,
+                    offer.as_ref().map(|s| (s.role, s.local_sdp.as_str())),
+                ),
+            ))
             .await?
         else {
             return Ok(());
@@ -222,7 +233,9 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let result = match self
             .config
             .session
-            .until_cancelled(controls.during_setup(negotiation))
+            // Keep the SDP and ICE state out of the caller's stack while
+            // the response body or server-offer PATCH is pending.
+            .until_cancelled(controls.during_setup(deadline, Box::pin(negotiation)))
             .await
         {
             Ok(Some(engine)) => {
@@ -352,8 +365,8 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
     }
 }
 
-/// At WHIP EOF the last frame may still live in the socket retry queue or
-/// the TCP worker. Bound the entire drain and keep explicit Stop responsive.
+/// At WHIP EOF the selected UDP queue or TCP writer owns the write deadline.
+/// Keep explicit Stop responsive without timing the sum of all writes.
 async fn finish_publication<C: Into<WebRtcControl> + Send>(
     controls: &mut Inbox<C>,
     drain: impl Future<Output = WebRtcClientResult<()>>,
@@ -363,9 +376,7 @@ async fn finish_publication<C: Into<WebRtcControl> + Send>(
         () = async {
             while controls.next().await != WebRtcControl::Client(ClientControl::Stop) {}
         } => Ok(()),
-        result = time::timeout(Duration::from_secs(5), drain) => {
-            result.map_err(|_| WebRtcClientError::Timeout("WHIP transport drain"))?
-        }
+        result = drain => result,
     }
 }
 
@@ -380,6 +391,17 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn progressing_publication_is_not_limited_by_total_drain_time() {
+        let mut controls = Inbox::<ClientControl>::new(None);
+        finish_publication(&mut controls, async {
+            time::sleep(std::time::Duration::from_secs(8)).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn stop_interrupts_a_blocked_publication_drain() {
         let (tx, rx) = mpsc::channel(1);
@@ -389,7 +411,7 @@ mod tests {
             pending().await
         };
         time::timeout(
-            Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
             finish_publication(&mut controls, drain),
         )
         .await

@@ -39,8 +39,8 @@ impl Transport {
         Ok(Self {
             current,
             previous: None,
-            tcp: Tcp::new(),
-            outbound: WriteQueue::default(),
+            tcp: Tcp::new(config.write_timeout),
+            outbound: WriteQueue::with_timed_tcp_writer(config.write_timeout),
         })
     }
 

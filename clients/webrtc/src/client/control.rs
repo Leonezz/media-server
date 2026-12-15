@@ -54,14 +54,18 @@ impl<C: Into<WebRtcControl> + Send> Inbox<C> {
 
     pub(super) async fn during_setup<V>(
         &mut self,
+        deadline: time::Instant,
         operation: impl Future<Output = WebRtcClientResult<V>>,
     ) -> WebRtcClientResult<Option<V>> {
         tokio::pin!(operation);
+        let timeout = time::sleep_until(deadline);
+        tokio::pin!(timeout);
         loop {
             tokio::select! {
                 biased;
                 // Register any Location already available before observing Stop.
                 result = &mut operation => return result.map(Some),
+                _ = &mut timeout => return Err(WebRtcClientError::Timeout("signaling")),
                 command = self.receive() => {
                     if command == WebRtcControl::Client(ClientControl::Stop) {
                         return Ok(None);

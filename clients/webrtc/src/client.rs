@@ -116,6 +116,8 @@ pub struct WebRtcClientConfig {
     pub enable_video_rtx: bool,
     pub trickle_ice: bool,
     pub ice_timeout: Duration,
+    /// Maximum interval without a positive transport write while output is pending.
+    pub write_timeout: Duration,
     pub mtu: usize,
 }
 
@@ -147,6 +149,7 @@ impl Default for WebRtcClientConfig {
             enable_video_rtx: true,
             trickle_ice: true,
             ice_timeout: Duration::from_secs(15),
+            write_timeout: Duration::from_secs(5),
             mtu: 1200,
         }
     }
