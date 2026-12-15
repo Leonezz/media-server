@@ -361,6 +361,10 @@ impl RawAppConfig {
                 min_segment_duration_ns: (target_ns / 4).max(200_000_000),
                 target_segment_duration_ns: target_ns,
                 part_target_duration_ns: part_ns,
+                max_segment_duration_ns: defaults
+                    .segmenter()
+                    .max_segment_duration_ns
+                    .max(target_ns),
                 ..defaults.segmenter()
             })
             .build()
@@ -369,7 +373,8 @@ impl RawAppConfig {
                     CmafPackagerConfigError::InvalidWindowSegments => {
                         "http_server.cmaf_window_segments"
                     }
-                    CmafPackagerConfigError::InvalidTargetSegmentDuration => {
+                    CmafPackagerConfigError::InvalidTargetSegmentDuration
+                    | CmafPackagerConfigError::InvalidMaxSegmentDuration => {
                         "http_server.cmaf_target_segment_duration_ms"
                     }
                     CmafPackagerConfigError::InvalidPartTargetDuration => {

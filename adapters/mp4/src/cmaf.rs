@@ -13,10 +13,11 @@ use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     mux::{
         BufferedSample, DEFAULT_MAX_FRAGMENT_BYTES, DEFAULT_MAX_FRAGMENT_DURATION_NS,
-        DEFAULT_VIDEO_STEP_TICKS, FragmentTrackBuffer, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig,
-        PreparedTraf, VIDEO_TIMESCALE, audio_sample_intrinsic_ticks, build_cmaf_init_segment,
-        build_mux_audio_config, encode_fmp4_fragment, encode_styp_box, encode_video_sample_payload,
-        prepare_track_fragment,
+        DEFAULT_VIDEO_STEP_NS, DEFAULT_VIDEO_STEP_TICKS, FragmentTrackBuffer, Mp4MuxStats,
+        MuxAudioConfig, MuxVideoConfig, PreparedTraf, VIDEO_TIMESCALE,
+        audio_sample_intrinsic_ticks, build_cmaf_init_segment, build_mux_audio_config,
+        encode_fmp4_fragment, encode_styp_box, encode_video_sample_payload,
+        is_continuous_sample_step_ns, prepare_track_fragment,
     },
     track::{encode_video_sample_entry, rfc6381_codec_string},
 };
@@ -182,7 +183,7 @@ impl CmafSegmenter {
             part_start_dts_ns: None,
             last_video_dts_ns: None,
             last_video_end_ns: None,
-            last_video_step_ns: 33_333_333,
+            last_video_step_ns: DEFAULT_VIDEO_STEP_NS,
             last_audio_dts_ns: None,
             last_audio_end_ns: None,
             seg_independent: false,
@@ -544,7 +545,7 @@ impl CmafSegmenter {
             && dts_ns > prev
         {
             let delta = dts_ns - prev;
-            if delta <= 500_000_000 {
+            if is_continuous_sample_step_ns(delta) {
                 self.last_video_step_ns = delta;
             }
         }

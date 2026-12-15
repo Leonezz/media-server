@@ -3525,3 +3525,115 @@ fn fmp4_stream_mux_engine_flush_deadlines_for_low_latency_and_every_keyframe() {
     assert!(strict_kf.finish_eof().unwrap().is_some());
     assert_eq!(strict_kf.pending_samples(), 0);
 }
+
+#[test]
+fn cmaf_video_resume_single_keyframe_immediate_eos_matches_moof_timeline() {
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let acfg = base[1].clone();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let non_idr = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    let mk_video = |ts_ms: u64, is_key: bool| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AVC,
+            if is_key {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            },
+            MediaFrameTimestamp::with_timestamp_nano(ts_ms * 1_000_000),
+        ),
+        payload: VideoFrameUnit::H264 {
+            nal_units: vec![if is_key { idr.clone() } else { non_idr.clone() }],
+        },
+    };
+    let mk_opus_audio = |ts_ms: u64| MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::OPUS,
+            FrameType::KeyFrame,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            ts_ms * 1_000_000,
+        ),
+        payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+    };
+
+    let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: true,
+        max_segment_duration_ns: 500_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut events = Vec::new();
+    events.extend(seg.push_frame(&vcfg).unwrap());
+    events.extend(seg.push_frame(&acfg).unwrap());
+
+    // Video DTS at 0, 40, 80 ms; Opus audio every 20 ms from 0..=660 ms;
+    // then video resumes with a single IDR at 680 ms followed immediately by EOS.
+    for ms in (0..=660u64).step_by(20) {
+        if ms == 0 {
+            events.extend(seg.push_frame(&mk_video(0, true)).unwrap());
+        } else if ms == 40 || ms == 80 {
+            events.extend(seg.push_frame(&mk_video(ms, false)).unwrap());
+        }
+        events.extend(seg.push_frame(&mk_opus_audio(ms)).unwrap());
+    }
+    events.extend(seg.push_frame(&mk_video(680, true)).unwrap());
+    events.extend(seg.finish().unwrap());
+
+    let segments: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            CmafEvent::Segment(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let last_seg = segments.last().expect("expected final resumed segment");
+    assert_eq!(last_seg.start_ns, 680_000_000);
+    assert_eq!(last_seg.duration_ns, 40_000_000);
+    let playlist_end_ns = last_seg.start_ns + last_seg.duration_ns;
+    assert_eq!(playlist_end_ns, 720_000_000);
+
+    let boxes = extract_top_level_boxes(&last_seg.bytes);
+    let mut saw_video_traf = false;
+    for (box_type, payload) in &boxes {
+        if *box_type == FourCC::MOOF {
+            let moof = MovieFragmentBox::decode_exact(payload.clone()).unwrap();
+            for traf in &moof.trafs {
+                if traf.tfhd.track_id == 1 {
+                    saw_video_traf = true;
+                    let tfdt = traf
+                        .tfdt
+                        .as_ref()
+                        .expect("tfdt present")
+                        .base_media_decode_time;
+                    assert_eq!(tfdt, 61_200, "680ms at 90kHz must be 61200 ticks");
+                    let default_dur = traf.tfhd.default_sample_duration.unwrap_or(0);
+                    let trun_sum: u64 = traf
+                        .truns
+                        .iter()
+                        .flat_map(|tr| tr.samples.iter())
+                        .map(|s| u64::from(s.duration.unwrap_or(default_dur)))
+                        .sum();
+                    assert_eq!(
+                        trun_sum, 3_600,
+                        "single resumed video frame before EOS must preserve 40ms (3600 tick) step, not 600ms pause gap"
+                    );
+                    let media_end_ns = ((tfdt + trun_sum) * 1_000_000_000) / 90_000;
+                    assert_eq!(
+                        media_end_ns, playlist_end_ns,
+                        "moof tfdt + sum(trun.duration) must match declared playlist segment end"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        saw_video_traf,
+        "expected video traf in final resumed segment"
+    );
+}

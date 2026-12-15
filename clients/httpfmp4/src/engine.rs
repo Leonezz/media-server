@@ -21,7 +21,11 @@ pub struct HttpFmp4DemuxEngine {
     demux: Fmp4StreamDemuxEngine,
     sequencer: TapSequencer,
     pending_moof_unit: Option<TapUnitId>,
+    saw_pending_moof: bool,
     boxes_received: u64,
+    init_boxes_received: u64,
+    fragments_received: u64,
+    media_samples_received: u64,
     frames_emitted: u64,
     bytes_received: u64,
     raw_frames: Vec<MediaFrame>,
@@ -33,7 +37,11 @@ impl HttpFmp4DemuxEngine {
             demux: Fmp4StreamDemuxEngine::new(config),
             sequencer: TapSequencer::new(),
             pending_moof_unit: None,
+            saw_pending_moof: false,
             boxes_received: 0,
+            init_boxes_received: 0,
+            fragments_received: 0,
+            media_samples_received: 0,
             frames_emitted: 0,
             bytes_received: 0,
             raw_frames: Vec::with_capacity(16),
@@ -48,6 +56,21 @@ impl HttpFmp4DemuxEngine {
     #[inline]
     pub fn boxes_received(&self) -> u64 {
         self.boxes_received
+    }
+
+    #[inline]
+    pub fn init_boxes_received(&self) -> u64 {
+        self.init_boxes_received
+    }
+
+    #[inline]
+    pub fn fragments_received(&self) -> u64 {
+        self.fragments_received
+    }
+
+    #[inline]
+    pub fn media_samples_received(&self) -> u64 {
+        self.media_samples_received
     }
 
     #[inline]
@@ -96,6 +119,9 @@ impl HttpFmp4DemuxEngine {
         self.raw_frames.clear();
 
         let boxes_received = &mut self.boxes_received;
+        let init_boxes_received = &mut self.init_boxes_received;
+        let fragments_received = &mut self.fragments_received;
+        let saw_pending_moof = &mut self.saw_pending_moof;
         let pending_moof_unit = &mut self.pending_moof_unit;
         let mut frame_batches: SmallVec<[(SmallVec<[TapUnitId; 4]>, usize); 8]> = SmallVec::new();
         self.demux.push_bytes_traced(
@@ -103,6 +129,15 @@ impl HttpFmp4DemuxEngine {
             &mut self.raw_frames,
             |fourcc, raw_box, box_frames| {
                 *boxes_received += 1;
+                if fourcc == FourCC::MOOV {
+                    *init_boxes_received += 1;
+                    *saw_pending_moof = false;
+                } else if fourcc == FourCC::MOOF {
+                    *saw_pending_moof = true;
+                } else if fourcc == FourCC::MDAT && *saw_pending_moof {
+                    *saw_pending_moof = false;
+                    *fragments_received += 1;
+                }
                 if !T::ENABLED {
                     return;
                 }
@@ -138,6 +173,11 @@ impl HttpFmp4DemuxEngine {
             },
         )?;
 
+        for frame in &self.raw_frames {
+            if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
+                self.media_samples_received += 1;
+            }
+        }
         let mut drained = self.raw_frames.drain(..);
         if T::ENABLED {
             for (units, count) in frame_batches {

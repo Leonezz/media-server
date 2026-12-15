@@ -7,7 +7,10 @@ pub mod obs;
 pub mod window;
 mod worker;
 
-pub use config::{CmafPackagerConfig, CmafPackagerConfigBuilder, CmafPackagerConfigError};
+pub use config::{
+    CmafPackagerConfig, CmafPackagerConfigBuilder, CmafPackagerConfigError, MAX_CMAF_BLOCK_TIMEOUT,
+    MAX_CMAF_INIT_TIMEOUT,
+};
 pub use dash_stream::{DashChunkedSegmentStream, DashSegmentStream};
 pub use errors::{CmafPackagerError, CmafPackagerResult};
 pub use handle::CmafPackagerHandle;

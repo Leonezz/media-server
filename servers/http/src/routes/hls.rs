@@ -47,33 +47,44 @@ pub(crate) async fn serve(
 
     match hls.asset {
         HlsAsset::MasterPlaylist => {
-            let desc = match ctx
+            let (target_pub, simulcast_rids) = match ctx
                 .stream_center
                 .describe_layer(&intent.stream, intent.options.preferred_layer())
                 .await
             {
-                Ok(desc) => Some(desc),
-                Err(StreamCenterError::StreamNotFound(_)) => None,
+                Ok(desc) => {
+                    let rids = if intent.options.preferred_layer().is_none()
+                        && intent.options.tracks().video()
+                    {
+                        desc.track_ids.simulcast_rids.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    (desc.key(), rids)
+                }
+                Err(err @ StreamCenterError::StreamNotFound(_)) => {
+                    let Some((retained_pub, cached)) =
+                        ctx.cmaf_packager.latest_retained_publication(
+                            &intent.stream,
+                            intent.options.tracks(),
+                            intent.options.preferred_layer(),
+                        )
+                    else {
+                        return Err(CmafPackagerError::from(err).into());
+                    };
+                    let rids = if intent.options.preferred_layer().is_none()
+                        && intent.options.tracks().video()
+                        && !cached.is_empty()
+                        && cached.iter().all(Option::is_some)
+                    {
+                        cached.into_iter().flatten().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (retained_pub, rids)
+                }
                 Err(err) => return Err(CmafPackagerError::from(err).into()),
             };
-
-            let simulcast_rids: Vec<String> =
-                if intent.options.preferred_layer().is_none() && intent.options.tracks().video() {
-                    if let Some(ref d) = desc {
-                        d.track_ids.simulcast_rids.clone()
-                    } else {
-                        let cached = ctx
-                            .cmaf_packager
-                            .active_layers_for_stream(&intent.stream, intent.options.tracks());
-                        if !cached.is_empty() && cached.iter().all(Option::is_some) {
-                            cached.into_iter().flatten().collect()
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                } else {
-                    Vec::new()
-                };
 
             let query_suffix = format_playback_query_suffix(intent.options.tracks(), None);
             let mut variants = Vec::new();
@@ -84,10 +95,15 @@ pub(crate) async fn serve(
             if simulcast_rids.is_empty() {
                 let handle = ctx
                     .cmaf_packager
-                    .get_or_start(&request, &ctx.stream_center, &ctx.observability)
+                    .get_or_start_for_publication(
+                        &request,
+                        Some(&target_pub),
+                        &ctx.stream_center,
+                        &ctx.observability,
+                    )
                     .await?;
                 let init = handle.get_init(request.grant()).await?;
-                all_independent &= handle.all_segments_independent();
+                all_independent &= handle.master_guarantees_independent_segments();
                 let instance_id = handle.instance_id();
                 variants.push(VariantStream {
                     bandwidth: handle.estimated_bandwidth_bps(),
@@ -123,7 +139,12 @@ pub(crate) async fn serve(
                         };
                     let handle = match ctx
                         .cmaf_packager
-                        .get_or_start(&sub_request, &ctx.stream_center, &ctx.observability)
+                        .get_or_start_for_publication(
+                            &sub_request,
+                            Some(&target_pub),
+                            &ctx.stream_center,
+                            &ctx.observability,
+                        )
                         .await
                     {
                         Ok(h) => h,
@@ -134,7 +155,7 @@ pub(crate) async fn serve(
                     };
                     match handle.get_init(sub_request.grant()).await {
                         Ok(init) => {
-                            all_independent &= handle.all_segments_independent();
+                            all_independent &= handle.master_guarantees_independent_segments();
                             let instance_id = handle.instance_id();
                             variants.push(VariantStream {
                                 bandwidth: handle.estimated_bandwidth_bps(),

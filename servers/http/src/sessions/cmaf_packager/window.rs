@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -50,6 +51,8 @@ pub struct CmafCursor {
 pub struct CmafWindow {
     window_segments: usize,
     part_window_segments: u64,
+    latched_hls_target_duration: AtomicU64,
+    max_observed_part_ns: u64,
     pub styp_bytes: Bytes,
     pub availability_start_unix_ms: i64,
     pub init: Option<CmafInitSegment>,
@@ -71,6 +74,8 @@ impl CmafWindow {
         Self {
             window_segments,
             part_window_segments: 3,
+            latched_hls_target_duration: AtomicU64::new(0),
+            max_observed_part_ns: 0,
             styp_bytes: encode_styp_box().unwrap_or_default(),
             availability_start_unix_ms: now_unix_ms(),
             init: None,
@@ -92,6 +97,7 @@ impl CmafWindow {
 
     pub fn push_part(&mut self, part: CmafPart) {
         let key = (part.msn, part.part_index);
+        self.max_observed_part_ns = self.max_observed_part_ns.max(part.duration_ns);
         self.current_parts.push(CmafPartMeta {
             part_index: part.part_index,
             duration_ns: part.duration_ns,
@@ -115,6 +121,9 @@ impl CmafWindow {
     pub fn push_segment(&mut self, seg: CmafSegment) {
         let msn = seg.msn;
         let part_count = seg.parts.len() as u32;
+        for p in &seg.parts {
+            self.max_observed_part_ns = self.max_observed_part_ns.max(p.duration_ns);
+        }
         let end_ms = ns_to_ms_round(seg.start_ns.saturating_add(seg.duration_ns));
         let max_ast = now_unix_ms().saturating_sub(i64::try_from(end_ms).unwrap_or(i64::MAX));
         if self.availability_start_unix_ms > max_ast {
@@ -280,6 +289,7 @@ impl CmafWindow {
         &self,
         configured_part_target_ns: u64,
         configured_target_seg_ns: u64,
+        configured_max_seg_ns: u64,
         asset_prefix: &str,
         query_suffix: &str,
     ) -> MediaPlaylist {
@@ -292,11 +302,9 @@ impl CmafWindow {
             .cursor
             .current_msn
             .saturating_sub(self.part_window_segments);
-        let mut max_seg_ns = configured_target_seg_ns;
-        let mut max_part_ns = configured_part_target_ns;
+        let mut max_part_ns = configured_part_target_ns.max(self.max_observed_part_ns);
 
         for seg in &self.segments {
-            max_seg_ns = max_seg_ns.max(seg.duration_ns);
             if seg.msn >= min_part_msn {
                 for p in &seg.parts {
                     max_part_ns = max_part_ns.max(p.duration_ns);
@@ -307,7 +315,40 @@ impl CmafWindow {
             max_part_ns = max_part_ns.max(p.duration_ns);
         }
 
-        let target_duration = max_seg_ns.div_ceil(1_000_000_000).max(1);
+        let existing_td = self.latched_hls_target_duration.load(Ordering::Acquire);
+        let target_duration = if existing_td > 0 {
+            existing_td
+        } else {
+            // RFC 8216 §6.2.1: `#EXT-X-TARGETDURATION` MUST remain constant for the lifetime of a
+            // Media Playlist instance. Derive it upfront from the enforceable segment duration
+            // ceiling (`max_segment_duration_ns` for video streams that may wait for IDR up to the
+            // forced-cut ceiling; `min(target, max)` for audio-only streams cut at `target`).
+            let has_video = self.init.as_ref().is_none_or(|i| i.has_video);
+            let mut ceiling_ns = if has_video {
+                if configured_max_seg_ns > 0 {
+                    configured_max_seg_ns
+                } else {
+                    configured_target_seg_ns
+                }
+            } else if configured_max_seg_ns > 0 {
+                configured_target_seg_ns.min(configured_max_seg_ns)
+            } else {
+                configured_target_seg_ns
+            };
+            for seg in &self.segments {
+                ceiling_ns = ceiling_ns.max(seg.duration_ns);
+            }
+            let computed = ceiling_ns.div_ceil(1_000_000_000).max(1);
+            match self.latched_hls_target_duration.compare_exchange(
+                0,
+                computed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => computed,
+                Err(latched) => latched,
+            }
+        };
         let part_target = ((max_part_ns as f64) / 1_000_000_000.0).max(0.05);
         let part_hold_back = part_target * 3.0;
 

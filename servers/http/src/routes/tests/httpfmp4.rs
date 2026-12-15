@@ -36,6 +36,7 @@ use crate::{
     sessions::{
         cmaf_packager::{
             CmafPackagerConfig, CmafPackagerConfigError, CmafPackagerManager, CmafWindow,
+            MAX_CMAF_BLOCK_TIMEOUT, MAX_CMAF_INIT_TIMEOUT,
         },
         httpflv::{
             errors::HttpFlvSessionError,
@@ -159,7 +160,8 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         has_video: true,
         has_audio: false,
     });
-    let live_pre_part = win.render_hls_media_playlist(250_000_000, 2_000_000_000, "", "");
+    let live_pre_part =
+        win.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "");
     assert!(live_pre_part.part_inf.is_some());
     assert!(
         live_pre_part
@@ -176,7 +178,8 @@ async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hl
         bytes: Bytes::from_static(b"seg0"),
     });
     win.mark_ended();
-    let ended_no_parts = win.render_hls_media_playlist(250_000_000, 2_000_000_000, "", "");
+    let ended_no_parts =
+        win.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "");
     assert!(ended_no_parts.part_inf.is_none());
     assert!(ended_no_parts.server_control.is_none());
     assert!(ended_no_parts.end_list);
@@ -309,6 +312,55 @@ fn http_server_and_library_configs_reject_invalid_bounds_without_clamping() {
             flush_on_video_frame: true,
         }),
         Err(HttpFmp4SessionConfigError::InvalidMaxFragmentDuration)
+    );
+
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .init_timeout(Duration::ZERO)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidInitTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .init_timeout(Duration::MAX)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidInitTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .init_timeout(MAX_CMAF_INIT_TIMEOUT + Duration::from_nanos(1))
+            .build(),
+        Err(CmafPackagerConfigError::InvalidInitTimeout)
+    );
+    assert!(
+        CmafPackagerConfig::builder()
+            .init_timeout(MAX_CMAF_INIT_TIMEOUT)
+            .build()
+            .is_ok()
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .block_timeout(Duration::ZERO)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidBlockTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .block_timeout(Duration::MAX)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidBlockTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .block_timeout(MAX_CMAF_BLOCK_TIMEOUT + Duration::from_nanos(1))
+            .build(),
+        Err(CmafPackagerConfigError::InvalidBlockTimeout)
+    );
+    assert!(
+        CmafPackagerConfig::builder()
+            .block_timeout(MAX_CMAF_BLOCK_TIMEOUT)
+            .build()
+            .is_ok()
     );
 
     let valid = CmafPackagerConfig::builder()

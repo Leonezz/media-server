@@ -12,6 +12,12 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_EOS_GRACE: Duration = Duration::from_secs(15);
 const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BLOCK_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_SEGMENT_CEILING_NS: u64 = 300_000_000_000;
+
+/// Maximum valid [`CmafPackagerConfig::init_timeout`] (1 hour).
+pub const MAX_CMAF_INIT_TIMEOUT: Duration = Duration::from_millis(3_600_000);
+/// Maximum valid [`CmafPackagerConfig::block_timeout`] (1 hour).
+pub const MAX_CMAF_BLOCK_TIMEOUT: Duration = Duration::from_millis(3_600_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum CmafPackagerConfigError {
@@ -21,15 +27,17 @@ pub enum CmafPackagerConfigError {
     InvalidMaxPackagers,
     #[error("expected target segment duration between 500ms and 60000ms")]
     InvalidTargetSegmentDuration,
+    #[error("expected max segment duration between 200ms and 300000ms")]
+    InvalidMaxSegmentDuration,
     #[error("expected part target duration >= 50ms and strictly less than target segment duration")]
     InvalidPartTargetDuration,
     #[error("expected CMAF idle timeout between 2 * target segment duration and 86400000ms")]
     InvalidIdleTimeout,
     #[error("expected CMAF EOS grace <= 3600000ms")]
     InvalidEosGrace,
-    #[error("expected positive init_timeout")]
+    #[error("expected init_timeout > 0 and <= 3600000ms")]
     InvalidInitTimeout,
-    #[error("expected positive block_timeout")]
+    #[error("expected block_timeout > 0 and <= 3600000ms")]
     InvalidBlockTimeout,
 }
 
@@ -43,6 +51,9 @@ impl CmafPackagerConfigError {
             Self::InvalidTargetSegmentDuration => {
                 "expected target segment duration between 500ms and 60000ms"
             }
+            Self::InvalidMaxSegmentDuration => {
+                "expected max segment duration between 200ms and 300000ms"
+            }
             Self::InvalidPartTargetDuration => {
                 "expected part target duration >= 50ms and strictly less than target segment duration"
             }
@@ -50,8 +61,8 @@ impl CmafPackagerConfigError {
                 "expected CMAF idle timeout between 2 * target segment duration and 86400000ms"
             }
             Self::InvalidEosGrace => "expected CMAF EOS grace <= 3600000ms",
-            Self::InvalidInitTimeout => "expected positive init_timeout",
-            Self::InvalidBlockTimeout => "expected positive block_timeout",
+            Self::InvalidInitTimeout => "expected init_timeout > 0 and <= 3600000ms",
+            Self::InvalidBlockTimeout => "expected block_timeout > 0 and <= 3600000ms",
         }
     }
 }
@@ -103,6 +114,12 @@ impl CmafPackagerConfig {
         if !(500_000_000..=60_000_000_000).contains(&target_ns) {
             return Err(CmafPackagerConfigError::InvalidTargetSegmentDuration);
         }
+        let max_seg_ns = segmenter.max_segment_duration_ns;
+        if !(200_000_000..=MAX_SEGMENT_CEILING_NS).contains(&max_seg_ns)
+            || max_seg_ns < segmenter.min_segment_duration_ns
+        {
+            return Err(CmafPackagerConfigError::InvalidMaxSegmentDuration);
+        }
         let part_ns = segmenter.part_target_duration_ns;
         if part_ns < 50_000_000 || part_ns >= target_ns {
             return Err(CmafPackagerConfigError::InvalidPartTargetDuration);
@@ -116,10 +133,10 @@ impl CmafPackagerConfig {
         if eos_grace > Duration::from_millis(3_600_000) {
             return Err(CmafPackagerConfigError::InvalidEosGrace);
         }
-        if init_timeout.is_zero() {
+        if init_timeout.is_zero() || init_timeout > MAX_CMAF_INIT_TIMEOUT {
             return Err(CmafPackagerConfigError::InvalidInitTimeout);
         }
-        if block_timeout.is_zero() {
+        if block_timeout.is_zero() || block_timeout > MAX_CMAF_BLOCK_TIMEOUT {
             return Err(CmafPackagerConfigError::InvalidBlockTimeout);
         }
         Ok(Self {

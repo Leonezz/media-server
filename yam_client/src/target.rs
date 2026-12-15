@@ -2,7 +2,10 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 
 use client_utils::{
     auth::ClientAuth,
-    http::{DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod},
+    http::{
+        DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod,
+        redact_url_for_debug,
+    },
     tap::NoopTap,
     tls::ClientTlsConfig,
 };
@@ -62,11 +65,39 @@ pub enum Direction {
     Pull,
 }
 
+/// Redact userinfo (`user:pass@`), query string (`?...`), and fragment (`#...`) from a URL string
+/// for safe inclusion in CLI JSON/text reports and diagnostic error messages.
+pub fn redact_url_str(raw: &str) -> String {
+    if let Ok(parsed) = Url::parse(raw) {
+        return redact_url_for_debug(&parsed);
+    }
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let (base, had_query) = match without_frag.split_once('?') {
+        Some((b, _)) => (b, true),
+        None => (without_frag, false),
+    };
+    let stripped = if let Some((scheme, rest)) = base.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let tail = &rest[authority_end..];
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        format!("{scheme}://{host_port}{tail}")
+    } else {
+        base.to_owned()
+    };
+    if had_query {
+        format!("{stripped}?[REDACTED]")
+    } else {
+        stripped
+    }
+}
+
 pub fn validate_protocol_direction(
     kind: ProtocolKind,
     direction: Direction,
     raw_url: &str,
 ) -> ClientResult<ProtocolKind> {
+    let safe_url = redact_url_str(raw_url);
     match (direction, kind) {
         (
             Direction::Push,
@@ -76,11 +107,11 @@ pub fn validate_protocol_direction(
             | ProtocolKind::Dash
             | ProtocolKind::Whep,
         ) => Err(ClientError::InvalidArgument(format!(
-            "protocol {kind:?} is playback/egress-only and cannot be used for push target '{raw_url}'"
+            "protocol {kind:?} is playback/egress-only and cannot be used for push target '{safe_url}'"
         ))),
         (Direction::Pull, ProtocolKind::Cmaf | ProtocolKind::Whip) => {
             Err(ClientError::InvalidArgument(format!(
-                "protocol {kind:?} is ingest-only and cannot be used as pull source '{raw_url}'"
+                "protocol {kind:?} is ingest-only and cannot be used as pull source '{safe_url}'"
             )))
         }
         _ => Ok(kind),
@@ -133,17 +164,20 @@ pub fn detect_protocol(
             } else {
                 return match direction {
                     Direction::Push => Err(ClientError::InvalidArgument(format!(
-                        "cannot infer push protocol from '{raw_url}'; pass --protocol whip, --protocol cmaf, or --protocol moq-wt"
+                        "cannot infer push protocol from '{}'; pass --protocol whip, --protocol cmaf, or --protocol moq-wt",
+                        redact_url_str(raw_url)
                     ))),
                     Direction::Pull => Err(ClientError::InvalidArgument(format!(
-                        "cannot infer pull protocol from '{raw_url}'; pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol dash, --protocol whep, or --protocol moq-wt"
+                        "cannot infer pull protocol from '{}'; pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol dash, --protocol whep, or --protocol moq-wt",
+                        redact_url_str(raw_url)
                     ))),
                 };
             }
         }
         other => {
             return Err(ClientError::InvalidArgument(format!(
-                "unsupported URL scheme '{other}' in '{raw_url}'"
+                "unsupported URL scheme '{other}' in '{}'",
+                redact_url_str(raw_url)
             )));
         }
     };

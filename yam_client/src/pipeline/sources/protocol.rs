@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use client_utils::{
-    http::DefaultHttpBackend,
+    http::{DefaultHttpBackend, redact_url_for_debug},
     sink::{ClientControl, SessionOptions, TokioMpscMediaSink},
 };
 use dash_client::client::{DashClient, DashClientConfig};
@@ -32,7 +32,7 @@ use crate::{
     target::{
         ProtocolKind, build_http_config, build_moq_cert_verification, build_tls_config,
         discover_moq_hashes, map_ice_policy, map_moq_underlay, map_rtsp_transport, map_whep_mode,
-        parse_headers, parse_ice_servers,
+        parse_headers, parse_ice_servers, redact_url_str,
     },
 };
 
@@ -111,14 +111,14 @@ pub fn spawn_protocol_pull_source(
                 tap.flush();
                 Ok(SourceReport {
                     kind: "httpflv".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "status": report.response_head.status,
                         "tags_received": report.tags_received,
-                        "final_url": report.final_url.as_str(),
+                        "final_url": redact_url_for_debug(&report.final_url),
                     })),
                 })
             }
@@ -149,14 +149,14 @@ pub fn spawn_protocol_pull_source(
                 tap.flush();
                 Ok(SourceReport {
                     kind: "httpfmp4".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "status": report.response_head.status,
                         "boxes_received": report.boxes_received,
-                        "final_url": report.final_url.as_str(),
+                        "final_url": redact_url_for_debug(&report.final_url),
                     })),
                 })
             }
@@ -194,7 +194,7 @@ pub fn spawn_protocol_pull_source(
                 let report = report_res?;
                 Ok(SourceReport {
                     kind: "hls".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -203,7 +203,7 @@ pub fn spawn_protocol_pull_source(
                         "segments_fetched": report.segments_fetched,
                         "parts_fetched": report.parts_fetched,
                         "boxes_received": report.boxes_received,
-                        "final_url": report.final_url.as_str(),
+                        "final_url": redact_url_for_debug(&report.final_url),
                     })),
                 })
             }
@@ -241,7 +241,7 @@ pub fn spawn_protocol_pull_source(
                 let report = report_res?;
                 Ok(SourceReport {
                     kind: "dash".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -250,7 +250,7 @@ pub fn spawn_protocol_pull_source(
                         "segments_fetched": report.segments_fetched,
                         "chunks_received": report.chunks_received,
                         "boxes_received": report.boxes_received,
-                        "final_url": report.final_url.as_str(),
+                        "final_url": redact_url_for_debug(&report.final_url),
                     })),
                 })
             }
@@ -278,7 +278,7 @@ pub fn spawn_protocol_pull_source(
                 tap.flush();
                 Ok(SourceReport {
                     kind: "rtmp".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_received,
                     bytes_received: report.total_rx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -325,7 +325,7 @@ pub fn spawn_protocol_pull_source(
                 tap.flush();
                 Ok(SourceReport {
                     kind: "rtsp".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_received,
                     bytes_received: report.total_rx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -370,7 +370,7 @@ pub fn spawn_protocol_pull_source(
                 res?;
                 Ok(SourceReport {
                     kind: "whep".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: 0,
                     bytes_received: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -424,7 +424,7 @@ pub fn spawn_protocol_pull_source(
                     tap.flush();
                     return Ok(SourceReport {
                         kind: "moq-fetch".into(),
-                        target: Some(cfg.url),
+                        target: Some(redact_url_str(&cfg.url)),
                         frames_emitted: frames_len,
                         bytes_received: 0,
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -455,7 +455,7 @@ pub fn spawn_protocol_pull_source(
                         ProtocolKind::MoqWebTransport => "moq-wt".into(),
                         _ => "moq-quic".into(),
                     },
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: 0,
                     bytes_received: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,

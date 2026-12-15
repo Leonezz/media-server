@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use media_core::MediaFrame;
 use serde::Serialize;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{errors::ClientResult, pipeline::sinks::stats::StatsSnapshot};
@@ -48,8 +51,18 @@ pub struct MediaSourceHandle {
     pub keyframe_tx: Option<mpsc::UnboundedSender<Option<String>>>,
 }
 
+/// Two-phase publication decision delivered by [`run_fanout_pump`] to file sinks after upstream
+/// completion has been verified. File sinks default to aborting (deleting temporary files and
+/// preserving any pre-existing target file) unless [`Self::Publish`] is explicitly received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkCommit {
+    Publish,
+    Abort,
+}
+
 pub struct MediaSinkHandle {
     pub tx: mpsc::Sender<MediaFrame>,
+    pub commit_tx: Option<oneshot::Sender<SinkCommit>>,
     pub task: JoinHandle<ClientResult<SinkReport>>,
 }
 
@@ -61,13 +74,17 @@ pub async fn run_fanout_pump(
     cancel: CancellationToken,
 ) -> ClientResult<PipelineReport> {
     let started = Instant::now();
-    let deadline = duration.map(|d| tokio::time::Instant::now() + d);
+    let deadline = duration.and_then(|d| tokio::time::Instant::now().checked_add(d));
     let mut frames_forwarded = 0u64;
+    let mut reached_stop_point = false;
+    let mut interrupted_by_external_cancel = false;
+    let mut aborted_by_sink_error = false;
 
     loop {
         if let Some(limit) = max_frames
             && frames_forwarded >= limit
         {
+            reached_stop_point = true;
             cancel.cancel();
             break;
         }
@@ -84,8 +101,12 @@ pub async fn run_fanout_pump(
         };
 
         let frame = tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => {
+                interrupted_by_external_cancel = true;
+                break;
+            }
             _ = sleep_deadline => {
+                reached_stop_point = true;
                 cancel.cancel();
                 break;
             }
@@ -99,7 +120,8 @@ pub async fn run_fanout_pump(
         let mut active_sinks = Vec::with_capacity(sinks.len());
         let last_idx = sinks.len().saturating_sub(1);
         let mut opt_frame = Some(frame);
-        for (idx, sink) in sinks.into_iter().enumerate() {
+        let mut iter = sinks.into_iter().enumerate();
+        while let Some((idx, sink)) = iter.next() {
             let to_send = if idx == last_idx {
                 opt_frame.take().unwrap()
             } else {
@@ -108,38 +130,80 @@ pub async fn run_fanout_pump(
             if sink.tx.send(to_send).await.is_ok() {
                 active_sinks.push(sink);
             } else {
-                // Keep finished sink handle? Wait on it at the end by draining failed sinks too.
+                aborted_by_sink_error = true;
                 active_sinks.push(sink);
+                for (_, remaining) in iter {
+                    active_sinks.push(remaining);
+                }
                 cancel.cancel();
                 break;
             }
         }
         sinks = active_sinks;
+        if aborted_by_sink_error {
+            break;
+        }
         if is_media_frame {
             frames_forwarded += 1;
         }
     }
 
-    // Signal EOF to all sinks by dropping senders, and close source receiver.
+    // 1. Signal frame-stream EOF to all sinks and close source receiver so both sides finish
+    //    draining in-flight media frames without blocking on channel backpressure.
     source.rx.close();
-    let mut sink_tasks = Vec::with_capacity(sinks.len());
+    let mut pending_sinks = Vec::with_capacity(sinks.len());
     for sink in sinks {
         drop(sink.tx);
-        sink_tasks.push(sink.task);
+        pending_sinks.push((sink.commit_tx, sink.task));
     }
 
+    // 2. Verify upstream source outcome FIRST before permitting any file sink to publish its
+    //    temporary output over the destination path.
     let source_res = source
         .task
         .await
         .map_err(|e| crate::errors::ClientError::Encoder(format!("source task panicked: {e}")))?;
-    let mut sink_reports = Vec::with_capacity(sink_tasks.len());
-    for task in sink_tasks {
-        let rep = task.await.map_err(|e| {
-            crate::errors::ClientError::Encoder(format!("sink task panicked: {e}"))
-        })??;
-        sink_reports.push(rep);
+
+    let allow_publish = source_res.is_ok()
+        && !aborted_by_sink_error
+        && (!interrupted_by_external_cancel || reached_stop_point);
+    let decision = if allow_publish {
+        SinkCommit::Publish
+    } else {
+        SinkCommit::Abort
+    };
+    for (commit_tx, _) in &mut pending_sinks {
+        if let Some(tx) = commit_tx.take() {
+            let _ = tx.send(decision);
+        }
     }
+
+    // 3. Always await every sink task so temporary files are guaranteed to be cleaned up (on abort)
+    //    or synced & renamed (on publish) before returning.
+    let mut sink_reports = Vec::with_capacity(pending_sinks.len());
+    let mut first_sink_err = None;
+    for (_, task) in pending_sinks {
+        match task.await {
+            Ok(Ok(rep)) => sink_reports.push(rep),
+            Ok(Err(err)) => {
+                if first_sink_err.is_none() {
+                    first_sink_err = Some(err);
+                }
+            }
+            Err(e) => {
+                if first_sink_err.is_none() {
+                    first_sink_err = Some(crate::errors::ClientError::Encoder(format!(
+                        "sink task panicked: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
     let source_report = source_res?;
+    if let Some(err) = first_sink_err {
+        return Err(err);
+    }
 
     Ok(PipelineReport {
         source: source_report,

@@ -237,7 +237,11 @@ pub fn spawn_stats_sink(kind: &'static str) -> MediaSinkHandle {
         })
     });
 
-    MediaSinkHandle { tx, task }
+    MediaSinkHandle {
+        tx,
+        commit_tx: None,
+        task,
+    }
 }
 
 fn video_codec_name(codec: VideoCodecCommon) -> &'static str {

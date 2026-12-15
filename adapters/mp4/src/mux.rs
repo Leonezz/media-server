@@ -31,6 +31,8 @@ use crate::{
 pub(crate) const MOVIE_TIMESCALE: u32 = 1_000;
 pub(crate) const VIDEO_TIMESCALE: u32 = 90_000;
 pub(crate) const DEFAULT_VIDEO_STEP_TICKS: u32 = 3_000; // ~30 fps at 90 kHz
+pub(crate) const DEFAULT_VIDEO_STEP_NS: u64 = 33_333_333; // ~30 fps in nanoseconds
+pub(crate) const MAX_CONTINUOUS_SAMPLE_STEP_NS: u64 = 500_000_000; // >500ms treated as pause/discontinuity
 pub(crate) const DEFAULT_FRAGMENT_DURATION_NS: u64 = 2_000_000_000; // 2s
 pub(crate) const DEFAULT_MAX_FRAGMENT_DURATION_NS: u64 = 10_000_000_000; // 10s ceiling
 pub(crate) const DEFAULT_MAX_FRAGMENT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB ceiling
@@ -48,6 +50,24 @@ pub struct Mp4MuxStats {
 fn rescale_ns_to_ticks(ns: u64, timescale: u32) -> u64 {
     let scaled = ((u128::from(ns) * u128::from(timescale)) + 500_000_000) / 1_000_000_000;
     u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+#[inline]
+pub(crate) const fn is_continuous_sample_step_ns(delta_ns: u64) -> bool {
+    delta_ns > 0 && delta_ns <= MAX_CONTINUOUS_SAMPLE_STEP_NS
+}
+
+#[inline]
+pub(crate) fn max_continuous_sample_step_ticks(timescale: u32) -> u32 {
+    let ticks = rescale_ns_to_ticks(MAX_CONTINUOUS_SAMPLE_STEP_NS, timescale);
+    u32::try_from(ticks).unwrap_or(u32::MAX).max(1)
+}
+
+#[inline]
+pub(crate) fn is_continuous_sample_step_ticks(delta_ticks: u64, timescale: u32) -> Option<u32> {
+    let max_step = max_continuous_sample_step_ticks(timescale);
+    let step = u32::try_from(delta_ticks).ok()?;
+    (step > 0 && step <= max_step).then_some(step)
 }
 
 #[inline]
@@ -142,9 +162,14 @@ struct SampleTimings {
 
 /// Computes per-sample `duration_ticks`, optional signed `cts_ticks`, and total duration in ticks
 /// from a monotonic list of `(dts_ticks, pts_ticks, intrinsic_duration_ticks)`.
+///
+/// Inter-sample gaps exceeding `max_continuous_step_ticks` (> 500ms) are treated as stream pauses
+/// or discontinuities rather than normal frame cadence, preserving the previous continuous frame
+/// step for trailing/EOS samples.
 fn compute_sample_timings(
     samples: &[(u64, i64, Option<u32>)],
     fallback_step_ticks: u32,
+    max_continuous_step_ticks: u32,
     next_dts_ticks: Option<u64>,
 ) -> SampleTimings {
     if samples.is_empty() {
@@ -163,7 +188,7 @@ fn compute_sample_timings(
         let dur = if idx + 1 < samples.len() {
             let delta = samples[idx + 1].0.saturating_sub(samples[idx].0);
             let d32 = u32::try_from(delta).unwrap_or(u32::MAX);
-            if d32 > 0 {
+            if d32 > 0 && d32 <= max_continuous_step_ticks {
                 last_nonzero_dur = d32;
                 observed_delta = Some(d32);
             }
@@ -171,7 +196,7 @@ fn compute_sample_timings(
         } else if let Some(next_dts) = next_dts_ticks {
             let delta = next_dts.saturating_sub(samples[idx].0);
             let d32 = u32::try_from(delta).unwrap_or(u32::MAX);
-            if d32 > 0 {
+            if d32 > 0 && d32 <= max_continuous_step_ticks {
                 observed_delta = Some(d32);
             }
             d32
@@ -940,7 +965,12 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 ctts: ctts_info,
                 total_duration: media_duration_ticks,
                 ..
-            } = compute_sample_timings(&sample_points, DEFAULT_VIDEO_STEP_TICKS, None);
+            } = compute_sample_timings(
+                &sample_points,
+                DEFAULT_VIDEO_STEP_TICKS,
+                max_continuous_sample_step_ticks(VIDEO_TIMESCALE),
+                None,
+            );
             let track_duration_movie = u64::try_from(
                 (u128::from(media_duration_ticks) * u128::from(MOVIE_TIMESCALE))
                     / u128::from(VIDEO_TIMESCALE),
@@ -1044,7 +1074,12 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 durations,
                 total_duration: media_duration_ticks,
                 ..
-            } = compute_sample_timings(&sample_points, default_audio_step, None);
+            } = compute_sample_timings(
+                &sample_points,
+                default_audio_step,
+                max_continuous_sample_step_ticks(acfg.timescale.max(1)),
+                None,
+            );
             let track_duration_movie = u64::try_from(
                 (u128::from(media_duration_ticks) * u128::from(MOVIE_TIMESCALE))
                     / u128::from(acfg.timescale.max(1)),
@@ -1533,9 +1568,8 @@ pub(crate) fn prepare_track_fragment(
     let tfdt_base_ticks = sample_points[0].0;
     if let Some(prev_last_dts) = buf.last_emitted_dts_ticks
         && tfdt_base_ticks > prev_last_dts
-        && let Ok(step) = u32::try_from(tfdt_base_ticks - prev_last_dts)
-        && step > 0
-        && step <= timescale
+        && let Some(step) =
+            is_continuous_sample_step_ticks(tfdt_base_ticks - prev_last_dts, timescale)
     {
         buf.last_sample_duration_ticks = Some(step);
     }
@@ -1553,7 +1587,12 @@ pub(crate) fn prepare_track_fragment(
         ctts: ctts_info,
         total_duration,
         observed_delta,
-    } = compute_sample_timings(&sample_points, fallback_step, next_dts_ticks);
+    } = compute_sample_timings(
+        &sample_points,
+        fallback_step,
+        max_continuous_sample_step_ticks(timescale),
+        next_dts_ticks,
+    );
 
     if let Some(obs) = observed_delta {
         buf.last_sample_duration_ticks = Some(obs);

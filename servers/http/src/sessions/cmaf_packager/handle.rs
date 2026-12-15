@@ -207,6 +207,24 @@ impl CmafPackagerHandle {
             .all_segments_independent()
     }
 
+    /// Returns `true` only when every Media Segment that this variant's Media Playlist has
+    /// emitted AND can ever emit in the future is guaranteed to be independently decodable
+    /// (RFC 8216 §4.3.5.1 requirement for `#EXT-X-INDEPENDENT-SEGMENTS` on a Master Playlist).
+    pub fn master_guarantees_independent_segments(&self) -> bool {
+        let win = self.window.read().unwrap_or_else(|e| e.into_inner());
+        if !win.all_segments_independent() {
+            return false;
+        }
+        if win.cursor.ended {
+            return true;
+        }
+        if win.init.as_ref().is_some_and(|init| !init.has_video) {
+            return true;
+        }
+        let seg_cfg = self.config.segmenter();
+        seg_cfg.max_segment_duration_ns == 0 && seg_cfg.max_segment_bytes == usize::MAX
+    }
+
     pub(super) fn set_failed(&self, reason: TerminalReason) {
         *self
             .terminal_error
@@ -258,7 +276,7 @@ impl CmafPackagerHandle {
         }
         self.touch();
         let mut rx = self.watch_tx.subscribe();
-        let deadline = tokio::time::Instant::now() + self.config.init_timeout();
+        let deadline = tokio::time::Instant::now().checked_add(self.config.init_timeout());
         loop {
             let _ = rx.borrow_and_update();
             let c = self.window.read().unwrap_or_else(|e| e.into_inner()).cursor;
@@ -277,7 +295,7 @@ impl CmafPackagerHandle {
             tokio::select! {
                 biased;
                 _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
-                _ = tokio::time::sleep_until(deadline) => return Err(CmafPackagerError::InitTimeout),
+                _ = sleep_until_optional(deadline) => return Err(CmafPackagerError::InitTimeout),
                 changed = rx.changed() => {
                     if changed.is_err() {
                         return Err(self.terminal_or_default());
@@ -293,7 +311,7 @@ impl CmafPackagerHandle {
         }
         self.touch();
         let mut rx = self.watch_tx.subscribe();
-        let deadline = tokio::time::Instant::now() + self.config.init_timeout();
+        let deadline = tokio::time::Instant::now().checked_add(self.config.init_timeout());
         loop {
             let _ = rx.borrow_and_update();
             let c = self.window.read().unwrap_or_else(|e| e.into_inner()).cursor;
@@ -316,7 +334,7 @@ impl CmafPackagerHandle {
             tokio::select! {
                 biased;
                 _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
-                _ = tokio::time::sleep_until(deadline) => return Err(CmafPackagerError::InitTimeout),
+                _ = sleep_until_optional(deadline) => return Err(CmafPackagerError::InitTimeout),
                 changed = rx.changed() => {
                     if changed.is_err() {
                         return Err(self.terminal_or_default());
@@ -341,7 +359,7 @@ impl CmafPackagerHandle {
         };
 
         let mut rx = self.watch_tx.subscribe();
-        let deadline = tokio::time::Instant::now() + self.config.block_timeout();
+        let deadline = tokio::time::Instant::now().checked_add(self.config.block_timeout());
         loop {
             let _ = rx.borrow_and_update();
             let c = self.window.read().unwrap_or_else(|e| e.into_inner()).cursor;
@@ -383,7 +401,7 @@ impl CmafPackagerHandle {
             tokio::select! {
                 biased;
                 _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
-                _ = tokio::time::sleep_until(deadline) => return Err(CmafPackagerError::BlockTimeout),
+                _ = sleep_until_optional(deadline) => return Err(CmafPackagerError::BlockTimeout),
                 changed = rx.changed() => {
                     if changed.is_err() {
                         return Err(self.terminal_or_default());
@@ -427,7 +445,7 @@ impl CmafPackagerHandle {
         }
         self.touch();
         let mut rx = self.watch_tx.subscribe();
-        let deadline = tokio::time::Instant::now() + self.config.block_timeout();
+        let deadline = tokio::time::Instant::now().checked_add(self.config.block_timeout());
 
         loop {
             let _ = rx.borrow_and_update();
@@ -463,7 +481,7 @@ impl CmafPackagerHandle {
             tokio::select! {
                 biased;
                 _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
-                _ = tokio::time::sleep_until(deadline) => return Err(CmafPackagerError::BlockTimeout),
+                _ = sleep_until_optional(deadline) => return Err(CmafPackagerError::BlockTimeout),
                 changed = rx.changed() => {
                     if changed.is_err() {
                         return Err(CmafPackagerError::NotFound);
@@ -486,6 +504,7 @@ impl CmafPackagerHandle {
             .render_hls_media_playlist(
                 seg_cfg.part_target_duration_ns,
                 seg_cfg.target_segment_duration_ns,
+                seg_cfg.max_segment_duration_ns,
                 asset_prefix,
                 query_suffix,
             )
@@ -516,5 +535,12 @@ impl CmafPackagerHandle {
                 seg_cfg.target_segment_duration_ns,
                 seg_cfg.part_target_duration_ns,
             )
+    }
+}
+
+pub(super) async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(dl) => tokio::time::sleep_until(dl).await,
+        None => std::future::pending::<()>().await,
     }
 }

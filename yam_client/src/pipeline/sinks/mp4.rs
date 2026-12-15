@@ -11,13 +11,13 @@ use mp4_adapter::{
     errors::Mp4AdapterError,
     mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4Muxer},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::FileOutputFormat,
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSinkHandle, SinkReport},
+    pipeline::{MediaSinkHandle, SinkCommit, SinkReport},
 };
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -25,7 +25,7 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Exclusive temporary output file (`OpenOptions::create_new(true)`) in the same parent directory
 /// as `target_path`. Never touches `target_path` until [`Self::commit`] atomically renames the
 /// flushed & synced temporary file into place; on drop before commit, removes only `self.temp_path`.
-struct TempOutputFile {
+pub(crate) struct TempOutputFile {
     target_path: PathBuf,
     temp_path: Option<PathBuf>,
     inner: Option<BufWriter<File>>,
@@ -33,7 +33,7 @@ struct TempOutputFile {
 }
 
 impl TempOutputFile {
-    fn new(target_path: PathBuf) -> Self {
+    pub(crate) fn new(target_path: PathBuf) -> Self {
         Self {
             target_path,
             temp_path: None,
@@ -90,7 +90,7 @@ impl TempOutputFile {
         Ok(self.inner.as_mut().expect("opened above"))
     }
 
-    fn commit(&mut self) -> io::Result<()> {
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
         let writer = self.inner.take().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -153,7 +153,7 @@ enum Fmp4SinkWriter {
 }
 
 impl Fmp4SinkWriter {
-    fn commit(&mut self) -> io::Result<()> {
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
         match self {
             Self::Stdout(w) => w.flush(),
             Self::File(f) => f.commit(),
@@ -211,49 +211,63 @@ pub fn detect_output_format(
 }
 
 /// Spawn a standard seekable MP4 file sink (`ftyp` + `mdat` + `moov`).
+///
+/// The temporary output file is only finalized and atomically renamed into `path` when the
+/// pipeline sends [`SinkCommit::Publish`] after verifying upstream completion.
 pub fn spawn_mp4_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHandle {
     let (tx, mut rx) = mpsc::channel::<MediaFrame>(128);
+    let (commit_tx, commit_rx) = oneshot::channel::<SinkCommit>();
     let task = tokio::spawn(async move {
         let join = tokio::task::spawn_blocking(move || -> ClientResult<SinkReport> {
             let started = Instant::now();
             let mut temp_output = TempOutputFile::new(path.clone());
-            let stats = {
-                let mut muxer = Mp4Muxer::new(&mut temp_output);
-                let mut frames_consumed = 0u64;
+            let mut muxer = Mp4Muxer::new(&mut temp_output);
+            let mut frames_consumed = 0u64;
 
-                while let Some(frame) = rx.blocking_recv() {
-                    if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
-                        frames_consumed += 1;
-                    }
-                    muxer.write_frame(&frame)?;
+            while let Some(frame) = rx.blocking_recv() {
+                if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
+                    frames_consumed += 1;
                 }
+                muxer.write_frame(&frame)?;
+            }
 
-                if frames_consumed == 0 {
-                    if cancel.is_cancelled() {
-                        return Ok(SinkReport {
-                            kind: "mp4-file".into(),
-                            target: Some(path.display().to_string()),
-                            frames_consumed: 0,
-                            bytes_sent: 0,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            stats: None,
-                            detail: None,
-                        });
-                    }
-                    return Err(Mp4AdapterError::NoSupportedTracks.into());
+            if frames_consumed == 0 {
+                if cancel.is_cancelled() {
+                    return Ok(SinkReport {
+                        kind: "mp4-file".into(),
+                        target: Some(path.display().to_string()),
+                        frames_consumed: 0,
+                        bytes_sent: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        stats: None,
+                        detail: None,
+                    });
                 }
+                return Err(Mp4AdapterError::NoSupportedTracks.into());
+            }
 
-                let stats = muxer.finish()?;
-                (frames_consumed, stats)
-            };
+            if !matches!(commit_rx.blocking_recv(), Ok(SinkCommit::Publish)) {
+                drop(muxer);
+                drop(temp_output);
+                return Ok(SinkReport {
+                    kind: "mp4-file".into(),
+                    target: Some(path.display().to_string()),
+                    frames_consumed,
+                    bytes_sent: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stats: None,
+                    detail: None,
+                });
+            }
 
+            let stats = muxer.finish()?;
             temp_output.commit()?;
 
             Ok(SinkReport {
                 kind: "mp4-file".into(),
                 target: Some(path.display().to_string()),
-                frames_consumed: stats.0,
-                bytes_sent: stats.1.bytes_written,
+                frames_consumed,
+                bytes_sent: stats.bytes_written,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 stats: None,
                 detail: None,
@@ -268,16 +282,26 @@ pub fn spawn_mp4_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSin
         }
     });
 
-    MediaSinkHandle { tx, task }
+    MediaSinkHandle {
+        tx,
+        commit_tx: Some(commit_tx),
+        task,
+    }
 }
 
 /// Spawn a non-seekable streaming fMP4 sink targeting either a file or stdout (`"-"`).
 pub fn spawn_fmp4_sink(target: String, cancel: CancellationToken) -> MediaSinkHandle {
     let (tx, mut rx) = mpsc::channel::<MediaFrame>(128);
+    let is_stdout = target == "-";
+    let (commit_tx, commit_rx) = if is_stdout {
+        (None, None)
+    } else {
+        let (c_tx, c_rx) = oneshot::channel::<SinkCommit>();
+        (Some(c_tx), Some(c_rx))
+    };
     let task = tokio::spawn(async move {
         let join = tokio::task::spawn_blocking(move || -> ClientResult<SinkReport> {
             let started = Instant::now();
-            let is_stdout = target == "-";
             let kind = if is_stdout {
                 "fmp4-stdout"
             } else {
@@ -289,38 +313,52 @@ pub fn spawn_fmp4_sink(target: String, cancel: CancellationToken) -> MediaSinkHa
                 Fmp4SinkWriter::File(TempOutputFile::new(PathBuf::from(&target)))
             };
 
-            let (frames_consumed, stats) = {
-                let mut muxer = Fmp4Muxer::new(&mut writer, Fmp4MuxConfig::default());
-                let mut frames_consumed = 0u64;
+            let mut muxer = Fmp4Muxer::new(&mut writer, Fmp4MuxConfig::default());
+            let mut frames_consumed = 0u64;
 
-                while let Some(frame) = rx.blocking_recv() {
-                    if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
-                        frames_consumed += 1;
-                    }
-                    muxer.write_frame(&frame)?;
+            while let Some(frame) = rx.blocking_recv() {
+                if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
+                    frames_consumed += 1;
                 }
+                muxer.write_frame(&frame)?;
+            }
 
-                if frames_consumed == 0 {
-                    if cancel.is_cancelled() {
-                        return Ok(SinkReport {
-                            kind: kind.into(),
-                            target: Some(target),
-                            frames_consumed: 0,
-                            bytes_sent: 0,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            stats: None,
-                            detail: Some(serde_json::json!({
-                                "fragments_written": 0u64
-                            })),
-                        });
-                    }
-                    return Err(Mp4AdapterError::NoSupportedTracks.into());
+            if frames_consumed == 0 {
+                if cancel.is_cancelled() {
+                    return Ok(SinkReport {
+                        kind: kind.into(),
+                        target: Some(target),
+                        frames_consumed: 0,
+                        bytes_sent: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        stats: None,
+                        detail: Some(serde_json::json!({
+                            "fragments_written": 0u64
+                        })),
+                    });
                 }
+                return Err(Mp4AdapterError::NoSupportedTracks.into());
+            }
 
-                let stats = muxer.finish()?;
-                (frames_consumed, stats)
-            };
+            if let Some(c_rx) = commit_rx
+                && !matches!(c_rx.blocking_recv(), Ok(SinkCommit::Publish))
+            {
+                drop(muxer);
+                drop(writer);
+                return Ok(SinkReport {
+                    kind: kind.into(),
+                    target: Some(target),
+                    frames_consumed,
+                    bytes_sent: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stats: None,
+                    detail: Some(serde_json::json!({
+                        "fragments_written": 0u64
+                    })),
+                });
+            }
 
+            let stats = muxer.finish()?;
             writer.commit()?;
 
             Ok(SinkReport {
@@ -344,7 +382,11 @@ pub fn spawn_fmp4_sink(target: String, cancel: CancellationToken) -> MediaSinkHa
         }
     });
 
-    MediaSinkHandle { tx, task }
+    MediaSinkHandle {
+        tx,
+        commit_tx,
+        task,
+    }
 }
 
 #[cfg(test)]

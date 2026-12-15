@@ -59,6 +59,7 @@ fn play_protocol_for_auth(protocol: AuthProtocol) -> Option<PlayProtocol> {
 pub(super) struct ManagedPackager {
     pub(super) key: PackagerKey,
     pub(super) publication_key: PublicationKey,
+    pub(super) spawn_seq: u64,
     pub(super) handle: Arc<CmafPackagerHandle>,
     pub(super) stop: CancellationToken,
 }
@@ -66,22 +67,74 @@ pub(super) struct ManagedPackager {
 #[derive(Debug, Default)]
 pub(super) struct PackagerRegistry {
     next_generation: u64,
+    next_spawn_seq: u64,
     slot_generations: HashMap<PackagerKey, u64>,
     inactive_generation_order: VecDeque<PackagerKey>,
+    stream_generations: HashMap<StreamIdentifier, u64>,
+    inactive_stream_order: VecDeque<StreamIdentifier>,
     pub(super) active_by_key: HashMap<PackagerKey, ManagedPackager>,
     pub(super) instances_by_id: HashMap<String, ManagedPackager>,
 }
 
 impl PackagerRegistry {
     #[inline]
+    pub(super) fn alloc_spawn_seq(&mut self) -> u64 {
+        self.next_spawn_seq = self.next_spawn_seq.wrapping_add(1).max(1);
+        self.next_spawn_seq
+    }
+
+    #[inline]
     pub(super) fn slot_generation(&self, key: &PackagerKey) -> Option<u64> {
         self.slot_generations.get(key).copied()
+    }
+
+    #[inline]
+    pub(super) fn stream_generation(&self, stream: &StreamIdentifier) -> Option<u64> {
+        self.stream_generations.get(stream).copied()
     }
 
     pub(super) fn bump_slot_generation(&mut self, key: &PackagerKey) {
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.slot_generations
             .insert(key.clone(), self.next_generation);
+    }
+
+    pub(super) fn bump_stream_generation(&mut self, stream: &StreamIdentifier) {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.stream_generations
+            .insert(stream.clone(), self.next_generation);
+        self.inactive_stream_order.push_back(stream.clone());
+        while self.inactive_stream_order.len() > MAX_RETAINED_SLOT_GENERATIONS {
+            if let Some(old_stream) = self.inactive_stream_order.pop_front()
+                && !self.active_by_key.keys().any(|(s, _, _)| s == &old_stream)
+            {
+                self.stream_generations.remove(&old_stream);
+            }
+        }
+    }
+
+    /// Demote any active slots of `stream` belonging to an older `PublicationKey` out of
+    /// `active_by_key` while keeping their windows in `instances_by_id` for `eos_grace`
+    /// instance-bound playback.
+    pub(super) fn demote_other_publications(
+        &mut self,
+        stream: &StreamIdentifier,
+        active_pub_key: &PublicationKey,
+    ) {
+        let stale_keys: Vec<PackagerKey> = self
+            .active_by_key
+            .iter()
+            .filter(|((s, _, _), m)| s == stream && &m.publication_key != active_pub_key)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !stale_keys.is_empty() {
+            for k in stale_keys {
+                self.active_by_key.remove(&k);
+                self.bump_slot_generation(&k);
+                self.record_inactive_key(k, MAX_RETAINED_SLOT_GENERATIONS);
+            }
+            self.bump_stream_generation(stream);
+        }
     }
 
     fn record_inactive_key(&mut self, key: PackagerKey, max_retained: usize) {
@@ -259,29 +312,57 @@ impl CmafPackagerManager {
             .count()
     }
 
-    /// Return all active or EOS-grace layer keys (`None` for single-layer, `Some(rid)` for fixed
-    /// simulcast layers) currently retained as the latest slot for `(stream, tracks)`.
-    pub fn active_layers_for_stream(
+    /// Select the single most recent retained [`PublicationKey`] for `(stream, tracks)` (filtered
+    /// by `preferred_layer` when specified) and return all retained layer keys belonging strictly
+    /// to that same [`PublicationKey`].
+    pub fn latest_retained_publication(
         &self,
         stream: &StreamIdentifier,
         tracks: TrackSelection,
-    ) -> Vec<Option<String>> {
+        preferred_layer: Option<&str>,
+    ) -> Option<(PublicationKey, Vec<Option<String>>)> {
         let tk = track_key(tracks);
         let guard = self
             .inner
             .registry
             .read()
             .unwrap_or_else(|e| e.into_inner());
+        let latest_pub = guard
+            .active_by_key
+            .iter()
+            .filter(|((s, layer, t), managed)| {
+                s == stream
+                    && *t == tk
+                    && !managed.handle.is_closed_or_failed()
+                    && preferred_layer.is_none_or(|wanted| layer.as_deref() == Some(wanted))
+            })
+            .max_by_key(|(_, managed)| managed.spawn_seq)
+            .map(|(_, managed)| managed.publication_key.clone())?;
+
         let mut layers: Vec<Option<String>> = guard
             .active_by_key
             .iter()
             .filter(|((s, _, t), managed)| {
-                s == stream && *t == tk && !managed.handle.is_closed_or_failed()
+                s == stream
+                    && *t == tk
+                    && managed.publication_key == latest_pub
+                    && !managed.handle.is_closed_or_failed()
             })
             .map(|((_, layer, _), _)| layer.clone())
             .collect();
         layers.sort();
-        layers
+        Some((latest_pub, layers))
+    }
+
+    /// Return all active or EOS-grace layer keys (`None` for single-layer, `Some(rid)` for fixed
+    /// simulcast layers) belonging to the single latest [`PublicationKey`] of `(stream, tracks)`.
+    pub fn active_layers_for_stream(
+        &self,
+        stream: &StreamIdentifier,
+        tracks: TrackSelection,
+    ) -> Vec<Option<String>> {
+        self.latest_retained_publication(stream, tracks, None)
+            .map_or_else(Vec::new, |(_, layers)| layers)
     }
 
     pub fn shutdown(&self) {
@@ -366,6 +447,20 @@ impl CmafPackagerManager {
         center: &StreamCenterHandle,
         obs_hub: &ObservabilityHub,
     ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
+        self.get_or_start_for_publication(request, None, center, obs_hub)
+            .await
+    }
+
+    /// Same as [`Self::get_or_start`], except when `expected_publication` is `Some(pub_key)`,
+    /// strictly binds to or spawns against that exact [`PublicationKey`] so multi-layer master
+    /// playlists and MPDs never mix layers across publication generations.
+    pub async fn get_or_start_for_publication(
+        &self,
+        request: &AuthorizedRequest<PlayIntent>,
+        expected_publication: Option<&PublicationKey>,
+        center: &StreamCenterHandle,
+        obs_hub: &ObservabilityHub,
+    ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
         let Some(protocol) = play_protocol_for_auth(request.meta().protocol) else {
             return Err(CmafPackagerError::Forbidden);
         };
@@ -389,14 +484,42 @@ impl CmafPackagerManager {
             track_key(options.tracks()),
         );
 
+        let find_retained_for_pub = |guard: &PackagerRegistry, target_pub: &PublicationKey| {
+            if let Some(existing) = guard.active_by_key.get(&key)
+                && &existing.publication_key == target_pub
+                && !existing.handle.is_closed_or_failed()
+            {
+                existing.handle.touch();
+                return Some(existing.handle.clone());
+            }
+            guard
+                .instances_by_id
+                .values()
+                .filter(|m| {
+                    m.key == key
+                        && &m.publication_key == target_pub
+                        && !m.handle.is_closed_or_failed()
+                })
+                .max_by_key(|m| m.spawn_seq)
+                .map(|m| {
+                    m.handle.touch();
+                    m.handle.clone()
+                })
+        };
+
         for _ in 0..MAX_DESCRIBE_RETRIES {
-            let observed_gen = {
+            let (observed_gen, observed_stream_gen) = {
                 let guard = self
                     .inner
                     .registry
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
-                guard.slot_generation(&key)
+                if let Some(target_pub) = expected_publication
+                    && let Some(existing) = find_retained_for_pub(&guard, target_pub)
+                {
+                    return Ok(existing);
+                }
+                (guard.slot_generation(&key), guard.stream_generation(stream))
             };
 
             let desc = match center
@@ -412,6 +535,12 @@ impl CmafPackagerManager {
                         .registry
                         .read()
                         .unwrap_or_else(|e| e.into_inner());
+                    if let Some(target_pub) = expected_publication {
+                        if let Some(existing) = find_retained_for_pub(&guard, target_pub) {
+                            return Ok(existing);
+                        }
+                        return Err(err.into());
+                    }
                     if let Some(existing) = guard.active_by_key.get(&key)
                         && !existing.handle.is_closed_or_failed()
                     {
@@ -426,6 +555,19 @@ impl CmafPackagerManager {
                 return Err(CmafPackagerError::Forbidden);
             }
             let pub_key = desc.key();
+            if let Some(target_pub) = expected_publication
+                && &pub_key != target_pub
+            {
+                let guard = self
+                    .inner
+                    .registry
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = find_retained_for_pub(&guard, target_pub) {
+                    return Ok(existing);
+                }
+                return Err(CmafPackagerError::NotFound);
+            }
 
             #[cfg(test)]
             if let Some(hook) = self.take_after_describe_hook() {
@@ -464,12 +606,23 @@ impl CmafPackagerManager {
                     return Ok(existing.handle.clone());
                 }
 
-                // If another caller modified this slot while our `describe_layer` was in flight,
-                // never overwrite or cancel the newer publication; re-run `describe_layer` instead.
-                if guard.slot_generation(&key) != observed_gen {
+                // If another caller modified this slot or superseded this stream's publication
+                // while our `describe_layer` was in flight, never overwrite or mix generations;
+                // re-run `describe_layer` instead.
+                if guard.slot_generation(&key) != observed_gen
+                    || guard.stream_generation(stream) != observed_stream_gen
+                {
                     None
                 } else {
                     guard.prune_closed();
+                    let is_new_stream_pub = !guard
+                        .active_by_key
+                        .iter()
+                        .any(|((s, _, _), m)| s == stream && m.publication_key == pub_key);
+                    guard.demote_other_publications(stream, &pub_key);
+                    if is_new_stream_pub {
+                        guard.bump_stream_generation(stream);
+                    }
 
                     let max_packagers = self.inner.config.max_packagers();
                     let mut evicted = Vec::new();
@@ -502,6 +655,7 @@ impl CmafPackagerManager {
                     let stop = self.inner.shutdown.child_token();
                     let handle = Arc::new(CmafPackagerHandle::new(self.inner.config.clone()));
                     let instance_id = handle.instance_id().to_owned();
+                    let spawn_seq = guard.alloc_spawn_seq();
 
                     let proto_label = if protocol == PlayProtocol::DASH {
                         "dash"
@@ -518,6 +672,7 @@ impl CmafPackagerManager {
                     let managed = ManagedPackager {
                         key: key.clone(),
                         publication_key: pub_key.clone(),
+                        spawn_seq,
                         handle: handle.clone(),
                         stop: stop.clone(),
                     };

@@ -76,6 +76,7 @@ struct DashTrackState {
     committed_init_url: Option<Url>,
     consumed_segments: HashSet<u64>,
     last_consumed_number: Option<u64>,
+    next_expected_number: Option<u64>,
     missing_attempts: HashMap<u64, u8>,
     initial_sync_done: bool,
     awaiting_video_keyframe: bool,
@@ -88,6 +89,7 @@ impl DashTrackState {
             committed_init_url: None,
             consumed_segments: HashSet::new(),
             last_consumed_number: None,
+            next_expected_number: None,
             missing_attempts: HashMap::new(),
             initial_sync_done: false,
             awaiting_video_keyframe: false,
@@ -98,6 +100,7 @@ impl DashTrackState {
         self.committed_init_url = None;
         self.consumed_segments.clear();
         self.last_consumed_number = None;
+        self.next_expected_number = None;
         self.missing_attempts.clear();
         self.initial_sync_done = false;
         self.awaiting_video_keyframe = false;
@@ -107,6 +110,8 @@ impl DashTrackState {
         self.consumed_segments.insert(number);
         self.last_consumed_number =
             Some(self.last_consumed_number.map_or(number, |p| p.max(number)));
+        let next = number.saturating_add(1);
+        self.next_expected_number = Some(self.next_expected_number.map_or(next, |p| p.max(next)));
     }
 }
 
@@ -124,6 +129,7 @@ pub struct DashPullEngine {
     last_mpd: Option<(Url, Mpd, i64)>,
     active_period_idx: usize,
     active_period_id: Option<String>,
+    mpd_remaining_budget: usize,
 
     queue: VecDeque<DashAction>,
     static_seen: bool,
@@ -154,6 +160,7 @@ impl DashPullEngine {
             last_mpd: None,
             active_period_idx: 0,
             active_period_id: None,
+            mpd_remaining_budget: MAX_MANIFEST_EXPANDED_SEGMENTS,
             queue: VecDeque::new(),
             static_seen: false,
             layer_generation: 0,
@@ -263,31 +270,72 @@ impl DashPullEngine {
         }
     }
 
+    /// Returns `(init_boxes_received, fragments_received, media_samples_received)` for `role`.
+    #[inline]
+    pub fn track_content_counters(&self, role: DashTrackRole) -> (u64, u64, u64) {
+        let track = match role {
+            DashTrackRole::Primary => Some(&self.primary),
+            DashTrackRole::Audio => self.audio.as_ref(),
+        };
+        match track {
+            Some(t) => (
+                t.demux.init_boxes_received(),
+                t.demux.fragments_received(),
+                t.demux.media_samples_received(),
+            ),
+            None => (0, 0, 0),
+        }
+    }
+
     /// Update the preferred Representation ID / layer (`ClientControl::SelectLayer`).
-    /// Returns `true` if the preference changed and a manifest refresh / re-selection was queued.
-    pub fn set_preferred_layer(&mut self, layer: Option<String>) -> bool {
+    /// Validates candidate static MPD plans against the whole-manifest cumulative segment budget
+    /// before replacing the active layer or action queue.
+    pub fn set_preferred_layer(&mut self, layer: Option<String>) -> DashClientResult<bool> {
         let normalized = layer.filter(|s| !s.is_empty());
         if self.preferred_layer == normalized {
-            return false;
+            return Ok(false);
         }
-        self.preferred_layer = normalized;
-        self.primary.committed_init_url = None;
-        self.primary.missing_attempts.clear();
-        self.primary.awaiting_video_keyframe = false;
-        self.queue.clear();
         if self.static_seen
             && let Some((url, mpd, now_ms)) = self.last_mpd.clone()
-            && self.schedule_mpd(&url, &mpd, now_ms).is_ok()
         {
+            self.validate_mpd_for_layer(&mpd, now_ms, normalized.as_deref())?;
+
+            let prev_layer = std::mem::replace(&mut self.preferred_layer, normalized);
+            let prev_init = self.primary.committed_init_url.take();
+            let prev_missing = std::mem::take(&mut self.primary.missing_attempts);
+            let prev_awaiting = self.primary.awaiting_video_keyframe;
+            self.primary.awaiting_video_keyframe = false;
+            let prev_queue = std::mem::take(&mut self.queue);
+            let prev_period_idx = self.active_period_idx;
+            let prev_period_id = self.active_period_id.clone();
+            let prev_budget = self.mpd_remaining_budget;
+
+            if let Err(err) = self.schedule_mpd(&url, &mpd, now_ms) {
+                self.preferred_layer = prev_layer;
+                self.primary.committed_init_url = prev_init;
+                self.primary.missing_attempts = prev_missing;
+                self.primary.awaiting_video_keyframe = prev_awaiting;
+                self.queue = prev_queue;
+                self.active_period_idx = prev_period_idx;
+                self.active_period_id = prev_period_id;
+                self.mpd_remaining_budget = prev_budget;
+                return Err(err);
+            }
             self.layer_generation = self.layer_generation.wrapping_add(1);
-            return true;
+            return Ok(true);
         }
         if let Some(ref url) = self.manifest_url {
+            self.preferred_layer = normalized;
+            self.primary.committed_init_url = None;
+            self.primary.missing_attempts.clear();
+            self.primary.awaiting_video_keyframe = false;
+            self.queue.clear();
             self.queue.push_back(DashAction::FetchManifest(url.clone()));
             self.layer_generation = self.layer_generation.wrapping_add(1);
-            return true;
+            return Ok(true);
         }
-        false
+        self.preferred_layer = normalized;
+        Ok(false)
     }
 
     /// Parse a fetched `.mpd` XML document using the current system wall-clock time.
@@ -302,6 +350,24 @@ impl DashPullEngine {
         self.ingest_manifest_at(fetched_url, body, now_ms)
     }
 
+    /// Parse and validate a fetched `.mpd` XML document at an explicit `now_unix_ms` timestamp,
+    /// populating the engine's action queue without popping the first action.
+    pub fn schedule_manifest_at(
+        &mut self,
+        fetched_url: &Url,
+        body: &str,
+        now_unix_ms: i64,
+    ) -> DashClientResult<()> {
+        self.manifests_fetched += 1;
+        let mpd = parse_mpd(body)?;
+        self.validate_mpd_for_layer(&mpd, now_unix_ms, self.preferred_layer.as_deref())?;
+        if self.manifest_url.is_none() {
+            self.manifest_url = Some(fetched_url.clone());
+        }
+        self.last_mpd = Some((fetched_url.clone(), mpd.clone(), now_unix_ms));
+        self.schedule_mpd(fetched_url, &mpd, now_unix_ms)
+    }
+
     /// Parse a fetched `.mpd` XML document at an explicit wall-clock `now_unix_ms` timestamp
     /// (pure Sans-I/O entrypoint for deterministic live segment availability calculation).
     pub fn ingest_manifest_at(
@@ -310,44 +376,42 @@ impl DashPullEngine {
         body: &str,
         now_unix_ms: i64,
     ) -> DashClientResult<DashAction> {
-        self.manifests_fetched += 1;
-        let mpd = parse_mpd(body)?;
-        self.validate_mpd_budget(&mpd, now_unix_ms)?;
-        if self.manifest_url.is_none() {
-            self.manifest_url = Some(fetched_url.clone());
-        }
-        self.last_mpd = Some((fetched_url.clone(), mpd.clone(), now_unix_ms));
-        self.schedule_mpd(fetched_url, &mpd, now_unix_ms)?;
-        Ok(self.next_action())
+        self.schedule_manifest_at(fetched_url, body, now_unix_ms)?;
+        self.try_next_action()
     }
 
-    pub fn next_action(&mut self) -> DashAction {
+    /// Pop the next scheduled [`DashAction`], advancing across multi-Period MPDs using the shared
+    /// whole-manifest cumulative segment budget without swallowing scheduling errors.
+    pub fn try_next_action(&mut self) -> DashClientResult<DashAction> {
         if let Some(next) = self.queue.pop_front() {
-            return next;
+            return Ok(next);
         }
         if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
             while self.active_period_idx + 1 < mpd.periods.len() {
                 self.advance_to_period(&mpd, self.active_period_idx + 1);
-                let mut budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
-                if self
-                    .schedule_current_period(&url, &mpd, now_ms, &mut budget)
-                    .is_ok()
-                    && let Some(next) = self.queue.pop_front()
-                {
-                    return next;
+                let mut budget = self.mpd_remaining_budget;
+                let res = self.schedule_current_period(&url, &mpd, now_ms, &mut budget);
+                self.mpd_remaining_budget = budget;
+                res?;
+                if let Some(next) = self.queue.pop_front() {
+                    return Ok(next);
                 }
             }
         }
         if self.static_seen {
-            return DashAction::Finished;
+            return Ok(DashAction::Finished);
         }
-        match &self.manifest_url {
+        Ok(match &self.manifest_url {
             Some(url) => DashAction::WaitThenReload {
                 delay: self.reload_delay,
                 url: url.clone(),
             },
             None => DashAction::Finished,
-        }
+        })
+    }
+
+    pub fn next_action(&mut self) -> DashAction {
+        self.try_next_action().unwrap_or(DashAction::Finished)
     }
 
     pub fn note_init_fetched(&mut self, role: DashTrackRole, url: &Url, bytes_len: usize) {
@@ -414,7 +478,7 @@ impl DashPullEngine {
         if self.static_seen {
             if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
                 self.schedule_mpd(&url, &mpd, now_ms)?;
-                return Ok(self.next_action());
+                return self.try_next_action();
             }
             self.queue.clear();
             return Ok(DashAction::Finished);
@@ -546,19 +610,27 @@ impl DashPullEngine {
 
     /// Validate all Periods, selected AdaptationSets, `<SegmentTimeline>` entries, and checked
     /// arithmetic against [`MAX_MANIFEST_EXPANDED_SEGMENTS`] upfront before mutating engine state.
-    fn validate_mpd_budget(&self, mpd: &Mpd, now_unix_ms: i64) -> DashClientResult<()> {
+    fn validate_mpd_for_layer(
+        &self,
+        mpd: &Mpd,
+        now_unix_ms: i64,
+        preferred_layer: Option<&str>,
+    ) -> DashClientResult<()> {
         if mpd.periods.is_empty() {
             return Err(DashClientError::EmptyManifest);
         }
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
         for (period_idx, period) in mpd.periods.iter().enumerate() {
-            let (primary_aset, primary_rep, audio_pair) = self.select_representations(period)?;
+            let (primary_aset, primary_rep, audio_pair) =
+                select_representations_for(period, preferred_layer)?;
             let primary_tpl = primary_rep
                 .segment_template
                 .as_ref()
                 .or(primary_aset.segment_template.as_ref())
                 .ok_or(DashClientError::MissingSegmentTemplate)?;
+            let _ =
+                primary_tpl.resolve_initialization(&primary_rep.id, Some(primary_rep.bandwidth))?;
             let primary_ll = self.mode == DashPullMode::AutoLowLatency
                 && is_live
                 && primary_tpl.availability_time_complete == Some(false);
@@ -578,6 +650,8 @@ impl DashPullEngine {
                     .as_ref()
                     .or(audio_aset.segment_template.as_ref())
                     .ok_or(DashClientError::MissingSegmentTemplate)?;
+                let _ =
+                    audio_tpl.resolve_initialization(&audio_rep.id, Some(audio_rep.bandwidth))?;
                 let audio_ll = self.mode == DashPullMode::AutoLowLatency
                     && is_live
                     && audio_tpl.availability_time_complete == Some(false);
@@ -607,7 +681,10 @@ impl DashPullEngine {
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
 
         loop {
-            self.schedule_current_period(fetched_url, mpd, now_unix_ms, &mut remaining_budget)?;
+            let res =
+                self.schedule_current_period(fetched_url, mpd, now_unix_ms, &mut remaining_budget);
+            self.mpd_remaining_budget = remaining_budget;
+            res?;
             if !self.queue.is_empty() || self.active_period_idx + 1 >= mpd.periods.len() {
                 break;
             }
@@ -625,20 +702,25 @@ impl DashPullEngine {
         remaining_budget: &mut usize,
     ) -> DashClientResult<()> {
         let is_live = mpd.mpd_type == MpdType::Dynamic;
+        let require_complete = self.require_complete;
         let period_idx = self.active_period_idx;
         let period = mpd
             .periods
             .get(period_idx)
             .ok_or(DashClientError::EmptyManifest)?;
 
-        let (primary_aset, primary_rep, audio_pair) = self.select_representations(period)?;
+        let (primary_aset, primary_rep, audio_pair) =
+            select_representations_for(period, self.preferred_layer.as_deref())?;
         if audio_pair.is_some() && self.audio.is_none() {
             self.audio = Some(DashTrackState::new(self.demux_config.clone()));
         }
 
-        let primary_plan = plan_track_actions(
+        let mut newly_skipped = 0u64;
+        let primary_res = plan_track_actions(
             DashTrackRole::Primary,
             self.mode,
+            require_complete,
+            &mut newly_skipped,
             &mut self.primary,
             fetched_url,
             mpd,
@@ -647,16 +729,21 @@ impl DashPullEngine {
             primary_rep,
             now_unix_ms,
             remaining_budget,
-        )?;
+        );
+        self.segments_skipped += newly_skipped;
+        let primary_plan = primary_res?;
 
         let audio_plan = if let Some((audio_aset, audio_rep)) = audio_pair {
             let audio_state = self
                 .audio
                 .as_mut()
                 .expect("audio state initialized when audio AdaptationSet is selected");
-            Some(plan_track_actions(
+            let mut audio_skipped = 0u64;
+            let audio_res = plan_track_actions(
                 DashTrackRole::Audio,
                 self.mode,
+                require_complete,
+                &mut audio_skipped,
                 audio_state,
                 fetched_url,
                 mpd,
@@ -665,7 +752,9 @@ impl DashPullEngine {
                 audio_rep,
                 now_unix_ms,
                 remaining_budget,
-            )?)
+            );
+            self.segments_skipped += audio_skipped;
+            Some(audio_res?)
         } else {
             None
         };
@@ -751,52 +840,50 @@ impl DashPullEngine {
 
         Ok(())
     }
+}
 
-    #[allow(clippy::type_complexity)]
-    fn select_representations<'a>(
-        &self,
-        period: &'a Period,
-    ) -> DashClientResult<(
-        &'a AdaptationSet,
-        &'a Representation,
-        Option<(&'a AdaptationSet, &'a Representation)>,
-    )> {
-        let primary_aset = period
-            .adaptation_sets
-            .iter()
-            .find(|a| !a.representations.is_empty() && (is_muxed_aset(a) || is_video_aset(a)))
-            .or_else(|| {
-                period
-                    .adaptation_sets
-                    .iter()
-                    .find(|a| !a.representations.is_empty() && is_audio_aset(a))
-            })
-            .or_else(|| {
-                period
-                    .adaptation_sets
-                    .iter()
-                    .find(|a| !a.representations.is_empty())
-            })
-            .ok_or(DashClientError::EmptyManifest)?;
-
-        let primary_rep = pick_representation(primary_aset, self.preferred_layer.as_deref());
-
-        let audio_pair = if !is_muxed_aset(primary_aset) && !is_pure_audio_aset(primary_aset) {
+#[allow(clippy::type_complexity)]
+fn select_representations_for<'a>(
+    period: &'a Period,
+    preferred_layer: Option<&str>,
+) -> DashClientResult<(
+    &'a AdaptationSet,
+    &'a Representation,
+    Option<(&'a AdaptationSet, &'a Representation)>,
+)> {
+    let primary_aset = period
+        .adaptation_sets
+        .iter()
+        .find(|a| !a.representations.is_empty() && (is_muxed_aset(a) || is_video_aset(a)))
+        .or_else(|| {
             period
                 .adaptation_sets
                 .iter()
-                .find(|a| {
-                    !std::ptr::eq(*a, primary_aset)
-                        && !a.representations.is_empty()
-                        && is_audio_aset(a)
-                })
-                .map(|aset| (aset, pick_representation(aset, None)))
-        } else {
-            None
-        };
+                .find(|a| !a.representations.is_empty() && is_audio_aset(a))
+        })
+        .or_else(|| {
+            period
+                .adaptation_sets
+                .iter()
+                .find(|a| !a.representations.is_empty())
+        })
+        .ok_or(DashClientError::EmptyManifest)?;
 
-        Ok((primary_aset, primary_rep, audio_pair))
-    }
+    let primary_rep = pick_representation(primary_aset, preferred_layer);
+
+    let audio_pair = if !is_muxed_aset(primary_aset) && !is_pure_audio_aset(primary_aset) {
+        period
+            .adaptation_sets
+            .iter()
+            .find(|a| {
+                !std::ptr::eq(*a, primary_aset) && !a.representations.is_empty() && is_audio_aset(a)
+            })
+            .map(|aset| (aset, pick_representation(aset, None)))
+    } else {
+        None
+    };
+
+    Ok((primary_aset, primary_rep, audio_pair))
 }
 
 struct TrackSchedulePlan {
@@ -810,6 +897,8 @@ struct TrackSchedulePlan {
 fn plan_track_actions(
     role: DashTrackRole,
     mode: DashPullMode,
+    require_complete: bool,
+    newly_skipped: &mut u64,
     track: &mut DashTrackState,
     fetched_url: &Url,
     mpd: &Mpd,
@@ -869,6 +958,48 @@ fn plan_track_actions(
         remaining_budget,
     )?;
 
+    let has_video = track
+        .demux
+        .file_info()
+        .is_some_and(|i| i.video_codec.is_some());
+
+    if track.initial_sync_done {
+        let mut evicted_failed: Vec<u64> = track
+            .missing_attempts
+            .keys()
+            .copied()
+            .filter(|&num| !available.iter().any(|&(n, _)| n == num))
+            .collect();
+        evicted_failed.sort_unstable();
+        for num in evicted_failed {
+            if require_complete {
+                return Err(DashClientError::MissingSegment { number: num });
+            }
+            track.missing_attempts.remove(&num);
+            track.mark_segment_consumed(num);
+            *newly_skipped += 1;
+            track.awaiting_video_keyframe = has_video;
+        }
+
+        if let Some(&(min_msn, _)) = available.first()
+            && let Some(exp) = track.next_expected_number
+            && exp < min_msn
+        {
+            for m in exp..min_msn {
+                if !track.consumed_segments.contains(&m)
+                    && track.last_consumed_number.is_none_or(|last| m > last)
+                {
+                    if require_complete {
+                        return Err(DashClientError::MissingSegment { number: m });
+                    }
+                    track.mark_segment_consumed(m);
+                    *newly_skipped += 1;
+                    track.awaiting_video_keyframe = has_video;
+                }
+            }
+        }
+    }
+
     if let Some(&(min_msn, _)) = available.first() {
         track.consumed_segments.retain(|&num| num >= min_msn);
         track.missing_attempts.retain(|&num, _| num >= min_msn);
@@ -899,6 +1030,7 @@ fn plan_track_actions(
             && let Some(media_rel) =
                 tpl.resolve_media(&rep.id, Some(rep.bandwidth), *number, *seg_time)?
         {
+            track.next_expected_number.get_or_insert(*number);
             let seg_url = join_preserving_query(&base, &media_rel)?;
             let chunked = ll_cte && abs_idx == last_idx;
             segments.push(DashAction::FetchSegment {
@@ -910,7 +1042,9 @@ fn plan_track_actions(
         }
     }
 
-    track.initial_sync_done = true;
+    if !available.is_empty() || !is_live {
+        track.initial_sync_done = true;
+    }
     Ok(TrackSchedulePlan {
         init_url,
         segments,
@@ -2183,6 +2317,96 @@ mod tests {
         assert!(matches!(
             eng_uptime.next_action(),
             DashAction::WaitThenReload { .. }
+        ));
+    }
+
+    #[test]
+    fn static_mpd_layer_switch_enforces_same_cross_period_cumulative_budget() {
+        let url = Url::parse("http://127.0.0.1:8000/dash/multi_period.mpd").unwrap();
+        // Two 2500s Periods:
+        // - `low`: 1250 x 2s segments per Period = 2500 total (<= 4096)
+        // - `high`: 2500 x 1s segments per Period = 5000 total (> 4096)
+        let mpd_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT5000S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT2S">
+  <Period id="p0" duration="PT2500S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <Representation id="low" bandwidth="500000" width="640" height="360">
+        <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="p0_low_init.mp4" media="p0_low_$Number$.m4s"/>
+      </Representation>
+      <Representation id="high" bandwidth="2000000" width="1280" height="720">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="p0_high_init.mp4" media="p0_high_$Number$.m4s"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+  <Period id="p1" duration="PT2500S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <Representation id="low" bandwidth="500000" width="640" height="360">
+        <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="p1_low_init.mp4" media="p1_low_$Number$.m4s"/>
+      </Representation>
+      <Representation id="high" bandwidth="2000000" width="1280" height="720">
+        <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="p1_high_init.mp4" media="p1_high_$Number$.m4s"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        // 1. Direct initial selection of `high` rejects with `ManifestBudgetExceeded { limit: 4096 }`.
+        let mut direct_high = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("high".into()),
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let direct_err = direct_high
+            .ingest_manifest_at(&url, mpd_xml, 0)
+            .unwrap_err();
+        assert!(
+            matches!(
+                direct_err,
+                DashClientError::ManifestBudgetExceeded {
+                    limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+                }
+            ),
+            "expected ManifestBudgetExceeded on direct high selection, got {direct_err:?}"
+        );
+
+        // 2. Selecting `low` initially succeeds (2500 <= 4096), and switching to `high` via
+        //    `set_preferred_layer` MUST fail with the identical `ManifestBudgetExceeded` error
+        //    without replacing the current layer or action queue!
+        let mut switch_eng = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let first_low = switch_eng.ingest_manifest_at(&url, mpd_xml, 0).unwrap();
+        assert_eq!(
+            first_low,
+            DashAction::FetchInit {
+                role: DashTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/dash/p0_low_init.mp4").unwrap(),
+            }
+        );
+
+        let switch_err = switch_eng
+            .set_preferred_layer(Some("high".into()))
+            .unwrap_err();
+        assert!(
+            matches!(
+                switch_err,
+                DashClientError::ManifestBudgetExceeded {
+                    limit: MAX_MANIFEST_EXPANDED_SEGMENTS
+                }
+            ),
+            "expected ManifestBudgetExceeded on switch to high, got {switch_err:?}"
+        );
+        // Active layer and queued `low` actions remain intact after rejected candidate plan.
+        assert_eq!(switch_eng.preferred_layer.as_deref(), Some("low"));
+        assert!(matches!(
+            switch_eng.next_action(),
+            DashAction::FetchSegment {
+                number: 1,
+                ref url,
+                ..
+            } if url.as_str().ends_with("p0_low_1.m4s")
         ));
     }
 }

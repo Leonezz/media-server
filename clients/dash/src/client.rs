@@ -173,7 +173,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         let idle_timeout = self.config.read_idle_timeout;
 
         // Bound initial manifest fetch & probe under `session.setup` with per-chunk `read_idle_timeout`.
-        let initial_action = {
+        {
             let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 1);
             headers.push(("Accept".to_owned(), "application/dash+xml, */*".to_owned()));
             headers.extend(self.config.extra_headers.iter().cloned());
@@ -201,192 +201,207 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                 .await?;
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| DashClientError::InvalidManifest("MPD response is not valid UTF-8"))?;
-            engine.ingest_manifest_at(&final_url, text, now_unix_ms())?
-        };
+            engine.schedule_manifest_at(&final_url, text, now_unix_ms())?;
+        }
 
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut ctrl_state = SegmentedControlState::default();
-        let mut action = initial_action;
+        let mut override_action: Option<DashAction> = None;
 
-        'outer: loop {
-            if session.cancellation.is_cancelled()
-                || !drain_ready_controls(&mut control_rx, &mut ctrl_state)
-            {
-                break;
-            }
-            if let Some(next_layer) = ctrl_state.take_pending_layer()
-                && engine.set_preferred_layer(next_layer)
-            {
-                action = engine.next_action();
-            }
-            let dispatched_gen = engine.layer_generation();
-
-            match action {
-                DashAction::Finished => {
-                    engine.finish_eof()?;
-                    let _ = drain_delivery_interruptible(
-                        &mut delivery,
-                        session,
-                        &mut control_rx,
-                        &mut ctrl_state,
-                    )
-                    .await?;
-                    break 'outer;
+        let loop_res: DashClientResult<()> = async {
+            'outer: loop {
+                if session.cancellation.is_cancelled()
+                    || !drain_ready_controls(&mut control_rx, &mut ctrl_state)
+                {
+                    break;
                 }
-                DashAction::WaitThenReload { delay, url: target } => {
-                    match wait_reload_interruptible(
-                        delay,
-                        &mut delivery,
-                        session,
-                        &mut control_rx,
-                        &mut ctrl_state,
-                    )
-                    .await?
-                    {
-                        ReloadWaitOutcome::Elapsed | ReloadWaitOutcome::LayerSwitchPending => {
-                            action = DashAction::FetchManifest(target);
-                        }
-                        ReloadWaitOutcome::Stopped => break 'outer,
-                    }
+                if let Some(next_layer) = ctrl_state.take_pending_layer()
+                    && engine.set_preferred_layer(next_layer)?
+                {
+                    override_action = None;
                 }
-                DashAction::FetchManifest(target) => {
-                    let outcome = fetch_manifest_bytes(
-                        &http_client,
-                        ManifestFetchRequest {
-                            url: &target,
-                            extra_headers: &self.config.extra_headers,
-                            accept: "application/dash+xml, */*",
-                            max_bytes: self.config.max_manifest_bytes,
-                            head_timeout: idle_timeout,
-                            chunk_idle_timeout: idle_timeout,
-                            is_blocking_reload: false,
-                        },
-                        &mut shared_tap,
-                        &mut delivery,
-                        session,
-                        &mut control_rx,
-                        &mut ctrl_state,
-                    )
-                    .await
-                    .map_err(map_segmented_err)?;
+                let dispatched_gen = engine.layer_generation();
+                let action = match override_action.take() {
+                    Some(act) => act,
+                    None => engine.try_next_action()?,
+                };
 
-                    if engine.layer_generation() != dispatched_gen {
-                        action = engine.next_action();
-                        continue 'outer;
+                match action {
+                    DashAction::Finished => {
+                        engine.finish_eof()?;
+                        let _ = drain_delivery_interruptible(
+                            &mut delivery,
+                            session,
+                            &mut control_rx,
+                            &mut ctrl_state,
+                        )
+                        .await?;
+                        break 'outer;
                     }
-
-                    match outcome {
-                        ManifestFetchOutcome::Ok { final_url, body } => {
-                            let text = std::str::from_utf8(&body).map_err(|_| {
-                                DashClientError::InvalidManifest("MPD response is not valid UTF-8")
-                            })?;
-                            action = engine.ingest_manifest_at(&final_url, text, now_unix_ms())?;
+                    DashAction::WaitThenReload { delay, url: target } => {
+                        match wait_reload_interruptible(
+                            delay,
+                            &mut delivery,
+                            session,
+                            &mut control_rx,
+                            &mut ctrl_state,
+                        )
+                        .await?
+                        {
+                            ReloadWaitOutcome::Elapsed | ReloadWaitOutcome::LayerSwitchPending => {
+                                override_action = Some(DashAction::FetchManifest(target));
+                            }
+                            ReloadWaitOutcome::Stopped => break 'outer,
                         }
-                        ManifestFetchOutcome::NotFound => {
-                            return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
-                        }
-                        ManifestFetchOutcome::BlockingReloadRejected
-                        | ManifestFetchOutcome::LayerSwitchInterrupted => {
-                            action = DashAction::FetchManifest(target);
-                        }
-                        ManifestFetchOutcome::Stopped => break 'outer,
                     }
-                }
-                DashAction::FetchInit { role, url: target } => {
-                    let outcome = stream_dash_segment(
-                        &http_client,
-                        role,
-                        &target,
-                        false,
-                        &self.config.extra_headers,
-                        self.config.max_segment_bytes,
-                        idle_timeout,
-                        &mut engine,
-                        &mut batch,
-                        &mut shared_tap,
-                        &mut delivery,
-                        session,
-                        &mut control_rx,
-                        &mut ctrl_state,
-                    )
-                    .await?;
+                    DashAction::FetchManifest(target) => {
+                        let outcome = fetch_manifest_bytes(
+                            &http_client,
+                            ManifestFetchRequest {
+                                url: &target,
+                                extra_headers: &self.config.extra_headers,
+                                accept: "application/dash+xml, */*",
+                                max_bytes: self.config.max_manifest_bytes,
+                                head_timeout: idle_timeout,
+                                chunk_idle_timeout: idle_timeout,
+                                is_blocking_reload: false,
+                            },
+                            &mut shared_tap,
+                            &mut delivery,
+                            session,
+                            &mut control_rx,
+                            &mut ctrl_state,
+                        )
+                        .await
+                        .map_err(map_segmented_err)?;
 
-                    if engine.layer_generation() != dispatched_gen {
-                        action = engine.next_action();
-                        continue 'outer;
-                    }
-
-                    match outcome {
-                        SegmentStreamOutcome::Completed { bytes_fetched } => {
-                            engine.note_init_fetched(role, &target, bytes_fetched);
-                            action = engine.next_action();
+                        if engine.layer_generation() != dispatched_gen {
+                            continue 'outer;
                         }
-                        SegmentStreamOutcome::NotFound => {
-                            let _ = drain_delivery_interruptible(
-                                &mut delivery,
-                                session,
-                                &mut control_rx,
-                                &mut ctrl_state,
-                            )
-                            .await;
-                            return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
-                        }
-                        SegmentStreamOutcome::Stopped => break 'outer,
-                    }
-                }
-                DashAction::FetchSegment {
-                    role,
-                    url: target,
-                    number,
-                    chunked,
-                } => {
-                    let outcome = stream_dash_segment(
-                        &http_client,
-                        role,
-                        &target,
-                        chunked,
-                        &self.config.extra_headers,
-                        self.config.max_segment_bytes,
-                        idle_timeout,
-                        &mut engine,
-                        &mut batch,
-                        &mut shared_tap,
-                        &mut delivery,
-                        session,
-                        &mut control_rx,
-                        &mut ctrl_state,
-                    )
-                    .await?;
 
-                    if engine.layer_generation() != dispatched_gen {
-                        action = engine.next_action();
-                        continue 'outer;
-                    }
-
-                    match outcome {
-                        SegmentStreamOutcome::Completed { .. } => {
-                            engine.note_segment_fetched(role, number);
-                            action = engine.next_action();
-                        }
-                        SegmentStreamOutcome::NotFound => {
-                            match engine.handle_missing_segment(role, number) {
-                                Ok(next) => action = next,
-                                Err(err) => {
-                                    let _ = drain_delivery_interruptible(
-                                        &mut delivery,
-                                        session,
-                                        &mut control_rx,
-                                        &mut ctrl_state,
+                        match outcome {
+                            ManifestFetchOutcome::Ok { final_url, body } => {
+                                let text = std::str::from_utf8(&body).map_err(|_| {
+                                    DashClientError::InvalidManifest(
+                                        "MPD response is not valid UTF-8",
                                     )
-                                    .await;
-                                    return Err(err);
+                                })?;
+                                engine.schedule_manifest_at(&final_url, text, now_unix_ms())?;
+                            }
+                            ManifestFetchOutcome::NotFound => {
+                                return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
+                            }
+                            ManifestFetchOutcome::BlockingReloadRejected
+                            | ManifestFetchOutcome::LayerSwitchInterrupted => {
+                                override_action = Some(DashAction::FetchManifest(target));
+                            }
+                            ManifestFetchOutcome::Stopped => break 'outer,
+                        }
+                    }
+                    DashAction::FetchInit { role, url: target } => {
+                        let before = engine.track_content_counters(role);
+                        let outcome = stream_dash_segment(
+                            &http_client,
+                            role,
+                            &target,
+                            false,
+                            &self.config.extra_headers,
+                            self.config.max_segment_bytes,
+                            idle_timeout,
+                            &mut engine,
+                            &mut batch,
+                            &mut shared_tap,
+                            &mut delivery,
+                            session,
+                            &mut control_rx,
+                            &mut ctrl_state,
+                        )
+                        .await?;
+
+                        if engine.layer_generation() != dispatched_gen {
+                            continue 'outer;
+                        }
+
+                        match outcome {
+                            SegmentStreamOutcome::Completed { bytes_fetched } => {
+                                let after = engine.track_content_counters(role);
+                                if after.0 <= before.0 {
+                                    return Err(DashClientError::Mp4Adapter(
+                                        mp4_adapter::errors::Mp4AdapterError::InvalidFragment(
+                                            "empty or missing moov in DASH initialization segment"
+                                                .to_owned(),
+                                        ),
+                                    ));
+                                }
+                                engine.note_init_fetched(role, &target, bytes_fetched);
+                            }
+                            SegmentStreamOutcome::NotFound => {
+                                return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
+                            }
+                            SegmentStreamOutcome::Stopped => break 'outer,
+                        }
+                    }
+                    DashAction::FetchSegment {
+                        role,
+                        url: target,
+                        number,
+                        chunked,
+                    } => {
+                        let before = engine.track_content_counters(role);
+                        let outcome = stream_dash_segment(
+                            &http_client,
+                            role,
+                            &target,
+                            chunked,
+                            &self.config.extra_headers,
+                            self.config.max_segment_bytes,
+                            idle_timeout,
+                            &mut engine,
+                            &mut batch,
+                            &mut shared_tap,
+                            &mut delivery,
+                            session,
+                            &mut control_rx,
+                            &mut ctrl_state,
+                        )
+                        .await?;
+
+                        if engine.layer_generation() != dispatched_gen {
+                            continue 'outer;
+                        }
+
+                        match outcome {
+                            SegmentStreamOutcome::Completed { .. } => {
+                                let after = engine.track_content_counters(role);
+                                if after.1 > before.1 && after.2 > before.2 {
+                                    engine.note_segment_fetched(role, number);
+                                } else {
+                                    override_action =
+                                        Some(engine.handle_missing_segment(role, number)?);
                                 }
                             }
+                            SegmentStreamOutcome::NotFound => {
+                                override_action =
+                                    Some(engine.handle_missing_segment(role, number)?);
+                            }
+                            SegmentStreamOutcome::Stopped => break 'outer,
                         }
-                        SegmentStreamOutcome::Stopped => break 'outer,
                     }
                 }
             }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = loop_res {
+            let _ = drain_delivery_interruptible(
+                &mut delivery,
+                session,
+                &mut control_rx,
+                &mut ctrl_state,
+            )
+            .await;
+            return Err(err);
         }
 
         let final_url = engine

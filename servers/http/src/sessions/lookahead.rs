@@ -43,7 +43,7 @@ pub(crate) async fn resolve_codecs_lookahead(
     }
     let mut pending = VecDeque::new();
     let mut pending_bytes = 0usize;
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now().checked_add(timeout);
 
     while pending.len() < max_frames
         && ((has_audio && audio.is_none()) || (has_video && video.is_none()))
@@ -60,11 +60,17 @@ pub(crate) async fn resolve_codecs_lookahead(
                 None => std::future::pending().await,
             }
         };
+        let recv_fut = async {
+            match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, subscription.recv()).await,
+                None => Ok(subscription.recv().await),
+            }
+        };
         let next = tokio::select! {
             biased;
             _ = stop_cancelled => return Err(LookaheadError::Cancelled),
             _ = grant_expired => return Err(LookaheadError::Forbidden),
-            res = tokio::time::timeout_at(deadline, subscription.recv()) => res,
+            res = recv_fut => res,
         };
 
         let Ok(received) = next else { break };

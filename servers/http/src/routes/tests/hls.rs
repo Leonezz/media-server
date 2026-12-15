@@ -262,7 +262,34 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
     else {
         panic!("expected master playlist");
     };
-    assert!(master.independent_segments);
+    assert!(
+        !master.independent_segments,
+        "live video master must not declare #EXT-X-INDEPENDENT-SEGMENTS when non-keyframe ceiling cuts are enabled"
+    );
+    // Live audio-only master (`?tracks=audio`) guarantees every segment is independent.
+    let audio_master_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/hls_rt/master.m3u8?tracks=audio",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(audio_master_resp.status(), StatusCode::OK);
+    let audio_master_text = String::from_utf8(
+        to_bytes(audio_master_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::playlist::HlsPlaylist::Master(audio_master) =
+        hls_formats::parser::parse_playlist(&audio_master_text).unwrap()
+    else {
+        panic!("expected audio master");
+    };
+    assert!(audio_master.independent_segments);
     assert_eq!(master.variants.len(), 1);
     let variant_uri = &master.variants[0].uri;
     let inst_prefix = variant_uri
@@ -412,6 +439,30 @@ async fn hls_ll_hls_blocking_reload_preload_hint_and_segments_roundtrip() {
     };
     assert!(vod_like.end_list);
     assert!(vod_like.segments.len() >= 2);
+    // Once ended with all-IDR segments, the retained VOD-like master CAN truthfully declare `#EXT-X-INDEPENDENT-SEGMENTS`.
+    let ended_master_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/hls_rt/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ended_master_resp.status(), StatusCode::OK);
+    let ended_master_text = String::from_utf8(
+        to_bytes(ended_master_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::playlist::HlsPlaylist::Master(ended_master) =
+        hls_formats::parser::parse_playlist(&ended_master_text).unwrap()
+    else {
+        panic!("expected ended master");
+    };
+    assert!(ended_master.independent_segments);
 
     let init_bytes = to_bytes(
         app.clone()
@@ -2109,7 +2160,14 @@ async fn forced_non_keyframe_segment_cut_omits_hls_independent_segments_and_dash
             .to_vec(),
     )
     .unwrap();
-    assert!(initial_master_m3u8.contains("#EXT-X-INDEPENDENT-SEGMENTS"));
+    // RFC 8216 §4.3.5.1: A Master Playlist `#EXT-X-INDEPENDENT-SEGMENTS` declaration applies to
+    // EVERY Media Segment of EVERY Media Playlist referenced by it across the entire session.
+    // Because live video with `max_segment_duration_ns > 0` can force-cut on non-keyframes later,
+    // the initial live master playlist MUST omit `#EXT-X-INDEPENDENT-SEGMENTS` upfront!
+    assert!(
+        !initial_master_m3u8.contains("#EXT-X-INDEPENDENT-SEGMENTS"),
+        "live video master playlist capable of forced non-keyframe cuts must omit #EXT-X-INDEPENDENT-SEGMENTS:\n{initial_master_m3u8}"
+    );
 
     // Now push non-keyframes past `max_segment_duration_ns = 400ms` up to 1000ms so `seg_0` closes
     // and `seg_1` is force-cut starting on a P-frame (`CodedFrames`) and finalized at 800ms+!
@@ -2559,6 +2617,533 @@ async fn get_part_blocking_returns_part_arriving_right_before_cursor_check_witho
         .unwrap()
         .expect("get_part_blocking must not return false 404 NotFound");
     assert!(!part_bytes.is_empty());
+
+    pub_handle.close().await.unwrap();
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
+/// Regression test for Round 5 Item [2]:
+/// Multi-layer retention isolation across consecutive same-name publications:
+/// - Publish A (`320x180`, simulcast RIDs `h`, `l`), fetch HLS master & DASH MPD, close A.
+/// - Within retention (`eos_grace`), publish B (`640x360`, simulcast RIDs `h`, `m`), verify live master
+///   lists only `h, m`, then close B so BOTH A and B are inside `eos_grace`.
+/// - Fetching HLS master and DASH MPD must return 200 listing ONLY `h` and `m` (`640x360`, B's instances),
+///   never mixing in A's stale `l` (`320x180`), while A's historical instance URL still reads only A.
+#[tokio::test]
+async fn retention_master_and_mpd_never_mix_layers_from_previous_publication() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+
+    let packager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .eos_grace(Duration::from_secs(15))
+            .segmenter(CmafSegmenterConfig {
+                min_segment_duration_ns: 200_000_000,
+                target_segment_duration_ns: 500_000_000,
+                part_target_duration_ns: 100_000_000,
+                max_segment_duration_ns: 1_000_000_000,
+                ..Default::default()
+            })
+            .build()
+            .unwrap(),
+    );
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
+    });
+
+    let sid = StreamIdentifier::new("live".into(), "multi_gen_sim".into()).unwrap();
+
+    // 1. Publish A (320x180, RIDs h, l).
+    let mut req_a = PublishRequest::new(PublishProtocol::WebRTC, sid.clone());
+    req_a.track_ids = StreamTrackIds {
+        simulcast_rids: vec!["h".to_owned(), "l".to_owned()],
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        announced_audio_codec: None,
+        complete: true,
+        ..Default::default()
+    };
+    let mut pub_a = handle.publish(req_a).await.unwrap();
+    pub_a.ignore_control();
+    for rid in ["h", "l"] {
+        pub_a
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                    width: Some(320),
+                    height: Some(180),
+                    ..Default::default()
+                })),
+                layer_id: Some(rid.to_owned()),
+            })
+            .await
+            .unwrap();
+        for (idx, ts) in [0u64, 150_000_000, 300_000_000].into_iter().enumerate() {
+            let mut info = VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if idx == 0 {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts),
+            );
+            info.layer_id = Some(rid.to_owned());
+            pub_a
+                .send(MediaFrame::Video {
+                    frame_info: info,
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: Bytes::from_static(&[0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a]),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    let master_a_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/multi_gen_sim/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(master_a_resp.status(), StatusCode::OK);
+    let master_a_raw = String::from_utf8(
+        to_bytes(master_a_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::playlist::HlsPlaylist::Master(master_a) =
+        hls_formats::parser::parse_playlist(&master_a_raw).unwrap()
+    else {
+        panic!("expected master A");
+    };
+    assert_eq!(master_a.variants.len(), 2);
+    let a_l_uri = master_a
+        .variants
+        .iter()
+        .find(|v| v.uri.starts_with("layers/l/"))
+        .expect("A must list layer l")
+        .uri
+        .clone();
+    let a_l_init_path = format!(
+        "/hls/v1/live/multi_gen_sim/{}",
+        a_l_uri.replace("index.m3u8", "init.mp4")
+    );
+    let mpd_a_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/multi_gen_sim/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(mpd_a_resp.status(), StatusCode::OK);
+
+    // Close A (enters 15s retention).
+    pub_a.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 2. Within retention, publish B (640x360, RIDs h, m).
+    let mut req_b = PublishRequest::new(PublishProtocol::WebRTC, sid.clone());
+    req_b.track_ids = StreamTrackIds {
+        simulcast_rids: vec!["h".to_owned(), "m".to_owned()],
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        announced_audio_codec: None,
+        complete: true,
+        ..Default::default()
+    };
+    let mut pub_b = handle.publish(req_b).await.unwrap();
+    pub_b.ignore_control();
+    for rid in ["h", "m"] {
+        pub_b
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                    width: Some(640),
+                    height: Some(360),
+                    ..Default::default()
+                })),
+                layer_id: Some(rid.to_owned()),
+            })
+            .await
+            .unwrap();
+        for (idx, ts) in [0u64, 150_000_000, 300_000_000].into_iter().enumerate() {
+            let mut info = VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if idx == 0 {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts),
+            );
+            info.layer_id = Some(rid.to_owned());
+            pub_b
+                .send(MediaFrame::Video {
+                    frame_info: info,
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: Bytes::from_static(&[0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a]),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    // While B is live, request HLS master and DASH MPD -> only h and m (640x360).
+    let live_b_master_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/multi_gen_sim/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(live_b_master_resp.status(), StatusCode::OK);
+    let live_b_raw = String::from_utf8(
+        to_bytes(live_b_master_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::playlist::HlsPlaylist::Master(live_b_master) =
+        hls_formats::parser::parse_playlist(&live_b_raw).unwrap()
+    else {
+        panic!("expected live B master");
+    };
+    assert_eq!(live_b_master.variants.len(), 2);
+    assert!(
+        live_b_master
+            .variants
+            .iter()
+            .all(|v| !v.uri.starts_with("layers/l/"))
+    );
+    let live_b_mpd_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/multi_gen_sim/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(live_b_mpd_resp.status(), StatusCode::OK);
+
+    // 3. Close B so BOTH A and B are now in retention!
+    pub_b.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let ret_master_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/multi_gen_sim/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ret_master_resp.status(), StatusCode::OK);
+    let ret_master_raw = String::from_utf8(
+        to_bytes(ret_master_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::playlist::HlsPlaylist::Master(ret_master) =
+        hls_formats::parser::parse_playlist(&ret_master_raw).unwrap()
+    else {
+        panic!("expected retained B master");
+    };
+    assert_eq!(
+        ret_master.variants.len(),
+        2,
+        "retained master must only list B's 2 layers (h, m), got:\n{ret_master_raw}"
+    );
+    for v in &ret_master.variants {
+        assert!(
+            v.uri.starts_with("layers/h/") || v.uri.starts_with("layers/m/"),
+            "unexpected layer from generation A in retained master: {}",
+            v.uri
+        );
+        assert_eq!(v.resolution.map(|r| (r.width, r.height)), Some((640, 360)));
+    }
+
+    let ret_mpd_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/multi_gen_sim/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ret_mpd_resp.status(), StatusCode::OK);
+    let ret_mpd_raw = String::from_utf8(
+        to_bytes(ret_mpd_resp.into_body(), 32 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let ret_mpd = dash_formats::parser::parse_mpd(&ret_mpd_raw).unwrap();
+    let rep_ids: Vec<&str> = ret_mpd.periods[0].adaptation_sets[0]
+        .representations
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(
+        rep_ids,
+        vec!["h", "m"],
+        "retained DASH MPD must not mix A's layer l:\n{ret_mpd_raw}"
+    );
+    for r in &ret_mpd.periods[0].adaptation_sets[0].representations {
+        assert_eq!((r.width, r.height), (Some(640), Some(360)));
+    }
+
+    // Meanwhile A's historical instance URL still reads strictly A's 320x180 init (never B).
+    let a_l_init_resp = app
+        .clone()
+        .oneshot(request(Method::GET, &a_l_init_path, Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(a_l_init_resp.status(), StatusCode::OK);
+    let a_l_init_bytes = to_bytes(a_l_init_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let mut demux = mp4_adapter::live::Fmp4StreamDemuxEngine::new(Default::default());
+    let mut out = Vec::new();
+    demux.push_bytes(&a_l_init_bytes, &mut out).unwrap();
+    assert_eq!(demux.file_info().unwrap().width, Some(320));
+    assert_eq!(demux.file_info().unwrap().height, Some(180));
+
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
+/// Regression test for Round 5 Items [5] & [10]:
+/// Single-master-read session on a 25 fps long-GOP video stream:
+/// 1. `master.m3u8` read once at session start omits `#EXT-X-INDEPENDENT-SEGMENTS` because future
+///    segments may be force-cut on non-keyframes.
+/// 2. Repeatedly reading the SAME instance `index.m3u8` URL across:
+///    - Phase 1: before segment #0 completes (only partial segments present),
+///    - Phase 2: after a long-GOP forced cut hits `max_segment_duration_ns`,
+///    - Phase 3: after subsequent short GOP segments evict that long segment from the sliding window,
+///    keeps `#EXT-X-TARGETDURATION` strictly constant (RFC 8216 §6.2.1) and ensures every segment's
+///    rounded `EXTINF` duration is `<= TARGETDURATION` (RFC 8216 §4.3.3.1).
+#[tokio::test]
+async fn hls_single_master_read_and_constant_target_duration_across_forced_cut_and_eviction() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+
+    // Window of 3 segments, target = 1s, forced-cut ceiling = 4s (`TARGETDURATION` must stay 4!).
+    let packager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .window_segments(3)
+            .segmenter(CmafSegmenterConfig {
+                min_segment_duration_ns: 800_000_000,
+                target_segment_duration_ns: 1_000_000_000,
+                part_target_duration_ns: 200_000_000,
+                max_segment_duration_ns: 4_000_000_000,
+                ..Default::default()
+            })
+            .build()
+            .unwrap(),
+    );
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
+    });
+
+    let sid = StreamIdentifier::new("live".into(), "const_td_25fps".into()).unwrap();
+    let mut req = PublishRequest::new(PublishProtocol::RTMP, sid);
+    req.track_ids = StreamTrackIds {
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        announced_audio_codec: None,
+        complete: true,
+        ..Default::default()
+    };
+    let mut pub_handle = handle.publish(req).await.unwrap();
+    pub_handle.ignore_control();
+
+    pub_handle
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                width: Some(640),
+                height: Some(360),
+                ..Default::default()
+            })),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+
+    let send_25fps = |idx: u64, is_key: bool| {
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if is_key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(idx * 40_000_000), // 25 fps = 40 ms
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: if is_key {
+                    Bytes::from_static(&[0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a])
+                } else {
+                    Bytes::from_static(&[0x31, 0x02, 0x00, 0x01, 0x02])
+                },
+            },
+        }
+    };
+
+    // Phase 1: push 0..=240ms (7 frames, 1 IDR + 6 P-frames) -> 1 partial segment, 0 complete segments.
+    for idx in 0..7u64 {
+        pub_handle.send(send_25fps(idx, idx == 0)).await.unwrap();
+    }
+
+    // Read master playlist ONCE for the entire session.
+    let master_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/const_td_25fps/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(master_resp.status(), StatusCode::OK);
+    let master_raw = String::from_utf8(
+        to_bytes(master_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        !master_raw.contains("#EXT-X-INDEPENDENT-SEGMENTS"),
+        "single-read live master must not promise independent segments:\n{master_raw}"
+    );
+    let hls_formats::playlist::HlsPlaylist::Master(master) =
+        hls_formats::parser::parse_playlist(&master_raw).unwrap()
+    else {
+        panic!("expected master playlist");
+    };
+    let media_url = format!("/hls/v1/live/const_td_25fps/{}", master.variants[0].uri);
+
+    let fetch_media = |app: axum::Router, url: String| async move {
+        let resp = app
+            .oneshot(request(Method::GET, &url, Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = String::from_utf8(
+            to_bytes(resp.into_body(), 32 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let hls_formats::playlist::HlsPlaylist::Media(media) =
+            hls_formats::parser::parse_playlist(&raw).unwrap()
+        else {
+            panic!("expected media playlist:\n{raw}");
+        };
+        for seg in &media.segments {
+            assert!(
+                (seg.duration.round() as u64) <= media.target_duration,
+                "RFC 8216 §4.3.3.1 violation: rounded EXTINF {} > TARGETDURATION {} in:\n{raw}",
+                seg.duration,
+                media.target_duration
+            );
+        }
+        (raw, media)
+    };
+
+    // Phase 1 read: before segment #0 completes!
+    let (_raw1, media1) = fetch_media(app.clone(), media_url.clone()).await;
+    assert!(
+        media1.segments.is_empty(),
+        "phase 1 must be before seg_0 completes"
+    );
+    let initial_td = media1.target_duration;
+    assert_eq!(initial_td, 4);
+
+    // Phase 2: push P-frames Only up to 5.6s (idx 7..141) so seg_0 is force-cut at 4.0s (100 frames)
+    // and seg_1 starts on a non-keyframe!
+    for idx in 7..141u64 {
+        pub_handle.send(send_25fps(idx, false)).await.unwrap();
+    }
+    let mut media2_opt = None;
+    for _ in 0..40 {
+        let (raw, m) = fetch_media(app.clone(), media_url.clone()).await;
+        assert_eq!(
+            m.target_duration, initial_td,
+            "TARGETDURATION mutated during forced cut:\n{raw}"
+        );
+        if !m.segments.is_empty() {
+            media2_opt = Some((raw, m));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let (raw2, media2) = media2_opt.expect("expected forced-cut seg_0");
+    assert_eq!(media2.target_duration, initial_td);
+    assert!(
+        (media2.segments[0].duration - 4.0).abs() < 0.05,
+        "expected ~4.0s forced cut:\n{raw2}"
+    );
+
+    // Phase 3: push 4 short 1.0s IDR GOPs (at 6.0s, 7.0s, 8.0s, 9.0s, 10.0s) so forced-cut seg_0 (msn 0)
+    // and non-independent seg_1 (msn 1) are evicted from the 3-segment sliding window!
+    for idx in 141..=251u64 {
+        let is_key = idx >= 150 && (idx - 150) % 25 == 0;
+        pub_handle.send(send_25fps(idx, is_key)).await.unwrap();
+    }
+    let mut media3_opt = None;
+    for _ in 0..40 {
+        let (raw, m) = fetch_media(app.clone(), media_url.clone()).await;
+        assert_eq!(
+            m.target_duration, initial_td,
+            "TARGETDURATION mutated after sliding-window eviction:\n{raw}"
+        );
+        if m.media_sequence >= 2 && m.segments.iter().all(|s| (s.duration - 1.0).abs() < 0.1) {
+            media3_opt = Some(m);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let media3 = media3_opt.expect("expected long segment to be evicted by 1s GOP segments");
+    assert_eq!(media3.target_duration, initial_td);
 
     pub_handle.close().await.unwrap();
     packager.shutdown_and_wait().await;

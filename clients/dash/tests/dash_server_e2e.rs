@@ -832,3 +832,130 @@ async fn e2e_dash_select_layer_during_inflight_segment_does_not_skip_new_layer_i
         ]
     );
 }
+
+#[tokio::test]
+async fn e2e_dash_empty_200_segment_errors_in_ordered_and_recovers_in_live() {
+    use dash_client::errors::DashClientError;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (init_mp4, segments) =
+        build_video_only_dash_segments(&[(30, 30), (30, 30), (30, 30), (30, 30)]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let init = init_mp4.clone();
+            let segs = segments.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if path == "/manifest.mpd" {
+                        let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S">
+  <Period id="0" duration="PT4S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000000" width="640" height="360" codecs="avc1.42c01e"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: {}\r\n\r\n{mpd}",
+                            mpd.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if path == "/init.mp4" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            init.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&init).await;
+                    } else if path == "/seg_2.m4s" {
+                        // Empty 200 OK body on segment #2!
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                    } else if let Some(num_str) = path
+                        .strip_prefix("/seg_")
+                        .and_then(|s| s.strip_suffix(".m4s"))
+                        && let Ok(num) = num_str.parse::<usize>()
+                        && (1..=4).contains(&num)
+                    {
+                        let body = &segs[num - 1];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://{addr}/manifest.mpd")).unwrap();
+
+    // 1. Ordered MUST fail with `MissingSegment { number: 2 }` after draining the 30-frame prefix.
+    {
+        let (mut sink, mut rx) = frame_channel(128);
+        let consumer = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(item) = rx.next().await {
+                if matches!(item.frame, MediaFrame::Video { .. }) {
+                    count += 1;
+                }
+            }
+            count
+        });
+        let cfg = DashClientConfig {
+            session: SessionOptions::ordered(),
+            ..Default::default()
+        };
+        let err = DashClient::<NativeHttp1Backend>::new(cfg)
+            .pull_into_sink(&url, &mut sink)
+            .await
+            .unwrap_err();
+        drop(sink);
+        assert!(
+            matches!(err, DashClientError::MissingSegment { number: 2 }),
+            "Ordered must reject empty 200 segment #2, got {err:?}"
+        );
+        assert_eq!(consumer.await.unwrap(), 30);
+    }
+
+    // 2. Live skips the empty segment #2 (`segments_skipped == 1`) and recovers at segment #3's keyframe (90 frames).
+    {
+        let (mut sink, mut rx) = frame_channel(128);
+        let consumer = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(item) = rx.next().await {
+                if matches!(item.frame, MediaFrame::Video { .. }) {
+                    count += 1;
+                }
+            }
+            count
+        });
+        let rep = DashClient::<NativeHttp1Backend>::new(DashClientConfig::default())
+            .pull_into_sink(&url, &mut sink)
+            .await
+            .unwrap();
+        drop(sink);
+        assert_eq!(rep.segments_fetched, 3);
+        assert_eq!(rep.segments_skipped, 1);
+        assert_eq!(consumer.await.unwrap(), 90);
+    }
+}

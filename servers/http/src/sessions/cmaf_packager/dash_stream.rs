@@ -15,7 +15,7 @@ use server_utils::auth::Grant;
 
 use super::{
     errors::{CmafPackagerError, CmafPackagerResult},
-    handle::CmafPackagerHandle,
+    handle::{CmafPackagerHandle, sleep_until_optional},
     window::CmafCursor,
 };
 
@@ -74,7 +74,7 @@ impl CmafPackagerHandle {
             next_part_idx: u32,
             styp: Option<Bytes>,
             pending: VecDeque<Bytes>,
-            deadline: tokio::time::Instant,
+            deadline: Option<tokio::time::Instant>,
             done: bool,
         }
 
@@ -86,7 +86,7 @@ impl CmafPackagerHandle {
             next_part_idx: 0,
             styp: (!styp.is_empty()).then_some(styp),
             pending: VecDeque::new(),
-            deadline: tokio::time::Instant::now() + self.config().block_timeout(),
+            deadline: tokio::time::Instant::now().checked_add(self.config().block_timeout()),
             done: false,
         };
 
@@ -124,7 +124,8 @@ impl CmafPackagerHandle {
 
                 if let Some(chunk) = st.pending.pop_front() {
                     st.handle.touch();
-                    st.deadline = tokio::time::Instant::now() + st.handle.config().block_timeout();
+                    st.deadline =
+                        tokio::time::Instant::now().checked_add(st.handle.config().block_timeout());
                     return Some((Ok(chunk), st));
                 }
 
@@ -158,7 +159,7 @@ impl CmafPackagerHandle {
                             st,
                         ));
                     }
-                    _ = tokio::time::sleep_until(st.deadline) => {
+                    _ = sleep_until_optional(st.deadline) => {
                         st.done = true;
                         return Some((
                             Err(std::io::Error::new(
