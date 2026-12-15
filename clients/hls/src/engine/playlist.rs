@@ -83,11 +83,6 @@ impl HlsPullEngine {
                 }
             }
 
-            let has_video = track
-                .demux
-                .file_info()
-                .is_some_and(|i| i.video_codec.is_some());
-
             // Detect uncompleted segments or partial segments that slid out of the reloaded
             // playlist window BEFORE pruning retry state!
             if track.initial_sync_done {
@@ -105,8 +100,7 @@ impl HlsPullEngine {
                     track.missing_part_attempts.remove(&(pm, pp));
                     track.mark_part_consumed(pm, pp);
                     newly_skipped_parts += 1;
-                    track.awaiting_independent_part = true;
-                    track.awaiting_video_keyframe = has_video;
+                    track.require_random_access();
                 }
 
                 let mut evicted_segs: Vec<u64> = track
@@ -128,8 +122,7 @@ impl HlsPullEngine {
                         }
                         newly_skipped_parts += u64::from(cnt - pp);
                         track.consumed_segments.insert(pm);
-                        track.awaiting_independent_part = true;
-                        track.awaiting_video_keyframe = has_video;
+                        track.require_random_access();
                     } else if pp > 0 {
                         track.consumed_segments.insert(pm);
                     }
@@ -186,8 +179,7 @@ impl HlsPullEngine {
                         track.missing_segment_attempts.remove(&m);
                         track.consumed_segments.insert(m);
                         newly_skipped_segments += 1;
-                        track.awaiting_independent_part = true;
-                        track.awaiting_video_keyframe = has_video;
+                        track.require_random_access();
                     }
                     if let Some(start) = gap_start
                         && start < first_present_msn
@@ -205,8 +197,7 @@ impl HlsPullEngine {
                             .saturating_sub(accounted_above.len() as u64);
                         if skipped_in_gap > 0 {
                             newly_skipped_segments += skipped_in_gap;
-                            track.awaiting_independent_part = true;
-                            track.awaiting_video_keyframe = has_video;
+                            track.require_random_access();
                         }
                         track.advance_consumed_watermark_to(first_present_msn - 1);
                     }
@@ -240,7 +231,7 @@ impl HlsPullEngine {
                 && (!media.trailing_parts.is_empty()
                     || media.segments.iter().any(|s| !s.parts.is_empty()));
 
-            let mut plan = SegmentPlan::new(fetched_url, media, track)?;
+            let mut plan = SegmentPlan::new(fetched_url, media, track, require_complete)?;
             if use_ll {
                 plan.schedule_ll_track(
                     track,

@@ -75,22 +75,23 @@ impl DashPullEngine {
             now_unix_ms,
             remaining_budget,
         };
+        let continuing = self.primary.initial_sync_done;
         let primary_plan = context.track(DashTrackRole::Primary, &mut self.primary, primary)?;
         let audio_plan = if let Some(audio) = audio {
-            let track = self
-                .audio
-                .get_or_insert_with(|| DashTrackState::new(self.demux_config.clone()));
+            let track = self.audio.get_or_insert_with(|| {
+                let mut track = DashTrackState::new(self.demux_config.clone());
+                track.initial_sync_done = continuing;
+                track
+            });
             Some(context.track(DashTrackRole::Audio, track, audio)?)
         } else {
             if let Some(track) = self.audio.as_mut()
-                && !track.missing_attempts.is_empty()
+                && let Some((number, count)) = track.outstanding()
             {
-                if require_complete && let Some(&number) = track.missing_attempts.keys().min() {
+                if require_complete {
                     return Err(DashClientError::MissingSegment { number });
                 }
-                self.segments_skipped = self
-                    .segments_skipped
-                    .saturating_add(track.missing_attempts.len() as u64);
+                self.segments_skipped = self.segments_skipped.saturating_add(count);
                 track.reset_for_new_period();
             }
             None
@@ -309,12 +310,12 @@ impl PeriodPlan<'_> {
             remaining_budget,
         )?;
 
-        let has_video = track
-            .demux
-            .file_info()
-            .is_some_and(|i| i.video_codec.is_some());
+        let has_video = !is_pure_audio_aset(aset);
 
         if track.initial_sync_done {
+            // A continuation starts at the template's own first number.
+            // Availability clipping may already have removed that prefix.
+            track.next_expected_number.get_or_insert(tpl.start_number);
             let mut evicted_failed: Vec<u64> = track
                 .missing_attempts
                 .keys()
@@ -392,7 +393,8 @@ impl PeriodPlan<'_> {
             track.missing_attempts.retain(|&num, _| num >= min_msn);
         }
 
-        if is_live && !ll_cte && tpl.availability_time_complete == Some(false) {
+        let active = is_live && !super::timeline::period_closed(mpd, period_idx, now_unix_ms);
+        if active && !ll_cte && tpl.availability_time_complete == Some(false) {
             // In standard non-CTE mode, avoid blocking on the still-active trailing CTE segment.
             available.pop();
         }
@@ -417,9 +419,11 @@ impl PeriodPlan<'_> {
                 && let Some(media_rel) =
                     tpl.resolve_media(&rep.id, Some(rep.bandwidth), *number, *seg_time)?
             {
-                track.next_expected_number.get_or_insert(*number);
                 let seg_url = join_preserving_query(&base, &media_rel)?;
-                let chunked = ll_cte && abs_idx == last_idx;
+                track.next_expected_number.get_or_insert(*number);
+                track.scheduled_through =
+                    Some(track.scheduled_through.map_or(*number, |n| n.max(*number)));
+                let chunked = active && ll_cte && abs_idx == last_idx;
                 segments.push(DashAction::FetchSegment {
                     role,
                     url: seg_url,

@@ -224,23 +224,17 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                             ManifestFetchOutcome::Stopped => break,
                         }
                     }
-                    HlsAction::FetchInit {
-                        role,
-                        url,
-                        byte_range,
-                    } => {
+                    HlsAction::FetchInit { role, init } => {
                         match driver
                             .segment(
-                                &url,
-                                byte_range.map(to_byte_slice_range),
+                                &init.url,
+                                init.byte_range.map(to_byte_slice_range),
                                 SegmentKind::Initialization,
                                 engine.track_input(role),
                             )
                             .await?
                         {
-                            SegmentStreamOutcome::Completed => {
-                                engine.note_init_fetched(role, &url, byte_range)
-                            }
+                            SegmentStreamOutcome::Completed => engine.note_init_fetched(role, init),
                             SegmentStreamOutcome::Missing => {
                                 return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
                             }

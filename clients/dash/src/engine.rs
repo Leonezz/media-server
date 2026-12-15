@@ -61,6 +61,9 @@ struct DashTrackState {
     consumed_segments: HashSet<u64>,
     last_consumed_number: Option<u64>,
     next_expected_number: Option<u64>,
+    // Each Representation schedules a contiguous sequence. Keep its end
+    // independently of the action queue, which a reload or switch may clear.
+    scheduled_through: Option<u64>,
     missing_attempts: HashMap<u64, u8>,
     initial_sync_done: bool,
     awaiting_video_keyframe: bool,
@@ -74,21 +77,33 @@ impl DashTrackState {
             consumed_segments: HashSet::new(),
             last_consumed_number: None,
             next_expected_number: None,
+            scheduled_through: None,
             missing_attempts: HashMap::new(),
             initial_sync_done: false,
             awaiting_video_keyframe: false,
         }
     }
 
+    /// First outstanding number and count, including requests not yet issued.
+    fn outstanding(&self) -> Option<(u64, u64)> {
+        let first = self.next_expected_number?;
+        let last = self.scheduled_through?;
+        if first > last || self.last_consumed_number == Some(u64::MAX) {
+            return None;
+        }
+        Some((first, (last - first).saturating_add(1)))
+    }
+
     fn reset_for_new_period(&mut self) {
+        self.awaiting_video_keyframe |= self.outstanding().is_some();
         self.committed_init_url = None;
         self.consumed_segments.clear();
         self.last_consumed_number = None;
         self.next_expected_number = None;
-        // A new initialization segment does not make dependent samples decodable.
-        self.awaiting_video_keyframe |= !self.missing_attempts.is_empty();
+        self.scheduled_through = None;
         self.missing_attempts.clear();
-        self.initial_sync_done = false;
+        // Tail alignment is only for joining a session, not for its next Period.
+        self.initial_sync_done = true;
     }
 
     fn mark_segment_consumed(&mut self, number: u64) {
@@ -262,6 +277,20 @@ impl DashPullEngine {
         if self.preferred_layer == normalized {
             return Ok(false);
         }
+        // A layer change can interrupt the driver's sleep. Preserve exactly
+        // the remaining retry delay, including a shared audio track's retry.
+        if self.has_pending_retry()
+            && matches!(self.queue.front(), Some(DashAction::WaitThenReload { .. }))
+        {
+            if self.static_seen
+                && let Some((_, mpd, now_ms)) = &self.last_mpd
+            {
+                self.validate_mpd_for_layer(mpd, *now_ms, normalized.as_deref())?;
+            }
+            self.preferred_layer = normalized;
+            self.primary.committed_init_url = None;
+            return Ok(true);
+        }
         if self.static_seen
             && let Some((url, mpd, now_ms)) = self.last_mpd.clone()
         {
@@ -310,8 +339,9 @@ impl DashPullEngine {
         if self.manifest_url.is_none() {
             self.manifest_url = Some(fetched_url.clone());
         }
-        self.last_mpd = Some((fetched_url.clone(), mpd.clone(), now_unix_ms));
-        self.schedule_mpd(fetched_url, &mpd, now_unix_ms)
+        self.schedule_mpd(fetched_url, &mpd, now_unix_ms)?;
+        self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
+        Ok(())
     }
 
     /// Pop the next scheduled [`DashAction`], advancing across multi-Period MPDs using the shared
@@ -321,7 +351,7 @@ impl DashPullEngine {
             return Ok(next);
         }
         if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
-            while self.active_period_idx + 1 < mpd.periods.len() {
+            while self.can_advance(&mpd, now_ms) {
                 self.advance_to_period(&mpd, self.active_period_idx + 1)?;
                 let mut budget = self.mpd_remaining_budget;
                 let res = self.schedule_current_period(&url, &mpd, now_ms, &mut budget);
@@ -457,28 +487,36 @@ impl DashPullEngine {
         }
     }
 
-    fn pending_segments(&self) -> impl Iterator<Item = u64> + '_ {
+    fn outstanding(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         std::iter::once(&self.primary)
             .chain(self.audio.iter())
-            .flat_map(|track| track.missing_attempts.keys().copied())
+            .filter_map(DashTrackState::outstanding)
     }
 
     fn check_pending_segments(&self) -> DashClientResult<()> {
         if self.require_complete
-            && let Some(number) = self.pending_segments().min()
+            && let Some((number, _)) = self.outstanding().min()
         {
             return Err(DashClientError::MissingSegment { number });
         }
         Ok(())
     }
 
+    fn can_advance(&self, mpd: &Mpd, now_ms: i64) -> bool {
+        self.active_period_idx + 1 < mpd.periods.len()
+            && timeline::period_closed(mpd, self.active_period_idx, now_ms)
+            && !self.has_pending_retry()
+    }
+
     fn advance_to_period(&mut self, mpd: &Mpd, next_idx: usize) -> DashClientResult<()> {
-        // A sliding MPD can evict an entire Period during a 404 retry. Settle the old
-        // tracks before resetting their numbering, even if the next Period reuses it.
+        // A sliding MPD can evict an entire Period during a reload. Settle
+        // both tracks before a new Period can reuse their segment numbers.
         self.check_pending_segments()?;
         self.segments_skipped = self
-            .segments_skipped
-            .saturating_add(self.pending_segments().count() as u64);
+            .outstanding()
+            .fold(self.segments_skipped, |sum, (_, count)| {
+                sum.saturating_add(count)
+            });
         self.active_period_idx = next_idx;
         self.active_period_id = mpd.periods.get(next_idx).and_then(|p| p.id.clone());
         self.primary.reset_for_new_period();
@@ -528,7 +566,7 @@ impl DashPullEngine {
                 self.schedule_current_period(fetched_url, mpd, now_unix_ms, &mut remaining_budget);
             self.mpd_remaining_budget = remaining_budget;
             res?;
-            if !self.queue.is_empty() || self.active_period_idx + 1 >= mpd.periods.len() {
+            if !self.queue.is_empty() || !self.can_advance(mpd, now_unix_ms) {
                 break;
             }
             // Current period has 0 unconsumed segments and a subsequent Period is present in the MPD.

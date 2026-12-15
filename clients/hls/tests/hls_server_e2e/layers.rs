@@ -3,6 +3,15 @@ use super::*;
 #[tokio::test]
 async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playlist_and_init_order()
 {
+    check_layer_switch(false).await;
+}
+
+#[tokio::test]
+async fn e2e_ll_hls_switch_skips_dependent_part_and_resumes_on_new_layer_keyframe() {
+    check_layer_switch(true).await;
+}
+
+async fn check_layer_switch(partial: bool) {
     use std::sync::{Arc, Mutex};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -55,7 +64,14 @@ async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playli
                         let _ = sock.write_all(hdr.as_bytes()).await;
                     } else if path == "/layers/low/index.m3u8" || path == "/layers/high/index.m3u8"
                     {
-                        let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nseg_0.m4s\n#EXTINF:1.0,\nseg_1.m4s\n#EXT-X-ENDLIST\n";
+                        let body = if partial {
+                            "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+                             #EXT-X-PART:DURATION=0.5,URI=\"seg_0.m4s\",INDEPENDENT=YES\n\
+                             #EXT-X-PART:DURATION=0.5,URI=\"dependent.m4s\"\n\
+                             #EXT-X-PART:DURATION=0.5,URI=\"seg_1.m4s\",INDEPENDENT=YES\n#EXT-X-ENDLIST\n"
+                        } else {
+                            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nseg_0.m4s\n#EXTINF:1.0,\nseg_1.m4s\n#EXT-X-ENDLIST\n"
+                        };
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
                             body.len()
@@ -79,6 +95,8 @@ async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playli
                         started.notify_one();
                         release.notified().await;
                         let _ = sock.write_all(&s0[16..]).await;
+                    } else if path.ends_with("/dependent.m4s") {
+                        panic!("requested dependent part after layer switch");
                     } else if path.ends_with("/seg_0.m4s") {
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
@@ -102,7 +120,11 @@ async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playli
     let url = Url::parse(&format!("http://{addr}/master.m3u8")).unwrap();
     let cfg = HlsClientConfig {
         preferred_layer: Some("low".into()),
-        session: SessionOptions::ordered(),
+        session: if partial {
+            SessionOptions::default()
+        } else {
+            SessionOptions::ordered()
+        },
         ..Default::default()
     };
     let (mut sink, mut rx) = frame_channel(64);
@@ -133,11 +155,19 @@ async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playli
     let mut video_frames = 0usize;
     while let Some(item) = rx.next().await {
         if matches!(item.frame, MediaFrame::Video { .. }) {
+            if video_frames == 5 {
+                assert!(item.frame.is_video_key_frame());
+            }
             video_frames += 1;
         }
     }
     assert_eq!(video_frames, 10);
-    assert_eq!(rep.segments_fetched, 2);
+    if partial {
+        assert_eq!(rep.parts_fetched, 2);
+        assert_eq!(rep.parts_skipped, 1);
+    } else {
+        assert_eq!(rep.segments_fetched, 2);
+    }
 
     let observed = request_log.lock().unwrap().clone();
     assert_eq!(

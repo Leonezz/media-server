@@ -1,5 +1,13 @@
 use super::*;
 
+fn init_at(url: &Url, discontinuity_sequence: u64) -> HlsInit {
+    HlsInit {
+        url: url.clone(),
+        byte_range: None,
+        discontinuity_sequence,
+    }
+}
+
 #[test]
 fn hls_engine_selects_layer_preserves_query_tokens_and_prunes_consumed_window() {
     let mut engine = HlsPullEngine::new(
@@ -55,11 +63,14 @@ seg_11.m4s\n";
         first,
         HlsAction::FetchInit {
             role: HlsTrackRole::Primary,
-            url: expected_init.clone(),
-            byte_range: None,
+            init: HlsInit {
+                url: expected_init.clone(),
+                byte_range: None,
+                discontinuity_sequence: 0,
+            },
         }
     );
-    engine.note_init_fetched(HlsTrackRole::Primary, &expected_init, None);
+    engine.note_init_fetched(HlsTrackRole::Primary, init_at(&expected_init, 0));
     assert_eq!(
         engine.next_action(),
         HlsAction::FetchSegment {
@@ -198,11 +209,14 @@ aseg10.cmfa\n\
         vec![
             HlsAction::FetchInit {
                 role: HlsTrackRole::Primary,
-                url: Url::parse("http://127.0.0.1:8000/hls/video/init1.mp4").unwrap(),
-                byte_range: Some(ByteRange {
-                    length: 500,
-                    offset: Some(0),
-                }),
+                init: HlsInit {
+                    url: Url::parse("http://127.0.0.1:8000/hls/video/init1.mp4").unwrap(),
+                    byte_range: Some(ByteRange {
+                        length: 500,
+                        offset: Some(0),
+                    }),
+                    discontinuity_sequence: 0,
+                },
             },
             HlsAction::FetchSegment {
                 role: HlsTrackRole::Primary,
@@ -215,8 +229,11 @@ aseg10.cmfa\n\
             },
             HlsAction::FetchInit {
                 role: HlsTrackRole::Primary,
-                url: Url::parse("http://127.0.0.1:8000/hls/video/init2.mp4").unwrap(),
-                byte_range: None,
+                init: HlsInit {
+                    url: Url::parse("http://127.0.0.1:8000/hls/video/init2.mp4").unwrap(),
+                    byte_range: None,
+                    discontinuity_sequence: 0,
+                },
             },
             HlsAction::FetchPart {
                 role: HlsTrackRole::Primary,
@@ -247,8 +264,11 @@ aseg10.cmfa\n\
             },
             HlsAction::FetchInit {
                 role: HlsTrackRole::Audio,
-                url: Url::parse("http://127.0.0.1:8000/hls/audio/ainit.mp4").unwrap(),
-                byte_range: None,
+                init: HlsInit {
+                    url: Url::parse("http://127.0.0.1:8000/hls/audio/ainit.mp4").unwrap(),
+                    byte_range: None,
+                    discontinuity_sequence: 0,
+                },
             },
             HlsAction::FetchSegment {
                 role: HlsTrackRole::Audio,
@@ -285,7 +305,12 @@ fn discontinuity_reopens_same_init_for_full_and_partial_segments() {
             engine.next_action(),
             HlsAction::FetchSegment { msn: 0, .. }
         ));
-        assert_eq!(engine.next_action(), first);
+        let HlsAction::FetchInit { mut init, .. } = first else {
+            unreachable!()
+        };
+        assert_eq!(init.discontinuity_sequence, 0);
+        init.discontinuity_sequence = 1;
+        assert_eq!(engine.next_action(), HlsAction::FetchInit { role, init });
         assert!(matches!(
             engine.next_action(),
             HlsAction::FetchSegment { msn: 1, .. }

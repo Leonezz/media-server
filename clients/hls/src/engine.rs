@@ -35,12 +35,20 @@ pub enum HlsTrackRole {
     Audio,
 }
 
+/// The same URI and range can carry a different initialization segment
+/// after a discontinuity, even if its tag has left the live window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsInit {
+    pub url: Url,
+    pub byte_range: Option<ByteRange>,
+    pub discontinuity_sequence: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HlsAction {
     FetchInit {
         role: HlsTrackRole,
-        url: Url,
-        byte_range: Option<ByteRange>,
+        init: HlsInit,
     },
     FetchPart {
         role: HlsTrackRole,
@@ -100,7 +108,7 @@ struct HlsTrackState {
     demux: HttpFmp4DemuxEngine,
     media_url: Option<Url>,
     last_media: Option<(Url, MediaPlaylist)>,
-    committed_init: Option<(Url, Option<ByteRange>)>,
+    committed_init: Option<HlsInit>,
     consumed_segments: HashSet<u64>,
     consumed_parts: HashSet<(u64, u32)>,
     last_consumed_msn: Option<u64>,
@@ -150,6 +158,30 @@ impl HlsTrackState {
             awaiting_independent_part: false,
             awaiting_video_keyframe: false,
         }
+    }
+
+    fn require_random_access(&mut self) {
+        let video = self.role == HlsTrackRole::Primary
+            && self
+                .demux
+                .file_info()
+                .is_none_or(|info| info.video_codec.is_some());
+        self.awaiting_independent_part = video;
+        self.awaiting_video_keyframe = video;
+    }
+
+    fn switch_variant(&mut self, url: Url) {
+        self.media_url = Some(url);
+        self.last_media = None;
+        self.committed_init = None;
+        self.missing_segment_attempts.clear();
+        self.missing_part_attempts.clear();
+        self.last_progress = None;
+        self.pending_reload = None;
+        self.blocking_reload_disabled = false;
+        self.end_list_seen = false;
+        self.reloaded_for_skip = false;
+        self.require_random_access();
     }
 
     #[inline]
@@ -420,17 +452,7 @@ impl HlsPullEngine {
 
         let mut switched = false;
         if self.primary.media_url.as_ref() != Some(&new_primary) {
-            self.primary.media_url = Some(new_primary.clone());
-            self.primary.last_media = None;
-            self.primary.committed_init = None;
-            self.primary.missing_segment_attempts.clear();
-            self.primary.missing_part_attempts.clear();
-            self.primary.last_progress = None;
-            self.primary.pending_reload = None;
-            self.primary.blocking_reload_disabled = false;
-            self.primary.end_list_seen = false;
-            self.primary.awaiting_independent_part = false;
-            self.primary.awaiting_video_keyframe = false;
+            self.primary.switch_variant(new_primary.clone());
             self.queue
                 .retain(|a| a.role() != Some(HlsTrackRole::Primary));
             self.queue.push_front(HlsAction::FetchPlaylist {
@@ -451,17 +473,7 @@ impl HlsPullEngine {
                     let audio_track = self.audio.get_or_insert_with(|| {
                         HlsTrackState::new(HlsTrackRole::Audio, self.demux_config.clone())
                     });
-                    audio_track.media_url = Some(audio_url.clone());
-                    audio_track.last_media = None;
-                    audio_track.committed_init = None;
-                    audio_track.missing_segment_attempts.clear();
-                    audio_track.missing_part_attempts.clear();
-                    audio_track.last_progress = None;
-                    audio_track.pending_reload = None;
-                    audio_track.blocking_reload_disabled = false;
-                    audio_track.end_list_seen = false;
-                    audio_track.awaiting_independent_part = false;
-                    audio_track.awaiting_video_keyframe = false;
+                    audio_track.switch_variant(audio_url.clone());
                     self.queue.retain(|a| a.role() != Some(HlsTrackRole::Audio));
                     self.queue.push_back(HlsAction::FetchPlaylist {
                         role: HlsTrackRole::Audio,
@@ -619,14 +631,9 @@ impl HlsPullEngine {
         HlsAction::Finished
     }
 
-    pub fn note_init_fetched(
-        &mut self,
-        role: HlsTrackRole,
-        url: &Url,
-        byte_range: Option<ByteRange>,
-    ) {
+    pub fn note_init_fetched(&mut self, role: HlsTrackRole, init: HlsInit) {
         if let Some(track) = self.track_mut(role) {
-            track.committed_init = Some((url.clone(), byte_range));
+            track.committed_init = Some(init);
         }
     }
 
@@ -693,11 +700,7 @@ impl HlsPullEngine {
                     track.missing_segment_attempts.remove(&msn);
                     track.mark_segment_consumed(msn);
                 }
-                track.awaiting_independent_part = true;
-                track.awaiting_video_keyframe = track
-                    .demux
-                    .file_info()
-                    .is_some_and(|i| i.video_codec.is_some());
+                track.require_random_access();
             }
             (
                 attempts,

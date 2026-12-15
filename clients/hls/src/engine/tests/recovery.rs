@@ -1,5 +1,132 @@
 use super::*;
 
+const PARTS_HEAD: &str =
+    "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=0.5\n";
+
+#[test]
+fn switching_mid_segment_keeps_random_access_barriers() {
+    let master = Url::parse("https://example.org/master.m3u8").unwrap();
+    let role = HlsTrackRole::Primary;
+    let playlists = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nlayers/high/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=500\nlayers/low/index.m3u8\n";
+    let first = format!(
+        "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-PART:DURATION=0.5,URI=\"0.m4s\",INDEPENDENT=YES\n"
+    );
+    for ordered in [false, true] {
+        let mut engine = HlsPullEngine::new(
+            HlsPullMode::AutoLowLatency,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(ordered);
+        engine
+            .schedule_playlist_for(role, &master, playlists)
+            .unwrap();
+        let HlsAction::FetchPlaylist { url, .. } = engine.next_action() else {
+            panic!()
+        };
+        engine.schedule_playlist_for(role, &url, &first).unwrap();
+        assert!(matches!(engine.next_action(), HlsAction::FetchInit { .. }));
+        assert!(matches!(
+            engine.next_action(),
+            HlsAction::FetchPart {
+                msn: 10,
+                part: 0,
+                ..
+            }
+        ));
+        engine.note_part_fetched(role, 10, 0);
+        assert!(engine.set_preferred_layer(Some("high".into())));
+        let HlsAction::FetchPlaylist { url, .. } = engine.next_action() else {
+            panic!()
+        };
+        let high = format!(
+            "{first}#EXT-X-PART:DURATION=0.5,URI=\"1.m4s\",INDEPENDENT=NO\n#EXT-X-PART:DURATION=0.5,URI=\"2.m4s\",INDEPENDENT=YES\n"
+        );
+        let result = engine.schedule_playlist_for(role, &url, &high);
+        if ordered {
+            assert!(matches!(
+                result,
+                Err(HlsClientError::MissingPart { msn: 10, part: 1 })
+            ));
+            assert_eq!(engine.parts_skipped(), 0);
+        } else {
+            result.unwrap();
+            assert!(matches!(engine.next_action(), HlsAction::FetchInit { .. }));
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::FetchPart {
+                    msn: 10,
+                    part: 2,
+                    ..
+                }
+            ));
+            assert!(engine.primary.awaiting_video_keyframe);
+            assert_eq!(engine.parts_skipped(), 1);
+        }
+    }
+}
+
+#[test]
+fn discontinuity_survives_a_skipped_first_part_or_sliding_eviction() {
+    let url = Url::parse("https://example.org/index.m3u8").unwrap();
+    let role = HlsTrackRole::Primary;
+    let initial = format!(
+        "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n10.m4s\n"
+    );
+    for slid in [false, true] {
+        let mut engine = HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default());
+        engine.schedule_playlist_for(role, &url, &initial).unwrap();
+        assert!(matches!(engine.next_action(), HlsAction::FetchInit { .. }));
+        engine.note_init_fetched(role, init_at(&url.join("init.mp4").unwrap(), 0));
+        assert!(matches!(
+            engine.next_action(),
+            HlsAction::FetchSegment { msn: 10, .. }
+        ));
+        engine.note_segment_fetched(role, 10);
+        let next = if slid {
+            format!(
+                "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:12\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n12.m4s\n"
+            )
+        } else {
+            let gap = format!(
+                "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:11\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-DISCONTINUITY\n#EXT-X-PART:DURATION=0.5,URI=\"11.0.m4s\",GAP=YES\n"
+            );
+            engine.schedule_playlist_for(role, &url, &gap).unwrap();
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::WaitThenReload { .. }
+            ));
+            format!("{gap}#EXT-X-PART:DURATION=0.5,URI=\"11.1.m4s\",INDEPENDENT=YES\n")
+        };
+        for _ in 0..2 {
+            engine.schedule_playlist_for(role, &url, &next).unwrap();
+            assert_eq!(
+                engine.next_action(),
+                HlsAction::FetchInit {
+                    role,
+                    init: init_at(&url.join("init.mp4").unwrap(), 1),
+                },
+                "an uncommitted init must be fetched again"
+            );
+        }
+        if slid {
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::FetchSegment { msn: 12, .. }
+            ));
+        } else {
+            assert!(matches!(
+                engine.next_action(),
+                HlsAction::FetchPart {
+                    msn: 11,
+                    part: 1,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
 #[test]
 fn ll_hls_blocking_query_omits_part_when_no_parts_and_prevents_spin_loops() {
     let mut engine = HlsPullEngine::new(
@@ -25,7 +152,7 @@ seg_5.m4s\n";
         engine.next_action()
     };
     let init_url = Url::parse("http://127.0.0.1:8000/hls/live/init.mp4?token=t1").unwrap();
-    engine.note_init_fetched(HlsTrackRole::Primary, &init_url, None);
+    engine.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
     let _seg = engine.next_action();
     engine.note_segment_fetched(HlsTrackRole::Primary, 5);
     let reload = engine.next_action();
@@ -148,7 +275,7 @@ seg_3.m4s\n\
         },
         HlsAction::FetchInit { .. }
     ));
-    ordered.note_init_fetched(HlsTrackRole::Primary, &init_url, None);
+    ordered.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
     assert!(matches!(
         ordered.next_action(),
         HlsAction::FetchSegment { msn: 0, .. }
@@ -192,7 +319,7 @@ seg_3.m4s\n\
             .unwrap();
         live.next_action()
     };
-    live.note_init_fetched(HlsTrackRole::Primary, &init_url, None);
+    live.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
     assert!(matches!(
         live.next_action(),
         HlsAction::FetchSegment { msn: 0, .. }
@@ -263,7 +390,7 @@ seg_0.m4s\n\
             .unwrap();
         ll_ordered.next_action()
     };
-    ll_ordered.note_init_fetched(HlsTrackRole::Primary, &init_url, None);
+    ll_ordered.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
     assert!(matches!(
         ll_ordered.next_action(),
         HlsAction::FetchPart {
@@ -312,7 +439,7 @@ seg_0.m4s\n\
             .unwrap();
         ll_live.next_action()
     };
-    ll_live.note_init_fetched(HlsTrackRole::Primary, &init_url, None);
+    ll_live.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
     let _ = ll_live.next_action(); // part 0
     ll_live.note_part_fetched(HlsTrackRole::Primary, 0, 0);
     let _ = ll_live.next_action(); // part 1
@@ -390,7 +517,7 @@ seg_{}.m4s\n",
             },
             HlsAction::FetchInit { .. }
         ));
-        live.note_init_fetched(HlsTrackRole::Primary, &init_url, None);
+        live.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
         while let HlsAction::FetchSegment { msn, .. } = live.next_action() {
             live.note_segment_fetched(HlsTrackRole::Primary, msn);
         }
@@ -428,7 +555,7 @@ seg_{}.m4s\n",
                 .unwrap();
             ordered.next_action()
         };
-        ordered.note_init_fetched(HlsTrackRole::Primary, &init_url, None);
+        ordered.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
         while let HlsAction::FetchSegment { msn, .. } = ordered.next_action() {
             ordered.note_segment_fetched(HlsTrackRole::Primary, msn);
         }

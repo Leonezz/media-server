@@ -1,5 +1,139 @@
 use super::*;
 
+fn live_periods(second_start: u64, include_first: bool, depth: u64, low_latency: bool) -> String {
+    let period = |id, start| {
+        format!(
+            r#"
+      <Period id="p{id}" start="PT{start}S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate duration="1" startNumber="1" media="p{id}-$Number$.m4s"
+            availabilityTimeComplete="{}"/>
+          <Representation id="high" bandwidth="1000"/>
+          <Representation id="low" bandwidth="100"/>
+        </AdaptationSet>
+      </Period>"#,
+            !low_latency
+        )
+    };
+    let first = if include_first {
+        period(0, 0)
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z" timeShiftBufferDepth="PT{depth}S">
+      {first}{}</MPD>"#,
+        period(1, second_start)
+    )
+}
+
+fn take_segment(engine: &mut DashPullEngine, expected: &str) {
+    let action = engine.next_action().unwrap();
+    let DashAction::FetchSegment {
+        number, url, role, ..
+    } = action
+    else {
+        panic!("expected {expected}, got {action:?}")
+    };
+    assert_eq!(url.path(), expected);
+    engine.note_segment_fetched(role, number);
+}
+
+#[test]
+fn future_period_does_not_end_the_current_live_period_on_queue_exhaustion_or_reload() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let xml = live_periods(10, true, 60, false);
+    for ordered in [true, false] {
+        let mut engine =
+            DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+                .with_require_complete(ordered);
+        engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
+        take_segment(&mut engine, "/p0-1.m4s");
+        take_segment(&mut engine, "/p0-2.m4s");
+        assert!(matches!(
+            engine.next_action().unwrap(),
+            DashAction::WaitThenReload { .. }
+        ));
+        assert_eq!(engine.active_period_id.as_deref(), Some("p0"));
+        engine.schedule_manifest_at(&url, &xml, 2700).unwrap();
+        assert_eq!(engine.active_period_id.as_deref(), Some("p0"));
+        engine.schedule_manifest_at(&url, &xml, 3500).unwrap();
+        take_segment(&mut engine, "/p0-3.m4s");
+    }
+}
+
+#[test]
+fn live_period_continuation_starts_at_first_segment_in_both_modes() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    for ordered in [true, false] {
+        for mode in [DashPullMode::StandardSegments, DashPullMode::AutoLowLatency] {
+            let xml = live_periods(2, true, 60, mode == DashPullMode::AutoLowLatency);
+            let mut engine =
+                DashPullEngine::new(mode, None, Default::default()).with_require_complete(ordered);
+            engine.schedule_manifest_at(&url, &xml, 1500).unwrap();
+            take_segment(&mut engine, "/p0-1.m4s");
+            engine.schedule_manifest_at(&url, &xml, 6500).unwrap();
+            take_segment(&mut engine, "/p0-2.m4s");
+            for number in 1..=4 {
+                take_segment(&mut engine, &format!("/p1-{number}.m4s"));
+            }
+            assert_eq!(engine.segments_skipped(), 0);
+        }
+    }
+}
+
+#[test]
+fn closed_period_includes_the_short_last_segment_even_with_incomplete_advertised() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let xml = live_periods(2, true, 60, true).replace("PT2S", "PT1.5S");
+    let mut engine = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    engine.schedule_manifest_at(&url, &xml, 1500).unwrap();
+    take_segment(&mut engine, "/p0-1.m4s");
+    take_segment(&mut engine, "/p0-2.m4s");
+    assert!(matches!(
+        engine.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+    assert_eq!(engine.active_period_id.as_deref(), Some("p1"));
+}
+
+#[test]
+fn eviction_accounts_for_unrequested_segments_after_layer_switch_and_clipped_period_start() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    for ordered in [true, false] {
+        for clipped in [false, true] {
+            let mut engine =
+                DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+                    .with_require_complete(ordered);
+            engine
+                .schedule_manifest_at(&url, &live_periods(2, true, 60, false), 2500)
+                .unwrap();
+            take_segment(&mut engine, "/p0-1.m4s");
+            if clipped {
+                take_segment(&mut engine, "/p0-2.m4s");
+            }
+            engine.set_preferred_layer(Some("low".into())).unwrap();
+            let next = live_periods(2, false, if clipped { 2 } else { 60 }, false);
+            let result = engine.schedule_manifest_at(&url, &next, 6500);
+            if ordered {
+                let expected = if clipped { 1 } else { 2 };
+                assert!(
+                    matches!(result, Err(DashClientError::MissingSegment { number }) if number == expected)
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(engine.segments_skipped(), if clipped { 2 } else { 1 });
+                assert!(engine.primary.awaiting_video_keyframe);
+                take_segment(&mut engine, if clipped { "/p1-3.m4s" } else { "/p1-1.m4s" });
+                engine.schedule_manifest_at(&url, &next, 6500).unwrap();
+                assert_eq!(engine.segments_skipped(), if clipped { 2 } else { 1 });
+            }
+        }
+    }
+}
+
 #[test]
 fn dash_engine_missing_segment_backs_off_and_skips_repeated_404() {
     let mut engine = DashPullEngine::new(
@@ -198,7 +332,22 @@ fn period_eviction_settles_retry_on_either_track_even_after_a_layer_change() {
                 engine.note_segment_fetched(role, number);
             }
             assert!(engine.has_pending_retry());
+            if failed == DashTrackRole::Audio {
+                // The driver may return partway through the 200ms delay to apply a layer switch.
+                let wait = engine.next_action().unwrap();
+                assert!(
+                    matches!(wait, DashAction::WaitThenReload { delay, .. } if delay == MISSING_RETRY_DELAY)
+                );
+                engine.enqueue_front(DashAction::WaitThenReload {
+                    delay: Duration::from_millis(73),
+                    url: url.clone(),
+                });
+            }
             assert!(engine.set_preferred_layer(Some("low".into())).unwrap());
+            if failed == DashTrackRole::Audio {
+                assert!(matches!(engine.next_action().unwrap(),
+                    DashAction::WaitThenReload { delay, .. } if delay == Duration::from_millis(73)));
+            }
             let transition = engine.schedule_manifest_at(&url, &mpd("p1"), 0);
             if ordered {
                 assert!(matches!(
@@ -208,7 +357,15 @@ fn period_eviction_settles_retry_on_either_track_even_after_a_layer_change() {
                 assert!(engine.has_pending_retry());
             } else {
                 transition.unwrap();
-                assert_eq!(engine.segments_skipped(), 1);
+                // A primary 404 also strands the not-yet-requested audio segment.
+                assert_eq!(
+                    engine.segments_skipped(),
+                    if failed == DashTrackRole::Primary {
+                        2
+                    } else {
+                        1
+                    }
+                );
                 assert!(!engine.has_pending_retry());
                 assert!(engine.track_mut(failed).unwrap().awaiting_video_keyframe);
                 assert!(matches!(

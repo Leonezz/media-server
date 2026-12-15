@@ -53,13 +53,7 @@ pub(super) fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-fn live_period_elapsed_secs(
-    mpd: &Mpd,
-    period_idx: usize,
-    tpl: &SegmentTemplate,
-    ll_cte: bool,
-    now_unix_ms: i64,
-) -> Option<f64> {
+fn period_elapsed_secs(mpd: &Mpd, period_idx: usize, now_unix_ms: i64) -> Option<f64> {
     let ast_ms = mpd
         .availability_start_time
         .as_deref()
@@ -73,13 +67,15 @@ fn live_period_elapsed_secs(
             .unwrap_or(ast_ms)
     };
     let period_start = effective_period_start_secs(mpd, period_idx);
-    let ato = if ll_cte {
-        tpl.availability_time_offset.unwrap_or(0.0).max(0.0)
-    } else {
-        0.0
-    };
-    let elapsed = ((ref_ms - ast_ms) as f64) / 1000.0 - period_start + ato;
-    Some(elapsed)
+    Some(ref_ms.saturating_sub(ast_ms) as f64 / 1000.0 - period_start)
+}
+
+/// Availability offsets permit early requests, never an early Period change.
+pub(super) fn period_closed(mpd: &Mpd, period_idx: usize, now_unix_ms: i64) -> bool {
+    mpd.mpd_type != MpdType::Dynamic
+        || period_elapsed_secs(mpd, period_idx, now_unix_ms)
+            .zip(period_bound_duration_secs(mpd, period_idx))
+            .is_some_and(|(elapsed, duration)| elapsed >= duration)
 }
 
 const TWO_POW_64_F64: f64 = 18_446_744_073_709_551_616.0;
@@ -244,7 +240,12 @@ pub(super) fn expand_available_segments(
     let pto = tpl.presentation_time_offset.unwrap_or(0);
     let period_dur = period_bound_duration_secs(mpd, period_idx);
     let live_elapsed = if is_live {
-        live_period_elapsed_secs(mpd, period_idx, tpl, ll_cte, now_unix_ms)
+        let offset = if ll_cte {
+            tpl.availability_time_offset.unwrap_or(0.0).max(0.0)
+        } else {
+            0.0
+        };
+        period_elapsed_secs(mpd, period_idx, now_unix_ms).map(|elapsed| elapsed + offset)
     } else {
         None
     };
@@ -354,7 +355,8 @@ pub(super) fn expand_available_segments(
 
     if is_live {
         if let Some(elapsed) = live_elapsed {
-            if elapsed < seg_dur_secs {
+            let complete = period_dur.is_some_and(|end| elapsed >= end);
+            if elapsed < seg_dur_secs && !complete {
                 return Ok(Vec::new());
             }
             let elapsed_ticks = checked_secs_to_ticks_floor(elapsed, timescale)?;
@@ -362,7 +364,12 @@ pub(super) fn expand_available_segments(
             if let Some(p_dur) = period_dur {
                 let period_ticks = checked_secs_to_ticks_ceil(p_dur, timescale)?;
                 let max_period_count = period_ticks.div_ceil(dur).max(1);
-                avail_count = avail_count.min(max_period_count);
+                // The final segment may be shortened at a Period boundary.
+                avail_count = if complete {
+                    max_period_count
+                } else {
+                    avail_count.min(max_period_count)
+                };
             }
             if avail_count == 0 {
                 return Ok(Vec::new());
