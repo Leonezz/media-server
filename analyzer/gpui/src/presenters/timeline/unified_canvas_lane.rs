@@ -1,23 +1,21 @@
 use std::{rc::Rc, sync::Arc};
 
-use analyzer_app::{
-    AppCommand, TimelineCurveOverlay, TimelineDimension, TimelineItem, TimelineItemCategory,
-};
+use analyzer_app::{TimelineDimension, TimelineItem, TimelineItemCategory};
 use analyzer_core::{AnalysisSession, DiagnosticSeverity, EntityAnchor, FrameId, FrameKind};
 use gpui::{
     AnyElement, App, Corners, InteractiveElement, IntoElement, MouseButton, ParentElement,
     PathBuilder, RenderImage, ScrollDelta, StatefulInteractiveElement as _, Styled, Window,
-    assets::IconName, canvas, div, fill, hsla, point, prelude::FluentBuilder, px, size,
+    assets::IconName, canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
 use gpui_kit::component::{Icon, Sizable as _, theme::ActiveTheme as _};
 
 use crate::{
+    components::slots::LaneHeightSpec,
+    design::colors,
     presenters::{
         style::StyleTarget,
         timeline::{TimelineLaneContext, TimelineLanePresenter, severity_color},
     },
-    slots::LaneHeightSpec,
-    theme::colors,
 };
 
 pub struct UnifiedCanvasLane;
@@ -25,12 +23,11 @@ pub struct UnifiedCanvasLane;
 #[derive(Clone)]
 struct DrawItem {
     index: usize,
-    dts_ms: i64,
-    pts_ms: i64,
+    clock: Option<String>,
     x_span: (f32, f32),
     height_frac: f32,
     category: TimelineItemCategory,
-    is_keyframe: bool,
+    picture: &'static str,
     severity: Option<DiagnosticSeverity>,
     is_error_propagated: bool,
     is_selected: bool,
@@ -39,11 +36,33 @@ struct DrawItem {
     accent: gpui::Hsla,
     curve_val: Option<f32>,
     thumbnail: Option<Arc<RenderImage>>,
+    envelope: Option<analyzer_runtime::waveforms::Envelope>,
+}
+
+/// Fit whole values. A clipped record number or timestamp is misleading.
+fn caption(index: usize, clock: Option<&str>, cells: usize) -> String {
+    let id = format!("#{index}");
+    if id.len() > cells {
+        return String::new();
+    }
+    if let Some(label) = clock {
+        let fits = |s: &str| id.len() + s.chars().count() < cells;
+        if fits(label) {
+            return format!("{id} {label}");
+        }
+        if let Some((_, pts)) = label.split_once(" P") {
+            let short = format!("P{pts}");
+            if fits(&short) {
+                return format!("{id} {short}");
+            }
+        }
+    }
+    id
 }
 
 fn timeline_badge(
     category: TimelineItemCategory,
-    is_keyframe: bool,
+    picture: &'static str,
     severity: Option<DiagnosticSeverity>,
 ) -> (IconName, gpui::Hsla, &'static str) {
     if let Some(severity) = severity {
@@ -55,13 +74,13 @@ fn timeline_badge(
         return (icon, severity_color(severity), label);
     }
     match category {
-        TimelineItemCategory::Video if is_keyframe => {
-            (IconName::KeyRound, colors::text_primary(), "KEY")
+        TimelineItemCategory::Video if picture == "KEY" => {
+            (IconName::KeyRound, colors::picture(picture), picture)
         }
-        TimelineItemCategory::Video => (IconName::Film, colors::text_secondary(), "Δ"),
-        TimelineItemCategory::Audio => (IconName::AudioLines, colors::audio_emerald(), "AUD"),
-        TimelineItemCategory::Config => (IconName::FileCode, colors::config_cyan(), "CFG"),
-        TimelineItemCategory::Signaling => (IconName::Radio, colors::ebsp_purple(), "META"),
+        TimelineItemCategory::Video => (IconName::Film, colors::picture(picture), picture),
+        TimelineItemCategory::Audio => (IconName::AudioLines, colors::audio(), "AUD"),
+        TimelineItemCategory::Config => (IconName::FileCode, colors::config(), "CFG"),
+        TimelineItemCategory::Signaling => (IconName::Radio, colors::escape(), "META"),
     }
 }
 
@@ -93,7 +112,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
         true
     }
 
-    fn render(&self, ctx: &TimelineLaneContext<'_>, _window: &mut Window, cx: &App) -> AnyElement {
+    fn render(&self, ctx: &TimelineLaneContext<'_>, window: &mut Window, cx: &App) -> AnyElement {
         let tab = ctx.tab;
         let vp = ctx.viewport;
         let layout = ctx.layout;
@@ -120,54 +139,73 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     TimelineItemCategory::Config => FrameKind::Config,
                     TimelineItemCategory::Signaling => FrameKind::Signaling,
                 };
-                let accent = ctx
-                    .style
-                    .resolve(&StyleTarget::Frame {
-                        kind: frame_kind,
-                        severity: item.severity,
-                        is_propagated: item.is_error_propagated,
-                    })
-                    .accent;
+                let picture = item
+                    .frame_id
+                    .filter(|_| item.category == TimelineItemCategory::Video)
+                    .and_then(|id| tab.session.frame(id))
+                    .map_or("Δ", |frame| analyzer_app::frame_badge(&tab.session, frame));
+                let accent = if item.category == TimelineItemCategory::Video
+                    && item.severity.is_none()
+                    && !item.is_error_propagated
+                {
+                    colors::picture(picture)
+                } else {
+                    ctx.style
+                        .resolve(&StyleTarget::Frame {
+                            kind: frame_kind,
+                            severity: item.severity,
+                            is_propagated: item.is_error_propagated,
+                        })
+                        .accent
+                };
 
                 // The locate target also covers an aggregate packet whose first
                 // frame differs from the selected one. Keep all sibling fragments lit.
                 let is_selected = ctx.selected_idx == Some(i)
                     || (dim == TimelineDimension::Packets
-                        && tab.selection.selected_packet.is_none()
+                        && tab.inspected_packet().is_none()
                         && item.frame_id.is_some()
-                        && item.frame_id == tab.selection.selected_frame);
+                        && item.frame_id == tab.inspected_frame());
                 let in_mark =
                     mark_range.is_some_and(|range| in_marked_range(&tab.session, item, range));
 
                 // Timeline bars represent encoded size. Audio levels come from decoded PCM.
                 let height_frac = (item.byte_len as f32 / max_bytes as f32).clamp(0.18, 1.0);
 
-                let curve_val = match curve_mode {
-                    TimelineCurveOverlay::None => None,
-                    TimelineCurveOverlay::BitrateKbps => {
-                        let dur_ms = (item.duration_us as f32 / 1000.0).max(1.0);
-                        Some((item.byte_len as f32 * 8.0) / dur_ms)
-                    }
-                    TimelineCurveOverlay::DeltaPtsMs => item.delta_pts_ms.map(|v| v as f32),
-                    TimelineCurveOverlay::CtsMs => (item.category == TimelineItemCategory::Video)
-                        .then(|| item.pts_ms.saturating_sub(item.dts_ms) as f32),
+                let timing = item
+                    .frame_id
+                    .and_then(|fid| analyzer_app::TimingPoint::new(&tab.session, fid));
+                let packet_time = item.packet_arrival(&tab.session);
+                let clock = if let Some(us) = packet_time {
+                    Some(analyzer_app::format_micros(us))
+                } else {
+                    timing.as_ref().and_then(|p| {
+                        p.pts
+                            .map(|pts| match p.dts {
+                                Some(dts) if dts != pts => {
+                                    format!("D{} P{}", dts / 1000, pts / 1000)
+                                }
+                                _ => analyzer_app::format_micros(pts),
+                            })
+                            .or_else(|| p.poc.map(|n| format!("POC {n}")))
+                    })
                 };
+                let curve_val = item.curve_value(curve_mode, timing.as_ref());
 
                 let thumbnail = if item.category == TimelineItemCategory::Video {
                     item.frame_id
-                        .and_then(|fid| ctx.engine_store.thumbnail(tab.id, fid))
+                        .and_then(|fid| ctx.pictures.get(&fid).and_then(|image| image.clone()))
                 } else {
                     None
                 };
 
                 DrawItem {
                     index: item.index,
-                    dts_ms: item.dts_ms,
-                    pts_ms: item.pts_ms,
+                    clock,
                     x_span: (x0 * zoom, x1 * zoom),
                     height_frac,
                     category: item.category,
-                    is_keyframe: item.is_keyframe,
+                    picture,
                     severity: item.severity,
                     is_error_propagated: item.is_error_propagated,
                     is_selected,
@@ -176,6 +214,11 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     accent,
                     curve_val,
                     thumbnail,
+                    envelope: item
+                        .frame_id
+                        .and_then(|id| ctx.audio.get(&id))
+                        .copied()
+                        .flatten(),
                 }
             })
             .collect();
@@ -200,6 +243,15 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
 
         let bounds_cell_prepaint = vp.timeline_bounds.clone();
         let mono_font = cx.theme().mono_font_family.clone();
+        let mut caption_style = window.text_style();
+        caption_style.font_family = mono_font.clone();
+        let advance = f32::from(
+            window
+                .text_system()
+                .shape_line("0".into(), px(9.), &[caption_style.to_run(1)], None)
+                .width(),
+        )
+        .max(1.);
 
         // Build non-interactive Lucide badge & monospace #idx / DTS / PTS footer overlay
         // for visible fixed-width cards.
@@ -217,7 +269,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                 }
 
                 // Use a single icon on compact cards, never spill onto a neighbor.
-                let (icon, color, tag) = timeline_badge(d.category, d.is_keyframe, d.severity);
+                let (icon, color, tag) = timeline_badge(d.category, d.picture, d.severity);
                 let video = d.category == TimelineItemCategory::Video;
                 let top_badge = if card_w < 54. || (video && tag.len() > 3 && card_w < 62.) {
                     Icon::new(icon)
@@ -237,10 +289,10 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                             el.px(px(4.0))
                                 .py(px(1.0))
                                 .rounded_sm()
-                                .bg(hsla(0.0, 0.0, 0.04, 0.80))
+                                .bg(colors::bg_panel().opacity(0.94))
                                 .border_1()
                                 .border_color(if d.is_selected {
-                                    colors::accent_blue()
+                                    colors::field()
                                 } else {
                                     colors::border()
                                 })
@@ -258,17 +310,11 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                 };
 
                 // 2. Bottom #idx + DTS/PTS caption
-                let footer_txt = match d.category {
-                    _ if card_w < 72. => format!("#{}", d.index),
-                    TimelineItemCategory::Video => {
-                        if d.dts_ms == d.pts_ms {
-                            format!("#{} {}ms", d.index, d.dts_ms)
-                        } else {
-                            format!("#{} D{} P{}", d.index, d.dts_ms, d.pts_ms)
-                        }
-                    }
-                    _ => format!("#{} {}ms", d.index, d.dts_ms),
-                };
+                let footer_txt = caption(
+                    d.index,
+                    d.clock.as_deref(),
+                    ((card_w - 9.) / advance) as usize,
+                );
 
                 overlays.push(
                     div()
@@ -318,7 +364,8 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
         let click_layout = move_layout.clone();
         let svc_move = ctx.services.clone();
         let svc_click = ctx.services.clone();
-        let vp_up = ctx.services.viewport.clone();
+        let release_layout = click_layout.clone();
+        let svc_up = ctx.services.clone();
         let vp_up_out = ctx.services.viewport.clone();
         let vp_scroll = ctx.services.viewport.clone();
         let vp_pinch = ctx.services.viewport.clone();
@@ -339,97 +386,86 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                     });
                 }
             })
-            .on_mouse_move(move |ev: &gpui::MouseMoveEvent, window, cx| {
-                let (hit, drag_range_update) = {
-                    let store = svc_move.engine.read(cx);
-                    let tab = store.active_tab();
-
-                    let Some(move_layout) =
-                        move_layout.upgrade().filter(|layout| layout.matches(tab))
-                    else {
-                        return;
-                    };
-                    let vp = svc_move.viewport.read(cx);
-                    let hit =
-                        vp.hit_test_timeline_items(&move_layout.spans, total_width, ev.position);
-                    let drag_range = if ev.pressed_button == Some(MouseButton::Left)
-                        && let Some(start_f) = vp.timeline_drag_start_frame
-                        && let Some(hit_idx) = hit
-                        && let Some(end_f) = move_layout
-                            .item(tab, hit_idx)
-                            .and_then(|it| it.frame_id)
-                            .map(|id| id.0 as usize)
-                    {
-                        let next_range = (start_f.min(end_f), start_f.max(end_f));
-                        (tab.normalized_mark_range() != Some(next_range)).then_some(next_range)
-                    } else {
-                        None
-                    };
-                    (hit, drag_range)
+            .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _, cx| {
+                let store = svc_move.engine.read(cx);
+                let tab = store.active_tab();
+                let Some(layout) = move_layout.upgrade().filter(|layout| layout.matches(tab))
+                else {
+                    return;
                 };
-                // Keep the exact pointer for wheel/keyboard scrolling, but repaint only
-                // when crossing a card boundary.
-                svc_move.viewport.update(cx, |v, cx| {
-                    v.timeline_pointer = Some(ev.position);
-                    if hover_idx != hit {
+                let vp = svc_move.viewport.read(cx);
+                let hit = vp.hit_test_timeline_items(&layout.spans, total_width, ev.position);
+                let gesture = if ev.pressed_button == Some(MouseButton::Left) {
+                    match (vp.timeline_gesture, hit.and_then(|i| layout.item(tab, i))) {
+                        (Some(gesture), Some(item)) => gesture.moved(tab, item),
+                        (gesture, _) => gesture,
+                    }
+                } else {
+                    None
+                };
+                svc_move.viewport.update(cx, |vp, cx| {
+                    vp.timeline_pointer = Some(ev.position);
+                    if hover_idx != hit || vp.timeline_gesture != gesture {
+                        vp.timeline_gesture = gesture;
                         cx.notify();
                     }
                 });
-                if let Some(next_range) = drag_range_update {
-                    svc_move.dispatch(AppCommand::SetMarkRange(Some(next_range)), Some(window), cx);
-                }
             })
             .on_mouse_down(
                 MouseButton::Left,
-                move |ev: &gpui::MouseDownEvent, window, cx| {
-                    let hit_info = {
-                        let store = svc_click.engine.read(cx);
-                        let tab = store.active_tab();
-
-                        let Some(click_layout) =
-                            click_layout.upgrade().filter(|layout| layout.matches(tab))
-                        else {
-                            return;
-                        };
-                        svc_click
-                            .viewport
-                            .read(cx)
-                            .hit_test_timeline_items(&click_layout.spans, total_width, ev.position)
-                            .and_then(|idx| click_layout.item(tab, idx))
-                            .map(|item| (item.anchor, item.frame_id.map(|id| id.0 as usize)))
+                move |ev: &gpui::MouseDownEvent, _, cx| {
+                    let store = svc_click.engine.read(cx);
+                    let tab = store.active_tab();
+                    let Some(layout) = click_layout.upgrade().filter(|l| l.matches(tab)) else {
+                        return;
                     };
-                    if let Some((anchor, frame_idx)) = hit_info {
-                        svc_click.dispatch(AppCommand::SelectAnchor(anchor), Some(window), cx);
-                        if ev.modifiers.shift {
-                            svc_click.viewport.update(cx, |vp, _| {
-                                vp.timeline_drag_start_frame = frame_idx;
-                            });
-                            if let Some(f) = frame_idx {
-                                svc_click.dispatch(
-                                    AppCommand::SetMarkRange(Some((f, f))),
-                                    Some(window),
-                                    cx,
-                                );
-                            }
-                        } else {
-                            svc_click.viewport.update(cx, |vp, _| {
-                                vp.timeline_drag_start_frame = None;
-                            });
-                        }
-                    }
+                    let gesture = svc_click
+                        .viewport
+                        .read(cx)
+                        .hit_test_timeline_items(&layout.spans, total_width, ev.position)
+                        .and_then(|i| layout.item(tab, i))
+                        .map(|item| {
+                            crate::stores::viewport::TimelineGesture::start(
+                                tab,
+                                item,
+                                ev.modifiers.shift,
+                            )
+                        });
+                    svc_click.viewport.update(cx, |vp, cx| {
+                        vp.timeline_gesture = gesture;
+                        cx.notify();
+                    });
                 },
             )
-            .on_mouse_up(MouseButton::Left, move |_ev, _w, cx| {
-                if vp_up.read(cx).timeline_drag_start_frame.is_some() {
-                    vp_up.update(cx, |vp, _| {
-                        vp.timeline_drag_start_frame = None;
-                    });
+            .on_mouse_up(MouseButton::Left, move |ev, w, cx| {
+                let Some(gesture) = svc_up.viewport.update(cx, |vp, cx| {
+                    let gesture = vp.timeline_gesture.take();
+                    if gesture.is_some() {
+                        cx.notify()
+                    }
+                    gesture
+                }) else {
+                    return;
+                };
+                let tab = svc_up.engine.read(cx).active_tab();
+                let Some(layout) = release_layout.upgrade().filter(|l| l.matches(tab)) else {
+                    return;
+                };
+                let command = svc_up
+                    .viewport
+                    .read(cx)
+                    .hit_test_timeline_items(&layout.spans, total_width, ev.position)
+                    .and_then(|i| layout.item(tab, i))
+                    .and_then(|item| gesture.finish(tab, item));
+                if let Some(command) = command {
+                    svc_up.dispatch(command, Some(w), cx);
                 }
             })
-            .on_mouse_up_out(MouseButton::Left, move |_ev, _w, cx| {
-                if vp_up_out.read(cx).timeline_drag_start_frame.is_some() {
-                    vp_up_out.update(cx, |vp, _| {
-                        vp.timeline_drag_start_frame = None;
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                if vp_up_out.read(cx).timeline_gesture.is_some() {
+                    vp_up_out.update(cx, |vp, cx| {
+                        vp.timeline_gesture = None;
+                        cx.notify();
                     });
                 }
             })
@@ -499,7 +535,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
 
                             // Card backing surface
                             let bg_col = if d.is_selected {
-                                colors::accent_blue_dim()
+                                colors::field_dim()
                             } else if d.is_hovered {
                                 colors::bg_elevated()
                             } else if d.category == TimelineItemCategory::Config
@@ -525,14 +561,14 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                         point(px(card_x), px(card_y)),
                                         size(px(card_w), px(card_h)),
                                     ),
-                                    colors::accent_blue_dim(),
+                                    colors::field_dim(),
                                 ));
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
                                         point(px(card_x), px(oy)),
                                         size(px(card_w), px(2.5)),
                                     ),
-                                    colors::config_cyan(),
+                                    colors::config(),
                                 ));
                             }
 
@@ -579,17 +615,57 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                         ),
                                         d.accent,
                                     ));
-                                    let bar_w = (card_w * 0.42).clamp(6.0, 26.0);
-                                    let bar_x = card_x + (card_w - bar_w) * 0.5;
-                                    let max_bar_h = (media_h - 22.0).max(6.0);
-                                    let bar_h = (d.height_frac * max_bar_h).clamp(4.0, max_bar_h);
-                                    window.paint_quad(fill(
-                                        gpui::Bounds::new(
-                                            point(px(bar_x), px(card_y + media_h - bar_h - 2.0)),
-                                            size(px(bar_w), px(bar_h)),
-                                        ),
-                                        d.accent,
-                                    ));
+                                    if dim == TimelineDimension::Packets {
+                                        let bar_w = (card_w * 0.42).clamp(6.0, 26.0);
+                                        let bar_x = card_x + (card_w - bar_w) * 0.5;
+                                        let max_bar_h = (media_h - 22.0).max(6.0);
+                                        let bar_h =
+                                            (d.height_frac * max_bar_h).clamp(4.0, max_bar_h);
+                                        window.paint_quad(fill(
+                                            gpui::Bounds::new(
+                                                point(
+                                                    px(bar_x),
+                                                    px(card_y + media_h - bar_h - 2.0),
+                                                ),
+                                                size(px(bar_w), px(bar_h)),
+                                            ),
+                                            d.accent,
+                                        ));
+                                    } else if let Some(peaks) = d.envelope {
+                                        // A fixed, linear full-scale envelope. Do not normalize
+                                        // individual frames or turn a decode failure into silence.
+                                        let width = (card_w - 8.).max(1.);
+                                        let max_bins = (width / 1.5).floor().max(1.) as usize;
+                                        let bins = max_bins.min(peaks.len());
+                                        let pitch = width / bins as f32;
+                                        let h = (media_h - 23.).max(1.);
+                                        let center = card_y + 19. + h / 2.;
+                                        window.paint_quad(fill(
+                                            gpui::Bounds::new(
+                                                point(px(card_x + 4.), px(center - 0.5)),
+                                                size(px(width), px(1.)),
+                                            ),
+                                            d.accent.opacity(0.55),
+                                        ));
+                                        for i in 0..bins {
+                                            let peak = peaks[i * peaks.len() / bins
+                                                ..(i + 1) * peaks.len() / bins]
+                                                .iter()
+                                                .copied()
+                                                .fold(0., f32::max);
+                                            let amp = (peak.min(1.) * h / 2.).max(0.5);
+                                            window.paint_quad(fill(
+                                                gpui::Bounds::new(
+                                                    point(
+                                                        px(card_x + 4. + i as f32 * pitch),
+                                                        px(center - amp),
+                                                    ),
+                                                    size(px((pitch - 0.5).max(1.)), px(amp * 2.)),
+                                                ),
+                                                d.accent,
+                                            ));
+                                        }
+                                    }
                                 }
                                 TimelineItemCategory::Config | TimelineItemCategory::Signaling => {
                                     window.paint_quad(fill(
@@ -609,7 +685,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                         point(px(card_x), px(card_y)),
                                         size(px(card_w), px(3.0)),
                                     ),
-                                    colors::warn_amber(),
+                                    colors::warning(),
                                 ));
                             }
 
@@ -620,7 +696,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                     size(px((card_w - 2.0).max(1.0)), px(footer_h - 1.0)),
                                 ),
                                 if d.is_selected {
-                                    hsla(217.0 / 360.0, 0.72, 0.22, 0.92)
+                                    colors::selected()
                                 } else {
                                     colors::bg_panel()
                                 },
@@ -628,11 +704,11 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
 
                             // Outer border ring (2px accent blue when selected, crimson/amber on fault, subtle border otherwise)
                             let (border_col, bw) = if d.is_selected {
-                                (colors::accent_blue(), 2.0)
+                                (colors::field(), 2.0)
                             } else if d.is_error_propagated
                                 && d.severity != Some(DiagnosticSeverity::Error)
                             {
-                                (colors::warn_amber(), 1.5)
+                                (colors::warning(), 1.5)
                             } else if let Some(severity) = d.severity {
                                 (severity_color(severity), 1.5)
                             } else if d.is_hovered {
@@ -659,7 +735,7 @@ impl TimelineLanePresenter for UnifiedCanvasLane {
                                 pb.line_to(*pt);
                             }
                             if let Ok(path) = pb.build() {
-                                window.paint_path(path, colors::config_cyan());
+                                window.paint_path(path, colors::config());
                             }
                         }
 
@@ -739,6 +815,17 @@ mod tests {
     use analyzer_core::demo;
 
     #[test]
+    fn filmstrip_fits_whole_values_and_distinguishes_b_frames() {
+        let clock = Some("D1794954 P1794988");
+        assert_eq!(caption(137861, clock, 26), "#137861 D1794954 P1794988");
+        assert_eq!(caption(137861, clock, 18), "#137861 P1794988");
+        assert_eq!(caption(137861, clock, 10), "#137861");
+        assert_eq!(caption(137861, clock, 5), "");
+        let (_, color, tag) = timeline_badge(TimelineItemCategory::Video, "B", None);
+        assert_eq!((color, tag), (colors::bidirectional(), "B"));
+    }
+
+    #[test]
     fn diagnostic_badges_override_media_kind_without_promoting_warnings() {
         use DiagnosticSeverity::*;
         for category in [
@@ -747,16 +834,16 @@ mod tests {
             TimelineItemCategory::Signaling,
         ] {
             for (level, color, label) in [
-                (Error, colors::error_crimson(), "ERR"),
-                (Warning, colors::warn_amber(), "WARN"),
-                (Info, colors::config_cyan(), "INFO"),
+                (Error, colors::danger(), "ERR"),
+                (Warning, colors::warning(), "WARN"),
+                (Info, colors::config(), "INFO"),
             ] {
-                let (_, actual_color, actual_label) = timeline_badge(category, true, Some(level));
+                let (_, actual_color, actual_label) = timeline_badge(category, "KEY", Some(level));
                 assert_eq!((actual_color, actual_label), (color, label));
             }
         }
         assert_eq!(
-            timeline_badge(TimelineItemCategory::Video, true, None).2,
+            timeline_badge(TimelineItemCategory::Video, "KEY", None).2,
             "KEY"
         );
     }

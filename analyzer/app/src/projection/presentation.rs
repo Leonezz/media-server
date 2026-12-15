@@ -1,0 +1,359 @@
+//! Continuous presentation-time lanes. A point is an indexed media record,
+//! never a configuration, synthetic spacing, or packet arrival timestamp.
+//! Source order is retained separately for the record strip and for export.
+use std::{collections::BTreeMap, ops::Range};
+
+use analyzer_core::{
+    AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, MediaFrame, SliceKind, TrackId,
+    TrackKind,
+};
+
+use crate::SessionState;
+
+/// A keyframe flag alone cannot distinguish the various inter pictures.
+pub fn frame_badge(session: &AnalysisSession, frame: &MediaFrame) -> &'static str {
+    if frame.kind != FrameKind::VideoDelta {
+        return frame.kind.short_badge();
+    }
+    let Some(picture) = session.picture_references(frame.id) else {
+        return "Δ";
+    };
+    let Some(first) = picture.slices.first() else {
+        return "Δ";
+    };
+    if picture
+        .slices
+        .iter()
+        .any(|s| s.slice_type != first.slice_type)
+    {
+        return "Mix";
+    }
+    match first.slice_type {
+        SliceKind::I => "I",
+        SliceKind::P => "P",
+        SliceKind::B => "B",
+        SliceKind::SP => "SP",
+        SliceKind::SI => "SI",
+    }
+}
+
+pub(super) fn declared_duration(session: &AnalysisSession, frame: &MediaFrame) -> Option<i64> {
+    if frame.kind == FrameKind::Audio
+        && let Some(us) = session.audio_duration_us(frame.id)
+        && us > 0
+    {
+        return i64::try_from(us).ok();
+    }
+    frame.duration_ms.filter(|&ms| ms > 0)?.checked_mul(1000)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentationPoint {
+    pub at: i64,
+    pub id: FrameId,
+    /// Measured or declared duration, in microseconds. Zero means unavailable.
+    pub duration: u32,
+}
+impl PresentationPoint {
+    pub fn end(self) -> i64 {
+        self.at.saturating_add(i64::from(self.duration))
+    }
+    fn key(&self) -> (i64, FrameId) {
+        (self.at, self.id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresentationTrack {
+    pub id: TrackId,
+    pub kind: TrackKind,
+    /// Without a common sender clock, RTP tracks have independent time origins.
+    pub local_clock: bool,
+    points: Vec<PresentationPoint>,
+    /// A future B picture can move this boundary back into the prior batch.
+    ordered: usize,
+    end: i64,
+    longest: u32,
+}
+
+impl PresentationTrack {
+    pub fn points(&self) -> &[PresentationPoint] {
+        &self.points
+    }
+    pub fn extent(&self) -> Range<i64> {
+        let first = self.points[0].at;
+        first..self.end.max(first.saturating_add(1))
+    }
+    /// Ordered insertion points, including duplicate timestamps at either end.
+    pub fn interval(&self, lo: i64, hi: i64) -> &[PresentationPoint] {
+        if hi < lo {
+            return &[];
+        }
+        let start = self.points.partition_point(|p| p.at < lo);
+        let end = self.points.partition_point(|p| p.at <= hi);
+        &self.points[start..end]
+    }
+    pub fn visible(&self, window: Range<i64>) -> &[PresentationPoint] {
+        let lo = if self.kind == TrackKind::Audio {
+            window.start.saturating_sub(self.longest.into())
+        } else {
+            window.start
+        };
+        let points = self.interval(lo, window.end);
+        // A leading frame may straddle the left edge. Never stretch an
+        // audio frame all the way to the next timestamp after a dropout.
+        let first = points
+            .iter()
+            .position(|p| p.at >= window.start || p.end() > window.start)
+            .unwrap_or(points.len());
+        &points[first..]
+    }
+    pub fn nearest(&self, at: i64) -> Option<PresentationPoint> {
+        let i = self.points.partition_point(|p| p.at < at);
+        let left = i.checked_sub(1).and_then(|j| self.points.get(j));
+        let right = self.points.get(i);
+        left.into_iter()
+            .chain(right)
+            .min_by_key(|p| (p.at.abs_diff(at), p.id))
+            .copied()
+    }
+    pub fn neighbors(&self, at: i64) -> [Option<PresentationPoint>; 2] {
+        let next = self.points.partition_point(|p| p.at < at);
+        [
+            next.checked_sub(1)
+                .and_then(|i| self.points.get(i))
+                .copied(),
+            self.points.get(next).copied(),
+        ]
+    }
+
+    /// An unknown video duration may be bounded by the following picture.
+    /// Audio never stretches to fill a missing interval.
+    pub(crate) fn covering(&self, at: i64) -> Option<PresentationPoint> {
+        if self.kind == TrackKind::Audio {
+            return self.hit(at);
+        }
+        let [left, right] = self.neighbors(at);
+        if let Some(p) = right
+            && p.at == at
+        {
+            return Some(p);
+        }
+        left.filter(|p| p.end() > at || (p.duration == 0 && right.is_some()))
+    }
+
+    pub fn hit(&self, at: i64) -> Option<PresentationPoint> {
+        if self.kind != TrackKind::Audio {
+            return self.nearest(at);
+        }
+        let end = self.points.partition_point(|p| p.at <= at);
+        self.points[..end]
+            .iter()
+            .rev()
+            .take_while(|p| p.at.abs_diff(at) <= u64::from(self.longest))
+            .find(|p| p.at == at || p.end() > at)
+            .copied()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PresentationIndex {
+    tracks: BTreeMap<TrackId, PresentationTrack>,
+}
+
+impl PresentationIndex {
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+    pub fn track(&self, id: TrackId) -> Option<&PresentationTrack> {
+        self.tracks.get(&id)
+    }
+    pub fn tracks(&self) -> impl Iterator<Item = &PresentationTrack> {
+        self.tracks.values()
+    }
+
+    /// Record and clock views share one timing measurement. The frame
+    /// projection calls this only for media with a real timestamp.
+    pub(super) fn push(
+        &mut self,
+        frame: &MediaFrame,
+        time: FrameTime,
+        duration_us: Option<i64>,
+    ) -> i64 {
+        let point = PresentationPoint {
+            at: time.micros(),
+            id: frame.id,
+            duration: duration_us
+                .and_then(|us| u32::try_from(us).ok())
+                .unwrap_or(0),
+        };
+        let track = self
+            .tracks
+            .entry(frame.track_id)
+            .or_insert_with(|| PresentationTrack {
+                id: frame.track_id,
+                kind: if frame.kind == FrameKind::Audio {
+                    TrackKind::Audio
+                } else {
+                    TrackKind::Video
+                },
+                local_clock: matches!(time.domain, ClockDomain::RtpClock { .. }),
+                points: Vec::new(),
+                ordered: 0,
+                end: i64::MIN,
+                longest: 0,
+            });
+        let sorted = &track.points[..track.ordered];
+        if sorted.last().is_some_and(|last| last.key() > point.key()) {
+            track.ordered = sorted.partition_point(|p| p.key() <= point.key());
+        } else if track.ordered == track.points.len() {
+            track.ordered += 1;
+        }
+        track.longest = track.longest.max(point.duration);
+        track.end = track.end.max(point.end());
+        track.points.push(point);
+        point.at
+    }
+
+    pub(super) fn finish_append(&mut self) {
+        for track in self.tracks.values_mut() {
+            track.points[track.ordered..].sort_unstable_by_key(PresentationPoint::key);
+            track.ordered = track.points.len();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PresentationLanes<'a> {
+    pub video: Option<&'a PresentationTrack>,
+    pub audio: Option<&'a PresentationTrack>,
+}
+
+impl PresentationLanes<'_> {
+    pub fn extent(self) -> Option<Range<i64>> {
+        self.video
+            .into_iter()
+            .chain(self.audio)
+            .map(|track| track.extent())
+            .reduce(|l, r| l.start.min(r.start)..l.end.max(r.end))
+    }
+    /// A time selection maps to the smallest continuous source interval
+    /// covering all matching records, including reordered B frames.
+    pub(crate) fn records(
+        self,
+        first: i64,
+        last: i64,
+        visible: impl Fn(FrameId) -> bool,
+    ) -> Option<(usize, usize)> {
+        let (lo, hi) = (first.min(last), first.max(last));
+        self.video
+            .into_iter()
+            .chain(self.audio)
+            .flat_map(|track| track.visible(lo..hi))
+            // Durations can differ across a configuration boundary. A short
+            // audio frame can have ended even if an earlier one overlaps.
+            .filter(|p| (p.at >= lo || p.end() > lo) && visible(p.id))
+            .map(|p| p.id.0 as usize)
+            .map(|id| (id, id))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+}
+
+impl SessionState {
+    pub fn presentation_position(&self) -> Option<(TrackId, i64)> {
+        if let analyzer_core::EntityAnchor::TrackTime { track, pts_us } = self.selection.anchor {
+            return Some((track, pts_us));
+        }
+        let id = self.inspected_frame()?;
+        Some((
+            self.session.frame(id)?.track_id,
+            self.session.frame_time(id)?.micros(),
+        ))
+    }
+
+    pub fn presentation_lanes(&self) -> PresentationLanes<'_> {
+        let index = &self.timeline_model.presentation;
+        let selected = self.presentation_position().map(|(track, _)| track);
+        let visible = |lane: &PresentationTrack| {
+            !self.filter.hidden_tracks.contains(&lane.id)
+                && match lane.kind {
+                    TrackKind::Video => self.timeline_type_filter.video,
+                    TrackKind::Audio => self.timeline_type_filter.audio,
+                    _ => false,
+                }
+        };
+        let main = selected
+            .and_then(|id| index.track(id))
+            .filter(|t| visible(t))
+            .or_else(|| index.tracks().find(|t| visible(t)));
+        let lane = |kind| {
+            let main = main?;
+            if main.kind == kind {
+                Some(main)
+            } else if main.local_clock {
+                None
+            } else {
+                index
+                    .tracks()
+                    .find(|track| !track.local_clock && track.kind == kind && visible(track))
+            }
+        };
+        PresentationLanes {
+            video: lane(TrackKind::Video),
+            audio: lane(TrackKind::Audio),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_core::demo;
+
+    #[test]
+    fn real_gaps_remain_unselectable_and_exact_boundaries_choose_the_next_frame() {
+        let mut session =
+            AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap();
+        session.frames[5].pts_ms = 33;
+        session.frames[9].pts_ms = 54;
+        session.frames[7].pts_ms = 66;
+        let index = crate::build_timeline_model(&session).presentation;
+        let track = index.tracks().find(|t| t.kind == TrackKind::Audio).unwrap();
+        assert_eq!(track.hit(132_000), None);
+        assert_eq!(track.hit(0).unwrap().id, FrameId(4));
+        assert_eq!(
+            track.hit(track.points()[1].at).unwrap().id,
+            track.points()[1].id
+        );
+        assert!(track.visible(126_000..140_000).is_empty());
+        let video = index.tracks().find(|t| t.kind == TrackKind::Video).unwrap();
+        let ids = video
+            .interval(53_000, 67_000)
+            .iter()
+            .map(|p| p.id.0)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [9, 7]);
+        let lanes = PresentationLanes {
+            video: Some(video),
+            audio: Some(track),
+        };
+        // Audio #6 starts before the drag but still plays at 54 ms.
+        assert_eq!(track.hit(54_000).unwrap().id, FrameId(6));
+        assert_eq!(lanes.records(66_000, 54_000, |_| true), Some((6, 9)));
+        assert_eq!(
+            PresentationLanes {
+                video: Some(video),
+                audio: None
+            }
+            .records(66_000, 54_000, |_| true),
+            Some((7, 9))
+        );
+        assert_eq!(
+            lanes.records(66_000, 54_000, |id| id == FrameId(9)),
+            Some((9, 9))
+        );
+        assert_eq!(lanes.records(1_000, 4_000, |_| true), Some((4, 4)));
+        assert_eq!(lanes.records(1_000, 4_000, |_| false), None);
+        assert_eq!(lanes.records(126_000, 140_000, |_| true), None);
+    }
+}

@@ -1,0 +1,470 @@
+//! Each lane uses the selected record's absolute media byte coordinates.
+//! Only verified HTTP payload intersects this axis. Framing stays in the wire
+//! view, and each intersection retains its wire address for inspection.
+use std::ops::Range;
+
+use analyzer_core::{FrameId, FrameKind, InputFormat, MediaFrame, SubUnitKind};
+
+use crate::{
+    AppEffect, ByteDomain, ByteProjection, SessionState, SyntaxLayer, SyntaxLayers, TimingField,
+};
+
+#[derive(Debug)]
+pub struct RecordMap {
+    pub frame: FrameId,
+    pub range: Range<usize>,
+    /// The single byte cursor and full field can identify different sets
+    /// of transport records. Both remain in absolute media coordinates.
+    pub cursor: Option<usize>,
+    pub field_span: Option<Range<usize>>,
+    pub lanes: Vec<RecordLane>,
+    pub layers: SyntaxLayers,
+}
+
+#[derive(Debug)]
+pub struct RecordLane {
+    pub layer: SyntaxLayer,
+    pub label: String,
+    pub parts: Vec<RecordPart>,
+    pub omitted: usize,
+}
+
+#[derive(Debug)]
+pub struct RecordPart {
+    pub label: String,
+    pub range: Range<usize>,
+    pub field: TimingField,
+    pub received_at: Option<usize>,
+    pub damaged: bool,
+}
+
+impl RecordPart {
+    fn media(label: impl Into<String>, range: Range<usize>) -> Self {
+        let field = TimingField::Media {
+            start: range.start,
+            end: range.end,
+        };
+        Self {
+            label: label.into(),
+            range,
+            field,
+            received_at: None,
+            damaged: false,
+        }
+    }
+}
+
+impl RecordMap {
+    /// Keep the original scale and the area surrounding the cursor even for a
+    /// highly fragmented record. Missing intervals remain blank.
+    const MAX_PARTS: usize = 64;
+
+    pub fn field_overlap(&self, part: &RecordPart) -> Option<Range<usize>> {
+        let field = self.field_span.as_ref()?;
+        let overlap = field.start.max(part.range.start)..field.end.min(part.range.end);
+        (!overlap.is_empty()).then_some(overlap)
+    }
+
+    fn lane(&mut self, layer: SyntaxLayer, label: &str, mut parts: Vec<RecordPart>) {
+        parts.retain(|p| inside(&self.range, &p.range));
+        if parts.is_empty() {
+            return;
+        }
+        let omitted = parts.len().saturating_sub(Self::MAX_PARTS);
+        if omitted > 0 {
+            let focus = self
+                .cursor
+                .map_or(0, |cursor| parts.partition_point(|p| p.range.end <= cursor));
+            let start = focus.saturating_sub(Self::MAX_PARTS / 2).min(omitted);
+            parts = parts.drain(start..start + Self::MAX_PARTS).collect();
+        }
+        self.layers = self.layers.with(layer, true);
+        self.lanes.push(RecordLane {
+            layer,
+            label: label.to_owned(),
+            parts,
+            omitted,
+        });
+    }
+}
+
+fn inside(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    !inner.is_empty() && inner.start >= outer.start && inner.end <= outer.end
+}
+
+/// Convert both endpoints. A local span cannot cover a hole in the requested
+/// domain just because its first byte can be mapped.
+fn translate(range: Range<usize>, map: impl Fn(usize) -> Option<usize>) -> Option<Range<usize>> {
+    if range.is_empty() {
+        return None;
+    }
+    let out = map(range.start)?..map(range.end - 1)?.checked_add(1)?;
+    (out.len() == range.len()).then_some(out)
+}
+
+impl SessionState {
+    pub fn can_map_record(&self) -> bool {
+        matches!(
+            self.session.format,
+            InputFormat::Flv
+                | InputFormat::Ivf
+                | InputFormat::AnnexBH264
+                | InputFormat::AnnexBHevc
+                | InputFormat::AacAdts
+                | InputFormat::Av1Obu
+        ) && self
+            .inspected_frame()
+            .and_then(|id| self.session.frame(id))
+            .is_some_and(|f| inside(&(0..self.session.source.len()), &f.byte_range))
+    }
+
+    fn media_projection(&self) -> Option<ByteProjection> {
+        let p = self.project_bytes(self.inspect_view.as_ref()?, Some(ByteDomain::Media));
+        (p.domain == ByteDomain::Media).then_some(p)
+    }
+
+    pub(super) fn select_media_range(&mut self, range: Range<usize>) -> Vec<AppEffect> {
+        // An HTTP packet row can be selected before its syntax is loaded.
+        // Opening a split tag switches the local offsets to the assembled tag.
+        if let Some(id) = self.selection.selected_node_id
+            && self
+                .inspect_view
+                .as_ref()
+                .is_some_and(|view| view.transport_packet(id).is_some())
+        {
+            self.expand_transport_packet(id);
+        }
+        let local = |tab: &Self| {
+            let p = tab.media_projection()?;
+            translate(range.clone(), |b| p.to_local(b))
+        };
+        if let Some(span) = local(self) {
+            // Keep a mounted HTTP packet and the selected byte domain intact.
+            self.inspect_byte_range(span);
+            return vec![];
+        }
+        let Some(anchor) = self.session.media_byte_anchor(range.start) else {
+            return vec![];
+        };
+        let effects = self.select_anchor(anchor, false);
+        if let Some(span) = local(self) {
+            self.inspect_byte_range(span);
+        }
+        effects
+    }
+
+    pub fn record_map(&self) -> Option<RecordMap> {
+        if !self.can_map_record() {
+            return None;
+        }
+        let f = self.session.frame(self.inspected_frame()?)?;
+        let projection = self.media_projection();
+        let view = self.inspect_view.as_ref();
+        let node = view
+            .and_then(|view| view.tree.get(self.selection.selected_node_id?))
+            .filter(|node| node.span.effective_bits > 0);
+        let field_span = node
+            .filter(|node| node.parent.is_some())
+            .and_then(|node| {
+                let p = projection.as_ref()?;
+                translate(node.span.byte_range(), |b| p.to_display(b))
+            })
+            .filter(|span| inside(&f.byte_range, span));
+        let cursor = self
+            .selection
+            .selected_byte_offset
+            .or_else(|| Some(node?.span.byte_range().start))
+            .and_then(|b| projection.as_ref()?.to_display(b))
+            .filter(|b| f.byte_range.contains(b));
+        let mut map = RecordMap {
+            frame: f.id,
+            range: f.byte_range.clone(),
+            cursor,
+            field_span,
+            lanes: vec![],
+            layers: SyntaxLayers::NONE,
+        };
+        let http = self
+            .frame_http_spans(f)
+            .into_iter()
+            .filter_map(|part| {
+                let http = self.session.transport_event(part.record)?.http.as_ref()?;
+                let number = http.chunk_number.unwrap_or(part.record.0 as usize);
+                Some(RecordPart {
+                    label: format!("{} #{number}", http.kind.label()),
+                    field: TimingField::Http(part.record),
+                    range: part.media,
+                    received_at: Some(part.wire.start),
+                    damaged: false,
+                })
+            })
+            .collect();
+        map.lane(SyntaxLayer::Transport, "HTTP", http);
+        let mut header_end = None;
+        let mut prefixes = vec![];
+        if let (Some(view), Some(p)) = (view, projection.as_ref()) {
+            for node in &view.tree.nodes {
+                if !matches!(node.name(), "tag_header" | "nalu_length")
+                    || node.span.effective_bits == 0
+                {
+                    continue;
+                }
+                let Some(span) = translate(node.span.byte_range(), |b| p.to_display(b)) else {
+                    continue;
+                };
+                if !inside(&f.byte_range, &span) {
+                    continue;
+                }
+                if node.name() == "tag_header"
+                    && span.start == f.byte_range.start
+                    && span.end <= f.payload_range.start
+                {
+                    header_end = Some(span.end);
+                } else if node.name() == "nalu_length" && inside(&f.payload_range, &span) {
+                    prefixes.push(RecordPart::media("NAL length", span));
+                }
+            }
+        }
+        if matches!(self.session.format, InputFormat::Flv | InputFormat::Ivf) {
+            let mut parts = vec![];
+            let start = f.byte_range.start;
+            let payload = &f.payload_range;
+            if let Some(end) = header_end {
+                parts.push(RecordPart::media("Tag header", start..end));
+                parts.push(RecordPart::media("Media header", end..payload.start));
+            } else {
+                parts.push(RecordPart::media("Header", start..payload.start));
+            }
+            parts.push(RecordPart::media(
+                if f.kind == FrameKind::Script {
+                    "Script data"
+                } else {
+                    "Payload"
+                },
+                payload.clone(),
+            ));
+            map.lane(
+                SyntaxLayer::Container,
+                self.session.format.short_label(),
+                parts,
+            );
+        }
+        if self.session.format.is_annex_b()
+            || !matches!(f.kind, FrameKind::Script | FrameKind::Signaling)
+        {
+            map.lane(
+                SyntaxLayer::Codec,
+                f.codec.short_name(),
+                self.coded_parts(f, prefixes),
+            );
+        }
+        if map.lanes.is_empty() {
+            map.lane(
+                SyntaxLayer::Container,
+                "Record",
+                vec![RecordPart::media("Stored bytes", map.range.clone())],
+            );
+        }
+        Some(map)
+    }
+
+    fn coded_parts(&self, f: &MediaFrame, mut parts: Vec<RecordPart>) -> Vec<RecordPart> {
+        let format = self.session.format;
+        let annex = format.is_annex_b();
+        let adts = format == InputFormat::AacAdts;
+        let data = if annex || adts {
+            &f.byte_range
+        } else {
+            &f.payload_range
+        };
+        if !inside(&f.byte_range, data) {
+            return vec![];
+        }
+        if adts {
+            return vec![
+                RecordPart::media("ADTS header", data.start..f.payload_range.start),
+                RecordPart::media("AAC payload", f.payload_range.clone()),
+            ];
+        }
+        for id in &f.sub_units {
+            let Some(unit) = self.session.sub_unit(*id) else {
+                continue;
+            };
+            // Configuration records can include inner parameter sets on the
+            // same lane. Prefer the individual indexed sets, leaving their
+            // surrounding bytes labeled as configuration.
+            if !inside(data, &unit.byte_range)
+                || (unit.byte_range == *data && f.sub_units.len() > 1)
+            {
+                continue;
+            }
+            let truncated = f.is_corrupted
+                && unit.kind == SubUnitKind::RawPayload
+                && matches!(
+                    unit.inspect_target,
+                    analyzer_core::InspectTarget::H264Nalu
+                        | analyzer_core::InspectTarget::H264Sps
+                        | analyzer_core::InspectTarget::H264Pps
+                        | analyzer_core::InspectTarget::HevcNalu
+                );
+            let label = match unit.kind {
+                SubUnitKind::H264Nalu { .. } | SubUnitKind::HevcNalu { .. } => "NAL",
+                SubUnitKind::Av1Obu { .. } => "OBU",
+                _ if truncated => "Truncated NAL",
+                _ if f.kind == FrameKind::Config => "Configuration",
+                _ => "Payload",
+            };
+            let mut part = RecordPart::media(label, unit.byte_range.clone());
+            part.damaged = truncated;
+            parts.push(part);
+        }
+        parts.sort_by_key(|part| (part.range.start, part.range.end));
+        let mut result = Vec::with_capacity(parts.len() + 1);
+        let mut cursor = data.start;
+        let other = if f.kind == FrameKind::Config {
+            "Configuration"
+        } else {
+            "Payload"
+        };
+        for part in parts {
+            if part.range.start < cursor {
+                continue;
+            }
+            if cursor < part.range.start {
+                let bytes = cursor..part.range.start;
+                let label = if annex { "Start code" } else { other };
+                result.push(RecordPart::media(label, bytes));
+            }
+            cursor = part.range.end;
+            result.push(part);
+        }
+        if cursor < data.end {
+            result.push(RecordPart::media(other, cursor..data.end));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AnalysisView, AppCommand, WorkspaceEngine};
+    use analyzer_core::{AnalysisSession, ByteSource, EntityAnchor, demo};
+
+    #[test]
+    fn every_stored_part_remains_addressable_in_a_mounted_or_plain_record() {
+        let source = demo::http_flv_demo(demo::build_demo_flv_bytes()).unwrap();
+        let n = source.frames.len();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("example".into(), None, source)]);
+        for i in 0..n {
+            let frame = FrameId(i as u32);
+            engine.reduce(AppCommand::OpenInView {
+                view: AnalysisView::Bitstream,
+                anchor: EntityAnchor::Frame(frame),
+            });
+            let map = engine.active_tab().record_map().unwrap();
+            assert!(!map.range.is_empty());
+            for row in &map.lanes {
+                assert_eq!(row.omitted, 0);
+                assert!(
+                    row.parts
+                        .windows(2)
+                        .all(|p| p[0].range.end <= p[1].range.start)
+                );
+                for part in &row.parts {
+                    assert!(inside(&map.range, &part.range));
+                    engine.reduce(AppCommand::SelectTimingField {
+                        frame,
+                        field: part.field,
+                    });
+                    let tab = engine.active_tab();
+                    assert_eq!(tab.inspected_frame(), Some(frame), "{frame:?} {part:?}");
+                    assert_eq!(
+                        tab.record_map().unwrap().cursor,
+                        Some(part.range.start),
+                        "{frame:?} {part:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_multi_slice_annex_b_picture_can_open_the_second_packet_at_its_start_code() {
+        // Two libx264 IDR slices with unlike prefix lengths.
+        let bytes = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a, 0xda, 0x25, 0xb0, 0x11, 0, 0, 3, 0, 1, 0, 0, 3, 0,
+            0x3c, 0x0f, 0x12, 0x26, 0xa0, 0, 0, 1, 0x68, 0xce, 0x0f, 0xc8, 0, 0, 0, 1, 0x65, 0x88,
+            0x84, 0x3a, 0x26, 0x28, 0, 9, 2, 0xc9, 0xe0, 0, 0, 1, 0x65, 0x62, 0x21, 0x0e, 0x89,
+            0x8a, 0, 2, 0x40, 0xb2, 0x78,
+        ];
+        let source = AnalysisSession::from_source(
+            ByteSource::from_bytes("slices", bytes.into()),
+            InputFormat::AnnexBH264,
+        )
+        .unwrap();
+        let frame = source
+            .frames
+            .iter()
+            .find(|f| f.packet_ids.len() == 2)
+            .unwrap();
+        let second = frame.packet_ids[1];
+        let frame = frame.id;
+        let (mut engine, _) = WorkspaceEngine::new(vec![("slices".into(), None, source)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::Frame(frame),
+        });
+        let before = engine.active_tab().current_position();
+        let map = engine.active_tab().record_map().unwrap();
+        assert_eq!(map.lanes.len(), 1);
+        let parts = &map.lanes[0].parts;
+        assert_eq!(
+            parts.iter().map(|p| p.range.len()).collect::<Vec<_>>(),
+            [4, 11, 3, 11]
+        );
+        engine.reduce(AppCommand::SelectTimingField {
+            frame,
+            field: parts[2].field,
+        });
+        let tab = engine.active_tab();
+        let view = tab.inspect_view.as_ref().unwrap();
+        assert_eq!(tab.inspected_frame(), Some(frame));
+        assert_eq!(tab.inspected_packet(), Some(second));
+        assert_eq!(
+            view.tree
+                .get(tab.selection.selected_node_id.unwrap())
+                .unwrap()
+                .name(),
+            "start_code"
+        );
+        assert_eq!(tab.record_map().unwrap().cursor, Some(parts[2].range.start));
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), before);
+    }
+
+    #[test]
+    fn capping_the_control_count_preserves_absolute_offsets_near_the_last_byte() {
+        let mut map = RecordMap {
+            frame: FrameId(1),
+            range: 32..232,
+            cursor: Some(231),
+            field_span: None,
+            lanes: vec![],
+            layers: SyntaxLayers::NONE,
+        };
+        map.lane(
+            SyntaxLayer::Codec,
+            "AV1",
+            (32..232)
+                .map(|i| RecordPart::media("OBU", i..i + 1))
+                .collect(),
+        );
+        let lane = &map.lanes[0];
+        assert_eq!(lane.parts.len(), 64);
+        assert_eq!(lane.omitted, 136);
+        assert_eq!(lane.parts[0].range, 168..169);
+        assert_eq!(lane.parts.last().unwrap().range, 231..232);
+        assert_eq!(map.range, 32..232);
+    }
+}

@@ -1,4 +1,4 @@
-use analyzer_app::{AppCommand, InspectorTab, StageDataKind, WorkspaceMode};
+use analyzer_app::{AnalysisView, AppCommand, InspectorTab, StageDataKind};
 use analyzer_core::{ByteBacking, InspectTarget};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement,
@@ -7,14 +7,13 @@ use gpui::{
 use gpui_kit::component::{Sizable as _, button::Button, theme::ActiveTheme as _};
 
 use crate::{
-    actions::ToggleReviewMode,
     components::StatusBadge,
+    components::slots::{StageShell, StageSlotContribution},
+    design::colors,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
         stage::{render_entity_diagnostics, render_summary_section, render_syntax_highlights},
     },
-    slots::{StageShell, StageSlotContribution},
-    theme::colors,
 };
 
 /// The three stages share layout, but each can be replaced independently.
@@ -139,9 +138,7 @@ impl StagePresenter for MessageStagePresenter {
                             .label(label)
                             .tooltip("Open fields and their bytes in Syntax & Hex")
                             .on_click(move |_, window, cx| {
-                                if svc.engine.read(cx).engine.mode == WorkspaceMode::Review {
-                                    window.dispatch_action(Box::new(ToggleReviewMode), cx);
-                                }
+                                svc.dispatch(AppCommand::SetAnalysisView(AnalysisView::Bitstream), Some(window), cx);
                                 svc.dispatch(
                                     AppCommand::SetInspectorTab(InspectorTab::SyntaxHex),
                                     Some(window),
@@ -161,10 +158,8 @@ impl StagePresenter for MessageStagePresenter {
                                 .outline()
                                 .tooltip("Expand the data in Syntax & Hex and the Transport list. The count includes partial packets.")
                                 .on_click(move |_, window, cx| {
-                                    if svc.engine.read(cx).engine.mode == WorkspaceMode::Review {
-                                        window.dispatch_action(Box::new(ToggleReviewMode), cx);
-                                    }
-                                    svc.dispatch(AppCommand::RevealTransportPackets(id), Some(window), cx);
+                                    svc.dispatch(AppCommand::SetAnalysisView(AnalysisView::Bitstream), Some(window), cx);
+                                svc.dispatch(AppCommand::RevealTransportPackets(id), Some(window), cx);
                                 }),
                         )
                     }),

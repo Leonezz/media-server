@@ -1,0 +1,151 @@
+use super::*;
+
+impl BitstreamView {
+    pub(super) fn render_problems_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.services.engine.read(cx).active_tab();
+        let session = tab.session.clone();
+        if session.diagnostics.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(colors::text_secondary())
+                .child("No problems detected in this session")
+                .into_any_element();
+        }
+        let selected = tab.selection.selected_issue;
+        let target = (tab.id, selected);
+        if self.problem_target != Some(target) {
+            self.problem_scroll.scroll_to_item(
+                selected.map_or(0, |id| id.0 as usize),
+                ScrollStrategy::Nearest,
+            );
+            self.problem_target = Some(target);
+        }
+
+        let services = self.services.clone();
+        gpui::uniform_list(
+            ("problems", tab.id.0),
+            session.diagnostics.len(),
+            move |range, _, _| {
+                range
+                    .map(|idx| {
+                        let issue = &session.diagnostics[idx];
+                        let id = issue.id;
+                        let selected = selected == Some(id);
+                        let severity = issue.severity;
+                        let color = match severity {
+                            DiagnosticSeverity::Error => colors::danger(),
+                            DiagnosticSeverity::Warning => colors::warning(),
+                            DiagnosticSeverity::Info => colors::config(),
+                        };
+                        let location = match (issue.frame_id, issue.packet_id) {
+                            (Some(frame), Some(packet)) => {
+                                format!("Frame #{} · Packet #{}", frame.0, packet.0)
+                            }
+                            (Some(frame), None) => format!("Frame #{}", frame.0),
+                            (None, Some(packet)) => format!("Packet #{}", packet.0),
+                            (None, None) => "Session".to_owned(),
+                        };
+                        let tooltip = format!("{} · {}\n{}", issue.code, issue.title, issue.detail);
+                        let svc = services.clone();
+                        div()
+                            .id(("problem-row", idx))
+                            .w_full()
+                            .h(px(56.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .border_b_1()
+                            .border_color(colors::border())
+                            .bg(if selected {
+                                colors::field_dim()
+                            } else {
+                                colors::bg_panel()
+                            })
+                            .when(!selected, |el| {
+                                el.hover(|style| style.bg(colors::bg_elevated()))
+                            })
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .on_click(move |_ev, window, cx| {
+                                svc.dispatch(
+                                    AppCommand::SelectAnchor(EntityAnchor::Issue(id)),
+                                    Some(window),
+                                    cx,
+                                );
+                            })
+                            .child(
+                                div()
+                                    .w(px(54.))
+                                    .flex_none()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(severity.label()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(issue.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_color(colors::text_muted())
+                                                    .child(issue.code.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(colors::text_secondary())
+                                            .child(issue.detail.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap_1()
+                                    .text_color(colors::text_secondary())
+                                    .child(location)
+                                    .when_some(issue.timestamp_ms, |el, ms| {
+                                        el.child(
+                                            div()
+                                                .text_color(colors::text_muted())
+                                                .child(format!("{ms} ms")),
+                                        )
+                                    }),
+                            )
+                    })
+                    .collect()
+            },
+        )
+        .track_scroll(&self.problem_scroll)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .into_any_element()
+    }
+}

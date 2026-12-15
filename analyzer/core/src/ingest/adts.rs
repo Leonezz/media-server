@@ -16,6 +16,13 @@ use crate::{
 
 /// Ingest raw ISO/IEC 13818-7 AAC ADTS frames (`0xFFF` syncword).
 pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    ingest_aac_adts_observed(source, &mut ())
+}
+
+pub(super) fn ingest_aac_adts_observed(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     let first = match AdtsHeader::parse(bytes) {
         Ok(header) => Some(header),
@@ -57,6 +64,10 @@ pub fn ingest_aac_adts(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let mut offset = 0;
     let mut ticks = 0u64;
     while offset < bytes.len() {
+        observer.checkpoint(crate::IndexPhase::Reading {
+            offset,
+            bytes: bytes.len(),
+        })?;
         let remaining = &bytes[offset..];
         let parsed = AdtsFrame::parse(remaining);
         // A damaged CRC table or short payload need not discard a readable

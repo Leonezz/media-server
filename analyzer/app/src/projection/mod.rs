@@ -1,13 +1,32 @@
 use analyzer_core::{EntityAnchor, LayerRole};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+mod bytes;
+pub use bytes::{ByteDomain, ByteProjection};
 mod dependencies;
 mod filters;
+mod guide;
+mod interleave;
+mod layers;
+pub use guide::ContextGuide;
+pub use interleave::{InterleaveWindow, InterleavedRecord, TimingField, TransportPart};
+pub use layers::{SyntaxLayer, SyntaxLayers, SyntaxScope, TimingMode};
+mod overview;
+pub use overview::{
+    EvidenceAction, OverviewClock, OverviewList, OverviewProjection, OverviewTrack,
+};
 mod prediction;
+mod presentation;
+pub use presentation::{
+    PresentationIndex, PresentationLanes, PresentationPoint, PresentationTrack, frame_badge,
+};
+mod record_map;
+pub use record_map::{RecordLane, RecordMap, RecordPart};
 mod reconstruction;
 mod reference_usage;
 mod stage;
 mod timeline;
+mod timing;
 pub use dependencies::{DependencyGroup, DependencyReport, DependencyRow, project_dependencies};
 pub use filters::{FilterMatrix, FilterReport, FilterStep, project_filters};
 pub use prediction::{
@@ -22,6 +41,7 @@ pub use reference_usage::{
 };
 pub use stage::*;
 pub use timeline::*;
+pub use timing::{TimingPoint, TimingWindow, format_micros, timing_window};
 
 /// Logical navigation target emitted by contextual semantic actions on syntax or metadata nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,10 +209,17 @@ mod tests {
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
 
         let tl = build_timeline_model(&session);
-        assert!(!tl.video_lane.is_empty());
-        assert!(!tl.audio_lane.is_empty());
-        assert!(!tl.event_markers.is_empty());
-        assert!(!tl.error_bands.is_empty());
+        assert!(
+            tl.presentation
+                .tracks()
+                .any(|t| t.kind == analyzer_core::TrackKind::Video)
+        );
+        assert!(
+            tl.presentation
+                .tracks()
+                .any(|t| t.kind == analyzer_core::TrackKind::Audio)
+        );
+        assert!(tl.frame_items.iter().any(|i| i.is_corrupted));
         assert_eq!(tl.frame_items.len(), session.frames.len());
         assert_eq!(tl.packet_items.len(), session.packets.len());
         let mut previous = std::collections::HashMap::new();
@@ -204,12 +231,12 @@ mod tests {
                 let expected = previous
                     .insert(frame.track_id, frame.pts_ms)
                     .map(|prev| frame.pts_ms - prev);
-                assert_eq!(item.delta_pts_ms, expected);
+                assert_eq!(item.delta_pts_us, expected.map(|ms| ms * 1000));
             }
             for pid in &frame.packet_ids {
                 assert_eq!(
-                    tl.packet_items[pid.0 as usize].delta_pts_ms,
-                    item.delta_pts_ms
+                    tl.packet_items[pid.0 as usize].delta_pts_us,
+                    item.delta_pts_us
                 );
             }
         }
@@ -223,8 +250,7 @@ mod tests {
                 .iter()
                 .any(|i| i.category == TimelineItemCategory::Audio)
         );
-        assert!(tl.frame_span_us.end > tl.frame_span_us.start);
-        assert!(tl.packet_span_us.end > tl.packet_span_us.start);
+        assert!(tl.packet_items.iter().all(|i| i.bitrate_kbps().is_none()));
 
         // Container Header -> Config card
         let hdr_stage = project_stage_data(&session, EntityAnchor::ContainerHeader);

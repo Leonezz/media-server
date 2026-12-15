@@ -12,6 +12,14 @@ use crate::{
 
 /// Ingest a raw Annex-B elementary bitstream (`00 00 01` / `00 00 00 01` start-code delimited).
 pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<IngestDraft> {
+    ingest_annexb_observed(source, is_hevc, &mut ())
+}
+
+pub(super) fn ingest_annexb_observed(
+    source: &ByteSource,
+    is_hevc: bool,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     if bytes.is_empty() {
         return Err(AnalyzerError::ParseFailed {
@@ -56,6 +64,10 @@ pub fn ingest_annexb(source: &ByteSource, is_hevc: bool) -> AnalyzerResult<Inges
     let mut hevc = codec_hevc::picture::PictureBoundary::default();
 
     for (full_range, nalu_range) in nalu_ranges {
+        observer.checkpoint(crate::IndexPhase::Reading {
+            offset: full_range.start,
+            bytes: bytes.len(),
+        })?;
         let nalu_bytes = &bytes[nalu_range.clone()];
         let packet_id = PacketId(draft.packets.len() as u32);
         let nal = source.slice_bytes(nalu_range.clone())?;

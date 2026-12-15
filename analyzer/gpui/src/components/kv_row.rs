@@ -4,7 +4,7 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
-use crate::theme::colors;
+use crate::design::colors;
 
 /// Compact key=value display chip/row for sticky watched fields and inspector metadata.
 #[derive(IntoElement)]
@@ -51,8 +51,8 @@ impl RenderOnce for KeyValueRow {
     }
 }
 
-/// Standardized 34px panel header with left title/tabs slot and right controls slot.
-#[derive(IntoElement)]
+/// Shared panel header with left title/tabs slot and right controls slot.
+#[derive(IntoElement, Default)]
 pub struct PanelHeader {
     left: SmallVec<[AnyElement; 4]>,
     right: SmallVec<[AnyElement; 4]>,
@@ -87,7 +87,7 @@ impl PanelHeader {
 impl RenderOnce for PanelHeader {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let row = div()
-            .h(px(34.))
+            .h(crate::design::metrics().toolbar)
             .w_full()
             .px_2()
             .bg(colors::bg_panel())
@@ -97,7 +97,11 @@ impl RenderOnce for PanelHeader {
             .items_center()
             .justify_between()
             .gap_2();
-        let left = div().flex().items_center().gap_2().children(self.left);
+        let left = div()
+            .flex()
+            .items_center()
+            .gap(crate::design::metrics().gap)
+            .children(self.left);
         let right = div().flex().items_center().gap_1().children(self.right);
         if self.scrollable {
             row.id("panel-header-scroll")

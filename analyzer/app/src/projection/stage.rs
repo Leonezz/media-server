@@ -24,10 +24,6 @@ pub struct VideoMetaSummary {
     pub codec: String,
     pub kind_badge: &'static str,
     pub dimensions: Option<(u32, u32)>,
-    pub dts_ms: i64,
-    pub pts_ms: i64,
-    pub cts_ms: i64,
-    pub byte_len: usize,
     pub gop_index: u32,
 }
 
@@ -36,9 +32,7 @@ pub struct AudioMetaSummary {
     pub codec: String,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
-    pub dts_ms: i64,
-    pub pts_ms: i64,
-    pub duration_ms: Option<i64>,
+    pub duration_us: Option<u64>,
     pub byte_len: usize,
     pub approx_kbps: Option<u32>,
 }
@@ -62,30 +56,7 @@ impl SignalingDirection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TelemetryPoint {
-    pub label: String,
-    pub value: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TelemetrySeries {
-    pub name: String,
-    pub unit: String,
-    pub points: Vec<TelemetryPoint>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlowStep {
-    pub index: usize,
-    pub timestamp_us: i64,
-    pub protocol: String,
-    pub from_state: Option<String>,
-    pub to_state: String,
-    pub detail: String,
-}
-
-/// Pure-data projection driving Zone 3 Stage presentation dispatch.
+/// Pure-data projection driving stage presentation dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StageDataKind {
     Video {
@@ -123,17 +94,6 @@ pub enum StageDataKind {
         headline: String,
         sections: Vec<SummarySection>,
         preview: Option<(&'static str, String)>,
-    },
-    Telemetry {
-        title: String,
-        subtitle: String,
-        sections: Vec<SummarySection>,
-        series: Vec<TelemetrySeries>,
-    },
-    Flow {
-        title: String,
-        subtitle: String,
-        steps: Vec<FlowStep>,
     },
     Empty {
         hint: &'static str,
@@ -209,10 +169,16 @@ fn project_transport(session: &AnalysisSession, id: TransportId) -> StageDataKin
     }
 }
 
-/// Project an [`EntityAnchor`] into Zone 3's primary pure-data Stage presentation model.
+/// Project an [`EntityAnchor`] into the primary stage presentation model.
 pub fn project_stage_data(session: &AnalysisSession, anchor: EntityAnchor) -> StageDataKind {
     match anchor {
         EntityAnchor::ContainerHeader => project_container_header_stage(session),
+        EntityAnchor::TrackTime { .. } => StageDataKind::Empty {
+            hint: "No record covers this time on the selected track.",
+        },
+        EntityAnchor::SourceBytes(_) => StageDataKind::Empty {
+            hint: "Inspect container framing and source bytes in Bitstream.",
+        },
         EntityAnchor::TrackConfig(tid) => project_track_config_stage(session, tid),
         EntityAnchor::Frame(fid) => project_frame_stage(session, fid),
         EntityAnchor::SubUnit(su_id) => project_sub_unit_stage(session, su_id),
@@ -855,21 +821,20 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
             frame_id,
             meta: VideoMetaSummary {
                 codec: frame.codec.short_name().to_owned(),
-                kind_badge: frame.kind.short_badge(),
+                kind_badge: super::frame_badge(session, frame),
                 dimensions: track.and_then(|t| t.width.zip(t.height)),
-                dts_ms: frame.dts_ms,
-                pts_ms: frame.pts_ms,
-                cts_ms: frame.cts_ms,
-                byte_len: session.frame_byte_len(frame.id),
                 gop_index: frame.gop_index,
             },
         },
         FrameKind::Audio => {
-            let approx_kbps = frame
-                .duration_ms
-                .filter(|&d| d > 0)
-                .map(|d| ((session.frame_byte_len(frame.id) as u64 * 8) / d as u64) as u32);
-            let av_offset_ms = nearest_video_pts(session, frame.pts_ms)
+            let duration_us = session.audio_duration_us(frame_id);
+            let approx_kbps = duration_us.filter(|&d| d > 0).and_then(|d| {
+                u32::try_from((session.frame_byte_len(frame.id) as u64).saturating_mul(8000) / d)
+                    .ok()
+            });
+            let av_offset_ms = (session.format == analyzer_core::InputFormat::Flv)
+                .then(|| nearest_video_pts(session, frame.pts_ms))
+                .flatten()
                 .map(|v_pts| frame.pts_ms.saturating_sub(v_pts));
 
             StageDataKind::Audio {
@@ -878,9 +843,7 @@ fn project_frame_stage(session: &AnalysisSession, frame_id: FrameId) -> StageDat
                     codec: frame.codec.short_name().to_owned(),
                     sample_rate: track.and_then(|t| t.sample_rate),
                     channels: track.and_then(|t| t.channels),
-                    dts_ms: frame.dts_ms,
-                    pts_ms: frame.pts_ms,
-                    duration_ms: frame.duration_ms,
+                    duration_us,
                     byte_len: session.frame_byte_len(frame.id),
                     approx_kbps,
                 },

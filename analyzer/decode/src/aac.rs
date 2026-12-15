@@ -50,11 +50,8 @@ fn config(session: &AnalysisSession, frame: &MediaFrame) -> DecodeResult<Bytes> 
     match session.format {
         InputFormat::Flv => {
             // A track's latest decoder_config may belong to a later part of the recording.
-            let configs = session.track_configs(frame.track_id);
-            let header = configs
-                .partition_point(|id| *id < frame.id)
-                .checked_sub(1)
-                .and_then(|i| session.frame(configs[i]))
+            let header = session
+                .config_before(frame.track_id, frame.id)
                 .ok_or_else(|| failed("Missing AAC sequence header before this frame"))?;
             if header.codec != CodecKind::Aac
                 || header.is_corrupted
@@ -428,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn analysis_keeps_channel_order_and_last_sample_in_a_partial_bin() {
+    fn analysis_keeps_channel_order_and_exact_sample_positions() {
         let mut samples = vec![0.; 2 * 513];
         samples[0] = -0.8;
         samples[1025] = 0.9;
@@ -440,9 +437,13 @@ mod tests {
         let analysis = audio.analysis();
         let left = &analysis.channels[0];
         let right = &analysis.channels[1];
-        assert_eq!(left.waveform.len(), 512);
-        assert_eq!(left.waveform[0], (-0.8, -0.8));
-        assert_eq!(right.waveform[511], (0., 0.9));
+        assert_eq!(left.samples.len(), 513);
+        assert_eq!(right.samples.len(), 513);
+        for (i, pair) in audio.samples.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(left.samples[i], pair[0]);
+            assert_eq!(right.samples[i], pair[1]);
+        }
+        assert_eq!(right.samples[512], 0.9);
         assert_eq!((left.peak, right.peak), (0.8, 0.9));
         assert!((right.rms - 0.9 / 513_f32.sqrt()).abs() < 1e-6);
     }

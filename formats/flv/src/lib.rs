@@ -24,6 +24,39 @@ mod tests {
     };
 
     #[test]
+    fn video_composition_time_is_signed_and_round_trips_all_three_bytes() {
+        use wire_codec::SyntaxValue;
+
+        for prefix in [b"\x27\x01".as_slice(), b"\xa1avc1", b"\xa1hvc1"] {
+            for offset in [-8_388_608i32, -33, -1, 0, 42, 8_388_607] {
+                let wire = [prefix, &offset.to_be_bytes()[1..]].concat();
+                let report = VideoTagHeader::inspect_slice(&wire);
+                let field = report
+                    .tree
+                    .nodes
+                    .iter()
+                    .find(|n| n.name() == "composition_time")
+                    .unwrap();
+                assert_eq!(field.value, SyntaxValue::Int(i64::from(offset)));
+                assert_eq!(field.span.byte_range(), prefix.len()..wire.len());
+                let plain = VideoTagHeader::decode_exact(wire.as_slice()).unwrap();
+                for header in [report.parsed.unwrap(), plain] {
+                    let (raw, encoded) = match header {
+                        VideoTagHeader::Legacy(h) => {
+                            (h.composition_time, h.encode_to_bytes().unwrap())
+                        }
+                        VideoTagHeader::Enhanced(h) => {
+                            (h.tracks[&0].composition_time, h.encode_to_bytes().unwrap())
+                        }
+                    };
+                    assert_eq!(raw, Some(offset));
+                    assert_eq!(&encoded[..], &wire);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_flv_header_and_tag_single_pass_backpatching_and_zero_copy_framed() {
         let header = FLVHeader::new(true, true);
         let header_bytes = header.encode_to_bytes().unwrap();

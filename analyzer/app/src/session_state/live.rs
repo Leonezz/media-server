@@ -115,12 +115,37 @@ impl SessionState {
 
     fn follow_live_tail(&mut self) -> Vec<AppEffect> {
         if self.live.following
-            && let Some(fid) = self.filter.tail()
+            && let Some(fid) = self.filter.tail_for(self.analysis_view)
             && self.selection.anchor != EntityAnchor::Frame(fid)
         {
             return self.select_anchor(EntityAnchor::Frame(fid), false);
         }
         Vec::new()
+    }
+
+    /// Progressively indexed recordings never follow the tail. A revision
+    /// cannot change the selected anchor or disrupt the user's history.
+    pub(crate) fn extend_recording(
+        &mut self,
+        prepared: PreparedSession,
+        complete: bool,
+    ) -> Vec<AppEffect> {
+        if self.coverage.is_none()
+            || self.session.source_id != prepared.session.source_id
+            || prepared.projection.is_none()
+            || prepared.session.source.len() < self.session.source.len()
+            || prepared.session.origin != analyzer_core::SessionOrigin::Recording
+        {
+            return Vec::new();
+        }
+        let previous = self.session.clone();
+        if !self.replace_snapshot(prepared) {
+            return Vec::new();
+        }
+        if complete {
+            self.coverage = None;
+        }
+        self.refresh_snapshot_selection(&previous)
     }
 
     pub(crate) fn apply_live_snapshot(
@@ -148,13 +173,13 @@ impl SessionState {
         // A/B lock temporarily takes precedence over follow without erasing the preference.
         let previous = self.session.clone();
         let mut effects = Vec::new();
-        if self.replace_live_snapshot(prepared) {
+        if self.replace_snapshot(prepared) {
             let anchor = self.selection.anchor;
             if !locked_to_primary {
                 effects = self.follow_live_tail();
             }
             if self.selection.anchor == anchor {
-                effects = self.refresh_live_selection(&previous);
+                effects = self.refresh_snapshot_selection(&previous);
             }
         }
         if terminal {
@@ -165,14 +190,18 @@ impl SessionState {
 
     /// Payload bytes are immutable, but a late transport event can attach a frame to an
     /// existing packet, add packet siblings or mark the current GOP as damaged.
-    fn refresh_live_selection(&mut self, previous: &AnalysisSession) -> Vec<AppEffect> {
+    fn refresh_snapshot_selection(&mut self, previous: &AnalysisSession) -> Vec<AppEffect> {
         let current = &self.session;
         let selection = &self.selection;
         // A chunk may be published before its last FLV tag is complete. Attach
         // just the new spans, preserving mounted fields, the byte cursor and folds.
         if let EntityAnchor::Transport(id) = selection.anchor {
             if current.transport_packet_range(id) != previous.transport_packet_range(id)
-                && let Some(view) = &mut self.inspect_view
+                && let Some(view) = self
+                    .packet_branch
+                    .as_mut()
+                    .map(|branch| &mut branch.parent)
+                    .or(self.inspect_view.as_mut())
             {
                 Arc::make_mut(view).append_transport_packets(current, previous.packets.len());
             }
@@ -269,7 +298,7 @@ impl SessionState {
         self.request_selected_decode()
     }
 
-    fn replace_live_snapshot(&mut self, prepared: PreparedSession) -> bool {
+    fn replace_snapshot(&mut self, prepared: PreparedSession) -> bool {
         let PreparedSession {
             session,
             projection,
@@ -305,7 +334,7 @@ mod tests {
     };
 
     use crate::{
-        AppCommand, AppEvent, FilterPreset, FrontendCapabilities, SessionId, WorkspaceEngine,
+        AnalysisView, AppCommand, AppEvent, FilterPreset, SessionId, WorkspaceEngine,
         build_timeline_model,
     };
 
@@ -394,6 +423,7 @@ mod tests {
             inspect_target: InspectTarget::Http(HttpPartKind::Body),
             http: Some(HttpRecord {
                 kind: HttpPartKind::Body,
+                chunk_number: None,
                 bytes: live.source.slice_bytes(media.clone()).unwrap(),
                 data_range: 0..media.len(),
                 media_range: Some(media),
@@ -424,9 +454,75 @@ mod tests {
         assert_eq!(tab.selection.selected_node_id, Some(text.id));
         assert_eq!(tab.selection.selected_byte_offset, Some(byte));
         assert!(tab.visible_syntax_nodes().contains(&text.id));
+        tab.set_analysis_view(AnalysisView::Bitstream);
+        let pinned = tab.current_position();
+        tab.open_in_view(AnalysisView::Video, EntityAnchor::Frame(FrameId(1)));
+        tab.navigate_back();
+        assert_eq!(tab.current_position(), pinned);
+        assert_eq!(tab.selection.selected_byte_offset, Some(byte));
         tab.toggle_path_collapsed(view.target, "body".into());
         assert_eq!(tab.selection.selected_node_id, view.transport_payload());
         assert!(!tab.visible_syntax_nodes().contains(&text.id));
+    }
+
+    #[test]
+    fn media_views_follow_their_own_tail_until_navigation_pins_the_capture() {
+        let mut live = Capture::new();
+        live.push(FrameKind::VideoKey, 0, Some(33), 0);
+        live.push(FrameKind::Audio, 5, Some(21), 1);
+        let mut tab = live.open();
+        tab.set_analysis_view(AnalysisView::Audio);
+        assert!(tab.live.following);
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(1)));
+        live.push(FrameKind::VideoDelta, 33, Some(33), 2);
+        live.append_to(&mut tab);
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(1)));
+        live.push(FrameKind::Audio, 26, Some(21), 3);
+        live.append_to(&mut tab);
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(3)));
+        tab.step_frame(-1);
+        assert!(!tab.live.following);
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(1)));
+        live.push(FrameKind::Audio, 47, Some(21), 4);
+        live.append_to(&mut tab);
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(1)));
+        tab.set_live_follow(true);
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(4)));
+        tab.set_analysis_view(AnalysisView::Video);
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(2)));
+    }
+
+    #[test]
+    fn media_gap_keeps_the_requested_instant_and_never_decodes_a_neighbor_implicitly() {
+        let mut live = Capture::new();
+        live.push(FrameKind::VideoKey, 0, Some(33), 0);
+        live.push(FrameKind::Audio, 5, Some(21), 1);
+        live.push(FrameKind::VideoDelta, 33, Some(33), 2);
+        live.push(FrameKind::Audio, 38, Some(21), 3);
+        // The synthetic video tags carry a 33 ms composition delay. Isolate
+        // gaps at presentation instants 0 and 33 ms in this fixture.
+        for frame in &mut live.draft.frames {
+            frame.pts_ms = frame.dts_ms;
+            frame.cts_ms = 0;
+        }
+        let mut tab = live.open();
+        tab.set_live_follow(false);
+        for (index, nearest) in [(0, 1), (2, 3)] {
+            tab.select_anchor(EntityAnchor::Frame(FrameId(index)), true);
+            tab.set_analysis_view(AnalysisView::Video);
+            let saved = tab.current_position();
+            let before = tab.decode_gen;
+            assert!(tab.set_analysis_view(AnalysisView::Audio).is_empty());
+            assert!(tab.media_gap());
+            assert_eq!(tab.selection.selected_frame, Some(FrameId(index)));
+            assert_eq!(
+                tab.gap_neighbors(),
+                [(index == 2).then_some(FrameId(1)), Some(FrameId(nearest))]
+            );
+            assert_eq!(tab.decode_gen, before);
+            tab.navigate_back();
+            assert_eq!(tab.current_position(), saved);
+        }
     }
 
     fn assert_equivalent(tab: &SessionState) {
@@ -441,16 +537,20 @@ mod tests {
     }
 
     #[test]
-    fn append_corrects_per_track_durations_spans_bitrate_and_open_error_bands() {
+    fn append_finalizes_positive_clock_intervals_and_preserves_diagnostics() {
         let mut live = Capture::new();
         let mut tab = live.open();
-        assert_eq!(tab.timeline_model.frame_span_us, 0..1000);
+        assert!(tab.timeline_model.presentation.is_empty());
         live.push(FrameKind::VideoKey, 0, None, 1000);
         live.push(FrameKind::Audio, 7, None, 7000);
         live.append_to(&mut tab);
-        assert_eq!(tab.timeline_model.frame_span_us, 0..40_000);
-        assert_eq!(tab.timeline_model.packet_span_us, 1000..17_000);
-        let original_label = tab.timeline_model.frame_items[0].label.as_ptr();
+        assert_eq!(tab.timeline_model.frame_items[0].duration_us, None);
+        assert_eq!(tab.timeline_model.packet_items[0].duration_us, Some(6000));
+        assert_eq!(tab.timeline_model.packet_items[1].duration_us, None);
+        // Capacity for the incoming batch lets us check that appending
+        // keeps the previous allocation instead of rebuilding the list.
+        tab.timeline_model.frame_items.reserve(2);
+        let original_items = tab.timeline_model.frame_items.as_ptr();
         tab.set_filter_preset(FilterPreset::Errors);
         tab.toggle_filter_mode();
         let cached = tab.filter.revision;
@@ -460,27 +560,30 @@ mod tests {
         live.push(FrameKind::Audio, 8, Some(2), 7350);
         live.append_to(&mut tab);
         let tl = &tab.timeline_model;
-        assert_eq!(tl.frame_items[0].label.as_ptr(), original_label);
-        assert_eq!(tl.video_lane[0].duration_ms, 5);
-        assert_eq!(tl.audio_lane[0].duration_ms, 1);
+        assert_eq!(tl.frame_items.as_ptr(), original_items);
+        assert_eq!(tl.frame_items[0].duration_us, Some(5000));
+        assert_eq!(tl.frame_items[1].duration_us, Some(1000));
         assert_eq!(
-            tl.overlay_series.bitrate_kbps[0].1,
-            tl.video_lane[0].byte_len as f32 * 8.0 / 5.0
+            tl.frame_items[0].bitrate_kbps(),
+            Some(tl.frame_items[0].byte_len as f32 * 8.0 / 5.0)
         );
-        assert_eq!(tl.frame_span_us, 0..10_000);
-        assert_eq!(tl.packet_items[1].duration_us, 1000);
-        assert_eq!(tl.packet_span_us, 1000..17_350);
-        assert_eq!(tl.error_bands[0].start_frame_idx, 2);
-        assert!(!tl.issue_markers.is_empty());
+        assert_eq!(tl.packet_items[1].duration_us, Some(300));
+        assert_eq!(tl.packet_items[2].duration_us, Some(50));
+        assert!(tl.frame_items[2].is_corrupted);
+        assert!(tl.frame_items[2].severity.is_some());
         assert!(tab.filter.filter_matches.contains(&FrameId(2)));
 
         live.push(FrameKind::VideoDelta, 9, None, 7400);
         live.push(FrameKind::Config, 10, None, 7500);
         live.push(FrameKind::VideoKey, 11, None, 7600);
         live.append_to(&mut tab);
-        assert_eq!(tab.timeline_model.error_bands[0].end_frame_idx, 4);
-        assert_eq!(tab.timeline_model.video_lane[1].duration_ms, 2);
-        assert_eq!(tab.timeline_model.event_markers.len(), 1);
+        assert!(tab.timeline_model.frame_items[4].is_error_propagated);
+        assert_eq!(tab.timeline_model.frame_items[2].duration_us, Some(2000));
+        assert_eq!(tab.timeline_model.frame_items[4].duration_us, Some(2000));
+        assert_eq!(
+            tab.timeline_model.frame_items[5].category,
+            crate::TimelineItemCategory::Config
+        );
         assert!(tab.filter.has_stable_prefix_since(cached));
         assert!(!tab.filter.has_stable_prefix_since(cached - 1));
         tab.toggle_track_filter(tab.session.frames[1].track_id);
@@ -491,7 +594,7 @@ mod tests {
         live.push(FrameKind::VideoDelta, 8, None, 7200);
         live.push(FrameKind::Audio, 13, None, 7900);
         live.append_to(&mut tab);
-        assert_eq!(tab.timeline_model.video_lane[3].duration_ms, 1);
+        assert_eq!(tab.timeline_model.frame_items[6].duration_us, None);
         assert!(
             tab.filter
                 .visible_frame_ids
@@ -501,13 +604,14 @@ mod tests {
     }
 
     #[test]
-    fn packet_only_updates_correct_the_provisional_span_without_touching_media() {
+    fn packet_clock_rollback_cannot_create_a_positive_bitrate_or_touch_media() {
         let mut live = Capture::new();
         live.push(FrameKind::VideoKey, 0, None, 20_000);
         let mut tab = live.open();
         let selection = tab.selection.anchor;
         let decode_gen = tab.decode_gen;
-        let label = tab.timeline_model.packet_items[0].label.as_ptr();
+        tab.timeline_model.packet_items.reserve(1);
+        let original_items = tab.timeline_model.packet_items.as_ptr();
         let mut packet = live.draft.packets[0].clone();
         packet.index = 1;
         packet.id = PacketId(1);
@@ -516,16 +620,15 @@ mod tests {
         live.draft.packets.push(packet);
         live.append_to(&mut tab);
         let timeline = &tab.timeline_model;
-        assert_eq!(timeline.packet_span_us, 1000..21_000);
-        assert_eq!(timeline.packet_items[0].duration_us, 1000);
-        assert_eq!(timeline.packet_items[0].label.as_ptr(), label);
+        assert_eq!(timeline.packet_items[0].bitrate_kbps(), None);
+        assert_eq!(timeline.packet_items.as_ptr(), original_items);
         assert_eq!(tab.selection.anchor, selection);
         assert_eq!(tab.decode_gen, decode_gen);
     }
 
     #[test]
     fn skipped_and_stale_revisions_are_isolated_between_live_tabs() {
-        let (mut engine, _) = WorkspaceEngine::new(vec![], FrontendCapabilities::gpui());
+        let (mut engine, _) = WorkspaceEngine::new(vec![]);
         let mut open = |live: &mut Capture| {
             let effects = engine.reduce(AppCommand::StartLiveCapture {
                 url: "https://example.test/live".into(),

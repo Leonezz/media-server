@@ -1,0 +1,195 @@
+//! The desktop app and the standalone gallery use the same design tokens.
+//! GPUI renders views, text runs and canvas closures on the UI thread. Keep
+//! this small, copyable palette there, never in an analysis session or worker.
+use std::{cell::Cell, time::Duration};
+
+use gpui::{App, Hsla, Pixels, px, rgb, rgba};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+
+pub mod colors;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Density {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextSize {
+    #[default]
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
+impl TextSize {
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Standard => 1.,
+            Self::Large => 1.10,
+            Self::ExtraLarge => 1.25,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Accent {
+    #[default]
+    Teal,
+    Azure,
+    Plum,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Appearance {
+    pub light: bool,
+    pub accent: Accent,
+    pub density: Density,
+    pub text_size: TextSize,
+    pub high_contrast: bool,
+    pub reduce_motion: bool,
+}
+
+thread_local! {
+    static APPEARANCE: Cell<Appearance> = Cell::new(Appearance::default());
+}
+
+pub fn current() -> Appearance {
+    APPEARANCE.get()
+}
+
+pub fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+pub fn ca(hex_rgba: u32) -> Hsla {
+    rgba(hex_rgba).into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metrics {
+    pub row: Pixels,
+    pub toolbar: Pixels,
+    pub font: Pixels,
+    pub small: Pixels,
+    pub gap: Pixels,
+    pub padding: Pixels,
+}
+
+pub fn metrics() -> Metrics {
+    current().metrics()
+}
+
+impl Density {
+    pub fn metrics(self) -> Metrics {
+        let (row, toolbar, font, small, gap, padding) = match self {
+            Self::Compact => (24., 34., 12., 11.5, 6., 10.),
+            Self::Standard => (28., 38., 13., 12., 8., 13.),
+            Self::Comfortable => (33., 42., 14., 12.5, 10., 15.),
+        };
+        Metrics {
+            row: px(row),
+            toolbar: px(toolbar),
+            font: px(font),
+            small: px(small),
+            gap: px(gap),
+            padding: px(padding),
+        }
+    }
+}
+
+impl Appearance {
+    /// Scale text independently of spacing. Virtual rows must also grow or
+    /// adjacent glyphs and hit targets overlap in the compact layout.
+    pub fn metrics(self) -> Metrics {
+        let mut m = self.density.metrics();
+        let scale = self.text_size.factor();
+        m.row = (m.row * scale).ceil();
+        m.toolbar = (m.toolbar * scale).ceil();
+        m.font *= scale;
+        m.small *= scale;
+        m
+    }
+
+    pub fn apply(self, cx: &mut App) {
+        APPEARANCE.set(self);
+        let geometry = self.metrics();
+        Theme::change(
+            if self.light {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            },
+            None,
+            cx,
+        );
+        Theme::update(cx, |theme| {
+            theme.radius = px(6.);
+            theme.font_size = geometry.font + px(3.) * self.text_size.factor();
+            theme.mono_font_size = geometry.small;
+            theme.motion = Default::default();
+            if self.reduce_motion {
+                theme.motion.duration_fast = Duration::ZERO;
+                theme.motion.duration_normal = Duration::ZERO;
+                theme.motion.duration_slow = Duration::ZERO;
+            }
+            let t = &mut theme.colors;
+            t.background = colors::bg_panel();
+            t.foreground = colors::text_primary();
+            t.border = colors::border();
+            t.primary = colors::accent();
+            t.primary_hover = t.primary.blend(colors::text_primary().opacity(0.10));
+            t.primary_active = t.primary.blend(colors::text_primary().opacity(0.18));
+            t.primary_foreground = colors::on_accent();
+            t.secondary = colors::bg_surface();
+            t.secondary_hover = colors::bg_elevated();
+            t.secondary_active = colors::selected();
+            t.secondary_foreground = colors::text_primary();
+            t.tab_active = colors::selected();
+            t.tab_active_foreground = colors::accent();
+            t.tab_foreground = colors::text_secondary();
+            t.ring = colors::accent();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptation_changes_geometry_and_preserves_media_colors_across_accents() {
+        assert_eq!(
+            [Density::Compact, Density::Standard, Density::Comfortable].map(|d| d.metrics().row),
+            [px(24.), px(28.), px(33.)]
+        );
+        let original = current();
+        for density in [Density::Compact, Density::Standard, Density::Comfortable] {
+            let base = density.metrics();
+            let large = Appearance {
+                density,
+                text_size: TextSize::ExtraLarge,
+                ..original
+            }
+            .metrics();
+            assert_eq!(large.padding, base.padding);
+            assert_eq!(large.font, base.font * 1.25);
+            assert!(large.row >= base.row * 1.25);
+        }
+        for light in [true, false] {
+            APPEARANCE.set(Appearance { light, ..original });
+            let key = colors::keyframe();
+            let accent = colors::accent();
+            APPEARANCE.set(Appearance {
+                accent: Accent::Plum,
+                ..current()
+            });
+            assert_ne!(accent, colors::accent());
+            assert_eq!(key, colors::keyframe());
+            assert_ne!(colors::text_primary(), colors::bg_panel());
+        }
+        APPEARANCE.set(original);
+    }
+}

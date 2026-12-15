@@ -2,8 +2,10 @@
 //! functions on a background executor and deliver their results on the UI thread.
 pub mod decode;
 pub mod dependencies;
+pub mod files;
 pub mod reference_scan;
 pub mod thumbnails;
+pub mod waveforms;
 
 use std::{
     ops::Range,
@@ -14,7 +16,6 @@ use std::{
 use analyzer_app::{LiveSnapshotBase, PreparedSession};
 use analyzer_core::{
     AnalysisSession, AnalyzerResult, ExportRange, export_doctor_json, export_doctor_markdown,
-    export_sample_bytes,
 };
 use analyzer_decode::{AudioContext, DecodedAudioChunk, build_decodable_demo_flv_bytes};
 use analyzer_live::{CaptureOptions, LiveCaptureHandle};
@@ -27,31 +28,16 @@ pub struct FileBatch {
     pub errors: Vec<String>,
 }
 
-pub fn open_files(paths: Vec<PathBuf>) -> FileBatch {
+/// Only the explicit example action constructs synthetic transport and media.
+pub fn open_example() -> FileBatch {
     let mut batch = FileBatch::default();
-    for path in paths {
-        match AnalysisSession::open_file(&path) {
-            Ok(session) => batch.sessions.push((
-                session.name.clone(),
-                Some(path),
-                PreparedSession::new(session),
-            )),
-            Err(error) => batch.errors.push(format!("{}: {error}", path.display())),
-        }
-    }
-    batch
-}
-
-pub fn initial_sessions(paths: Vec<PathBuf>) -> FileBatch {
-    let mut batch = open_files(paths);
-    if batch.sessions.is_empty() {
-        let demo = AnalysisSession::from_bytes("demo.flv", build_decodable_demo_flv_bytes(), None)
-            .expect("built-in demo stream loads");
-        batch.sessions.push((
-            "demo.flv (built-in)".into(),
+    match analyzer_core::demo::http_flv_demo(build_decodable_demo_flv_bytes()) {
+        Ok(demo) => batch.sessions.push((
+            "demo.flv (built-in HTTP)".into(),
             None,
             PreparedSession::new(demo),
-        ));
+        )),
+        Err(error) => batch.errors.push(error.to_string()),
     }
     batch
 }
@@ -78,11 +64,10 @@ impl Export {
         use analyzer_core::export::write_export;
 
         match self {
-            Self::Slice(range) => write_export(
-                path,
-                &export_sample_bytes(session, *range)?,
-                open_recordings,
-            ),
+            Self::Slice(range) => {
+                analyzer_core::export::write_sample(session, *range, path, open_recordings)
+                    .map(|_| ())
+            }
             Self::Audio { context, samples } => write_export(
                 path,
                 &wave_bytes(&context.pcm, samples.clone())?,
@@ -243,12 +228,15 @@ mod tests {
         std::fs::write(&input, &bytes).unwrap();
         std::fs::hard_link(&input, &alias).unwrap();
         let session = AnalysisSession::open_file(&input).unwrap();
+        // A second source is protected as soon as opening starts, even before
+        // it has a tab. Recheck aliases on every attempt.
+        let (mut engine, _) =
+            analyzer_app::WorkspaceEngine::new(vec![("example".into(), None, session.clone())]);
+        engine.reduce(analyzer_app::AppCommand::OpenPaths(vec![input.clone()]));
+        let protected = engine.protected_recordings();
+        assert_eq!(protected, std::slice::from_ref(&input));
         for dest in [&input, &alias] {
-            assert!(
-                Export::Report
-                    .write(&session, dest, std::slice::from_ref(&input))
-                    .is_err()
-            );
+            assert!(Export::Report.write(&session, dest, &protected).is_err());
             assert_eq!(std::fs::read(dest).unwrap(), bytes);
         }
         let output = dir.path().join("doctor.json");
@@ -260,18 +248,22 @@ mod tests {
     }
 
     #[test]
-    fn startup_does_not_mix_the_demo_with_real_recordings() {
+    fn file_requests_never_substitute_the_example_for_missing_files() {
+        let open = |paths| files::FileRequest::default().run(paths);
+        assert!(open(Vec::new()).sessions.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.flv");
         std::fs::write(&path, build_decodable_demo_flv_bytes()).unwrap();
-        let batch = initial_sessions(vec![dir.path().join("missing.flv"), path.clone()]);
+        let failed = open(vec![dir.path().join("missing.flv")]);
+        assert!(failed.sessions.is_empty());
+        assert_eq!(failed.errors.len(), 1);
+        let batch = open(vec![dir.path().join("missing.flv"), path.clone()]);
         assert_eq!(batch.sessions.len(), 1);
         assert_eq!(batch.sessions[0].1.as_ref(), Some(&path));
         assert_eq!(batch.errors.len(), 1);
-        assert!(
-            open_files(vec![dir.path().join("missing.flv")])
-                .sessions
-                .is_empty()
-        );
+        let example = open_example();
+        assert_eq!(example.sessions.len(), 1);
+        assert!(example.errors.is_empty());
+        assert!(example.sessions[0].1.is_none());
     }
 }

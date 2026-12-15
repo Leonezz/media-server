@@ -3,8 +3,8 @@ pub mod unified_canvas_lane;
 pub use unified_canvas_lane::UnifiedCanvasLane;
 
 use crate::{
+    design::colors,
     stores::{ViewRevision, viewport::append_timeline_item},
-    theme::colors,
 };
 use analyzer_app::{AppCommand, SessionState, TimelineDimension, TimelineItem, TimelineTypeFilter};
 use analyzer_core::{DiagnosticSeverity, FrameId};
@@ -16,16 +16,18 @@ use gpui::{
 use std::{cell::Cell, rc::Rc};
 
 use crate::{
+    components::slots::LaneHeightSpec,
     presenters::style::VisualStyleResolver,
-    slots::LaneHeightSpec,
-    stores::{AppServices, EngineStore, ViewportStore},
+    stores::{AppServices, ViewportStore},
 };
 
-/// Shared read-only context supplied to every registered Zone 1 [`TimelineLanePresenter`].
+/// Shared read-only context supplied to every registered [`TimelineLanePresenter`].
 pub struct TimelineLaneContext<'a> {
     pub services: &'a AppServices,
     pub layout: &'a Rc<TimelineLayout>,
-    pub engine_store: &'a EngineStore,
+    pub pictures: &'a std::collections::HashMap<FrameId, Option<std::sync::Arc<gpui::RenderImage>>>,
+    pub audio:
+        &'a std::collections::HashMap<FrameId, Option<analyzer_runtime::waveforms::Envelope>>,
     pub tab: &'a SessionState,
     pub viewport: &'a ViewportStore,
     pub selected_idx: Option<usize>,
@@ -34,7 +36,7 @@ pub struct TimelineLaneContext<'a> {
     pub mark_range: Option<(usize, usize)>,
 }
 
-/// Extensible Zone 1 Timeline lane rendered inside [`crate::slots::LaneSlot`].
+/// Extensible timeline lane rendered inside [`crate::components::slots::LaneSlot`].
 pub trait TimelineLanePresenter: Send + Sync {
     #[allow(dead_code)]
     fn key(&self) -> &'static str;
@@ -65,9 +67,9 @@ impl LayoutKey {
 
 fn severity_color(severity: DiagnosticSeverity) -> gpui::Hsla {
     match severity {
-        DiagnosticSeverity::Error => colors::error_crimson(),
-        DiagnosticSeverity::Warning => colors::warn_amber(),
-        DiagnosticSeverity::Info => colors::config_cyan(),
+        DiagnosticSeverity::Error => colors::danger(),
+        DiagnosticSeverity::Warning => colors::warning(),
+        DiagnosticSeverity::Info => colors::config(),
     }
 }
 
@@ -104,7 +106,7 @@ pub struct TimelineLayout {
 
 fn raw_items(tab: &SessionState) -> &[TimelineItem] {
     match tab.timeline_dimension {
-        TimelineDimension::Frames => &tab.timeline_model.frame_items,
+        TimelineDimension::Frames | TimelineDimension::Time => &tab.timeline_model.frame_items,
         TimelineDimension::Packets => &tab.timeline_model.packet_items,
     }
 }
@@ -199,20 +201,19 @@ impl TimelineLayout {
     /// A hidden packet must not silently jump to a different fragment.
     pub fn selected_position(&self, tab: &SessionState) -> Option<usize> {
         if self.key.dimension == TimelineDimension::Packets
-            && let Some(id) = tab.selection.selected_packet
+            && let Some(id) = tab.inspected_packet()
         {
             return self.rows.binary_search(&(id.0 as usize)).ok();
         }
-        self.frame_position(tab, tab.selection.selected_frame?)
+        self.frame_position(tab, tab.inspected_frame()?)
     }
 
     pub fn frame_position(&self, tab: &SessionState, fid: FrameId) -> Option<usize> {
         let locate = |idx| self.rows.binary_search(&idx).ok();
         match self.key.dimension {
-            TimelineDimension::Frames => locate(fid.0 as usize),
+            TimelineDimension::Frames | TimelineDimension::Time => locate(fid.0 as usize),
             TimelineDimension::Packets => tab
-                .selection
-                .selected_packet
+                .inspected_packet()
                 .and_then(|id| locate(id.0 as usize))
                 .or_else(|| {
                     tab.session
@@ -307,7 +308,7 @@ impl TimelineLayout {
                             let color = if let Some(severity) = bin.severity {
                                 severity_color(severity)
                             } else if bin.key {
-                                colors::keyframe_indigo()
+                                colors::keyframe()
                             } else {
                                 colors::text_muted()
                             };
@@ -329,7 +330,7 @@ impl TimelineLayout {
                                 point(area.origin.x + px(x), area.origin.y),
                                 size(px(w), px(2.)),
                             ),
-                            colors::accent_blue(),
+                            colors::field(),
                         ));
                         if let Some(row) = selected {
                             let x =
@@ -476,7 +477,6 @@ mod tests {
             } else {
                 None
             };
-            item.has_issue = item.severity.is_some();
             item.is_keyframe = i % 23 == 0;
             raw.push(item);
             layout.extend(&tab, &raw);
@@ -504,9 +504,7 @@ mod tests {
     fn live_frame_and_packet_layouts_append_in_place_and_match_a_rebuild() {
         use std::sync::Arc;
 
-        use analyzer_app::{
-            AppEffect, AppEvent, FrontendCapabilities, PreparedSession, WorkspaceEngine,
-        };
+        use analyzer_app::{AppEffect, AppEvent, PreparedSession, WorkspaceEngine};
         use analyzer_core::{
             ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
         };
@@ -527,10 +525,7 @@ mod tests {
                 .find(|t| t.kind == TrackKind::Audio)
                 .unwrap()
                 .id;
-            let (mut engine, _) = WorkspaceEngine::new(
-                vec![("demo".into(), None, recording)],
-                FrontendCapabilities::gpui(),
-            );
+            let (mut engine, _) = WorkspaceEngine::new(vec![("demo".into(), None, recording)]);
             let effects = engine.reduce(AppCommand::StartLiveCapture {
                 url: "http://localhost/live.flv".into(),
                 strip_transport: false,

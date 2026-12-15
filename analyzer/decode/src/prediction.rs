@@ -10,7 +10,7 @@ use analyzer_core::{
 
 use crate::{
     DecodeState, DecodedVideoFrame, HybridVideoDecoder, VideoBlockMap, dependencies::InputCapture,
-    filters::FilterCapture, reconstruction::ReconstructionCapture,
+    filters::FilterCapture, reconstruction::ReconstructionCapture, video::DecodePurpose,
 };
 
 pub(crate) struct Capture {
@@ -305,7 +305,7 @@ impl HybridVideoDecoder {
             let replay = self.decode(
                 session,
                 frame,
-                true,
+                DecodePurpose::Analysis,
                 Some(&mut capture),
                 &mut cancelled,
                 &mut None,

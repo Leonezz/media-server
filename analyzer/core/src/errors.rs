@@ -5,6 +5,8 @@ use thiserror::Error;
 /// Unified error type for `analyzer-core` stream ingestion, inspection, filtering, and export.
 #[derive(Debug, Error)]
 pub enum AnalyzerError {
+    #[error("Indexing cancelled")]
+    Cancelled,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 

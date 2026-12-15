@@ -272,6 +272,7 @@ impl FrameKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InspectTarget {
     FlvHeader,
+    FlvPreviousTagSize,
     FlvTag,
     AnnexB,
     IvfHeader,
@@ -393,18 +394,6 @@ pub enum ClockDomain {
     FrameIndex,
 }
 
-/// Protocol state machine transition recorded during ingest or live protocol handshakes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProtocolStateEvent {
-    pub index: usize,
-    pub timestamp_us: i64,
-    pub protocol: String,
-    pub from_state: Option<String>,
-    pub to_state: String,
-    pub reason: String,
-    pub anchor: Option<crate::lineage::EntityAnchor>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacketRecord {
     pub id: PacketId,
@@ -466,6 +455,9 @@ impl HttpPartKind {
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpRecord {
     pub kind: HttpPartKind,
+    /// One-based position within this response. TransportId, on the other
+    /// hand, also counts request, response and connection events.
+    pub chunk_number: Option<usize>,
     pub bytes: Bytes,
     /// Available payload in local wire coordinates, excluding all chunk framing.
     pub data_range: Range<usize>,
@@ -506,6 +498,7 @@ impl std::fmt::Debug for HttpRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpRecord")
             .field("kind", &self.kind)
+            .field("chunk_number", &self.chunk_number)
             .field("len", &self.bytes.len())
             .finish()
     }
@@ -578,21 +571,6 @@ impl SignalingEvent {
     }
 }
 
-/// Single layer along a cross-layer lineage chain (Packet / Container Tag -> Frame -> Codec Sub-Unit).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LineageLayer {
-    pub label: String,
-    pub badge: String,
-    pub byte_range: Range<usize>,
-    pub target: InspectTarget,
-}
-
-/// Ordered lineage chain from outer container/packet to inner codec unit for Zone 4 breadcrumb switching.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LineageBreadcrumb {
-    pub layers: Vec<LineageLayer>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub format: InputFormat,
@@ -615,6 +593,9 @@ pub struct AnalysisSession {
     // number alone must never extend the decoder's cache lifetime.
     pub(crate) stable_revisions: Range<u64>,
     pub origin: SessionOrigin,
+    /// Only capture timestamps are arrival measurements. File demuxers may
+    /// populate packet time from the media clock for ordering.
+    pub has_packet_arrivals: bool,
     pub(crate) index: SessionIndex,
     pub(crate) frame_times: imbl::HashMap<FrameId, FrameTime>,
     pub(crate) container_configs: crate::ingest::ContainerConfigs,
@@ -628,7 +609,6 @@ pub struct AnalysisSession {
     pub packets: SnapshotVec<PacketRecord>,
     pub transport: SnapshotVec<TransportEvent>,
     pub signaling: SnapshotVec<SignalingEvent>,
-    pub state_events: Vec<ProtocolStateEvent>,
     pub diagnostics: SnapshotVec<DiagnosticIssue>,
     pub summary: SessionSummary,
 }
@@ -701,12 +681,6 @@ impl AnalysisSession {
 
     pub fn with_origin(mut self, origin: SessionOrigin) -> Self {
         self.origin = origin;
-        self
-    }
-
-    /// Attach protocol state machine transition events assembled during live or PCAP ingestion.
-    pub fn with_state_events(mut self, events: Vec<ProtocolStateEvent>) -> Self {
-        self.state_events = events;
         self
     }
 
@@ -825,45 +799,6 @@ impl AnalysisSession {
             .iter()
             .filter_map(|id| self.packets.get(id.0 as usize))
             .collect()
-    }
-
-    // Compatibility adapters for consumers of the original flat breadcrumb API.
-    // Local buffers, including HTTP parts, have no contiguous file range.
-    fn breadcrumb(&self, anchor: crate::EntityAnchor) -> LineageBreadcrumb {
-        let stack = self.resolve_lineage(anchor);
-        let layers = stack
-            .slots
-            .into_iter()
-            .filter_map(|slot| {
-                let node = slot.active_node()?;
-                let crate::ByteBacking::StreamSlice { layer_range, .. } = &node.backing else {
-                    return None;
-                };
-                Some(LineageLayer {
-                    label: node.label.clone(),
-                    badge: node.badge.clone(),
-                    byte_range: layer_range.clone(),
-                    target: node.target,
-                })
-            })
-            .collect();
-        LineageBreadcrumb { layers }
-    }
-
-    pub fn lineage_for_frame(&self, id: FrameId) -> LineageBreadcrumb {
-        self.breadcrumb(crate::EntityAnchor::Frame(id))
-    }
-
-    pub fn lineage_for_sub_unit(&self, id: SubUnitId) -> LineageBreadcrumb {
-        self.breadcrumb(crate::EntityAnchor::SubUnit(id))
-    }
-
-    pub fn lineage_for_packet(&self, id: PacketId) -> LineageBreadcrumb {
-        self.breadcrumb(crate::EntityAnchor::Packet(id))
-    }
-
-    pub fn lineage_for_signaling(&self, id: SignalingId) -> LineageBreadcrumb {
-        self.breadcrumb(crate::EntityAnchor::Signaling(id))
     }
 }
 

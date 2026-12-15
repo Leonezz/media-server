@@ -1,0 +1,591 @@
+//! Shared time controls. The same record anchors power the time plot, the
+//! detailed filmstrip, and the virtual record list. Only a completed gesture
+//! enters the application reducer.
+mod axis;
+mod plot;
+
+use std::{cell::Cell, rc::Rc};
+
+use analyzer_app::{AppCommand, PresentationLanes, SessionId, SessionState};
+use analyzer_core::{EntityAnchor, FrameId};
+use gpui::{
+    Bounds, Context, Div, InteractiveElement as _, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Point, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement as _, Styled as _, Window, assets::IconName, canvas, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_kit::component::{
+    Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
+
+use super::{Timeline, granularity};
+use crate::{components::bytes, design::colors};
+use axis::{Span, display_time};
+use plot::{Overlay, Plot};
+
+#[derive(Default)]
+pub(super) struct State {
+    view: Option<Span>,
+    last: Option<i64>,
+    plot: Option<Rc<Plot>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Cursor {
+    time: i64,
+    audio: bool,
+    overview: bool,
+}
+impl Cursor {
+    fn target(self, tab: &SessionState) -> Option<EntityAnchor> {
+        let lanes = tab.presentation_lanes();
+        let lane = if self.audio { lanes.audio } else { lanes.video }?;
+        match lane.hit(self.time) {
+            Some(p) => tab.frame_visible(p.id).then_some(EntityAnchor::Frame(p.id)),
+            None if self.audio => Some(EntityAnchor::TrackTime {
+                track: lane.id,
+                pts_us: self.time,
+            }),
+            None => None,
+        }
+    }
+
+    fn command(self, tab: &SessionState) -> Option<AppCommand> {
+        let anchor = self.target(tab)?;
+        Some(if matches!(anchor, EntityAnchor::TrackTime { .. }) {
+            AppCommand::OpenInView {
+                view: analyzer_app::AnalysisView::Audio,
+                anchor,
+            }
+        } else {
+            AppCommand::SelectAnchor(anchor)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    time: i64,
+    x: f32,
+    extend: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Interaction {
+    id: Option<SessionId>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    hover: Option<Cursor>,
+    down: Option<Press>,
+    drag: Option<(i64, i64)>,
+}
+
+impl Interaction {
+    pub(super) fn clear(&mut self) -> bool {
+        let had = self.down.is_some();
+        self.down = None;
+        self.drag = None;
+        self.hover = None;
+        had
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Scale {
+    total: Span,
+    window: Span,
+    both: bool,
+    only_audio: bool,
+}
+
+impl Scale {
+    fn fraction(self, bounds: Bounds<Pixels>, p: Point<Pixels>) -> f32 {
+        let width = (f32::from(bounds.size.width) - plot::LEGEND - plot::RIGHT).max(1.);
+        ((f32::from(p.x - bounds.origin.x) - plot::LEGEND) / width).clamp(0., 1.)
+    }
+    fn cursor(self, bounds: Bounds<Pixels>, p: Point<Pixels>) -> Option<Cursor> {
+        let x = f32::from(p.x - bounds.origin.x);
+        if x < plot::LEGEND || x > f32::from(bounds.size.width) - plot::RIGHT {
+            return None;
+        }
+        let fraction = self.fraction(bounds, p);
+        let y = f32::from(p.y - bounds.origin.y);
+        let h = f32::from(bounds.size.height) - if self.total == self.window { 0. } else { 10. };
+        let overview = y > h;
+        let audio = self.only_audio || (self.both && y >= plot::split(h, true));
+        Some(Cursor {
+            audio,
+            overview,
+            time: if overview {
+                self.total.at(fraction)
+            } else {
+                self.window.at(fraction)
+            },
+        })
+    }
+}
+
+fn selected_time(tab: &SessionState, lanes: PresentationLanes<'_>) -> Option<i64> {
+    let (track, time) = tab.presentation_position()?;
+    lanes
+        .video
+        .into_iter()
+        .chain(lanes.audio)
+        .any(|lane| lane.id == track)
+        .then_some(time)
+}
+
+fn selected_range(tab: &SessionState) -> Option<(i64, i64)> {
+    let (start, end) = tab.frame_range()?;
+    if let Some(range) = tab.navigation.selected_times {
+        return Some(range);
+    }
+    let at = |index| {
+        tab.session
+            .frame_time(FrameId(index as u32))
+            .map(|t| t.micros())
+    };
+    Some((at(start)?, at(end)?))
+}
+
+impl Timeline {
+    pub(crate) fn cancel_time_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let result = self.interaction.clear();
+        if result {
+            cx.notify();
+        }
+        result
+    }
+
+    fn time_view(&mut self, scale: Scale, range: Span, cx: &mut Context<Self>) {
+        let engine = &self.services.engine.read(cx).engine;
+        let view = self.clocks.active(engine);
+        view.view = (range != scale.total).then_some(range);
+        self.interaction.clear();
+        cx.notify();
+    }
+
+    fn hover_time(&self, tab: &SessionState, p: Cursor) -> String {
+        let time = display_time(p.time);
+        if p.overview {
+            return format!("Center at {time}");
+        }
+        let id = match p.target(tab) {
+            Some(EntityAnchor::Frame(id)) => id,
+            Some(EntityAnchor::TrackTime { .. }) => {
+                return format!("{time} · No confirmed audio · Click to inspect gap");
+            }
+            _ => return format!("{time} · No visible record here"),
+        };
+        let Some(item) = tab.timeline_model.frame_items.get(id.0 as usize) else {
+            return time;
+        };
+        let pts = tab
+            .session
+            .frame_time(id)
+            .map(|t| display_time(t.micros()))
+            .unwrap_or_else(|| time.clone());
+        let mut s = format!(
+            "{}   ·   PTS {pts}   ·   {}",
+            item.label(&tab.session),
+            bytes(item.byte_len)
+        );
+        if p.audio && self.waveforms.cache.contains_key(&id) {
+            s.push_str("   ·   ");
+            s.push_str(&self.waveforms.hint(id));
+        }
+        if pts != time {
+            s.push_str(&format!("   ·   Cursor {time}"));
+        }
+        s
+    }
+
+    pub(super) fn render_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let engine = &self.services.engine.read(cx).engine;
+        let tab = engine.active_tab();
+        if self.interaction.id != Some(tab.id) {
+            self.interaction.clear();
+            self.interaction.id = Some(tab.id);
+        }
+        let lanes = tab.presentation_lanes();
+        let bar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_xs()
+            .child(granularity(&self.services, tab).flex_none());
+        let body = div()
+            .h(px(if window.viewport_size().height < px(780.) {
+                120.
+            } else {
+                165.
+            }))
+            .w_full()
+            .flex()
+            .flex_col()
+            .bg(colors::bg_panel())
+            .border_t_1()
+            .border_color(colors::border());
+        let Some(total) = lanes.extent().map(Span::from) else {
+            let svc = self.services.clone();
+            return body.justify_center().px_3().child(
+                bar.child("Media tracks hidden").child(
+                    Button::new("clock-show")
+                        .small()
+                        .outline()
+                        .label("Show tracks")
+                        .on_click(move |_, w, cx| {
+                            for kind in [
+                                analyzer_app::TimelineItemCategory::Video,
+                                analyzer_app::TimelineItemCategory::Audio,
+                            ] {
+                                if !svc
+                                    .engine
+                                    .read(cx)
+                                    .active_tab()
+                                    .timeline_type_filter
+                                    .matches(kind)
+                                {
+                                    svc.dispatch(
+                                        AppCommand::ToggleTimelineCategory(kind),
+                                        Some(w),
+                                        cx,
+                                    );
+                                }
+                            }
+                            svc.dispatch(AppCommand::ClearFilter, Some(w), cx);
+                        }),
+                ),
+            );
+        };
+        let cursor = selected_time(tab, lanes);
+        let state = self.clocks.active(engine);
+        let mut span = state.view.map_or(total, |range| range.within(total));
+        if state.last != cursor && self.interaction.down.is_none() {
+            state.last = cursor;
+            if let Some(time) = cursor
+                && !span.contains(time)
+            {
+                span = span.center(total, time);
+                state.view = Some(span);
+            }
+        }
+        let scale = Scale {
+            total,
+            window: span,
+            both: lanes.video.is_some() && lanes.audio.is_some(),
+            only_audio: lanes.video.is_none(),
+        };
+        let plot = Plot::cached(&mut state.plot, tab, lanes, span);
+        let ids = plot.audio.iter().map(|p| p.id).collect::<Vec<_>>();
+        let drag = self.interaction.drag;
+        let hover = self.interaction.hover;
+        let range = drag.or_else(|| selected_range(tab));
+        let playing = self.services.audio_context.read(cx).playback_time_us(cx);
+        let playhead = playing.or(cursor);
+        let focus = playhead
+            .filter(|&p| span.contains(p))
+            .map_or(0.5, |p| span.fraction(p));
+        let readout = if let Some((a, b)) = drag {
+            format!(
+                "{} – {} · Release to select",
+                display_time(a.min(b)),
+                display_time(a.max(b))
+            )
+        } else if let Some(p) = hover {
+            self.hover_time(tab, p)
+        } else if let Some(time) = playhead {
+            format!("{}   /   {}", display_time(time), display_time(total.end))
+        } else {
+            format!("{} – {}", display_time(span.start), display_time(span.end))
+        };
+        let bounds = self.interaction.bounds.clone();
+        let width = f32::from(bounds.get().size.width);
+        let zoom = total.duration() as f64 / span.duration() as f64;
+        let local = lanes.video.or(lanes.audio).is_some_and(|t| t.local_clock);
+        let control = |id: &'static str, icon, hint: &'static str, range: Span| {
+            Button::new(id)
+                .icon(icon)
+                .xsmall()
+                .outline()
+                .tooltip(hint)
+                .accessibility_label(hint)
+                .disabled(range == span)
+                .on_click(cx.listener(move |this, _, _, cx| this.time_view(scale, range, cx)))
+        };
+        let zoom_text = if zoom < 10. {
+            format!("{zoom:.1}×")
+        } else {
+            format!("{zoom:.0}×")
+        };
+        let bar = bar
+            .h(px(36.))
+            .px_2()
+            .border_b_1()
+            .border_color(colors::border())
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_color(colors::text_primary())
+                    .child(readout),
+            )
+            .when(width > 1020. && lanes.video.is_some(), |el| {
+                el.children([("I", "I / key"), ("P", "P"), ("B", "B")].into_iter().map(
+                    |(kind, caption)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_color(colors::text_secondary())
+                            .child(div().size(px(8.)).rounded(px(2.)).bg(colors::picture(kind)))
+                            .child(caption)
+                    },
+                ))
+            })
+            .when(width > 1060. && range.is_none(), |el| {
+                el.child(div().text_color(colors::text_muted()).child(if local {
+                    "Track clock"
+                } else {
+                    "Drag to select a range"
+                }))
+            })
+            .when(plot.dense(), |el| {
+                let near = cursor.unwrap_or(span.at(0.5));
+                let view =
+                    Span::from(near.saturating_sub(5_000_000)..near.saturating_add(5_000_000))
+                        .within(total);
+                el.child(
+                    Button::new("timeline-wave")
+                        .xsmall()
+                        .outline()
+                        .label("Zoom to PCM")
+                        .disabled(span == view)
+                        .tooltip("Zoom near the selection to decode the waveform")
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.time_view(scale, view, cx)),
+                        ),
+                )
+            })
+            .when_some(
+                tab.frame_range().filter(|_| drag.is_none()),
+                |el, (a, b)| {
+                    let svc = self.services.clone();
+                    let clear = self.services.clone();
+                    let available = crate::layout::export_dialog::available(tab);
+                    el.child(
+                        Button::new("clock-range")
+                            .xsmall()
+                            .outline()
+                            .label(format!("#{a}–#{b}"))
+                            .disabled(!available)
+                            .tooltip("Preview the selected source records in Export")
+                            .on_click(move |_, w, cx| {
+                                svc.dispatch(AppCommand::RequestExportSlice, Some(w), cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("clock-clear")
+                            .icon(IconName::X)
+                            .xsmall()
+                            .ghost()
+                            .tooltip("Clear timeline range")
+                            .accessibility_label(format!("Clear selected range #{a}–#{b}"))
+                            .on_click(move |_, w, cx| {
+                                clear.dispatch(AppCommand::ClearRange, Some(w), cx)
+                            }),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_none()
+                    .child(control(
+                        "clock-minus",
+                        IconName::Minus,
+                        "Zoom time out",
+                        span.zoom(total, 0.5, focus),
+                    ))
+                    .child(
+                        Button::new("clock-fit")
+                            .xsmall()
+                            .ghost()
+                            .label(zoom_text)
+                            .tooltip("Fit the indexed time range")
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.time_view(scale, total, cx)),
+                            ),
+                    )
+                    .child(control(
+                        "clock-plus",
+                        IconName::Plus,
+                        "Zoom time in",
+                        span.zoom(total, 2., focus),
+                    ))
+                    .when_some(cursor.filter(|_| span != total), |el, t| {
+                        el.child(control(
+                            "clock-center",
+                            IconName::LocateFixed,
+                            "Center on selected frame",
+                            span.center(total, t),
+                        ))
+                    }),
+            );
+        let overlay = Overlay {
+            playhead,
+            range,
+            hover: hover.filter(|p| !p.overview).map(|p| p.time),
+            audio: plot.audio_bars(&self.waveforms.cache),
+            all: total,
+        };
+        self.schedule_media(&ids, &[], window, cx);
+        body.child(bar)
+            .child(self.clock_canvas(scale, plot, overlay, cx))
+    }
+
+    fn clock_canvas(
+        &self,
+        scale: Scale,
+        plot: Rc<Plot>,
+        overlay: Overlay,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement + use<> {
+        let bounds = self.interaction.bounds.clone();
+        div()
+            .id("presentation-time")
+            .flex_1()
+            .w_full()
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, inside, _, cx| {
+                if !*inside && this.interaction.hover.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                let ui = &mut this.interaction;
+                let cursor = scale.cursor(ui.bounds.get(), ev.position);
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if let Some(start) = ui.down
+                        && let Some(p) = cursor
+                        && (start.extend || (f32::from(ev.position.x) - start.x).abs() >= 3.)
+                    {
+                        ui.drag = Some((start.time, p.time));
+                    }
+                } else {
+                    ui.down = None;
+                    ui.drag = None;
+                }
+                if cursor != ui.hover {
+                    ui.hover = cursor;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    let ui = &mut this.interaction;
+                    let Some(p) = scale.cursor(ui.bounds.get(), ev.position) else {
+                        return;
+                    };
+                    if p.overview {
+                        this.time_view(scale, scale.window.center(scale.total, p.time), cx);
+                        return;
+                    }
+                    let tab = this.services.engine.read(cx).active_tab();
+                    let start = ev
+                        .modifiers
+                        .shift
+                        .then(|| selected_time(tab, tab.presentation_lanes()))
+                        .flatten();
+                    ui.down = Some(Press {
+                        time: start.unwrap_or(p.time),
+                        x: ev.position.x.into(),
+                        extend: start.is_some(),
+                    });
+                    ui.drag = start.map(|s| (s, p.time));
+                    ui.hover = Some(p);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseUpEvent, w, cx| {
+                    let ui = &mut this.interaction;
+                    let Some(press) = ui.down.take() else {
+                        return;
+                    };
+                    let drag = ui.drag.take();
+                    if let Some(p) = scale.cursor(ui.bounds.get(), ev.position) {
+                        let tab = this.services.engine.read(cx).active_tab();
+                        let command = if drag.is_some()
+                            || press.extend
+                            || (f32::from(ev.position.x) - press.x).abs() >= 3.
+                        {
+                            Some(AppCommand::SelectTimeRange(press.time, p.time))
+                        } else {
+                            p.command(tab)
+                        };
+                        if let Some(command) = command {
+                            this.services.dispatch(command, Some(w), cx);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.cancel_time_drag(cx);
+                }),
+            )
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+                let (dx, dy) = match ev.delta {
+                    ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+                    ScrollDelta::Lines(l) => (l.x * 36., l.y * 36.),
+                };
+                let delta = if dx.abs() > dy.abs() { dx } else { dy };
+                let b = this.interaction.bounds.get();
+                let span = if ev.modifiers.control || ev.modifiers.platform {
+                    scale.window.zoom(
+                        scale.total,
+                        (delta / 200.).exp().clamp(0.5, 2.),
+                        scale.fraction(b, ev.position),
+                    )
+                } else {
+                    scale
+                        .window
+                        .pan(scale.total, -delta / f32::from(b.size.width).max(1.))
+                };
+                this.time_view(scale, span, cx);
+                cx.stop_propagation();
+            }))
+            .on_pinch(cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
+                let center = scale.fraction(this.interaction.bounds.get(), ev.position);
+                this.time_view(
+                    scale,
+                    scale.window.zoom(scale.total, 1. + ev.delta, center),
+                    cx,
+                );
+                cx.stop_propagation();
+            }))
+            .child(
+                canvas(
+                    move |b, window, _| {
+                        if bounds.replace(b) != b {
+                            window.request_animation_frame();
+                        }
+                    },
+                    move |b, _, w, cx| plot.paint(b, &overlay, w, cx),
+                )
+                .size_full(),
+            )
+    }
+}

@@ -592,14 +592,19 @@ mod tests {
     fn http_dispatch_also_works_on_source_bytes_without_a_transport_event() {
         let session =
             AnalysisSession::from_bytes("demo.flv", demo::build_demo_flv_bytes(), None).unwrap();
-        let layer = crate::LineageLayer {
-            label: "Body".into(),
-            badge: "HTTP".into(),
-            byte_range: 0..3,
-            target: InspectTarget::Http(HttpPartKind::Body),
-        };
-        let v = crate::inspect_layer(&session, &layer).unwrap();
-        assert_eq!(v.target, layer.target);
+        let target = InspectTarget::Http(HttpPartKind::Body);
+        let v = super::super::inspect_target_bytes(
+            &session,
+            target,
+            "Body",
+            crate::ByteBacking::StreamSlice {
+                outer_range: 0..3,
+                layer_range: 0..3,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(v.target, target);
         assert_eq!(field(&v, "body"), b"FLV");
         assert_eq!(
             v.transport_payload(),
@@ -724,6 +729,7 @@ mod tests {
             inspect_target: InspectTarget::Http(HttpPartKind::Request),
             http: Some(HttpRecord {
                 kind: HttpPartKind::Body,
+                chunk_number: None,
                 data_range: 0..bytes.len(),
                 media_range: Some(start..last.end),
                 bytes: bytes.into(),

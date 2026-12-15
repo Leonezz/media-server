@@ -8,14 +8,16 @@ pub mod types;
 pub use command::{AppCommand, AppEffect, AppEvent};
 pub use engine::WorkspaceEngine;
 pub use session_state::{
-    FilterState, LiveSnapshotBase, LiveState, NavigationState, PreparedSession, SelectionState,
-    SessionState,
+    FileCoverage, FilterState, LiveSnapshotBase, LiveState, Location, NavigationState,
+    PreparedSession, SelectionState, SessionState, SyntaxLayer, SyntaxRow, SyntaxScope, TimeMatch,
+    TimeTarget,
 };
 pub use types::{
-    DecodeGen, DecodeSummary, FilterPreset, FrontendCapabilities, InspectorDataMode, InspectorTab,
-    ListViewTab, NavEntry, NavHistory, OverlayState, ScrollRequest, ScrollTarget, SessionId,
-    SessionSlot, SyncLink, SyncMode, TaskId, TimelineAxisMode, TimelineCurveOverlay,
-    TimelineDimension, TimelineTypeFilter, TransportView, WorkspaceMode,
+    AnalysisView, AudioFocus, AudioPlot, AudioScope, DecodeGen, DecodeSummary, FieldPosition,
+    FilterPreset, InspectLayer, InspectorDataMode, InspectorTab, ListViewTab, NavEntry, NavHistory,
+    OverlayState, ReferenceScope, ScrollRequest, ScrollTarget, SessionId, SessionSlot, SyncLink,
+    SyncMode, TaskId, TimelineAxisMode, TimelineCurveOverlay, TimelineDimension,
+    TimelineTypeFilter, TransportView, VideoComparison, VideoFocus,
 };
 
 #[cfg(test)]
@@ -29,14 +31,197 @@ mod tests {
             .expect("demo a");
         let s2 = AnalysisSession::from_bytes("b.flv", demo::build_demo_flv_bytes(), None)
             .expect("demo b");
-        let (engine, _) = WorkspaceEngine::new(
-            vec![
-                ("a.flv".to_owned(), None, s1),
-                ("b.flv".to_owned(), None, s2),
-            ],
-            FrontendCapabilities::gpui(),
-        );
+        let (engine, _) = WorkspaceEngine::new(vec![
+            ("a.flv".to_owned(), None, s1),
+            ("b.flv".to_owned(), None, s2),
+        ]);
         engine
+    }
+
+    #[test]
+    fn views_keep_one_selection_and_each_source_has_its_own_history() {
+        let mut engine = make_demo_engine();
+        let first = engine.active_tab;
+        let second = engine.tabs[1].id;
+        engine.reduce(AppCommand::SelectByteOffset(1));
+        let original = engine.active_tab().current_position();
+        assert_eq!(original.field.as_ref().unwrap().byte, Some(1));
+        let generation = engine.active_tab().decode_gen;
+        let tree = engine.active_tab().inspect_view.clone().unwrap();
+        for view in [
+            AnalysisView::Timing,
+            AnalysisView::Bitstream,
+            AnalysisView::Video,
+        ] {
+            engine.reduce(AppCommand::SetAnalysisView(view));
+            let tab = engine.active_tab();
+            assert_eq!(tab.analysis_view, view);
+            assert_eq!(tab.selection.anchor, original.anchor);
+            assert_eq!(tab.current_position().field, original.field);
+            assert_eq!(tab.decode_gen, generation);
+            assert!(std::sync::Arc::ptr_eq(
+                &tree,
+                tab.inspect_view.as_ref().unwrap()
+            ));
+            assert!(engine.reduce(AppCommand::SetAnalysisView(view)).is_empty());
+        }
+        engine.active_tab_mut().video_focus = VideoFocus {
+            graph: Some(ReferenceScope::Block),
+            probe: Some((264, 136)),
+            comparison: Some(VideoComparison::Reference(ReferenceSlot {
+                slice: 0,
+                list: 1,
+                index: 0,
+            })),
+        };
+        let picture = engine.active_tab().current_position();
+        engine.reduce(AppCommand::SwitchTab(second));
+        assert_eq!(engine.active_tab().analysis_view, AnalysisView::Overview);
+        assert!(!engine.active_tab().navigation.history.can_back());
+        assert_eq!(engine.active_tab().video_focus, VideoFocus::default());
+        engine.reduce(AppCommand::SwitchTab(first));
+        assert_eq!(engine.active_tab().current_position(), picture);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().analysis_view, AnalysisView::Bitstream);
+        engine.reduce(AppCommand::NavigateForward);
+        assert_eq!(engine.active_tab().current_position(), picture);
+    }
+
+    #[test]
+    fn history_restores_an_explicit_packet_layer_and_its_byte() {
+        let mut engine = make_demo_engine();
+        let frame = engine.active_tab().selection.selected_frame.unwrap();
+        let packet = engine.active_tab().session.frame(frame).unwrap().packet_ids[0];
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::Packet(packet),
+        });
+        let stack = &engine.active_tab().selection.lineage_stack;
+        let slot = stack
+            .slots
+            .iter()
+            .position(|s| s.role == LayerRole::CodecUnit)
+            .unwrap();
+        engine.reduce(AppCommand::SelectLineageSlot(slot));
+        engine.reduce(AppCommand::SelectByteOffset(2));
+        let saved = engine.active_tab().current_position();
+        assert!(saved.field.as_ref().unwrap().byte.is_some());
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::ContainerHeader));
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), saved);
+    }
+
+    #[test]
+    fn audio_gaps_and_frequency_marks_use_the_source_clock() {
+        use analyzer_core::FrameId;
+        let mut engine = make_demo_engine();
+        let id = engine.active_tab;
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Video,
+            anchor: EntityAnchor::Frame(FrameId(3)),
+        });
+        let before = engine.active_tab().current_position();
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Audio));
+        let tab = engine.active_tab();
+        assert_eq!(tab.session.audio_duration_us(FrameId(4)), Some(21_334));
+        assert!(tab.media_gap());
+        assert_eq!(tab.gap_neighbors(), [Some(FrameId(4)), Some(FrameId(6))]);
+        assert_eq!(tab.selection.selected_frame, Some(FrameId(3)));
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), before);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Audio,
+            anchor: EntityAnchor::Frame(FrameId(6)),
+        });
+        engine.reduce(AppCommand::SetAudioWindow(10));
+        engine.reduce(AppCommand::SetAudioWindow(0));
+        engine.reduce(AppCommand::SetAudioScope(AudioScope::Frame));
+        engine.reduce(AppCommand::SetAudioSample(Some(513)));
+        engine.reduce(AppCommand::SetAudioPlot(AudioPlot::Spectrum));
+        engine.reduce(AppCommand::SetSpectrumBin(Some(3)));
+        engine.reduce(AppCommand::TogglePositionMark);
+        let at_bin = engine.active_tab().current_position();
+        assert_eq!(at_bin.audio.seconds, 10);
+        assert_eq!(at_bin.audio.bin, Some(3));
+        assert_eq!(at_bin.audio.sample, Some(513));
+        engine.reduce(AppCommand::SetAudioSample(None));
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Timing));
+        engine.reduce(AppCommand::SetSpectrumBin(None));
+        engine.reduce(AppCommand::NextPositionMark);
+        assert_eq!(engine.active_tab().current_position(), at_bin);
+        engine.reduce(AppCommand::SwitchTab(SessionId(id.0 + 1)));
+        assert_eq!(engine.active_tab().audio_focus, AudioFocus::default());
+        engine.reduce(AppCommand::SwitchTab(id));
+        assert_eq!(engine.active_tab().current_position(), at_bin);
+    }
+
+    #[test]
+    fn media_switches_and_marks_restore_a_picture_without_editing_the_export_range() {
+        let mut engine = make_demo_engine();
+        // The initial IDR is in the 21.333–38 ms audio gap. Use a video
+        // frame whose presentation instant actually belongs to an AAC unit.
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(
+            analyzer_core::FrameId(11),
+        )));
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Video));
+        engine.reduce(AppCommand::SelectByteOffset(2));
+        engine.active_tab_mut().video_focus.probe = Some((18, 23));
+        let position = engine.active_tab().current_position();
+        engine.reduce(AppCommand::TogglePositionMark);
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Audio));
+        let audio = engine.active_tab();
+        assert!(matches!(audio.stage_data, StageDataKind::Audio { .. }));
+        assert_eq!(audio.video_focus, VideoFocus::default());
+        let aligned = audio.current_position();
+        engine.reduce(AppCommand::SetAnalysisView(AnalysisView::Video));
+        assert_eq!(engine.active_tab().current_position(), position);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), aligned);
+        engine.reduce(AppCommand::SetFrameRange((3, 8)));
+        let start = engine.active_tab().frame_range();
+        engine.reduce(AppCommand::NextPositionMark);
+        assert_eq!(engine.active_tab().current_position(), position);
+        assert_eq!(engine.active_tab().frame_range(), start);
+        assert_eq!(engine.active_tab().position_count(), 1);
+        engine.reduce(AppCommand::TogglePositionMark);
+        assert_eq!(engine.active_tab().position_count(), 0);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), aligned);
+    }
+
+    #[test]
+    fn unavailable_media_and_cross_view_drill_down_are_atomic() {
+        use analyzer_core::{ByteSource, InputFormat, SessionBuilder, SessionOrigin, ingest};
+        let source = ByteSource::from_bytes("only.flv", demo::build_demo_flv_bytes());
+        let mut draft = ingest::flv::ingest_flv(&source).unwrap();
+        for frame in &mut draft.frames {
+            if frame.kind == FrameKind::Audio {
+                frame.kind = FrameKind::Config;
+            }
+        }
+        let session = SessionBuilder::new(InputFormat::Flv, SessionOrigin::ReconstructedFlv)
+            .snapshot(source, &mut draft);
+        let (mut engine, _) = WorkspaceEngine::new(vec![("only.flv".to_owned(), None, session)]);
+        assert!(!engine.active_tab().view_available(AnalysisView::Audio));
+        assert!(
+            engine
+                .reduce(AppCommand::SetAnalysisView(AnalysisView::Audio))
+                .is_empty()
+        );
+        assert!(!engine.active_tab().navigation.history.can_back());
+        let original = engine.active_tab().current_position();
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::ContainerHeader,
+        });
+        assert_eq!(engine.active_tab().analysis_view, AnalysisView::Bitstream);
+        assert_eq!(
+            engine.active_tab().selection.anchor,
+            EntityAnchor::ContainerHeader
+        );
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), original);
+        assert!(!engine.active_tab().navigation.history.can_back());
     }
 
     #[test]
@@ -237,6 +422,47 @@ mod tests {
     }
 
     #[test]
+    fn history_and_marks_restore_the_inspector_evidence_for_the_same_anchor() {
+        let mut engine = make_demo_engine();
+        let start = engine.active_tab().current_position();
+        let issue = engine
+            .active_tab()
+            .session
+            .diagnostics
+            .iter()
+            .next()
+            .unwrap()
+            .id;
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::Issue(issue),
+        });
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::Problems);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), start);
+        engine.reduce(AppCommand::NavigateForward);
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::Problems);
+
+        engine.reduce(AppCommand::SetInspectorTab(InspectorTab::SyntaxHex));
+        engine.reduce(AppCommand::SetInspectorDataMode(
+            InspectorDataMode::ForceHex,
+        ));
+        let bytes = engine.active_tab().current_position();
+        engine.reduce(AppCommand::TogglePositionMark);
+        engine.reduce(AppCommand::SetInspectorTab(InspectorTab::Problems));
+        engine.reduce(AppCommand::SetInspectorDataMode(InspectorDataMode::Auto));
+        assert!(!engine.active_tab().position_marked());
+        engine.reduce(AppCommand::NextPositionMark);
+        assert_eq!(engine.active_tab().current_position(), bytes);
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().inspector_tab, InspectorTab::Problems);
+        assert_eq!(
+            engine.active_tab().inspector_data_mode,
+            InspectorDataMode::Auto
+        );
+    }
+
+    #[test]
     fn inspector_follows_explicit_drill_downs_and_stays_put_on_frame_steps() {
         let mut engine = make_demo_engine();
         let subunit = engine.active_tab().session.sub_units.first().unwrap().id;
@@ -301,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn comparison_uses_media_clocks_and_retains_the_matching_packet_on_swap() {
+    fn comparison_uses_media_clocks_and_rejects_synthetic_arrivals() {
         let mut engine = make_demo_engine();
         let first = engine.active_tab;
         let second = engine.tabs[1].id;
@@ -313,16 +539,10 @@ mod tests {
             .find(|frame| frame.kind == FrameKind::VideoKey)
             .unwrap();
         let fid = key.id;
-        let pid = key.packet_ids[0];
         assert_eq!(key.dts_ms, 0);
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(fid)));
         engine.reduce(AppCommand::SetSecondaryTab(Some(second)));
-        for mode in [
-            SyncMode::Pts,
-            SyncMode::Dts,
-            SyncMode::FrameIndex,
-            SyncMode::ArrivalUs,
-        ] {
+        for mode in [SyncMode::Pts, SyncMode::Dts, SyncMode::FrameIndex] {
             engine.reduce(AppCommand::SetSyncLink(SyncLink { mode, locked: true }));
             let matched = engine.comparison_match().unwrap();
             assert_eq!(matched.delta, 0);
@@ -330,18 +550,55 @@ mod tests {
             assert_eq!(b.selected_frame, Some(fid), "{mode:?}");
             assert_eq!(b.anchor, matched.anchor);
         }
-        assert_eq!(
-            engine.secondary_tab().unwrap().selection.selected_packet,
-            Some(pid)
-        );
+        assert!(!engine.can_sync(second, SyncMode::ArrivalUs));
+        engine.reduce(AppCommand::SetSyncLink(SyncLink {
+            mode: SyncMode::ArrivalUs,
+            locked: true,
+        }));
+        assert_eq!(engine.comparison_match(), None);
+        engine.reduce(AppCommand::SetSyncLink(SyncLink {
+            mode: SyncMode::Pts,
+            locked: true,
+        }));
         engine.reduce(AppCommand::SwitchTab(second));
         assert_eq!(engine.secondary_tab, Some(first));
         assert_eq!(
             engine.secondary_tab().unwrap().selection.anchor,
-            EntityAnchor::Packet(pid)
+            EntityAnchor::Frame(fid)
         );
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::ContainerHeader));
         assert_eq!(engine.comparison_match(), None);
+    }
+
+    #[test]
+    fn elementary_streams_offer_index_comparison_without_inventing_clocks() {
+        let open = || {
+            AnalysisSession::from_bytes(
+                "translation.h265",
+                include_bytes!("../../decode/tests/translation.h265")
+                    .as_slice()
+                    .into(),
+                Some(std::path::Path::new("translation.h265")),
+            )
+            .unwrap()
+        };
+        let (mut engine, _) =
+            WorkspaceEngine::new(vec![("a".into(), None, open()), ("b".into(), None, open())]);
+        let b = engine.tabs[1].id;
+        engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(
+            analyzer_core::FrameId(5),
+        )));
+        for mode in [SyncMode::Pts, SyncMode::Dts, SyncMode::ArrivalUs] {
+            assert!(!engine.can_sync(b, mode));
+            engine.reduce(AppCommand::SetSyncLink(SyncLink { mode, locked: true }));
+            assert!(engine.comparison_match().is_none());
+        }
+        assert!(engine.can_sync(b, SyncMode::FrameIndex));
+        engine.reduce(AppCommand::SetSyncLink(SyncLink {
+            mode: SyncMode::FrameIndex,
+            locked: true,
+        }));
+        assert_eq!(engine.comparison_match().unwrap().delta, 0);
     }
 
     #[test]
@@ -368,13 +625,15 @@ mod tests {
         let fragment = last.id;
         frame.packet_ids.push(fragment);
         draft.packets.push(last);
-        let b = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording)
+        let b = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport)
             .snapshot(source, &mut draft);
-        let a = AnalysisSession::from_bytes("a.flv", demo::build_demo_flv_bytes(), None).unwrap();
-        let (mut engine, _) = WorkspaceEngine::new(
-            vec![("a".into(), None, a), ("b".into(), None, b)],
-            FrontendCapabilities::gpui(),
-        );
+        // This fixture defines explicit receive times for both captures.
+        let source = ByteSource::from_bytes("a.flv", demo::build_demo_flv_bytes());
+        let draft = ingest::flv::ingest_flv(&source).unwrap();
+        let a = SessionBuilder::new(InputFormat::Flv, SessionOrigin::LiveTransport)
+            .finish(source, draft);
+        let (mut engine, _) =
+            WorkspaceEngine::new(vec![("a".into(), None, a), ("b".into(), None, b)]);
         engine.reduce(AppCommand::SelectAnchor(EntityAnchor::Packet(first)));
         engine.reduce(AppCommand::SetSyncLink(SyncLink {
             mode: SyncMode::ArrivalUs,
@@ -558,24 +817,18 @@ mod tests {
             total_frames
         );
 
-        // Explicit SetMarkIn / SetMarkOut / SetMarkRange normalization
-        engine.reduce(AppCommand::SetMarkIn(5));
-        engine.reduce(AppCommand::SetMarkOut(2));
-        assert_eq!(engine.active_tab().normalized_mark_range(), Some((2, 5)));
-
-        engine.reduce(AppCommand::SetMarkRange(Some((4, 1))));
-        assert_eq!(engine.active_tab().normalized_mark_range(), Some((1, 4)));
-
-        engine.reduce(AppCommand::SetMarkRange(None));
-        assert_eq!(engine.active_tab().normalized_mark_range(), None);
+        engine.reduce(AppCommand::SetFrameRange((5, 2)));
+        assert_eq!(engine.active_tab().frame_range(), Some((2, 5)));
+        engine.reduce(AppCommand::ClearRange);
+        assert_eq!(engine.active_tab().frame_range(), None);
     }
 
     #[test]
-    fn engine_select_stream_byte_offset_jumps_across_entities() {
+    fn engine_select_display_byte_jumps_across_entities() {
         let mut engine = make_demo_engine();
 
         // Clicking byte 0 inside FLV header switches anchor to ContainerHeader and selects node
-        engine.reduce(AppCommand::SelectStreamByteOffset(0));
+        engine.reduce(AppCommand::SelectDisplayByte(0));
         assert_eq!(
             engine.active_tab().selection.anchor,
             EntityAnchor::ContainerHeader
@@ -585,7 +838,7 @@ mod tests {
         // Clicking inside a later packet/frame jumps to that entity
         let later_pkt = engine.active_tab().session.packets.last().unwrap().clone();
         let target_byte = later_pkt.byte_range.start;
-        engine.reduce(AppCommand::SelectStreamByteOffset(target_byte));
+        engine.reduce(AppCommand::SelectDisplayByte(target_byte));
         assert_eq!(
             engine.active_tab().selection.selected_frame,
             later_pkt.frame_id
@@ -656,6 +909,136 @@ mod tests {
         let before = engine.active_tab().selection.anchor;
         engine.reduce(AppCommand::StepKeyframe { forward: false });
         assert_eq!(engine.active_tab().selection.anchor, before);
+    }
+
+    #[test]
+    fn progressive_updates_preserve_navigation_and_cancellation_retires_the_task() {
+        use analyzer_core::{
+            ByteSource, FrameId, InputFormat, SessionBuilder, SessionOrigin, ingest,
+        };
+        let mut engine = make_demo_engine();
+        let original = engine.active_tab;
+        let path = std::path::PathBuf::from("recording.flv");
+        let start = |engine: &mut WorkspaceEngine| {
+            let effects = engine.reduce(AppCommand::OpenPaths(vec![path.clone()]));
+            let AppEffect::OpenFiles { task_id, .. } = effects[0] else {
+                unreachable!()
+            };
+            task_id
+        };
+        let raw = demo::build_demo_flv_bytes();
+        let mut builder = SessionBuilder::new(InputFormat::Flv, SessionOrigin::Recording);
+        let mut prepare = |bytes| {
+            let source = ByteSource::from_bytes("recording.flv", bytes);
+            let mut draft = ingest::ingest_source(&source, InputFormat::Flv).unwrap();
+            PreparedSession::new(builder.snapshot_appended(source, &mut draft))
+        };
+        let prefix = prepare(raw.slice(..engine.active_tab().session.frames[7].byte_range.end + 4));
+        let all = prepare(raw.clone());
+        let first = |task_id| AppEvent::FilePrefix {
+            task_id,
+            title: "recording".into(),
+            path: path.clone(),
+            total_bytes: raw.len(),
+            session: prefix.clone(),
+        };
+        let last = |task_id| AppEvent::FilesOpened {
+            task_id,
+            sessions: vec![("recording".into(), Some(path.clone()), all.clone())],
+            errors: vec![],
+        };
+        let task = start(&mut engine);
+        engine.apply_event(first(task));
+        let tab = engine.active_tab;
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Bitstream,
+            anchor: EntityAnchor::Frame(FrameId(5)),
+        });
+        engine.reduce(AppCommand::SelectByteOffset(2));
+        let at = engine.active_tab().current_position();
+        let target = engine.active_tab().time_target(180).unwrap();
+        let ask = AppCommand::Locate(Location::Time(target));
+        assert_eq!(
+            engine.reduce(ask.clone()),
+            vec![AppEffect::IndexTime {
+                task_id: task,
+                target: Some(target)
+            }]
+        );
+        assert_eq!(at, engine.active_tab().current_position());
+        assert_eq!(engine.active_tab().requested_time, Some(target));
+        engine.reduce(AppCommand::SwitchTab(original));
+        engine.apply_event(last(task));
+        assert_eq!(engine.active_tab, original);
+        assert_eq!(engine.tabs.len(), 3);
+        let after = engine.tab_by_id(tab).unwrap();
+        assert_eq!(after.current_position(), at);
+        assert!(after.coverage.is_none());
+        assert_eq!(after.session.source.len(), raw.len());
+        let TimeMatch::Nearest(expected) = after.resolve_time(target) else {
+            panic!()
+        };
+        engine.reduce(AppCommand::SwitchTab(tab));
+        engine.reduce(ask);
+        assert_eq!(engine.active_tab().selection.selected_frame, Some(expected));
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), at);
+        assert_eq!(engine.active_tab().requested_time, Some(target));
+        engine.reduce(AppCommand::DismissTimeRequest);
+        assert!(engine.active_tab().requested_time.is_none());
+        let task = start(&mut engine);
+        engine.apply_event(first(task));
+        engine.reduce(AppCommand::CancelOpen(task));
+        engine.apply_event(last(task));
+        engine.apply_event(first(task));
+        assert_eq!(engine.tabs.len(), 4);
+        assert_eq!(engine.active_tab().session.frames.len(), 8);
+        assert!(engine.active_tab().coverage.unwrap().task.is_none());
+        let task = start(&mut engine);
+        engine.apply_event(first(task));
+        engine.reduce(AppCommand::CloseTab(engine.active_tab));
+        engine.apply_event(last(task));
+        assert_eq!(engine.tabs.len(), 4);
+    }
+
+    #[test]
+    fn last_close_releases_selection_and_in_flight_opens_still_get_a_valid_source() {
+        let mut engine = make_demo_engine();
+        let closed = engine.active_tab;
+        let weak = std::sync::Arc::downgrade(&engine.active_tab().session);
+        engine.reduce(AppCommand::CloseTab(engine.tabs[1].id));
+        let mut open = |name: &str| {
+            let effects = engine.reduce(AppCommand::OpenPaths(vec![name.into()]));
+            let AppEffect::OpenFiles { task_id, .. } = effects[0] else {
+                panic!()
+            };
+            AppEvent::FilesOpened {
+                task_id,
+                sessions: vec![(
+                    name.to_owned(),
+                    None,
+                    PreparedSession::new(
+                        AnalysisSession::from_bytes(name, demo::build_demo_flv_bytes(), None)
+                            .unwrap(),
+                    ),
+                )],
+                errors: Vec::new(),
+            }
+        };
+        let first = open("first.flv");
+        let second = open("second.flv");
+        engine.reduce(AppCommand::SetEditingInput(true));
+        engine.reduce(AppCommand::CloseTab(closed));
+        assert!(engine.try_active_tab().is_none() && !engine.editing_input);
+        assert!(weak.upgrade().is_none());
+        assert!(engine.reduce(AppCommand::RequestExportSlice).is_empty());
+        assert!(engine.reduce(AppCommand::CloseTab(closed)).is_empty());
+        engine.apply_event(first);
+        assert_eq!(engine.active_tab().title, "first.flv");
+        assert_ne!(engine.active_tab, closed);
+        engine.apply_event(second);
+        assert_eq!(engine.active_tab().title, "second.flv");
+        assert_eq!(engine.tabs.len(), 2);
     }
 
     #[test]
@@ -1200,5 +1583,115 @@ mod tests {
             session: snapshot(3),
         });
         assert_eq!(engine.active_tab().session.revision, last);
+    }
+    #[test]
+    fn a_pin_follows_navigation_and_never_acts_as_a_prediction() {
+        use analyzer_core::FrameId;
+        let name = "translation.h265";
+        let s = AnalysisSession::from_bytes(
+            name,
+            include_bytes!("../../decode/tests/translation.h265")
+                .as_slice()
+                .into(),
+            Some(std::path::Path::new(name)),
+        )
+        .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![(name.into(), None, s)]);
+        let select = |id| AppCommand::OpenInView {
+            view: AnalysisView::Video,
+            anchor: EntityAnchor::Frame(FrameId(id)),
+        };
+        engine.reduce(select(3));
+        let pin = Some(VideoComparison::Pinned(FrameId(3)));
+        engine.reduce(AppCommand::SetVideoComparison(pin));
+        engine.reduce(select(5));
+        let before = engine.active_tab().current_position();
+        assert_eq!(before.video.comparison, pin);
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 1,
+        };
+        engine.reduce(AppCommand::FollowReference {
+            from: FrameId(5),
+            slot,
+            sample: None,
+        });
+        engine.reduce(AppCommand::SwapPinnedFrame {
+            from: FrameId(4),
+            pinned: FrameId(3),
+        });
+        assert_eq!(engine.active_tab().current_position(), before);
+        engine.reduce(AppCommand::SwapPinnedFrame {
+            from: FrameId(5),
+            pinned: FrameId(3),
+        });
+        assert_eq!(
+            engine.active_tab().selection.selected_frame,
+            Some(FrameId(3))
+        );
+        assert_eq!(
+            engine.active_tab().video_focus.comparison,
+            Some(VideoComparison::Pinned(FrameId(5)))
+        );
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), before);
+        engine.reduce(AppCommand::SetVideoComparison(Some(
+            VideoComparison::Reference(slot),
+        )));
+        assert_eq!(
+            engine.active_tab().video_focus.comparison,
+            Some(VideoComparison::Reference(slot))
+        );
+        engine.reduce(select(4));
+        assert_eq!(engine.active_tab().video_focus.comparison, None);
+    }
+
+    #[test]
+    fn following_a_real_hevc_slot_restores_the_exact_original_inspection() {
+        let data = include_bytes!("../../decode/tests/translation.h265");
+        let s = AnalysisSession::from_bytes(
+            "translation.h265",
+            data.as_slice().into(),
+            Some(std::path::Path::new("translation.h265")),
+        )
+        .unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("translation.h265".into(), None, s)]);
+        let from = analyzer_core::FrameId(5);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Video,
+            anchor: EntityAnchor::Frame(from),
+        });
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 1,
+        };
+        let focus = VideoFocus {
+            probe: Some((32, 32)),
+            comparison: Some(VideoComparison::Reference(slot)),
+            graph: Some(ReferenceScope::Block),
+        };
+        engine.active_tab_mut().video_focus = focus;
+        let before = engine.active_tab().current_position();
+        engine.reduce(AppCommand::FollowReference {
+            from,
+            slot,
+            sample: Some((32, 32)),
+        });
+        assert_eq!(
+            engine.active_tab().selection.selected_frame,
+            Some(analyzer_core::FrameId(3))
+        );
+        assert_eq!(engine.active_tab().video_focus.probe, Some((32, 32)));
+        assert!(engine.active_tab().video_focus.comparison.is_none());
+        engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(engine.active_tab().current_position(), before);
+        engine.reduce(AppCommand::FollowReference {
+            from,
+            slot: ReferenceSlot { index: 0, ..slot },
+            sample: None,
+        });
+        assert_eq!(engine.active_tab().current_position(), before);
     }
 }

@@ -3,7 +3,8 @@ pub mod capture;
 pub mod errors;
 
 pub use capture::{
-    CaptureLimits, CaptureOptions, LiveCaptureHandle, LiveProtocol, LiveStatus, redact_url,
+    CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol, LiveStatus,
+    redact_url,
 };
 pub use errors::{LiveCaptureError, LiveCaptureResult};
 
@@ -679,6 +680,10 @@ mod tests {
         assert_eq!(session.transport.len(), 2);
         assert_eq!(session.transport[0], complete.transport[0]);
         assert_eq!(session.transport[0].summary, "Chunk #1 · 5 B");
+        assert_eq!(
+            session.transport[0].http.as_ref().unwrap().chunk_number,
+            Some(1)
+        );
         assert_eq!(session.transport[1].summary, "Last chunk #2 · 0 B");
         let event = &session.transport[0];
         let lineage = session.resolve_lineage(EntityAnchor::Transport(event.id));
@@ -1009,6 +1014,80 @@ mod tests {
         assert!(!format!("{:?}", session.signaling).contains("secret"));
         assert_eq!(session.source.as_slice(), &[0xc6]);
         assert_eq!(session.name, "rtsp://example.com");
+    }
+
+    #[test]
+    fn freezing_publication_keeps_receiving_and_a_frozen_stop_drains_the_tail() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let bytes = sample_flv();
+        let expected = AnalysisSession::from_bytes("expected.flv", bytes.clone(), None).unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/stream.flv", server.local_addr().unwrap());
+        let handle = LiveCaptureHandle::start(url).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let timeout = Duration::from_secs(5);
+        let start = Instant::now();
+        let mut socket = loop {
+            match server.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < timeout =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("Cannot accept the local HTTP request: {e}"),
+            }
+        };
+        socket.set_read_timeout(Some(timeout)).unwrap();
+        socket.set_write_timeout(Some(timeout)).unwrap();
+        let mut request = [0; 1024];
+        assert!(socket.read(&mut request).unwrap() > 0);
+        // Keep the connection open while testing an explicit stop.
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let received = |count: usize| {
+            let start = Instant::now();
+            loop {
+                let status = handle.status();
+                if matches!(status,LiveStatus::Streaming{frames,..}|LiveStatus::Paused{frames,..} if frames>=count)
+                {
+                    break;
+                }
+                assert!(
+                    !status.is_terminal() && start.elapsed() < timeout,
+                    "waiting for {count}: {status:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let part1 = expected.frames[3].byte_range.end + 4;
+        let part2 = expected.frames[6].byte_range.end + 4;
+        socket.write_all(&bytes[..part1]).unwrap();
+        received(4);
+        let (at, prefix) = handle.snapshot_if_changed(0).unwrap();
+        let usage = handle.usage();
+        assert_eq!(prefix.frames.len(), 4);
+        handle.set_paused(true);
+        socket.write_all(&bytes[part1..part2]).unwrap();
+        received(7);
+        assert!(handle.usage().bytes > usage.bytes);
+        assert!(handle.usage().records > usage.records);
+        assert!(handle.snapshot_if_changed(at).is_none());
+        handle.set_paused(false);
+        let (at, next) = handle.snapshot_if_changed(at).unwrap();
+        assert_eq!(next.frames.len(), 7);
+        handle.set_paused(true);
+        socket.write_all(&bytes[part2..]).unwrap();
+        received(expected.frames.len());
+        assert!(handle.snapshot_if_changed(at).is_none());
+        handle.stop_and_wait(timeout).unwrap();
+        let (_, final_snapshot) = handle.snapshot_if_changed(at).unwrap();
+        assert_eq!(final_snapshot.frames.len(), expected.frames.len());
+        assert_eq!(final_snapshot.source.as_slice(), &bytes[..]);
+        assert_eq!(prefix.frames.len(), 4);
+        assert_eq!(prefix.source.len(), part1);
     }
 
     #[test]

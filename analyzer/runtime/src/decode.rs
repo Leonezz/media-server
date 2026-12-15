@@ -722,6 +722,9 @@ mod tests {
             assert_eq!((coverage.used, coverage.total), (used, 64 * 64));
             let target = usage.target(id).unwrap();
             assert_eq!((target.used, target.total), (used, 64 * 64));
+            let cells = if slot == 0 { 0 } else { 256 };
+            assert_eq!((coverage.used_cells, coverage.total_cells), (cells, 256));
+            assert_eq!(target, coverage);
         }
     }
 
@@ -738,6 +741,8 @@ mod tests {
         for list in 0..2 {
             let coverage = usage.slot(0, list, 0).unwrap();
             assert_eq!((coverage.used, coverage.total), (62 * 46, 62 * 46));
+            // Right and bottom cells are cropped to two visible samples.
+            assert_eq!((coverage.used_cells, coverage.total_cells), (192, 192));
         }
 
         let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");

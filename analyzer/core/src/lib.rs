@@ -1,11 +1,13 @@
 pub mod builder;
 mod index;
+mod indexing;
 pub use builder::{SessionBuilder, SessionOrigin, SourceId};
 pub use index::references::{
     DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition, HevcReference,
     PictureDetails, PictureReferences, SliceKind, SliceReferences,
 };
-pub use index::{FrameTime, SourceSpan};
+pub use index::{FrameTime, HttpDirection, HttpSegment, SourceSpan};
+pub use indexing::{IndexObserver, IndexPhase};
 pub mod demo;
 pub mod dependencies;
 pub mod detect;
@@ -28,18 +30,19 @@ pub use detect::{InputFormat, detect_format};
 pub use doctor::{DiagnosticIssue, DiagnosticSeverity, DoctorConfig, StreamDoctor};
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{
-    ExportCapability, ExportRange, export_doctor_json, export_doctor_markdown, export_sample_bytes,
+    ExportCapability, ExportPlan, ExportRange, export_doctor_json, export_doctor_markdown,
+    export_sample_bytes,
 };
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
-pub use inspect::{InspectView, format_syntax_tree_text, inspect_layer, inspect_lineage_node};
+pub use inspect::{InspectView, format_syntax_tree_text, inspect_lineage_node};
 pub use lineage::{
     ByteBacking, EntityAnchor, LayerRole, LineageNode, LineageSlot, LineageStack, PayloadKind,
 };
 pub use model::{
     AnalysisSession, ClockDomain, CodecKind, DiagnosticId, FrameId, FrameKind, HttpPartKind,
-    HttpRecord, InspectTarget, LineageBreadcrumb, LineageLayer, MediaFrame, MediaTrack, PacketId,
-    PacketRecord, ProtocolStateEvent, SessionSummary, SignalingEvent, SignalingId, SubUnit,
-    SubUnitId, SubUnitKind, TrackId, TrackKind, TransportEvent, TransportId,
+    HttpRecord, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, SessionSummary,
+    SignalingEvent, SignalingId, SubUnit, SubUnitId, SubUnitKind, TrackId, TrackKind,
+    TransportEvent, TransportId,
 };
 pub use schema::{
     FieldCategory, FieldDescriptor, FieldRegistry, FieldSuggestion, FieldValue, FieldValueType,
@@ -65,6 +68,7 @@ mod tests {
             inspect_target: InspectTarget::Http(HttpPartKind::Request),
             http: Some(HttpRecord {
                 kind: HttpPartKind::Request,
+                chunk_number: None,
                 bytes: tokio_util::bytes::Bytes::from_static(
                     b"GET /?token=secret HTTP/1.1\r\n\r\n",
                 ),
@@ -92,6 +96,7 @@ mod tests {
         wire.extend_from_slice(b"\r\n");
         let http = HttpRecord {
             kind: HttpPartKind::Chunk,
+            chunk_number: Some(1),
             bytes: wire.into(),
             data_range,
             media_range: Some(media_range),
@@ -877,10 +882,11 @@ mod tests {
             .iter()
             .find(|f| f.kind == FrameKind::Config && f.codec == CodecKind::H264)
             .expect("avcC frame present");
-        let lineage = session.lineage_for_frame(avcc_frame.id);
-        assert_eq!(lineage.layers.len(), 2);
+        let lineage = session.resolve_lineage(EntityAnchor::Frame(avcc_frame.id));
+        assert_eq!(lineage.slots.len(), 2);
 
-        let tag_view = inspect_layer(&session, &lineage.layers[0]).unwrap();
+        let tag_view =
+            inspect_lineage_node(&session, lineage.slots[0].active_node().unwrap()).unwrap();
         assert_eq!(
             tag_view
                 .tree
@@ -890,7 +896,8 @@ mod tests {
             SyntaxValue::UInt(9)
         );
 
-        let avcc_view = inspect_layer(&session, &lineage.layers[1]).unwrap();
+        let avcc_view =
+            inspect_lineage_node(&session, lineage.slots[1].active_node().unwrap()).unwrap();
         assert_eq!(
             avcc_view
                 .tree
@@ -906,8 +913,12 @@ mod tests {
             .into_iter()
             .find(|s| s.inspect_target == InspectTarget::H264Sps)
             .expect("SPS child sub-unit inside avcC");
-        let sps_lineage = session.lineage_for_sub_unit(sps_sub.id);
-        let sps_view = inspect_layer(&session, sps_lineage.layers.last().unwrap()).unwrap();
+        let sps_lineage = session.resolve_lineage(EntityAnchor::SubUnit(sps_sub.id));
+        let sps_view = inspect_lineage_node(
+            &session,
+            sps_lineage.slots.last().unwrap().active_node().unwrap(),
+        )
+        .unwrap();
         assert!(
             !sps_view.tree.ebsp_escapes.is_empty(),
             "expected SPS RBSP inspection to capture 0x03 EBSP escape offsets"
@@ -968,8 +979,12 @@ mod tests {
         assert_eq!(session.frames.len(), 3);
         assert_eq!(session.summary.keyframe_count, 1);
 
-        let sps_lineage = session.lineage_for_sub_unit(session.sub_units[0].id);
-        let sps_view = inspect_layer(&session, sps_lineage.layers.last().unwrap()).unwrap();
+        let sps_lineage = session.resolve_lineage(EntityAnchor::SubUnit(session.sub_units[0].id));
+        let sps_view = inspect_lineage_node(
+            &session,
+            sps_lineage.slots.last().unwrap().active_node().unwrap(),
+        )
+        .unwrap();
         assert!(sps_view.error_message.is_none());
         assert!(!sps_view.tree.ebsp_escapes.is_empty());
     }
@@ -1033,12 +1048,14 @@ mod tests {
             .iter()
             .find(|s| s.inspect_target == InspectTarget::Av1SequenceHeader)
             .expect("Av1SequenceHeader sub-unit");
-        let seq_view = inspect_layer(
+        let seq_view = inspect_lineage_node(
             &obu_session,
             obu_session
-                .lineage_for_sub_unit(seq_sub.id)
-                .layers
+                .resolve_lineage(EntityAnchor::SubUnit(seq_sub.id))
+                .slots
                 .last()
+                .unwrap()
+                .active_node()
                 .unwrap(),
         )
         .unwrap();
@@ -1104,12 +1121,14 @@ mod tests {
                 .len(),
             1
         );
-        let vp8_view = inspect_layer(
+        let vp8_view = inspect_lineage_node(
             &vp8_session,
             vp8_session
-                .lineage_for_frame(vp8_session.frames[0].id)
-                .layers
+                .resolve_lineage(EntityAnchor::Frame(vp8_session.frames[0].id))
+                .slots
                 .last()
+                .unwrap()
+                .active_node()
                 .unwrap(),
         )
         .unwrap();
@@ -1153,12 +1172,16 @@ RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {
         assert_eq!(rtsp_session.format, InputFormat::Rtsp);
         assert_eq!(rtsp_session.signaling.len(), 2);
         let res_sig = &rtsp_session.signaling[1];
-        let sig_lineage = rtsp_session.lineage_for_signaling(res_sig.id);
-        assert_eq!(sig_lineage.layers.len(), 2);
+        let sig_lineage = rtsp_session.resolve_lineage(EntityAnchor::Signaling(res_sig.id));
+        assert_eq!(sig_lineage.slots.len(), 2);
 
-        let rtsp_view = inspect_layer(&rtsp_session, &sig_lineage.layers[0]).unwrap();
+        let rtsp_view =
+            inspect_lineage_node(&rtsp_session, sig_lineage.slots[0].active_node().unwrap())
+                .unwrap();
         assert!(rtsp_view.error_message.is_none());
-        let sdp_view = inspect_layer(&rtsp_session, &sig_lineage.layers[1]).unwrap();
+        let sdp_view =
+            inspect_lineage_node(&rtsp_session, sig_lineage.slots[1].active_node().unwrap())
+                .unwrap();
         assert!(sdp_view.error_message.is_none());
         assert!(!sdp_view.tree.nodes.is_empty());
     }
@@ -1262,19 +1285,24 @@ RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {
         );
 
         // Verify WireInspect on STUN signaling + RTP H264 packet
-        let stun_view = inspect_layer(
+        let stun_view = inspect_lineage_node(
             &session,
             session
-                .lineage_for_signaling(session.signaling[0].id)
-                .layers
+                .resolve_lineage(EntityAnchor::Signaling(session.signaling[0].id))
+                .slots
                 .first()
+                .unwrap()
+                .active_node()
                 .unwrap(),
         )
         .unwrap();
         assert!(stun_view.error_message.is_none());
 
-        let rtp_pkt_lineage = session.lineage_for_packet(key_frame.packet_ids[0]);
-        let rtp_view = inspect_layer(&session, &rtp_pkt_lineage.layers[0]).unwrap();
+        let rtp_pkt_lineage =
+            session.resolve_lineage(EntityAnchor::Packet(key_frame.packet_ids[0]));
+        let rtp_view =
+            inspect_lineage_node(&session, rtp_pkt_lineage.slots[0].active_node().unwrap())
+                .unwrap();
         assert!(rtp_view.error_message.is_none());
     }
 }

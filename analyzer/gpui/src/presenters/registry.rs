@@ -1,28 +1,25 @@
 use std::{
     collections::{HashMap, HashSet},
-    ops::Range,
     sync::Arc,
 };
 
 use analyzer_app::InspectorDataMode;
 use analyzer_app::StageDataKind;
-use analyzer_core::{ByteSource, InspectView, PayloadKind};
+use analyzer_core::{InspectView, PayloadKind};
 use gpui::{AnyElement, App, Global, ScrollHandle, UniformListScrollHandle, Window};
 use wire_codec::SyntaxNode;
 
 use crate::{
+    components::slots::StageSlotContribution,
     presenters::{
         contributor::StageContributor,
         inspector::{HexAsciiPresenter, RawTextPresenter},
-        stage::{
-            AudioStagePresenter, ConfigStagePresenter, FlowStagePresenter, MessageStagePresenter,
-            TelemetryStagePresenter, VideoStagePresenter,
-        },
+        stage::{ConfigStagePresenter, MessageStagePresenter},
         style::{VisualStyleResolver, VisualStyleRule},
         timeline::{TimelineLanePresenter, UnifiedCanvasLane},
     },
-    slots::StageSlotContribution,
     stores::AppServices,
+    views::{audio::AudioStagePresenter, video::VideoStagePresenter},
 };
 
 /// Context passed into any injected [`StagePresenter`] or [`StageContributor`].
@@ -31,8 +28,7 @@ pub struct StageRenderContext<'a> {
     pub stage: &'a StageDataKind,
 }
 
-/// Extension point for rendering Zone 3 Stage cards (Video, Audio, Config, Transport, Signaling, Telemetry,
-/// Flow, etc.) inside [`crate::slots::StageShell`].
+/// Renders one kind of media or record detail inside a stage shell.
 pub trait StagePresenter: Send + Sync {
     fn key(&self) -> &'static str;
     fn render(
@@ -44,14 +40,14 @@ pub trait StagePresenter: Send + Sync {
     ) -> AnyElement;
 }
 
-/// Context passed into any injected [`InspectorPresenter`] for Zone 4's data/wire pane.
+/// Context passed into any injected [`InspectorPresenter`] for the bitstream view's data/wire pane.
 pub struct InspectorRenderContext<'a> {
     pub services: &'a AppServices,
     pub view: &'a InspectView,
-    pub base_addr: usize,
-    pub display_source: ByteSource,
-    pub display_base: usize,
-    pub layer_local_range: Range<usize>,
+    pub bytes: analyzer_app::ByteProjection,
+    pub columns: usize,
+    pub ascii: bool,
+    pub inline_bits: bool,
     pub hex_scroll_handle: &'a UniformListScrollHandle,
     pub text_scroll_handle: &'a ScrollHandle,
     pub selected_node: Option<&'a SyntaxNode>,
@@ -62,7 +58,7 @@ pub struct InspectorRenderContext<'a> {
     pub ebsp_set: &'a HashSet<u32>,
 }
 
-/// Extension point for rendering Zone 4's byte/text view (`HexAscii`, `RawText`).
+/// Extension point for rendering the bitstream view's byte/text view (`HexAscii`, `RawText`).
 pub trait InspectorPresenter: Send + Sync {
     fn key(&self) -> &'static str;
     fn render(
@@ -73,7 +69,7 @@ pub trait InspectorPresenter: Send + Sync {
     ) -> AnyElement;
 }
 
-/// Global presenter & style registry decoupling Zone Panels from concrete codecs, lanes, and
+/// Global presenter & style registry decoupling views from codecs, lanes and
 /// structure-specific customizations.
 #[derive(Default)]
 pub struct PresenterRegistry {
@@ -103,8 +99,6 @@ impl PresenterRegistry {
         reg.register_stage(Arc::new(MessageStagePresenter::Metadata));
         reg.register_stage(Arc::new(MessageStagePresenter::Transport));
         reg.register_stage(Arc::new(MessageStagePresenter::Signaling));
-        reg.register_stage(Arc::new(TelemetryStagePresenter));
-        reg.register_stage(Arc::new(FlowStagePresenter));
 
         reg.register_inspector(Arc::new(HexAsciiPresenter));
         reg.register_inspector(Arc::new(RawTextPresenter));
@@ -143,8 +137,6 @@ impl PresenterRegistry {
             StageDataKind::Metadata { .. } => "metadata",
             StageDataKind::Transport { .. } => "transport",
             StageDataKind::Signaling { .. } => "signaling",
-            StageDataKind::Telemetry { .. } => "telemetry",
-            StageDataKind::Flow { .. } => "flow",
             StageDataKind::Empty { .. } => return None,
         };
         self.stages.get(key).cloned()
@@ -184,9 +176,9 @@ mod tests {
 
     use super::*;
     use crate::{
+        components::slots::{LaneHeightSpec, stage_shell::StageSlotLocation},
+        design::colors,
         presenters::style::{StyleTarget, VisualToken},
-        slots::{LaneHeightSpec, stage_shell::StageSlotLocation},
-        theme::colors,
     };
 
     struct StubH264ColorRule;
@@ -195,8 +187,8 @@ mod tests {
             match target {
                 StyleTarget::Inspect(InspectTarget::H264Nalu) => Some(VisualToken {
                     badge: "NALU*",
-                    accent: colors::ebsp_purple(),
-                    surface: colors::ebsp_purple_dim(),
+                    accent: colors::escape(),
+                    surface: colors::escape_dim(),
                 }),
                 _ => None,
             }
@@ -257,10 +249,6 @@ mod tests {
                 codec: "H264".into(),
                 kind_badge: "KEY",
                 dimensions: None,
-                dts_ms: 0,
-                pts_ms: 0,
-                cts_ms: 0,
-                byte_len: 10,
                 gop_index: 0,
             },
         };
@@ -284,20 +272,6 @@ mod tests {
         };
         assert_eq!(reg.stage_for(&signaling).unwrap().key(), "signaling");
 
-        let dummy_telem = StageDataKind::Telemetry {
-            title: "t".into(),
-            subtitle: "s".into(),
-            sections: vec![],
-            series: vec![],
-        };
-        assert_eq!(reg.stage_for(&dummy_telem).unwrap().key(), "telemetry");
-
-        let dummy_flow = StageDataKind::Flow {
-            title: "f".into(),
-            subtitle: "s".into(),
-            steps: vec![],
-        };
-        assert_eq!(reg.stage_for(&dummy_flow).unwrap().key(), "flow");
         assert!(reg.stage_for(&StageDataKind::Empty { hint: "" }).is_none());
 
         // Style override + fallback
@@ -310,16 +284,10 @@ mod tests {
         for (severity, accent) in [
             (
                 analyzer_core::DiagnosticSeverity::Warning,
-                colors::warn_amber(),
+                colors::warning(),
             ),
-            (
-                analyzer_core::DiagnosticSeverity::Error,
-                colors::error_crimson(),
-            ),
-            (
-                analyzer_core::DiagnosticSeverity::Info,
-                colors::config_cyan(),
-            ),
+            (analyzer_core::DiagnosticSeverity::Error, colors::danger()),
+            (analyzer_core::DiagnosticSeverity::Info, colors::config()),
         ] {
             let token = reg.style.resolve(&StyleTarget::Frame {
                 kind: FrameKind::VideoDelta,

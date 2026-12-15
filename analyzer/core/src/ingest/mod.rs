@@ -42,16 +42,24 @@ pub struct IngestDraft {
 }
 
 pub fn ingest_source(source: &ByteSource, format: InputFormat) -> AnalyzerResult<IngestDraft> {
+    ingest_observed(source, format, &mut ())
+}
+
+pub(crate) fn ingest_observed(
+    source: &ByteSource,
+    format: InputFormat,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
     match format {
         InputFormat::Flv => flv::ingest_flv(source),
-        InputFormat::AnnexBH264 => annexb::ingest_annexb(source, false),
-        InputFormat::AnnexBHevc => annexb::ingest_annexb(source, true),
-        InputFormat::Ivf => ivf::ingest_ivf(source),
-        InputFormat::Av1Obu => av1::ingest_av1_obu(source),
-        InputFormat::AacAdts => adts::ingest_aac_adts(source),
-        InputFormat::Pcap => pcap::ingest_pcap(source),
-        InputFormat::PcapNg => pcap::ingest_pcapng(source),
-        InputFormat::Rtsp => signaling::ingest_rtsp(source),
+        InputFormat::AnnexBH264 => annexb::ingest_annexb_observed(source, false, observer),
+        InputFormat::AnnexBHevc => annexb::ingest_annexb_observed(source, true, observer),
+        InputFormat::Ivf => ivf::ingest_ivf_observed(source, observer),
+        InputFormat::Av1Obu => av1::ingest_av1_obu_observed(source, observer),
+        InputFormat::AacAdts => adts::ingest_aac_adts_observed(source, observer),
+        InputFormat::Pcap => pcap::ingest_pcap_observed(source, observer),
+        InputFormat::PcapNg => pcap::ingest_pcapng_observed(source, observer),
+        InputFormat::Rtsp => signaling::ingest_rtsp_observed(source, observer),
         InputFormat::Sdp => signaling::ingest_sdp(source),
         InputFormat::Unknown => Err(AnalyzerError::UnsupportedFormat(
             "unrecognized input format".to_owned(),

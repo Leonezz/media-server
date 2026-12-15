@@ -107,6 +107,13 @@ impl WireInspect for IvfFrame {
 
 /// Ingest an IVF container (`DKIF` file header + 12-byte frame headers) carrying AV1/VP8/VP9.
 pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
+    ingest_ivf_observed(source, &mut ())
+}
+
+pub(super) fn ingest_ivf_observed(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+) -> AnalyzerResult<IngestDraft> {
     let bytes = source.as_slice();
     let header = match IvfHeader::decode_wire(&mut ByteReader::from_slice(bytes)) {
         Ok(header) => header,
@@ -157,6 +164,10 @@ pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     let mut av1 = Av1Index::default();
 
     while offset < bytes.len() {
+        observer.checkpoint(crate::IndexPhase::Reading {
+            offset,
+            bytes: bytes.len(),
+        })?;
         let mut reader = ByteReader::from_slice(&bytes[offset..]);
         let Ok(frame) = IvfFrame::read_header(&mut reader) else {
             let index = draft.packets.len();

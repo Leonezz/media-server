@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::{TimelineItemCategory, ViewTarget};
+use crate::{AnalysisView, TimelineItemCategory, ViewTarget};
 use analyzer_core::{
     EntityAnchor, FrameId, InspectTarget, PacketId, SignalingId, TrackId, TransportId,
 };
@@ -13,13 +13,18 @@ use crate::types::{
     TimelineCurveOverlay, TimelineDimension,
 };
 
-/// Intent dispatched from any frontend (GPUI panel, keybinding, TUI input, CLI) into [`crate::WorkspaceEngine`].
+/// Intent dispatched by a view or keybinding into [`crate::WorkspaceEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     // Session & File / Live I/O
     SwitchTab(SessionId),
+    SwapComparison(SessionId),
     CloseTab(SessionId),
     OpenPaths(Vec<PathBuf>),
+    OpenExample,
+    Locate(crate::Location),
+    DismissTimeRequest,
+    CancelOpen(TaskId),
     RequestOpenFileDialog,
     ToggleLiveBar,
     StartLiveCapture {
@@ -31,12 +36,44 @@ pub enum AppCommand {
     SetLiveFollow(bool),
     StopLiveCapture,
 
-    // Workspace Layout & Mode
-    ToggleReviewMode,
+    // Workspace navigation
     SetEditingInput(bool),
+    SetAnalysisView(AnalysisView),
+    /// A cross-view drill-down is a single Back step.
+    OpenInView {
+        view: AnalysisView,
+        anchor: EntityAnchor,
+    },
+    TogglePositionMark,
+    NextPositionMark,
     SetListTab(ListViewTab),
+    /// Enter Timing from an explicit layer action in the source overview.
+    BrowseRecords(ListViewTab),
     SetInspectorTab(InspectorTab),
     SetTimelineAxis(TimelineAxisMode),
+    SetTimingMode(crate::TimingMode),
+    ToggleRecordMap,
+    SelectTimingField {
+        frame: FrameId,
+        field: crate::TimingField,
+    },
+    SetAudioScope(crate::AudioScope),
+    SetAudioPlot(crate::AudioPlot),
+    SetAudioWindow(u32),
+    SetSpectrumBin(Option<usize>),
+    SetAudioSample(Option<usize>),
+    SetVideoComparison(Option<crate::VideoComparison>),
+    SwapPinnedFrame {
+        from: FrameId,
+        pinned: FrameId,
+    },
+    SetReferenceScope(Option<crate::ReferenceScope>),
+    FollowReference {
+        from: FrameId,
+        slot: crate::ReferenceSlot,
+        /// Nearest visible luma sample, absent when opening just the picture.
+        sample: Option<(u32, u32)>,
+    },
     SetTimelineDimension(TimelineDimension),
     ToggleTimelineCategory(TimelineItemCategory),
     SetTimelineCurve(TimelineCurveOverlay),
@@ -69,14 +106,25 @@ pub enum AppCommand {
         delta: isize,
     },
     SelectSyntaxNode(NodeId),
-    /// Inspect an entire, locally contiguous FLV packet on first expansion.
+    TraceFrame {
+        frame: FrameId,
+        http: bool,
+    },
+    SetSyntaxScope(crate::SyntaxScope),
+    RevealSyntaxField,
+    LeavePacket,
+    /// Lazily inspect a complete FLV packet, even when it crosses HTTP chunks.
     ExpandTransportPacket(NodeId),
+    MoveWithinTree {
+        expand: bool,
+    },
     StepSyntaxNode {
         forward: bool,
     },
     SelectBit(BitPos),
     SelectByteOffset(usize),
-    SelectStreamByteOffset(usize),
+    SetByteDomain(crate::ByteDomain),
+    SelectDisplayByte(usize),
     TogglePathCollapsed {
         target: InspectTarget,
         path: String,
@@ -101,18 +149,15 @@ pub enum AppCommand {
     ToggleQuickAudio,
     ClearFilter,
 
-    // Marks & Export
-    MarkIn,
-    MarkOut,
-    SetMarkIn(usize),
-    SetMarkOut(usize),
-    SetMarkRange(Option<(usize, usize)>),
-    ClearMarks,
+    // Timeline selection & export
+    SetFrameRange((usize, usize)),
+    SelectTimeRange(i64, i64),
+    ClearRange,
     RequestExportSlice,
     RequestExportReport,
 }
 
-/// Side effect emitted by [`crate::WorkspaceEngine`] for the platform adapter (`EngineStore` / TUI runner) to perform.
+/// Side effect emitted by [`crate::WorkspaceEngine`] for the platform adapter to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEffect {
     DecodeFrame {
@@ -121,6 +166,11 @@ pub enum AppEffect {
         decode_gen: DecodeGen,
     },
     OpenFileDialog,
+    IndexTime {
+        task_id: TaskId,
+        target: Option<crate::TimeTarget>,
+    },
+    CancelOpen(TaskId),
     OpenFiles {
         task_id: TaskId,
         paths: Vec<PathBuf>,
@@ -153,6 +203,13 @@ pub enum AppEvent {
         session_id: SessionId,
         frame_id: FrameId,
         decode_gen: DecodeGen,
+    },
+    FilePrefix {
+        task_id: TaskId,
+        title: String,
+        path: PathBuf,
+        total_bytes: usize,
+        session: PreparedSession,
     },
     FilesOpened {
         task_id: TaskId,

@@ -1,20 +1,23 @@
 use std::{collections::HashMap, path::PathBuf};
 
-use analyzer_core::{AnalysisSession, EntityAnchor, FrameKind};
+use analyzer_core::{AnalysisSession, EntityAnchor};
 
 use crate::{
     TransportView, ViewTarget,
     command::{AppCommand, AppEffect, AppEvent},
     session_state::{PreparedSession, SessionState},
     types::{
-        FilterPreset, FrontendCapabilities, OverlayState, ScrollRequest, ScrollTarget, SessionId,
-        SyncLink, SyncMode, TaskId, WorkspaceMode,
+        FilterPreset, OverlayState, ScrollRequest, ScrollTarget, SessionId, SyncLink, SyncMode,
+        TaskId,
     },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum PendingTask {
-    OpenFiles,
+    OpenFiles {
+        paths: Vec<PathBuf>,
+        preview: Option<SessionId>,
+    },
     StartLive {
         session_id: SessionId,
         strip_transport: bool,
@@ -22,70 +25,65 @@ enum PendingTask {
     Export(SessionId),
 }
 
-/// B minus A in the selected clock's native units (ms, µs or frames).
-/// For fragmented frames, arrival deltas refer to the matching packets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComparisonMatch {
-    pub anchor: EntityAnchor,
-    pub delta: i128,
-}
+mod comparison;
+mod files;
+pub use comparison::ComparisonMatch;
+use comparison::SwappedPair;
 
 /// Pure UI-agnostic multi-session workspace state machine (`Sans-I/O`).
 ///
-/// Frontends (GPUI, future TUI, headless tests) mutate state exclusively through
+/// GPUI and headless tests mutate state exclusively through
 /// [`Self::reduce`] and [`Self::apply_event`], and execute the returned [`AppEffect`]s.
 pub struct WorkspaceEngine {
     pub tabs: Vec<SessionState>,
     pub active_tab: SessionId,
     pub secondary_tab: Option<SessionId>,
     pub sync_link: SyncLink,
-    pub mode: WorkspaceMode,
+    swapped: Option<SwappedPair>,
     pub live_bar_open: bool,
     pub editing_input: bool,
     pub overlay: OverlayState,
     pub status_message: Option<(String, bool)>,
     pub filter_sync_rev: u64,
     pub scroll_seq: u64,
-    pub capabilities: FrontendCapabilities,
     next_session_id: u64,
     next_task_id: u64,
     pending: HashMap<TaskId, PendingTask>,
     latest_open: Option<TaskId>,
+    retry_paths: Vec<PathBuf>,
 }
 
 impl WorkspaceEngine {
     pub fn new(
         initial_sessions: Vec<(String, Option<PathBuf>, AnalysisSession)>,
-        capabilities: FrontendCapabilities,
     ) -> (Self, Vec<AppEffect>) {
         let sessions = initial_sessions
             .into_iter()
             .map(|(name, path, session)| (name, path, PreparedSession::new(session)))
             .collect();
-        Self::from_prepared(sessions, capabilities)
+        Self::from_prepared(sessions)
     }
 
     pub fn from_prepared(
         initial_sessions: Vec<(String, Option<PathBuf>, PreparedSession)>,
-        capabilities: FrontendCapabilities,
     ) -> (Self, Vec<AppEffect>) {
         let mut engine = Self {
             tabs: Vec::with_capacity(initial_sessions.len().max(1)),
-            active_tab: SessionId(1),
+            active_tab: SessionId(if initial_sessions.is_empty() { 0 } else { 1 }),
             secondary_tab: None,
             sync_link: SyncLink::default(),
-            mode: WorkspaceMode::Workbench,
+            swapped: None,
             live_bar_open: false,
             editing_input: false,
             overlay: OverlayState::None,
             status_message: None,
             filter_sync_rev: 1,
             scroll_seq: 0,
-            capabilities,
             next_session_id: 1,
             next_task_id: 1,
             pending: HashMap::new(),
             latest_open: None,
+            retry_paths: vec![],
         };
 
         let mut effects = Vec::new();
@@ -98,7 +96,6 @@ impl WorkspaceEngine {
         (engine, effects)
     }
 
-    #[inline]
     fn alloc_session_id(&mut self) -> SessionId {
         let id = SessionId(self.next_session_id);
         self.next_session_id += 1;
@@ -109,7 +106,10 @@ impl WorkspaceEngine {
     fn alloc_task_id(&mut self, task: PendingTask) -> TaskId {
         let id = TaskId(self.next_task_id);
         self.next_task_id += 1;
-        if let PendingTask::Export(_) = task {
+        if let PendingTask::Export(sid) = task {
+            if let Some(tab) = self.tab_by_id_mut(sid) {
+                tab.export_status = None;
+            }
             // Only the newest export for a session owns its completion message.
             self.pending.retain(|_, pending| *pending != task);
         }
@@ -121,6 +121,14 @@ impl WorkspaceEngine {
     /// Frontend-owned snapshots (e.g. selected PCM) share the same task lifetime.
     pub fn begin_export(&mut self) -> TaskId {
         self.alloc_task_id(PendingTask::Export(self.active_tab))
+    }
+
+    /// A platform save panel can outlive the tab or a newer export.
+    pub fn pending_export_session(&self, task_id: TaskId) -> Option<SessionId> {
+        match self.pending.get(&task_id) {
+            Some(PendingTask::Export(sid)) => Some(*sid),
+            _ => None,
+        }
     }
 
     /// A capture owns its destination even if another tab receives focus before startup.
@@ -138,9 +146,15 @@ impl WorkspaceEngine {
     }
 
     #[inline]
-    pub fn active_tab(&self) -> &SessionState {
+    pub fn try_active_tab(&self) -> Option<&SessionState> {
         self.tab_by_id(self.active_tab)
-            .expect("active session must exist")
+    }
+
+    /// Only mounted analysis views can assume a source. Window observers
+    /// and asynchronous callbacks must allow the empty source picker.
+    #[inline]
+    pub fn active_tab(&self) -> &SessionState {
+        self.try_active_tab().expect("active session must exist")
     }
 
     #[inline]
@@ -163,6 +177,7 @@ impl WorkspaceEngine {
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.retry_paths.clear();
         self.status_message = Some((msg.into(), is_error));
     }
 
@@ -182,13 +197,9 @@ impl WorkspaceEngine {
     /// Broadcast one session-scoped reveal. Each panel maps the same ID to its own layout.
     fn scroll_to_selection(&mut self, effects: &mut Vec<AppEffect>) {
         let tab = self.active_tab();
-        if let Some(fid) = tab
-            .selection
-            .selected_frame
-            .filter(|id| tab.frame_visible(*id))
-        {
+        if let Some(fid) = tab.inspected_frame().filter(|id| tab.frame_visible(*id)) {
             self.push_scroll(ScrollTarget::TimelineFrame(fid), effects);
-        } else if let Some(pid) = tab.selection.selected_packet
+        } else if let Some(pid) = tab.inspected_packet()
             && let Some(item) = tab.timeline_model.packet_items.get(pid.0 as usize)
             && tab.timeline_item_visible(item)
         {
@@ -201,90 +212,11 @@ impl WorkspaceEngine {
         self.sync_secondary_if_linked(effects);
     }
 
-    /// Use the same match for navigation and presentation. Absence means the
-    /// previous selection in B is not a valid result for this position in A.
-    pub fn comparison_match(&self) -> Option<ComparisonMatch> {
-        if !self.sync_link.locked {
-            return None;
-        }
-        let primary = self.active_tab();
-        let other = &self.secondary_tab()?.session;
-        let frame = primary.session.frame(primary.selection.selected_frame?)?;
-        // Clock alignment applies only to media. Config and metadata records
-        // frequently share a zero timestamp across completely different tracks.
-        if self.sync_link.mode != SyncMode::FrameIndex
-            && !matches!(
-                frame.kind,
-                FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
-            )
-        {
-            return None;
-        }
-        let (anchor, delta) = match self.sync_link.mode {
-            SyncMode::Off => return None,
-            SyncMode::FrameIndex => {
-                let target = other
-                    .frames
-                    .get(frame.index)
-                    .or_else(|| other.frames.last())?;
-                (
-                    EntityAnchor::Frame(target.id),
-                    target.index as i128 - frame.index as i128,
-                )
-            }
-            SyncMode::Pts => {
-                let kind = primary.session.track(frame.track_id)?.kind;
-                let target = other
-                    .tracks
-                    .iter()
-                    .filter(|track| track.kind == kind)
-                    .filter_map(|track| {
-                        other.frame(other.nearest_presentation(track.id, frame.pts_ms)?)
-                    })
-                    .min_by_key(|f| (f.pts_ms.abs_diff(frame.pts_ms), f.id))?;
-                (
-                    EntityAnchor::Frame(target.id),
-                    i128::from(target.pts_ms) - i128::from(frame.pts_ms),
-                )
-            }
-            SyncMode::Dts => {
-                let target =
-                    other.frame(other.nearest_decode_time_for(frame.dts_ms, Some(frame.kind))?)?;
-                (
-                    EntityAnchor::Frame(target.id),
-                    i128::from(target.dts_ms) - i128::from(frame.dts_ms),
-                )
-            }
-            SyncMode::ArrivalUs => {
-                let packet = primary
-                    .selection
-                    .selected_packet
-                    .or_else(|| frame.packet_ids.first().copied())?;
-                let arrival = primary.session.packet(packet)?.arrival_us;
-                let target = other.nearest_arrival_packet(arrival, Some(frame.kind))?;
-                (
-                    EntityAnchor::Packet(target.id),
-                    i128::from(target.arrival_us) - i128::from(arrival),
-                )
-            }
-        };
-        Some(ComparisonMatch { anchor, delta })
-    }
-
-    fn sync_secondary_if_linked(&mut self, effects: &mut Vec<AppEffect>) {
-        if let Some(target) = self.comparison_match()
-            && let Some(sid) = self.secondary_tab
-            && let Some(tab) = self.tab_by_id_mut(sid)
-            && tab.selection.anchor != target.anchor
-        {
-            effects.extend(tab.select_anchor(target.anchor, false));
-        }
-    }
-
     fn switch_to(&mut self, sid: SessionId, effects: &mut Vec<AppEffect>) {
         if self.active_tab == sid || self.tab_by_id(sid).is_none() {
             return;
         }
+        self.swapped = self.swapped_pair(sid);
         if self.secondary_tab == Some(sid) {
             self.secondary_tab = self.tab_by_id(self.active_tab).map(|tab| tab.id);
         }
@@ -295,23 +227,39 @@ impl WorkspaceEngine {
     }
 
     fn close_tab(&mut self, sid: SessionId, effects: &mut Vec<AppEffect>) {
-        if self.tabs.len() <= 1 {
-            return;
-        }
         let Some(index) = self.tabs.iter().position(|tab| tab.id == sid) else {
             return;
         };
         let removed = self.tabs.remove(index);
+        if let Some(task) = removed.coverage.and_then(|c| c.task) {
+            self.pending.remove(&task);
+            if self.latest_open == Some(task) {
+                self.latest_open = None;
+            }
+            effects.push(AppEffect::CancelOpen(task));
+        }
         if removed.live.is_live {
             effects.push(AppEffect::StopLiveCapture { session_id: sid });
         }
         self.pending
             .retain(|_, job| *job != PendingTask::Export(sid));
         if self.secondary_tab == Some(sid) || self.active_tab == sid {
+            self.swapped = None;
             self.secondary_tab = None;
             self.sync_link = SyncLink::default();
         }
-        if self.active_tab == sid {
+        if self.tabs.is_empty() {
+            // IDs start at one. Do not reuse the closed ID, including for
+            // callbacks from a worker which still has a snapshot in flight.
+            self.active_tab = SessionId(0);
+            self.live_bar_open = false;
+            self.editing_input = false;
+            self.overlay = OverlayState::None;
+            if self.retry_paths.is_empty() {
+                self.status_message = None;
+            }
+            self.bump_filter_sync();
+        } else if self.active_tab == sid {
             self.latest_open = None;
             let next = self.tabs[index.min(self.tabs.len() - 1)].id;
             self.switch_to(next, effects);
@@ -320,6 +268,22 @@ impl WorkspaceEngine {
 
     pub fn reduce(&mut self, cmd: AppCommand) -> Vec<AppEffect> {
         let mut effects = Vec::new();
+        // A shortcut queued before the last tab closed can still be delivered.
+        if self.tabs.is_empty()
+            && !matches!(
+                cmd,
+                AppCommand::OpenPaths(_)
+                    | AppCommand::OpenExample
+                    | AppCommand::CancelOpen(_)
+                    | AppCommand::RequestOpenFileDialog
+                    | AppCommand::ToggleLiveBar
+                    | AppCommand::StartLiveCapture { .. }
+                    | AppCommand::SetEditingInput(_)
+                    | AppCommand::ClearStatus
+            )
+        {
+            return effects;
+        }
         let layout = |tab: &SessionState| {
             (
                 tab.filter.revision,
@@ -341,21 +305,28 @@ impl WorkspaceEngine {
                     self.switch_to(sid, &mut effects);
                 }
             }
+            AppCommand::SwapComparison(id) if self.secondary_tab == Some(id) => {
+                self.latest_open = None;
+                let view = self.active_tab().analysis_view;
+                self.switch_to(id, &mut effects);
+                let current = self.active_tab_mut();
+                let target = if view == crate::AnalysisView::Timing {
+                    view
+                } else {
+                    current.comparison_view()
+                };
+                effects.extend(current.set_analysis_view(target));
+            }
+            AppCommand::SwapComparison(_) => {}
             AppCommand::CloseTab(sid) => self.close_tab(sid, &mut effects),
             AppCommand::OpenPaths(paths) => {
                 if !paths.is_empty() {
-                    let task_id = self.alloc_task_id(PendingTask::OpenFiles);
-                    self.latest_open = Some(task_id);
-                    effects.push(AppEffect::OpenFiles { task_id, paths });
+                    effects.push(self.open_files(paths));
                 }
             }
-            AppCommand::RequestOpenFileDialog => {
-                if self.capabilities.supports_file_dialogs {
-                    effects.push(AppEffect::OpenFileDialog);
-                } else {
-                    self.set_status("File dialog is unavailable on this frontend", true);
-                }
-            }
+            AppCommand::OpenExample => effects.push(self.open_files(Vec::new())),
+            AppCommand::CancelOpen(task_id) => self.cancel_file_open(task_id, &mut effects),
+            AppCommand::RequestOpenFileDialog => effects.push(AppEffect::OpenFileDialog),
             AppCommand::ToggleLiveBar => {
                 self.live_bar_open = !self.live_bar_open;
             }
@@ -368,6 +339,7 @@ impl WorkspaceEngine {
                     self.set_status("Enter a live stream URL first", true);
                 } else {
                     let sid = self.alloc_session_id();
+                    self.clear_status();
                     let task_id = self.alloc_task_id(PendingTask::StartLive {
                         session_id: sid,
                         strip_transport,
@@ -402,18 +374,65 @@ impl WorkspaceEngine {
                 if tab.live.is_live {
                     tab.live.stop();
                     let sid = tab.id;
-                    self.status_message = None;
+                    self.clear_status();
                     effects.push(AppEffect::StopLiveCapture { session_id: sid });
                 }
             }
-            AppCommand::ToggleReviewMode => {
-                self.mode = match self.mode {
-                    WorkspaceMode::Workbench => WorkspaceMode::Review,
-                    WorkspaceMode::Review => WorkspaceMode::Workbench,
-                };
-            }
             AppCommand::SetEditingInput(editing) => {
                 self.editing_input = editing;
+            }
+            AppCommand::SetAnalysisView(view) => {
+                if self.active_tab().analysis_view != view && self.active_tab().view_available(view)
+                {
+                    let before = self.active_tab().selection.anchor;
+                    effects.extend(self.active_tab_mut().set_analysis_view(view));
+                    if before != self.active_tab().selection.anchor {
+                        self.reveal_selection(&mut effects);
+                    } else {
+                        self.scroll_to_selection(&mut effects);
+                    }
+                }
+            }
+            AppCommand::OpenInView { view, anchor } => {
+                effects.extend(self.active_tab_mut().open_in_view(view, anchor));
+                self.reveal_selection(&mut effects);
+            }
+            AppCommand::Locate(location) => {
+                effects.extend(self.active_tab_mut().locate(location));
+                if !effects
+                    .iter()
+                    .any(|e| matches!(e, AppEffect::IndexTime { .. }))
+                {
+                    self.reveal_selection(&mut effects);
+                }
+            }
+            AppCommand::DismissTimeRequest => {
+                let tab = self.active_tab_mut();
+                tab.requested_time = None;
+                if let Some(task_id) = tab.coverage.and_then(|c| c.task) {
+                    effects.push(AppEffect::IndexTime {
+                        task_id,
+                        target: None,
+                    });
+                }
+            }
+            AppCommand::TogglePositionMark => self.active_tab_mut().toggle_position_mark(),
+            AppCommand::NextPositionMark => {
+                effects.extend(self.active_tab_mut().next_position_mark());
+                self.reveal_selection(&mut effects);
+            }
+            AppCommand::BrowseRecords(list) => {
+                let tab = self.active_tab_mut();
+                if tab.can_browse(list) {
+                    if list == crate::ListViewTab::Transport {
+                        effects.extend(tab.set_strip_transport(false));
+                    }
+                    effects.extend(tab.set_analysis_view(crate::AnalysisView::Timing));
+                    tab.list_tab = list;
+                    if before == Some(layout(tab)) {
+                        self.scroll_to_selection(&mut effects);
+                    }
+                }
             }
             AppCommand::SetListTab(list_tab) => {
                 if list_tab != crate::ListViewTab::Transport
@@ -425,6 +444,86 @@ impl WorkspaceEngine {
             AppCommand::SetInspectorTab(inspector_tab) => {
                 self.active_tab_mut().inspector_tab = inspector_tab;
             }
+            AppCommand::SetAudioScope(scope) => self.active_tab_mut().audio_focus.scope = scope,
+            AppCommand::SetAudioPlot(plot) => self.active_tab_mut().audio_focus.plot = plot,
+            AppCommand::SetAudioWindow(seconds) => {
+                if matches!(seconds, 1 | 5 | 10 | 30) {
+                    self.active_tab_mut().audio_focus.seconds = seconds;
+                }
+            }
+            AppCommand::SetAudioSample(sample) => {
+                let tab = self.active_tab_mut();
+                if matches!(tab.stage_data, crate::StageDataKind::Audio { .. }) {
+                    tab.audio_focus.sample = sample;
+                }
+            }
+            AppCommand::SetSpectrumBin(bin) => {
+                let tab = self.active_tab_mut();
+                if matches!(tab.stage_data, crate::StageDataKind::Audio { .. }) {
+                    tab.audio_focus.bin = bin;
+                }
+            }
+            AppCommand::SetVideoComparison(comparison) => {
+                if self.secondary_tab.is_none() {
+                    let tab = self.active_tab_mut();
+                    if comparison.is_none_or(|mode| match mode {
+                        crate::VideoComparison::Pinned(id) => matches!(tab.stage_data, crate::StageDataKind::Video { frame_id, .. } if frame_id == id),
+                        crate::VideoComparison::Reference(_) => tab.comparison_target(mode).is_some(),
+                    }) {
+                        tab.video_focus.comparison = comparison;
+                    }
+                }
+            }
+            AppCommand::SwapPinnedFrame { from, pinned } => {
+                let mode = crate::VideoComparison::Pinned(pinned);
+                let unpaired = self.secondary_tab.is_none();
+                let tab = self.active_tab_mut();
+                if unpaired
+                    && from != pinned
+                    && tab.selection.selected_frame == Some(from)
+                    && tab.video_focus.comparison == Some(mode)
+                    && tab.comparison_target(mode) == Some(pinned)
+                {
+                    effects.extend(tab.open_in_view(
+                        crate::AnalysisView::Video,
+                        analyzer_core::EntityAnchor::Frame(pinned),
+                    ));
+                    tab.video_focus.comparison = Some(crate::VideoComparison::Pinned(from));
+                    self.reveal_selection(&mut effects);
+                }
+            }
+            AppCommand::SetReferenceScope(scope) => {
+                self.active_tab_mut().video_focus.graph = scope;
+            }
+            AppCommand::FollowReference { from, slot, sample } => {
+                let tab = self.active_tab_mut();
+                if tab.selection.selected_frame == Some(from)
+                    && tab.video_focus.comparison == Some(crate::VideoComparison::Reference(slot))
+                    && let Some(target) = tab
+                        .session
+                        .picture_references(from)
+                        .and_then(|picture| slot.target(picture))
+                    && target != from
+                    && tab.session.frame(target).is_some()
+                {
+                    effects.extend(tab.open_in_view(
+                        crate::AnalysisView::Video,
+                        analyzer_core::EntityAnchor::Frame(target),
+                    ));
+                    tab.video_focus.probe = sample;
+                    tab.video_focus.comparison = None;
+                    self.reveal_selection(&mut effects);
+                }
+            }
+            AppCommand::SelectTimingField { frame, field } => {
+                effects.extend(self.active_tab_mut().select_timing_field(frame, field));
+                self.reveal_selection(&mut effects);
+            }
+            AppCommand::ToggleRecordMap => {
+                let tab = self.active_tab_mut();
+                tab.record_map_open = !tab.record_map_open;
+            }
+            AppCommand::SetTimingMode(mode) => self.active_tab_mut().timing_mode = mode,
             AppCommand::SetTimelineAxis(axis) => {
                 self.active_tab_mut().timeline_axis = axis;
             }
@@ -441,6 +540,7 @@ impl WorkspaceEngine {
                 self.active_tab_mut().inspector_data_mode = mode;
             }
             AppCommand::SetSyncLink(sync_link) => {
+                self.swapped = None;
                 if sync_link.mode != SyncMode::Off && self.secondary_tab.is_none() {
                     self.secondary_tab = self
                         .tabs
@@ -457,6 +557,7 @@ impl WorkspaceEngine {
                 self.sync_secondary_if_linked(&mut effects);
             }
             AppCommand::SetSecondaryTab(sec) => {
+                self.swapped = None;
                 self.secondary_tab =
                     sec.filter(|&sid| sid != self.active_tab && self.tab_by_id(sid).is_some());
                 if self.secondary_tab.is_none() {
@@ -468,7 +569,11 @@ impl WorkspaceEngine {
                 self.overlay = overlay;
             }
             AppCommand::ClearStatus => {
-                self.status_message = None;
+                let has_status = self.status_message.is_some();
+                self.clear_status();
+                if !has_status && !self.tabs.is_empty() {
+                    self.active_tab_mut().export_status = None;
+                }
             }
             AppCommand::SelectAnchor(anchor)
             | AppCommand::ExecuteSemanticAction(ViewTarget::SelectAnchor(anchor)) => {
@@ -519,11 +624,30 @@ impl WorkspaceEngine {
             }
             AppCommand::SelectSyntaxNode(id) => {
                 if let Some(id) = self.active_tab_mut().select_syntax_node(id) {
+                    self.active_tab_mut().ensure_field_visible();
                     self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
                 }
             }
+            AppCommand::TraceFrame { frame, http } => {
+                effects.extend(self.active_tab_mut().trace_frame(frame, http));
+                self.reveal_selection(&mut effects);
+            }
+            AppCommand::RevealSyntaxField => {
+                self.active_tab_mut().reveal_field();
+                self.reveal_selection(&mut effects);
+            }
+            AppCommand::SetSyntaxScope(scope) => {
+                self.active_tab_mut().syntax_scope = scope;
+                self.reveal_selection(&mut effects);
+            }
+            AppCommand::LeavePacket => self.active_tab_mut().leave_packet(),
             AppCommand::ExpandTransportPacket(id) => {
                 if self.active_tab_mut().expand_transport_packet(id) {
+                    self.reveal_selection(&mut effects);
+                }
+            }
+            AppCommand::MoveWithinTree { expand } => {
+                if let Some(id) = self.active_tab_mut().move_within_tree(expand) {
                     self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
                 }
             }
@@ -534,17 +658,31 @@ impl WorkspaceEngine {
             }
             AppCommand::SelectBit(pos) => {
                 if let Some(id) = self.active_tab_mut().select_bit(pos) {
+                    self.active_tab_mut().ensure_field_visible();
                     self.push_scroll(ScrollTarget::SyntaxNode(id), &mut effects);
                 }
             }
             AppCommand::SelectByteOffset(byte_idx) => {
                 if let Some(node_id) = self.active_tab_mut().select_byte_offset(byte_idx) {
+                    self.active_tab_mut().ensure_field_visible();
                     self.push_scroll(ScrollTarget::SyntaxNode(node_id), &mut effects);
                 }
             }
-            AppCommand::SelectStreamByteOffset(abs_offset) => {
-                let eff = self.active_tab_mut().select_stream_byte_offset(abs_offset);
-                effects.extend(eff);
+            AppCommand::SetByteDomain(domain) => {
+                let tab = self.active_tab_mut();
+                if let Some(view) = &tab.inspect_view {
+                    let projection = tab.byte_projection(view);
+                    if projection.alternative == Some(domain) || projection.domain == domain {
+                        tab.byte_domain = Some(domain);
+                        tab.inspector_data_mode = crate::InspectorDataMode::ForceHex;
+                        self.reveal_selection(&mut effects);
+                    }
+                }
+            }
+            AppCommand::SelectDisplayByte(offset) => {
+                effects.extend(self.active_tab_mut().select_display_byte(offset));
+                self.active_tab_mut().ensure_field_visible();
+                self.active_tab_mut().inspector_data_mode = crate::InspectorDataMode::ForceHex;
                 self.reveal_selection(&mut effects);
             }
             AppCommand::TogglePathCollapsed { target, path } => {
@@ -622,6 +760,7 @@ impl WorkspaceEngine {
             AppCommand::ExecuteSemanticAction(ViewTarget::InspectByteRange(range)) => {
                 let start = range.start;
                 if self.active_tab_mut().inspect_byte_range(range).is_some() {
+                    self.active_tab_mut().ensure_field_visible();
                     self.push_scroll(ScrollTarget::HexByte(start), &mut effects);
                 }
             }
@@ -672,23 +811,12 @@ impl WorkspaceEngine {
                 tab.recompute_visible_frames();
                 self.bump_filter_sync();
             }
-            AppCommand::MarkIn => {
-                self.active_tab_mut().set_mark_in();
+            AppCommand::SetFrameRange(range) => self.active_tab_mut().set_frame_range(range),
+            AppCommand::SelectTimeRange(from, to) => {
+                self.active_tab_mut().select_time_range(from, to)
             }
-            AppCommand::MarkOut => {
-                self.active_tab_mut().set_mark_out();
-            }
-            AppCommand::SetMarkIn(idx) => {
-                self.active_tab_mut().set_mark_in_at(idx);
-            }
-            AppCommand::SetMarkOut(idx) => {
-                self.active_tab_mut().set_mark_out_at(idx);
-            }
-            AppCommand::SetMarkRange(range) => {
-                self.active_tab_mut().set_mark_range(range);
-            }
-            AppCommand::ClearMarks => {
-                self.active_tab_mut().clear_marks();
+            AppCommand::ClearRange => {
+                self.active_tab_mut().clear_range();
             }
             AppCommand::RequestExportSlice => {
                 let sid = self.active_tab().id;
@@ -723,7 +851,7 @@ impl WorkspaceEngine {
         }
         // Filtering and changing lanes move rows without changing the selection. Keep the
         // original selection in view without resyncing the comparison tab or recording history.
-        if active == self.active_tab && before != self.tab_by_id(active).map(layout) {
+        if active == self.active_tab && self.try_active_tab().map(layout) != before {
             self.scroll_to_selection(&mut effects);
         }
         effects
@@ -747,32 +875,21 @@ impl WorkspaceEngine {
                     tab.apply_audio_decoded(frame_id, decode_gen);
                 }
             }
+            AppEvent::FilePrefix {
+                task_id,
+                title,
+                path,
+                total_bytes,
+                session,
+            } => {
+                self.publish_file_prefix(task_id, title, path, total_bytes, session, &mut effects);
+            }
             AppEvent::FilesOpened {
                 task_id,
                 sessions,
                 errors,
             } => {
-                if self.pending.get(&task_id) != Some(&PendingTask::OpenFiles) {
-                    return effects;
-                }
-                self.pending.remove(&task_id);
-                let mut last_id = None;
-                for (title, path, session) in sessions {
-                    let sid = self.alloc_session_id();
-                    let (tab, init) = SessionState::from_prepared(sid, title, path, false, session);
-                    self.tabs.push(tab);
-                    effects.extend(init);
-                    last_id = Some(sid);
-                }
-                // A slow earlier request may add tabs, but must never take focus from
-                // a more recent open or an explicit switch.
-                if self.latest_open == Some(task_id) {
-                    self.latest_open = None;
-                    if let Some(sid) = last_id {
-                        self.switch_to(sid, &mut effects);
-                    }
-                    self.status_message = (!errors.is_empty()).then(|| (errors.join(" | "), true));
-                }
+                self.finish_file_open(task_id, sessions, errors, &mut effects);
             }
             AppEvent::LiveSessionStarted {
                 task_id,
@@ -796,7 +913,7 @@ impl WorkspaceEngine {
                     self.latest_open = None;
                     self.switch_to(sid, &mut effects);
                     self.live_bar_open = false;
-                    self.status_message = None;
+                    self.clear_status();
                 }
                 effects.extend(init);
             }
@@ -837,13 +954,20 @@ impl WorkspaceEngine {
                 message,
                 is_error,
             } => {
-                if let Some(&PendingTask::Export(sid)) = self.pending.get(&task_id) {
+                if let Some(sid) = self.pending_export_session(task_id) {
                     self.pending.remove(&task_id);
-                    if sid == self.active_tab {
-                        self.set_status(message, is_error);
+                    if let Some(tab) = self.tab_by_id_mut(sid) {
+                        tab.export_status = Some((message, is_error));
                     }
                 }
             }
+        }
+        // A background job may complete first after the last tab closed.
+        // Give its content a valid home without superseding a newer open.
+        if self.try_active_tab().is_none()
+            && let Some(tab) = self.tabs.first()
+        {
+            self.switch_to(tab.id, &mut effects);
         }
         effects
     }

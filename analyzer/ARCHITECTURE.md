@@ -16,7 +16,7 @@ common `analyzer-` prefix.
 | [`analyzer-decode`](decode/src/traits.rs) | `core` | Turn a frame reference into a `DecodeState`. Adapt codec backends and expose decoded planes, block maps and pixel operations. |
 | [`analyzer-app`](app/src/engine.rs) | `core` | Own the headless workspace, per-tab interaction state and projections. Express work as effects. |
 | [`analyzer-runtime`](runtime/src/lib.rs) | `app`, `core`, `decode`, `live` | Prepare sessions, poll captures, run decode and thumbnail jobs, and write exports. The caller supplies the executor. |
-| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `live`, `runtime` | Bind the workspace to GPUI. Schedule work, own native resources, lay out panels and render views. |
+| [`analyzer-gpui`](gpui/src/main.rs) | `app`, `core`, `decode`, `live`, `runtime` | Bind the workspace to GPUI. Schedule work, own native resources, compose the workbench and render views. |
 | [`analyzer-cli`](cli/src/main.rs) | `core`, `live` | Run `doctor`, `inspect` and `extract` on recordings. `capture` stops the live client and reports on its final snapshot. |
 
 The AVC and HEVC codec crates own NAL syntax, parameter sets, slice headers,
@@ -45,7 +45,7 @@ flowchart TD
     snapshot --> cli["CLI report, inspection or extraction"]
     snapshot --> prepared["PreparedSession"]
     prepared --> tab["WorkspaceEngine / SessionState"]
-    tab --> view["Timeline, list, stage and inspector"]
+    tab --> view["Overview / Timing / Bitstream / Video / Audio"]
     tab -->|DecodeFrame| job["DecodeQueue + video decoder"]
     job -->|DecodeSummary| tab
     job -->|Pixels, block map and reference usage when available| cache["GPUI display cache"]
@@ -60,6 +60,10 @@ flowchart TD
    sub-units, packets and signaling. Live capture grows the same draft across publications.
    The FLV reader keeps its offset-indexed state in `ContainerConfigs`. Tag and HTTP
    inspection use `flv_config_at` to recover the configuration at the original offset.
+   Both FLV and enhanced video keep the original three composition-time bytes for
+   re-encoding. The wire cursor traces a signed 24-bit field. The frame index adds
+   the signed millisecond offset to DTS so the tree, presentation lanes and time
+   lookup agree even when PTS precedes DTS.
 2. **Publish.** [`SessionBuilder`](core/src/builder.rs) consumes a recording with `finish` or
    publishes successive live revisions with `snapshot_appended`. [`StreamDoctor`](core/src/doctor.rs)
    checks frames and packets. The builder links issues to the related entities and builds or
@@ -99,6 +103,59 @@ flowchart TD
   When a secondary tab is linked, the engine can align it by any of these clocks
   or by frame index.
 
+### HTTP and nested inspection
+
+[HTTP indexing](core/src/index/http.rs) keeps independent received and sent byte
+streams. A chunk is one transport record including its size line, extensions,
+delimiters and data. The [live accumulator](live/src/accumulator.rs) numbers
+chunks in transmission order, separately from request and response record IDs.
+Only the payload can intersect a media packet. Signaling
+holds protocol control messages. The shared [byte projection](app/src/projection/bytes.rs)
+maps a local syntax offset to display coordinates and back. A four-byte length
+split across chunks highlights two disjoint wire spans, leaving the framing intact.
+
+[PacketBranch](app/src/session_state/inspection.rs) keeps the enclosing tree
+while opening the complete packet under its payload fragment. The child has
+its own syntax node IDs and local offsets. Use `inspected_frame()` and
+`inspected_packet()` when an action concerns this child. A switch to media
+bytes hides transport framing without deleting captured records. Unmapped bytes
+remain selectable via `SourceBytes`. The [framing inspector](core/src/inspect/framing.rs)
+recognizes the FLV file header and previous-tag sizes independently of media tags.
+
+[Selection](app/src/session_state/selection.rs) keeps the transport row distinct
+from its expanded tag. Going back to the row selects the row itself. Going
+back to a descendant remounts the tag, resolves the field by path and checks
+the byte against its span. Hiding HTTP rebases that path and byte to the tag
+root so adjacent bit fields in the same byte keep their identity.
+
+### Opening recordings
+
+The [window](gpui/src/layout/opening.rs) owns the shared services and live input.
+With no paths it offers files, a stream or the built-in example. It mounts the
+workbench as soon as a source exists. Closing the last source releases its views
+and returns to the source picker. Background callbacks use `try_active_tab()`
+while no source is selected.
+[FileRequest](runtime/src/files.rs) runs detection, parsing, indexing and projection
+off the UI thread. [IndexObserver](core/src/indexing.rs) supplies cancellation,
+progress and immutable prefixes. A single FLV of at least 4 MiB can publish its
+first prefix after 512 records or 2 MiB if still in the first half of the file.
+Subsequent partial snapshots are demand-driven by a requested track and time.
+Multi-file batches and other formats publish completed recordings.
+
+The [file adapter](gpui/src/stores/engine_store/files.rs) delivers progress and
+results by task ID. A partial tab retains its identity and selection when the
+full index arrives. Cancelling leaves a published prefix inspectable. A pending
+time request becomes available for explicit navigation when its track catches up.
+A late result cannot steal focus from another tab or revive a cancelled job.
+The [file reducer](app/src/engine/files.rs) pairs each error with its own retry
+paths. A new prefix on either side of a locked comparison re-evaluates the
+secondary position without moving the primary selection or appending history.
+
+[Clock indexes](core/src/index/clocks.rs) keep the increasing timestamps in
+shared snapshot vectors. A separate ordered map retains earlier arrivals and
+timestamp rollbacks. Queries search both, breaking ties by capture order. The
+builder indexes packet arrivals only when the input supplies a receiver clock.
+
 ## Workspace and control flow
 
 The [command interface](app/src/command.rs) separates an intent (`AppCommand`), a request
@@ -109,17 +166,33 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
 
 | Owner | State and lifetime |
 | --- | --- |
-| [`WorkspaceEngine`](app/src/engine.rs) | Open tabs, active and optional secondary `SessionId`, `SyncLink`, workspace mode, pending tasks and scroll sequence. |
-| [`SessionState`](app/src/session_state.rs) | One tab's snapshot, timeline, stage, inspector, watches, pending decode generation and last decode summary. |
+| [`WorkspaceEngine`](app/src/engine.rs) | Open tabs, active and optional secondary `SessionId`, `SyncLink`, pending tasks and scroll sequence. |
+| [`SessionState`](app/src/session_state.rs) | One source, its `AnalysisView`, audio and video focus, byte domain, timeline, filters, selected range, watches and decode generation. |
 | [`SelectionState`](app/src/session_state/selection.rs) | One anchor and its resolved entity IDs, lineage, preferred layer and selected syntax node. |
-| [`NavigationState` and `FilterState`](app/src/session_state/navigation.rs) | History and export marks, query and track visibility, ordered visible IDs, matches and cursor. |
-| [`LiveState`](app/src/session_state/live.rs) | Capture status, pause, follow and pending final publication. |
+| [`NavigationState` and `FilterState`](app/src/session_state/navigation.rs) | Back and forward history, saved positions, query and track visibility, ordered visible IDs, matches and cursor. |
+| [`LiveState`](app/src/session_state/live.rs) | Capture status, follow, frozen publication and pending final snapshot. |
 | [`EngineStore`](gpui/src/stores/engine_store.rs) | The engine, capture handles, job queues, per-tab pictures, histograms, thumbnails and GPUI image handles. |
-| [`ViewportStore`](gpui/src/stores/viewport.rs) | Canvas zoom, probe, hover, drag, scroll position and scroll requests. Video state owns the block overlay and reference graph, both scoped to the current tab and video track. |
+| [`ViewportStore`](gpui/src/stores/viewport.rs) | Canvas zoom, probe, hover, drag, scroll and overlay state. Semantic choices such as graph scope and the comparison target belong to the tab. |
+
+### Navigation and comparison
+
+Each tab owns one selection across five views. Changing views can project the
+same presentation instant onto another track. A missing interval has a
+`TrackTime` anchor with neighbors and no decoded picture or PCM of its own.
+[Locate](app/src/session_state/locate.rs) resolves record, time, byte and field
+destinations. History restores the view, syntax path, selected byte and media
+focus. Timeline selection freezes an inclusive range of source record IDs.
+
+[Compare tabs](app/src/engine/comparison.rs) checks clock availability before
+aligning two sources. An explicit swap keeps both measured endpoints and reverses
+the delta even if a new nearest-neighbor search would choose a different frame.
+In a single video track, **Pin frame** fixes one side of a same-coordinate
+comparison. **Swap pictures** interchanges the two frames. A reference-slot
+comparison instead projects the locked position through its motion vector.
 
 ### Selecting a video frame
 
-1. A panel calls [`AppServices::dispatch`](gpui/src/stores/mod.rs) with
+1. A component calls [`AppServices::dispatch`](gpui/src/stores/mod.rs) with
    `AppCommand::SelectAnchor(EntityAnchor::Frame(id))`. The engine routes it to the active
    tab. `select_anchor` updates history, resolves lineage, moves the filter cursor and
    refreshes inspection. Explicit navigation also turns off live following.
@@ -134,7 +207,16 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
    [OpenH264](decode/src/avc.rs) and HEVC to
    the [HEVC replay adapter](decode/src/hevc.rs). Both return `Ready`,
    `CorruptedBestEffort` or `Undecodable`.
-4. For H.264, OpenH264 owns the preview. The [AVC picture tracker](../codec/h264/src/picture.rs)
+4. For H.264, OpenH264 owns the preview. The [output queue](decode/src/avc/output.rs)
+   tags each access unit with its frame ID, matches reordered output by that tag
+   and copies the visible I420 rows. B pictures may require decoding ahead. The
+   worker checks cancellation before draining or returning queued output.
+   Scans and sample traces count intervening records, speculative inputs and
+   the cost of a possible cold retry against their 512-record budget. When
+   the budget runs out, decoding drains only the submitted inputs. If the
+   codec identifies distinct pictures inside one record, the preview reports
+   an ambiguous access unit. Multiple slices of one picture remain valid.
+   The [AVC picture tracker](../codec/h264/src/picture.rs)
    supplies the POC before and after reference marking and the active reference slots.
    The [session index](core/src/index/references.rs) resolves SPS and PPS at the first
    slice. The [AVC reconstruction adapter](decode/src/avc/reconstruct.rs)
@@ -167,7 +249,7 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
 
 ### Inspecting a coding block
 
-The [canvas overlay](gpui/src/presenters/stage/video/blocks.rs) draws boundaries and
+The [canvas overlay](gpui/src/views/video/blocks.rs) draws boundaries and
 luma QP separately from the image. Pixel probes and histograms always sample the
 preview. The reference graph shows candidate lists and [measured coverage](#reference-coverage).
 The [block projection](app/src/projection/stage.rs)
@@ -240,8 +322,8 @@ invalidates the measurement. The [display cache](gpui/src/stores/engine_store.rs
 shares it with the picture across channel changes and verified live appends.
 Thumbnails, intermediate replay pictures and repaints do no coverage scans.
 
-In the [reference strip and graph](gpui/src/presenters/stage/video/references.rs),
-arrows point toward references. A solid line marks verified use. A dashed line
+In the [reference strip and graph](gpui/src/views/video/references.rs),
+arrows run from the reference picture to the picture using it. A solid line marks verified use. A dashed line
 indicates a candidate without confirmed use in that slot. Hover a slot for exact
 counts and the target's whole-picture percentage. Zero means
 no visible sample selected that slot. Unknown means no verified coverage for this
@@ -249,19 +331,23 @@ slice. Missing and skipped entries keep their original positions. Before a scan,
 **Listed by** links open the first slice that lists the current picture.
 
 In [translation.h265](decode/tests/translation.h265), picture #5 lists #4 and #3
-but uses only #3 via L0[1]. In [avc_cabac.h264](decode/tests/avc_cabac.h264), both
-lists cover all 2,852 visible samples of the B picture. Each can reach 100% because
+but uses only #3 via L0[1]. That slot covers all 256 cells and 4,096 visible
+luma samples. In [avc_cabac.h264](decode/tests/avc_cabac.h264), both lists cover
+192 cells and 2,852 visible samples of the B picture. The grid includes partial
+cells at cropped edges. The worker counts each cell once and measures its visible
+area separately. Percentages use sample counts. Each list can reach 100% because
 coverage measures selection. Prediction weights are separate.
 
 ### Paired references
 
-Lock a pixel and choose **Pair reference** to keep the selected frame on the left.
-The [paired viewer](gpui/src/presenters/stage/video/paired.rs) starts with the
+Lock a pixel and choose **Compare ref** to keep the selected frame on the left.
+The [paired viewer](gpui/src/views/video/paired.rs) starts with the
 cell's resolved L0 selection, then tries L1. Without a usable vector it can still
-show a resolved candidate. In paired mode the strip switches the right pane by
-slice, list and index. Moving the probe within that slice keeps the chosen slot.
-**Close pair** restores ordinary frame links. These actions
-leave the timeline, syntax selection and navigation history alone.
+show a resolved candidate. Choosing a slice, list and index changes the right
+pane. Moving within that slice keeps the slot. **Close ref** dismisses the pair.
+Choosing a slot leaves the main selection in place. **Follow sample** navigates
+to a verified projected sample and records a way back. **Open picture** can
+open the target when sample correspondence is unavailable.
 
 The amber outline marks the visible part of the source 4×4 luma cell. The cyan
 ring marks the projected sample center in the reference. The
@@ -274,7 +360,7 @@ drawn there, for an unused slot, or when motion or geometry is unavailable.
 Two slots resolving to the same frame can have different vectors. The ring
 describes a position. Identifying all interpolation inputs requires a decoder trace.
 
-The [store](gpui/src/stores/engine_store.rs) holds one foreground pair. Its
+The [comparison store](gpui/src/stores/engine_store/comparison.rs) holds one foreground pair. Its
 auxiliary [decode queue](runtime/src/decode.rs) owns a separate replay cursor,
 keeps one target preview and skips histogram and coverage scans. Switching
 slots for the same target reuses that preview. A channel switch re-renders both
@@ -300,7 +386,7 @@ pictures. A ready picture with a complete, empty reference list needs no
 block map to establish that it has no references.
 Only per-picture status, sparse candidate edges, counts and direct users survive.
 
-The [reverse links](gpui/src/presenters/stage/video/references/reverse.rs) show
+The [reverse links](gpui/src/views/video/references/reverse.rs) show
 **Direct** users with positive measured coverage in the scan. Select **Listed**
 to include every indexed candidate, including those outside the scan. A solid
 link opens the first slice that used the target. The percentage on the right
@@ -313,7 +399,7 @@ its center into that cell. It excludes interpolation taps. The scan retains
 the original cell and anchor while following links. **Rescan here** captures
 the current selection.
 
-The [timeline](gpui/src/panels/timeline_panel/reference_lane.rs) lets either
+The [order lanes inside the reference graph](gpui/src/views/video/scan_lane.rs) lets either
 row select a picture. [Display order](app/src/projection/stage.rs) uses a
 common media or RTP clock, or an explicitly marked POC estimate for raw video.
 The input must be in strictly increasing decode order. POC epochs follow
@@ -323,7 +409,7 @@ Ambiguous ordering leaves only the decode row. In
 #7, #12 and #13 use it, with the last two across the GOP boundary.
 
 **Stop scan** keeps completed measurements and labels the untouched suffix
-unscanned. **Clear** restores the ordinary timeline. The
+unscanned. **Clear** removes the scan from the graph. The shared timeline stays in place. The
 [store](gpui/src/stores/engine_store/scan.rs) discards obsolete work on a seek,
 tab switch or source invalidation. Verified live appends preserve the measured
 range. Scan again to include new pictures.
@@ -345,11 +431,11 @@ storage remain separate.
 
 In **Picture**, click to lock a visible pixel and choose **Trace pixel**.
 The replay opens on **Prediction**.
-The [detail view](gpui/src/presenters/stage/video/prediction.rs) marks the
+The [detail view](gpui/src/views/video/prediction.rs) marks the
 visible coding unit, prediction partition and sample. Partition coordinates
 use the coded luma grid. Motion vectors and differences use quarter-luma
 units and the final displacement is also shown in pixels. **Slice** opens
-the owning bitstream unit in **Syntax & Hex**, including from Review mode.
+the owning bitstream unit in **Bitstream**.
 **Pair** uses a final L0 or L1 slot to compare the locked point. **Open**
 in the collocated inputs shows the picture supplying a motion predictor.
 An unselected candidate can still have a collocated input.
@@ -396,7 +482,7 @@ compare instrumented and ordinary output on the fixtures below.
 ### Residual and reconstruction
 
 Open **Trace pixel → Reconstruction** to inspect **Y**, **Cb** or **Cr**.
-The [inspector](gpui/src/presenters/stage/video/reconstruction.rs) and
+The [inspector](gpui/src/views/video/reconstruction.rs) and
 [projection](app/src/projection/reconstruction.rs) use the same completed
 replay as **Prediction**. Switching pages, components or matrices takes no
 further decoding. The locked pixel uses visible luma coordinates. The block
@@ -451,11 +537,11 @@ samples. HEVC also offers **SAO** (sample adaptive offset) and **Total**
 computes signed differences and counts changed samples for the active comparison.
 The readout always shows the entire path, including changes that cancel out.
 
-Click or drag in any of the [three matrices](gpui/src/presenters/stage/video/filters.rs)
+Click or drag in any of the [three matrices](gpui/src/views/video/filters.rs)
 to move their shared cursor. **Next change** wraps through nonzero differences
 in raster order. **Locked sample** returns to the gold marker. The slice or
 CTU settings refer to that lock, even when inspecting a neighbor. The
-[canvas](gpui/src/presenters/stage/video/matrix.rs) is shared with Reconstruction.
+[canvas](gpui/src/views/video/matrix.rs) is shared with Reconstruction.
 Changing pages, stages or components uses the same replay. Each page keeps its
 own sample selection because a filter window can span several transforms.
 
@@ -487,7 +573,7 @@ generation and the primary decoder cursor do not collect these windows.
 
 Lock a pixel in **Picture** and open **Trace pixel → Dependencies**.
 **Direct** shows the inputs observed during that replay. The toolbar keeps
-the visible luma lock while the [detail panel](gpui/src/presenters/stage/video/dependencies.rs)
+the visible luma lock while the [detail panel](gpui/src/views/video/dependencies.rs)
 uses coded **Y**, **Cb** or **Cr** coordinates. **Area** requests 1×1,
 2×2 or 4×4 samples on that component's grid. The square shifts inward at
 the crop boundary. Changing component returns to one direct sample.
@@ -611,8 +697,8 @@ gaps and channel measurements have different semantics from video prediction.
 [`LiveCaptureHandle`](live/src/capture.rs) receives transport taps and media frames in one
 bounded inbox. `snapshot_if_changed` drains pending inputs into the
 [`LiveSessionAccumulator`](live/src/accumulator.rs) on the caller's thread. GPUI schedules
-[`poll_capture`](runtime/src/lib.rs) on a worker. Pause freezes publication while collection
-continues. Follow selects the last visible video frame, falling back to the last visible
+[`poll_capture`](runtime/src/lib.rs) on a worker. Freezing the snapshot suspends publication while collection
+continues. Stopping drains the tail even if the snapshot was frozen. Follow selects the last visible video frame, falling back to the last visible
 frame. Turning it off pins the selection while the timeline keeps growing. The default
 capture budget is 64 MiB of input or 200,000 records as counted by the inbox. At either
 limit, capture stops and retains the prefix so existing IDs remain valid.
@@ -643,30 +729,90 @@ already on screen. Each layer checks what it can reuse.
 | [Core publication](core/src/builder.rs) | The producer calls `mark_prefix_changed()` for late links and `reset_diagnostics()` to replay rules after late loss. A new issue linked to an old row also invalidates the projection prefix. Replacing or evicting history requires a new builder. |
 | [Tab preparation](app/src/session_state/live.rs) | `LiveSnapshotBase` uses the last **applied** snapshot and current query. An inline append requires the same source, `append_base_revision() == Some(12)` and at most 1,024 new records across frames, packets, sub-units, signaling and issues. Otherwise the worker prepares a full projection for the new revision. |
 | [Tab application](app/src/session_state/live.rs) | The adapter checks the capture handle. The tab rejects foreign sources, stale revisions and mismatched append bases. On append, [`TimelineModel`](app/src/projection/timeline.rs) finalizes provisional durations and `FilterState` evaluates the new frames. If the query changed during a full rebuild, the current query wins. `LiveEnded` can finalize the tab even with no new bytes. |
-| [Panel caches](gpui/src/stores/mod.rs) | `PanelCache<T>` retains entries by tab and prunes closed tabs. `ViewRevision` checks source, snapshot and filter history. A panel can reuse rows across several updates if the prefix stayed stable. Timeline reuse also requires the same dimension and categories. |
+| [View caches](gpui/src/stores/mod.rs) | `PanelCache<T>` retains entries by tab and prunes closed tabs. `ViewRevision` checks source, snapshot and filter history. A panel can reuse rows across several updates if the prefix stayed stable. Timeline reuse also requires the same dimension and categories. |
 
 ## GPUI composition
 
-The [workbench](gpui/src/layout/workbench.rs) arranges dockable panels and binds actions.
-Panels receive `AppServices`, a pair of GPUI entities for the engine and viewport.
-The [slots](gpui/src/slots/mod.rs) provide common geometry. The
-[`PresenterRegistry`](gpui/src/presenters/registry.rs) holds the renderers installed at startup.
-Panels choose among them as the selection changes.
+The [workbench](gpui/src/layout/workbench.rs) owns native actions and composes
+the [view shell](gpui/src/layout/workbench/views.rs). Source tabs switch sessions.
+The five view choices change the task within a session. Layout preferences are
+keyed by view. The window retains panel visibility and split sizes when the
+last source closes. Focus, transient drawers, scroll positions and rendered
+content leave with the workbench. A narrow window can move records or the
+inspector into a drawer without changing the saved visibility.
+F6 cycles through visible regions, and closing a transient surface restores focus.
+Guide (F1) displays [contextual explanations](app/src/projection/guide.rs) for
+the current selection. The projection reads the same field spans, packet mapping,
+diagnostics and timing values as the views. Toggling the note has no navigation
+side effects. [Readouts](gpui/src/components/card.rs) expose complete values and
+units to accessibility clients independently of visual truncation.
 
-| Panel | Input from the application | GPUI responsibility |
+| Layer | Responsibility | Example |
 | --- | --- | --- |
-| [Timeline](gpui/src/panels/timeline_panel.rs) | `TimelineModel` items, dimension, categories and visibility | [`TimelineLayout`](gpui/src/presenters/timeline/mod.rs) maps filtered indices to pixel spans and overview bins. The default `UnifiedCanvasLane` paints in a `LaneSlot`. |
-| [List](gpui/src/panels/list_panel.rs) | Snapshot, filter results, list tab and expanded entities | `ListRows` maps a visible index to a parent or child. `uniform_list` requests only the rows in its render range, each composed with `RowSlot`. |
-| [Stage](gpui/src/panels/stage_panel.rs) | `StageDataKind` and the selected frame | `stage_for` selects a `StagePresenter`. It renders a `StageShell` and can read the matching image from the adapter. |
-| [Inspector](gpui/src/panels/inspector_panel.rs) | `InspectView`, selected syntax node and display mode | `inspector_for` selects raw text for UTF-8 and hex/ASCII for binary payloads. `ForceHex` overrides automatic selection. |
+| [Design](gpui/src/design/mod.rs) | Appearance, semantic colors, type scale and density metrics shared by the application and [gallery](gpui/examples/gallery.rs). | [Picture categories](gpui/src/design/colors.rs) keep distinct labels across themes and accent changes. |
+| [Components](gpui/src/components/mod.rs) | Small functions and `RenderOnce` values take data and callbacks. [Slots](gpui/src/components/slots/mod.rs) own recurring geometry. | [MetricCard](gpui/src/components/card.rs), [segmented controls](gpui/src/components/controls.rs), `RowSlot` and `StageShell`. |
+| [Widgets](gpui/src/widgets/mod.rs) | Compose components. Stateful `Render` entities own focus, subscriptions, scroll handles and local caches. | [Records](gpui/src/widgets/records/mod.rs) maps visible rows into a virtual list. [MediaInspector](gpui/src/widgets/inspector.rs) renders selected-frame and gap details. |
+| [Views](gpui/src/views/mod.rs) | Turn projections into a coherent analysis task. | [Overview](gpui/src/views/overview.rs) and [Timing](gpui/src/views/timing.rs) share [evidence actions](app/src/projection/overview.rs). [Bitstream](gpui/src/views/bitstream/mod.rs) combines the tree, problems and bytes. |
+| [Layout](gpui/src/layout/workbench/views.rs) | Compose views, controls and optional regions. Coordinate keyboard focus and responsive placement. | [Go to](gpui/src/layout/locate.rs), [appearance and shortcuts](gpui/src/layout/workbench/preferences.rs) and the shared timeline. |
 
-Stage and inspector presenters are keyed by name. Registering the same key replaces the
-renderer. Timeline lanes accumulate in registration order. [`StageContributor`](gpui/src/presenters/contributor.rs)
-adds widgets to a stage, and [`VisualStyleRule`](gpui/src/presenters/style.rs) overrides
-visual tokens. Both are optional extension points. The registry includes flow and
-telemetry renderers. The current stage projection produces neither variant.
-Similarly, `with_state_events` accepts explicit `ProtocolStateEvent` records, while
-the standard session builder leaves this collection empty.
+[AppServices](gpui/src/stores/mod.rs) provides three GPUI entities. `EngineStore`
+executes commands and owns native display resources. `ViewportStore` owns canvas
+interaction. [AudioContextStore](gpui/src/stores/audio_context.rs) coordinates
+window decoding and [playback](gpui/src/stores/playback.rs). Components dispatch
+semantic commands. The [presenter registry](gpui/src/presenters/registry.rs)
+selects [stage](gpui/src/widgets/stage.rs) content and byte renderers. A new
+codec parser belongs in the codec crate, independent of these rendering choices.
+
+### Layer controls and byte navigation
+
+[SyntaxScope](app/src/projection/layers.rs) holds the preferred layers and
+the path-only setting. The [layer controls](gpui/src/widgets/layers.rs) read
+the layers available for the current selection. A single-layer source stays
+readable without erasing preferences for other records. Choosing an explicit
+field reveals its enclosing path. Back restores the previous scope and clock.
+
+The [interleave projection](app/src/projection/interleave.rs) preserves source
+order, including configuration and script records. A timing cell carries a
+typed field destination, so selecting a composition offset can resolve the
+signed FLV field in the tree. The [byte map](app/src/projection/record_map.rs)
+aligns the transport, container and codec lanes on one record's media range.
+It uses verified payload intersections for HTTP and parsed spans for headers.
+The [widget](gpui/src/widgets/record_map.rs) is shared by Timing and Bitstream.
+It draws the full field extent separately from the selected byte. Each lane
+keeps up to 64 parts near the cursor, reports omitted parts and preserves the
+scale. A click expands a lazy packet before resolving the local byte range.
+
+### Shared timeline and audio
+
+The [presentation index](app/src/projection/presentation.rs) orders each track by
+its real timestamps. The [clock canvas](gpui/src/widgets/timeline/clock.rs)
+selects visible intervals and maps drags back to inclusive frame IDs. The
+[record canvas](gpui/src/presenters/timeline/mod.rs) preserves source order for
+frames and packets. [Visible media](gpui/src/widgets/timeline/media.rs) limits
+thumbnail and waveform work to bounded batches. At wide time scales the audio
+lane shows coverage until individual PCM envelopes can be resolved.
+
+[Audio](gpui/src/views/audio/mod.rs) presents a per-channel frame with its
+amplitude spectrum or a decoded context with a shared time cursor across the
+waveform and spectrogram. [The frame probe](gpui/src/views/audio/frame.rs)
+reads the exact signed PCM value at one zero-based sample index across all
+channels. Only the selected-frame analysis retains these samples. A separate
+bin cursor measures the spectrum. Navigation remembers both indices. [Audio durations](core/src/index/audio.rs) come from
+sample counts and codec configuration. A loss interval stays distinct from
+decoded silence. Playback operates on a bounded sample window with channel and
+loop controls. Leaving the audio task or changing source stops the output.
+
+### Export
+
+The [range form](gpui/src/layout/export_dialog.rs) shows the requested inclusive
+record IDs, aligned output range, inserted configurations, damaged records and
+byte count. The [export plan](core/src/export/plan.rs) uses sparse prefix totals
+to bound the work of updating the preview. The [writer](core/src/export.rs)
+streams a confirmed plan to a temporary file before replacing the destination.
+Preview and output refer to the same immutable snapshot. A failed write leaves
+a [retry](gpui/src/stores/engine_store/export.rs) on its originating tab. It
+preserves the confirmed data and prompts for a new destination. Each attempt
+checks open recordings and the paths of pending file jobs, including hard links.
 
 ## Where to make a change
 

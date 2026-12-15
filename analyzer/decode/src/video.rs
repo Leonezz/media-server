@@ -2,6 +2,17 @@ use analyzer_core::{AnalysisSession, CodecKind, FrameId, FrameKind, TrackKind};
 
 use crate::{DecodeState, VideoDecoder, avc::AvcDecoder, hevc::HevcDecoder};
 
+/// Upper bound on track records in a cold reference scan or sample trace,
+/// including intervening configuration, metadata and decoder read-ahead.
+pub const MAX_ANALYSIS_RECORDS: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecodePurpose {
+    Thumbnail,
+    Preview,
+    Analysis,
+}
+
 /// One prediction context per codec, owned by a single decode worker.
 #[derive(Default)]
 pub struct HybridVideoDecoder {
@@ -22,7 +33,14 @@ impl HybridVideoDecoder {
         frame_id: FrameId,
         cancelled: impl FnMut() -> bool,
     ) -> DecodeState {
-        self.decode(session, frame_id, true, None, cancelled, &mut None)
+        self.decode(
+            session,
+            frame_id,
+            DecodePurpose::Preview,
+            None,
+            cancelled,
+            &mut None,
+        )
     }
 
     /// Only a deterministic failure while replaying a *prerequisite* from
@@ -39,7 +57,7 @@ impl HybridVideoDecoder {
         let state = self.decode(
             session,
             frame_id,
-            true,
+            DecodePurpose::Analysis,
             None,
             || {
                 stopped |= cancelled();
@@ -57,14 +75,21 @@ impl HybridVideoDecoder {
         frame_id: FrameId,
         cancelled: impl FnMut() -> bool,
     ) -> DecodeState {
-        self.decode(session, frame_id, false, None, cancelled, &mut None)
+        self.decode(
+            session,
+            frame_id,
+            DecodePurpose::Thumbnail,
+            None,
+            cancelled,
+            &mut None,
+        )
     }
 
     pub(crate) fn decode(
         &mut self,
         session: &AnalysisSession,
         frame_id: FrameId,
-        inspect_blocks: bool,
+        purpose: DecodePurpose,
         capture: Option<&mut crate::prediction::Capture>,
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
@@ -103,11 +128,17 @@ impl HybridVideoDecoder {
         }
 
         let decoded = if frame.codec == CodecKind::Hevc {
-            self.hevc
-                .decode(session, frame, inspect_blocks, capture, cancelled, blocked)
+            self.hevc.decode(
+                session,
+                frame,
+                purpose != DecodePurpose::Thumbnail,
+                capture,
+                cancelled,
+                blocked,
+            )
         } else {
             self.avc
-                .decode(session, frame, inspect_blocks, capture, cancelled, blocked)
+                .decode(session, frame, purpose, capture, cancelled, blocked)
         };
         match decoded {
             Ok(pixels) if frame.is_corrupted || frame.is_error_propagated => {

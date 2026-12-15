@@ -68,7 +68,7 @@ struct BuiltinFieldEntry {
 
 /// Central metadata and evaluation registry for frame, track, packet, and wire syntax fields.
 ///
-/// UI bars (filter autocomplete, column pickers, TUI completion) query [`FieldRegistry::suggest`]
+/// UI bars (filter autocomplete, column pickers) query [`FieldRegistry::suggest`]
 /// instead of hardcoding field lists, while [`crate::filter::FilterExpr`] delegates evaluation
 /// to [`FieldRegistry::eval`].
 pub struct FieldRegistry {

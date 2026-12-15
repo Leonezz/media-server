@@ -52,6 +52,11 @@ impl SessionBuilder {
         }
     }
 
+    fn has_packet_arrivals(&self) -> bool {
+        self.origin != SessionOrigin::Recording
+            || matches!(self.format, InputFormat::Pcap | InputFormat::PcapNg)
+    }
+
     /// Replay the retained prefix after late loss reports. Multiple reports between
     /// publications only require one replay. Replacing or evicting already published
     /// events (which can remove existing issues) requires a new builder.
@@ -144,6 +149,16 @@ impl SessionBuilder {
         source: ByteSource,
         draft: &mut IngestDraft,
     ) -> AnalysisSession {
+        self.snapshot_observed(source, draft, &mut ())
+            .expect("an unobserved snapshot cannot be cancelled")
+    }
+
+    pub(crate) fn snapshot_observed(
+        &mut self,
+        source: ByteSource,
+        draft: &mut IngestDraft,
+        observer: &mut dyn crate::IndexObserver,
+    ) -> crate::AnalyzerResult<AnalysisSession> {
         let previous = self.published.take();
         let base = previous.as_ref().filter(|s| {
             s.container_header_range == draft.container_header_range
@@ -153,7 +168,15 @@ impl SessionBuilder {
                 && s.signaling.len() <= draft.signaling.len()
                 && s.source.len() <= source.len()
         });
-        let index = SessionIndex::build_media(self.format, &source, draft, base);
+        let index = SessionIndex::build_media(
+            self.format,
+            self.has_packet_arrivals(),
+            &source,
+            draft,
+            base,
+            observer,
+        )?;
+        observer.checkpoint(crate::IndexPhase::Diagnostics)?;
         self.advance(draft, &index);
         let mut diagnostics = base.map(|s| s.diagnostics.clone()).unwrap_or_default();
         let mut stable = true;
@@ -170,17 +193,34 @@ impl SessionBuilder {
         }
         let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
         self.published = Some(session.clone());
-        session
+        Ok(session)
     }
 
-    pub fn finish(mut self, source: ByteSource, mut draft: IngestDraft) -> AnalysisSession {
-        let index = SessionIndex::build_media(self.format, &source, &draft, None);
+    pub fn finish(self, source: ByteSource, draft: IngestDraft) -> AnalysisSession {
+        self.finish_observed(source, draft, &mut ())
+            .expect("an unobserved session cannot be cancelled")
+    }
+    pub(crate) fn finish_observed(
+        mut self,
+        source: ByteSource,
+        mut draft: IngestDraft,
+        observer: &mut dyn crate::IndexObserver,
+    ) -> crate::AnalyzerResult<AnalysisSession> {
+        let index = SessionIndex::build_media(
+            self.format,
+            self.has_packet_arrivals(),
+            &source,
+            &draft,
+            None,
+            observer,
+        )?;
+        observer.checkpoint(crate::IndexPhase::Diagnostics)?;
         self.advance(&mut draft, &index);
         let mut diagnostics = SnapshotVec::default();
         for issue in std::mem::take(&mut self.issues) {
             diagnostics.push(link_issue(issue, &draft));
         }
-        self.publish(source, draft, index, diagnostics, None, false)
+        Ok(self.publish(source, draft, index, diagnostics, None, false))
     }
 
     fn publish(
@@ -202,6 +242,7 @@ impl SessionBuilder {
             source_id: self.source_id,
             revision: self.revision,
             origin: self.origin,
+            has_packet_arrivals: self.has_packet_arrivals(),
             name: source.display_name().to_owned(),
             source,
             format: self.format,
@@ -212,7 +253,6 @@ impl SessionBuilder {
             packets: draft.packets,
             transport: draft.transport,
             signaling: draft.signaling,
-            state_events: Vec::new(),
             diagnostics,
             summary,
             index,

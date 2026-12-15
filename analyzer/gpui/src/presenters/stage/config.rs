@@ -9,12 +9,12 @@ use gpui_kit::component::{Sizable as _, button::Button};
 
 use crate::{
     components::StatusBadge,
+    components::slots::{StageShell, StageSlotContribution},
+    design::colors,
     presenters::{
         registry::{StagePresenter, StageRenderContext},
         stage::{render_entity_diagnostics, render_summary_section, render_syntax_highlights},
     },
-    slots::{StageShell, StageSlotContribution},
-    theme::colors,
 };
 
 pub struct ConfigStagePresenter;
@@ -169,7 +169,7 @@ impl StagePresenter for ConfigStagePresenter {
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(colors::config_cyan())
+                                .text_color(colors::config())
                                 .child("Inspect configuration records"),
                         )
                         .child(div().flex().flex_wrap().gap_2().children(

@@ -6,20 +6,28 @@ use analyzer_core::{
 };
 
 use super::SessionState;
-use crate::{AppEffect, FilterPreset, NavHistory, TimelineItem};
+use crate::{
+    AnalysisView, AppEffect, FilterPreset, NavEntry, NavHistory, StageDataKind, TimelineItem,
+    TransportView,
+};
 
 pub struct NavigationState {
     pub history: NavHistory,
-    pub mark_in: Option<usize>,
-    pub mark_out: Option<usize>,
+    /// User-pinned locations are independent of the export range and field watches.
+    positions: Vec<NavEntry>,
+    last_position: Option<usize>,
+    range: Option<(usize, usize)>,
+    pub selected_times: Option<(i64, i64)>,
 }
 
 impl Default for NavigationState {
     fn default() -> Self {
         Self {
             history: NavHistory::new(64),
-            mark_in: None,
-            mark_out: None,
+            positions: Vec::new(),
+            last_position: None,
+            range: None,
+            selected_times: None,
         }
     }
 }
@@ -29,6 +37,7 @@ pub struct FilterState {
     pub revision: u64,
     stable_since: u64,
     last_video: Option<FrameId>,
+    last_audio: Option<FrameId>,
     pub filter_mode: FilterMode,
     pub hidden_tracks: HashSet<TrackId>,
     pub quick_filter: QuickFilter,
@@ -92,6 +101,8 @@ impl FilterState {
                 self.visible_frame_ids.push((frame.id, matched));
                 if matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
                     self.last_video = Some(frame.id);
+                } else if frame.kind == FrameKind::Audio {
+                    self.last_audio = Some(frame.id);
                 }
             }
         }
@@ -109,6 +120,7 @@ impl FilterState {
         self.visible_frame_ids.clear();
         self.filter_matches.clear();
         self.last_video = None;
+        self.last_audio = None;
         self.fill_rows(session, 0);
         self.publish(selected, false);
     }
@@ -131,6 +143,7 @@ impl FilterState {
         self.visible_frame_ids = prepared.visible_frame_ids;
         self.filter_matches = prepared.filter_matches;
         self.last_video = prepared.last_video;
+        self.last_audio = prepared.last_audio;
         self.publish(selected, false);
     }
 
@@ -162,6 +175,14 @@ impl FilterState {
         Some(rows[idx.min(last)].0)
     }
 
+    pub(super) fn tail_for(&self, view: AnalysisView) -> Option<FrameId> {
+        match view {
+            AnalysisView::Video => self.last_video,
+            AnalysisView::Audio => self.last_audio,
+            _ => self.tail(),
+        }
+    }
+
     pub(super) fn tail(&self) -> Option<FrameId> {
         self.last_video
             .or_else(|| self.visible_frame_ids.last().map(|&(id, _)| id))
@@ -172,7 +193,9 @@ impl SessionState {
     /// Timeline and list resolve frame visibility against the same filter result.
     pub fn frame_visible(&self, id: FrameId) -> bool {
         if self.filter.visible_frame_ids.len() == self.session.frames.len() {
-            return self.session.frame(id).is_some();
+            // Frame IDs are dense. This fast path also covers the full time
+            // plot, where dereferencing every frame would walk the snapshot.
+            return (id.0 as usize) < self.session.frames.len();
         }
         self.filter
             .visible_frame_ids
@@ -196,39 +219,219 @@ impl SessionState {
             && item.frame_id.is_none_or(|fid| self.frame_visible(fid))
     }
 
-    pub fn navigate_back(&mut self) -> Vec<AppEffect> {
-        let Some(prev) = self
-            .navigation
-            .history
-            .step_back(self.selection.nav_entry())
-        else {
-            return Vec::new();
-        };
-        self.live.following = false;
-        let from = self.selection.anchor;
-        let effects = self.select_entry(&prev, false);
-        // Returning from a full tag should reveal its fragment in the HTTP tree.
-        if let (EntityAnchor::Packet(packet), EntityAnchor::Transport(_)) = (from, prev.anchor)
-            && let Some(node) = self.inspect_view.as_ref().and_then(|view| {
-                view.transport_packet_nodes()
-                    .find_map(|(id, pid)| (pid == packet).then_some(id))
+    /// Availability is a property of the source, independent of list filters.
+    /// Configs alone do not make a track playable.
+    pub fn view_available(&self, view: AnalysisView) -> bool {
+        view.track_kind().is_none_or(|kind| {
+            self.session.tracks.iter().any(|track| {
+                track.kind == kind && self.session.nearest_presentation(track.id, 0).is_some()
             })
+        })
+    }
+
+    fn view_frame(&self, view: AnalysisView) -> Option<FrameId> {
+        let kind = view.track_kind()?;
+        if self.live.following {
+            return self.filter.tail_for(view);
+        }
+        let origin = self
+            .aligned_from
+            .or_else(|| self.inspected_frame())
+            .and_then(|id| self.session.frame(id));
+        if let Some(frame) = origin
+            && matches!(
+                frame.kind,
+                FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
+            )
+            && self.session.track(frame.track_id)?.kind == kind
         {
-            self.select_syntax_node(node);
+            return Some(frame.id);
+        }
+        let clock = if let Some(frame) = origin {
+            self.session
+                .frame_time(frame.id)
+                .map(|t| (frame.track_id, t.micros()))
+        } else {
+            self.presentation_position()
+        };
+        if let Some((track, pts)) = clock {
+            return self
+                .comparable_tracks(track, kind)
+                .find_map(|lane| lane.covering(pts).map(|point| point.id));
+        }
+        // No time is available for matching. An explicit view choice may
+        // open the first record without claiming cross-track synchronization.
+        self.session
+            .tracks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .find_map(|t| self.session.nearest_presentation(t.id, i64::MIN))
+    }
+
+    fn comparable_tracks(
+        &self,
+        origin: TrackId,
+        kind: analyzer_core::TrackKind,
+    ) -> impl Iterator<Item = &crate::PresentationTrack> {
+        let index = &self.timeline_model.presentation;
+        let local = index.track(origin).is_some_and(|t| t.local_clock);
+        index
+            .tracks()
+            .filter(move |t| t.kind == kind && (t.id == origin || (!t.local_clock && !local)))
+    }
+
+    /// Never present the previous decoded frame as evidence for a known gap.
+    pub fn media_gap(&self) -> bool {
+        match self.analysis_view {
+            AnalysisView::Video => !matches!(self.stage_data, StageDataKind::Video { .. }),
+            AnalysisView::Audio => !matches!(self.stage_data, StageDataKind::Audio { .. }),
+            _ => false,
+        }
+    }
+
+    /// Neighbors are offered as explicit destinations, never selected on a gap.
+    pub fn gap_neighbors(&self) -> [Option<FrameId>; 2] {
+        let (Some(kind), Some((track, pts))) = (
+            self.analysis_view.track_kind(),
+            self.presentation_position(),
+        ) else {
+            return [None; 2];
+        };
+        let track_only = matches!(self.selection.anchor, EntityAnchor::TrackTime { .. })
+            && self.session.track(track).is_some_and(|t| t.kind == kind);
+        [0, 1].map(|side| {
+            self.comparable_tracks(track, kind)
+                .filter(|t| !track_only || t.id == track)
+                .filter_map(|lane| lane.neighbors(pts)[side])
+                .min_by_key(|p| p.at.abs_diff(pts))
+                .map(|p| p.id)
+        })
+    }
+
+    pub(crate) fn set_analysis_view(&mut self, view: AnalysisView) -> Vec<AppEffect> {
+        if self.analysis_view == view || !self.view_available(view) {
+            return Vec::new();
+        }
+        let target = self.view_frame(view);
+        let original = self.current_position();
+        self.navigation.history.push(original);
+        self.analysis_view = view;
+        // Preserve the existing tree, byte selection, and in-flight tasks
+        // whenever the current entity already supplies the requested data.
+        if !self.media_gap() {
+            return Vec::new();
+        }
+        let Some(id) = target else { return Vec::new() };
+        if self.aligned_from == Some(id)
+            && let Some(mut position) = self.navigation.history.previous_frame(id).cloned()
+        {
+            position.view = view;
+            return self.restore_position(&position);
+        }
+        let from = self
+            .selection
+            .selected_frame
+            .filter(|old| *old != id && !self.live.following);
+        let effects = self.select_anchor(EntityAnchor::Frame(id), false);
+        self.aligned_from = from.filter(|&origin| {
+            self.session.frame_time(origin).is_some() && self.session.frame_time(id).is_some()
+        });
+        effects
+    }
+
+    pub(crate) fn open_in_view(
+        &mut self,
+        view: AnalysisView,
+        anchor: EntityAnchor,
+    ) -> Vec<AppEffect> {
+        if !self.view_available(view)
+            || (matches!(anchor, EntityAnchor::Transport(_))
+                && self.transport_view != TransportView::Full)
+        {
+            return Vec::new();
+        }
+        let effects = if self.selection.anchor == anchor {
+            self.set_analysis_view(view)
+        } else {
+            self.navigation.history.push(self.current_position());
+            self.live.following = false;
+            self.analysis_view = view;
+            self.select_anchor(anchor, false)
+        };
+        // An explicit evidence link chooses its destination even when that
+        // record is already selected. A plain view switch preserves the tab.
+        if view == AnalysisView::Bitstream {
+            self.inspector_tab = match anchor {
+                EntityAnchor::Issue(_) => crate::InspectorTab::Problems,
+                _ => crate::InspectorTab::SyntaxHex,
+            };
         }
         effects
     }
 
-    pub fn navigate_forward(&mut self) -> Vec<AppEffect> {
-        let Some(next) = self
-            .navigation
-            .history
-            .step_forward(self.selection.nav_entry())
+    pub fn position_count(&self) -> usize {
+        self.navigation
+            .positions
+            .iter()
+            .filter(|entry| self.navigation.history.visible(entry))
+            .count()
+    }
+
+    pub fn position_marked(&self) -> bool {
+        !self.navigation.positions.is_empty()
+            && self.navigation.positions.contains(&self.current_position())
+    }
+
+    pub(crate) fn toggle_position_mark(&mut self) {
+        let entry = self.current_position();
+        let positions = &mut self.navigation.positions;
+        if let Some(i) = positions.iter().position(|p| *p == entry) {
+            positions.remove(i);
+        } else {
+            positions.push(entry);
+        }
+        self.navigation.last_position = None;
+    }
+
+    pub(crate) fn next_position_mark(&mut self) -> Vec<AppEffect> {
+        let current = self.current_position();
+        let nav = &mut self.navigation;
+        let start = nav
+            .positions
+            .iter()
+            .position(|p| *p == current)
+            .or(nav.last_position)
+            .map_or(0, |i| i + 1);
+        let len = nav.positions.len();
+        let Some(index) = (start..start + len)
+            .map(|i| i % len)
+            .find(|i| nav.history.visible(&nav.positions[*i]))
         else {
             return Vec::new();
         };
-        self.live.following = false;
-        self.select_entry(&next, false)
+        nav.last_position = Some(index);
+        let next = nav.positions[index].clone();
+        if current == next {
+            return Vec::new();
+        }
+        nav.history.push(current);
+        self.restore_position(&next)
+    }
+
+    pub fn navigate_back(&mut self) -> Vec<AppEffect> {
+        let current = self.current_position();
+        let Some(prev) = self.navigation.history.step_back(current) else {
+            return Vec::new();
+        };
+        self.restore_position(&prev)
+    }
+
+    pub fn navigate_forward(&mut self) -> Vec<AppEffect> {
+        let current = self.current_position();
+        let Some(next) = self.navigation.history.step_forward(current) else {
+            return Vec::new();
+        };
+        self.restore_position(&next)
     }
 
     pub fn toggle_track_filter(&mut self, track_id: TrackId) {
@@ -276,19 +479,74 @@ impl SessionState {
     }
 
     pub fn step_frame(&mut self, delta: isize) -> Vec<AppEffect> {
-        let Some(id) = self.filter.step(self.selection.selected_frame, delta) else {
-            return Vec::new();
+        if self.media_gap() && delta.unsigned_abs() == 1 && self.presentation_position().is_some() {
+            return match self.gap_neighbors()[usize::from(delta > 0)] {
+                Some(id) => self.select_anchor(EntityAnchor::Frame(id), true),
+                None => vec![],
+            };
+        }
+        let selected = self.inspected_frame();
+        let target = if let Some(id) = selected
+            && let Some(kind) = self.analysis_view.track_kind()
+            && let Some(frame) = self.session.frame(id)
+            && self
+                .session
+                .track(frame.track_id)
+                .is_some_and(|t| t.kind == kind)
+            && !self.media_gap()
+            && self.session.frame_time(id).is_some()
+        {
+            self.session
+                .step_presentation(id, delta, |id| self.frame_visible(id))
+        } else if let Some(kind) = self.analysis_view.track_kind() {
+            let track = selected
+                .and_then(|id| self.session.frame(id))
+                .map(|f| f.track_id)
+                .filter(|_| !self.media_gap());
+            let accepts = |&&(id, _): &&(FrameId, bool)| {
+                self.session
+                    .frame(id)
+                    .filter(|f| track.is_none_or(|t| f.track_id == t))
+                    .is_some_and(|frame| match kind {
+                        analyzer_core::TrackKind::Video => {
+                            matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+                        }
+                        analyzer_core::TrackKind::Audio => frame.kind == FrameKind::Audio,
+                        _ => false,
+                    })
+            };
+            let rows = &self.filter.visible_frame_ids;
+            let Some(skip) = delta.unsigned_abs().checked_sub(1) else {
+                return Vec::new();
+            };
+            if delta > 0 {
+                let start = rows.partition_point(|&(id, _)| selected.is_some_and(|cur| id <= cur));
+                rows[start..].iter().filter(accepts).nth(skip)
+            } else {
+                let end = rows.partition_point(|&(id, _)| selected.is_none_or(|cur| id < cur));
+                rows[..end].iter().rev().filter(accepts).nth(skip)
+            }
+            .map(|&(id, _)| id)
+        } else {
+            self.filter.step(selected, delta)
         };
-        self.select_anchor(EntityAnchor::Frame(id), true)
+        match target {
+            Some(id) if Some(id) != selected => self.select_anchor(EntityAnchor::Frame(id), true),
+            _ => Vec::new(),
+        }
     }
 
     pub fn step_keyframe(&mut self, forward: bool) -> Vec<AppEffect> {
-        let current = self.selection.selected_frame;
+        let current = self.inspected_frame();
+        let video_track = current
+            .and_then(|id| self.session.frame(id))
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.track_id);
         let rows = &self.filter.visible_frame_ids;
         let is_key = |&&(id, _): &&(FrameId, bool)| {
-            self.session
-                .frame(id)
-                .is_some_and(|f| f.kind == FrameKind::VideoKey)
+            self.session.frame(id).is_some_and(|f| {
+                f.kind == FrameKind::VideoKey && video_track.is_none_or(|t| t == f.track_id)
+            })
         };
         let target = if forward {
             let start = rows.partition_point(|&(id, _)| current.is_some_and(|cur| id <= cur));
@@ -304,7 +562,7 @@ impl SessionState {
     }
 
     pub fn step_problem(&mut self, forward: bool) -> Vec<AppEffect> {
-        let current = self.selection.selected_frame;
+        let current = self.inspected_frame();
         let issues = &self.session.diagnostics;
         let is_visible = |issue: &&analyzer_core::DiagnosticIssue| {
             issue.frame_id.is_none_or(|id| self.frame_visible(id))
@@ -349,7 +607,7 @@ impl SessionState {
         if !self.filter.has_active_query() || matches.is_empty() {
             return Vec::new();
         }
-        let current = self.selection.selected_frame;
+        let current = self.inspected_frame();
         let pos = if forward {
             matches.partition_point(|&id| current.is_some_and(|cur| id <= cur)) % matches.len()
         } else {
@@ -359,67 +617,38 @@ impl SessionState {
         self.select_anchor(EntityAnchor::Frame(matches[pos]), true)
     }
 
-    pub fn set_mark_in(&mut self) {
-        if let Some(fid) = self.selection.selected_frame {
-            self.set_mark_in_at(fid.0 as usize);
+    pub fn set_frame_range(&mut self, (a, b): (usize, usize)) {
+        self.navigation.selected_times = None;
+        self.navigation.range = self
+            .session
+            .frames
+            .len()
+            .checked_sub(1)
+            .map(|max| (a.min(b).min(max), a.max(b).min(max)));
+    }
+
+    /// Resolve the range once. Arrival of later records does not silently
+    /// extend a user's pending export or change its source-order bounds.
+    pub fn select_time_range(&mut self, from: i64, to: i64) {
+        if let Some(range) = self
+            .presentation_lanes()
+            .records(from, to, |id| self.frame_visible(id))
+        {
+            self.set_frame_range(range);
+            self.navigation.selected_times = Some((from.min(to), from.max(to)));
+        } else {
+            self.clear_range();
         }
     }
 
-    pub fn set_mark_out(&mut self) {
-        if let Some(fid) = self.selection.selected_frame {
-            self.set_mark_out_at(fid.0 as usize);
-        }
+    pub fn clear_range(&mut self) {
+        self.navigation.range = None;
+        self.navigation.selected_times = None;
     }
 
-    // Crossing the other endpoint swaps their roles, just like a reverse drag.
-    // The next edit always moves the endpoint displayed under the same name.
-    pub fn set_mark_in_at(&mut self, frame_idx: usize) {
-        if let Some(end) = self.navigation.mark_out {
-            self.set_mark_range(Some((frame_idx, end)));
-        } else if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
-            self.navigation.mark_in = Some(frame_idx.min(max_idx));
-        }
-    }
-
-    pub fn set_mark_out_at(&mut self, frame_idx: usize) {
-        if let Some(start) = self.navigation.mark_in {
-            self.set_mark_range(Some((start, frame_idx)));
-        } else if let Some(max_idx) = self.session.frames.len().checked_sub(1) {
-            self.navigation.mark_out = Some(frame_idx.min(max_idx));
-        }
-    }
-
-    pub fn set_mark_range(&mut self, range: Option<(usize, usize)>) {
-        match range {
-            Some((a, b)) if !self.session.frames.is_empty() => {
-                let max_idx = self.session.frames.len() - 1;
-                let lo = a.min(b).min(max_idx);
-                let hi = a.max(b).min(max_idx);
-                self.navigation.mark_in = Some(lo);
-                self.navigation.mark_out = Some(hi);
-            }
-            _ => {
-                self.clear_marks();
-            }
-        }
-    }
-
-    pub fn clear_marks(&mut self) {
-        self.navigation.mark_in = None;
-        self.navigation.mark_out = None;
-    }
-
-    pub fn normalized_mark_range(&self) -> Option<(usize, usize)> {
-        if self.session.frames.is_empty() {
-            return None;
-        }
-        let max_idx = self.session.frames.len() - 1;
-        match (self.navigation.mark_in, self.navigation.mark_out) {
-            (Some(a), Some(b)) => Some((a.min(b).min(max_idx), a.max(b).min(max_idx))),
-            (Some(a), None) => Some((a.min(max_idx), max_idx)),
-            (None, Some(b)) => Some((0, b.min(max_idx))),
-            (None, None) => None,
-        }
+    pub fn frame_range(&self) -> Option<(usize, usize)> {
+        let (start, end) = self.navigation.range?;
+        (end < self.session.frames.len()).then_some((start, end))
     }
 
     /// The actual media span for the current snapshot. Preserve the user's
@@ -428,8 +657,8 @@ impl SessionState {
         if self.session.export_capability() == ExportCapability::Unavailable {
             return None;
         }
-        let (start, end_frame) = self.normalized_mark_range().or_else(|| {
-            let selected = self.selection.selected_frame?;
+        let (start, end_frame) = self.frame_range().or_else(|| {
+            let selected = self.inspected_frame()?;
             self.session.frame(selected)?;
             let index = selected.0 as usize;
             Some((index, index))
@@ -447,46 +676,32 @@ mod tests {
     use analyzer_core::{AnalysisSession, demo};
 
     use super::*;
-    use crate::{AppCommand, FrontendCapabilities, WorkspaceEngine};
+    use crate::{AppCommand, WorkspaceEngine};
 
     fn demo_engine() -> WorkspaceEngine {
         let session =
             AnalysisSession::from_bytes("test.flv", demo::build_demo_flv_bytes(), None).unwrap();
-        WorkspaceEngine::new(
-            vec![("test.flv".into(), None, session)],
-            FrontendCapabilities::gpui(),
-        )
-        .0
+        WorkspaceEngine::new(vec![("test.flv".into(), None, session)]).0
     }
 
     #[test]
-    fn open_marks_use_source_bounds_and_crossed_marks_keep_sorted_roles() {
+    fn ranges_are_complete_and_reverse_drags_are_normalized() {
         let mut engine = demo_engine();
         let tab = engine.active_tab_mut();
-        let last = tab.session.frames.len() - 1;
-        tab.set_mark_in_at(5);
-        assert_eq!(tab.normalized_mark_range(), Some((5, last)));
-        assert_eq!(tab.navigation.mark_out, None);
-        tab.set_mark_out_at(2);
-        assert_eq!(
-            (tab.navigation.mark_in, tab.navigation.mark_out),
-            (Some(2), Some(5))
-        );
-        tab.set_mark_in_at(4);
-        assert_eq!(tab.normalized_mark_range(), Some((4, 5)));
-        tab.set_mark_in_at(8);
-        assert_eq!(
-            (tab.navigation.mark_in, tab.navigation.mark_out),
-            (Some(5), Some(8))
-        );
-        tab.set_mark_out_at(5);
-        assert_eq!(tab.normalized_mark_range(), Some((5, 5)));
-        tab.clear_marks();
-        tab.set_mark_out_at(2);
-        assert_eq!(tab.normalized_mark_range(), Some((0, 2)));
-        assert_eq!(tab.navigation.mark_in, None);
-        tab.clear_marks();
-        assert_eq!(tab.normalized_mark_range(), None);
+        tab.set_frame_range((7, 2));
+        assert_eq!(tab.frame_range(), Some((2, 7)));
+        tab.set_frame_range((1, usize::MAX));
+        assert_eq!(tab.frame_range(), Some((1, tab.session.frames.len() - 1)));
+        tab.select_time_range(71_000, 38_000);
+        assert!(tab.frame_range().is_some());
+        assert_eq!(tab.navigation.selected_times, Some((38_000, 71_000)));
+        tab.select_time_range(-10_000, -5_000);
+        assert_eq!(tab.frame_range(), None);
+        assert_eq!(tab.navigation.selected_times, None);
+        tab.set_frame_range((2, 2));
+        assert_eq!(tab.navigation.selected_times, None);
+        tab.clear_range();
+        assert_eq!(tab.frame_range(), None);
     }
 
     #[test]
@@ -504,7 +719,7 @@ mod tests {
             .index;
         let start = key + 1;
         let end = key + 3;
-        tab.set_mark_range(Some((start, end)));
+        tab.set_frame_range((start, end));
         tab.select_anchor(EntityAnchor::ContainerHeader, true);
         let actual = tab.effective_export_range().unwrap();
         assert_eq!(
@@ -524,8 +739,8 @@ mod tests {
             export_sample_bytes(&tab.session, actual).unwrap(),
             export_sample_bytes(&tab.session, requested).unwrap()
         );
-        assert_eq!(tab.normalized_mark_range(), Some((start, end)));
-        tab.clear_marks();
+        assert_eq!(tab.frame_range(), Some((start, end)));
+        tab.clear_range();
         assert_eq!(tab.effective_export_range(), None);
         tab.select_anchor(EntityAnchor::Frame(FrameId(start as u32)), true);
         let selected = tab.effective_export_range().unwrap();
@@ -538,8 +753,8 @@ mod tests {
         let tab = engine.active_tab_mut();
         std::sync::Arc::make_mut(&mut tab.session).origin =
             analyzer_core::SessionOrigin::LiveTransport;
-        tab.set_mark_in();
-        assert!(tab.normalized_mark_range().is_some());
+        tab.set_frame_range((3, 3));
+        assert!(tab.frame_range().is_some());
         assert_eq!(tab.effective_export_range(), None);
     }
 

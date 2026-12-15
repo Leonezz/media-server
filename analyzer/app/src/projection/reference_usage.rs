@@ -3,13 +3,15 @@
 
 use std::{collections::BTreeMap, fmt};
 
+use serde::{Deserialize, Serialize};
+
 use analyzer_core::{
     FrameId, PictureReferences,
     model::{MotionVector, PictureGeometry, Prediction, PredictionCell},
 };
 
 /// A slot belongs to one slice. Several slots can resolve to the same frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceSlot {
     pub slice: usize,
     pub list: usize,
@@ -24,6 +26,22 @@ impl ReferenceSlot {
             .lists
             .get(self.list)?
             .get(self.index)?
+    }
+
+    /// A zero vector is observed use. An absent motion map cannot certify
+    /// non-use, and another slice may bind this slot to another picture.
+    pub fn observed(self, cell: Option<PredictionCell>) -> Option<bool> {
+        let cell = cell?;
+        if self.slice != cell.slice_index {
+            return None;
+        }
+        if matches!(cell.mode, Prediction::Intra | Prediction::Pcm) {
+            return Some(false);
+        }
+        if cell.motion.iter().all(Option::is_none) {
+            return None;
+        }
+        Some(self.motion(cell).is_some())
     }
 
     /// Preserve the distinction between a selectable candidate and a vector
@@ -99,6 +117,24 @@ pub struct ReferencePoint {
     pub region: ReferenceRegion,
 }
 
+impl ReferencePoint {
+    /// The projection stays in quarter-samples. A probe is an integer sample,
+    /// so explicitly round it only when following a visible prediction.
+    pub fn nearest_sample(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        if self.region != ReferenceRegion::Visible || width == 0 || height == 0 {
+            return None;
+        }
+        let nearest = |quarter: i64, limit: u32| {
+            let rounded = quarter.checked_add(2)?.div_euclid(4);
+            Some(u32::try_from(rounded).ok()?.min(limit - 1))
+        };
+        Some((
+            nearest(self.x_quarters, width)?,
+            nearest(self.y_quarters, height)?,
+        ))
+    }
+}
+
 impl fmt::Display for ReferencePoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // The sum of a u32 sample coordinate and an i16 quarter-sample
@@ -162,31 +198,55 @@ pub fn project_reference_point(
     })
 }
 
-/// Area in visible luma samples of the predicting picture. The same sample
-/// can contribute to both lists, but only once to a given reference picture.
+/// Coverage in the predicting picture. Percentages use visible luma samples.
+/// Count a cropped 4×4 cell once, even when only part of it is visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReferenceCoverage {
     pub used: u64,
     pub total: u64,
+    pub used_cells: u64,
+    pub total_cells: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct VisibleArea {
+    samples: u64,
+    cells: u64,
+}
+
+impl VisibleArea {
+    fn add_cell(&mut self, samples: u64) {
+        self.samples += samples;
+        self.cells += 1;
+    }
+
+    fn coverage(self, total: Self) -> ReferenceCoverage {
+        ReferenceCoverage {
+            used: self.samples,
+            total: total.samples,
+            used_cells: self.cells,
+            total_cells: total.cells,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct SlotUsage {
     frame: FrameId,
-    used: u64,
+    used: VisibleArea,
 }
 
 #[derive(Debug)]
 struct SliceUsage {
-    total: u64,
+    total: VisibleArea,
     slots: [Vec<Option<SlotUsage>>; 2],
 }
 
 #[derive(Debug)]
 pub struct ReferenceUsage {
     slices: Vec<SliceUsage>,
-    targets: BTreeMap<FrameId, u64>,
-    total: u64,
+    targets: BTreeMap<FrameId, VisibleArea>,
+    total: VisibleArea,
 }
 
 impl ReferenceUsage {
@@ -207,13 +267,16 @@ impl ReferenceUsage {
             .slices
             .iter()
             .map(|slice| SliceUsage {
-                total: 0,
+                total: VisibleArea::default(),
                 slots: slice.lists.each_ref().map(|list| {
                     list.iter()
                         .map(|id| {
                             id.map(|frame| {
-                                targets.insert(frame, 0);
-                                SlotUsage { frame, used: 0 }
+                                targets.insert(frame, VisibleArea::default());
+                                SlotUsage {
+                                    frame,
+                                    used: VisibleArea::default(),
+                                }
                             })
                         })
                         .collect()
@@ -227,6 +290,7 @@ impl ReferenceUsage {
 
         // Step by the clipped extent. A conformance window may start in the
         // middle of a 4×4 cell, so a fixed step from (0, 0) misses the far edge.
+        let mut total = VisibleArea::default();
         let mut y = 0;
         while y < height {
             if cancelled() {
@@ -247,8 +311,8 @@ impl ReferenceUsage {
                 if cell.x != x
                     || cell.y != y
                     || cell.height != row_height
-                    || cell.width == 0
-                    || cell.height == 0
+                    || !(1..=4).contains(&cell.width)
+                    || !(1..=4).contains(&cell.height)
                     || cell.width > width - x
                     || cell.height > height - y
                     || matches!(mode, Prediction::Intra | Prediction::Pcm)
@@ -258,16 +322,17 @@ impl ReferenceUsage {
                 }
                 let area = u64::from(cell.width) * u64::from(cell.height);
                 let slice = slices.get_mut(slice_index)?;
-                slice.total += area;
+                total.add_cell(area);
+                slice.total.add_cell(area);
                 let mut previous = None;
                 for (list, mv) in motion.into_iter().enumerate() {
                     let Some(mv) = mv else { continue };
                     let slot = slice.slots[list]
                         .get_mut(usize::from(mv.ref_idx))?
                         .as_mut()?;
-                    slot.used += area;
+                    slot.used.add_cell(area);
                     if previous != Some(slot.frame) {
-                        *targets.get_mut(&slot.frame)? += area;
+                        targets.get_mut(&slot.frame)?.add_cell(area);
                         previous = Some(slot.frame);
                     }
                 }
@@ -278,7 +343,7 @@ impl ReferenceUsage {
         Some(Self {
             slices,
             targets,
-            total: u64::from(width) * u64::from(height),
+            total,
         })
     }
 
@@ -286,18 +351,12 @@ impl ReferenceUsage {
     pub fn slot(&self, slice: usize, list: usize, index: usize) -> Option<ReferenceCoverage> {
         let slice = self.slices.get(slice)?;
         let used = slice.slots.get(list)?.get(index)?.as_ref()?.used;
-        (slice.total > 0).then_some(ReferenceCoverage {
-            used,
-            total: slice.total,
-        })
+        (slice.total.samples > 0).then(|| used.coverage(slice.total))
     }
 
     /// Union over all slices and both lists, relative to the whole picture.
     pub fn target(&self, id: FrameId) -> Option<ReferenceCoverage> {
-        Some(ReferenceCoverage {
-            used: *self.targets.get(&id)?,
-            total: self.total,
-        })
+        Some(self.targets.get(&id)?.coverage(self.total))
     }
 }
 
@@ -516,14 +575,21 @@ mod tests {
     #[test]
     fn cropped_cells_count_each_slot_but_deduplicate_targets_per_sample() {
         let usage = ReferenceUsage::analyze(&picture(), 7, 6, probe, || false).unwrap();
-        let coverage = |used| Some(ReferenceCoverage { used, total: 42 });
+        let coverage = |used, used_cells| {
+            Some(ReferenceCoverage {
+                used,
+                total: 42,
+                used_cells,
+                total_cells: 6,
+            })
+        };
         assert_eq!(usage.slot(0, 0, 0), None);
-        assert_eq!(usage.slot(0, 0, 1), coverage(12));
-        assert_eq!(usage.slot(0, 0, 2), coverage(6));
-        assert_eq!(usage.slot(0, 1, 0), coverage(12));
-        assert_eq!(usage.slot(0, 1, 1), coverage(6));
-        assert_eq!(usage.target(FrameId(2)), coverage(18));
-        assert_eq!(usage.target(FrameId(3)), coverage(6));
+        assert_eq!(usage.slot(0, 0, 1), coverage(12, 2));
+        assert_eq!(usage.slot(0, 0, 2), coverage(6, 2));
+        assert_eq!(usage.slot(0, 1, 0), coverage(12, 2));
+        assert_eq!(usage.slot(0, 1, 1), coverage(6, 2));
+        assert_eq!(usage.target(FrameId(2)), coverage(18, 4));
+        assert_eq!(usage.target(FrameId(3)), coverage(6, 2));
         assert_eq!(usage.target(FrameId(4)), None);
     }
 
@@ -543,11 +609,18 @@ mod tests {
             Some(cell)
         };
         let usage = ReferenceUsage::analyze(&picture, 7, 6, split, || false).unwrap();
-        let area = |used, total| Some(ReferenceCoverage { used, total });
-        assert_eq!(usage.slot(0, 0, 1), area(12, 36));
-        assert_eq!(usage.slot(1, 0, 1), area(6, 6));
-        assert_eq!(usage.target(FrameId(2)), area(12, 42));
-        assert_eq!(usage.target(FrameId(4)), area(6, 42));
+        let area = |used, total, total_cells| {
+            Some(ReferenceCoverage {
+                used,
+                total,
+                used_cells: 2,
+                total_cells,
+            })
+        };
+        assert_eq!(usage.slot(0, 0, 1), area(12, 36, 4));
+        assert_eq!(usage.slot(1, 0, 1), area(6, 6, 2));
+        assert_eq!(usage.target(FrameId(2)), area(12, 42, 6));
+        assert_eq!(usage.target(FrameId(4)), area(6, 42, 6));
         let clipped = ReferenceUsage::analyze(&picture, 6, 6, split, || false).unwrap();
         assert_eq!(clipped.slot(1, 0, 1), None);
     }
@@ -586,5 +659,46 @@ mod tests {
             || stopped.get(),
         );
         assert!(partial.is_none());
+    }
+    #[test]
+    fn projection_preserves_quarters_until_follow_and_rejects_extension() {
+        let p = ReferencePoint {
+            x_quarters: 1085,
+            y_quarters: 555,
+            region: ReferenceRegion::Visible,
+        };
+        assert_eq!(p.to_string(), "(271.25, 138.75)");
+        assert_eq!(p.nearest_sample(320, 192), Some((271, 139)));
+        assert!(
+            ReferencePoint {
+                region: ReferenceRegion::Extended,
+                ..p
+            }
+            .nearest_sample(320, 192)
+            .is_none()
+        );
+        let mut cell = probe(0, 0).unwrap();
+        let slot = ReferenceSlot {
+            slice: cell.slice_index,
+            list: 0,
+            index: 1,
+        };
+        cell.mode = Prediction::Inter;
+        cell.motion = [
+            Some(MotionVector {
+                dx: 0,
+                dy: 0,
+                ref_idx: 1,
+            }),
+            None,
+        ];
+        assert_eq!(slot.observed(Some(cell)), Some(true));
+        assert_eq!(
+            ReferenceSlot { index: 0, ..slot }.observed(Some(cell)),
+            Some(false)
+        );
+        assert_eq!(slot.observed(None), None);
+        cell.motion = [None, None];
+        assert_eq!(slot.observed(Some(cell)), None);
     }
 }

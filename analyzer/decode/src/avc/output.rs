@@ -1,0 +1,219 @@
+//! OpenH264 can emit an earlier access unit or withhold a picture entirely.
+//! The high-level wrapper neither accepts an input tag nor exposes the output
+//! tag. Copy only the visible rows of needed pictures before the next call.
+//! Never match pictures by PTS or by arrival order.
+
+use std::{collections::VecDeque, ptr, slice};
+
+use analyzer_core::{AnalysisSession, FrameId};
+use openh264::decoder::Decoder;
+use openh264_sys2::{SBufferInfo, videoFormatI420};
+
+use super::DecodedVideoFrame;
+
+struct Output {
+    id: FrameId,
+    image: Option<DecodedVideoFrame>,
+}
+
+/// OpenH264's display queue holds at most 16 pictures. Bound our copies too.
+const REORDER_LIMIT: usize = 16;
+
+pub(super) struct OutputQueue {
+    decoder: Decoder,
+    pending: VecDeque<(FrameId, Option<DecodedVideoFrame>)>,
+    pub(super) next_input: usize,
+    pub(super) draining: bool,
+}
+
+impl OutputQueue {
+    pub(super) fn new(next_input: usize) -> Result<Self, String> {
+        Ok(Self {
+            decoder: Decoder::new().map_err(|e| format!("Cannot initialize OpenH264: {e}"))?,
+            pending: VecDeque::new(),
+            next_input,
+            draining: false,
+        })
+    }
+
+    pub(super) fn full(&self) -> bool {
+        self.pending.len() >= REORDER_LIMIT
+    }
+
+    pub(super) fn pop(&mut self) -> Option<(FrameId, DecodedVideoFrame)> {
+        let (id, image) = self.pending.front_mut()?;
+        let result = (*id, image.take()?);
+        self.pending.pop_front();
+        Some(result)
+    }
+
+    /// Normal decoding releases reference buffers as pictures leave the
+    /// reorder queue. Flush only at the end of a replay, never after every AU.
+    pub(super) fn advance(
+        &mut self,
+        session: &AnalysisSession,
+        id: FrameId,
+        input: Option<(&[u8], bool)>,
+        retain: impl Fn(FrameId) -> bool,
+        mut permanent: impl FnMut(String) -> String,
+    ) -> Result<(), String> {
+        if let Some((_, true)) = input {
+            self.pending.push_back((id, None));
+        }
+        self.draining = input.is_none();
+        let Some(Output {
+            id: output_id,
+            image,
+        }) = process(
+            session,
+            retain,
+            &mut self.decoder,
+            id,
+            input.map(|(bytes, _)| bytes),
+            &mut permanent,
+        )?
+        else {
+            if self.draining {
+                let missing = self.pending.front().map_or(id, |p| p.0);
+                return Err(format!(
+                    "OpenH264 produced no picture for frame #{}",
+                    missing.0
+                ));
+            }
+            return Ok(());
+        };
+        let index = self
+            .pending
+            .iter()
+            .position(|(key, image)| *key == output_id && image.is_none())
+            .ok_or_else(|| {
+                permanent(format!("Unexpected AVC output for frame #{}", output_id.0))
+            })?;
+        if image.is_some() {
+            self.pending[index].1 = image;
+        } else {
+            self.pending.remove(index);
+        }
+        Ok(())
+    }
+}
+
+fn process(
+    session: &AnalysisSession,
+    retain: impl Fn(FrameId) -> bool,
+    decoder: &mut Decoder,
+    id: FrameId,
+    input: Option<&[u8]>,
+    permanent: &mut impl FnMut(String) -> String,
+) -> Result<Option<Output>, String> {
+    let mut dst = [ptr::null_mut(); 3];
+    let mut info = SBufferInfo {
+        uiInBsTimeStamp: u64::from(id.0) + 1,
+        ..Default::default()
+    };
+    // SAFETY: the initialized, single-threaded decoder is exclusively borrowed.
+    // Input is live for the call; dst has the three I420 slots requested by
+    // the API. Neither operation changes the high-level decoder's parameters.
+    let code = match input {
+        Some(bytes) => {
+            let len = i32::try_from(bytes.len())
+                .map_err(|_| "AVC access unit exceeds the decoder input limit")?;
+            unsafe {
+                decoder.raw_api().decode_frame_no_delay(
+                    bytes.as_ptr(),
+                    len,
+                    dst.as_mut_ptr(),
+                    &mut info,
+                )
+            }
+        }
+        None => unsafe { decoder.raw_api().flush_frame(dst.as_mut_ptr(), &mut info) },
+    };
+    if code != 0 {
+        let reason = match code {
+            openh264_sys2::dsFramePending => "incomplete picture",
+            openh264_sys2::dsNoParamSets => "missing parameter sets",
+            openh264_sys2::dsRefLost | openh264_sys2::dsRefListNullPtrs => {
+                "missing reference picture"
+            }
+            openh264_sys2::dsBitstreamError => "invalid bitstream",
+            openh264_sys2::dsOutOfMemory => "decoder buffer allocation failed",
+            _ => "picture decoding failed",
+        };
+        let reason = format!("OpenH264 frame #{} · {reason} ({code:#x})", id.0);
+        // Only cache deterministic bitstream failures on a cold seek.
+        return Err(if code & !0x7e == 0 {
+            permanent(reason)
+        } else {
+            reason
+        });
+    }
+    if info.iBufferStatus == 0 {
+        return Ok(None);
+    }
+    let tag = info
+        .uiOutYuvTimeStamp
+        .checked_sub(1)
+        .and_then(|tag| u32::try_from(tag).ok())
+        .ok_or("OpenH264 output has no matching access unit tag")?;
+    let id = FrameId(tag);
+    if !retain(id) {
+        return Ok(Some(Output { id, image: None }));
+    }
+    let frame = session.frame(id).ok_or("Missing AVC output record")?;
+    // SAFETY: a successful picture in the default system-memory decoder
+    // initializes the sSystemBuffer union member.
+    let layout = unsafe { info.UsrData.sSystemBuffer };
+    let (w, h) = (layout.iWidth, layout.iHeight);
+    if info.iBufferStatus != 1
+        || layout.iFormat != videoFormatI420
+        || w <= 0
+        || h <= 0
+        || w % 2 != 0
+        || h % 2 != 0
+        || dst.iter().any(|ptr| ptr.is_null())
+        || layout.iStride[0] < w
+        || layout.iStride[1] < w / 2
+    {
+        return Err("Invalid OpenH264 I420 output layout".into());
+    }
+    let (w, h) = (w as usize, h as usize);
+    let [y, uv] = layout.iStride.map(|s| s as usize);
+    let strides = [y, uv, uv];
+    let mut planes: [Vec<u8>; 3] = Default::default();
+    for c in 0..3 {
+        let div = if c == 0 { 1 } else { 2 };
+        let (width, rows) = (w / div, h / div);
+        (rows - 1)
+            .checked_mul(strides[c])
+            .and_then(|n| n.checked_add(width))
+            .filter(|len| *len <= isize::MAX as usize)
+            .ok_or("OpenH264 plane exceeds address space")?;
+        planes[c]
+            .try_reserve_exact(width * rows)
+            .map_err(|_| "AVC preview allocation failed")?;
+        for row in 0..rows {
+            // SAFETY: each visible I420 row is valid through the next decoder
+            // call. Read no padding, including for a cropped display rectangle.
+            // The stride, row extent and pointer were checked above.
+            let bytes = unsafe { slice::from_raw_parts(dst[c].add(row * strides[c]), width) };
+            planes[c].extend_from_slice(bytes);
+        }
+    }
+    let [y_plane, u_plane, v_plane] = planes;
+    Ok(Some(Output {
+        id,
+        image: Some(DecodedVideoFrame {
+            blocks: None,
+            block_error: None,
+            source_bit_depth: 8,
+            width: w as u32,
+            height: h as u32,
+            y_plane,
+            u_plane,
+            v_plane,
+            pts_ms: frame.pts_ms,
+            label: format!("{} (OpenH264)", frame.summary),
+        }),
+    }))
+}

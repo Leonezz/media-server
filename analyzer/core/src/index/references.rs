@@ -456,6 +456,34 @@ impl AnalysisSession {
         self.index.references.picture(id)
     }
 
+    /// A successful picture index has already verified every slice identity.
+    /// If the DPB could not be reconstructed, compare only parseable VCL
+    /// headers against the parameter sets active at each NAL. An unsupported
+    /// slice alone does not establish that a second picture is present.
+    pub fn has_multiple_avc_pictures(&self, id: FrameId) -> bool {
+        if self.picture_references(id).is_some() {
+            return false;
+        }
+        let Some(frame) = self.frame(id) else {
+            return false;
+        };
+        let mut slices = frame.sub_units.iter().filter_map(|&unit| {
+            let unit = self.sub_unit(unit)?;
+            let SubUnitKind::H264Nalu { nal_type } = unit.kind else {
+                return None;
+            };
+            if !NALUType::from_header_byte(nal_type).is_vcl() {
+                return None;
+            }
+            let params = self.video_parameters(Some(id), unit.byte_range.start);
+            let nal = self.source.slice(unit.byte_range.clone()).ok()?;
+            params.avc().parse_slice(nal).ok().map(|(slice, _)| slice)
+        });
+        slices
+            .next()
+            .is_some_and(|first| slices.any(|next| !first.same_picture(&next)))
+    }
+
     /// Use the parameter snapshot visible at the first coded slice, including
     /// any SPS/PPS preceding it inside the same access unit.
     pub fn avc_decoder_parameters(

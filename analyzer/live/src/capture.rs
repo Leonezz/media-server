@@ -152,6 +152,15 @@ impl Default for CaptureLimits {
     }
 }
 
+/// Budget counters cover queued input and the retained prefix. Protocol
+/// metadata and reassembly also count, so these are not transport throughput.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureUsage {
+    pub bytes: usize,
+    pub records: usize,
+    pub limits: CaptureLimits,
+}
+
 /// Fixed at connection time so a capture never starts or stops recording
 /// HTTP messages halfway through a chunk.
 #[derive(Debug, Clone, Copy, Default)]
@@ -742,6 +751,15 @@ impl LiveCaptureHandle {
 
     pub fn display_name(&self) -> &str {
         &self.display_name
+    }
+
+    pub fn usage(&self) -> CaptureUsage {
+        let inbox = self.feed.inbox.lock().unwrap();
+        CaptureUsage {
+            bytes: inbox.bytes,
+            records: inbox.records,
+            limits: self.feed.limits,
+        }
     }
 
     pub fn status(&self) -> LiveStatus {

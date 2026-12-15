@@ -1,17 +1,8 @@
-pub mod audio;
-pub(crate) mod audio_context;
 pub mod config;
-pub mod flow;
 pub mod signaling;
-pub mod telemetry;
-pub mod video;
 
-pub use audio::AudioStagePresenter;
 pub use config::ConfigStagePresenter;
-pub use flow::FlowStagePresenter;
 pub use signaling::MessageStagePresenter;
-pub use telemetry::TelemetryStagePresenter;
-pub use video::VideoStagePresenter;
 
 use analyzer_app::AppCommand;
 use analyzer_app::{SummaryRow, SummarySection};
@@ -23,10 +14,10 @@ use gpui::{
 use gpui_kit::component::theme::ActiveTheme as _;
 use wire_codec::SyntaxValue;
 
-use crate::{components::StatusBadge, stores::AppServices, theme::colors};
+use crate::{components::StatusBadge, design::colors, stores::AppServices};
 
 /// Dense 2-column engineering key-value table for Stage summary sections.
-pub(super) fn render_summary_section(sec: &SummarySection, cx: &App) -> impl IntoElement {
+pub(crate) fn render_summary_section(sec: &SummarySection, cx: &App) -> impl IntoElement {
     let mono_font = cx.theme().mono_font_family.clone();
     let pairs: Vec<(String, String)> = sec
         .rows
@@ -108,8 +99,8 @@ pub(super) fn render_summary_section(sec: &SummarySection, cx: &App) -> impl Int
 }
 
 /// Extract up to 12 informative leaf wire fields from the active tab's `InspectView`
-/// and present them as a dense `SummarySection` card in Zone 3 Stage.
-pub(super) fn render_syntax_highlights(services: &AppServices, cx: &App) -> Option<AnyElement> {
+/// and present them as a dense `SummarySection` card in media stage.
+pub(crate) fn render_syntax_highlights(services: &AppServices, cx: &App) -> Option<AnyElement> {
     let tab = services.engine.read(cx).active_tab();
     let view = tab.inspect_view.as_ref()?;
     let mut rows: Vec<SummaryRow> = Vec::new();
@@ -157,7 +148,7 @@ pub(super) fn render_syntax_highlights(services: &AppServices, cx: &App) -> Opti
 }
 
 /// Render Stream Doctor issues scoped to the active frame/packet (or top issues for Header).
-pub(super) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Option<AnyElement> {
+pub(crate) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Option<AnyElement> {
     let tab = services.engine.read(cx).active_tab();
     let matched: Vec<_> = match tab.selection.anchor {
         EntityAnchor::Frame(_) | EntityAnchor::SubUnit(_)
@@ -183,9 +174,9 @@ pub(super) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
         .iter()
         .any(|d| d.severity == DiagnosticSeverity::Error);
     let border_col = if has_err {
-        colors::error_crimson()
+        colors::danger()
     } else {
-        colors::warn_amber()
+        colors::warning()
     };
 
     Some(
@@ -217,7 +208,10 @@ pub(super) fn render_entity_diagnostics(services: &AppServices, cx: &App) -> Opt
                     .cursor_pointer()
                     .on_click(move |_ev, window, cx| {
                         svc.dispatch(
-                            AppCommand::SelectAnchor(EntityAnchor::Issue(diag_id)),
+                            AppCommand::OpenInView {
+                                view: analyzer_app::AnalysisView::Bitstream,
+                                anchor: EntityAnchor::Issue(diag_id),
+                            },
                             Some(window),
                             cx,
                         );

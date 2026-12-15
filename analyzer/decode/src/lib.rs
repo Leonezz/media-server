@@ -34,13 +34,7 @@ pub use hevc::{HevcBlock, HevcBlockMap};
 pub use opus::OpusDecoder;
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
-pub use video::HybridVideoDecoder;
-
-/// Compatibility path for callers that imported the original backend.
-#[doc(hidden)]
-pub mod openh264_backend {
-    pub use crate::HybridVideoDecoder;
-}
+pub use video::{HybridVideoDecoder, MAX_ANALYSIS_RECORDS};
 
 /// Codec state belongs to one session. Each backend validates its own input
 /// framing and restores its prediction state after non-sequential selections.

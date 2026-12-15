@@ -1,0 +1,389 @@
+//! Per-channel time and frequency measurements for one decoded access unit.
+use super::spectrum::{frequency_axis, peak_frequency, spectrum_control, spectrum_trace};
+use super::waveform::{pcm_level, waveform};
+use super::*;
+use analyzer_decode::{AudioAnalysis, ChannelAnalysis};
+pub(super) fn dbfs(value: f32) -> String {
+    if !value.is_finite() || value < 0. {
+        return "—".to_owned();
+    }
+    if value == 0. {
+        return "−∞".to_owned();
+    }
+    let db = 20. * value.log10();
+    if db.abs() < 0.05 {
+        "0.0".to_owned()
+    } else {
+        format!("{db:.1}")
+    }
+}
+
+pub(super) fn render_pcm(
+    services: &AppServices,
+    panel: gpui::Div,
+    toolbar: gpui::Div,
+    cx: &App,
+) -> AnyElement {
+    render_channels(
+        services,
+        services.engine.read(cx).active_tab(),
+        panel,
+        toolbar,
+        false,
+        cx,
+    )
+}
+
+pub(crate) fn compare(
+    services: &AppServices,
+    tab: &analyzer_app::SessionState,
+    cx: &App,
+) -> AnyElement {
+    let panel = div()
+        .id(("compare-audio", tab.id.0 as usize))
+        .size_full()
+        .overflow_y_scroll()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_color(colors::text_secondary());
+    let toolbar = div().flex().flex_none().flex_wrap().items_center().gap_2();
+    panel
+        .child(render_channels(
+            services,
+            tab,
+            div().w_full().flex_none().flex().flex_col().gap_2(),
+            toolbar,
+            true,
+            cx,
+        ))
+        .into_any_element()
+}
+
+fn render_channels(
+    services: &AppServices,
+    tab: &analyzer_app::SessionState,
+    panel: gpui::Div,
+    toolbar: gpui::Div,
+    comparing: bool,
+    cx: &App,
+) -> AnyElement {
+    let result = services.engine.read(cx).audio_for(tab);
+    let analysis = match result {
+        None => {
+            return panel
+                .child(toolbar)
+                .child("Decoding audio…")
+                .into_any_element();
+        }
+        Some(Err(reason)) => {
+            return panel
+                .child(toolbar)
+                .child(div().text_color(colors::warning()).child("PCM unavailable"))
+                .child(reason.to_owned())
+                .into_any_element();
+        }
+        Some(Ok(analysis)) => analysis,
+    };
+    if analysis.sample_rate == 0
+        || analysis.samples_per_channel == 0
+        || analysis.channels.is_empty()
+        || analysis.channels.iter().any(|ch| {
+            ch.samples.len() != analysis.samples_per_channel
+                || !ch.rms.is_finite()
+                || !ch.peak.is_finite()
+        })
+    {
+        return panel
+            .child(toolbar)
+            .py_2()
+            .text_color(colors::warning())
+            .child("PCM unavailable · Decoder returned invalid or empty samples")
+            .into_any_element();
+    }
+
+    let duration_ms = analysis.samples_per_channel as f64 * 1000. / analysis.sample_rate as f64;
+    let focus = tab.audio_focus;
+    let show_spectrum = !comparing && focus.plot == AudioPlot::Spectrum;
+    let panel = panel.child(
+        toolbar
+            .when(!comparing, |el| {
+                el.child(view_selector(services, focus.plot))
+            })
+            .child(format!(
+                "{} Hz · {} ch · {} samples/ch · {duration_ms:.2} ms",
+                analysis.sample_rate,
+                analysis.channels.len(),
+                analysis.samples_per_channel,
+            )),
+    );
+    if show_spectrum
+        && analysis.channels.iter().any(|ch| {
+            let spectrum = &ch.spectrum;
+            !spectrum.bin_hz.is_finite()
+                || spectrum.bin_hz <= 0.
+                || spectrum.magnitudes.len() < 2
+                || spectrum.bin_hz != analysis.channels[0].spectrum.bin_hz
+                || spectrum.magnitudes.len() != analysis.channels[0].spectrum.magnitudes.len()
+                || spectrum
+                    .magnitudes
+                    .iter()
+                    .any(|m| !m.is_finite() || *m < 0.)
+        })
+    {
+        return panel
+            .child("Spectrum unavailable for this frame")
+            .into_any_element();
+    }
+
+    let spectrum = &analysis.channels[0].spectrum;
+    let bin = focus.bin.filter(|&i| i < spectrum.magnitudes.len());
+    let interactive = !comparing && tab.analysis_view == AnalysisView::Audio;
+    let n = analysis.samples_per_channel;
+    let sample = focus
+        .sample
+        .filter(|&i| interactive && !show_spectrum && i < n);
+    let panel = if show_spectrum {
+        panel.child(spectrum_control(services, spectrum, bin))
+    } else if interactive {
+        let caption = sample.map_or_else(
+            || "Click a waveform to inspect a sample".to_owned(),
+            |i| {
+                format!(
+                    "Sample {i} · +{:.6} ms",
+                    i as f64 * 1000. / f64::from(analysis.sample_rate)
+                )
+            },
+        );
+        panel.child(super::controls::probe_controls(
+            services,
+            AudioPlot::Waveform,
+            sample,
+            n,
+            caption,
+            format!("0–{} · signed PCM", n - 1),
+        ))
+    } else {
+        panel
+    };
+
+    let probe = if show_spectrum {
+        FrameProbe::Frequency(bin)
+    } else {
+        FrameProbe::Time(sample)
+    };
+    let plot = ChannelPlot {
+        services,
+        analysis,
+        probe,
+        interactive,
+        meter_width: rems(if interactive { 10.5 } else { 9.5 }),
+    };
+    panel
+        .when(interactive, |p| p.flex_grow(1.))
+        .children(
+            analysis
+                .channels
+                .iter()
+                .enumerate()
+                .map(|(i, ch)| plot.row(i, ch, cx)),
+        )
+        .child(plot.axis(duration_ms))
+        .into_any_element()
+}
+
+#[derive(Clone, Copy)]
+enum FrameProbe {
+    Time(Option<usize>),
+    Frequency(Option<usize>),
+}
+
+struct ChannelPlot<'a> {
+    services: &'a AppServices,
+    analysis: &'a AudioAnalysis,
+    probe: FrameProbe,
+    interactive: bool,
+    meter_width: gpui::Rems,
+}
+
+pub(super) fn channel_name(count: usize, i: usize) -> String {
+    match (count, i) {
+        (1, _) => "Mono".to_owned(),
+        (2, 0) => "Left".to_owned(),
+        (2, 1) => "Right".to_owned(),
+        _ => format!("Channel {}", i + 1),
+    }
+}
+
+const SCALE_WIDTH: f32 = 2.75;
+
+impl ChannelPlot<'_> {
+    fn axis(&self, duration_ms: f64) -> gpui::Div {
+        let axis = div().flex_none().flex().items_center();
+        let caption = div().w(self.meter_width).flex_none().px_2();
+        match self.probe {
+            FrameProbe::Frequency(_) => axis
+                .child(div().w(rems(SCALE_WIDTH)).flex_none().child("dBFS"))
+                .child(frequency_axis(self.analysis.sample_rate as f32 * 0.5))
+                .child(caption.child("Hann window")),
+            FrameProbe::Time(_) => axis
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_between()
+                        .child("0 ms")
+                        .child(format!("{duration_ms:.2} ms")),
+                )
+                .child(caption.child("±1 full scale")),
+        }
+    }
+
+    fn row(&self, i: usize, ch: &ChannelAnalysis, cx: &App) -> gpui::Div {
+        let count = self.analysis.channels.len();
+        let label = channel_name(count, i);
+        let color = if i.is_multiple_of(2) {
+            colors::audio()
+        } else {
+            colors::config()
+        };
+        // Share the available height between channels. Keep a three-line
+        // meter readable at large text sizes and scroll only below that floor.
+        let row = div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .bg(colors::bg_panel())
+            .when(self.interactive, |el| {
+                el.flex_grow(1.).flex_basis(px(0.)).min_h(rems(3.2))
+            })
+            .when(!self.interactive, |el| {
+                el.h(rems(if count == 1 { 7.75 } else { 4. }))
+            });
+        let mono = cx.theme().mono_font_family.clone();
+        let meter = |text| {
+            crate::components::readout(("channel-meter", i), text)
+                .w(self.meter_width)
+                .flex_none()
+                .px_2()
+                .flex()
+                .flex_col()
+                .line_height(rems(1.))
+                .justify_center()
+                .bg(colors::bg_surface())
+        };
+        let channel = div().text_color(color).child(label.clone());
+        let header = div().flex().items_center().justify_between().child(channel);
+        let value = |text| {
+            div()
+                .font_family(mono.clone())
+                .text_color(colors::warning())
+                .child(text)
+        };
+        match self.probe {
+            FrameProbe::Time(sample) => {
+                let peak = dbfs(ch.peak);
+                let rms = dbfs(ch.rms);
+                let amplitude = sample
+                    .and_then(|n| ch.samples.get(n).copied())
+                    .map(pcm_level);
+                let reading = amplitude
+                    .as_ref()
+                    .zip(sample)
+                    .map(|(level, n)| format!(" · Sample {n} · PCM {level}"))
+                    .unwrap_or_default();
+                let text = format!("{label}{reading} · Peak {peak} dBFS · RMS {rms} dBFS");
+                let level = |label: &'static str, db: String| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(label)
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_color(colors::text_primary())
+                                .child(format!("{db} dBFS")),
+                        )
+                };
+                row.child(waveform(
+                    ch.samples.clone(),
+                    color,
+                    i,
+                    sample,
+                    self.interactive.then_some(self.services),
+                ))
+                .child(
+                    meter(text)
+                        .child(header.when_some(amplitude, |el, v| el.child(value(v))))
+                        .child(level("Peak", peak))
+                        .child(level("RMS", rms)),
+                )
+            }
+            FrameProbe::Frequency(bin) => {
+                let peak = peak_frequency(&ch.spectrum);
+                let frequency =
+                    peak.map_or_else(|| "No peak".to_owned(), |hz| format!("{hz:.1} Hz"));
+                let amplitude = bin.map(|n| format!("{} dBFS", dbfs(ch.spectrum.magnitudes[n])));
+                let reading = amplitude
+                    .as_ref()
+                    .zip(bin)
+                    .map(|(level, n)| format!(" · Bin {n} · {level}"))
+                    .unwrap_or_default();
+                let text = format!("{label}{reading} · Peak frequency · {frequency}");
+                row.child(
+                    div()
+                        .w(rems(SCALE_WIDTH))
+                        .flex_none()
+                        .line_height(rems(1.))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child("0")
+                        .child("−48")
+                        .child("−96"),
+                )
+                .child(spectrum_trace(
+                    self.services,
+                    ch.spectrum.clone(),
+                    peak,
+                    color,
+                    bin,
+                    i,
+                ))
+                .child(
+                    meter(text)
+                        .child(header.when_some(amplitude, |el, v| el.child(value(v))))
+                        .child("Peak frequency")
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_color(colors::text_primary())
+                                .child(frequency),
+                        ),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dbfs_is_relative_to_full_scale_amplitude() {
+        assert_eq!(dbfs(1.), "0.0");
+        assert_eq!(dbfs(0.9999), "0.0");
+        assert_eq!(dbfs(0.5), "-6.0");
+        assert_eq!(dbfs(std::f32::consts::FRAC_1_SQRT_2), "-3.0");
+        assert_eq!(dbfs(0.001), "-60.0");
+        assert_eq!(dbfs(2.), "6.0");
+        assert_eq!(dbfs(0.), "−∞");
+        for invalid in [-1., f32::INFINITY, f32::NAN] {
+            assert_eq!(dbfs(invalid), "—");
+        }
+    }
+}

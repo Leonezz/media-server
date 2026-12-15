@@ -8,7 +8,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum FilterMode {
-    /// Hide non-matching entries in Zone 2 (great for locating rare anomalies).
+    /// Hide non-matching entries in the record list (great for locating rare anomalies).
     Filter,
     /// Keep global timeline & list structure visible while dimming non-matching entries.
     #[default]

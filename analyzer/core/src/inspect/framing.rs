@@ -10,7 +10,94 @@ use codec_hevc::nalu::HevcNalUnit;
 use codec_vp8::frame::Vp8Frame;
 use codec_vp9::superframe::Vp9Superframe;
 use tokio_util::bytes::Bytes;
-use wire_codec::{SyntaxTree, WireInspect, WireInspectWith};
+use wire_codec::{
+    ByteCursor, StructSchema, SyntaxTree, WireCodecError, WireInspect, WireInspectWith, WireSchema,
+};
+
+/// The format decoder consumes the fixed header. The file's DataOffset
+/// also accounts for any extension, which belongs to this same tree.
+#[derive(WireSchema)]
+#[wire(name = "flv_header")]
+#[wire_transient(extension)]
+pub(super) struct FileHeader;
+
+impl WireInspect for FileHeader {
+    type Error = flv_formats::errors::FLVError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        use flv_formats::header::FLVHeader;
+        let header = FLVHeader::decode_wire(c)?;
+        let extension = (header.data_offset() as usize).saturating_sub(FLVHeader::LEN);
+        if extension > 0 {
+            c.advance(Self::F.extension, extension)?;
+        }
+        Ok(Self)
+    }
+}
+
+#[derive(WireSchema)]
+#[wire(name = "flv")]
+pub(super) struct BackPointer {
+    #[wire(unit = "bytes")]
+    previous_tag_size: u32,
+}
+
+impl WireInspect for BackPointer {
+    type Error = WireCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Ok(Self {
+            previous_tag_size: c.u32_be(Self::F.previous_tag_size)?,
+        })
+    }
+}
+
+pub(super) fn previous_size(
+    session: &AnalysisSession,
+    backing: &crate::ByteBacking,
+    slice: &Bytes,
+) -> (Bytes, SyntaxTree, Option<String>) {
+    let report = BackPointer::inspect_bytes(slice.clone());
+    let error = match report.parsed {
+        Err(e) => Some(e.to_string()),
+        Ok(value) => {
+            let expected = match backing {
+                crate::ByteBacking::StreamSlice { layer_range, .. } => {
+                    session.source_gap(layer_range.start).and_then(|(_, n)| n)
+                }
+                _ => None,
+            };
+            expected
+                .filter(|&n| n != value.previous_tag_size as usize)
+                .map(|n| {
+                    format!(
+                        "PreviousTagSize is {} B, expected {n} B",
+                        value.previous_tag_size
+                    )
+                })
+        }
+    };
+    (slice.clone(), report.tree, error)
+}
+
+#[derive(WireSchema)]
+#[wire(name = "source")]
+#[wire_transient(unparsed)]
+pub(super) struct Raw;
+
+impl WireInspect for Raw {
+    type Error = WireCodecError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        if c.has_remaining() {
+            c.remaining_bytes(Self::F.unparsed);
+        }
+        Ok(Self)
+    }
+}
 
 pub(super) fn inspect(
     session: &AnalysisSession,
@@ -42,15 +129,7 @@ pub(super) fn inspect(
     }
     let offset = range.start as u32;
     let body = raw.slice(range);
-    // Legacy layer-only requests lack a frame ID. Their codec is
-    // unambiguous only when the container has exactly one track.
-    let codec = match frame {
-        Some(id) => session.frame(id).map(|f| &f.codec),
-        None => match session.tracks.as_slice() {
-            [track] => Some(&track.codec),
-            _ => None,
-        },
-    };
+    let codec = frame.and_then(|id| session.frame(id)).map(|f| &f.codec);
     let (subtree, codec_error) = match codec {
         Some(CodecKind::H264) => super::trace(NalUnit::inspect_bytes_with(body, parameters.avc())),
         Some(CodecKind::Hevc) => {
@@ -81,6 +160,28 @@ mod tests {
     fn view(session: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
         let lineage = session.resolve_lineage(anchor);
         inspect_lineage_node(session, lineage.active_node().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn back_pointer_values_remain_inspectable_on_mismatch_and_unknown_data_is_bounded() {
+        let mut bytes = crate::demo::build_demo_flv_bytes().to_vec();
+        let end = bytes.len();
+        bytes[end - 4..].copy_from_slice(&17u32.to_be_bytes());
+        // Keep it shorter than a tag header, so it is a genuinely unparsed tail.
+        bytes.extend_from_slice(b"tail");
+        let session = AnalysisSession::from_bytes("test.flv", bytes.into(), None).unwrap();
+        let v = view(&session, session.media_byte_anchor(end - 2).unwrap());
+        assert_eq!(v.target, InspectTarget::FlvPreviousTagSize);
+        let field = v.tree.find_by_path("previous_tag_size").unwrap();
+        assert_eq!(field.value, SyntaxValue::UInt(17));
+        assert!(v.error_message.unwrap().contains("expected"));
+        assert_eq!(session.anchor_at_offset(end), None);
+        let v = view(&session, session.media_byte_anchor(end + 2).unwrap());
+        assert_eq!(v.raw_bytes.as_ref(), b"tail");
+        assert_eq!(
+            v.tree.find_by_path("unparsed").unwrap().span.byte_range(),
+            0..4
+        );
     }
 
     fn packet(session: &AnalysisSession, index: u32) -> InspectView {
