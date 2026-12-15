@@ -21,7 +21,10 @@ use http_server::{
     config::{MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     server::HttpServer,
 };
-use moq_client::client::{MoqClient, MoqClientConfig};
+use moq_client::{
+    client::{MoqClient, MoqClientConfig},
+    errors::MoqClientError,
+};
 use moq_formats::{
     msf::MsfCatalogDocument,
     primitives::{GroupId, Location, ObjectId},
@@ -430,14 +433,14 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     if let Err(error) = pump_task.await {
         assert!(error.is_cancelled());
     }
-    let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
-    let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
-    drop(pub_tx);
+    sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
     timeout(Duration::from_secs(3), pull_task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+    drop(pub_tx);
     timeout(Duration::from_secs(3), push_task)
         .await
         .unwrap()
@@ -448,6 +451,20 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
 
 #[tokio::test]
 async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
+    run_rtmp_to_moq_bridge(BridgeExit::SubscriberStop).await;
+}
+
+#[tokio::test]
+async fn moq_subscriber_reports_upstream_close_without_a_local_stop() {
+    run_rtmp_to_moq_bridge(BridgeExit::UpstreamClose).await;
+}
+
+enum BridgeExit {
+    SubscriberStop,
+    UpstreamClose,
+}
+
+async fn run_rtmp_to_moq_bridge(exit: BridgeExit) {
     let stream_center = StreamCenter::new();
     let sc_tx = stream_center.handle();
     let mut tasks = ServiceTasks::new(stream_center);
@@ -531,7 +548,17 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let desc = sc_tx.describe(&pub_resp.key().stream_id).await.unwrap();
+            if desc.video_config.is_some() && desc.audio_config.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bridge must advertise both tracks before we subscribe");
 
     // 2. Connect MoQ subscriber via `MoqClient` and verify GOP fast-start + synthesized MSF catalog + live A/V delivery
     let url = format!("moqt://127.0.0.1:{moq_port}/moq/live/rtmp_src");
@@ -593,12 +620,26 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     }
 
     assert!(got_vcfg && got_acfg && got_video && got_audio);
-    pub_resp.close().await.unwrap();
-    let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
-    timeout(Duration::from_secs(3), pull_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let pull_result = async {
+        timeout(Duration::from_secs(3), pull_task)
+            .await
+            .expect("subscriber did not exit")
+            .expect("subscriber panicked")
+    };
+    // Closing the upstream also closes QUIC. Observe one cause of exit at a time.
+    match exit {
+        BridgeExit::SubscriberStop => {
+            sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+            pull_result.await.unwrap();
+            pub_resp.close().await.unwrap();
+        }
+        BridgeExit::UpstreamClose => {
+            pub_resp.close().await.unwrap();
+            assert!(matches!(
+                pull_result.await,
+                Err(MoqClientError::ConnectionClosed)
+            ));
+        }
+    }
     tasks.shutdown().await;
 }

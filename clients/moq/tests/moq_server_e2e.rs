@@ -489,14 +489,14 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
         assert!(!got_video.is_empty(), "missing Video frame for {vcodec:?}");
         assert!(!got_audio.is_empty(), "missing Audio frame for {acodec:?}");
 
-        let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
-        drop(pub_frame_tx);
-        let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
+        sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
         timeout(Duration::from_secs(3), pull_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+        drop(pub_frame_tx);
         timeout(Duration::from_secs(3), push_task)
             .await
             .unwrap()
@@ -635,12 +635,12 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
-    drop(pub_frame_tx);
     timeout(Duration::from_secs(3), pull_task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    drop(pub_frame_tx);
     timeout(Duration::from_secs(3), push_task)
         .await
         .unwrap()
