@@ -83,15 +83,15 @@ fn dash_engine_selects_representation_and_prunes_consumed_window() {
             url: expected_init.clone(),
         }
     );
-    assert!(!engine.primary.consumed_segments.contains(&1));
-    assert!(engine.primary.consumed_segments.contains(&10));
+    assert!(!engine.primary.schedule.consumed_segments.contains(&1));
+    assert!(engine.primary.schedule.consumed_segments.contains(&10));
     // `minimumUpdatePeriod="PT5S"` is respected without clamping down to 2.0s!
     assert_eq!(engine.reload_delay, Duration::from_secs(5));
     // `committed_init_url` is NOT committed until `note_init_fetched` succeeds!
-    assert!(engine.primary.committed_init_url.is_none());
+    assert!(engine.primary.schedule.committed_init_url.is_none());
     engine.note_init_fetched(DashTrackRole::Primary, &expected_init);
     assert_eq!(
-        engine.primary.committed_init_url.as_ref(),
+        engine.primary.schedule.committed_init_url.as_ref(),
         Some(&expected_init)
     );
 }

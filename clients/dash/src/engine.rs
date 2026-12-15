@@ -57,6 +57,22 @@ pub enum DashAction {
 
 struct DashTrackState {
     demux: HttpFmp4DemuxEngine,
+    schedule: TrackSchedule,
+}
+
+impl DashTrackState {
+    fn new(demux_config: Fmp4StreamDemuxConfig) -> Self {
+        Self {
+            demux: HttpFmp4DemuxEngine::new(demux_config),
+            schedule: TrackSchedule::default(),
+        }
+    }
+}
+
+/// Only the bounded scheduling state participates in a static layer switch.
+/// The demuxer and buffered samples stay owned by the active track.
+#[derive(Clone, Default)]
+struct TrackSchedule {
     committed_init_url: Option<Url>,
     consumed_segments: HashSet<u64>,
     last_consumed_number: Option<u64>,
@@ -70,23 +86,7 @@ struct DashTrackState {
     awaiting_video_keyframe: bool,
 }
 
-impl DashTrackState {
-    fn new(demux_config: Fmp4StreamDemuxConfig) -> Self {
-        Self {
-            demux: HttpFmp4DemuxEngine::new(demux_config),
-            committed_init_url: None,
-            consumed_segments: HashSet::new(),
-            last_consumed_number: None,
-            next_expected_number: None,
-            declared_through: None,
-            covers_period: false,
-            representation: None,
-            missing_attempts: HashMap::new(),
-            initial_sync_done: false,
-            awaiting_video_keyframe: false,
-        }
-    }
-
+impl TrackSchedule {
     /// First outstanding number and count, including requests not yet issued.
     fn outstanding(&self) -> Option<(u64, u64)> {
         let first = self.next_expected_number?;
@@ -190,11 +190,11 @@ impl DashPullEngine {
     }
 
     fn has_pending_retry(&self) -> bool {
-        !self.primary.missing_attempts.is_empty()
+        !self.primary.schedule.missing_attempts.is_empty()
             || self
                 .audio
                 .as_ref()
-                .is_some_and(|a| !a.missing_attempts.is_empty())
+                .is_some_and(|a| !a.schedule.missing_attempts.is_empty())
     }
 
     #[inline]
@@ -292,7 +292,7 @@ impl DashPullEngine {
                 self.validate_mpd_for_layer(mpd, *now_ms, normalized.as_deref())?;
             }
             self.preferred_layer = normalized;
-            self.primary.committed_init_url = None;
+            self.primary.schedule.committed_init_url = None;
             return Ok(true);
         }
         if self.static_seen
@@ -301,7 +301,11 @@ impl DashPullEngine {
             self.validate_mpd_for_layer(&mpd, now_ms, normalized.as_deref())?;
 
             let prev_layer = std::mem::replace(&mut self.preferred_layer, normalized);
-            let prev_init = self.primary.committed_init_url.take();
+            let prev_primary = self.primary.schedule.clone();
+            let prev_audio = self.audio.as_ref().map(|track| track.schedule.clone());
+            let prev_skipped = self.segments_skipped;
+            let prev_delay = self.reload_delay;
+            self.primary.schedule.committed_init_url = None;
             let prev_queue = std::mem::take(&mut self.queue);
             let prev_period_idx = self.active_period_idx;
             let prev_period_id = self.active_period_id.clone();
@@ -309,7 +313,16 @@ impl DashPullEngine {
 
             if let Err(err) = self.schedule_mpd(&url, &mpd, now_ms, None) {
                 self.preferred_layer = prev_layer;
-                self.primary.committed_init_url = prev_init;
+                self.primary.schedule = prev_primary;
+                if let Some(track) = &mut self.audio {
+                    if let Some(schedule) = prev_audio {
+                        track.schedule = schedule;
+                    } else {
+                        self.audio = None;
+                    }
+                }
+                self.segments_skipped = prev_skipped;
+                self.reload_delay = prev_delay;
                 self.queue = prev_queue;
                 self.active_period_idx = prev_period_idx;
                 self.active_period_id = prev_period_id;
@@ -320,7 +333,7 @@ impl DashPullEngine {
         }
         if let Some(ref url) = self.manifest_url {
             self.preferred_layer = normalized;
-            self.primary.committed_init_url = None;
+            self.primary.schedule.committed_init_url = None;
             self.queue.clear();
             self.queue.push_back(DashAction::FetchManifest(url.clone()));
             return Ok(true);
@@ -389,15 +402,15 @@ impl DashPullEngine {
 
     pub fn note_init_fetched(&mut self, role: DashTrackRole, url: &Url) {
         if let Some(track) = self.track_mut(role) {
-            track.committed_init_url = Some(url.clone());
+            track.schedule.committed_init_url = Some(url.clone());
         }
     }
 
     pub fn note_segment_fetched(&mut self, role: DashTrackRole, number: u64) {
         self.segments_fetched += 1;
         if let Some(track) = self.track_mut(role) {
-            track.missing_attempts.remove(&number);
-            track.mark_segment_consumed(number);
+            track.schedule.missing_attempts.remove(&number);
+            track.schedule.mark_segment_consumed(number);
         }
     }
 
@@ -409,13 +422,13 @@ impl DashPullEngine {
     ) -> DashClientResult<()> {
         let require_complete = self.require_complete;
         let attempts = if let Some(track) = self.track_mut(role) {
-            let count = track.missing_attempts.entry(number).or_insert(0);
+            let count = track.schedule.missing_attempts.entry(number).or_insert(0);
             *count = count.saturating_add(1);
             let cur = *count;
             if cur >= 2 && !require_complete {
-                track.missing_attempts.remove(&number);
-                track.mark_segment_consumed(number);
-                track.awaiting_video_keyframe = track
+                track.schedule.missing_attempts.remove(&number);
+                track.schedule.mark_segment_consumed(number);
+                track.schedule.awaiting_video_keyframe = track
                     .demux
                     .file_info()
                     .is_some_and(|i| i.video_codec.is_some());
@@ -474,7 +487,7 @@ impl DashPullEngine {
             continuation: httpfmp4_client::segmented::SegmentContinuation::Fresh,
             demux: &mut track.demux,
             sequencer: &mut self.sequencer,
-            awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
+            awaiting_video_keyframe: &mut track.schedule.awaiting_video_keyframe,
             chunk_counter: chunked.then_some(&mut self.chunks_received),
         }
     }
@@ -498,7 +511,7 @@ impl DashPullEngine {
     fn outstanding(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         std::iter::once(&self.primary)
             .chain(self.audio.iter())
-            .filter_map(DashTrackState::outstanding)
+            .filter_map(|track| track.schedule.outstanding())
     }
 
     fn check_pending_segments(&self) -> DashClientResult<()> {
@@ -514,8 +527,11 @@ impl DashPullEngine {
         self.active_period_idx + 1 < mpd.periods.len()
             && timeline::period_closed(mpd, self.active_period_idx, now_ms)
             && (self.static_seen
-                || (self.primary.covers_period
-                    && self.audio.as_ref().is_none_or(|track| track.covers_period)))
+                || (self.primary.schedule.covers_period
+                    && self
+                        .audio
+                        .as_ref()
+                        .is_none_or(|track| track.schedule.covers_period)))
             && !self.has_pending_retry()
     }
 
@@ -530,9 +546,9 @@ impl DashPullEngine {
             });
         self.active_period_idx = next_idx;
         self.active_period_id = mpd.periods.get(next_idx).and_then(|p| p.id.clone());
-        self.primary.reset_for_new_period();
+        self.primary.schedule.reset_for_new_period();
         if let Some(ref mut audio) = self.audio {
-            audio.reset_for_new_period();
+            audio.schedule.reset_for_new_period();
         }
         Ok(())
     }

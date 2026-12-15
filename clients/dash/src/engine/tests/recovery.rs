@@ -71,7 +71,7 @@ fn eviction_settles_the_whole_period_including_unavailable_and_deferred_segments
                 } else {
                     result.unwrap();
                     assert_eq!(engine.segments_skipped(), size - 2);
-                    assert!(engine.primary.awaiting_video_keyframe);
+                    assert!(engine.primary.schedule.awaiting_video_keyframe);
                     take_segment(&mut engine, "/p1-1.m4s");
                     engine
                         .schedule_manifest_at(&url, &next, (size as i64 + 3) * 1000)
@@ -177,8 +177,50 @@ fn switching_representation_requires_random_access_in_both_policies() {
         take_segment(&mut engine, "/p0-1.m4s");
         engine.set_preferred_layer(Some("high".into())).unwrap();
         engine.schedule_manifest_at(&url, &xml, 2500).unwrap();
-        assert!(engine.primary.awaiting_video_keyframe);
-        assert_eq!(engine.primary.next_expected_number, Some(2));
+        assert!(engine.primary.schedule.awaiting_video_keyframe);
+        assert_eq!(engine.primary.schedule.next_expected_number, Some(2));
+    }
+}
+
+#[test]
+fn invalid_switch_keeps_the_current_decode_boundary_and_declared_tail() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let xml = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"
+        profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" mediaPresentationDuration="PT3S" minBufferTime="PT1S">
+        <Period duration="PT3S">
+          <AdaptationSet contentType="video">
+            <Representation id="low" bandwidth="100">
+              <SegmentTemplate duration="1" startNumber="1" media="low-$Number$.m4s"/>
+            </Representation>
+            <Representation id="high" bandwidth="1000">
+              <SegmentTemplate duration="1" startNumber="10" media="http://[/$Number$.m4s"/>
+            </Representation>
+          </AdaptationSet>
+        </Period>
+    </MPD>"#;
+
+    for ordered in [false, true] {
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(ordered);
+        engine.schedule_manifest_at(&url, xml, 0).unwrap();
+        take_segment(&mut engine, "/low-1.m4s");
+        let err = engine.set_preferred_layer(Some("high".into())).unwrap_err();
+        if ordered {
+            assert!(matches!(err, DashClientError::MissingSegment { number: 2 }));
+        } else {
+            assert!(matches!(err, DashClientError::Url(_)));
+        }
+        assert_eq!(engine.preferred_layer.as_deref(), Some("low"));
+        assert!(!engine.primary.schedule.awaiting_video_keyframe);
+        assert_eq!(engine.segments_skipped(), 0);
+        take_segment(&mut engine, "/low-2.m4s");
+        take_segment(&mut engine, "/low-3.m4s");
+        assert!(engine.outstanding().next().is_none());
+        assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
     }
 }
 
@@ -281,7 +323,7 @@ fn eviction_accounts_for_unrequested_segments_after_layer_switch_and_clipped_per
             } else {
                 result.unwrap();
                 assert_eq!(engine.segments_skipped(), if clipped { 2 } else { 1 });
-                assert!(engine.primary.awaiting_video_keyframe);
+                assert!(engine.primary.schedule.awaiting_video_keyframe);
                 take_segment(&mut engine, if clipped { "/p1-3.m4s" } else { "/p1-1.m4s" });
                 engine.schedule_manifest_at(&url, &next, 6500).unwrap();
                 assert_eq!(engine.segments_skipped(), if clipped { 2 } else { 1 });
@@ -404,7 +446,7 @@ fn dash_live_sliding_window_large_sequence_jump_advances_watermark_in_o_window()
         while let DashAction::FetchSegment { number, .. } = live.next_action().unwrap() {
             live.note_segment_fetched(DashTrackRole::Primary, number);
         }
-        assert!(live.primary.consumed_segments.len() <= 3);
+        assert!(live.primary.schedule.consumed_segments.len() <= 3);
 
         // Initial live sync picked segments 2 and 3 -> next_expected_number is 4; jump to `4 + gap`.
         let jumped_start = 4 + gap;
@@ -420,9 +462,9 @@ fn dash_live_sliding_window_large_sequence_jump_advances_watermark_in_o_window()
         ));
         assert_eq!(live.segments_skipped(), gap);
         assert!(
-            live.primary.consumed_segments.len() <= 3,
+            live.primary.schedule.consumed_segments.len() <= 3,
             "consumed_segments size ({}) must remain bounded by window size",
-            live.primary.consumed_segments.len()
+            live.primary.schedule.consumed_segments.len()
         );
 
         // 2. Ordered mode: reports the exact earliest missing segment (`4`) in O(window).
@@ -523,7 +565,13 @@ fn period_eviction_settles_retry_on_either_track_even_after_a_layer_change() {
                     }
                 );
                 assert!(!engine.has_pending_retry());
-                assert!(engine.track_mut(failed).unwrap().awaiting_video_keyframe);
+                assert!(
+                    engine
+                        .track_mut(failed)
+                        .unwrap()
+                        .schedule
+                        .awaiting_video_keyframe
+                );
                 assert!(matches!(
                     engine.next_action().unwrap(),
                     DashAction::FetchSegment { number: 7, .. }

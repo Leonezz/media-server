@@ -1,7 +1,8 @@
 //! Select tracks and build the request queue for a single Period.
 use super::{
     DashAction, DashPullEngine, DashPullMode, DashTrackRole, DashTrackState,
-    MAX_MANIFEST_EXPANDED_SEGMENTS, MIN_RELOAD_FLOOR_SECS, timeline::expand_available_segments,
+    MAX_MANIFEST_EXPANDED_SEGMENTS, MIN_RELOAD_FLOOR_SECS, TrackSchedule,
+    timeline::expand_available_segments,
 };
 use crate::errors::{DashClientError, DashClientResult};
 use dash_formats::{
@@ -52,7 +53,7 @@ impl DashPullEngine {
                 )?;
                 if idx == 0
                     && is_live
-                    && !self.primary.initial_sync_done
+                    && !self.primary.schedule.initial_sync_done
                     && super::timeline::period_elapsed_secs(mpd, period_idx, now_unix_ms)
                         .is_some_and(|elapsed| elapsed >= 0.0)
                 {
@@ -92,17 +93,19 @@ impl DashPullEngine {
             now_unix_ms,
             remaining_budget,
         };
-        let continuing = self.primary.initial_sync_done;
-        let primary_plan = context.track(DashTrackRole::Primary, &mut self.primary, primary)?;
+        let continuing = self.primary.schedule.initial_sync_done;
+        let primary_plan =
+            context.track(DashTrackRole::Primary, &mut self.primary.schedule, primary)?;
         let audio_plan = if let Some(audio) = audio {
             let track = self.audio.get_or_insert_with(|| {
                 let mut track = DashTrackState::new(self.demux_config.clone());
-                track.initial_sync_done = continuing;
+                track.schedule.initial_sync_done = continuing;
                 track
             });
-            Some(context.track(DashTrackRole::Audio, track, audio)?)
+            Some(context.track(DashTrackRole::Audio, &mut track.schedule, audio)?)
         } else {
-            if let Some(track) = self.audio.as_mut() {
+            if let Some(audio) = self.audio.as_mut() {
+                let track = &mut audio.schedule;
                 if let Some((number, count)) = track.outstanding() {
                     if require_complete {
                         return Err(DashClientError::MissingSegment { number });
@@ -271,7 +274,7 @@ impl PeriodPlan<'_> {
     fn track(
         &mut self,
         role: DashTrackRole,
-        track: &mut DashTrackState,
+        track: &mut TrackSchedule,
         (aset, rep): Selection<'_>,
     ) -> DashClientResult<TrackSchedulePlan> {
         let mut newly_skipped = 0;
