@@ -355,7 +355,7 @@ pub fn spawn_protocol_push_sink(
 
     MediaSinkHandle {
         tx: frame_tx,
-        commit_tx: None,
+        two_phase: None,
         task,
     }
 }

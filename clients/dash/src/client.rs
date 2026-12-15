@@ -4,7 +4,7 @@ use std::{
     fmt,
     marker::PhantomData,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{sync::mpsc, time::timeout};
@@ -206,7 +206,6 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
 
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut ctrl_state = SegmentedControlState::default();
-        let mut override_action: Option<DashAction> = None;
 
         let loop_res: DashClientResult<()> = async {
             'outer: loop {
@@ -215,16 +214,11 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                 {
                     break;
                 }
-                if let Some(next_layer) = ctrl_state.take_pending_layer()
-                    && engine.set_preferred_layer(next_layer)?
-                {
-                    override_action = None;
+                if let Some(next_layer) = ctrl_state.take_pending_layer() {
+                    let _ = engine.set_preferred_layer(next_layer)?;
                 }
                 let dispatched_gen = engine.layer_generation();
-                let action = match override_action.take() {
-                    Some(act) => act,
-                    None => engine.try_next_action()?,
-                };
+                let action = engine.next_action()?;
 
                 match action {
                     DashAction::Finished => {
@@ -239,6 +233,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                         break 'outer;
                     }
                     DashAction::WaitThenReload { delay, url: target } => {
+                        let wait_started = Instant::now();
                         match wait_reload_interruptible(
                             delay,
                             &mut delivery,
@@ -248,8 +243,19 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                         )
                         .await?
                         {
-                            ReloadWaitOutcome::Elapsed | ReloadWaitOutcome::LayerSwitchPending => {
-                                override_action = Some(DashAction::FetchManifest(target));
+                            ReloadWaitOutcome::Elapsed => {
+                                engine.enqueue_front(DashAction::FetchManifest(target));
+                            }
+                            ReloadWaitOutcome::LayerSwitchPending => {
+                                let remaining = delay.saturating_sub(wait_started.elapsed());
+                                if remaining.is_zero() {
+                                    engine.enqueue_front(DashAction::FetchManifest(target));
+                                } else {
+                                    engine.enqueue_front(DashAction::WaitThenReload {
+                                        delay: remaining,
+                                        url: target,
+                                    });
+                                }
                             }
                             ReloadWaitOutcome::Stopped => break 'outer,
                         }
@@ -293,7 +299,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                             }
                             ManifestFetchOutcome::BlockingReloadRejected
                             | ManifestFetchOutcome::LayerSwitchInterrupted => {
-                                override_action = Some(DashAction::FetchManifest(target));
+                                engine.enqueue_front(DashAction::FetchManifest(target));
                             }
                             ManifestFetchOutcome::Stopped => break 'outer,
                         }
@@ -376,13 +382,11 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                                 if after.1 > before.1 && after.2 > before.2 {
                                     engine.note_segment_fetched(role, number);
                                 } else {
-                                    override_action =
-                                        Some(engine.handle_missing_segment(role, number)?);
+                                    engine.schedule_missing_segment(role, number)?;
                                 }
                             }
                             SegmentStreamOutcome::NotFound => {
-                                override_action =
-                                    Some(engine.handle_missing_segment(role, number)?);
+                                engine.schedule_missing_segment(role, number)?;
                             }
                             SegmentStreamOutcome::Stopped => break 'outer,
                         }

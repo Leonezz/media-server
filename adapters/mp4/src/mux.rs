@@ -32,7 +32,7 @@ pub(crate) const MOVIE_TIMESCALE: u32 = 1_000;
 pub(crate) const VIDEO_TIMESCALE: u32 = 90_000;
 pub(crate) const DEFAULT_VIDEO_STEP_TICKS: u32 = 3_000; // ~30 fps at 90 kHz
 pub(crate) const DEFAULT_VIDEO_STEP_NS: u64 = 33_333_333; // ~30 fps in nanoseconds
-pub(crate) const MAX_CONTINUOUS_SAMPLE_STEP_NS: u64 = 500_000_000; // >500ms treated as pause/discontinuity
+pub(crate) const MAX_STEADY_SAMPLE_STEP_NS: u64 = 10_000_000_000; // 10s sanity ceiling (>= 0.1 fps)
 pub(crate) const DEFAULT_FRAGMENT_DURATION_NS: u64 = 2_000_000_000; // 2s
 pub(crate) const DEFAULT_MAX_FRAGMENT_DURATION_NS: u64 = 10_000_000_000; // 10s ceiling
 pub(crate) const DEFAULT_MAX_FRAGMENT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB ceiling
@@ -53,21 +53,83 @@ fn rescale_ns_to_ticks(ns: u64, timescale: u32) -> u64 {
 }
 
 #[inline]
-pub(crate) const fn is_continuous_sample_step_ns(delta_ns: u64) -> bool {
-    delta_ns > 0 && delta_ns <= MAX_CONTINUOUS_SAMPLE_STEP_NS
+pub(crate) fn rescale_ticks_to_ns(ticks: u64, timescale: u32) -> u64 {
+    let ts = u128::from(timescale.max(1));
+    let scaled = (u128::from(ticks) * 1_000_000_000u128 + (ts / 2)) / ts;
+    u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
 #[inline]
-pub(crate) fn max_continuous_sample_step_ticks(timescale: u32) -> u32 {
-    let ticks = rescale_ns_to_ticks(MAX_CONTINUOUS_SAMPLE_STEP_NS, timescale);
-    u32::try_from(ticks).unwrap_or(u32::MAX).max(1)
+pub(crate) fn max_steady_sample_step_ticks(timescale: u32) -> u64 {
+    rescale_ns_to_ticks(MAX_STEADY_SAMPLE_STEP_NS, timescale).max(1)
 }
 
-#[inline]
-pub(crate) fn is_continuous_sample_step_ticks(delta_ticks: u64, timescale: u32) -> Option<u32> {
-    let max_step = max_continuous_sample_step_ticks(timescale);
-    let step = u32::try_from(delta_ticks).ok()?;
-    (step > 0 && step <= max_step).then_some(step)
+/// Tracks steady inter-sample cadence (including low-frame-rate streams such as 1 fps) while
+/// rejecting isolated stream pauses / timestamp jumps from polluting trailing/EOS sample durations.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CadenceTracker {
+    last_dts: Option<u64>,
+    established_step: Option<u64>,
+    pending_slow_delta: Option<u64>,
+}
+
+impl CadenceTracker {
+    fn next_state(&self, delta: u64, max_steady_step: u64) -> (Option<u64>, Option<u64>) {
+        if delta == 0 || delta > max_steady_step {
+            return (self.established_step, None);
+        }
+        match self.established_step {
+            None => (Some(delta), None),
+            Some(cur) => {
+                if delta <= cur.saturating_mul(2) {
+                    (Some(delta), None)
+                } else {
+                    if let Some(prev_slow) = self.pending_slow_delta {
+                        let (lo, hi) = if prev_slow <= delta {
+                            (prev_slow, delta)
+                        } else {
+                            (delta, prev_slow)
+                        };
+                        if hi.saturating_mul(4) <= lo.saturating_mul(5) {
+                            return (Some(delta), None);
+                        }
+                    }
+                    (Some(cur), Some(delta))
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn peek_step_at(&self, dts: u64, max_steady_step: u64, default_step: u64) -> u64 {
+        if let Some(prev) = self.last_dts
+            && dts > prev
+        {
+            let (est, _) = self.next_state(dts - prev, max_steady_step);
+            est.unwrap_or(default_step).max(1)
+        } else {
+            self.established_step.unwrap_or(default_step).max(1)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn observe_dts(&mut self, dts: u64, max_steady_step: u64) {
+        if let Some(prev) = self.last_dts {
+            if dts > prev {
+                let (est, pending) = self.next_state(dts - prev, max_steady_step);
+                self.established_step = est;
+                self.pending_slow_delta = pending;
+                self.last_dts = Some(dts);
+            }
+        } else {
+            self.last_dts = Some(dts);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step_or(&self, default_step: u64) -> u64 {
+        self.established_step.unwrap_or(default_step).max(1)
+    }
 }
 
 #[inline]
@@ -157,19 +219,19 @@ struct SampleTimings {
     durations: Vec<u32>,
     ctts: Option<(bool, Vec<i64>)>,
     total_duration: u64,
-    observed_delta: Option<u32>,
 }
 
 /// Computes per-sample `duration_ticks`, optional signed `cts_ticks`, and total duration in ticks
 /// from a monotonic list of `(dts_ticks, pts_ticks, intrinsic_duration_ticks)`.
 ///
-/// Inter-sample gaps exceeding `max_continuous_step_ticks` (> 500ms) are treated as stream pauses
-/// or discontinuities rather than normal frame cadence, preserving the previous continuous frame
-/// step for trailing/EOS samples.
+/// Steady cadences (including low-frame-rate streams like 1 fps) update `cadence`, whereas an
+/// isolated stream pause (> 2x established cadence) preserves the prior continuous step for
+/// trailing/EOS samples without intrinsic durations.
 fn compute_sample_timings(
     samples: &[(u64, i64, Option<u32>)],
-    fallback_step_ticks: u32,
-    max_continuous_step_ticks: u32,
+    default_step_ticks: u32,
+    max_steady_step_ticks: u64,
+    cadence: &mut CadenceTracker,
     next_dts_ticks: Option<u64>,
 ) -> SampleTimings {
     if samples.is_empty() {
@@ -177,33 +239,27 @@ fn compute_sample_timings(
             durations: Vec::new(),
             ctts: None,
             total_duration: 0,
-            observed_delta: None,
         };
     }
 
+    for &(dts, _, _) in samples {
+        cadence.observe_dts(dts, max_steady_step_ticks);
+    }
+    let fallback_dur =
+        u32::try_from(cadence.step_or(u64::from(default_step_ticks.max(1)))).unwrap_or(u32::MAX);
+
     let mut durations = Vec::with_capacity(samples.len());
-    let mut last_nonzero_dur = fallback_step_ticks.max(1);
-    let mut observed_delta = None;
     for idx in 0..samples.len() {
         let dur = if idx + 1 < samples.len() {
             let delta = samples[idx + 1].0.saturating_sub(samples[idx].0);
-            let d32 = u32::try_from(delta).unwrap_or(u32::MAX);
-            if d32 > 0 && d32 <= max_continuous_step_ticks {
-                last_nonzero_dur = d32;
-                observed_delta = Some(d32);
-            }
-            d32
+            u32::try_from(delta).unwrap_or(u32::MAX)
         } else if let Some(next_dts) = next_dts_ticks {
             let delta = next_dts.saturating_sub(samples[idx].0);
-            let d32 = u32::try_from(delta).unwrap_or(u32::MAX);
-            if d32 > 0 && d32 <= max_continuous_step_ticks {
-                observed_delta = Some(d32);
-            }
-            d32
+            u32::try_from(delta).unwrap_or(u32::MAX)
         } else if let Some(intrinsic) = samples[idx].2 {
             intrinsic.max(1)
         } else {
-            last_nonzero_dur
+            fallback_dur
         };
         durations.push(dur);
     }
@@ -229,7 +285,6 @@ fn compute_sample_timings(
         durations,
         ctts,
         total_duration,
-        observed_delta,
     }
 }
 
@@ -960,15 +1015,16 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 .iter()
                 .map(|s| (s.dts_ticks, s.pts_ticks, s.intrinsic_duration_ticks))
                 .collect();
+            let mut video_cadence = CadenceTracker::default();
             let SampleTimings {
                 durations,
                 ctts: ctts_info,
                 total_duration: media_duration_ticks,
-                ..
             } = compute_sample_timings(
                 &sample_points,
                 DEFAULT_VIDEO_STEP_TICKS,
-                max_continuous_sample_step_ticks(VIDEO_TIMESCALE),
+                max_steady_sample_step_ticks(VIDEO_TIMESCALE),
+                &mut video_cadence,
                 None,
             );
             let track_duration_movie = u64::try_from(
@@ -1070,6 +1126,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 .map(|s| (s.dts_ticks, s.pts_ticks, s.intrinsic_duration_ticks))
                 .collect();
             let default_audio_step = acfg.default_sample_ticks.max(1);
+            let mut audio_cadence = CadenceTracker::default();
             let SampleTimings {
                 durations,
                 total_duration: media_duration_ticks,
@@ -1077,7 +1134,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             } = compute_sample_timings(
                 &sample_points,
                 default_audio_step,
-                max_continuous_sample_step_ticks(acfg.timescale.max(1)),
+                max_steady_sample_step_ticks(acfg.timescale.max(1)),
+                &mut audio_cadence,
                 None,
             );
             let track_duration_movie = u64::try_from(
@@ -1203,8 +1261,7 @@ impl Default for Fmp4MuxConfig {
 #[derive(Debug, Default)]
 pub(crate) struct FragmentTrackBuffer {
     pub(crate) next_dts_ticks: u64,
-    pub(crate) last_emitted_dts_ticks: Option<u64>,
-    pub(crate) last_sample_duration_ticks: Option<u32>,
+    pub(crate) cadence: CadenceTracker,
     pub(crate) first_dts_ns: Option<u64>,
     pub(crate) samples: Vec<BufferedSample>,
 }
@@ -1298,7 +1355,7 @@ impl<W: Write> Fmp4Muxer<W> {
         if let Some(track_id) = self.video_track_id
             && !self.video_buf.samples.is_empty()
         {
-            let (traf, payload_len) = prepare_track_fragment(
+            let (traf, payload_len, _) = prepare_track_fragment(
                 track_id,
                 VIDEO_TIMESCALE,
                 DEFAULT_VIDEO_STEP_TICKS,
@@ -1319,7 +1376,7 @@ impl<W: Write> Fmp4Muxer<W> {
             let (timescale, default_step) = self.audio_cfg.as_ref().map_or((48_000, 960), |c| {
                 (c.timescale, c.default_sample_ticks.max(1))
             });
-            let (traf, payload_len) = prepare_track_fragment(
+            let (traf, payload_len, _) = prepare_track_fragment(
                 track_id,
                 timescale,
                 default_step,
@@ -1551,7 +1608,7 @@ pub(crate) fn prepare_track_fragment(
     next_dts_ns: Option<u64>,
     buf: &mut FragmentTrackBuffer,
     mdat_payload: &mut BytesMut,
-) -> Mp4AdapterResult<(TrackFragmentBox, usize)> {
+) -> Mp4AdapterResult<(TrackFragmentBox, usize, u64)> {
     let mut sample_points = Vec::with_capacity(buf.samples.len());
     let mut cursor = buf.next_dts_ticks;
     for sample in &buf.samples {
@@ -1566,44 +1623,30 @@ pub(crate) fn prepare_track_fragment(
     }
 
     let tfdt_base_ticks = sample_points[0].0;
-    if let Some(prev_last_dts) = buf.last_emitted_dts_ticks
-        && tfdt_base_ticks > prev_last_dts
-        && let Some(step) =
-            is_continuous_sample_step_ticks(tfdt_base_ticks - prev_last_dts, timescale)
-    {
-        buf.last_sample_duration_ticks = Some(step);
-    }
-
     let last_sample_dts = sample_points.last().expect("non-empty").0;
     let last_intrinsic = sample_points.last().expect("non-empty").2;
     let next_dts_ticks = next_dts_ns
         .map(|ns| rescale_ns_to_ticks(ns.saturating_sub(base_ns), timescale).max(last_sample_dts));
-    let fallback_step = buf
-        .last_sample_duration_ticks
-        .unwrap_or(default_step_ticks)
-        .max(1);
     let SampleTimings {
         durations,
         ctts: ctts_info,
         total_duration,
-        observed_delta,
     } = compute_sample_timings(
         &sample_points,
-        fallback_step,
-        max_continuous_sample_step_ticks(timescale),
+        default_step_ticks.max(1),
+        max_steady_sample_step_ticks(timescale),
+        &mut buf.cadence,
         next_dts_ticks,
     );
 
-    if let Some(obs) = observed_delta {
-        buf.last_sample_duration_ticks = Some(obs);
-    }
-    buf.last_emitted_dts_ticks = Some(last_sample_dts);
+    let end_ticks = tfdt_base_ticks.saturating_add(total_duration);
     if next_dts_ticks.is_some() || last_intrinsic.is_some() {
-        buf.next_dts_ticks = tfdt_base_ticks + total_duration;
+        buf.next_dts_ticks = end_ticks;
     } else {
         // Do not let an unverified video fallback duration clamp subsequent real frame timestamps.
         buf.next_dts_ticks = last_sample_dts;
     }
+    let committed_end_ns = base_ns.saturating_add(rescale_ticks_to_ns(end_ticks, timescale));
 
     let mut payload_len = 0usize;
     let mut trun_samples = Vec::with_capacity(buf.samples.len());
@@ -1660,5 +1703,5 @@ pub(crate) fn prepare_track_fragment(
         saio: Vec::new(),
         senc: None,
     };
-    Ok((traf, payload_len))
+    Ok((traf, payload_len, committed_end_ns))
 }

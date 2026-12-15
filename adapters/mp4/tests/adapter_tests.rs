@@ -3637,3 +3637,287 @@ fn cmaf_video_resume_single_keyframe_immediate_eos_matches_moof_timeline() {
         "expected video traf in final resumed segment"
     );
 }
+
+#[test]
+fn cmaf_video_resume_followed_by_next_frame_eos_revises_prediction_and_matches_moof() {
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let acfg = base[1].clone();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let non_idr = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    let mk_video = |ts_ms: u64, is_key: bool| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AVC,
+            if is_key {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            },
+            MediaFrameTimestamp::with_timestamp_nano(ts_ms * 1_000_000),
+        ),
+        payload: VideoFrameUnit::H264 {
+            nal_units: vec![if is_key { idr.clone() } else { non_idr.clone() }],
+        },
+    };
+    let mk_opus_audio = |ts_ms: u64| MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::OPUS,
+            FrameType::KeyFrame,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ChannelLayout::Stereo,
+            ts_ms * 1_000_000,
+        ),
+        payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+    };
+
+    let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: true,
+        max_segment_duration_ns: 500_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut events = Vec::new();
+    events.extend(seg.push_frame(&vcfg).unwrap());
+    events.extend(seg.push_frame(&acfg).unwrap());
+
+    // Video DTS 0, 40, 80 ms; Opus every 20 ms through 460 ms (covers 0..480 ms);
+    // video resumes IDR at 480 ms, followed by another frame at 520 ms, then EOS.
+    for ms in (0..=460u64).step_by(20) {
+        if ms == 0 {
+            events.extend(seg.push_frame(&mk_video(0, true)).unwrap());
+        } else if ms == 40 || ms == 80 {
+            events.extend(seg.push_frame(&mk_video(ms, false)).unwrap());
+        }
+        events.extend(seg.push_frame(&mk_opus_audio(ms)).unwrap());
+    }
+    events.extend(seg.push_frame(&mk_video(480, true)).unwrap());
+    events.extend(seg.push_frame(&mk_video(520, false)).unwrap());
+    events.extend(seg.finish().unwrap());
+
+    let segments: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            CmafEvent::Segment(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let last_seg = segments.last().expect("expected final resumed segment");
+    assert_eq!(last_seg.start_ns, 480_000_000);
+    assert_eq!(last_seg.duration_ns, 80_000_000);
+    let playlist_end_ns = last_seg.start_ns + last_seg.duration_ns;
+    assert_eq!(playlist_end_ns, 560_000_000);
+
+    let boxes = extract_top_level_boxes(&last_seg.bytes);
+    let mut video_tfdt_start: Option<u64> = None;
+    let mut video_trun_total: u64 = 0;
+    for (box_type, payload) in &boxes {
+        if *box_type == FourCC::MOOF {
+            let moof = MovieFragmentBox::decode_exact(payload.clone()).unwrap();
+            for traf in &moof.trafs {
+                if traf.tfhd.track_id == 1 {
+                    let tfdt = traf
+                        .tfdt
+                        .as_ref()
+                        .expect("tfdt present")
+                        .base_media_decode_time;
+                    video_tfdt_start.get_or_insert(tfdt);
+                    let default_dur = traf.tfhd.default_sample_duration.unwrap_or(0);
+                    let trun_sum: u64 = traf
+                        .truns
+                        .iter()
+                        .flat_map(|tr| tr.samples.iter())
+                        .map(|s| u64::from(s.duration.unwrap_or(default_dur)))
+                        .sum();
+                    video_trun_total += trun_sum;
+                }
+            }
+        }
+    }
+    let tfdt = video_tfdt_start.expect("expected video traf in final segment");
+    assert_eq!(tfdt, 43_200, "480ms at 90kHz must be 43200 ticks");
+    assert_eq!(
+        video_trun_total, 7_200,
+        "two resumed 25fps video frames (480ms, 520ms) must total 80ms (7200 ticks)"
+    );
+    let media_end_ns = ((tfdt + video_trun_total) * 1_000_000_000) / 90_000;
+    assert_eq!(
+        media_end_ns, playlist_end_ns,
+        "playlist end must match moof tfdt + sum(trun.duration) (560ms, not stale 880ms)"
+    );
+}
+
+#[test]
+fn mp4_and_fmp4_steady_1fps_video_preserves_last_frame_and_total_duration() {
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+
+    let mut frames = vec![vcfg];
+    for sec in 0..4u64 {
+        frames.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(sec * 1_000_000_000),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr.clone()],
+            },
+        });
+    }
+
+    // 1. Standard MP4: stts must be 4 * 90000 (4.000000s), not 3 * 90000 + 1 * 3000 (3.033333s).
+    let mut mp4_cursor = Cursor::new(Vec::new());
+    let mut mp4_muxer = Mp4Muxer::new(&mut mp4_cursor);
+    for frame in &frames {
+        mp4_muxer.write_frame(frame).unwrap();
+    }
+    let mp4_stats = mp4_muxer.finish().unwrap();
+    assert_eq!(mp4_stats.video_frames, 4);
+    let mp4_bytes = Bytes::from(mp4_cursor.into_inner());
+    let mp4_boxes = extract_top_level_boxes(&mp4_bytes);
+    let (_, moov_payload) = mp4_boxes
+        .iter()
+        .find(|(cc, _)| *cc == FourCC::MOOV)
+        .expect("moov present");
+    let moov = MovieBox::decode_exact(moov_payload.clone()).unwrap();
+    assert_eq!(moov.mvhd.duration, 4_000);
+    let trak = &moov.tracks[0];
+    assert_eq!(trak.mdia.mdhd.duration, 360_000);
+    assert_eq!(
+        trak.mdia.minf.stbl.stts.entries,
+        vec![SttsEntry {
+            sample_count: 4,
+            sample_delta: 90_000,
+        }]
+    );
+
+    // 2. Streaming fMP4 (`-g 1` splits every IDR into its own fragment):
+    // each of the 4 fragments must have duration 90000 ticks, totaling 360000 ticks (4.000000s).
+    let mut fmp4_vec = Vec::new();
+    let mut fmp4_muxer = Fmp4Muxer::new(&mut fmp4_vec, Fmp4MuxConfig::default());
+    for frame in &frames {
+        fmp4_muxer.write_frame(frame).unwrap();
+    }
+    let fmp4_stats = fmp4_muxer.finish().unwrap();
+    assert_eq!(fmp4_stats.video_frames, 4);
+    assert_eq!(fmp4_stats.fragments_written, 4);
+    let fmp4_bytes = Bytes::from(fmp4_vec);
+    let fmp4_boxes = extract_top_level_boxes(&fmp4_bytes);
+    let mut frag_durations = Vec::new();
+    for (cc, payload) in &fmp4_boxes {
+        if *cc == FourCC::MOOF {
+            let moof = MovieFragmentBox::decode_exact(payload.clone()).unwrap();
+            for traf in &moof.trafs {
+                for trun in &traf.truns {
+                    for s in &trun.samples {
+                        frag_durations.push(s.duration.expect("explicit sample duration"));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(frag_durations, vec![90_000, 90_000, 90_000, 90_000]);
+}
+
+#[test]
+fn cmaf_low_fps_660ms_vp8_never_exceeds_max_segment_duration_ceiling() {
+    use codec_common::video::{Vp8VideoConfig, reader::parse_nal_units_zero_copy};
+    use wire_codec::NaluPackaging;
+
+    let vcfg = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::Vp8(Vp8VideoConfig {
+            width: Some(320),
+            height: Some(180),
+            vpcc: Default::default(),
+        })),
+        layer_id: None,
+    };
+    // RFC 6386 §9.1: 3-byte frame tag (key=0, ver=0, show=1, part0_size=2 -> [0x50, 0x00, 0x00])
+    // + keyframe sync [0x9D, 0x01, 0x2A] + width=320 (0x40, 0x01) + height=180 (0xB4, 0x00) + 2-byte partition0
+    let vp8_kf = parse_nal_units_zero_copy(
+        Bytes::from_static(&[
+            0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00, 0x00, 0x00,
+        ]),
+        VideoCodecCommon::VP8,
+        NaluPackaging::LengthPrefixed { len_bytes: 4 },
+    )
+    .unwrap();
+    // RFC 6386 §9.1: interframe (key=1, ver=0, show=1, part0_size=2 -> [0x51, 0x00, 0x00]) + 2-byte partition0
+    let vp8_inter = parse_nal_units_zero_copy(
+        Bytes::from_static(&[0x51, 0x00, 0x00, 0x55, 0x66]),
+        VideoCodecCommon::VP8,
+        NaluPackaging::LengthPrefixed { len_bytes: 4 },
+    )
+    .unwrap();
+
+    let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: false,
+        max_segment_duration_ns: 10_000_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut events = Vec::new();
+    events.extend(seg.push_frame(&vcfg).unwrap());
+    for idx in 0..=17u64 {
+        let is_key = idx == 0 || idx == 16;
+        let frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if is_key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(idx * 660_000_000),
+            ),
+            payload: if is_key {
+                vp8_kf.clone()
+            } else {
+                vp8_inter.clone()
+            },
+        };
+        events.extend(seg.push_frame(&frame).unwrap());
+    }
+    events.extend(seg.finish().unwrap());
+
+    let segments: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            CmafEvent::Segment(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        segments.len(),
+        3,
+        "frames 0..14 (9.90s), frame 15 (0.66s forced), frames 16..17 (1.32s IDR)"
+    );
+    assert_eq!(segments[0].duration_ns, 9_900_000_000);
+    assert!(segments[0].independent);
+    assert_eq!(segments[1].duration_ns, 660_000_000);
+    assert!(!segments[1].independent);
+    assert_eq!(segments[2].duration_ns, 1_320_000_000);
+    assert!(segments[2].independent);
+    for s in &segments {
+        assert!(
+            s.duration_ns <= 10_000_000_000,
+            "segment {} duration {} exceeded 10s ceiling",
+            s.msn,
+            s.duration_ns
+        );
+        let rounded_secs = ((s.duration_ns as f64) / 1_000_000_000.0).round() as u64;
+        assert!(
+            rounded_secs <= 10,
+            "RFC 8216 rounded EXTINF {} exceeded TARGETDURATION 10",
+            rounded_secs
+        );
+    }
+}

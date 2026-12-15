@@ -52,17 +52,28 @@ pub struct MediaSourceHandle {
 }
 
 /// Two-phase publication decision delivered by [`run_fanout_pump`] to file sinks after upstream
-/// completion has been verified. File sinks default to aborting (deleting temporary files and
-/// preserving any pre-existing target file) unless [`Self::Publish`] is explicitly received.
+/// and all sibling sink outcomes have been verified. File sinks default to aborting (deleting
+/// temporary files and preserving any pre-existing target file) unless [`Self::Publish`] is
+/// explicitly received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkCommit {
     Publish,
     Abort,
 }
 
+/// Two-phase commit channels for transactional file sinks:
+/// 1. The sink finalizes and `sync_all`s its temporary `.yams-tmp-*` file and sends `true` on
+///    `prepared_tx` (or `false` / drops on error) without touching the destination path.
+/// 2. [`run_fanout_pump`] awaits `source`, all non-transactional sinks (e.g. HTTP/CMAF/RTMP push),
+///    and all `prepared_rx` votes before sending [`SinkCommit::Publish`] or [`SinkCommit::Abort`].
+pub struct SinkTwoPhase {
+    pub prepared_rx: oneshot::Receiver<bool>,
+    pub commit_tx: oneshot::Sender<SinkCommit>,
+}
+
 pub struct MediaSinkHandle {
     pub tx: mpsc::Sender<MediaFrame>,
-    pub commit_tx: Option<oneshot::Sender<SinkCommit>>,
+    pub two_phase: Option<SinkTwoPhase>,
     pub task: JoinHandle<ClientResult<SinkReport>>,
 }
 
@@ -151,50 +162,90 @@ pub async fn run_fanout_pump(
     // 1. Signal frame-stream EOF to all sinks and close source receiver so both sides finish
     //    draining in-flight media frames without blocking on channel backpressure.
     source.rx.close();
-    let mut pending_sinks = Vec::with_capacity(sinks.len());
-    for sink in sinks {
+    let total_sinks = sinks.len();
+    let mut non_tx_tasks = Vec::new();
+    let mut tx_sinks = Vec::new();
+    for (idx, sink) in sinks.into_iter().enumerate() {
         drop(sink.tx);
-        pending_sinks.push((sink.commit_tx, sink.task));
+        match sink.two_phase {
+            Some(tp) => tx_sinks.push((idx, tp, sink.task)),
+            None => non_tx_tasks.push((idx, sink.task)),
+        }
     }
 
-    // 2. Verify upstream source outcome FIRST before permitting any file sink to publish its
-    //    temporary output over the destination path.
+    // 2. Phase 1: await upstream source completion, all non-transactional sinks (e.g. CMAF/RTMP/WHIP
+    //    network uploads whose final status may fail after all frames were queued), and every
+    //    transactional file sink's temporary-file `prepare` vote BEFORE replacing any target file.
     let source_res = source
         .task
         .await
         .map_err(|e| crate::errors::ClientError::Encoder(format!("source task panicked: {e}")))?;
 
+    let mut ordered_results: Vec<Option<ClientResult<SinkReport>>> =
+        (0..total_sinks).map(|_| None).collect();
+    let mut any_sink_failed = false;
+
+    for (idx, task) in non_tx_tasks {
+        let res = match task.await {
+            Ok(inner) => inner,
+            Err(e) => Err(crate::errors::ClientError::Encoder(format!(
+                "sink task panicked: {e}"
+            ))),
+        };
+        if res.is_err() {
+            any_sink_failed = true;
+        }
+        ordered_results[idx] = Some(res);
+    }
+
+    let mut pending_commits = Vec::with_capacity(tx_sinks.len());
+    for (idx, tp, task) in tx_sinks {
+        let prepared_ok = matches!(tp.prepared_rx.await, Ok(true));
+        if !prepared_ok {
+            any_sink_failed = true;
+        }
+        pending_commits.push((idx, tp.commit_tx, task));
+    }
+
+    // 3. Phase 2: broadcast atomic Publish vs Abort decision to all prepared file sinks, then
+    //    await every file sink task so temporary files are guaranteed renamed or removed.
     let allow_publish = source_res.is_ok()
         && !aborted_by_sink_error
+        && !any_sink_failed
         && (!interrupted_by_external_cancel || reached_stop_point);
     let decision = if allow_publish {
         SinkCommit::Publish
     } else {
         SinkCommit::Abort
     };
-    for (commit_tx, _) in &mut pending_sinks {
-        if let Some(tx) = commit_tx.take() {
-            let _ = tx.send(decision);
-        }
+    for (_, commit_tx, _) in &mut pending_commits {
+        // Move out via Option isn't needed if we consume pending_commits in two passes or split vecs
+        let _ = commit_tx;
+    }
+    let mut file_tasks = Vec::with_capacity(pending_commits.len());
+    for (idx, commit_tx, task) in pending_commits {
+        let _ = commit_tx.send(decision);
+        file_tasks.push((idx, task));
     }
 
-    // 3. Always await every sink task so temporary files are guaranteed to be cleaned up (on abort)
-    //    or synced & renamed (on publish) before returning.
-    let mut sink_reports = Vec::with_capacity(pending_sinks.len());
+    for (idx, task) in file_tasks {
+        let res = match task.await {
+            Ok(inner) => inner,
+            Err(e) => Err(crate::errors::ClientError::Encoder(format!(
+                "sink task panicked: {e}"
+            ))),
+        };
+        ordered_results[idx] = Some(res);
+    }
+
+    let mut sink_reports = Vec::with_capacity(total_sinks);
     let mut first_sink_err = None;
-    for (_, task) in pending_sinks {
-        match task.await {
-            Ok(Ok(rep)) => sink_reports.push(rep),
-            Ok(Err(err)) => {
+    for slot in ordered_results {
+        match slot.expect("every sink slot populated") {
+            Ok(rep) => sink_reports.push(rep),
+            Err(err) => {
                 if first_sink_err.is_none() {
                     first_sink_err = Some(err);
-                }
-            }
-            Err(e) => {
-                if first_sink_err.is_none() {
-                    first_sink_err = Some(crate::errors::ClientError::Encoder(format!(
-                        "sink task panicked: {e}"
-                    )));
                 }
             }
         }

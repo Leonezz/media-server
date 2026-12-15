@@ -383,7 +383,7 @@ impl Fmp4StreamMuxEngine {
         if let Some(track_id) = self.video_track_id
             && !self.video_buf.samples.is_empty()
         {
-            let (traf, payload_len) = prepare_track_fragment(
+            let (traf, payload_len, _) = prepare_track_fragment(
                 track_id,
                 VIDEO_TIMESCALE,
                 DEFAULT_VIDEO_STEP_TICKS,
@@ -405,7 +405,7 @@ impl Fmp4StreamMuxEngine {
             let (timescale, default_step) = self.audio_cfg.as_ref().map_or((48_000, 960), |c| {
                 (c.timescale, c.default_sample_ticks.max(1))
             });
-            let (traf, payload_len) = prepare_track_fragment(
+            let (traf, payload_len, _) = prepare_track_fragment(
                 track_id,
                 timescale,
                 default_step,

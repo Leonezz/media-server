@@ -113,6 +113,13 @@ impl DashTrackState {
         let next = number.saturating_add(1);
         self.next_expected_number = Some(self.next_expected_number.map_or(next, |p| p.max(next)));
     }
+
+    fn advance_consumed_watermark_to(&mut self, number: u64) {
+        self.last_consumed_number =
+            Some(self.last_consumed_number.map_or(number, |p| p.max(number)));
+        let next = number.saturating_add(1);
+        self.next_expected_number = Some(self.next_expected_number.map_or(next, |p| p.max(next)));
+    }
 }
 
 pub struct DashPullEngine {
@@ -181,6 +188,19 @@ impl DashPullEngine {
     #[inline]
     pub fn layer_generation(&self) -> u64 {
         self.layer_generation
+    }
+
+    /// Push a driver-resumed reload or retry action to the front of the engine queue.
+    pub fn enqueue_front(&mut self, action: DashAction) {
+        self.queue.push_front(action);
+    }
+
+    fn has_pending_retry(&self) -> bool {
+        !self.primary.missing_attempts.is_empty()
+            || self
+                .audio
+                .as_ref()
+                .is_some_and(|a| !a.missing_attempts.is_empty())
     }
 
     #[inline]
@@ -377,12 +397,12 @@ impl DashPullEngine {
         now_unix_ms: i64,
     ) -> DashClientResult<DashAction> {
         self.schedule_manifest_at(fetched_url, body, now_unix_ms)?;
-        self.try_next_action()
+        self.next_action()
     }
 
     /// Pop the next scheduled [`DashAction`], advancing across multi-Period MPDs using the shared
-    /// whole-manifest cumulative segment budget without swallowing scheduling errors.
-    pub fn try_next_action(&mut self) -> DashClientResult<DashAction> {
+    /// whole-manifest cumulative segment budget and propagating any scheduling errors to callers.
+    pub fn next_action(&mut self) -> DashClientResult<DashAction> {
         if let Some(next) = self.queue.pop_front() {
             return Ok(next);
         }
@@ -398,6 +418,14 @@ impl DashPullEngine {
                 }
             }
         }
+        if self.has_pending_retry()
+            && let Some(url) = &self.manifest_url
+        {
+            return Ok(DashAction::WaitThenReload {
+                delay: MISSING_RETRY_DELAY,
+                url: url.clone(),
+            });
+        }
         if self.static_seen {
             return Ok(DashAction::Finished);
         }
@@ -408,10 +436,6 @@ impl DashPullEngine {
             },
             None => DashAction::Finished,
         })
-    }
-
-    pub fn next_action(&mut self) -> DashAction {
-        self.try_next_action().unwrap_or(DashAction::Finished)
     }
 
     pub fn note_init_fetched(&mut self, role: DashTrackRole, url: &Url, bytes_len: usize) {
@@ -433,13 +457,12 @@ impl DashPullEngine {
         self.chunks_received += 1;
     }
 
-    /// Recover gracefully when a segment returns HTTP `404` (or return
-    /// [`DashClientError::MissingSegment`] when complete ordered delivery is required).
-    pub fn handle_missing_segment(
+    /// Record a missing segment (`404` or empty body) and enqueue retry/recovery inside [`DashPullEngine`].
+    pub fn schedule_missing_segment(
         &mut self,
         role: DashTrackRole,
         number: u64,
-    ) -> DashClientResult<DashAction> {
+    ) -> DashClientResult<()> {
         let require_complete = self.require_complete;
         let attempts = if let Some(track) = self.track_mut(role) {
             let count = track.missing_attempts.entry(number).or_insert(0);
@@ -460,13 +483,13 @@ impl DashPullEngine {
 
         if attempts < 2 {
             self.queue.clear();
-            return Ok(match &self.manifest_url {
-                Some(url) => DashAction::WaitThenReload {
+            if let Some(url) = self.manifest_url.clone() {
+                self.queue.push_front(DashAction::WaitThenReload {
                     delay: MISSING_RETRY_DELAY,
-                    url: url.clone(),
-                },
-                None => DashAction::Finished,
-            });
+                    url,
+                });
+            }
+            return Ok(());
         }
 
         if require_complete {
@@ -478,21 +501,30 @@ impl DashPullEngine {
         if self.static_seen {
             if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
                 self.schedule_mpd(&url, &mpd, now_ms)?;
-                return self.try_next_action();
+                return Ok(());
             }
             self.queue.clear();
-            return Ok(DashAction::Finished);
+            return Ok(());
         }
 
         self.queue.clear();
         let delay = self.reload_delay.max(MISSING_RETRY_DELAY);
-        Ok(match &self.manifest_url {
-            Some(url) => DashAction::WaitThenReload {
-                delay,
-                url: url.clone(),
-            },
-            None => DashAction::Finished,
-        })
+        if let Some(url) = self.manifest_url.clone() {
+            self.queue
+                .push_front(DashAction::WaitThenReload { delay, url });
+        }
+        Ok(())
+    }
+
+    /// Recover gracefully when a segment returns HTTP `404` (or return
+    /// [`DashClientError::MissingSegment`] when complete ordered delivery is required).
+    pub fn handle_missing_segment(
+        &mut self,
+        role: DashTrackRole,
+        number: u64,
+    ) -> DashClientResult<DashAction> {
+        self.schedule_missing_segment(role, number)?;
+        self.next_action()
     }
 
     pub fn push_media_bytes<T: WireTap>(
@@ -561,6 +593,16 @@ impl DashPullEngine {
     }
 
     pub fn finish_eof(&self) -> DashClientResult<()> {
+        if self.require_complete {
+            for track in [Some(&self.primary), self.audio.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(&number) = track.missing_attempts.keys().min() {
+                    return Err(DashClientError::MissingSegment { number });
+                }
+            }
+        }
         self.primary.demux.finish_eof().map_err(map_httpfmp4_err)?;
         if let Some(ref audio) = self.audio {
             audio.demux.finish_eof().map_err(map_httpfmp4_err)?;
@@ -971,31 +1013,67 @@ fn plan_track_actions(
             .filter(|&num| !available.iter().any(|&(n, _)| n == num))
             .collect();
         evicted_failed.sort_unstable();
-        for num in evicted_failed {
-            if require_complete {
-                return Err(DashClientError::MissingSegment { number: num });
-            }
-            track.missing_attempts.remove(&num);
-            track.mark_segment_consumed(num);
-            *newly_skipped += 1;
-            track.awaiting_video_keyframe = has_video;
-        }
 
-        if let Some(&(min_msn, _)) = available.first()
-            && let Some(exp) = track.next_expected_number
-            && exp < min_msn
-        {
-            for m in exp..min_msn {
-                if !track.consumed_segments.contains(&m)
-                    && track.last_consumed_number.is_none_or(|last| m > last)
-                {
-                    if require_complete {
-                        return Err(DashClientError::MissingSegment { number: m });
+        let gap_start = available.first().and_then(|&(min_msn, _)| {
+            track.next_expected_number.map(|exp| {
+                (
+                    track
+                        .last_consumed_number
+                        .map_or(exp, |last| exp.max(last.saturating_add(1))),
+                    min_msn,
+                )
+            })
+        });
+
+        if require_complete {
+            let mut earliest_missing = evicted_failed.first().copied();
+            if let Some((start, min_msn)) = gap_start
+                && start < min_msn
+            {
+                let mut accounted_above: Vec<u64> = track
+                    .consumed_segments
+                    .iter()
+                    .copied()
+                    .filter(|&m| m >= start && m < min_msn)
+                    .collect();
+                accounted_above.sort_unstable();
+                if (accounted_above.len() as u64) < (min_msn - start) {
+                    let mut candidate = start;
+                    for &acc in &accounted_above {
+                        if acc == candidate {
+                            candidate += 1;
+                        } else if acc > candidate {
+                            break;
+                        }
                     }
-                    track.mark_segment_consumed(m);
-                    *newly_skipped += 1;
+                    earliest_missing =
+                        Some(earliest_missing.map_or(candidate, |e| e.min(candidate)));
+                }
+            }
+            if let Some(number) = earliest_missing {
+                return Err(DashClientError::MissingSegment { number });
+            }
+        } else {
+            for num in evicted_failed {
+                track.missing_attempts.remove(&num);
+                track.consumed_segments.insert(num);
+                *newly_skipped += 1;
+                track.awaiting_video_keyframe = has_video;
+            }
+            if let Some((start, min_msn)) = gap_start
+                && start < min_msn
+            {
+                let accounted_in_gap = track
+                    .consumed_segments
+                    .iter()
+                    .filter(|&&m| m >= start && m < min_msn)
+                    .count() as u64;
+                let skipped_in_gap = (min_msn - start).saturating_sub(accounted_in_gap);
+                if skipped_in_gap > 0 {
+                    *newly_skipped += skipped_in_gap;
                     track.awaiting_video_keyframe = has_video;
                 }
+                track.advance_consumed_watermark_to(min_msn - 1);
             }
         }
     }
@@ -1728,7 +1806,7 @@ mod tests {
         );
         engine.note_init_fetched(DashTrackRole::Primary, &init_url, 100);
 
-        let s2 = engine.next_action();
+        let s2 = engine.next_action().unwrap();
         assert_eq!(
             s2,
             DashAction::FetchSegment {
@@ -1740,7 +1818,7 @@ mod tests {
         );
         engine.note_segment_fetched(DashTrackRole::Primary, 2);
 
-        let s3 = engine.next_action();
+        let s3 = engine.next_action().unwrap();
         assert_eq!(
             s3,
             DashAction::FetchSegment {
@@ -1752,7 +1830,7 @@ mod tests {
         );
         engine.note_segment_fetched(DashTrackRole::Primary, 3);
         assert!(matches!(
-            engine.next_action(),
+            engine.next_action().unwrap(),
             DashAction::WaitThenReload { .. }
         ));
 
@@ -1770,7 +1848,7 @@ mod tests {
             }
         );
         engine.note_segment_fetched(DashTrackRole::Primary, 4);
-        let s5 = engine.next_action();
+        let s5 = engine.next_action().unwrap();
         assert_eq!(
             s5,
             DashAction::FetchSegment {
@@ -1837,7 +1915,7 @@ mod tests {
                 }
                 other => panic!("unexpected action in static multi-period MPD: {other:?}"),
             }
-            action = engine.next_action();
+            action = engine.next_action().unwrap();
         }
 
         assert_eq!(
@@ -1996,7 +2074,7 @@ mod tests {
                 }
                 other => panic!("unexpected action: {other:?}"),
             }
-            action = engine.next_action();
+            action = engine.next_action().unwrap();
         }
         engine.finish_eof().unwrap();
 
@@ -2069,7 +2147,7 @@ mod tests {
         };
         engine.note_init_fetched(role, &init_u, 64);
 
-        let DashAction::FetchSegment { number, .. } = engine.next_action() else {
+        let DashAction::FetchSegment { number, .. } = engine.next_action().unwrap() else {
             panic!("expected FetchSegment 10");
         };
         assert_eq!(number, 10);
@@ -2228,11 +2306,11 @@ mod tests {
         );
         // 10 hours / 2s = 18,000 segments; initial live sync picks last 2 (#17999, #18000)!
         assert!(matches!(
-            eng_dyn_neg.next_action(),
+            eng_dyn_neg.next_action().unwrap(),
             DashAction::FetchSegment { number: 17_999, .. }
         ));
         assert!(matches!(
-            eng_dyn_neg.next_action(),
+            eng_dyn_neg.next_action().unwrap(),
             DashAction::FetchSegment { number: 18_000, .. }
         ));
 
@@ -2297,7 +2375,7 @@ mod tests {
         // Out of 500,001 total segments (1..=500,001), only the 5 segments in PT10S were expanded,
         // and live join selects the last 2 (#500,000 and #500,001)!
         assert_eq!(
-            eng_uptime.next_action(),
+            eng_uptime.next_action().unwrap(),
             DashAction::FetchSegment {
                 role: DashTrackRole::Primary,
                 url: Url::parse("http://127.0.0.1:8000/dash/seg_500000_999998000.m4s").unwrap(),
@@ -2306,7 +2384,7 @@ mod tests {
             }
         );
         assert_eq!(
-            eng_uptime.next_action(),
+            eng_uptime.next_action().unwrap(),
             DashAction::FetchSegment {
                 role: DashTrackRole::Primary,
                 url: Url::parse("http://127.0.0.1:8000/dash/seg_500001_1000000000.m4s").unwrap(),
@@ -2315,7 +2393,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            eng_uptime.next_action(),
+            eng_uptime.next_action().unwrap(),
             DashAction::WaitThenReload { .. }
         ));
     }
@@ -2401,12 +2479,142 @@ mod tests {
         // Active layer and queued `low` actions remain intact after rejected candidate plan.
         assert_eq!(switch_eng.preferred_layer.as_deref(), Some("low"));
         assert!(matches!(
-            switch_eng.next_action(),
+            switch_eng.next_action().unwrap(),
             DashAction::FetchSegment {
                 number: 1,
                 ref url,
                 ..
             } if url.as_str().ends_with("p0_low_1.m4s")
         ));
+    }
+
+    #[test]
+    fn multi_period_second_period_invalid_media_url_propagates_error_from_next_action() {
+        let url = Url::parse("http://127.0.0.1:8000/dash/two_periods.mpd").unwrap();
+        // Period 0 has valid URLs; Period 1 has an unparseable IPv6 host in `<BaseURL>`.
+        let mpd_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S">
+  <Period id="p0" duration="PT2S">
+    <BaseURL>p0/</BaseURL>
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+  <Period id="p1" duration="PT2S">
+    <BaseURL>http://[::invalid_ipv6]/p1/</BaseURL>
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s"/>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+        let mut engine = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        let first = engine.ingest_manifest_at(&url, mpd_xml, 0).unwrap();
+        let DashAction::FetchInit { role, url: init_u } = first else {
+            panic!("expected Period 0 FetchInit, got {first:?}");
+        };
+        engine.note_init_fetched(role, &init_u, 64);
+
+        let seg1 = engine.next_action().unwrap();
+        let DashAction::FetchSegment { role, number, .. } = seg1 else {
+            panic!("expected Period 0 FetchSegment, got {seg1:?}");
+        };
+        assert_eq!(number, 1);
+        engine.note_segment_fetched(role, 1);
+
+        // Advancing from Period 0 into Period 1 MUST return Err(DashClientError::Url(_)), NOT Finished!
+        let err = engine
+            .next_action()
+            .expect_err("Period 1 URL parse failure must propagate from next_action()");
+        assert!(
+            matches!(err, DashClientError::Url(_)),
+            "expected DashClientError::Url, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn dash_live_sliding_window_large_sequence_jump_advances_watermark_in_o_window() {
+        let url = Url::parse("http://127.0.0.1:8000/dash/live.mpd").unwrap();
+        let init_url = Url::parse("http://127.0.0.1:8000/dash/init.mp4").unwrap();
+        let make_window = |start_num: u64| -> String {
+            let t0 = (start_num - 1) * 1_000;
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" availabilityStartTime="2026-01-01T00:00:00Z" minimumUpdatePeriod="PT1S">
+  <Period id="0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" startNumber="{start_num}" initialization="init.mp4" media="seg_$Number$.m4s">
+        <SegmentTimeline>
+          <S t="{t0}" d="1000" r="2"/>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="v0" bandwidth="1000000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#
+            )
+        };
+
+        for gap in [10u64, 10_000_000u64] {
+            // 1. Live mode: fixed 3-segment window jumps across `gap` missing segment numbers in O(window).
+            let mut live = DashPullEngine::new(
+                DashPullMode::StandardSegments,
+                None,
+                Fmp4StreamDemuxConfig::default(),
+            );
+            let w0 = make_window(1);
+            assert!(matches!(
+                live.ingest_manifest_at(&url, &w0, 100_000).unwrap(),
+                DashAction::FetchInit { .. }
+            ));
+            live.note_init_fetched(DashTrackRole::Primary, &init_url, 64);
+            while let DashAction::FetchSegment { number, .. } = live.next_action().unwrap() {
+                live.note_segment_fetched(DashTrackRole::Primary, number);
+            }
+            assert!(live.primary.consumed_segments.len() <= 3);
+
+            // Initial live sync picked segments 2 and 3 -> next_expected_number is 4; jump to `4 + gap`.
+            let jumped_start = 4 + gap;
+            let w1 = make_window(jumped_start);
+            let next = live
+                .ingest_manifest_at(&url, &w1, (jumped_start + 10) as i64 * 1_000)
+                .unwrap();
+            assert!(matches!(
+                next,
+                DashAction::FetchSegment { number, .. } if number == jumped_start
+            ));
+            assert_eq!(live.segments_skipped(), gap);
+            assert!(
+                live.primary.consumed_segments.len() <= 3,
+                "consumed_segments size ({}) must remain bounded by window size",
+                live.primary.consumed_segments.len()
+            );
+
+            // 2. Ordered mode: reports the exact earliest missing segment (`4`) in O(window).
+            let mut ordered = DashPullEngine::new(
+                DashPullMode::StandardSegments,
+                None,
+                Fmp4StreamDemuxConfig::default(),
+            )
+            .with_require_complete(true);
+            let _ = ordered.ingest_manifest_at(&url, &w0, 100_000).unwrap();
+            ordered.note_init_fetched(DashTrackRole::Primary, &init_url, 64);
+            while let DashAction::FetchSegment { number, .. } = ordered.next_action().unwrap() {
+                ordered.note_segment_fetched(DashTrackRole::Primary, number);
+            }
+            let err = ordered
+                .ingest_manifest_at(&url, &w1, (jumped_start + 10) as i64 * 1_000)
+                .unwrap_err();
+            assert!(
+                matches!(err, DashClientError::MissingSegment { number: 4 }),
+                "expected MissingSegment {{ number: 4 }}, got {err:?}"
+            );
+        }
     }
 }

@@ -10,11 +10,12 @@ use wire_codec::WireEncode;
 use crate::{
     cli::FlvOutputMode,
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSinkHandle, SinkCommit, SinkReport, sinks::mp4::TempOutputFile},
+    pipeline::{MediaSinkHandle, SinkCommit, SinkReport, SinkTwoPhase, sinks::mp4::TempOutputFile},
 };
 
 pub fn spawn_flv_file_sink(path: PathBuf, mode: FlvOutputMode) -> MediaSinkHandle {
     let (tx, mut rx) = mpsc::channel::<MediaFrame>(128);
+    let (prepared_tx, prepared_rx) = oneshot::channel::<bool>();
     let (commit_tx, commit_rx) = oneshot::channel::<SinkCommit>();
     let task = tokio::spawn(async move {
         let join = tokio::task::spawn_blocking(move || -> ClientResult<SinkReport> {
@@ -56,7 +57,9 @@ pub fn spawn_flv_file_sink(path: PathBuf, mode: FlvOutputMode) -> MediaSinkHandl
                 }
             }
 
-            if !header_written || !matches!(commit_rx.blocking_recv(), Ok(SinkCommit::Publish)) {
+            if !header_written {
+                let _ = prepared_tx.send(true);
+                let _ = commit_rx.blocking_recv();
                 drop(temp_output);
                 return Ok(SinkReport {
                     kind: "flv-file".into(),
@@ -69,7 +72,22 @@ pub fn spawn_flv_file_sink(path: PathBuf, mode: FlvOutputMode) -> MediaSinkHandl
                 });
             }
 
-            temp_output.commit()?;
+            temp_output.prepare()?;
+            let _ = prepared_tx.send(true);
+            if !matches!(commit_rx.blocking_recv(), Ok(SinkCommit::Publish)) {
+                drop(temp_output);
+                return Ok(SinkReport {
+                    kind: "flv-file".into(),
+                    target: Some(path.display().to_string()),
+                    frames_consumed,
+                    bytes_sent: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    stats: None,
+                    detail: None,
+                });
+            }
+
+            temp_output.publish()?;
             Ok(SinkReport {
                 kind: "flv-file".into(),
                 target: Some(path.display().to_string()),
@@ -91,7 +109,10 @@ pub fn spawn_flv_file_sink(path: PathBuf, mode: FlvOutputMode) -> MediaSinkHandl
 
     MediaSinkHandle {
         tx,
-        commit_tx: Some(commit_tx),
+        two_phase: Some(SinkTwoPhase {
+            prepared_rx,
+            commit_tx,
+        }),
         task,
     }
 }

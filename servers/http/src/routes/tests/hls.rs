@@ -3149,3 +3149,396 @@ async fn hls_single_master_read_and_constant_target_duration_across_forced_cut_a
     packager.shutdown_and_wait().await;
     center_task.abort();
 }
+
+#[tokio::test]
+async fn low_fps_660ms_vp8_media_playlist_and_mpd_never_exceed_constant_target_duration() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .segmenter(CmafSegmenterConfig {
+                min_segment_duration_ns: 500_000_000,
+                target_segment_duration_ns: 2_000_000_000,
+                part_target_duration_ns: 250_000_000,
+                max_segment_duration_ns: 10_000_000_000,
+                ..Default::default()
+            })
+            .eos_grace(Duration::from_secs(10))
+            .build()
+            .unwrap(),
+    );
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
+    });
+
+    let sid = StreamIdentifier::new("live".into(), "low_fps_660ms".into()).unwrap();
+    let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid);
+    req.track_ids = StreamTrackIds {
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        announced_audio_codec: None,
+        complete: true,
+        ..Default::default()
+    };
+    let mut pub_handle = handle.publish(req).await.unwrap();
+    pub_handle.ignore_control();
+
+    pub_handle
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                width: Some(640),
+                height: Some(360),
+                ..Default::default()
+            })),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+
+    let mk_vp8_frame = |idx: u64, is_key: bool| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::VP8,
+            if is_key {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            },
+            MediaFrameTimestamp::with_timestamp_nano(idx * 660_000_000),
+        ),
+        payload: VideoFrameUnit::Vp8 {
+            frame: if is_key {
+                Bytes::from_static(&[
+                    0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01, 0x00, 0x00,
+                ])
+            } else {
+                Bytes::from_static(&[0x51, 0x00, 0x00, 0x55, 0x66])
+            },
+        },
+    };
+
+    // Frames 0..=3 (0ms, 660ms, 1320ms, 1980ms; frame 0 is keyframe).
+    for idx in 0..=3u64 {
+        pub_handle.send(mk_vp8_frame(idx, idx == 0)).await.unwrap();
+    }
+
+    // First read of media playlist after frame 3.
+    let resp1 = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/low_fps_660ms/index.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let raw1 = String::from_utf8(
+        to_bytes(resp1.into_body(), 32 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let hls_formats::playlist::HlsPlaylist::Media(media1) =
+        hls_formats::parser::parse_playlist(&raw1).unwrap()
+    else {
+        panic!("expected media playlist:\n{raw1}");
+    };
+    assert_eq!(media1.target_duration, 10);
+
+    // Push remaining frames 4..=17 (frame 16 is keyframe) and close publisher (EOS).
+    for idx in 4..=17u64 {
+        pub_handle.send(mk_vp8_frame(idx, idx == 16)).await.unwrap();
+    }
+    pub_handle.close().await.unwrap();
+
+    // Poll same URL until `#EXT-X-ENDLIST` appears.
+    let mut final_media = None;
+    for _ in 0..40 {
+        let resp = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/hls/v1/live/low_fps_660ms/index.m3u8",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = String::from_utf8(
+            to_bytes(resp.into_body(), 32 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let hls_formats::playlist::HlsPlaylist::Media(media) =
+            hls_formats::parser::parse_playlist(&raw).unwrap()
+        else {
+            panic!("expected media playlist:\n{raw}");
+        };
+        if media.end_list {
+            final_media = Some((raw, media));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let (raw_eos, media_eos) = final_media.expect("expected ENDLIST after publisher close");
+    assert_eq!(
+        media_eos.target_duration, 10,
+        "TARGETDURATION must stay constant at 10:\n{raw_eos}"
+    );
+    assert!(
+        !media_eos.segments.is_empty(),
+        "expected finalized segments:\n{raw_eos}"
+    );
+    for seg in &media_eos.segments {
+        assert!(
+            (seg.duration.round() as u64) <= media_eos.target_duration,
+            "RFC 8216 §4.3.3.1 violation: rounded EXTINF {} > TARGETDURATION {} in:\n{raw_eos}",
+            seg.duration,
+            media_eos.target_duration
+        );
+    }
+
+    // Also verify DASH MPD SegmentTimeline entries never exceed 10000 ms!
+    let mpd_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/low_fps_660ms/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(mpd_resp.status(), StatusCode::OK);
+    let mpd_raw = String::from_utf8(
+        to_bytes(mpd_resp.into_body(), 32 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let parsed_mpd = dash_formats::parser::parse_mpd(&mpd_raw).unwrap();
+    let tpl = parsed_mpd.periods[0].adaptation_sets[0]
+        .segment_template
+        .as_ref()
+        .or_else(|| {
+            parsed_mpd.periods[0].adaptation_sets[0].representations[0]
+                .segment_template
+                .as_ref()
+        })
+        .expect("segment template present");
+    assert!(
+        !tpl.timeline.is_empty(),
+        "expected non-empty SegmentTimeline in:\n{mpd_raw}"
+    );
+    for entry in &tpl.timeline {
+        assert!(
+            entry.d <= 10_000,
+            "MPD segment duration {} ms exceeded 10000 ms ceiling in:\n{mpd_raw}",
+            entry.d
+        );
+    }
+
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn simulcast_retained_manifests_keep_fixed_layers_after_unlayered_auto_playlist_request() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let packager = CmafPackagerManager::new(
+        CmafPackagerConfig::builder()
+            .eos_grace(Duration::from_secs(10))
+            .build()
+            .unwrap(),
+    );
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: ObservabilityHub::noop(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: packager.clone(),
+        httpfmp4_config: Default::default(),
+    });
+
+    let sid = StreamIdentifier::new("live".into(), "sim_auto_and_fixed".into()).unwrap();
+    let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid);
+    req.track_ids = StreamTrackIds {
+        simulcast_rids: vec!["h".to_owned(), "m".to_owned()],
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        announced_audio_codec: None,
+        complete: true,
+        ..Default::default()
+    };
+    let mut pub_handle = handle.publish(req).await.unwrap();
+    pub_handle.ignore_control();
+
+    for (rid, w, h) in [("h", 1280u32, 720u32), ("m", 640u32, 360u32)] {
+        pub_handle
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                    width: Some(w),
+                    height: Some(h),
+                    ..Default::default()
+                })),
+                layer_id: Some(rid.to_owned()),
+            })
+            .await
+            .unwrap();
+        for (ts_ms, is_key) in [(0u64, true), (300u64, false)] {
+            let mut vinfo = VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                if is_key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::with_timestamp_nano(ts_ms * 1_000_000),
+            );
+            vinfo.layer_id = Some(rid.to_owned());
+            pub_handle
+                .send(MediaFrame::Video {
+                    frame_info: vinfo,
+                    payload: VideoFrameUnit::Vp8 {
+                        frame: if is_key {
+                            Bytes::from_static(&[
+                                0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01, 0x00,
+                                0x00,
+                            ])
+                        } else {
+                            Bytes::from_static(&[0x51, 0x00, 0x00, 0x55, 0x66])
+                        },
+                    },
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    // 1. While live, request HLS master and DASH MPD -> caches fixed layers `Some("h")` and `Some("m")`.
+    let live_master = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/sim_auto_and_fixed/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(live_master.status(), StatusCode::OK);
+    let live_master_str = String::from_utf8(
+        to_bytes(live_master.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(live_master_str.contains("layers/h/instances/"));
+    assert!(live_master_str.contains("layers/m/instances/"));
+
+    let live_mpd = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/sim_auto_and_fixed/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(live_mpd.status(), StatusCode::OK);
+    let live_mpd_str = String::from_utf8(
+        to_bytes(live_mpd.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(live_mpd_str.contains("id=\"h\""));
+    assert!(live_mpd_str.contains("id=\"m\""));
+
+    // 2. Another client requests the un-layered `/index.m3u8` -> also caches `None` under the same PublicationKey!
+    let auto_index = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/sim_auto_and_fixed/index.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(auto_index.status(), StatusCode::OK);
+
+    // 3. Stop publisher and re-read HLS master & DASH MPD during `eos_grace` retention:
+    //    both `h` and `m` fixed layers MUST still be listed instead of collapsing to `main`!
+    pub_handle.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let ret_master = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/hls/v1/live/sim_auto_and_fixed/master.m3u8",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ret_master.status(), StatusCode::OK);
+    let ret_master_str = String::from_utf8(
+        to_bytes(ret_master.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        ret_master_str.contains("layers/h/instances/")
+            && ret_master_str.contains("layers/m/instances/"),
+        "retained HLS master must preserve fixed layers h and m after unlayered index.m3u8 request:\n{ret_master_str}"
+    );
+
+    let ret_mpd = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/dash/v1/live/sim_auto_and_fixed/manifest.mpd",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ret_mpd.status(), StatusCode::OK);
+    let ret_mpd_str = String::from_utf8(
+        to_bytes(ret_mpd.into_body(), 16 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        ret_mpd_str.contains("id=\"h\"") && ret_mpd_str.contains("id=\"m\""),
+        "retained DASH MPD must preserve fixed Representations h and m after unlayered index.m3u8 request:\n{ret_mpd_str}"
+    );
+    assert!(
+        !ret_mpd_str.contains("id=\"main\""),
+        "retained DASH MPD must not collapse to auto-layer id=\"main\":\n{ret_mpd_str}"
+    );
+
+    packager.shutdown_and_wait().await;
+    center_task.abort();
+}

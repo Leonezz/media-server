@@ -239,7 +239,7 @@ pub fn spawn_stats_sink(kind: &'static str) -> MediaSinkHandle {
 
     MediaSinkHandle {
         tx,
-        commit_tx: None,
+        two_phase: None,
         task,
     }
 }

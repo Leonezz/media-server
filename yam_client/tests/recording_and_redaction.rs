@@ -22,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 use wire_codec::WireDecode;
 use yam_client::{
     cli::{
-        FlvOutputMode, GlobalOpts, IcePolicyChoice, MoqUnderlayChoice, PaceMode, PullArgs,
-        PullAssertions, RtspTransportMode, WhepModeChoice,
+        FlvOutputMode, GlobalOpts, IcePolicyChoice, MoqPublishModeChoice, MoqUnderlayChoice,
+        PaceMode, PipeArgs, PullArgs, PullAssertions, RtspTransportMode, SyntheticArgs,
+        WhepModeChoice,
     },
     commands,
     errors::ClientError,
@@ -466,4 +467,280 @@ async fn cli_json_pull_report_redacts_initial_and_redirected_signed_urls_for_hls
         dash_rep.source.detail.as_ref().unwrap()["final_url"].as_str(),
         Some(format!("http://{addr}/real/manifest.mpd?[REDACTED]").as_str())
     );
+}
+
+fn default_pipe_args(input: String, outputs: Vec<String>) -> PipeArgs {
+    PipeArgs {
+        input,
+        outputs,
+        in_format: None,
+        out_format: None,
+        in_protocol: None,
+        out_protocol: None,
+        loop_input: false,
+        pace: PaceMode::Asap,
+        video_track: None,
+        audio_track: None,
+        flv_mode: FlvOutputMode::Enhanced,
+        duration: None,
+        max_frames: None,
+        synthetic: SyntheticArgs::default(),
+        rtsp_transport: RtspTransportMode::Tcp,
+        whep_mode: WhepModeChoice::ClientOffer,
+        ice_policy: IcePolicyChoice::UdpAndTcp,
+        ice_servers: Vec::new(),
+        moq_underlay: MoqUnderlayChoice::Auto,
+        moq_publish_mode: MoqPublishModeChoice::Publish,
+    }
+}
+
+#[tokio::test]
+async fn pipe_multi_output_cmaf_upload_delayed_500_vs_200_preserves_or_replaces_existing_file_atomically()
+ {
+    use mp4_adapter::mux::Mp4Muxer;
+    use std::{
+        io::Cursor,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU16, Ordering},
+        },
+        time::Duration,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let in_mp4 = dir.path().join("in.mp4");
+    {
+        let sps = NalUnit::decode_exact(Bytes::from_static(SPS_NALU)).unwrap();
+        let pps = NalUnit::decode_exact(Bytes::from_static(PPS_NALU)).unwrap();
+        let avcc = AvcDecoderConfigurationRecord::try_from((
+            &Sps::try_from(&sps).unwrap(),
+            &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+        ))
+        .unwrap();
+        let idr = NalUnit::decode_exact(Bytes::from_static(IDR_NALU)).unwrap();
+        let pframe = NalUnit::decode_exact(Bytes::from_static(NON_IDR_NALU)).unwrap();
+
+        let mut cursor = Cursor::new(Vec::new());
+        let mut muxer = Mp4Muxer::new(&mut cursor);
+        muxer
+            .write_frame(&MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(avcc)),
+                layer_id: None,
+            })
+            .unwrap();
+        for idx in 0..30u64 {
+            let is_key = idx == 0;
+            muxer
+                .write_frame(&MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        if is_key {
+                            FrameType::KeyFrame
+                        } else {
+                            FrameType::CodedFrames
+                        },
+                        MediaFrameTimestamp::with_timestamp_nano(idx * 40_000_000),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![if is_key { idr.clone() } else { pframe.clone() }],
+                    },
+                })
+                .unwrap();
+        }
+        muxer.finish().unwrap();
+        fs::write(&in_mp4, cursor.into_inner()).unwrap();
+    }
+
+    let out_mp4 = dir.path().join("out.mp4");
+    let sentinel = b"SENTINEL_PRE_EXISTING_MP4_BEFORE_UPLOAD";
+    fs::write(&out_mp4, sentinel).unwrap();
+
+    let status_to_return = Arc::new(AtomicU16::new(500));
+    let observed_before_response: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let status_srv = status_to_return.clone();
+    let observed_srv = observed_before_response.clone();
+    let out_mp4_srv = out_mp4.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let status_code = status_srv.load(Ordering::SeqCst);
+            let observed = observed_srv.clone();
+            let check_path = out_mp4_srv.clone();
+            tokio::spawn(async move {
+                // Read entire chunked HTTP upload body until `0\r\n\r\n` terminator.
+                let mut acc = Vec::new();
+                let mut tmp = [0u8; 8192];
+                while let Ok(n) = sock.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&tmp[..n]);
+                    if acc.windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+                // Wait 150 ms AFTER reading the entire upload body, then snapshot `out.mp4`
+                // RIGHT BEFORE sending the HTTP status code!
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                *observed.lock().unwrap() = fs::read(&check_path).ok();
+
+                let resp = if status_code == 200 {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let cmaf_url = format!("http://{addr}/cmaf/v1/live/upload_test");
+
+    // 1. Delayed HTTP 500: `out.mp4` MUST still contain `sentinel` both BEFORE 500 is sent
+    //    and AFTER `commands::pipe::execute` returns `Err`, with zero `.yams-tmp-*` files leaked!
+    status_to_return.store(500, Ordering::SeqCst);
+    let err = commands::pipe::execute(
+        GlobalOpts::default(),
+        default_pipe_args(
+            in_mp4.display().to_string(),
+            vec![out_mp4.display().to_string(), cmaf_url.clone()],
+        ),
+    )
+    .await
+    .expect_err("delayed HTTP 500 from CMAF upload sink must fail pipeline");
+    let _ = err;
+    assert_eq!(
+        observed_before_response.lock().unwrap().as_deref(),
+        Some(sentinel.as_slice()),
+        "existing out.mp4 was replaced BEFORE server even sent HTTP 500!"
+    );
+    assert_eq!(
+        fs::read(&out_mp4).unwrap(),
+        sentinel,
+        "existing out.mp4 must remain intact when sibling CMAF upload fails with HTTP 500"
+    );
+    assert_no_temp_files(dir.path());
+
+    // 2. Delayed HTTP 200: `out.mp4` is still `sentinel` before 200 is sent, and atomically
+    //    replaced with the 30-frame MP4 once 200 is received, with zero `.yams-tmp-*` files leaked!
+    *observed_before_response.lock().unwrap() = None;
+    status_to_return.store(200, Ordering::SeqCst);
+    let rep = commands::pipe::execute(
+        GlobalOpts::default(),
+        default_pipe_args(
+            in_mp4.display().to_string(),
+            vec![out_mp4.display().to_string(), cmaf_url],
+        ),
+    )
+    .await
+    .expect("delayed HTTP 200 from CMAF upload sink must succeed");
+    assert_eq!(rep.frames_forwarded, 30);
+    assert_eq!(
+        observed_before_response.lock().unwrap().as_deref(),
+        Some(sentinel.as_slice()),
+        "existing out.mp4 must not be replaced until sibling upload confirms 200 OK"
+    );
+    assert_eq!(count_recorded_video_frames(&out_mp4).await, 30);
+    assert_no_temp_files(dir.path());
+}
+
+#[tokio::test]
+async fn pipe_steady_1fps_h264_preserves_4s_duration_in_mp4_and_fmp4() {
+    use mp4_adapter::{
+        demux::{Mp4DemuxConfig, Mp4Demuxer},
+        mux::Mp4Muxer,
+    };
+    use mp4_formats::{boxes::MovieFragmentBox, fourcc::FourCC, header::BoxHeader};
+    use std::io::Cursor;
+    use wire_codec::ByteReader;
+
+    let dir = tempfile::tempdir().unwrap();
+    let in_1fps = dir.path().join("in_1fps.mp4");
+    {
+        let sps = NalUnit::decode_exact(Bytes::from_static(SPS_NALU)).unwrap();
+        let pps = NalUnit::decode_exact(Bytes::from_static(PPS_NALU)).unwrap();
+        let avcc = AvcDecoderConfigurationRecord::try_from((
+            &Sps::try_from(&sps).unwrap(),
+            &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+        ))
+        .unwrap();
+        let idr = NalUnit::decode_exact(Bytes::from_static(IDR_NALU)).unwrap();
+
+        let mut cursor = Cursor::new(Vec::new());
+        let mut muxer = Mp4Muxer::new(&mut cursor);
+        muxer
+            .write_frame(&MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(avcc)),
+                layer_id: None,
+            })
+            .unwrap();
+        for sec in 0..4u64 {
+            muxer
+                .write_frame(&MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AVC,
+                        FrameType::KeyFrame,
+                        MediaFrameTimestamp::with_timestamp_nano(sec * 1_000_000_000),
+                    ),
+                    payload: VideoFrameUnit::H264 {
+                        nal_units: vec![idr.clone()],
+                    },
+                })
+                .unwrap();
+        }
+        muxer.finish().unwrap();
+        fs::write(&in_1fps, cursor.into_inner()).unwrap();
+    }
+
+    let out_mp4 = dir.path().join("out_1fps.mp4");
+    let out_m4s = dir.path().join("out_1fps.m4s");
+    let rep = commands::pipe::execute(
+        GlobalOpts::default(),
+        default_pipe_args(
+            in_1fps.display().to_string(),
+            vec![out_mp4.display().to_string(), out_m4s.display().to_string()],
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep.frames_forwarded, 4);
+    assert_eq!(count_recorded_video_frames(&out_mp4).await, 4);
+    assert_eq!(count_recorded_video_frames(&out_m4s).await, 4);
+    assert_no_temp_files(dir.path());
+
+    // Verify standard MP4 duration is 4.000000s (not 3.033333s).
+    let mp4_data = fs::read(&out_mp4).unwrap();
+    let demux = Mp4Demuxer::open(Cursor::new(mp4_data), Mp4DemuxConfig::default()).unwrap();
+    assert_eq!(demux.file_info().duration_ns, 4_000_000_000);
+
+    // Verify fMP4 total `trun` duration across all 4 fragments is 360_000 ticks (4.000000s at 90 kHz).
+    let fmp4_data = Bytes::from(fs::read(&out_m4s).unwrap());
+    let mut rdr = ByteReader::new(fmp4_data);
+    let mut total_fmp4_ticks = 0u64;
+    while rdr.remaining() > 0 {
+        let hdr = BoxHeader::decode(&mut rdr).unwrap();
+        let len = hdr.payload_size.unwrap() as usize;
+        let payload = rdr.read_bytes(len).unwrap();
+        if hdr.box_type == FourCC::MOOF {
+            let moof = MovieFragmentBox::decode_exact(payload).unwrap();
+            for traf in &moof.trafs {
+                for trun in &traf.truns {
+                    for s in &trun.samples {
+                        let dur = s.duration.expect("fMP4 sample duration");
+                        assert_eq!(
+                            dur, 90_000,
+                            "each 1fps frame must have 1.0s (90000 tick) duration"
+                        );
+                        total_fmp4_ticks += u64::from(dur);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(total_fmp4_ticks, 360_000);
 }

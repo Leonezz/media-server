@@ -4,7 +4,7 @@ use std::{
     fmt,
     marker::PhantomData,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{sync::mpsc, time::timeout};
@@ -213,7 +213,6 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
 
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut ctrl_state = SegmentedControlState::default();
-        let mut override_action: Option<HlsAction> = None;
 
         let loop_res: HlsClientResult<()> = async {
             'outer: loop {
@@ -222,15 +221,13 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                 {
                     break;
                 }
-                if let Some(next_layer) = ctrl_state.take_pending_layer()
-                    && engine.set_preferred_layer(next_layer)
-                {
-                    override_action = None;
+                if let Some(next_layer) = ctrl_state.take_pending_layer() {
+                    let _ = engine.set_preferred_layer(next_layer);
                 }
-                let dispatched_gen = engine.layer_generation();
-                let action = override_action
-                    .take()
-                    .unwrap_or_else(|| engine.next_action());
+                let action = engine.next_action();
+                let dispatched_gen = action
+                    .role()
+                    .map_or_else(|| engine.layer_generation(), |r| engine.track_generation(r));
 
                 match action {
                     HlsAction::Finished => {
@@ -249,6 +246,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         delay,
                         url: target,
                     } => {
+                        let wait_started = Instant::now();
                         match wait_reload_interruptible(
                             delay,
                             &mut delivery,
@@ -258,9 +256,24 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         )
                         .await?
                         {
-                            ReloadWaitOutcome::Elapsed | ReloadWaitOutcome::LayerSwitchPending => {
-                                override_action =
-                                    Some(HlsAction::FetchPlaylist { role, url: target });
+                            ReloadWaitOutcome::Elapsed => {
+                                engine
+                                    .enqueue_front(HlsAction::FetchPlaylist { role, url: target });
+                            }
+                            ReloadWaitOutcome::LayerSwitchPending => {
+                                let remaining = delay.saturating_sub(wait_started.elapsed());
+                                if remaining.is_zero() {
+                                    engine.enqueue_front(HlsAction::FetchPlaylist {
+                                        role,
+                                        url: target,
+                                    });
+                                } else {
+                                    engine.enqueue_front(HlsAction::WaitThenReload {
+                                        role,
+                                        delay: remaining,
+                                        url: target,
+                                    });
+                                }
                             }
                             ReloadWaitOutcome::Stopped => break 'outer,
                         }
@@ -297,7 +310,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         .await
                         .map_err(map_segmented_err)?;
 
-                        if engine.layer_generation() != dispatched_gen {
+                        if engine.track_generation(role) != dispatched_gen {
                             continue 'outer;
                         }
 
@@ -311,12 +324,11 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 engine.schedule_playlist_for(role, &final_url, text)?;
                             }
                             ManifestFetchOutcome::BlockingReloadRejected => {
-                                override_action =
-                                    Some(engine.handle_blocking_reload_rejected(role));
+                                engine.schedule_blocking_reload_fallback(role);
                             }
                             ManifestFetchOutcome::LayerSwitchInterrupted => {
-                                override_action =
-                                    Some(HlsAction::FetchPlaylist { role, url: target });
+                                engine
+                                    .enqueue_front(HlsAction::FetchPlaylist { role, url: target });
                             }
                             ManifestFetchOutcome::NotFound => {
                                 return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
@@ -348,7 +360,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         )
                         .await?;
 
-                        if engine.layer_generation() != dispatched_gen {
+                        if engine.track_generation(role) != dispatched_gen {
                             continue 'outer;
                         }
 
@@ -396,7 +408,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         )
                         .await?;
 
-                        if engine.layer_generation() != dispatched_gen {
+                        if engine.track_generation(role) != dispatched_gen {
                             continue 'outer;
                         }
 
@@ -406,12 +418,11 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 if after.1 > before.1 && after.2 > before.2 {
                                     engine.note_segment_fetched(role, msn);
                                 } else {
-                                    override_action =
-                                        Some(engine.handle_missing_segment(role, msn)?);
+                                    engine.schedule_missing_segment(role, msn)?;
                                 }
                             }
                             SegmentStreamOutcome::NotFound => {
-                                override_action = Some(engine.handle_missing_segment(role, msn)?);
+                                engine.schedule_missing_segment(role, msn)?;
                             }
                             SegmentStreamOutcome::Stopped => break 'outer,
                         }
@@ -442,7 +453,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         )
                         .await?;
 
-                        if engine.layer_generation() != dispatched_gen {
+                        if engine.track_generation(role) != dispatched_gen {
                             continue 'outer;
                         }
 
@@ -452,13 +463,11 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 if after.1 > before.1 && after.2 > before.2 {
                                     engine.note_part_fetched(role, msn, part);
                                 } else {
-                                    override_action =
-                                        Some(engine.handle_missing_part(role, msn, part)?);
+                                    engine.schedule_missing_part(role, msn, part)?;
                                 }
                             }
                             SegmentStreamOutcome::NotFound => {
-                                override_action =
-                                    Some(engine.handle_missing_part(role, msn, part)?);
+                                engine.schedule_missing_part(role, msn, part)?;
                             }
                             SegmentStreamOutcome::Stopped => break 'outer,
                         }

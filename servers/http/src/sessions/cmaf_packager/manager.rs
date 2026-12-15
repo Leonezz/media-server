@@ -354,6 +354,29 @@ impl CmafPackagerManager {
         Some((latest_pub, layers))
     }
 
+    /// Resolve the single latest retained [`PublicationKey`] and its candidate fixed simulcast RIDs
+    /// for top-level HLS master playlist and DASH MPD requests during `eos_grace` retention.
+    ///
+    /// Within the selected publication and [`TrackSelection`], explicit fixed layers (`Some(rid)`)
+    /// take precedence whenever present — even if an un-layered (`None`) auto-layer packager was
+    /// also cached on the same publication — falling back to auto-layer (`Vec::new()`) only when
+    /// no fixed layers exist (or when `preferred_layer` / audio-only `tracks` requests single-layer).
+    pub fn resolve_retained_manifest_layers(
+        &self,
+        stream: &StreamIdentifier,
+        tracks: TrackSelection,
+        preferred_layer: Option<&str>,
+    ) -> Option<(PublicationKey, Vec<String>)> {
+        let (retained_pub, cached) =
+            self.latest_retained_publication(stream, tracks, preferred_layer)?;
+        let rids = if preferred_layer.is_none() && tracks.video() {
+            cached.into_iter().flatten().collect()
+        } else {
+            Vec::new()
+        };
+        Some((retained_pub, rids))
+    }
+
     /// Return all active or EOS-grace layer keys (`None` for single-layer, `Some(rid)` for fixed
     /// simulcast layers) belonging to the single latest [`PublicationKey`] of `(stream, tracks)`.
     pub fn active_layers_for_stream(

@@ -62,27 +62,14 @@ pub(crate) async fn serve(
                     };
                     (desc.key(), rids)
                 }
-                Err(err @ StreamCenterError::StreamNotFound(_)) => {
-                    let Some((retained_pub, cached)) =
-                        ctx.cmaf_packager.latest_retained_publication(
-                            &intent.stream,
-                            intent.options.tracks(),
-                            intent.options.preferred_layer(),
-                        )
-                    else {
-                        return Err(CmafPackagerError::from(err).into());
-                    };
-                    let rids = if intent.options.preferred_layer().is_none()
-                        && intent.options.tracks().video()
-                        && !cached.is_empty()
-                        && cached.iter().all(Option::is_some)
-                    {
-                        cached.into_iter().flatten().collect()
-                    } else {
-                        Vec::new()
-                    };
-                    (retained_pub, rids)
-                }
+                Err(err @ StreamCenterError::StreamNotFound(_)) => ctx
+                    .cmaf_packager
+                    .resolve_retained_manifest_layers(
+                        &intent.stream,
+                        intent.options.tracks(),
+                        intent.options.preferred_layer(),
+                    )
+                    .ok_or_else(|| CmafPackagerError::from(err))?,
                 Err(err) => return Err(CmafPackagerError::from(err).into()),
             };
 
