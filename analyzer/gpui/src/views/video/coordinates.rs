@@ -1,5 +1,8 @@
 //! Numeric probe entry is scoped to the picture the user saw when opening it.
-use crate::{design::colors, stores::AppServices};
+use crate::{
+    design::colors,
+    stores::{AppServices, EngineStore},
+};
 use analyzer_app::{SessionId, StageDataKind};
 use analyzer_core::FrameId;
 use analyzer_decode::DecodeState;
@@ -21,9 +24,9 @@ struct Target {
     width: u32,
     height: u32,
 }
-fn target(services: &AppServices, cx: &App) -> Option<Target> {
-    let store = services.engine.read(cx);
-    let tab = store.active_tab();
+fn target(store: &EngineStore) -> Option<Target> {
+    // A closing dialog can still render after the last source is removed.
+    let tab = store.engine.try_active_tab()?;
     let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return None;
     };
@@ -59,7 +62,7 @@ pub(super) fn open(services: AppServices, w: &mut Window, cx: &mut App) {
     if w.has_active_dialog(cx) {
         return;
     }
-    let Some(destination) = target(&services, cx) else {
+    let Some(destination) = target(services.engine.read(cx)) else {
         return;
     };
     let initial = services
@@ -110,7 +113,7 @@ struct PixelForm {
 }
 impl PixelForm {
     fn position(&self, cx: &App) -> Result<(u32, u32), &'static str> {
-        if target(&self.services, cx) != Some(self.destination) {
+        if target(self.services.engine.read(cx)) != Some(self.destination) {
             return Err("画面已切换，请重新打开坐标输入。");
         }
         coordinates(
@@ -174,6 +177,11 @@ impl Render for PixelForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_form_has_no_target_after_the_last_source_closes() {
+        assert!(target(&EngineStore::new(vec![])).is_none());
+    }
+
     #[test]
     fn validates_visible_pixels_without_silent_clamping() {
         assert_eq!(coordinates("0, 0", 64, 32), Ok((0, 0)));

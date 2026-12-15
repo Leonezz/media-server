@@ -11,7 +11,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Sizable as _,
+    Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
 };
 
@@ -71,6 +71,7 @@ impl AnalyzerWindow {
             }
             if source.is_none() {
                 if this.workspace.take().is_some() {
+                    w.close_all_dialogs(cx);
                     this.services
                         .viewport
                         .update(cx, |v, _| *v = ViewportStore::default());

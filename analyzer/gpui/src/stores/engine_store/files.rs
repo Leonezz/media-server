@@ -54,10 +54,10 @@ impl EngineStore {
                         let Some(job) = store.files.get_mut(&task_id) else {
                             return false;
                         };
-                        let progress = job.request.progress();
+                        let (progress, prefix) = job.request.poll();
                         let changed = job.progress != progress;
                         job.progress = progress;
-                        if let Some((title, Some(path), session)) = job.request.take_prefix() {
+                        if let Some((title, Some(path), session)) = prefix {
                             let effects = store.engine.apply_event(AppEvent::FilePrefix {
                                 task_id,
                                 title,

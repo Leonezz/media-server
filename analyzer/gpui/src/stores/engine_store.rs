@@ -26,6 +26,7 @@ use analyzer_runtime::{
     },
 };
 use gpui::{Context, PathPromptOptions, RenderImage, Window};
+use gpui_kit::component::WindowExt as _;
 use image::{Frame as ImageFrame, RgbaImage};
 use smallvec::SmallVec;
 
@@ -230,6 +231,17 @@ impl EngineStore {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // Every entry point must check before reduce reserves a new task,
+        // which would invalidate the range form already on screen.
+        if matches!(
+            cmd,
+            AppCommand::RequestExportSlice | AppCommand::RequestExportReport
+        ) && window
+            .as_deref_mut()
+            .is_some_and(|w| w.has_active_dialog(cx))
+        {
+            return;
+        }
         let browse = match &cmd {
             AppCommand::BrowseRecords(list) => Some(*list),
             _ => None,

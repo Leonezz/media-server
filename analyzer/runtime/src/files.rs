@@ -43,16 +43,23 @@ impl Default for FileRequest {
 
 impl FileRequest {
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        let pending = {
+            let mut state = self.state.lock().unwrap();
+            self.cancelled.store(true, Ordering::Release);
+            state.prefix.take()
+        };
+        // Releasing a large prepared index must not hold the publication lock.
+        drop(pending);
     }
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-    pub fn progress(&self) -> FileProgress {
-        self.state.lock().unwrap().progress
-    }
-    pub fn take_prefix(&self) -> Option<OpenedSession> {
-        self.state.lock().unwrap().prefix.take()
+    /// A prefix and its file size must come from the same observation.
+    /// Cancellation and publication both take this lock, so a cancelled
+    /// request can never return an unconsumed prefix.
+    pub fn poll(&self) -> (FileProgress, Option<OpenedSession>) {
+        let mut state = self.state.lock().unwrap();
+        (state.progress, state.prefix.take())
     }
 
     /// Request an extra publication when the sequential FLV reader reaches
@@ -165,10 +172,13 @@ impl IndexObserver for Reader<'_> {
             Some(self.path.to_owned()),
             PreparedSession::new(session),
         );
-        if self.job.cancelled() {
-            return Err(AnalyzerError::Cancelled);
-        }
-        let previous = self.job.state.lock().unwrap().prefix.replace(ready);
+        let previous = {
+            let mut state = self.job.state.lock().unwrap();
+            if self.job.cancelled() {
+                return Err(AnalyzerError::Cancelled);
+            }
+            state.prefix.replace(ready)
+        };
         drop(previous);
         self.published = true;
         Ok(())
@@ -203,16 +213,20 @@ mod tests {
         }
         std::fs::write(&path, &bytes).unwrap();
         let job = FileRequest::default();
+        let (initial, prefix) = job.poll();
+        assert_eq!(initial, FileProgress::default());
+        assert!(prefix.is_none());
         let tab = |sessions| WorkspaceEngine::from_prepared(sessions).0.tabs.remove(0);
         let complete = job.run(vec![path.clone()]);
         assert!(complete.errors.is_empty(), "{:?}", complete.errors);
         let all = tab(complete.sessions);
-        let first = tab(vec![job.take_prefix().unwrap()]);
+        let (progress, prefix) = job.poll();
+        let first = tab(vec![prefix.unwrap()]);
         assert_eq!(all.session.frames.len(), 651);
         assert!(first.session.frames.len() < 400);
         assert_eq!(first.session.source_id, all.session.source_id);
-        assert_eq!(job.progress().bytes, bytes.len());
-        assert_eq!(job.progress().phase, IndexPhase::Preparing);
+        assert_eq!(progress.bytes, bytes.len());
+        assert_eq!(progress.phase, IndexPhase::Preparing);
         let target = first.time_target(11_000).unwrap();
         for (track, expected) in [
             (TrackId(999), first.session.frames.len()),
@@ -222,14 +236,22 @@ mod tests {
             job.request_time(Some(TimeTarget { track, ..target }));
             let complete = job.run(vec![path.clone()]);
             assert!(complete.errors.is_empty());
-            let revealed = tab(vec![job.take_prefix().unwrap()]);
+            let (progress, prefix) = job.poll();
+            assert_eq!(progress.bytes, bytes.len());
+            let revealed = tab(vec![prefix.unwrap()]);
             assert_eq!(revealed.session.frames.len(), expected);
-            assert!(job.take_prefix().is_none());
+            assert!(job.poll().1.is_none());
         }
+        // Cancel after the worker publishes but before the first UI poll.
+        let job = FileRequest::default();
+        assert!(job.run(vec![path.clone()]).errors.is_empty());
+        assert!(job.state.lock().unwrap().prefix.is_some());
+        job.cancel();
+        assert!(job.poll().1.is_none());
         let job = FileRequest::default();
         job.cancel();
         let cancelled = job.run(vec![path]);
         assert!(cancelled.errors.is_empty() && cancelled.sessions.is_empty());
-        assert!(job.take_prefix().is_none());
+        assert!(job.poll().1.is_none());
     }
 }

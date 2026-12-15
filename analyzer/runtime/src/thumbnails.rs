@@ -35,7 +35,8 @@ impl ThumbnailRequest {
     }
 }
 
-/// One result for each requested record, including unavailable pictures.
+/// One result for each completed record, including unavailable pictures.
+/// A cancelled in-flight request is not evidence of an unavailable picture.
 /// Callers supply only the visible rows in source order. Keep one decoder for
 /// adjacent pictures and never run a scan of the rest of the recording.
 pub fn build<K: Copy + Into<ThumbnailRequest>>(
@@ -48,7 +49,10 @@ pub fn build<K: Copy + Into<ThumbnailRequest>>(
     ids.iter()
         .copied()
         .take_while(|_| !stopped())
-        .map(|id| (id, thumbnail(session, &mut decoder, id.into(), stopped)))
+        .map_while(|id| {
+            let image = thumbnail(session, &mut decoder, id.into(), stopped);
+            (!stopped()).then_some((id, image))
+        })
         .collect()
 }
 
@@ -145,6 +149,38 @@ mod tests {
         let results = build(&session, &ids, &AtomicBool::new(false));
         assert!(results.iter().map(|(id, _)| *id).eq(ids));
         assert!(results[1].1.is_none() && results[2].1.is_some() && results[3].1.is_none());
+    }
+
+    #[test]
+    fn cancellation_during_a_request_does_not_cache_a_missing_picture() {
+        #[derive(Clone, Copy)]
+        struct Request<'a>(FrameId, Option<&'a AtomicBool>);
+        impl From<Request<'_>> for ThumbnailRequest {
+            fn from(request: Request<'_>) -> Self {
+                if let Some(stop) = request.1 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                request.0.into()
+            }
+        }
+        let session = AnalysisSession::from_bytes(
+            "demo.flv",
+            analyzer_decode::build_decodable_demo_flv_bytes(),
+            None,
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let requests = [
+            Request(FrameId(0), None),
+            Request(FrameId(3), Some(&cancel)),
+            Request(FrameId(5), None),
+        ];
+        let results = build(&session, &requests, &cancel);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(matches!(
+            results.as_slice(),
+            [(Request(FrameId(0), _), None)]
+        ));
     }
 
     #[test]
