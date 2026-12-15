@@ -1,0 +1,23 @@
+[test-groups.heavy-e2e]
+max-threads = 4
+
+[test-groups.heavy-e2e-ci]
+max-threads = 2
+
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = 'binary_id(yam_client::e2e) | binary_id(webrtc-client::webrtc_server_e2e) | binary_id(yam_server::whip_whep_e2e) | binary_id(yam_server::moq_e2e)'
+test-group = 'heavy-e2e'
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+retries = { backoff = "fixed", count = 1, delay = "1s" }
+status-level = "retry"
+final-status-level = "slow"
+
+[[profile.ci.overrides]]
+filter = 'binary_id(yam_client::e2e) | binary_id(webrtc-client::webrtc_server_e2e) | binary_id(yam_server::whip_whep_e2e) | binary_id(yam_server::moq_e2e)'
+test-group = 'heavy-e2e-ci'

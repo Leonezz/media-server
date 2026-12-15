@@ -286,6 +286,7 @@ media-server/
 ### 环境要求
 
 - **Rust**：Nightly 工具链（仓库根目录 [rust-toolchain.toml](rust-toolchain.toml) 自动锁定 Rust 2024 Edition 所需版本）
+- **cargo-nextest**（推荐本地并行测试运行器）：`brew install cargo-nextest` 或 `cargo install cargo-nextest --locked`
 - **Node.js**（可选，运行 `studio/` 控制台）：Node.js `>= 20`
 
 ### 编译与测试
@@ -297,8 +298,9 @@ cargo build --workspace --release
 # 启用全量可观测性特性构建（含进程 CPU/RSS 统计、按需火焰图剖析与 OTLP 链路导出）
 RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling --features full-observability
 
-# 运行全量单元与端到端集成测试
-cargo test --workspace
+# 运行全量单元与端到端集成测试（使用 cargo-nextest 跨 crate 并行 + 文档测试；未安装 nextest 时可用 cargo test --workspace）
+cargo nextest run --workspace
+cargo test --workspace --doc
 
 # 代码静态检查与格式化
 cargo clippy --workspace

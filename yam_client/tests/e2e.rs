@@ -400,11 +400,27 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
     srv.shutdown().await;
 }
 
-#[tokio::test]
-async fn matrix_verifies_cross_protocol_ingest_egress_and_advanced() {
+const MATRIX_ALL_EGRESSES: &[MatrixEgress] = &[
+    MatrixEgress::Httpflv,
+    MatrixEgress::HttpflvStd,
+    MatrixEgress::Rtmp,
+    MatrixEgress::Rtsp,
+    MatrixEgress::Whep,
+    MatrixEgress::WhepServerOffer,
+    MatrixEgress::MoqQuic,
+    MatrixEgress::MoqWt,
+];
+
+async fn run_matrix_slice(
+    ingest: Vec<MatrixIngest>,
+    egress: Vec<MatrixEgress>,
+    include_advanced: bool,
+    stream_prefix: &str,
+    expected_total: usize,
+) {
     let srv = TestServer::start().await;
     let report = timeout(
-        Duration::from_secs(240),
+        Duration::from_secs(90),
         commands::matrix::execute(
             GlobalOpts::default(),
             MatrixArgs {
@@ -412,26 +428,11 @@ async fn matrix_verifies_cross_protocol_ingest_egress_and_advanced() {
                 rtmp_port: Some(srv.rtmp_port),
                 rtsp_port: Some(srv.rtsp_port),
                 moq_port: Some(srv.moq_port),
-                ingest: vec![
-                    MatrixIngest::Rtmp,
-                    MatrixIngest::Rtsp,
-                    MatrixIngest::Whip,
-                    MatrixIngest::MoqQuic,
-                    MatrixIngest::MoqWt,
-                ],
-                egress: vec![
-                    MatrixEgress::Httpflv,
-                    MatrixEgress::HttpflvStd,
-                    MatrixEgress::Rtmp,
-                    MatrixEgress::Rtsp,
-                    MatrixEgress::Whep,
-                    MatrixEgress::WhepServerOffer,
-                    MatrixEgress::MoqQuic,
-                    MatrixEgress::MoqWt,
-                ],
-                include_advanced: true,
-                stream_prefix: "e2e_mtx".into(),
-                case_duration: Duration::from_millis(2500),
+                ingest,
+                egress,
+                include_advanced,
+                stream_prefix: stream_prefix.into(),
+                case_duration: Duration::from_millis(3000),
             },
         ),
     )
@@ -450,8 +451,73 @@ async fn matrix_verifies_cross_protocol_ingest_egress_and_advanced() {
         "matrix had {} failures: {failed:?}",
         report.failed
     );
-    assert_eq!(report.total, 44);
+    assert_eq!(report.total, expected_total);
     srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_rtmp_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::Rtmp],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_rtmp",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_rtsp_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::Rtsp],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_rtsp",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_whip_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::Whip],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_whip",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_moq_quic_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::MoqQuic],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_moqq",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_moq_wt_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::MoqWt],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_moqwt",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_verifies_advanced_scenarios() {
+    run_matrix_slice(vec![], vec![], true, "e2e_mtx_adv", 4).await;
 }
 
 #[tokio::test]

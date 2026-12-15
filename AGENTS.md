@@ -93,12 +93,13 @@
 cargo build --workspace
 cargo build -p codec-h264
 cargo build --workspace --release
-cargo test -p codec-h264
-cargo test -p http-server -- --nocapture
+cargo nextest run -p codec-h264
+cargo nextest run -p http-server --no-capture
 cargo tree -p wire-codec --no-default-features --edges normal
 cargo check -p httpflv-client --no-default-features
 cargo check --workspace
-cargo test --workspace
+cargo nextest run --workspace
+cargo test --workspace --doc
 cargo clippy --workspace -- -D warnings
 cargo fmt --all
 cargo fmt --all --check

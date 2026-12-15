@@ -68,4 +68,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libfontconfig-dev libxkbcommon-dev libasound2-dev
-      - run: cargo test --workspace
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+      - name: Run workspace tests
+        run: cargo nextest run --workspace --profile ci
+      - name: Run doc tests
+        run: cargo test --workspace --doc
