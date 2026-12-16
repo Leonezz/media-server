@@ -796,7 +796,7 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
 
     fn mount_subtree_here(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
         self.builder
-            .mount_at_current_scope(base_byte_offset, subtree);
+            .mount_at_current_scope(base_byte_offset, 0, subtree);
     }
 
     fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {

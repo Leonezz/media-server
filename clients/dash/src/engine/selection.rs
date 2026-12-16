@@ -59,6 +59,14 @@ pub(super) fn select_representations_for<'a>(
     period: &'a Period,
     preferred_layer: Option<&str>,
 ) -> DashClientResult<(Selection<'a>, Option<Selection<'a>>)> {
+    select_representations_with_audio_for(period, preferred_layer, None)
+}
+
+pub(super) fn select_representations_with_audio_for<'a>(
+    period: &'a Period,
+    preferred_layer: Option<&str>,
+    preferred_audio: Option<&str>,
+) -> DashClientResult<(Selection<'a>, Option<Selection<'a>>)> {
     let primary_aset = period
         .adaptation_sets
         .iter()
@@ -86,7 +94,7 @@ pub(super) fn select_representations_for<'a>(
             .find(|a| {
                 !std::ptr::eq(*a, primary_aset) && !a.representations.is_empty() && is_audio_aset(a)
             })
-            .map(|aset| Selection::new(aset, None))
+            .map(|aset| Selection::new(aset, preferred_audio))
             .transpose()?
     } else {
         None

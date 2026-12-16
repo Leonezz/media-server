@@ -588,3 +588,126 @@ fn stop_on_control_stream_is_a_protocol_violation() {
         }]
     ));
 }
+
+#[test]
+fn truncated_inbound_subgroup_or_fetch_fin_is_a_protocol_violation() {
+    // 1. Empty uni stream closed with FIN (unfinished header)
+    {
+        let (mut client, _) = pair();
+        let uni = StreamId::new(Side::Server, Dir::Uni, 0);
+        client.handle_uni_stream_data(uni, &[], true);
+        let poll = client.poll();
+        assert!(poll.events.is_empty());
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+    }
+
+    // 2. Active FETCH uni stream truncated mid-object at FIN must NOT emit FetchStreamFinished
+    {
+        let (mut client, mut server) = pair();
+        let mode = FetchMode::Standalone {
+            track: track(),
+            start: Location::ZERO,
+            end: Location::ZERO,
+        };
+        let id = client
+            .send_fetch(mode, Default::default(), GroupOrder::Ascending, vec![])
+            .unwrap();
+        let _sid = open(&mut client, &mut server, id);
+        let object = PackagedMoqObject {
+            track: MoqStandardTrackKind::Video,
+            group_id: GroupId(0),
+            object_id: ObjectId(0),
+            publisher_priority: Default::default(),
+            properties: vec![],
+            payload: Bytes::from_static(b"complete-payload"),
+            is_keyframe: true,
+        };
+        server.fulfill_fetch(id, GroupOrder::Ascending, Location::ZERO, &[object]);
+        let uni_bytes = server
+            .poll()
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                MoqtTransportAction::OpenUniDataStream { initial_bytes, .. } => Some(initial_bytes),
+                _ => None,
+            })
+            .unwrap();
+        // Truncate the last 3 bytes of the object payload and signal FIN
+        let uni = StreamId::new(Side::Server, Dir::Uni, 0);
+        client.handle_uni_stream_data(uni, &uni_bytes[..uni_bytes.len() - 3], true);
+        let poll = client.poll();
+        assert!(
+            !poll
+                .events
+                .iter()
+                .any(|e| matches!(e, MoqtSessionEvent::FetchStreamFinished { .. })),
+            "truncated FETCH stream must never emit FetchStreamFinished: {poll:?}"
+        );
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+    }
+
+    // 3. Out-of-order SUBGROUP uni stream arriving with truncated tail + FIN before SUBSCRIBE_OK
+    {
+        let (mut client, mut server) = pair();
+        let id = client
+            .send_server_subscribe(track(), Default::default())
+            .unwrap();
+        let sid = open(&mut client, &mut server, id);
+        let alias = server.accept_subscribe(id, &track(), Default::default());
+        let sub_ok_bytes = server
+            .poll()
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                MoqtTransportAction::WriteStream { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        let object = PackagedMoqObject {
+            track: MoqStandardTrackKind::Video,
+            group_id: GroupId(0),
+            object_id: ObjectId(0),
+            publisher_priority: Default::default(),
+            properties: vec![],
+            payload: Bytes::from_static(b"subgroup-payload"),
+            is_keyframe: true,
+        };
+        assert!(server.send_subgroup_object(alias, &object, GroupOrder::Ascending));
+        let uni_bytes = server
+            .poll()
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                MoqtTransportAction::OpenUniDataStream { initial_bytes, .. } => Some(initial_bytes),
+                _ => None,
+            })
+            .unwrap();
+
+        let uni = StreamId::new(Side::Server, Dir::Uni, 0);
+        // Deliver truncated uni stream + FIN before SUBSCRIBE_OK
+        client.handle_uni_stream_data(uni, &uni_bytes[..uni_bytes.len() - 4], true);
+        assert!(client.poll().actions.is_empty());
+        // Now deliver SUBSCRIBE_OK -> replay detects trailing truncated bytes at FIN
+        client.handle_bi_stream_data(sid, &sub_ok_bytes, false);
+        let poll = client.poll();
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+    }
+}

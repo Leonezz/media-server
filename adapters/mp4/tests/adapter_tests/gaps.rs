@@ -599,3 +599,229 @@ fn frame_flush_uses_real_next_dts_for_quantized_video() {
         assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
     }
 }
+
+#[test]
+fn late_joining_audio_preserves_post_join_silence_in_tfdt_and_gap_before() {
+    let base = build_h264_and_opus_test_frames();
+
+    // Case 1: Video flushed 1000..1240ms with active buffered video frontier at 1240ms in CmafSegmenter
+    let mut cmaf = CmafSegmenter::new(CmafSegmenterConfig {
+        part_target_duration_ns: 240_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    for frame in &base[..2] {
+        events.extend(cmaf.push_frame(frame).unwrap());
+    }
+    for ms in (1000..=1240).step_by(40) {
+        let idx = if ms == 1000 { 2 } else { 5 };
+        events.extend(cmaf.push_frame(&at(&base[idx], ms)).unwrap());
+    }
+    assert!(
+        events.iter().any(|e| matches!(e, CmafEvent::Part(_))),
+        "video 1000..1240ms must flush initial part establishing base_ns=1000ms"
+    );
+
+    // Late-joining audio arrives on its own 500ms clock with a 200ms silence after [520ms..540ms) -> 740ms
+    for ms in [500, 520, 740] {
+        events.extend(cmaf.push_frame(&at(&base[3], ms)).unwrap());
+    }
+    events.extend(cmaf.finish().unwrap());
+    let segs = completed(events);
+    let audio_cmaf: Vec<_> = segs.iter().flat_map(|s| samples(&s.bytes, 2)).collect();
+    // 1240ms - 1000ms = 240ms (11_520 ticks), 260ms (12_480 ticks), then 200ms silence -> 480ms (23_040 ticks)
+    assert_eq!(
+        audio_cmaf,
+        vec![(11_520, 960), (12_480, 960), (23_040, 960)]
+    );
+
+    // Verify the 200ms silence split audio into two separate moof/traf runs (`gap_before = true`)
+    let mut audio_tfdt_starts = Vec::new();
+    for seg in &segs {
+        for (kind, raw) in extract_top_level_boxes(&seg.bytes) {
+            if kind == FourCC::MOOF {
+                let moof = MovieFragmentBox::decode_exact(raw).unwrap();
+                for traf in moof.trafs {
+                    if traf.tfhd.track_id == 2 {
+                        audio_tfdt_starts.push(traf.tfdt.unwrap().base_media_decode_time);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(audio_tfdt_starts, vec![11_520, 23_040]);
+
+    // Case 2: Video flushed 1000..1240ms with `video.samples` drained (`next_dts_ticks = 21_600`) in Fmp4StreamMuxEngine
+    let mut live = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+    let mut wire = Vec::new();
+    for frame in &base[..2] {
+        live.push_frame(frame).unwrap();
+    }
+    for ms in (1000..1240).step_by(40) {
+        let idx = if ms == 1000 { 2 } else { 5 };
+        if let Some(chunk) = live.push_frame(&at(&base[idx], ms)).unwrap() {
+            wire.extend_from_slice(&chunk);
+        }
+    }
+    if let Some(chunk) = live.flush().unwrap() {
+        wire.extend_from_slice(&chunk);
+    }
+    assert_eq!(live.pending_samples(), 0);
+    for ms in [500, 520, 740] {
+        if let Some(chunk) = live.push_frame(&at(&base[3], ms)).unwrap() {
+            wire.extend_from_slice(&chunk);
+        }
+    }
+    if let Some(chunk) = live.flush().unwrap() {
+        wire.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        samples(&wire, 2),
+        vec![(11_520, 960), (12_480, 960), (23_040, 960)]
+    );
+}
+
+#[test]
+fn pre_flush_disjoint_track_epoch_rebases_without_giant_cmaf_segment() {
+    let base = build_h264_and_opus_test_frames();
+    let max_dur_ns = 2_000_000_000;
+
+    // 1. Audio buffered at 100s waiting for Video IDR arriving on an unsynchronized 0ms clock
+    let mut mux = CmafSegmenter::new(CmafSegmenterConfig {
+        min_segment_duration_ns: 500_000_000,
+        target_segment_duration_ns: 1_000_000_000,
+        part_target_duration_ns: 200_000_000,
+        max_segment_duration_ns: max_dur_ns,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut events = Vec::new();
+    for frame in &base[..2] {
+        events.extend(mux.push_frame(frame).unwrap());
+    }
+    for ms in (100_000..100_200).step_by(20) {
+        events.extend(mux.push_frame(&at(&base[3], ms)).unwrap());
+    }
+    assert!(
+        !events.iter().any(|e| matches!(e, CmafEvent::Part(_))),
+        "pre-IDR audio must still be buffered with base_ns == None"
+    );
+
+    for step in 0..120u64 {
+        let a_ms = 100_200 + step * 20;
+        if step % 2 == 0 {
+            let v_ms = 200 + (step / 2) * 40;
+            let idx = if step == 0 || v_ms == 1_200 { 2 } else { 5 };
+            events.extend(
+                mux.push_frame(&at(&base[idx], if step == 0 { 0 } else { v_ms }))
+                    .unwrap(),
+            );
+        }
+        events.extend(mux.push_frame(&at(&base[3], a_ms)).unwrap());
+    }
+    events.extend(mux.finish().unwrap());
+    let segments = completed(events);
+    assert!(segments.len() >= 2);
+    for seg in &segments {
+        assert!(
+            seg.duration_ns <= max_dur_ns,
+            "disjoint pre-flush epoch must rebase instead of producing giant segment: {:?}",
+            seg.duration_ns
+        );
+    }
+    assert_eq!(samples(&segments[0].bytes, 1)[0].0, 0);
+    assert_eq!(samples(&segments[0].bytes, 2)[0].0, 0);
+
+    // 2. Small pre-flush A/V skew (<= 500ms, e.g. GOP-cache IDR at 0ms and audio starting at 100ms) stays unshifted
+    let mut shared_clock = CmafSegmenter::new(Default::default()).unwrap();
+    let mut shared_events = Vec::new();
+    for frame in &base[..2] {
+        shared_events.extend(shared_clock.push_frame(frame).unwrap());
+    }
+    shared_events.extend(shared_clock.push_frame(&at(&base[3], 100)).unwrap());
+    shared_events.extend(shared_clock.push_frame(&at(&base[2], 0)).unwrap());
+    shared_events.extend(shared_clock.finish().unwrap());
+    let shared_segs = completed(shared_events);
+    assert_eq!(samples(&shared_segs[0].bytes, 1)[0].0, 0);
+    assert_eq!(samples(&shared_segs[0].bytes, 2)[0].0, 100 * 48);
+}
+
+#[test]
+fn catching_up_low_dts_video_hitting_byte_limit_flushes_buffered_audio_when_video_empty() {
+    let base = build_h264_and_opus_test_frames();
+    let max_bytes = 1_100usize;
+    let mut mux = CmafSegmenter::new(CmafSegmenterConfig {
+        part_target_duration_ns: 100_000_000,
+        max_segment_bytes: max_bytes,
+        ..Default::default()
+    })
+    .unwrap();
+
+    for frame in &base[..2] {
+        mux.push_frame(frame).unwrap();
+    }
+    // Establish base_ns = 0 with initial video IDR at 0ms, then advance audio parts up to 220ms
+    // so `mux.video.samples` is empty and `floor` is >= 200ms (~420 bytes in open segment).
+    mux.push_frame(&at(&base[2], 0)).unwrap();
+    for ms in (0..=220).step_by(20) {
+        mux.push_frame(&at(&base[3], ms)).unwrap();
+    }
+
+    let mk_big_audio = |ms: u64| {
+        let mut payload = vec![0xF8, 0xFF, 0xFE];
+        payload.resize(150, 0x55);
+        MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                ms * 1_000_000,
+            ),
+            payload: Bytes::from(payload),
+        }
+    };
+
+    // Buffer 3 large audio frames at 240, 260, 280ms (450 payload bytes buffered, span 40ms < 100ms part target)
+    for ms in [240, 260, 280] {
+        let evs = mux.push_frame(&mk_big_audio(ms)).unwrap();
+        assert!(
+            !evs.iter().any(|e| matches!(e, CmafEvent::Segment(_))),
+            "450 buffered audio bytes should still fit under max_segment_bytes=1100 before catching-up video arrives"
+        );
+    }
+
+    let mut big_p = at(&base[5], 40);
+    if let MediaFrame::Video {
+        payload: VideoFrameUnit::H264 { nal_units },
+        ..
+    } = &mut big_p
+    {
+        let mut padded = nal_units[0].encode_to_bytes().unwrap().to_vec();
+        padded.resize(400, 0x00);
+        nal_units[0] = NalUnit::decode_exact(Bytes::from(padded)).unwrap();
+    }
+
+    // Catching-up video frame at 40ms (< floor) crosses `max_segment_bytes` (1100) while `video.samples.is_empty()`!
+    // Must drain the buffered 240..280ms audio immediately rather than filtering it out with `audio_before = Some(40ms)`.
+    let cut_events = mux.push_frame(&big_p).unwrap();
+    let flushed_segs: Vec<_> = cut_events
+        .into_iter()
+        .filter_map(|e| match e {
+            CmafEvent::Segment(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        flushed_segs.len(),
+        1,
+        "hitting max_segment_bytes must immediately close and emit the segment"
+    );
+    let flushed_audio = samples(&flushed_segs[0].bytes, 2);
+    assert!(
+        flushed_audio.iter().any(|&(dts, _)| dts == 280 * 48),
+        "buffered audio at 240..280ms must drain on the byte-limit flush: {flushed_audio:?}"
+    );
+}

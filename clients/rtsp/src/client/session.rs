@@ -395,10 +395,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             }
         };
         match reason {
-            DriveBreak::Cancelled => Ok(Exit::Complete),
+            DriveBreak::Cancelled => Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
             DriveBreak::Stopped => {
-                if !self.tcp_unclean && !self.engine.has_pending_sample() {
+                if self.can_teardown_cleanly() {
                     self.teardown(config, &mut tcp_scratch, tap, controls).await;
+                    if config.session.cancellation.is_cancelled() {
+                        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    }
                 }
                 Ok(Exit::Complete)
             }
@@ -406,14 +409,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 if publishing {
                     self.flush_media_outbound(config, controls).await?;
                 }
-                if !self.tcp_unclean && !self.engine.has_pending_sample() {
+                if self.can_teardown_cleanly() {
                     self.teardown(config, &mut tcp_scratch, tap, controls).await;
+                    if config.session.cancellation.is_cancelled() {
+                        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    }
                 }
                 Ok(Exit::Complete)
             }
             DriveBreak::RetryOverTcp => {
-                if !self.tcp_unclean && !self.engine.has_pending_sample() {
+                if self.can_teardown_cleanly() {
                     self.teardown(config, &mut tcp_scratch, tap, controls).await;
+                    if config.session.cancellation.is_cancelled() {
+                        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    }
                 }
                 Ok(Exit::RetryOverTcp)
             }
@@ -472,10 +481,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         Ok(())
     }
 
-    fn can_teardown_on_error(&self, error: &RtspClientError) -> bool {
+    fn can_teardown_cleanly(&self) -> bool {
         !self.tcp_unclean
+            && !self.engine.has_pending_sample()
             && !self.engine.has_pending_outbound()
             && self.engine.session_id().is_some()
+    }
+
+    fn can_teardown_on_error(&self, error: &RtspClientError) -> bool {
+        self.can_teardown_cleanly()
             && !matches!(
                 error,
                 RtspClientError::Io(_)
@@ -536,19 +550,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 }
             }
         };
-        tokio::pin!(drain);
-        loop {
-            tokio::select! {
-                biased;
-                _ = config.session.cancellation.cancelled() => return Ok(()),
-                ctrl = recv_control(controls) => {
-                    if ctrl == ClientControl::Stop {
-                        return Ok(());
+        let outcome = {
+            tokio::pin!(drain);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = config.session.cancellation.cancelled() => {
+                        break Err(client_utils::errors::ClientUtilsError::Cancelled.into());
                     }
+                    ctrl = recv_control(controls) => {
+                        if ctrl == ClientControl::Stop {
+                            break Ok(());
+                        }
+                    }
+                    res = &mut drain => break res,
                 }
-                res = &mut drain => return res,
             }
+        };
+        if outcome.is_err() {
+            self.tcp_unclean = true;
         }
+        outcome
     }
 
     fn teardown_timeout(config: &RtspClientConfig) -> Duration {
@@ -997,5 +1019,107 @@ mod tests {
             RtspClientError::ClientUtils(ClientUtilsError::DialTimeout(DialStage::Protocol))
         ));
         assert_eq!(start.elapsed(), Duration::from_millis(800));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_returns_err_cancelled_and_stop_skips_teardown_when_outbound_pending() {
+        // 1. CancellationToken during active session returns Err(Cancelled)
+        {
+            let config = RtspClientConfig::default();
+            let cancel = config.session.cancellation.clone();
+            let (client_io, _server_io) = duplex(4096);
+            let mut session = build_duplex_session(client_io, &config, None);
+            let mut media = IdlePullMedia;
+            let mut controls = None;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                cancel.cancel();
+            });
+            let err = session
+                .drive(&config, &mut NoopTap, &mut media, &mut controls)
+                .await
+                .err()
+                .expect("CancellationToken must fail with Cancelled");
+            assert!(matches!(
+                err,
+                RtspClientError::ClientUtils(ClientUtilsError::Cancelled)
+            ));
+        }
+
+        // 2. CancellationToken during publish EOF flush_media_outbound returns Err(Cancelled)
+        {
+            let mut config = RtspClientConfig::default();
+            config.engine.send_options = false;
+            config.engine.transport = RtspTransportPreference::TcpInterleaved;
+            config.engine.write_timeout = Duration::from_secs(5);
+            let cancel = config.session.cancellation.clone();
+
+            let mut media = ScriptedPublishMedia::vp8(vec![sample_vp8_frame(0, 4096)]);
+            let (client_io, mut server_io) = duplex(512);
+            let mut session = build_duplex_session(client_io, &config, media.tracks());
+            let mut server_buf = BytesMut::new();
+            let server = async {
+                complete_publish_handshake(&mut server_io, &mut server_buf).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                cancel.cancel();
+                server_io
+            };
+            let mut tap = NoopTap;
+            let mut controls = None;
+            let (res, _held) = tokio::join!(
+                session.drive(&config, &mut tap, &mut media, &mut controls),
+                server
+            );
+            assert!(matches!(
+                res,
+                Err(RtspClientError::ClientUtils(ClientUtilsError::Cancelled))
+            ));
+        }
+
+        // 3. ClientControl::Stop while TCP out_buf() has unsent interleaved RTP bytes skips TEARDOWN immediately
+        {
+            let mut config = RtspClientConfig::default();
+            config.engine.send_options = false;
+            config.engine.transport = RtspTransportPreference::TcpInterleaved;
+            config.engine.write_timeout = Duration::from_secs(5);
+
+            // Keep 2 frames so MediaEnd has not fired yet when Frame 0 stalls in out_buf()
+            let mut media = ScriptedPublishMedia::vp8(vec![
+                sample_vp8_frame(0, 4096),
+                sample_vp8_frame(33, 512),
+            ]);
+            let (client_io, mut server_io) = duplex(512);
+            let mut session = build_duplex_session(client_io, &config, media.tracks());
+            let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+            let start = tokio::time::Instant::now();
+            let mut server_buf = BytesMut::new();
+            let server = async {
+                complete_publish_handshake(&mut server_io, &mut server_buf).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                ctrl_tx.send(ClientControl::Stop).await.unwrap();
+                server_io
+            };
+            let mut controls = Some(&mut ctrl_rx);
+            let ((res, elapsed), _held) = tokio::join!(
+                async {
+                    let r = session
+                        .drive(&config, &mut NoopTap, &mut media, &mut controls)
+                        .await;
+                    (r, start.elapsed())
+                },
+                server
+            );
+            assert!(matches!(res, Ok(Exit::Complete)));
+            assert_eq!(
+                elapsed,
+                Duration::from_millis(40),
+                "Stop must not block for 2s when out_buf() has unsent bytes"
+            );
+            assert!(session.engine.has_pending_outbound());
+            assert!(
+                !String::from_utf8_lossy(session.engine.out_buf()).contains("TEARDOWN"),
+                "TEARDOWN must never be appended behind a half-written TCP interleaved frame"
+            );
+        }
     }
 }

@@ -327,12 +327,16 @@ impl CmafSegmenter {
                     let boundary = match next.track {
                         Track::Video { .. }
                             if self.mux.base_ns.is_none_or(|base| {
-                                let floor = self
-                                    .segment
-                                    .end_ns
-                                    .max(self.previous_end_ns.unwrap_or_default());
-                                next.sample.dts_ns > base.saturating_add(floor)
-                                    || self.mux.video.samples.is_empty()
+                                let floor = base.saturating_add(
+                                    self.segment
+                                        .end_ns
+                                        .max(self.previous_end_ns.unwrap_or_default()),
+                                );
+                                if self.mux.video.samples.is_empty() {
+                                    next.sample.dts_ns >= floor
+                                } else {
+                                    next.sample.dts_ns > floor
+                                }
                             }) =>
                         {
                             Boundary::video_cut(&next)

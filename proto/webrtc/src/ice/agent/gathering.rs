@@ -223,7 +223,7 @@ impl IceAgent {
     /// Start STUN (`srflx`) and TURN (`relay`) candidate gathering when in `IceMode::Full`.
     pub fn start_gathering(&mut self, now: Instant) -> IcePoll {
         if self.state == IceState::New && self.selected_pair.is_none() {
-            self.establish_deadline = now + self.establish_timeout;
+            self.establish_deadline = now.checked_add(self.establish_timeout);
         }
         let mut poll = IcePoll::default();
         let Some(ref mut full) = self.full else {

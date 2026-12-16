@@ -24,6 +24,7 @@ use crate::{
 
 pub(crate) const MOVIE_TIMESCALE: u32 = 1_000;
 pub(crate) const VIDEO_TIMESCALE: u32 = 90_000;
+pub(crate) const MAX_SAMPLE_STEP_NS: u64 = 500_000_000; // 500ms pre-flush A/V skew threshold
 pub(crate) const DEFAULT_FRAGMENT_DURATION_NS: u64 = 2_000_000_000; // 2s
 pub(crate) const DEFAULT_MAX_FRAGMENT_DURATION_NS: u64 = 10_000_000_000; // 10s ceiling
 pub(crate) const DEFAULT_MAX_FRAGMENT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB ceiling

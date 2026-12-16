@@ -813,3 +813,372 @@ seg_20.m4s
     assert!(empty_group_master.validate().is_err());
     assert!(parse_playlist(&empty_group_master.to_m3u8()).is_ok());
 }
+
+#[test]
+fn pending_extinf_byterange_skip_and_segmentless_discontinuity_map_lifecycle() {
+    // 1. Open #EXTINF fails on #EXT-X-PART, #EXT-X-SKIP, or playlist-level header tags
+    for interrupted_extinf in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-PART:DURATION=0.5,URI=\"p.m4s\"\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-SKIP:SKIPPED-SEGMENTS=2\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-PLAYLIST-TYPE:VOD\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-VERSION:7\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n#EXT-X-INDEPENDENT-SEGMENTS\nseg.m4s\n",
+    ] {
+        assert!(
+            matches!(
+                MediaPlaylist::parse(interrupted_extinf),
+                Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
+            ),
+            "expected UnexpectedEof(#EXTINF) for:\n{interrupted_extinf}"
+        );
+        let rep = HlsPlaylist::inspect_text(interrupted_extinf);
+        assert!(matches!(
+            rep.parsed,
+            Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
+        ));
+    }
+
+    // 2. Dangling #EXT-X-BYTERANGE without a segment URI is rejected across all non-segment boundaries and EOF
+    for dangling_br in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n#EXT-X-ENDLIST\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n#EXT-X-PART:DURATION=0.5,URI=\"p.m4s\"\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"h.m4s\"\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n#EXT-X-RENDITION-REPORT:URI=\"r.m3u8\",LAST-MSN=1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n#EXT-X-BYTERANGE:200@100\n#EXTINF:2.0,\nseg.m4s\n",
+    ] {
+        assert!(
+            matches!(
+                MediaPlaylist::parse(dangling_br),
+                Err(HlsFormatError::UnexpectedEof {
+                    tag: "#EXT-X-BYTERANGE"
+                })
+            ),
+            "expected dangling BYTERANGE failure for:\n{dangling_br}"
+        );
+        assert!(HlsPlaylist::inspect_text(dangling_br).parsed.is_err());
+    }
+
+    // 3. Pre-#EXT-X-SKIP #EXT-X-MAP commits to MediaPlaylist.init_map (never overwritten by or leaked into segments[0]),
+    //    and segment modifiers / segments before #EXT-X-SKIP are rejected.
+    let pre_skip_map_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:50
+#EXT-X-MAP:URI=\"init_base.mp4\"
+#EXT-X-SKIP:SKIPPED-SEGMENTS=3
+#EXTINF:2.0,
+seg_53.m4s
+";
+    let parsed_skip = MediaPlaylist::parse(pre_skip_map_m3u8).unwrap();
+    assert_eq!(
+        parsed_skip.init_map,
+        Some(InitMap {
+            uri: "init_base.mp4".to_owned(),
+            byte_range: None
+        })
+    );
+    assert_eq!(parsed_skip.segments.len(), 1);
+    assert_eq!(parsed_skip.segments[0].sequence, 53);
+    assert_eq!(parsed_skip.segments[0].init_map, None);
+    let rendered_skip = parsed_skip.try_to_m3u8().unwrap();
+    assert!(
+        rendered_skip.find("#EXT-X-MAP:URI=\"init_base.mp4\"")
+            < rendered_skip.find("#EXT-X-SKIP:SKIPPED-SEGMENTS=3")
+    );
+    assert_eq!(MediaPlaylist::parse(&rendered_skip).unwrap(), parsed_skip);
+
+    let mut both_maps_skip = parsed_skip;
+    both_maps_skip.segments[0].init_map = Some(InitMap {
+        uri: "init_post_skip.mp4".to_owned(),
+        byte_range: None,
+    });
+    let rendered_both = both_maps_skip.try_to_m3u8().unwrap();
+    assert_eq!(
+        MediaPlaylist::parse(&rendered_both).unwrap(),
+        both_maps_skip
+    );
+
+    for bad_before_skip in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DISCONTINUITY\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART:DURATION=0.5,URI=\"p.m4s\"\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PROGRAM-DATE-TIME:2026-12-16T00:00:00Z\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.m4s\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n",
+    ] {
+        assert!(
+            matches!(
+                MediaPlaylist::parse(bad_before_skip),
+                Err(HlsFormatError::InvalidTag {
+                    tag: "#EXT-X-SKIP",
+                    ..
+                })
+            ),
+            "expected #EXT-X-SKIP rejection for:\n{bad_before_skip}"
+        );
+    }
+
+    // 4. Segmentless #EXT-X-DISCONTINUITY separates pre-discontinuity init_map from post-discontinuity trailing_init_map
+    let segmentless_disc_only_post = "\
+#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-TARGETDURATION:2
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"post_disc.mp4\"
+";
+    let parsed_post = MediaPlaylist::parse(segmentless_disc_only_post).unwrap();
+    assert_eq!(parsed_post.init_map, None);
+    assert!(parsed_post.trailing_discontinuity);
+    assert_eq!(
+        parsed_post.trailing_init_map,
+        Some(InitMap {
+            uri: "post_disc.mp4".to_owned(),
+            byte_range: None
+        })
+    );
+    let rendered_post = parsed_post.try_to_m3u8().unwrap();
+    assert!(
+        rendered_post.find("#EXT-X-DISCONTINUITY")
+            < rendered_post.find("#EXT-X-MAP:URI=\"post_disc.mp4\"")
+    );
+    assert_eq!(MediaPlaylist::parse(&rendered_post).unwrap(), parsed_post);
+
+    let segmentless_both_maps = "\
+#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-TARGETDURATION:2
+#EXT-X-MAP:URI=\"pre_disc.mp4\"
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"post_disc.mp4\"
+#EXT-X-PART:DURATION=0.5,URI=\"part_0.m4s\",INDEPENDENT=YES
+";
+    let parsed_both = MediaPlaylist::parse(segmentless_both_maps).unwrap();
+    assert_eq!(
+        parsed_both.init_map,
+        Some(InitMap {
+            uri: "pre_disc.mp4".to_owned(),
+            byte_range: None
+        })
+    );
+    assert!(parsed_both.trailing_discontinuity);
+    assert_eq!(
+        parsed_both.trailing_init_map,
+        Some(InitMap {
+            uri: "post_disc.mp4".to_owned(),
+            byte_range: None
+        })
+    );
+    assert_eq!(
+        MediaPlaylist::parse(&parsed_both.try_to_m3u8().unwrap()).unwrap(),
+        parsed_both
+    );
+}
+
+#[test]
+fn syntax_tree_preorder_nesting_hit_testing_part_indices_descriptors_and_dup_version() {
+    use wire_codec::{BitHit, BitPos};
+
+    // 1. Master playlist: owning descriptors for version & independent_segments + variant comment at depth=2
+    let master_input = "\
+#EXTM3U
+#EXT-X-VERSION:7
+# preamble comment
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-STREAM-INF:BANDWIDTH=1500000
+# inside variant comment
+720p/index.m3u8
+";
+    let master_rep = HlsPlaylist::inspect_text(master_input);
+    assert!(master_rep.is_ok(), "tree:\n{}", master_rep.tree);
+    assert_eq!(
+        master_rep.tree.preorder_ids(),
+        (0..master_rep.tree.nodes.len() as u32)
+            .map(wire_codec::NodeId)
+            .collect::<Vec<_>>()
+    );
+    assert!(std::ptr::eq(
+        master_rep.tree.find_by_path("version").unwrap().desc,
+        MasterPlaylist::F.version.descriptor()
+    ));
+    assert!(std::ptr::eq(
+        master_rep
+            .tree
+            .find_by_path("independent_segments")
+            .unwrap()
+            .desc,
+        MasterPlaylist::F.independent_segments.descriptor()
+    ));
+    let variant_comment = master_rep
+        .tree
+        .find_by_path("variant[0].comment[1]")
+        .unwrap();
+    assert_eq!(variant_comment.depth, 2);
+    let comment_offset = master_input.find("# inside variant comment").unwrap();
+    assert_eq!(
+        master_rep
+            .tree
+            .node_at_bit(BitPos::from_byte(comment_offset + 2)),
+        BitHit::Node(variant_comment.id)
+    );
+
+    // 2. Media playlist: owning descriptors, in-segment modifiers & comments at depth>=2, and per-segment part index reset
+    let media_input = "\
+#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-TARGETDURATION:2
+#EXT-X-PART:DURATION=0.5,URI=\"p0_0.m4s\"
+#EXT-X-PART:DURATION=0.5,URI=\"p0_1.m4s\"
+#EXTINF:2.0,seg0
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"init_a.mp4\"
+#EXT-X-PROGRAM-DATE-TIME:2026-12-16T00:00:00Z
+#EXT-X-BYTERANGE:4096@128
+# inside segment comment
+seg0.m4s
+#EXT-X-PART:DURATION=0.5,URI=\"p1_0.m4s\"
+#EXTINF:2.0,
+seg1.m4s
+#EXT-X-PART:DURATION=0.5,URI=\"p2_0.m4s\"
+";
+    let media_rep = HlsPlaylist::inspect_text(media_input);
+    assert!(media_rep.is_ok(), "tree:\n{}", media_rep.tree);
+    assert_eq!(
+        media_rep.tree.preorder_ids(),
+        (0..media_rep.tree.nodes.len() as u32)
+            .map(wire_codec::NodeId)
+            .collect::<Vec<_>>()
+    );
+    assert!(std::ptr::eq(
+        media_rep.tree.find_by_path("version").unwrap().desc,
+        MediaPlaylist::F.version.descriptor()
+    ));
+    assert!(std::ptr::eq(
+        media_rep
+            .tree
+            .find_by_path("independent_segments")
+            .unwrap()
+            .desc,
+        MediaPlaylist::F.independent_segments.descriptor()
+    ));
+
+    // Sibling nodes under every parent must have non-overlapping monotonic byte spans
+    for parent in &media_rep.tree.nodes {
+        let mut prev_end = parent.span.start.byte;
+        for child in media_rep
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(parent.id))
+        {
+            assert_eq!(child.depth, parent.depth + 1);
+            assert!(
+                child.span.start.byte >= prev_end,
+                "overlapping or out-of-order sibling {:?} after byte {prev_end} in:\n{}",
+                child,
+                media_rep.tree
+            );
+            assert!(child.span.end.byte <= parent.span.end.byte);
+            prev_end = child.span.end.byte;
+        }
+    }
+
+    let seg0_node = media_rep.tree.find_by_path("segment[0]").unwrap();
+    for (needle, expected_depth) in [
+        ("#EXT-X-DISCONTINUITY", 2u16),
+        ("init_a.mp4", 3u16),
+        ("2026-12-16T00:00:00Z", 2u16),
+        ("4096", 3u16),
+        ("# inside segment comment", 2u16),
+        ("seg0.m4s", 2u16),
+    ] {
+        let byte_pos = media_input.find(needle).unwrap();
+        let BitHit::Node(hit_id) = media_rep.tree.node_at_bit(BitPos::from_byte(byte_pos)) else {
+            panic!("expected node hit at `{needle}`");
+        };
+        assert_ne!(
+            hit_id, seg0_node.id,
+            "`node_at_bit` on `{needle}` must hit deep child, not outer segment[0]"
+        );
+        assert_eq!(media_rep.tree.get(hit_id).unwrap().depth, expected_depth);
+    }
+
+    // Per-segment part indices reset: [0, 1] for seg0, [0] for seg1, [0] for trailing_parts
+    let part_indices: Vec<Option<u32>> = media_rep
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| std::ptr::eq(n.desc, MediaSegment::F.parts.descriptor()))
+        .map(|n| n.index)
+        .collect();
+    assert_eq!(part_indices, vec![Some(0), Some(1), Some(0), Some(0)]);
+
+    // 3. Duplicate #EXT-X-VERSION rejected anywhere in Master or Media playlists
+    for dup_ver in [
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-VERSION:7\n",
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nv.m3u8\n#EXT-X-VERSION:7\n",
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-VERSION:8\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-VERSION:7\n#EXT-X-VERSION:7\n",
+    ] {
+        assert!(matches!(
+            parse_playlist(dup_ver),
+            Err(HlsFormatError::InvalidTag {
+                tag: "#EXT-X-VERSION",
+                ..
+            })
+        ));
+        assert!(matches!(
+            HlsPlaylist::inspect_text(dup_ver).parsed,
+            Err(HlsFormatError::InvalidTag {
+                tag: "#EXT-X-VERSION",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn rfc8216bis_unsigned_numeric_grammar_and_negative_zero_normalization() {
+    for invalid_num in [
+        "#EXTM3U\n#EXT-X-VERSION:+7\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:+2\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:+1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:-0.0,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:+1.0,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1e2,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:.,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART:DURATION=-0.0,URI=\"p.m4s\"\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=+0.5\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:+100@0\n#EXTINF:2.0,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@+0\n#EXTINF:2.0,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=+1000\nv.m3u8\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=+1920x1080\nv.m3u8\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1920x+1080\nv.m3u8\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000,FRAME-RATE=6e1\nv.m3u8\n",
+    ] {
+        assert!(
+            matches!(
+                parse_playlist(invalid_num),
+                Err(HlsFormatError::InvalidNumber { .. })
+            ),
+            "expected InvalidNumber for:\n{invalid_num}"
+        );
+        assert!(HlsPlaylist::inspect_text(invalid_num).parsed.is_err());
+    }
+
+    // Valid unsigned 0.0 parses cleanly with positive zero sign bit
+    let zero_seg =
+        MediaPlaylist::parse("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:0.0,\nseg.m4s\n").unwrap();
+    assert_eq!(zero_seg.segments[0].duration, 0.0);
+    assert!(!zero_seg.segments[0].duration.is_sign_negative());
+
+    // Writer normalizes `-0.0` so `#EXTINF:-0.0,` can never be emitted
+    let mut neg_zero_media = zero_seg;
+    neg_zero_media.segments[0].duration = -0.0;
+    let rendered = neg_zero_media.try_to_m3u8().unwrap();
+    assert!(rendered.contains("#EXTINF:0.0,\n"));
+    assert!(!rendered.contains("-0.0"));
+    let reparsed = MediaPlaylist::parse(&rendered).unwrap();
+    assert!(!reparsed.segments[0].duration.is_sign_negative());
+}

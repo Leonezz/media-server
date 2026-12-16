@@ -187,7 +187,41 @@ impl<'a> Attribute<'a> {
     }
 }
 
-pub(super) fn uint<'a, N>(
+pub(crate) fn parse_unsigned_uint<N>(raw: &str, context: &'static str) -> HlsFormatResult<N>
+where
+    N: FromStr<Err = ParseIntError>,
+{
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HlsFormatError::InvalidNumber {
+            context,
+            detail: format!("expected unsigned decimal digits, got `{raw}`"),
+        });
+    }
+    raw.parse::<N>().map_err(|e| HlsFormatError::InvalidNumber {
+        context,
+        detail: e.to_string(),
+    })
+}
+
+fn is_unsigned_decimal_float(raw: &str) -> bool {
+    let mut dots = 0usize;
+    let mut digits = 0usize;
+    for b in raw.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    digits > 0
+}
+
+pub(crate) fn uint<'a, N>(
     c: &mut impl TextCursor<'a>,
     field: FieldSpec,
     raw: &'a str,
@@ -196,11 +230,9 @@ pub(super) fn uint<'a, N>(
 where
     N: FromStr<Err = ParseIntError> + Copy + Into<u64> + InspectLabel,
 {
-    c.parse_uint_str(field, raw, |e: ParseIntError| {
-        HlsFormatError::InvalidNumber {
-            context,
-            detail: e.to_string(),
-        }
+    c.try_map_uint_str(field, raw, |s| {
+        let val = parse_unsigned_uint::<N>(s, context)?;
+        Ok((val.into(), val))
     })
 }
 
@@ -211,6 +243,12 @@ pub(super) fn float<'a, C: TextCursor<'a>>(
     context: &'static str,
 ) -> HlsFormatResult<f64> {
     c.try_map_float_str(field, raw, |s| {
+        if !is_unsigned_decimal_float(s) {
+            return Err(HlsFormatError::InvalidNumber {
+                context,
+                detail: format!("expected unsigned decimal float, got `{s}`"),
+            });
+        }
         let val = s
             .parse::<f64>()
             .map_err(|e| HlsFormatError::InvalidNumber {
@@ -223,6 +261,7 @@ pub(super) fn float<'a, C: TextCursor<'a>>(
                 detail: format!("non-finite or negative float `{s}`"),
             });
         }
+        let val = if val == 0.0 { 0.0 } else { val };
         Ok((val, val))
     })
 }
@@ -234,6 +273,12 @@ pub(super) fn positive_float<'a, C: TextCursor<'a>>(
     context: &'static str,
 ) -> HlsFormatResult<f64> {
     c.try_map_float_str(field, raw, |s| {
+        if !is_unsigned_decimal_float(s) {
+            return Err(HlsFormatError::InvalidNumber {
+                context,
+                detail: format!("expected unsigned positive decimal float, got `{s}`"),
+            });
+        }
         let val = s
             .parse::<f64>()
             .map_err(|e| HlsFormatError::InvalidNumber {

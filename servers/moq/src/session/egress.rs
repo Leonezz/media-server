@@ -50,6 +50,7 @@ pub(super) struct Egress {
     pub(super) subscription: Subscription,
     packager: MoqEgressEngine,
     tracks: Vec<SubscriberTrack>,
+    ended: bool,
 }
 
 impl Egress {
@@ -63,11 +64,21 @@ impl Egress {
             subscription,
             packager: MoqEgressEngine::default(),
             tracks: Vec::new(),
+            ended: false,
         };
         out.dispatch_pending(moqt, None)?;
         // An empty snapshot is valid. The session loop will receive the first
         // frame without delaying QUIC timers or unrelated request streams.
         Ok(out)
+    }
+
+    pub(super) const fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    pub(super) fn mark_ended(&mut self, moqt: &mut MoqtSessionEngine) {
+        self.ended = true;
+        moqt.finish_all_subgroups();
     }
 
     pub(super) fn subscribe(
@@ -97,6 +108,9 @@ impl Egress {
             }
         }
         self.tracks.push(track);
+        if self.ended {
+            moqt.finish_all_subgroups();
+        }
     }
 
     pub(super) fn is_subscribed(&self, request_id: RequestId) -> bool {

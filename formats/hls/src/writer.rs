@@ -58,7 +58,7 @@ fn check_uri_line(tag: &'static str, value: &str) -> HlsFormatResult<()> {
 }
 
 fn check_non_negative_f64(context: &'static str, value: f64) -> HlsFormatResult<()> {
-    if !value.is_finite() || value < 0.0 {
+    if !value.is_finite() || (value.is_sign_negative() && value != 0.0) {
         return Err(HlsFormatError::InvalidNumber {
             context,
             detail: format!("expected finite float >= 0.0, got `{value}`"),
@@ -332,15 +332,18 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
             format_duration(part_inf.part_target.max(0.000_001))
         )?;
     }
+    if let Some(ref map) = media.init_map {
+        write_init_map(out, map)?;
+    }
     if let Some(ref skip_info) = media.skip {
         write_skip_info(out, skip_info)?;
     }
 
-    let mut active_map: Option<&InitMap> = None;
-    if let Some(ref map) = media.init_map {
-        write_init_map(out, map)?;
-        active_map = Some(map);
-    }
+    let mut active_map: Option<&InitMap> = if media.skip.is_some() {
+        None
+    } else {
+        media.init_map.as_ref()
+    };
     for seg in &media.segments {
         if let Some(ref map) = seg.init_map
             && active_map != Some(map)
@@ -371,11 +374,18 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
         out.write_char('\n')?;
     }
 
-    if let Some(ref map) = media.trailing_init_map {
-        write_init_map(out, map)?;
-    }
-    if media.trailing_discontinuity {
+    if media.segments.is_empty() && media.trailing_discontinuity {
         out.write_str("#EXT-X-DISCONTINUITY\n")?;
+        if let Some(ref map) = media.trailing_init_map {
+            write_init_map(out, map)?;
+        }
+    } else {
+        if let Some(ref map) = media.trailing_init_map {
+            write_init_map(out, map)?;
+        }
+        if media.trailing_discontinuity {
+            out.write_str("#EXT-X-DISCONTINUITY\n")?;
+        }
     }
     for part in &media.trailing_parts {
         write_part(out, part)?;
@@ -496,7 +506,7 @@ fn write_rendition_report<W: Write>(out: &mut W, report: &RenditionReport) -> st
 }
 
 fn format_duration(val: f64) -> String {
-    let safe = if val.is_finite() && val >= 0.0 {
+    let safe = if val.is_finite() && val > 0.0 {
         val
     } else {
         0.0

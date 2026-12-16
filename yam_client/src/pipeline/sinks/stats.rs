@@ -241,6 +241,8 @@ pub fn spawn_stats_sink(kind: &'static str) -> MediaSinkHandle {
         tx,
         task,
         network: false,
+        recording: false,
+        abort: None,
     }
 }
 

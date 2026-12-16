@@ -56,9 +56,10 @@ pub fn spawn_protocol_push_sink(
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
     let (frame_tx, mut frame_rx) = mpsc::channel::<MediaFrame>(128);
+    let hard_cancel = CancellationToken::new();
+    let abort_handle = hard_cancel.clone();
     let task = tokio::spawn(async move {
         let started = Instant::now();
-        let hard_cancel = CancellationToken::new();
         let session = SessionOptions {
             cancellation: hard_cancel.clone(),
             ..Default::default()
@@ -350,5 +351,7 @@ pub fn spawn_protocol_push_sink(
         tx: frame_tx,
         task,
         network: true,
+        recording: false,
+        abort: Some(abort_handle),
     }
 }

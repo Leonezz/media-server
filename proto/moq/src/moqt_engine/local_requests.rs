@@ -177,6 +177,32 @@ impl MoqtSessionEngine {
             .is_some_and(|req| req.stream_id.is_none())
     }
 
+    /// Returns `true` while any locally initiated `SUBSCRIBE` has not yet received `SUBSCRIBE_OK`.
+    pub fn has_pending_subscribe_accept(&self) -> bool {
+        self.local.by_id.values().any(|req| {
+            matches!(
+                req.state,
+                RequestState::Subscribe {
+                    accepted: false,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Returns `true` while any locally initiated `SUBSCRIBE` or `FETCH` is still awaiting
+    /// acceptance or any inbound `Subgroup` / `Fetch` data stream has not yet reached `FIN`.
+    pub fn has_unsettled_pull_streams(&self) -> bool {
+        self.has_pending_subscribe_accept()
+            || self
+                .local
+                .by_id
+                .values()
+                .any(|req| matches!(req.state, RequestState::Fetching))
+            || !self.inbound_fetches.is_empty()
+            || !self.inbound_uni.is_empty()
+    }
+
     /// Bind a newly allocated QUIC bidirectional stream requested via `OpenBiRequestStream`.
     pub fn register_opened_bi_stream(&mut self, request_id: RequestId, stream_id: StreamId) {
         if let Some(trace) = self.local.bind(request_id, stream_id) {

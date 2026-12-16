@@ -195,7 +195,9 @@ fn invalid_switch_keeps_the_current_decode_boundary_and_declared_tail() {
         )
         .with_require_complete(ordered);
         engine.schedule_manifest_at(&url, xml, 0).unwrap();
+        assert!(engine.primary.schedule.awaiting_video_keyframe);
         take_segment(&mut engine, "/low-1.m4s");
+        engine.primary.schedule.awaiting_video_keyframe = false;
         let err = engine.set_preferred_layer(Some("high".into())).unwrap_err();
         if ordered {
             assert!(matches!(err, DashClientError::MissingSegment { number: 2 }));
@@ -400,7 +402,7 @@ fn dash_live_sliding_window_large_sequence_jump_advances_watermark_in_o_window()
         let t0 = (start_num - 1) * 1_000;
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
-<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" availabilityStartTime="2026-01-01T00:00:00Z" minimumUpdatePeriod="PT1S">
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" availabilityStartTime="1970-01-01T00:00:00Z" minimumUpdatePeriod="PT1S">
   <Period id="0" start="PT0S">
     <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
       <SegmentTemplate timescale="1000" startNumber="{start_num}" initialization="init.mp4" media="seg_$Number$.m4s">
@@ -1067,5 +1069,190 @@ fn anonymous_periods_without_start_zero_segment_init_skip_and_static_retry_switc
     assert!(matches!(
         retry_eng.next_action().unwrap(),
         DashAction::WaitThenReload { .. }
+    ));
+}
+
+#[test]
+fn initial_join_and_period_transition_reject_dependent_video_in_ordered_and_wait_before_ast() {
+    use client_utils::tap::NoopTap;
+    use mp4_adapter::live::FragmentMode;
+
+    const NON_IDR: &[u8] = &[0x41, 0x9A, 0x24, 0x6C];
+    let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((
+        &Sps::try_from(&sps).unwrap(),
+        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+    ))
+    .unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(NON_IDR)).unwrap();
+
+    // Build init + keyframe fragment #0 + dependent (P-frame only!) fragment #1.
+    let mut vmux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        max_fragment_duration_ns: 20_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    vmux.push_frame_traced(&MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(avcc)),
+        layer_id: None,
+    })
+    .unwrap();
+    let mut chunks = Vec::new();
+    for (idx, is_key) in [(0u64, true), (1u64, false)] {
+        chunks.extend(
+            vmux.push_frame_traced(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    if is_key {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(idx * 33_333_333),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![if is_key { idr.clone() } else { pframe.clone() }],
+                },
+            })
+            .unwrap()
+            .into_chunks(),
+        );
+    }
+    chunks.extend(vmux.flush_traced().unwrap());
+    let v_init = chunks.iter().find(|c| c.is_init).unwrap().bytes.clone();
+    let frags: Vec<Bytes> = chunks
+        .into_iter()
+        .filter(|c| !c.is_init)
+        .map(|c| c.bytes)
+        .collect();
+    assert_eq!(frags.len(), 2);
+
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    let two_periods_mpd = r#"<MPD type="static" profiles="on-demand" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period id="p0" duration="PT1S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="v0_init.mp4" media="v0_$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio" mimeType="audio/mp4">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="a0_init.mp4" media="a0_$Number$.m4s"/>
+          <Representation id="a" bandwidth="128"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" duration="PT1S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="v1_init.mp4" media="v1_$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+
+    // 1. Initial join in Ordered mode arms `Primary.awaiting_video_keyframe = true` (NOT `Audio`!)
+    //    and rejects a dependent P-frame initial segment; after consuming a keyframe segment in `p0`,
+    //    advancing into `p1` re-arms `Primary.awaiting_video_keyframe = true`!
+    let mut eng = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    assert!(eng.primary.schedule.awaiting_video_keyframe);
+    eng.schedule_manifest_at(&url, two_periods_mpd, 0).unwrap();
+    assert!(!eng.audio.as_ref().unwrap().schedule.awaiting_video_keyframe);
+
+    let now = Instant::now();
+    let mut tap = NoopTap;
+    let mut out = Vec::new();
+
+    // Feed `v_init` and verify dependent `frags[1]` is rejected on initial join!
+    let mut bad_eng = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    bad_eng
+        .track_input(DashTrackRole::Primary, false)
+        .push(&v_init, now, &mut tap, &mut out)
+        .unwrap();
+    assert!(
+        bad_eng
+            .track_input(DashTrackRole::Primary, false)
+            .push(&frags[1], now, &mut tap, &mut out)
+            .is_err()
+    );
+
+    // On `eng`, consume keyframe `frags[0]` in `p0` (clearing `awaiting_video_keyframe`), then advance to `p1`!
+    loop {
+        let act = eng.next_action().unwrap();
+        match act {
+            DashAction::FetchInit { role, url: u } => {
+                if role == DashTrackRole::Primary {
+                    eng.track_input(role, false)
+                        .push(&v_init, now, &mut tap, &mut out)
+                        .unwrap();
+                }
+                eng.note_init_fetched(role, &u);
+                if u.path().ends_with("v1_init.mp4") {
+                    break;
+                }
+            }
+            DashAction::FetchSegment { role, number, .. } => {
+                if role == DashTrackRole::Primary {
+                    eng.track_input(role, false)
+                        .push(&frags[0], now, &mut tap, &mut out)
+                        .unwrap();
+                    assert!(!eng.primary.schedule.awaiting_video_keyframe);
+                }
+                eng.note_segment_fetched(role, number);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+    assert_eq!(eng.active_period_id.as_deref(), Some("p1"));
+    assert!(
+        eng.primary.schedule.awaiting_video_keyframe,
+        "Period transition must re-arm awaiting_video_keyframe on Primary"
+    );
+    assert!(
+        eng.track_input(DashTrackRole::Primary, false)
+            .push(&frags[1], now, &mut tap, &mut out)
+            .is_err()
+    );
+
+    // 2. Dynamic MPD before `availabilityStartTime` (`elapsed = -0.8s < 0.0`): does NOT emit
+    //    `FetchInit` or expand finite `<SegmentTimeline>` segments prematurely, and bounds `WaitThenReload`!
+    let ast_ms = parse_rfc3339_ms("2026-01-01T00:00:10Z").unwrap();
+    let pre_ast_mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="2026-01-01T00:00:10Z" minimumUpdatePeriod="PT10S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="2"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut pre_eng = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    pre_eng
+        .schedule_manifest_at(&url, pre_ast_mpd, ast_ms - 800)
+        .unwrap();
+    match pre_eng.next_action().unwrap() {
+        DashAction::WaitThenReload { delay, .. } => {
+            assert_eq!(delay, Duration::from_millis(800));
+        }
+        other => panic!("expected WaitThenReload before AST, got {other:?}"),
+    }
+    assert!(!pre_eng.primary.schedule.initial_sync_done);
+
+    // Once wall-clock reaches `AST`, `FetchInit` and segments are emitted normally!
+    pre_eng
+        .schedule_manifest_at(&url, pre_ast_mpd, ast_ms + 3_000)
+        .unwrap();
+    assert!(matches!(
+        pre_eng.next_action().unwrap(),
+        DashAction::FetchInit {
+            role: DashTrackRole::Primary,
+            ..
+        }
     ));
 }

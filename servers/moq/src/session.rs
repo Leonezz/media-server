@@ -108,7 +108,7 @@ impl MoqSessionTask {
                 break;
             }
             if let Some(deadline) = self.drain_until {
-                if !self.driver.has_pending_subgroups() {
+                if !self.driver.has_pending_subgroups() && self.admissions.is_idle() {
                     close_reason = "upstream_ended";
                     break;
                 }
@@ -137,7 +137,7 @@ impl MoqSessionTask {
                     };
                     self.driver.handle_connection_event(event);
                 }
-                result = self.admissions.next(), if self.drain_until.is_none() => {
+                result = self.admissions.next() => {
                     if let Some(moqt)=self.driver.moqt_mut(){
                         self.admissions.complete(&mut self.bindings,moqt,result);
                     }
@@ -146,6 +146,13 @@ impl MoqSessionTask {
                     match maybe_in {
                         Some(SessionInput::ConnectionEvent(ev)) => {
                             self.driver.handle_connection_event(*ev);
+                            for _ in 0..32 {
+                                let Ok(SessionInput::ConnectionEvent(next_ev)) = self.rx.try_recv()
+                                else {
+                                    break;
+                                };
+                                self.driver.handle_connection_event(*next_ev);
+                            }
                         }
                         None => {
                             close_reason = "server_shutdown";
@@ -168,7 +175,7 @@ impl MoqSessionTask {
                             // CONNECTION_CLOSE is not ordered after stream data.
                             // Only signal clean EOF after the peer ACKs the tail.
                             if let Some(moqt) = self.driver.moqt_mut() {
-                                moqt.finish_all_subgroups();
+                                self.bindings.mark_egress_ended(moqt);
                             }
                             self.drain_until = Some(time::Instant::now() + SUBSCRIPTION_DRAIN_TIMEOUT);
                         }
@@ -255,7 +262,7 @@ impl MoqSessionTask {
                 }
             }
 
-            let had_moqt_events = self.drain_until.is_none() && !poll.moqt_events.is_empty();
+            let had_moqt_events = !poll.moqt_events.is_empty();
             if had_moqt_events && let Some(moqt) = self.driver.moqt_mut() {
                 for event in poll.moqt_events {
                     self.admissions

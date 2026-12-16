@@ -101,6 +101,7 @@ pub(super) struct Publisher {
     next_alias: u64,
     namespace_requested_at: Option<Instant>,
     namespace_accepted: bool,
+    subscribed_tracks: HashSet<MoqStandardTrackKind>,
     subscribers: Vec<PeerTrackSubscription>,
     drain: Option<PublishDrain>,
     subgroups_finished: bool,
@@ -118,11 +119,18 @@ impl Publisher {
             next_alias: 1,
             namespace_requested_at: None,
             namespace_accepted: false,
+            subscribed_tracks: HashSet::new(),
             subscribers: Vec::new(),
             drain: None,
             subgroups_finished: false,
             failure: None,
         }
+    }
+
+    pub(super) fn is_subscribed_media_alias(&self, alias: TrackAlias) -> bool {
+        self.subscribers
+            .iter()
+            .any(|sub| sub.track_alias == alias && sub.track_kind != MoqStandardTrackKind::Catalog)
     }
 
     pub(super) fn accept_namespace(&mut self) {
@@ -165,7 +173,7 @@ impl Publisher {
             .min()
     }
 
-    fn ready_to_finish(&self, publish_mode: MoqPublishMode) -> bool {
+    fn ready_to_finish(&self, publish_mode: MoqPublishMode, has_pending_subgroups: bool) -> bool {
         if self.failure.is_some()
             || self.drain.is_none()
             || self.subgroups_finished
@@ -180,7 +188,35 @@ impl Publisher {
                     Some(PublishTrackState::Accepted { .. })
                 )
             }),
-            MoqPublishMode::PublishNamespace => self.namespace_accepted,
+            MoqPublishMode::PublishNamespace => {
+                if !self.namespace_accepted {
+                    return false;
+                }
+                if self.produced.is_empty() {
+                    return true;
+                }
+                let has_produced_media = self
+                    .produced
+                    .iter()
+                    .any(|&tk| tk != MoqStandardTrackKind::Catalog);
+                if !has_produced_media {
+                    return self
+                        .subscribed_tracks
+                        .contains(&MoqStandardTrackKind::Catalog);
+                }
+                let all_media_subscribed = self
+                    .produced
+                    .iter()
+                    .filter(|&&tk| tk != MoqStandardTrackKind::Catalog)
+                    .all(|tk| self.subscribed_tracks.contains(tk));
+                if all_media_subscribed {
+                    return true;
+                }
+                let any_media_subscribed = self.produced.iter().any(|&tk| {
+                    tk != MoqStandardTrackKind::Catalog && self.subscribed_tracks.contains(&tk)
+                });
+                any_media_subscribed && !has_pending_subgroups
+            }
         }
     }
 }
@@ -199,6 +235,11 @@ impl<T: WireTap> MoqClientEngine<T> {
         now: Instant,
         publish_mode: MoqPublishMode,
     ) -> Result<(), PublishFailure> {
+        if self.publisher.drain.is_some()
+            && let Some(moqt) = self.driver.moqt_mut()
+        {
+            moqt.set_evict_stale_video_groups(false);
+        }
         if publish_mode == MoqPublishMode::PublishNamespace {
             let auth = self.auth_params();
             let ns = self.namespace.clone();
@@ -255,11 +296,20 @@ impl<T: WireTap> MoqClientEngine<T> {
         {
             return false;
         }
+        let mut progressed = false;
         for _ in 0..32 {
+            if let Some(MoqEgressEvent::Object(obj)) = self.publisher.queued.front()
+                && obj.track == MoqStandardTrackKind::Video
+                && obj.object_id.0 == 0
+                && self.driver.is_video_group_window_full()
+            {
+                break;
+            }
             let Some(event) = self.publisher.queued.pop_front() else {
                 break;
             };
             self.publisher.queued_bytes -= egress_event_bytes(&event);
+            progressed = true;
             let ended = matches!(event, MoqEgressEvent::GroupEnded { .. });
             if let Err(error) = self.dispatch_egress_event(now, event) {
                 self.fail_publish(error);
@@ -269,7 +319,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 break;
             }
         }
-        true
+        progressed
     }
 
     /// Returns `true` when both the unaccepted track queue and the QUIC outbound queue
@@ -282,6 +332,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             && (!self.setup_completed || self.publisher.queued.is_empty())
             && bytes < PENDING_ACCEPT_SOFT_BYTES
             && self.driver.can_accept_application_send()
+            && !self.driver.is_video_group_window_full()
     }
 
     pub(crate) fn publish_negotiation_deadline(
@@ -311,7 +362,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             return Err(PublishFailure::InputClosed.into());
         }
         let events = self.publisher.packager.push_frame(frame)?;
-        if !self.setup_completed || !self.publisher.queued.is_empty() {
+        if !self.setup_completed {
             let add_bytes: usize = events.iter().map(egress_event_bytes).sum();
             let (cur_events, cur_bytes) = self.publisher.queued_counts();
             if cur_events.saturating_add(events.len()) > MAX_PENDING_ACCEPT_EVENTS
@@ -328,15 +379,75 @@ impl<T: WireTap> MoqClientEngine<T> {
             self.publisher.queued.extend(events);
             return Ok(());
         }
+
+        let publish_tracks = matches!(
+            self.mode,
+            MoqSessionMode::Push {
+                publish_mode: MoqPublishMode::PublishTracks,
+                ..
+            }
+        );
+        let has_shared_queue = !self.publisher.queued.is_empty();
+        let mut add_events = 0usize;
+        let mut add_bytes = 0usize;
+        for ev in &events {
+            let tk = match ev {
+                MoqEgressEvent::GroupEnded { track, .. } => *track,
+                MoqEgressEvent::Object(obj) => obj.track,
+            };
+            let will_queue = if publish_tracks {
+                match self.publisher.tracks.get(&tk) {
+                    Some(PublishTrackState::Accepted { .. }) => has_shared_queue,
+                    Some(PublishTrackState::PendingAccept { .. }) | None => true,
+                }
+            } else {
+                has_shared_queue
+            };
+            if will_queue {
+                add_events = add_events.saturating_add(1);
+                add_bytes = add_bytes.saturating_add(egress_event_bytes(ev));
+            }
+        }
+        if add_events > 0 {
+            let (cur_events, cur_bytes) = self.publisher.queued_counts();
+            if cur_events.saturating_add(add_events) > MAX_PENDING_ACCEPT_EVENTS
+                || cur_bytes.saturating_add(add_bytes) > MAX_PENDING_ACCEPT_BYTES
+            {
+                return Err(PublishFailure::QueueFull.into());
+            }
+        }
+
         for ev in &events {
             if let MoqEgressEvent::Object(obj) = ev {
                 self.publisher.produced.insert(obj.track);
             }
         }
         for ev in events {
-            if let Err(error) = self.dispatch_egress_event(now, ev) {
-                self.publisher.failure = Some(error);
-                return Err(error.into());
+            let tk = match &ev {
+                MoqEgressEvent::GroupEnded { track, .. } => *track,
+                MoqEgressEvent::Object(obj) => obj.track,
+            };
+            let queue_to_shared = if publish_tracks {
+                matches!(
+                    self.publisher.tracks.get(&tk),
+                    Some(PublishTrackState::Accepted { .. })
+                ) && !self.publisher.queued.is_empty()
+            } else {
+                !self.publisher.queued.is_empty()
+            };
+            if queue_to_shared {
+                let ev_bytes = egress_event_bytes(&ev);
+                self.publisher.queued_bytes = self.publisher.queued_bytes.saturating_add(ev_bytes);
+                self.publisher.queued.push_back(ev);
+            } else {
+                let ended = matches!(ev, MoqEgressEvent::GroupEnded { .. });
+                if let Err(error) = self.dispatch_egress_event(now, ev) {
+                    self.publisher.failure = Some(error);
+                    return Err(error.into());
+                }
+                if ended {
+                    self.drive(now);
+                }
             }
         }
         self.drive(now);
@@ -345,6 +456,9 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Request graceful push drain after the caller finishes feeding all [`MediaFrame`]s.
     pub fn begin_graceful_push_drain(&mut self, now: Instant) {
+        if let Some(moqt) = self.driver.moqt_mut() {
+            moqt.set_evict_stale_video_groups(false);
+        }
         self.publisher
             .drain
             .get_or_insert_with(|| PublishDrain::new(now, self.driver.stream_progress()));
@@ -544,6 +658,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
         let range =
             SubscriptionRange::new(filter, self.publisher.packager.largest_location(track_kind));
+        self.publisher.subscribed_tracks.insert(track_kind);
         self.publisher.subscribers.push(PeerTrackSubscription {
             request_id: req.request_id,
             range,
@@ -558,6 +673,12 @@ impl<T: WireTap> MoqClientEngine<T> {
                     self.transmit_packaged_object(now, alias, group_order, &obj);
                 }
             }
+        }
+        if self.publisher.drain.is_some()
+            && self.publisher.queued.is_empty()
+            && let Some(moqt) = self.driver.moqt_mut()
+        {
+            moqt.finish_all_subgroups();
         }
     }
 
@@ -712,8 +833,26 @@ impl<T: WireTap> MoqClientEngine<T> {
             return false;
         };
 
-        if !self.publisher.ready_to_finish(publish_mode) {
-            return false;
+        let mut flushed_open_fins = false;
+        if publish_mode == MoqPublishMode::PublishNamespace
+            && self.publisher.failure.is_none()
+            && self.publisher.drain.is_some()
+            && !self.publisher.subgroups_finished
+            && self.publisher.queued.is_empty()
+            && self.publisher.namespace_accepted
+            && let Some(moqt) = self.driver.moqt_mut()
+            && moqt.has_unfinished_subgroups()
+        {
+            moqt.finish_all_subgroups();
+            flushed_open_fins = true;
+        }
+
+        let has_pending_subgroups = self.driver.has_pending_subgroups();
+        if !self
+            .publisher
+            .ready_to_finish(publish_mode, has_pending_subgroups)
+        {
+            return flushed_open_fins;
         }
 
         if let Some(moqt) = self.driver.moqt_mut() {

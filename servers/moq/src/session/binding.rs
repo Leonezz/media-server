@@ -74,6 +74,16 @@ impl SessionBindings {
         self.bound.as_ref()?.egress.as_ref()
     }
 
+    pub(super) fn is_egress_draining(&self) -> bool {
+        self.egress().is_some_and(Egress::is_ended)
+    }
+
+    pub(super) fn mark_egress_ended(&mut self, moqt: &mut MoqtSessionEngine) {
+        if let Some(egress) = self.bound.as_mut().and_then(|b| b.egress.as_mut()) {
+            egress.mark_ended(moqt);
+        }
+    }
+
     pub(super) fn receivers(&mut self) -> (Option<&mut Ingest>, Option<&mut Egress>) {
         match self.bound.as_mut() {
             Some(bound) => (bound.ingest.as_mut(), bound.egress.as_mut()),
@@ -321,8 +331,13 @@ impl SessionBindings {
             .as_ref()
             .is_some_and(|bound| bound.publication.stream_id != id)
         {
+            let code = if self.is_egress_draining() {
+                RequestErrorCode::GoingAway
+            } else {
+                RequestErrorCode::NotSupported
+            };
             return Err((
-                RequestErrorCode::NotSupported,
+                code,
                 "only one stream per MoQ session is supported".to_owned(),
             ));
         }

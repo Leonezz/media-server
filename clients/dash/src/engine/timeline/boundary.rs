@@ -10,7 +10,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(in crate::engine) struct TrackExtent {
     timescale: u64,
-    start_number: u64,
+    pub(in crate::engine) start_number: u64,
     tail: Tail,
 }
 
@@ -22,6 +22,7 @@ enum Tail {
     Timeline {
         pto: u64,
         base: u64,
+        first_t: u64,
         end: u64,
         next_number: u64,
         repeat: Option<u64>,
@@ -45,6 +46,8 @@ impl TrackExtent {
         next_number: u64,
         frame_ticks: u64,
     ) -> Self {
+        let pto = tpl.presentation_time_offset.unwrap_or(0);
+        let first_t = tpl.timeline.first().and_then(|s| s.t).unwrap_or(pto);
         let repeat = tpl
             .timeline
             .last()
@@ -54,8 +57,9 @@ impl TrackExtent {
             timescale: tpl.timescale,
             start_number: tpl.start_number,
             tail: Tail::Timeline {
-                pto: tpl.presentation_time_offset.unwrap_or(0),
+                pto,
                 base,
+                first_t,
                 end,
                 next_number,
                 repeat,
@@ -64,7 +68,7 @@ impl TrackExtent {
         }
     }
 
-    pub(super) fn origin(self, tpl: &SegmentTemplate) -> Option<u64> {
+    pub(in crate::engine) fn origin(self, tpl: &SegmentTemplate) -> Option<u64> {
         match self.tail {
             Tail::Timeline { pto, base, .. }
                 if self.timescale == tpl.timescale
@@ -73,6 +77,53 @@ impl TrackExtent {
                 Some(base)
             }
             _ => None,
+        }
+    }
+
+    pub(in crate::engine) fn can_continue_to(self, next: &SegmentTemplate) -> bool {
+        if next.start_number < self.start_number {
+            return false;
+        }
+        match self.tail {
+            Tail::Fixed { .. } => next.timeline.is_empty(),
+            Tail::Timeline {
+                pto,
+                first_t,
+                end,
+                next_number,
+                repeat,
+                ..
+            } => {
+                if next.duration.is_some() && next.timeline.is_empty() {
+                    return false;
+                }
+                let Some(first_entry) = next.timeline.first() else {
+                    return true;
+                };
+                let next_first_t = first_entry.t.unwrap_or(pto);
+                if next_first_t < first_t {
+                    return false;
+                }
+                if repeat.is_some() {
+                    return true;
+                }
+                let mut cur_t: Option<u64> = None;
+                let mut next_end = next_first_t;
+                let mut exclusive_num = next.start_number;
+                for entry in &next.timeline {
+                    let r = entry.r.unwrap_or(0);
+                    if r < 0 {
+                        return true;
+                    }
+                    let count = (r as u64).saturating_add(1);
+                    let t0 = entry.t.or(cur_t).unwrap_or(pto);
+                    let end_t = t0.saturating_add(count.saturating_mul(entry.d));
+                    cur_t = Some(end_t);
+                    next_end = next_end.max(end_t);
+                    exclusive_num = exclusive_num.saturating_add(count);
+                }
+                next_end >= end && exclusive_num >= next_number
+            }
         }
     }
 
@@ -117,8 +168,33 @@ impl TrackExtent {
     }
 }
 
-/// Rounding is strictly less than one sample, expressed in the template's clock.
-/// Without an advertised rate or a recognizable cadence, do not guess a time tolerance.
+pub(in crate::engine) fn min_timeline_d(tpl: &SegmentTemplate) -> Option<u64> {
+    tpl.timeline.iter().map(|s| s.d).filter(|&d| d > 0).min()
+}
+
+/// Fallback sub-segment frame rounding bound (`<= 50ms` AND strictly `< min_seg_d / 2`)
+/// when `@frameRate` / `@audioSamplingRate` is omitted.
+fn fallback_subsegment_ticks(tpl: &SegmentTemplate) -> u64 {
+    let fifty_ms = u64::try_from((u128::from(tpl.timescale) * 50) / 1000).unwrap_or(0);
+    match min_timeline_d(tpl) {
+        Some(min_d) => fifty_ms.min(min_d / 2),
+        None => fifty_ms,
+    }
+}
+
+fn observable_audio_cadence(tpl: &SegmentTemplate, candidates: &[u64]) -> Option<u64> {
+    if !(7350..=192000).contains(&tpl.timescale) {
+        return None;
+    }
+    candidates.iter().copied().find(|&d| {
+        tpl.timeline
+            .windows(2)
+            .any(|pair| pair[0].d.abs_diff(pair[1].d) == d)
+            && tpl.timeline.iter().all(|s| s.d.is_multiple_of(d))
+    })
+}
+
+/// Rounding is strictly less than one sample/frame, expressed in the template's clock.
 pub(super) fn frame_ticks(source: Selection<'_>) -> u64 {
     let Selection {
         aset,
@@ -128,57 +204,74 @@ pub(super) fn frame_ticks(source: Selection<'_>) -> u64 {
     let scale = u128::from(tpl.timescale);
     if !source.audio_only() {
         let Some(rate) = rep.frame_rate.as_deref() else {
-            return 0;
+            return fallback_subsegment_ticks(tpl);
         };
         let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
         let (Ok(num), Ok(den)) = (num.parse::<u32>(), den.parse::<u32>()) else {
-            return 0;
+            return fallback_subsegment_ticks(tpl);
         };
-        return u64::try_from(
-            (scale * u128::from(den))
-                .checked_div(u128::from(num))
-                .unwrap_or(0),
-        )
-        .unwrap_or(0);
-    }
-    let codec = rep.codecs.as_deref().or(aset.codecs.as_deref());
-    if codec.is_some_and(|name| !name.eq_ignore_ascii_case("mp4a.40.2")) {
-        return 0;
-    }
-    let Some(rate) = rep
-        .audio_sampling_rate
-        .filter(|&rate| codec.is_some() && rate != 0)
-    else {
-        // Some MPDs only expose the audio sample clock. Consecutive segment
-        // durations differing by one AAC frame make that cadence observable.
-        if !(7350..=192000).contains(&tpl.timescale)
-            || rep
-                .audio_sampling_rate
-                .is_some_and(|rate| u64::from(rate) != tpl.timescale)
-        {
-            return 0;
+        if num == 0 || den == 0 {
+            return fallback_subsegment_ticks(tpl);
         }
-        return [960, 1024]
-            .into_iter()
-            .find(|&d| {
-                tpl.timeline
-                    .windows(2)
-                    .any(|pair| pair[0].d.abs_diff(pair[1].d) == d)
-                    && tpl.timeline.iter().all(|s| s.d.is_multiple_of(d))
-            })
-            .unwrap_or(0);
-    };
-    let rate = u128::from(rate);
-    let aligned = |samples: u128| {
-        tpl.timeline
-            .iter()
-            .all(|s| (u128::from(s.d) * rate).is_multiple_of(samples * scale))
-    };
-    // AAC-LC can signal 960 or 1024 samples. Use the shorter bound when ambiguous.
-    let samples = if aligned(1024) && !aligned(960) {
-        1024
-    } else {
-        960
-    };
-    u64::try_from(samples * scale / rate).unwrap_or(0)
+        return u64::try_from((scale * u128::from(den)).div_ceil(u128::from(num))).unwrap_or(0);
+    }
+
+    let codec = rep.codecs.as_deref().or(aset.codecs.as_deref());
+    let codec_lc = codec.map(str::to_ascii_lowercase);
+    if codec_lc
+        .as_deref()
+        .is_some_and(|c| c == "opus" || c.starts_with("opus."))
+    {
+        let sixty_ms = u64::try_from((scale * 60) / 1000).unwrap_or(0);
+        let twenty_ms = u64::try_from(scale / 50).unwrap_or(0);
+        return match min_timeline_d(tpl) {
+            Some(min_d) => sixty_ms.min(min_d / 2),
+            None => twenty_ms,
+        };
+    }
+
+    let is_he_aac = codec_lc
+        .as_deref()
+        .is_some_and(|c| c.starts_with("mp4a.40.5") || c.starts_with("mp4a.40.29"));
+    let is_aac = is_he_aac
+        || codec_lc
+            .as_deref()
+            .is_some_and(|c| c == "mp4a.40.2" || c.starts_with("mp4a"));
+
+    if let Some(rate) = rep.audio_sampling_rate.filter(|&rate| is_aac && rate != 0) {
+        let rate_u = u128::from(rate);
+        let aligned = |samples: u128| {
+            tpl.timeline
+                .iter()
+                .all(|s| (u128::from(s.d) * rate_u).is_multiple_of(samples * scale))
+        };
+        let samples: u128 = if is_he_aac && rate >= 32_000 {
+            if aligned(1920) && !aligned(2048) {
+                1920
+            } else {
+                2048
+            }
+        } else if aligned(1024) && !aligned(960) {
+            1024
+        } else {
+            960
+        };
+        return u64::try_from(samples * scale / rate_u).unwrap_or(0);
+    }
+
+    if rep
+        .audio_sampling_rate
+        .is_none_or(|rate| u64::from(rate) == tpl.timescale)
+    {
+        let candidates: &[u64] = if is_he_aac {
+            &[1920, 2048, 960, 1024]
+        } else {
+            &[960, 1024]
+        };
+        if let Some(observed) = observable_audio_cadence(tpl, candidates) {
+            return observed;
+        }
+    }
+
+    fallback_subsegment_ticks(tpl)
 }

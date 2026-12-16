@@ -225,14 +225,34 @@ impl<T: WireTap> MoqClient<T> {
             .checked_add(self.config.setup_timeout)
             .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("setup"))?
             .into_std();
-        let (udp, mut engine) = time::timeout_at(
-            time::Instant::from_std(setup_deadline),
-            self.config
-                .session
-                .until_cancelled(self.bind_and_connect(url, mode)),
+        let mut early_controls = std::collections::VecDeque::new();
+        let (udp, mut engine) = match await_setup_with_controls(
+            setup_deadline,
+            &self.config.session,
+            &mut control_rx,
+            &mut early_controls,
+            "subscribe setup",
+            self.bind_and_connect(url, mode),
         )
-        .await
-        .map_err(|_| MoqClientError::Timeout("subscribe setup"))??;
+        .await?
+        {
+            SetupOutcome::Connected(pair) => pair,
+            SetupOutcome::Stopped => return Ok(()),
+        };
+        for cmd in early_controls {
+            match cmd {
+                MoqControl::Client(ClientControl::Stop) => return Ok(()),
+                MoqControl::Client(ClientControl::RequestKeyFrame) => {
+                    let _ = engine.request_keyframe(Instant::now());
+                }
+                MoqControl::Client(ClientControl::SelectLayer(track_name)) => {
+                    engine.select_video_track(Instant::now(), track_name);
+                }
+                MoqControl::Fetch { mode, group_order } => {
+                    let _ = engine.send_fetch(Instant::now(), mode, group_order);
+                }
+            }
+        }
         let mut tx_buf = Vec::with_capacity(65536);
         let mut rx_buf = vec![0u8; 65536];
 
@@ -250,6 +270,11 @@ impl<T: WireTap> MoqClient<T> {
                         let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
                     }
+                    MoqClientEngineEvent::ProtocolError(reason) => {
+                        engine.close(time::Instant::now().into_std(), &reason);
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        return Err(moq_proto::errors::MoqProtoError::Protocol(reason).into());
+                    }
                     MoqClientEngineEvent::Closed(reason) => {
                         let drained = drain_delivery_before_exit(
                             &self.config.session,
@@ -258,7 +283,9 @@ impl<T: WireTap> MoqClient<T> {
                         )
                         .await;
                         return match reason {
-                            ConnectionClose::UpstreamEnded if engine.is_setup_completed() => {
+                            ConnectionClose::UpstreamEnded
+                                if engine.can_accept_clean_upstream_eof() =>
+                            {
                                 drained
                             }
                             _ => Err(MoqClientError::ConnectionClosed(reason)),
@@ -276,7 +303,7 @@ impl<T: WireTap> MoqClient<T> {
             let now = time::Instant::now().into_std();
             engine.drive(now);
             let mut next_deadline = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
-            if !engine.is_setup_completed() {
+            if !engine.is_subscribe_setup_completed() {
                 let now = time::Instant::now().into_std();
                 if now >= setup_deadline {
                     engine.close(now, "subscribe setup timeout");
@@ -387,6 +414,11 @@ impl<T: WireTap> MoqClient<T> {
                         let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
                     }
+                    MoqClientEngineEvent::ProtocolError(reason) => {
+                        engine.close(time::Instant::now().into_std(), &reason);
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        return Err(moq_proto::errors::MoqProtoError::Protocol(reason).into());
+                    }
                     MoqClientEngineEvent::Closed(reason) => {
                         return Err(MoqClientError::ConnectionClosed(reason));
                     }
@@ -467,14 +499,20 @@ impl<T: WireTap> MoqClient<T> {
             .checked_add(self.config.setup_timeout)
             .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("setup"))?
             .into_std();
-        let (udp, mut engine) = time::timeout_at(
-            time::Instant::from_std(setup_deadline),
-            self.config
-                .session
-                .until_cancelled(self.bind_and_connect(url, mode)),
+        let mut early_controls = std::collections::VecDeque::new();
+        let (udp, mut engine) = match await_setup_with_controls(
+            setup_deadline,
+            &self.config.session,
+            &mut control_rx,
+            &mut early_controls,
+            "publish setup",
+            self.bind_and_connect(url, mode),
         )
-        .await
-        .map_err(|_| MoqClientError::Timeout("publish setup"))??;
+        .await?
+        {
+            SetupOutcome::Connected(pair) => pair,
+            SetupOutcome::Stopped => return Ok(()),
+        };
         let mut tx_buf = Vec::with_capacity(65536);
         let mut rx_buf = vec![0u8; 65536];
         let mut active_frame_rx = Some(frame_rx);
@@ -494,6 +532,11 @@ impl<T: WireTap> MoqClient<T> {
                         engine.close(time::Instant::now().into_std(), "publish rejected");
                         let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
+                    }
+                    MoqClientEngineEvent::ProtocolError(reason) => {
+                        engine.close(time::Instant::now().into_std(), &reason);
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        return Err(moq_proto::errors::MoqProtoError::Protocol(reason).into());
                     }
                     MoqClientEngineEvent::PublishFailed(error) => {
                         engine.close(time::Instant::now().into_std(), "publication failed");
@@ -517,6 +560,8 @@ impl<T: WireTap> MoqClient<T> {
             let now = time::Instant::now().into_std();
             if !engine.is_setup_completed() {
                 if now >= setup_deadline {
+                    engine.close(now, "publish setup timeout");
+                    let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                     return Err(MoqClientError::Timeout("publish setup"));
                 }
                 next_deadline =
@@ -798,5 +843,102 @@ async fn sleep_until_optional(deadline: Option<Instant>) {
     match deadline {
         Some(d) => time::sleep_until(time::Instant::from_std(d)).await,
         None => pending().await,
+    }
+}
+
+enum SetupOutcome<V> {
+    Connected(V),
+    Stopped,
+}
+
+async fn await_setup_with_controls<V, C: Into<MoqControl>>(
+    setup_deadline: Instant,
+    session: &client_utils::sink::SessionOptions,
+    control_rx: &mut Option<mpsc::Receiver<C>>,
+    early_controls: &mut std::collections::VecDeque<MoqControl>,
+    timeout_stage: &'static str,
+    fut: impl std::future::Future<Output = MoqClientResult<V>>,
+) -> MoqClientResult<SetupOutcome<V>> {
+    tokio::pin!(fut);
+    let deadline = time::Instant::from_std(setup_deadline);
+    loop {
+        tokio::select! {
+            biased;
+            _ = session.cancellation.cancelled() => {
+                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+            }
+            _ = time::sleep_until(deadline) => {
+                return Err(MoqClientError::Timeout(timeout_stage));
+            }
+            ctrl = recv_optional_control(control_rx) => {
+                match ctrl.map(Into::into) {
+                    Some(MoqControl::Client(ClientControl::Stop)) => {
+                        return Ok(SetupOutcome::Stopped);
+                    }
+                    Some(other) => {
+                        if early_controls.len() < 32 {
+                            early_controls.push_back(other);
+                        }
+                    }
+                    None => {
+                        *control_rx = None;
+                    }
+                }
+            }
+            res = &mut fut => {
+                return res.map(SetupOutcome::Connected);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use client_utils::{errors::ClientUtilsError, sink::SessionOptions};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn await_setup_with_controls_honors_stop_and_cancellation_during_dns_connect() {
+        let session = SessionOptions::default();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+        let mut control_rx = Some(ctrl_rx);
+        let mut early = VecDeque::new();
+        ctrl_tx.send(ClientControl::RequestKeyFrame).await.unwrap();
+        ctrl_tx.send(ClientControl::Stop).await.unwrap();
+
+        let outcome = await_setup_with_controls(
+            Instant::now() + Duration::from_secs(5),
+            &session,
+            &mut control_rx,
+            &mut early,
+            "subscribe setup",
+            pending::<MoqClientResult<()>>(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, SetupOutcome::Stopped));
+        assert_eq!(early.len(), 1);
+
+        let cancel_session = SessionOptions::default();
+        cancel_session.cancellation.cancel();
+        let mut no_ctrl: Option<mpsc::Receiver<ClientControl>> = None;
+        let err = await_setup_with_controls(
+            Instant::now() + Duration::from_secs(5),
+            &cancel_session,
+            &mut no_ctrl,
+            &mut VecDeque::new(),
+            "publish setup",
+            pending::<MoqClientResult<()>>(),
+        )
+        .await
+        .err()
+        .expect("cancelled token must fail setup");
+        assert!(matches!(
+            err,
+            MoqClientError::ClientUtils(ClientUtilsError::Cancelled)
+        ));
     }
 }

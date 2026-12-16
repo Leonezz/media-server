@@ -69,7 +69,7 @@ impl Subgroup {
 pub(super) struct SubgroupWrites {
     active: HashMap<StreamId, Subgroup>,
     totals: StreamProgress,
-    stopped: Option<StoppedSubgroup>,
+    stopped: Vec<StoppedSubgroup>,
 }
 
 impl SubgroupWrites {
@@ -132,18 +132,18 @@ impl SubgroupWrites {
         }
     }
 
+    pub(super) fn evicted(&mut self, id: StreamId) {
+        let _ = self.retire(id);
+    }
+
     pub(super) fn stopped(&mut self, id: StreamId, code: StreamResetErrorCode) {
         if let Some(key) = self.retire(id) {
-            self.cancel_open(key, code);
+            self.stopped.push(StoppedSubgroup { key, code });
         }
     }
 
-    pub(super) fn cancel_open(&mut self, key: OutboundSubgroupKey, code: StreamResetErrorCode) {
-        self.stopped.get_or_insert(StoppedSubgroup { key, code });
-    }
-
-    pub(super) fn take_stopped(&mut self) -> Option<StoppedSubgroup> {
-        self.stopped.take()
+    pub(super) fn take_stopped(&mut self) -> Vec<StoppedSubgroup> {
+        std::mem::take(&mut self.stopped)
     }
 }
 
@@ -176,7 +176,29 @@ mod tests {
         drop(suffix);
         writes.finished(id);
         assert_eq!(writes.progress(), before);
-        assert_eq!(writes.take_stopped().unwrap().key, key);
+        assert_eq!(
+            writes.take_stopped(),
+            vec![StoppedSubgroup {
+                key,
+                code: StreamResetErrorCode::Cancelled
+            }]
+        );
         assert!(!writes.pending());
+    }
+
+    #[test]
+    fn local_eviction_retires_active_stream_without_reporting_peer_stop_sending() {
+        let key = OutboundSubgroupKey {
+            track_alias: TrackAlias(3),
+            group_id: GroupId(0),
+            subgroup_id: SubgroupId(0),
+        };
+        let id = StreamId::new(Side::Client, Dir::Uni, 4);
+        let mut writes = SubgroupWrites::default();
+        writes.open(id, key);
+        assert!(writes.pending());
+        writes.evicted(id);
+        assert!(!writes.pending());
+        assert!(writes.take_stopped().is_empty());
     }
 }

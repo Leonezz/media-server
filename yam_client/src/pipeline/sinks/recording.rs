@@ -278,6 +278,8 @@ pub(super) fn spawn_recording(
         tx,
         task,
         network: false,
+        recording: true,
+        abort: None,
     }
 }
 

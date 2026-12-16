@@ -153,6 +153,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         let start = self.source.wire_pos(self.base_byte);
         let start_logical = self.source.logical_bits_read();
         let scope_id = self.builder.enter_scope(desc, index, start, S::BIT_ORDER);
+        let diags_before = self.builder.diagnostics_len();
         let res = f(self);
         self.source
             .flush_escapes(self.base_byte, self.builder.ebsp_escapes_mut());
@@ -169,6 +170,15 @@ impl<S: TracedBitSource> InspectBitReader<S> {
                 self.source.logical_bits_read(),
             )
         };
+        if let Err(ref err) = res
+            && self.builder.diagnostics_len() == diags_before
+        {
+            self.builder.push_diagnostic(
+                scope_id,
+                BitSpan::empty(end, S::BIT_ORDER),
+                err.to_string(),
+            );
+        }
         let eff = end_logical.saturating_sub(start_logical);
         self.builder.exit_scope(scope_id, end, eff, failed);
         res

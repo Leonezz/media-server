@@ -473,6 +473,7 @@ impl ByteCursor for InspectByteReader {
         let scope_id =
             self.builder
                 .enter_scope(desc, None, BitPos::from_byte(start_byte), BitOrder::Msb0);
+        let diags_before = self.builder.diagnostics_len();
 
         let mut child = InspectByteReader {
             root: self.root.clone(),
@@ -483,15 +484,28 @@ impl ByteCursor for InspectByteReader {
         };
         let res = f(&mut child);
         self.builder = child.builder;
-        let full_slice_logical_bits =
-            child.logical_bits + ((end_byte.saturating_sub(child.pos) * 8) as u32);
+        let escapes = self.builder.ebsp_escapes();
+        let unread_escapes = escapes
+            .partition_point(|&b| (b as usize) < end_byte)
+            .saturating_sub(escapes.partition_point(|&b| (b as usize) < child.pos));
+        let unread_bytes = end_byte
+            .saturating_sub(child.pos)
+            .saturating_sub(unread_escapes);
+        let full_slice_logical_bits = child.logical_bits + (unread_bytes * 8) as u32;
         self.logical_bits += full_slice_logical_bits;
         let (scope_end, eff) = if res.is_ok() {
             (BitPos::from_byte(end_byte), full_slice_logical_bits)
         } else {
             (BitPos::from_byte(child.pos), child.logical_bits)
         };
-        let failed = if res.is_err() {
+        let failed = if let Err(ref err) = res {
+            if self.builder.diagnostics_len() == diags_before {
+                self.builder.push_diagnostic(
+                    scope_id,
+                    BitSpan::empty(scope_end, BitOrder::Msb0),
+                    err.to_string(),
+                );
+            }
             Some(self.builder.latest_child_failure_since(scope_id))
         } else {
             None
@@ -570,8 +584,14 @@ impl ByteCursor for InspectByteReader {
     }
 
     fn mount_subtree_here(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
-        self.builder
-            .mount_at_current_scope(base_byte_offset, subtree);
+        let newly_inserted = self.builder.mount_at_current_scope(
+            base_byte_offset,
+            u32::try_from(self.pos).unwrap_or(u32::MAX),
+            subtree,
+        );
+        self.logical_bits = self
+            .logical_bits
+            .saturating_sub(newly_inserted.saturating_mul(8));
     }
 
     fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {

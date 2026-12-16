@@ -243,8 +243,17 @@ impl MoqtSessionEngine {
             }
         }
 
+        let truncated_at_fin = effective_fin
+            && !waiting_for_alias
+            && (decoded_header.is_none() || !state.buf.is_empty());
         if effective_fin && !waiting_for_alias {
             self.inbound_uni.remove(&stream_id);
+            if protocol_err.is_none() && truncated_at_fin {
+                protocol_err = Some((
+                    SessionErrorCode::ProtocolViolation,
+                    "truncated unidirectional data stream".into(),
+                ));
+            }
             if protocol_err.is_none()
                 && let Some(UniStreamHeader::Fetch(fetch_hdr)) = decoded_header
                 && self.inbound_fetches.remove(&fetch_hdr.request_id).is_some()
@@ -331,23 +340,25 @@ impl MoqtSessionEngine {
         if !self.outbound_subgroups.contains_key(&key) {
             // Congestion protection: drop oldest unfinished video group before opening a new one
             if obj.track == MoqStandardTrackKind::Video {
-                while self.active_video_group_order.len() >= self.cfg.max_pending_video_groups.get()
-                {
-                    if let Some(oldest_key) = self.active_video_group_order.pop_front()
-                        && let Some(stale) = self.outbound_subgroups.remove(&oldest_key)
+                if self.evict_stale_video_groups {
+                    while self.active_video_group_order.len()
+                        >= self.cfg.max_pending_video_groups.get()
                     {
-                        self.groups_reset_dropped += 1;
-                        if let Some(sid) = stale.stream_id {
-                            self.uni_stream_to_subgroup.remove(&sid);
-                            self.pending_actions.push(MoqtTransportAction::ResetStream {
-                                stream_id: sid,
-                                code: StreamResetErrorCode::DeliveryTimeout,
-                            });
-                        } else {
-                            self.pending_actions
-                                .push(MoqtTransportAction::CancelPendingSubgroup {
-                                    key: oldest_key,
+                        if let Some(oldest_key) = self.active_video_group_order.pop_front()
+                            && let Some(stale) = self.outbound_subgroups.remove(&oldest_key)
+                        {
+                            self.groups_reset_dropped += 1;
+                            if let Some(sid) = stale.stream_id {
+                                self.uni_stream_to_subgroup.remove(&sid);
+                                self.pending_actions.push(MoqtTransportAction::ResetStream {
+                                    stream_id: sid,
+                                    code: StreamResetErrorCode::DeliveryTimeout,
                                 });
+                            } else {
+                                self.pending_actions.push(
+                                    MoqtTransportAction::CancelPendingSubgroup { key: oldest_key },
+                                );
+                            }
                         }
                     }
                 }

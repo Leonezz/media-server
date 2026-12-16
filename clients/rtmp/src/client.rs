@@ -169,6 +169,9 @@ impl<T: WireTap> RtmpClient<T> {
         // chunks before issuing a new socket read.
         let mut pending = None;
         loop {
+            if session.cancellation.is_cancelled() {
+                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+            }
             if pending
                 .as_ref()
                 .is_some_and(|item| delivery.can_accept(item))
@@ -223,15 +226,19 @@ impl<T: WireTap> RtmpClient<T> {
                     return Err(RtmpClientError::WriteStallTimeout(write_timeout));
                 }
                 _=session.cancellation.cancelled()=> {
-                    engine.initiate_close(Instant::now(),&mut self.tap)?;
-                    let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
-                    drain=false;
-                    break;
+                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
                 }
                 maybe_ctrl = recv_control(&mut control_rx) => {
                     if let Some(ClientControl::Stop) = maybe_ctrl {
                         engine.initiate_close(Instant::now(), &mut self.tap)?;
-                        let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
+                        if let Err(
+                            err @ RtmpClientError::ClientUtils(
+                                client_utils::errors::ClientUtilsError::Cancelled,
+                            ),
+                        ) = session.until_cancelled(finish(&mut engine, &mut transport)).await
+                        {
+                            return Err(err);
+                        }
                         drain = false;
                         break;
                     }
@@ -247,7 +254,14 @@ impl<T: WireTap> RtmpClient<T> {
                 result=delivery.progress()=>{
                     if result?==DeliveryProgress::ConsumerClosed {
                         engine.initiate_close(Instant::now(),&mut self.tap)?;
-                        let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
+                        if let Err(
+                            err @ RtmpClientError::ClientUtils(
+                                client_utils::errors::ClientUtilsError::Cancelled,
+                            ),
+                        ) = session.until_cancelled(finish(&mut engine, &mut transport)).await
+                        {
+                            return Err(err);
+                        }
                         drain=false;
                         break;
                     }
@@ -282,7 +296,10 @@ impl<T: WireTap> RtmpClient<T> {
             tokio::pin!(finish_media);
             loop {
                 tokio::select! {
-                    _=session.cancellation.cancelled()=>break,
+                    biased;
+                    _=session.cancellation.cancelled()=>{
+                        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    },
                     ctrl=recv_control(&mut control_rx)=>if ctrl==Some(ClientControl::Stop){break},
                     result=&mut finish_media=>{result?;break}
                 }
@@ -364,6 +381,9 @@ impl<T: WireTap> RtmpClient<T> {
         )?;
 
         loop {
+            if session.cancellation.is_cancelled() {
+                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+            }
             let deadline = engine.poll_timeout();
             let setup = (!engine.is_publishing()).then_some(setup_deadline);
             let can_publish_frames = engine.is_publishing() && engine.out_buf().len() < 512 * 1024;
@@ -372,14 +392,19 @@ impl<T: WireTap> RtmpClient<T> {
                     return Err(RtmpClientError::WriteStallTimeout(write_timeout));
                 }
                 _ = session.cancellation.cancelled() => {
-                    engine.initiate_close(Instant::now(), &mut self.tap)?;
-                    let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
-                    break;
+                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
                 }
                 maybe_ctrl = recv_control(&mut control_rx) => {
                     if let Some(ClientControl::Stop) = maybe_ctrl {
                         engine.initiate_close(Instant::now(), &mut self.tap)?;
-                        let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
+                        if let Err(
+                            err @ RtmpClientError::ClientUtils(
+                                client_utils::errors::ClientUtilsError::Cancelled,
+                            ),
+                        ) = session.until_cancelled(finish(&mut engine, &mut transport)).await
+                        {
+                            return Err(err);
+                        }
                         break;
                     }
                 }
@@ -443,7 +468,14 @@ impl<T: WireTap> RtmpClient<T> {
                         None => {
                             // Upstream media source finished cleanly -> send FCUnpublish + deleteStream
                             engine.initiate_close(Instant::now(), &mut self.tap)?;
-                            session.until_cancelled(drain_outbound(&mut engine, &mut transport, write_timeout)).await?;
+                            drain_outbound_until_stopped(
+                                session,
+                                &mut control_rx,
+                                &mut engine,
+                                &mut transport,
+                                write_timeout,
+                            )
+                            .await?;
                             break;
                         }
                     }
@@ -463,6 +495,31 @@ impl<T: WireTap> RtmpClient<T> {
             total_tx_bytes: engine.total_tx_bytes(),
             reconnect_tc_url,
         })
+    }
+}
+
+async fn drain_outbound_until_stopped(
+    session: &client_utils::sink::SessionOptions,
+    control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
+    engine: &mut RtmpClientEngine,
+    transport: &mut (impl tokio::io::AsyncWrite + Unpin),
+    idle: Duration,
+) -> RtmpClientResult<()> {
+    let draining = drain_outbound(engine, transport, idle);
+    tokio::pin!(draining);
+    loop {
+        tokio::select! {
+            biased;
+            _ = session.cancellation.cancelled() => {
+                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+            }
+            ctrl = recv_control(control_rx) => {
+                if ctrl == Some(ClientControl::Stop) {
+                    return Ok(());
+                }
+            }
+            res = &mut draining => return res,
+        }
     }
 }
 
@@ -579,6 +636,77 @@ mod tests {
                 assert!(start.elapsed() > Duration::from_secs(2));
                 assert!(engine.out_buf().is_empty());
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_drain_returns_cancelled_on_token_and_ok_on_stop_without_blocking() {
+        // 1. Hard CancellationToken returns Err(Cancelled) immediately even when socket is stalled
+        {
+            let mut engine = RtmpClientEngine::new(
+                RtmpTargetUrl::parse("rtmp://localhost/live/cancel").unwrap(),
+                RtmpClientMode::publish_live(),
+                RtmpClientEngineConfig::default(),
+                Instant::now(),
+            );
+            engine
+                .step(Instant::now(), 0, &[0; 1528], &[0; 1528], &mut NoopTap)
+                .unwrap();
+            let (mut writer, _stalled_peer) = tokio::io::duplex(64);
+            let session = client_utils::sink::SessionOptions::default();
+            let cancel = session.cancellation.clone();
+            let start = tokio::time::Instant::now();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                cancel.cancel();
+            });
+            let mut ctrl = None;
+            let err = drain_outbound_until_stopped(
+                &session,
+                &mut ctrl,
+                &mut engine,
+                &mut writer,
+                Duration::from_secs(10),
+            )
+            .await
+            .expect_err("CancellationToken must return Err(Cancelled)");
+            assert!(matches!(
+                err,
+                RtmpClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
+            ));
+            assert_eq!(start.elapsed(), Duration::from_millis(25));
+        }
+
+        // 2. ClientControl::Stop interrupts clean EOF drain immediately returning Ok(())
+        {
+            let mut engine = RtmpClientEngine::new(
+                RtmpTargetUrl::parse("rtmp://localhost/live/stop").unwrap(),
+                RtmpClientMode::publish_live(),
+                RtmpClientEngineConfig::default(),
+                Instant::now(),
+            );
+            engine
+                .step(Instant::now(), 0, &[0; 1528], &[0; 1528], &mut NoopTap)
+                .unwrap();
+            let (mut writer, _stalled_peer) = tokio::io::duplex(64);
+            let session = client_utils::sink::SessionOptions::default();
+            let (ctrl_tx, mut ctrl_rx) = mpsc::channel(2);
+            let start = tokio::time::Instant::now();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                ctrl_tx.send(ClientControl::Stop).await.unwrap();
+            });
+            let mut ctrl = Some(&mut ctrl_rx);
+            drain_outbound_until_stopped(
+                &session,
+                &mut ctrl,
+                &mut engine,
+                &mut writer,
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("ClientControl::Stop during EOF drain must return Ok(())");
+            assert_eq!(start.elapsed(), Duration::from_millis(40));
         }
     }
 }

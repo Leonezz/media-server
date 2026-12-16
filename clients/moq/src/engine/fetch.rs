@@ -49,7 +49,7 @@ impl StandaloneFetch {
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn start_fetch(&mut self) {
+    pub(super) fn start_fetch(&mut self) -> Result<(), &'static str> {
         let MoqSessionMode::PullFetch {
             track_name,
             start,
@@ -57,23 +57,25 @@ impl<T: WireTap> MoqClientEngine<T> {
             group_order,
         } = self.mode.clone()
         else {
-            return;
+            return Ok(());
         };
         let needs_catalog = track_name != FullTrackName::CATALOG_TRACK_NAME;
         if needs_catalog {
-            self.subscribe_catalog();
+            self.subscribe_catalog()?;
         }
         let params = self.auth_params();
-        if let Some(moqt) = self.driver.moqt_mut() {
-            let mode = FetchMode::Standalone {
-                track: FullTrackName::new(self.namespace.clone(), track_name),
-                start,
-                end,
-            };
-            self.fetch = moqt
-                .send_fetch(mode, SubscriberPriority(128), group_order, params)
-                .map(|id| StandaloneFetch::new(id, needs_catalog));
-        }
+        let mode = FetchMode::Standalone {
+            track: FullTrackName::new(self.namespace.clone(), track_name),
+            start,
+            end,
+        };
+        let id = self
+            .driver
+            .moqt_mut()
+            .and_then(|moqt| moqt.send_fetch(mode, SubscriberPriority(128), group_order, params))
+            .ok_or("standalone FETCH request credit unavailable")?;
+        self.fetch = Some(StandaloneFetch::new(id, needs_catalog));
+        Ok(())
     }
 
     /// Issue an in-session `FETCH` (`Standalone`, `RelativeJoining`, or `AbsoluteJoining`) during an active pull session.

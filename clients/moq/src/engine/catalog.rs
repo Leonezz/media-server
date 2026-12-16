@@ -46,7 +46,7 @@ impl CatalogSelection {
         cat: &MsfCatalog,
         auth: Vec<MessageParameter>,
         moqt: &mut MoqtSessionEngine,
-    ) {
+    ) -> Result<(), &'static str> {
         let MoqSessionMode::PullSubscribe {
             want_video,
             want_audio,
@@ -54,7 +54,7 @@ impl CatalogSelection {
             group_order,
         } = *mode
         else {
-            return;
+            return Ok(());
         };
         let declared: HashSet<&str> = cat.tracks.iter().map(|t| t.name.as_str()).collect();
         self.subscriptions.retain(|name, &mut (id, video)| {
@@ -90,13 +90,15 @@ impl CatalogSelection {
                 _ => continue,
             };
             let full = FullTrackName::new(namespace.clone(), track.name.clone());
-            if let Some(id) = moqt.send_subscribe(full, priority, group_order, filter, auth.clone())
-            {
-                self.subscriptions
-                    .insert(track.name.clone(), (id, is_video));
-                has_video |= is_video;
-            }
+            let Some(id) = moqt.send_subscribe(full, priority, group_order, filter, auth.clone())
+            else {
+                return Err("media SUBSCRIBE request credit unavailable");
+            };
+            self.subscriptions
+                .insert(track.name.clone(), (id, is_video));
+            has_video |= is_video;
         }
+        Ok(())
     }
 
     pub(super) fn selected(&self, mode: &MoqSessionMode, name: &str) -> bool {
@@ -173,17 +175,23 @@ impl CatalogSelection {
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn subscribe_catalog(&mut self) {
+    pub(super) fn subscribe_catalog(&mut self) -> Result<(), &'static str> {
         let auth = self.auth_params();
-        if let Some(moqt) = self.driver.moqt_mut() {
-            self.catalog.request_id = moqt.send_subscribe(
-                FullTrackName::new(self.namespace.clone(), FullTrackName::CATALOG_TRACK_NAME),
-                SubscriberPriority(0),
-                GroupOrder::Ascending,
-                SubscriptionFilter::LatestObject,
-                auth,
-            );
-        }
+        let id = self
+            .driver
+            .moqt_mut()
+            .and_then(|moqt| {
+                moqt.send_subscribe(
+                    FullTrackName::new(self.namespace.clone(), FullTrackName::CATALOG_TRACK_NAME),
+                    SubscriberPriority(0),
+                    GroupOrder::Ascending,
+                    SubscriptionFilter::LatestObject,
+                    auth,
+                )
+            })
+            .ok_or("catalog SUBSCRIBE request credit unavailable")?;
+        self.catalog.request_id = Some(id);
+        Ok(())
     }
 
     /// Request an immediate keyframe on all active video subscriptions.
@@ -215,9 +223,15 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
         let auth = self.auth_params();
         let video = self.video_subscribe_request_id();
-        if let Some(moqt) = self.driver.moqt_mut() {
-            self.catalog
-                .reconcile(&self.mode, &self.namespace, cat, auth, moqt);
+        let reconcile_res = match self.driver.moqt_mut() {
+            Some(moqt) => self
+                .catalog
+                .reconcile(&self.mode, &self.namespace, cat, auth, moqt),
+            None => Err("MOQT session unavailable"),
+        };
+        if let Err(reason) = reconcile_res {
+            self.fail_protocol(reason);
+            return;
         }
         if video.is_some() && video != self.video_subscribe_request_id() {
             self.pending_events

@@ -308,11 +308,7 @@ async fn check_layer_switch(partial: bool, ordered: bool) {
         "/layers/high/index.m3u8",
     ];
     if partial && ordered {
-        expected.extend([
-            "/layers/low/index.m3u8",
-            "/layers/low/dependent.m4s",
-            "/layers/high/index.m3u8",
-        ]);
+        expected.extend(["/layers/low/dependent.m4s", "/layers/high/index.m3u8"]);
     }
     expected.extend(["/layers/high/init.mp4", "/layers/high/seg_1.m4s"]);
     assert_eq!(observed, expected);

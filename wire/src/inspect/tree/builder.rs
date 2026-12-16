@@ -316,13 +316,27 @@ impl SyntaxTreeBuilder {
         NodeStatus::Invalid
     }
 
-    pub(crate) fn mount_at_current_scope(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
+    pub(crate) fn mount_at_current_scope(
+        &mut self,
+        base_byte_offset: u32,
+        before_byte: u32,
+        subtree: SyntaxTree,
+    ) -> u32 {
         let mut usage = Usage::default();
         usage.include_tree(&subtree);
         if let Some(parent) = self.current_parent()
             && self.reserve(usage)
         {
-            self.tree.mount_subtree(parent, base_byte_offset, subtree);
+            self.tree
+                .mount_subtree_counting_escapes_before(
+                    parent,
+                    base_byte_offset,
+                    subtree,
+                    before_byte,
+                )
+                .1
+        } else {
+            0
         }
     }
 

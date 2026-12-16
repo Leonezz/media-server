@@ -93,7 +93,7 @@ impl IceAgent {
                 // The former username has its own remote suffix during restart.
                 // On failure preserve the rejection from the current credentials.
                 if let Some((previous, deadline)) = &self.prev_local_creds
-                    && now < *deadline
+                    && deadline.is_none_or(|d| now < d)
                     && let Ok(valid) = validate_stun_request(
                         raw,
                         &build_short_term_policy(previous, None),

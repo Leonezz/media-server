@@ -26,6 +26,9 @@ impl HlsPullEngine {
             reload_duration(media.part_inf.map_or(0.5, |p| p.part_target)).ok_or_else(too_long)?;
         let mut newly_skipped_segments = 0u64;
         let mut newly_skipped_parts = 0u64;
+        let max_msn_limit = (role == HlsTrackRole::Audio)
+            .then(|| self.audio_hold_limit())
+            .flatten();
         let schedule_res: HlsClientResult<Option<Vec<Step>>> = (|| {
             let Some(track) = self.track_mut(role) else {
                 return Ok(None);
@@ -34,13 +37,6 @@ impl HlsPullEngine {
             if track.media_url.is_none() {
                 track.media_url = Some(cleaned_base.clone());
             }
-            track.last_media = Some((fetched_url.clone(), media.clone()));
-
-            // Remove any previously queued actions for this role before re-planning from the playlist.
-            let mut new_actions: Vec<Step> = Vec::new();
-            track.end_list_seen = media.end_list;
-            track.target_duration = media.target_duration.max(1);
-            track.reload_interval = if use_ll { part } else { target };
 
             let min_window_msn = media.segments.first().map_or(media.media_sequence, |s| {
                 s.sequence.min(media.media_sequence)
@@ -50,15 +46,15 @@ impl HlsPullEngine {
 
             // If a server returned an `#EXT-X-SKIP` delta playlist that omitted the `#EXT-X-MAP` we still
             // need or skipped past unconsumed segments, perform one full non-skip playlist reload
-            // BEFORE evaluating missing/evicted segments or pruning retry records.
+            // BEFORE overwriting `last_media`, evaluating missing/evicted segments, or pruning retry records.
             if media.skip.is_some() {
                 let media_disc_seq = media.discontinuity_sequence.unwrap_or_default();
-                let has_start_map = media.init_map.is_some()
-                    || if let Some(first) = media.segments.first() {
-                        first.init_map.is_some()
-                    } else {
-                        media.trailing_init_map.is_some()
-                    };
+                let first_has_own_map = if let Some(first) = media.segments.first() {
+                    first.init_map.is_some()
+                } else {
+                    media.trailing_init_map.is_some()
+                };
+                let has_start_map = media.init_map.is_some() || first_has_own_map;
                 let has_pre_disc_start_map = media.init_map.is_some()
                     || if let Some(first) = media.segments.first() {
                         !first.discontinuity && first.init_map.is_some()
@@ -82,7 +78,22 @@ impl HlsPullEngine {
                                 || init.discontinuity_sequence != media_disc_seq)
                                 && !has_pre_disc_start_map)
                     });
-                if missed_unconsumed || missing_init || ambiguous_discontinuity {
+                let skipped_uncommitted_map =
+                    track
+                        .latest_observed_map
+                        .as_ref()
+                        .is_some_and(|(obs_msn, obs_init)| {
+                            obs_init.discontinuity_sequence == media_disc_seq
+                                && *obs_msn > media.media_sequence
+                                && *obs_msn < first_present_msn
+                                && track.committed_init.as_ref() != Some(obs_init)
+                                && !first_has_own_map
+                        });
+                if missed_unconsumed
+                    || missing_init
+                    || ambiguous_discontinuity
+                    || skipped_uncommitted_map
+                {
                     if track.reloaded_for_skip {
                         return Err(HlsClientError::InvalidPlaylist(
                             "full playlist required to resolve EXT-X-SKIP",
@@ -100,6 +111,14 @@ impl HlsPullEngine {
             } else {
                 track.reloaded_for_skip = false;
             }
+
+            track.last_media = Some((fetched_url.clone(), media.clone()));
+
+            // Remove any previously queued actions for this role before re-planning from the playlist.
+            let mut new_actions: Vec<Step> = Vec::new();
+            track.end_list_seen = media.end_list;
+            track.target_duration = media.target_duration.max(1);
+            track.reload_interval = if use_ll { part } else { target };
 
             for seg in &media.segments {
                 if !seg.parts.is_empty() {
@@ -268,18 +287,25 @@ impl HlsPullEngine {
 
             let mut plan = SegmentPlan::new(fetched_url, media, track)?;
             if use_ll {
-                plan.schedule_ll_track(track, media, trailing_msn, &mut new_actions)?;
+                plan.schedule_ll_track(
+                    track,
+                    media,
+                    trailing_msn,
+                    max_msn_limit,
+                    &mut new_actions,
+                )?;
             } else {
-                plan.schedule_standard_track(track, media, &mut new_actions)?;
+                plan.schedule_standard_track(track, media, max_msn_limit, &mut new_actions)?;
             }
-            track.observed_discontinuity_sequence = track
-                .observed_discontinuity_sequence
-                .max(plan.discontinuity_sequence());
+            let final_disc_seq = plan.discontinuity_sequence();
+            plan.finish_map_tracking(track);
+            track.observed_discontinuity_sequence =
+                track.observed_discontinuity_sequence.max(final_disc_seq);
             if (!media.segments.is_empty() || !media.trailing_parts.is_empty())
                 && new_actions.is_empty()
                 && track.active_discontinuity_sequence.is_none()
             {
-                track.active_discontinuity_sequence = Some(plan.discontinuity_sequence());
+                track.active_discontinuity_sequence = Some(final_disc_seq);
             }
 
             let queued_media_count = new_actions.len();
@@ -309,7 +335,13 @@ impl HlsPullEngine {
             Ok(Some(new_actions)) => {
                 if role == HlsTrackRole::Primary {
                     if self.primary.has_exhausted_endlist() {
-                        self.pending_variant = None;
+                        let change_audio = self
+                            .pending_variant
+                            .as_ref()
+                            .is_some_and(|p| self.changes_audio(p.audio.as_ref()));
+                        if self.is_audio_caught_up_for_switch(change_audio) {
+                            self.pending_variant = None;
+                        }
                     } else if self
                         .pending_variant
                         .as_ref()
@@ -321,16 +353,28 @@ impl HlsPullEngine {
                             .as_ref()
                             .is_some_and(|pending| pending.checked_at != Some(boundary))
                     {
-                        if let Some(pending) = &mut self.pending_variant {
-                            pending.checked_at = Some(boundary);
+                        let change_audio = self
+                            .pending_variant
+                            .as_ref()
+                            .is_some_and(|p| self.changes_audio(p.audio.as_ref()));
+                        if self.is_audio_caught_up_for_switch(change_audio)
+                            && (!change_audio || boundary.1 == 0)
+                        {
+                            self.primary.pending_reload = None;
+                            self.probe_pending_variant(Some(boundary));
+                            return Ok(());
                         }
-                        self.primary.pending_reload = None;
-                        self.recheck_variant(HlsTrackRole::Primary);
-                        return Ok(());
                     }
                 }
+                let audio_actions_empty = role == HlsTrackRole::Audio && new_actions.is_empty();
                 self.queue.retain(|a| a.role() != Some(role));
                 self.queue.extend(new_actions);
+                if audio_actions_empty {
+                    self.recheck_variant(HlsTrackRole::Audio);
+                }
+                if role == HlsTrackRole::Primary {
+                    self.promote_audio_reload_if_starved();
+                }
                 Ok(())
             }
             Ok(None) => Ok(()),
@@ -345,7 +389,7 @@ impl HlsPullEngine {
 fn first_independent_switch_boundary(
     track: &HlsTrackState,
     actions: &[Step],
-) -> Option<(u64, Option<u32>)> {
+) -> Option<(u64, u32)> {
     for step in actions {
         match step {
             Step::Part {
@@ -354,9 +398,9 @@ fn first_independent_switch_boundary(
                 independent,
                 gap,
                 ..
-            } => return (*independent && !*gap).then_some((*msn, Some(*part))),
+            } => return (*independent && !*gap).then_some((*msn, *part)),
             Step::Segment { msn, .. } => {
-                return (!track.has_partial_progress_on(*msn)).then_some((*msn, None));
+                return (!track.has_partial_progress_on(*msn)).then_some((*msn, 0));
             }
             Step::Request(_) => continue,
         }

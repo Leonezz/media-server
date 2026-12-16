@@ -126,6 +126,7 @@ pub enum MoqClientEngineEvent {
         request_id: RequestId,
         code: RequestErrorCode,
     },
+    ProtocolError(String),
     PublishFailed(PublishFailure),
     Closed(ConnectionClose),
 }
@@ -163,6 +164,8 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
     tap_seq: TapSequencer,
     quic_handshake_emitted: bool,
     setup_completed: bool,
+    subscribe_setup_completed: bool,
+    protocol_failure: Option<&'static str>,
     closed_event_emitted: bool,
 
     ep_transmits: VecDeque<(SocketAddr, Vec<u8>)>,
@@ -227,6 +230,8 @@ impl<T: WireTap> MoqClientEngine<T> {
             tap_seq: TapSequencer::new(),
             quic_handshake_emitted: false,
             setup_completed: false,
+            subscribe_setup_completed: false,
+            protocol_failure: None,
             closed_event_emitted: false,
             ep_transmits: VecDeque::new(),
             resp_buf: Vec::with_capacity(4096),
@@ -247,6 +252,36 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     pub const fn is_setup_completed(&self) -> bool {
         self.setup_completed
+    }
+
+    pub const fn is_subscribe_setup_completed(&self) -> bool {
+        self.subscribe_setup_completed
+    }
+
+    pub const fn protocol_failure(&self) -> Option<&'static str> {
+        self.protocol_failure
+    }
+
+    /// Returns `true` only when `ConnectionClose::UpstreamEnded` represents a clean, fully
+    /// negotiated end-of-stream (`SETUP` completed, MSF catalog received, and no local
+    /// `SUBSCRIBE`/`FETCH` request or inbound data stream is still unfinished).
+    pub fn can_accept_clean_upstream_eof(&self) -> bool {
+        self.setup_completed
+            && self.protocol_failure.is_none()
+            && self.ingest.catalog().is_some()
+            && self.fetch.is_none()
+            && self
+                .driver
+                .moqt()
+                .is_some_and(|moqt| !moqt.has_unsettled_pull_streams())
+    }
+
+    pub(super) fn fail_protocol(&mut self, reason: &'static str) {
+        if self.protocol_failure.is_none() {
+            self.protocol_failure = Some(reason);
+            self.pending_events
+                .push(MoqClientEngineEvent::ProtocolError(reason.to_owned()));
+        }
     }
 
     pub fn underlay_kind(&self) -> Option<MoqUnderlayKind> {
@@ -386,24 +421,46 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
             }
 
-            if let Some(stopped) = poll.stopped_subgroup
-                && matches!(
-                    self.mode,
+            for stopped in poll.stopped_subgroups {
+                let should_fail = match self.mode {
                     MoqSessionMode::Push {
                         publish_mode: MoqPublishMode::PublishTracks,
                         ..
-                    }
-                )
-            {
-                self.fail_publish(PublishFailure::StreamStopped {
-                    key: stopped.key,
-                    code: stopped.code,
-                });
+                    } => true,
+                    MoqSessionMode::Push {
+                        publish_mode: MoqPublishMode::PublishNamespace,
+                        ..
+                    } => self
+                        .publisher
+                        .is_subscribed_media_alias(stopped.key.track_alias),
+                    _ => false,
+                };
+                if should_fail {
+                    self.fail_publish(PublishFailure::StreamStopped {
+                        key: stopped.key,
+                        code: stopped.code,
+                    });
+                }
             }
-            if poll.close_reason.is_none()
-                && (self.replay_accepted(now) || self.check_and_advance_push_drain())
+            if poll.close_reason.is_none() {
+                if self.replay_accepted(now) {
+                    needs_redrive = true;
+                }
+                if !needs_redrive && self.check_and_advance_push_drain() {
+                    needs_redrive = true;
+                }
+            }
+
+            if !self.subscribe_setup_completed
+                && self.setup_completed
+                && self.protocol_failure.is_none()
+                && self.ingest.catalog().is_some()
+                && self
+                    .driver
+                    .moqt()
+                    .is_some_and(|moqt| !moqt.has_pending_subscribe_accept())
             {
-                needs_redrive = true;
+                self.subscribe_setup_completed = true;
             }
 
             if let Some(reason) = poll.close_reason
@@ -546,8 +603,16 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     fn on_setup_completed(&mut self, now: Instant) {
         match self.mode {
-            MoqSessionMode::PullSubscribe { .. } => self.subscribe_catalog(),
-            MoqSessionMode::PullFetch { .. } => self.start_fetch(),
+            MoqSessionMode::PullSubscribe { .. } => {
+                if let Err(reason) = self.subscribe_catalog() {
+                    self.fail_protocol(reason);
+                }
+            }
+            MoqSessionMode::PullFetch { .. } => {
+                if let Err(reason) = self.start_fetch() {
+                    self.fail_protocol(reason);
+                }
+            }
             MoqSessionMode::Push { publish_mode, .. } => {
                 if let Err(error) = self.start_push(now, publish_mode) {
                     self.fail_publish(error);

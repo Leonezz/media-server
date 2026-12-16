@@ -17,31 +17,14 @@ impl ByteRange {
         raw: &'a str,
     ) -> HlsFormatResult<Self> {
         if let Some((len_str, off_str)) = raw.split_once('@') {
-            let length =
-                c.parse_uint_str(Self::F.length, len_str, |e: std::num::ParseIntError| {
-                    HlsFormatError::InvalidNumber {
-                        context: "BYTERANGE length",
-                        detail: e.to_string(),
-                    }
-                })?;
-            let offset =
-                c.parse_uint_str(Self::F.offset, off_str, |e: std::num::ParseIntError| {
-                    HlsFormatError::InvalidNumber {
-                        context: "BYTERANGE offset",
-                        detail: e.to_string(),
-                    }
-                })?;
+            let length = crate::parser::uint(c, Self::F.length, len_str, "BYTERANGE length")?;
+            let offset = crate::parser::uint(c, Self::F.offset, off_str, "BYTERANGE offset")?;
             Ok(Self {
                 length,
                 offset: Some(offset),
             })
         } else {
-            let length = c.parse_uint_str(Self::F.length, raw, |e: std::num::ParseIntError| {
-                HlsFormatError::InvalidNumber {
-                    context: "BYTERANGE length",
-                    detail: e.to_string(),
-                }
-            })?;
+            let length = crate::parser::uint(c, Self::F.length, raw, "BYTERANGE length")?;
             Ok(Self {
                 length,
                 offset: None,
@@ -94,18 +77,8 @@ impl Resolution {
             })?;
             unreachable!()
         };
-        let width = c.parse_uint_str(Self::F.width, w, |e: std::num::ParseIntError| {
-            HlsFormatError::InvalidNumber {
-                context: "RESOLUTION width",
-                detail: e.to_string(),
-            }
-        })?;
-        let height = c.parse_uint_str(Self::F.height, h, |e: std::num::ParseIntError| {
-            HlsFormatError::InvalidNumber {
-                context: "RESOLUTION height",
-                detail: e.to_string(),
-            }
-        })?;
+        let width = crate::parser::uint(c, Self::F.width, w, "RESOLUTION width")?;
+        let height = crate::parser::uint(c, Self::F.height, h, "RESOLUTION height")?;
         Ok(Self { width, height })
     }
 

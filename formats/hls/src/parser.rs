@@ -4,11 +4,12 @@ mod master;
 mod media;
 mod tags;
 
-use wire_codec::{FieldSpec, TextCursor, TextInspect, WireSchema};
+pub(crate) use attributes::uint;
+use wire_codec::{FieldSpec, TextCursor, TextInspect};
 
 use crate::{
     errors::{HlsFormatError, HlsFormatResult},
-    playlist::HlsPlaylist,
+    playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
 };
 
 /// Parse an M3U8 playlist on the production path.
@@ -16,16 +17,27 @@ pub fn parse_playlist(input: &str) -> HlsFormatResult<HlsPlaylist> {
     HlsPlaylist::parse_text(input)
 }
 
+enum PreambleItem<'a> {
+    Version(&'a str),
+    IndependentSegments(&'a str),
+    Comment(&'a str),
+}
+
 /// Shared tags can appear before the first tag that selects a playlist kind.
-#[derive(Default, WireSchema)]
-struct Preamble {
+/// Their syntax-tree nodes are flushed once the owning model (`MasterPlaylist` vs
+/// `MediaPlaylist`) is known so every node points to its real model descriptor.
+#[derive(Default)]
+struct Preamble<'a> {
     version: Option<u8>,
     independent_segments: bool,
-    #[wire(skip)]
     comments: u32,
+    deferred: Vec<PreambleItem<'a>>,
 }
 
 enum Record<'a> {
+    Version(&'a str),
+    IndependentSegments,
+    Comment,
     Master(master::Tag<'a>),
     Media(media::Tag<'a>),
     Uri,
@@ -49,81 +61,152 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
     })?;
 
     let mut preamble = Preamble::default();
-    let first = preamble.next(c)?;
+    let first = preamble.scan(c)?;
     match first {
         Some(Line {
             record: Record::Media(_),
             ..
-        }) => media::parse(c, preamble, first).map(HlsPlaylist::Media),
-        _ => master::parse(c, preamble, first).map(HlsPlaylist::Master),
+        }) => {
+            preamble.flush(
+                c,
+                MediaPlaylist::F.version,
+                MediaPlaylist::F.independent_segments,
+            );
+            media::parse(c, preamble, first).map(HlsPlaylist::Media)
+        }
+        _ => {
+            preamble.flush(
+                c,
+                MasterPlaylist::F.version,
+                MasterPlaylist::F.independent_segments,
+            );
+            master::parse(c, preamble, first).map(HlsPlaylist::Master)
+        }
     }
 }
 
-impl Preamble {
-    fn comment<'a>(&mut self, c: &mut impl TextCursor<'a>, line: &'a str) {
+fn duplicate_version_error() -> HlsFormatError {
+    HlsFormatError::InvalidTag {
+        tag: "#EXT-X-VERSION",
+        detail: "duplicate #EXT-X-VERSION tag in playlist".to_owned(),
+    }
+}
+
+fn next_line<'a>(c: &mut impl TextCursor<'a>) -> Option<Line<'a>> {
+    c.next_non_empty_trimmed_line().map(classify_line)
+}
+
+fn classify_line<'a>(raw: &'a str) -> Line<'a> {
+    use master::Tag as Master;
+    use media::Tag as Media;
+
+    let record = match raw {
+        "#EXT-X-INDEPENDENT-SEGMENTS" => Record::IndependentSegments,
+        "#EXT-X-ENDLIST" => Record::Media(Media::EndList),
+        "#EXT-X-DISCONTINUITY" => Record::Media(Media::Discontinuity),
+        _ if !raw.starts_with('#') => Record::Uri,
+        _ => match raw.split_once(':') {
+            Some(("#EXT-X-VERSION", value)) => Record::Version(value.trim()),
+            Some(("#EXT-X-MEDIA", _)) => Record::Master(Master::Rendition),
+            Some(("#EXT-X-STREAM-INF", attrs)) => Record::Master(Master::Variant(attrs)),
+            Some(("#EXT-X-TARGETDURATION", value)) => {
+                Record::Media(Media::TargetDuration(value.trim()))
+            }
+            Some(("#EXT-X-MEDIA-SEQUENCE", value)) => Record::Media(Media::Sequence(value.trim())),
+            Some(("#EXT-X-DISCONTINUITY-SEQUENCE", value)) => {
+                Record::Media(Media::DiscontinuitySequence(value.trim()))
+            }
+            Some(("#EXT-X-PLAYLIST-TYPE", value)) => {
+                Record::Media(Media::PlaylistType(value.trim()))
+            }
+            Some(("#EXT-X-SERVER-CONTROL", _)) => Record::Media(Media::ServerControl),
+            Some(("#EXT-X-PART-INF", _)) => Record::Media(Media::PartInf),
+            Some(("#EXT-X-SKIP", _)) => Record::Media(Media::Skip),
+            Some(("#EXT-X-MAP", _)) => Record::Media(Media::Map),
+            Some(("#EXT-X-PROGRAM-DATE-TIME", value)) => {
+                Record::Media(Media::ProgramDateTime(value.trim()))
+            }
+            Some(("#EXT-X-BYTERANGE", value)) => Record::Media(Media::ByteRange(value.trim())),
+            Some(("#EXT-X-PART", _)) => Record::Media(Media::Part),
+            Some(("#EXTINF", value)) => Record::Media(Media::ExtInf(value)),
+            Some(("#EXT-X-PRELOAD-HINT", _)) => Record::Media(Media::PreloadHint),
+            Some(("#EXT-X-RENDITION-REPORT", _)) => Record::Media(Media::RenditionReport),
+            _ => Record::Comment,
+        },
+    };
+    Line { raw, record }
+}
+
+impl<'a> Preamble<'a> {
+    fn comment(&mut self, c: &mut impl TextCursor<'a>, line: &'a str) {
         c.record_str_indexed(HlsPlaylist::F.comment, self.comments, line);
         self.comments += 1;
     }
 
-    fn next<'a>(&mut self, c: &mut impl TextCursor<'a>) -> HlsFormatResult<Option<Line<'a>>> {
-        use master::Tag as Master;
-        use media::Tag as Media;
-
-        while let Some(raw) = c.next_non_empty_trimmed_line() {
-            let record = match raw {
-                "#EXT-X-INDEPENDENT-SEGMENTS" => {
-                    c.record_str(Self::F.independent_segments, raw);
-                    self.independent_segments = true;
-                    continue;
+    fn flush(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        version_field: FieldSpec,
+        independent_field: FieldSpec,
+    ) {
+        for item in std::mem::take(&mut self.deferred) {
+            match item {
+                PreambleItem::Version(val) => {
+                    let _ = attributes::uint::<u8>(c, version_field, val, "#EXT-X-VERSION");
                 }
-                "#EXT-X-ENDLIST" => Record::Media(Media::EndList),
-                "#EXT-X-DISCONTINUITY" => Record::Media(Media::Discontinuity),
-                _ if !raw.starts_with('#') => Record::Uri,
-                _ => match raw.split_once(':') {
-                    Some(("#EXT-X-VERSION", value)) => {
-                        self.version = Some(attributes::uint(
+                PreambleItem::IndependentSegments(raw) => {
+                    c.record_str(independent_field, raw);
+                }
+                PreambleItem::Comment(raw) => {
+                    self.comment(c, raw);
+                }
+            }
+        }
+    }
+
+    fn scan(&mut self, c: &mut impl TextCursor<'a>) -> HlsFormatResult<Option<Line<'a>>> {
+        while let Some(line) = next_line(c) {
+            match line.record {
+                Record::IndependentSegments => {
+                    self.independent_segments = true;
+                    self.deferred
+                        .push(PreambleItem::IndependentSegments(line.raw));
+                }
+                Record::Version(val) => {
+                    if self.version.is_some() {
+                        self.flush(
                             c,
-                            Self::F.version,
-                            value.trim(),
-                            "#EXT-X-VERSION",
-                        )?);
-                        continue;
+                            MasterPlaylist::F.version,
+                            MasterPlaylist::F.independent_segments,
+                        );
+                        return reject(c, HlsPlaylist::F.tag, line.raw, duplicate_version_error());
                     }
-                    Some(("#EXT-X-MEDIA", _)) => Record::Master(Master::Rendition),
-                    Some(("#EXT-X-STREAM-INF", attrs)) => Record::Master(Master::Variant(attrs)),
-                    Some(("#EXT-X-TARGETDURATION", value)) => {
-                        Record::Media(Media::TargetDuration(value.trim()))
+                    match attributes::parse_unsigned_uint::<u8>(val, "#EXT-X-VERSION") {
+                        Ok(v) => {
+                            self.version = Some(v);
+                            self.deferred.push(PreambleItem::Version(val));
+                        }
+                        Err(_) => {
+                            self.flush(
+                                c,
+                                MasterPlaylist::F.version,
+                                MasterPlaylist::F.independent_segments,
+                            );
+                            attributes::uint::<u8>(
+                                c,
+                                MasterPlaylist::F.version,
+                                val,
+                                "#EXT-X-VERSION",
+                            )?;
+                            unreachable!("invalid #EXT-X-VERSION token must fail")
+                        }
                     }
-                    Some(("#EXT-X-MEDIA-SEQUENCE", value)) => {
-                        Record::Media(Media::Sequence(value.trim()))
-                    }
-                    Some(("#EXT-X-DISCONTINUITY-SEQUENCE", value)) => {
-                        Record::Media(Media::DiscontinuitySequence(value.trim()))
-                    }
-                    Some(("#EXT-X-PLAYLIST-TYPE", value)) => {
-                        Record::Media(Media::PlaylistType(value.trim()))
-                    }
-                    Some(("#EXT-X-SERVER-CONTROL", _)) => Record::Media(Media::ServerControl),
-                    Some(("#EXT-X-PART-INF", _)) => Record::Media(Media::PartInf),
-                    Some(("#EXT-X-SKIP", _)) => Record::Media(Media::Skip),
-                    Some(("#EXT-X-MAP", _)) => Record::Media(Media::Map),
-                    Some(("#EXT-X-PROGRAM-DATE-TIME", value)) => {
-                        Record::Media(Media::ProgramDateTime(value.trim()))
-                    }
-                    Some(("#EXT-X-BYTERANGE", value)) => {
-                        Record::Media(Media::ByteRange(value.trim()))
-                    }
-                    Some(("#EXT-X-PART", _)) => Record::Media(Media::Part),
-                    Some(("#EXTINF", value)) => Record::Media(Media::ExtInf(value)),
-                    Some(("#EXT-X-PRELOAD-HINT", _)) => Record::Media(Media::PreloadHint),
-                    Some(("#EXT-X-RENDITION-REPORT", _)) => Record::Media(Media::RenditionReport),
-                    _ => {
-                        self.comment(c, raw);
-                        continue;
-                    }
-                },
-            };
-            return Ok(Some(Line { raw, record }));
+                }
+                Record::Comment => {
+                    self.deferred.push(PreambleItem::Comment(line.raw));
+                }
+                _ => return Ok(Some(line)),
+            }
         }
         Ok(None)
     }

@@ -111,7 +111,7 @@ pub struct DriverPoll {
     pub control_traces: Vec<MoqtControlTrace>,
     pub next_timeout: Option<Instant>,
     pub close_reason: Option<ConnectionClose>,
-    pub stopped_subgroup: Option<StoppedSubgroup>,
+    pub stopped_subgroups: Vec<StoppedSubgroup>,
 }
 
 // Keep readable streams queued across turns. Quinn only guarantees an edge
@@ -310,6 +310,16 @@ impl QuicMoqConnectionDriver {
                 .pending_uni_opens
                 .iter()
                 .any(|item| matches!(item.context, OutboundUniContext::Subgroup { .. }))
+            || self
+                .moqt
+                .as_ref()
+                .is_some_and(MoqtSessionEngine::has_queued_subgroup_actions)
+    }
+
+    pub fn is_video_group_window_full(&self) -> bool {
+        self.moqt
+            .as_ref()
+            .is_some_and(MoqtSessionEngine::is_video_group_window_full)
     }
 
     /// Soft backpressure watermark below [`Self::within_send_budget`] so application producers
@@ -502,7 +512,7 @@ impl QuicMoqConnectionDriver {
         // 5. Compute earliest next timeout across QUIC and MOQT engines
         out.next_timeout = self.next_timeout();
         out.close_reason = self.close_reason;
-        out.stopped_subgroup = self.subgroups.take_stopped();
+        out.stopped_subgroups = self.subgroups.take_stopped();
         out
     }
 
@@ -801,7 +811,7 @@ impl QuicMoqConnectionDriver {
                         let _ = self.conn.send_stream(stream_id).set_priority(priority);
                     }
                     MoqtTransportAction::ResetStream { stream_id, code } => {
-                        self.subgroups.stopped(stream_id, code);
+                        self.subgroups.evicted(stream_id);
                         self.send_buffers.remove(&stream_id);
                         self.in_flight_fin_streams.remove(&stream_id);
                         let _ = self
@@ -810,8 +820,6 @@ impl QuicMoqConnectionDriver {
                             .reset(VarInt::from_u64(code.to_code()).unwrap_or(VarInt::MAX));
                     }
                     MoqtTransportAction::CancelPendingSubgroup { key } => {
-                        self.subgroups
-                            .cancel_open(key, StreamResetErrorCode::DeliveryTimeout);
                         self.pending_uni_opens.retain(|item| {
                             !matches!(
                                 item.context,

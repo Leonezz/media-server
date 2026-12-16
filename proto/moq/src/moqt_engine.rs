@@ -289,6 +289,7 @@ pub struct MoqtSessionEngine {
     stopped_subgroups: HashSet<OutboundSubgroupKey>,
     uni_stream_to_subgroup: HashMap<StreamId, OutboundSubgroupKey>,
     active_video_group_order: VecDeque<OutboundSubgroupKey>,
+    evict_stale_video_groups: bool,
 
     // Telemetry & optional zero-cost WireTap raw control recording
     groups_reset_dropped: u64,
@@ -387,6 +388,7 @@ impl MoqtSessionEngine {
             stopped_subgroups: HashSet::new(),
             uni_stream_to_subgroup: HashMap::new(),
             active_video_group_order: VecDeque::new(),
+            evict_stale_video_groups: true,
             groups_reset_dropped: 0,
             requests_rx: 0,
             requests_tx: 0,
@@ -442,6 +444,38 @@ impl MoqtSessionEngine {
 
     pub const fn groups_reset_dropped(&self) -> u64 {
         self.groups_reset_dropped
+    }
+
+    pub fn set_evict_stale_video_groups(&mut self, enabled: bool) {
+        self.evict_stale_video_groups = enabled;
+    }
+
+    pub fn has_unfinished_subgroups(&self) -> bool {
+        self.outbound_subgroups.values().any(|s| !s.finished)
+    }
+
+    pub fn is_video_group_window_full(&self) -> bool {
+        self.active_video_group_order.len() >= self.cfg.max_pending_video_groups.get()
+            && self.active_video_group_order.iter().any(|k| {
+                self.outbound_subgroups
+                    .get(k)
+                    .is_some_and(|s| s.finished || s.pending_fin)
+            })
+    }
+
+    pub(crate) fn has_queued_subgroup_actions(&self) -> bool {
+        self.pending_actions.iter().any(|a| {
+            matches!(
+                a,
+                MoqtTransportAction::OpenUniDataStream {
+                    context: OutboundUniContext::Subgroup { .. },
+                    ..
+                }
+            )
+        }) || self
+            .outbound_subgroups
+            .values()
+            .any(|s| s.finished || s.pending_fin)
     }
 
     pub const fn requests_rx(&self) -> u64 {

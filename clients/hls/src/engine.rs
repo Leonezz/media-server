@@ -126,10 +126,22 @@ enum Step {
 }
 
 impl Step {
-    fn role(&self) -> Option<HlsTrackRole> {
+    pub(super) fn role(&self) -> Option<HlsTrackRole> {
         match self {
             Self::Request(action) => action.role(),
             Self::Segment { role, .. } | Self::Part { role, .. } => Some(*role),
+        }
+    }
+
+    pub(super) fn msn(&self) -> Option<u64> {
+        match self {
+            Self::Segment { msn, .. } | Self::Part { msn, .. } => Some(*msn),
+            Self::Request(
+                HlsAction::FetchSegment { msn, .. }
+                | HlsAction::FetchPart { msn, .. }
+                | HlsAction::MissingPart { msn, .. },
+            ) => Some(*msn),
+            Self::Request(_) => None,
         }
     }
 }
@@ -160,7 +172,12 @@ struct HlsTrackState {
     media_url: Option<Url>,
     last_media: Option<(Url, MediaPlaylist)>,
     committed_init: Option<HlsInit>,
-    partial: Option<(u64, MediaProgress)>,
+    committed_init_msn: Option<u64>,
+    planned_init_msns: Vec<(HlsInit, u64)>,
+    latest_observed_map: Option<(u64, HlsInit)>,
+    partial: Option<(u64, u64, MediaProgress)>,
+    audio_watermark: Option<(u64, MediaProgress)>,
+    audio_floor: Option<(u64, u64, MediaProgress)>,
     consumed_segments: HashSet<u64>,
     consumed_parts: HashSet<(u64, u32)>,
     last_consumed_msn: Option<u64>,
@@ -192,7 +209,12 @@ impl HlsTrackState {
             media_url: None,
             last_media: None,
             committed_init: None,
+            committed_init_msn: None,
+            planned_init_msns: Vec::new(),
+            latest_observed_map: None,
             partial: None,
+            audio_watermark: None,
+            audio_floor: None,
             consumed_segments: HashSet::new(),
             consumed_parts: HashSet::new(),
             last_consumed_msn: None,
@@ -242,10 +264,23 @@ impl HlsTrackState {
     }
 
     fn switch_variant(&mut self, url: Url) {
+        let had_progress = self.has_consumed_or_partial_media();
         self.media_url = Some(url);
         self.last_media = None;
         self.committed_init = None;
-        self.partial = None;
+        self.committed_init_msn = None;
+        self.planned_init_msns.clear();
+        self.latest_observed_map = None;
+        if !had_progress {
+            self.partial = None;
+            self.audio_watermark = None;
+            self.audio_floor = None;
+            self.consumed_segments.clear();
+            self.consumed_parts.clear();
+            self.next_expected_msn = None;
+            self.next_expected_part = None;
+            self.initial_sync_done = false;
+        }
         // The new rendition may divide the same segment into different parts.
         self.known_segment_part_counts.clear();
         self.missing_segment_attempts.clear();
@@ -277,7 +312,7 @@ impl HlsTrackState {
     }
 
     pub(super) fn has_partial_progress_on(&self, msn: u64) -> bool {
-        self.partial.is_some_and(|(m, _)| m == msn)
+        self.partial.is_some_and(|(m, _, _)| m == msn)
             || self
                 .last_consumed_part
                 .is_some_and(|(pm, pp)| pm == msn && pp != u32::MAX)
@@ -349,8 +384,16 @@ impl HlsTrackState {
     }
 
     fn mark_segment_consumed(&mut self, msn: u64) {
-        if self.partial.is_some_and(|(m, _)| m <= msn) {
+        if let Some((m, d, prog)) = self.partial
+            && m <= msn
+        {
+            if self.role == HlsTrackRole::Audio && m == msn {
+                self.audio_watermark = Some((d, prog));
+            }
             self.partial = None;
+        }
+        if self.audio_floor.is_some_and(|(m, _, _)| m <= msn) {
+            self.audio_floor = None;
         }
         self.consumed_segments.insert(msn);
         self.advance_consumed_watermark_to(msn);
@@ -745,10 +788,32 @@ impl HlsPullEngine {
                 track.awaiting_independent_part = false;
                 track.awaiting_video_keyframe = false;
             }
-            if track.committed_init.as_ref() != Some(&init) {
+            if track
+                .partial
+                .is_some_and(|(_, d, _)| d != init.discontinuity_sequence)
+            {
                 track.partial = None;
             }
+            if track
+                .audio_watermark
+                .is_some_and(|(d, _)| d != init.discontinuity_sequence)
+            {
+                track.audio_watermark = None;
+            }
+            if track
+                .audio_floor
+                .is_some_and(|(_, d, _)| d != init.discontinuity_sequence)
+            {
+                track.audio_floor = None;
+            }
+            let map_msn = track
+                .planned_init_msns
+                .iter()
+                .rev()
+                .find_map(|(planned, msn)| (planned == &init).then_some(*msn))
+                .or(track.next_expected_msn);
             track.committed_init = Some(init);
+            track.committed_init_msn = map_msn;
         }
     }
 
@@ -761,16 +826,23 @@ impl HlsPullEngine {
             track.awaiting_independent_part = false;
         }
         self.recheck_variant(role);
+        self.promote_audio_reload_if_starved();
     }
 
     pub fn note_part_fetched(&mut self, role: HlsTrackRole, msn: u64, part: u32) {
         self.parts_fetched += 1;
+        let mut segment_completed = false;
         if let Some(track) = self.track_mut(role) {
+            let prev_msn = track.last_consumed_msn;
             track.missing_part_attempts.remove(&(msn, part));
             track.mark_part_consumed(msn, part);
             track.awaiting_independent_part = false;
+            segment_completed = track.last_consumed_msn != prev_msn;
         }
         self.recheck_variant(role);
+        if role == HlsTrackRole::Audio || segment_completed {
+            self.promote_audio_reload_if_starved();
+        }
     }
 
     /// Record a missing full segment (`404` or empty body) for `role` and enqueue its per-track
@@ -893,21 +965,51 @@ impl HlsPullEngine {
                 .as_mut()
                 .expect("only selected audio tracks have scheduled requests"),
         };
+        let disc_seq = track.active_discontinuity_sequence.unwrap_or(0);
         let continuation = match request {
             MediaRequest::Init => SegmentContinuation::Fresh,
             MediaRequest::Part(msn) => {
-                if track.partial.is_some_and(|(m, _)| m != msn) {
-                    track.partial = None;
+                if let Some((floor_msn, floor_disc, floor_prog)) = track.audio_floor
+                    && msn <= floor_msn
+                    && floor_disc == disc_seq
+                {
+                    SegmentContinuation::Resume(floor_prog)
+                } else {
+                    if track
+                        .partial
+                        .is_some_and(|(m, d, _)| m != msn || d != disc_seq)
+                    {
+                        track.partial = None;
+                    }
+                    let (_, _, progress) =
+                        track
+                            .partial
+                            .get_or_insert((msn, disc_seq, MediaProgress::default()));
+                    SegmentContinuation::Partial(progress)
                 }
-                let (_, progress) = track.partial.get_or_insert((msn, MediaProgress::default()));
-                SegmentContinuation::Partial(progress)
             }
-            MediaRequest::Full(msn) => track
-                .partial
-                .filter(|(m, _)| *m == msn)
-                .map_or(SegmentContinuation::Fresh, |(_, p)| {
+            MediaRequest::Full(msn) => {
+                if let Some((_, _, p)) =
+                    track.partial.filter(|&(m, d, _)| m == msn && d == disc_seq)
+                {
                     SegmentContinuation::Resume(p)
-                }),
+                } else if let Some((floor_msn, floor_disc, floor_prog)) = track.audio_floor
+                    && msn <= floor_msn
+                    && floor_disc == disc_seq
+                {
+                    SegmentContinuation::Resume(floor_prog)
+                } else if role == HlsTrackRole::Audio {
+                    if track.audio_watermark.is_some_and(|(d, _)| d != disc_seq) {
+                        track.audio_watermark = None;
+                    }
+                    let (_, progress) = track
+                        .audio_watermark
+                        .get_or_insert((disc_seq, MediaProgress::default()));
+                    SegmentContinuation::Partial(progress)
+                } else {
+                    SegmentContinuation::Fresh
+                }
+            }
         };
         TrackInput {
             primary: role == HlsTrackRole::Primary,

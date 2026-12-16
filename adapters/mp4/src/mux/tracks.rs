@@ -28,14 +28,14 @@ pub(crate) enum TrackSelection {
 #[derive(Clone, Copy)]
 pub(crate) enum Track {
     Video { cadence: Cadence, shift_ns: u64 },
-    Audio { step_ns: u64 },
+    Audio { step_ns: u64, shift_ns: u64 },
 }
 
 impl Track {
     pub(crate) fn step_ns(self) -> u64 {
         match self {
             Self::Video { cadence, .. } => cadence.step_ns(),
-            Self::Audio { step_ns } => step_ns,
+            Self::Audio { step_ns, .. } => step_ns,
         }
     }
 }
@@ -148,6 +148,7 @@ impl FragmentMux {
                 let raw_dts_ns = frame_info.timestamp.dts();
                 let raw_pts_ns = frame_info.timestamp.pts();
                 // Only a first sample predating the already committed origin
+                // (or separated from a pre-flush peer epoch by > MAX_SAMPLE_STEP_NS)
                 // needs a new anchor. Translate the whole track once, preserving
                 // frame intervals and signed CTS across fragment boundaries.
                 let shift_ns = match (self.video_cadence.last_ns, self.base_ns) {
@@ -161,6 +162,14 @@ impl FragmentMux {
                             .max(base_ns)
                             - raw_dts_ns
                     }
+                    (None, None) => self
+                        .audio
+                        .samples
+                        .first()
+                        .filter(|first| {
+                            first.dts_ns.saturating_sub(raw_dts_ns) > super::MAX_SAMPLE_STEP_NS
+                        })
+                        .map_or(0, |first| first.dts_ns - raw_dts_ns),
                     _ => self.video_shift_ns,
                 };
                 let translate = |ns: u64| {
@@ -193,28 +202,45 @@ impl FragmentMux {
                 let Some(cfg) = &self.audio_cfg else {
                     return self.unconfigured_sample("audio");
                 };
-                // Audio has no composition offset. A repeated or late input must
-                // advance by the packet duration on both clocks, including the
-                // clock used to detect the next gap.
-                let floor_ns = match (self.audio_end_ns(), self.base_ns) {
-                    (Some(end_ns), _) => end_ns,
-                    (None, Some(base_ns)) if frame_info.timestamp_nano < base_ns => self
+                // Audio has no composition offset. Translate the track once when
+                // joining from an earlier or disjoint clock epoch, then clamp only
+                // minor sub-packet jitter/duplicates against the committed floor so
+                // real post-join audio pauses remain visible in `gap_before` and `tfdt`.
+                let raw_ts = frame_info.timestamp_nano;
+                let shift_ns = match (self.audio_end_ns(), self.base_ns) {
+                    (None, Some(base_ns)) if raw_ts < base_ns => {
+                        self.video
+                            .samples
+                            .first()
+                            .map_or_else(
+                                || {
+                                    base_ns.saturating_add(rescale_ticks_to_ns(
+                                        self.video.next_dts_ticks,
+                                        super::VIDEO_TIMESCALE,
+                                    ))
+                                },
+                                |sample| sample.dts_ns,
+                            )
+                            .max(base_ns)
+                            - raw_ts
+                    }
+                    (None, None) => self
                         .video
                         .samples
                         .first()
-                        .map_or_else(
-                            || {
-                                base_ns.saturating_add(rescale_ticks_to_ns(
-                                    self.video.next_dts_ticks,
-                                    super::VIDEO_TIMESCALE,
-                                ))
-                            },
-                            |sample| sample.dts_ns,
-                        )
-                        .max(base_ns),
-                    (None, base_ns) => base_ns.unwrap_or_default(),
+                        .filter(|first| {
+                            first.dts_ns.saturating_sub(raw_ts) > super::MAX_SAMPLE_STEP_NS
+                        })
+                        .map_or(0, |first| first.dts_ns - raw_ts),
+                    _ => self.audio_shift_ns,
                 };
-                let dts_ns = frame_info.timestamp_nano.max(floor_ns);
+                let translated_ts = raw_ts.checked_add(shift_ns).ok_or_else(|| {
+                    Mp4AdapterError::InvalidFragment(
+                        "audio timestamp overflow after rebasing".into(),
+                    )
+                })?;
+                let floor_ns = self.audio_end_ns().or(self.base_ns).unwrap_or_default();
+                let dts_ns = translated_ts.max(floor_ns);
                 let ticks = cfg.sample_ticks(frame_info, payload);
                 let step_ns = rescale_ticks_to_ns(u64::from(ticks), cfg.timescale);
                 let gap = self
@@ -222,7 +248,7 @@ impl FragmentMux {
                     .as_ref()
                     .is_some_and(|tail| dts_ns.saturating_sub(tail.end_ns) >= tail.step_ns);
                 Ok(Input::Sample(PendingSample {
-                    track: Track::Audio { step_ns },
+                    track: Track::Audio { step_ns, shift_ns },
                     sample: BufferedSample {
                         ingested_at: frame_info.ingested_at,
                         dts_ns,
@@ -255,7 +281,8 @@ impl FragmentMux {
                 self.video_shift_ns = shift_ns;
                 self.video.samples.push(pending.sample);
             }
-            Track::Audio { step_ns } => {
+            Track::Audio { step_ns, shift_ns } => {
+                self.audio_shift_ns = shift_ns;
                 self.audio_tail = Some(AudioTail {
                     end_ns: pending.sample.dts_ns.saturating_add(step_ns),
                     step_ns,

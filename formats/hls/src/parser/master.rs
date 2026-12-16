@@ -4,7 +4,7 @@ use wire_codec::{TextCursor, TextInspect};
 use super::{
     Line, Preamble, Record,
     attributes::{Attributes, positive_float, uint},
-    record_span, reject, unexpected_uri,
+    duplicate_version_error, next_line, record_span, reject, unexpected_uri,
 };
 use crate::{
     errors::{HlsFormatError, HlsFormatResult},
@@ -19,7 +19,7 @@ pub(super) enum Tag<'a> {
 
 pub(super) fn parse<'a>(
     c: &mut impl TextCursor<'a>,
-    mut preamble: Preamble,
+    mut preamble: Preamble<'a>,
     mut next: Option<Line<'a>>,
 ) -> HlsFormatResult<MasterPlaylist> {
     let mut media = Vec::new();
@@ -27,6 +27,17 @@ pub(super) fn parse<'a>(
     let f = MasterPlaylist::F;
     while let Some(Line { raw, record }) = next {
         match record {
+            Record::Comment => preamble.comment(c, raw),
+            Record::IndependentSegments => {
+                c.record_str(f.independent_segments, raw);
+                preamble.independent_segments = true;
+            }
+            Record::Version(val) => {
+                if preamble.version.is_some() {
+                    return reject(c, HlsPlaylist::F.tag, raw, duplicate_version_error());
+                }
+                preamble.version = Some(uint(c, f.version, val, "#EXT-X-VERSION")?);
+            }
             Record::Master(Tag::Rendition) => {
                 media.push(c.scope_str_indexed(
                     f.media,
@@ -36,12 +47,19 @@ pub(super) fn parse<'a>(
                 )?);
             }
             Record::Master(Tag::Variant(attrs)) => {
+                let mut comments = Vec::new();
+                let mut lookahead = None;
                 let uri = loop {
-                    match c.next_non_empty_trimmed_line() {
-                        None => break None,
-                        Some(line) if line.starts_with("#EXT") => break None,
-                        Some(line) if line.starts_with('#') => preamble.comment(c, line),
-                        Some(line) => break Some(line),
+                    let Some(line) = next_line(c) else {
+                        break None;
+                    };
+                    match line.record {
+                        Record::Comment => comments.push(line.raw),
+                        Record::Uri => break Some(line.raw),
+                        _ => {
+                            lookahead = Some(line);
+                            break None;
+                        }
                     }
                 };
                 let span = record_span(c, raw, uri);
@@ -49,8 +67,10 @@ pub(super) fn parse<'a>(
                     f.variants,
                     variants.len() as u32,
                     span,
-                    |sc| variant(sc, attrs, uri),
+                    |sc| variant(sc, &mut preamble, attrs, &comments, uri),
                 )?);
+                next = lookahead.or_else(|| next_line(c));
+                continue;
             }
             Record::Media(_) => {
                 return reject(
@@ -62,7 +82,7 @@ pub(super) fn parse<'a>(
             }
             Record::Uri => return unexpected_uri(c, raw),
         }
-        next = preamble.next(c)?;
+        next = next_line(c);
     }
     Ok(MasterPlaylist {
         version: preamble.version,
@@ -72,9 +92,11 @@ pub(super) fn parse<'a>(
     })
 }
 
-fn variant<'a>(
-    c: &mut impl TextCursor<'a>,
+fn variant<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    preamble: &mut Preamble<'a>,
     raw: &'a str,
+    comments: &[&'a str],
     uri: Option<&'a str>,
 ) -> HlsFormatResult<VariantStream> {
     let f = &VariantStream::F;
@@ -113,23 +135,25 @@ fn variant<'a>(
         }
     }
 
+    let bandwidth = bandwidth.ok_or(HlsFormatError::MissingAttribute {
+        tag: "#EXT-X-STREAM-INF",
+        name: "BANDWIDTH",
+    })?;
+    let uri = uri.ok_or(HlsFormatError::UnexpectedEof {
+        tag: "#EXT-X-STREAM-INF",
+    })?;
+    for &comment in comments {
+        preamble.comment(c, comment);
+    }
+    let uri = c.record_str(f.uri, uri).to_owned();
+
     Ok(VariantStream {
-        bandwidth: bandwidth.ok_or(HlsFormatError::MissingAttribute {
-            tag: "#EXT-X-STREAM-INF",
-            name: "BANDWIDTH",
-        })?,
+        bandwidth,
         average_bandwidth,
         codecs,
         resolution,
         frame_rate,
         audio,
-        uri: c
-            .record_str(
-                f.uri,
-                uri.ok_or(HlsFormatError::UnexpectedEof {
-                    tag: "#EXT-X-STREAM-INF",
-                })?,
-            )
-            .to_owned(),
+        uri,
     })
 }

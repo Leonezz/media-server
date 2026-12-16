@@ -11,9 +11,15 @@ use super::{
     DashAction, DashPullEngine, DashPullMode, DashTrackRole, DashTrackState,
     MAX_MANIFEST_EXPANDED_SEGMENTS, MIN_RELOAD_FLOOR_SECS, TrackSchedule,
     selection::{Selection, select_representations_for},
-    timeline::{PeriodClock, expand_available_segments},
+    timeline::{PeriodClock, TrackExtent, expand_available_segments},
 };
 use crate::errors::{DashClientError, DashClientResult};
+
+#[derive(Clone, Copy)]
+pub(super) enum JoinAnchor {
+    PeriodStart,
+    PresentationSecs(f64),
+}
 
 impl DashPullEngine {
     /// Validate all Periods, selected AdaptationSets, `<SegmentTimeline>` entries, and checked
@@ -30,14 +36,18 @@ impl DashPullEngine {
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
         let mut join_period = None;
-        let active = self.matching_period(mpd, preferred_layer);
-        let published = PeriodClock::last_published(mpd, preferred_layer);
+        let active_match = self.find_matching_period(mpd, preferred_layer);
+        let active = active_match.map(|(idx, _)| idx);
+        let base_offset = active_match.map_or(0.0, |(_, off)| off);
+        let published = PeriodClock::last_published(mpd, now_unix_ms, base_offset, preferred_layer);
         if let Some(update) = mpd.minimum_update_period {
             reload_delay(update.as_secs_f64())?;
         }
         for (period_idx, period) in mpd.periods.iter().enumerate() {
             let (primary, audio) = select_representations_for(period, preferred_layer)?;
-            let clock = PeriodClock::new(mpd, period_idx, now_unix_ms, published);
+            let clock = PeriodClock::new(mpd, period_idx, now_unix_ms, base_offset, published);
+            let mut primary_can_join = false;
+            let mut audio_has_segments = audio.is_none();
             for (idx, selected) in std::iter::once(primary).chain(audio).enumerate() {
                 let previous = if active != Some(period_idx) {
                     None
@@ -62,18 +72,22 @@ impl DashPullEngine {
                 let can_join_period = clock
                     .elapsed
                     .map_or(!tpl.timeline.is_empty(), |elapsed| elapsed >= 0.0);
-                if idx == 0
-                    && is_live
-                    && !self.primary.schedule.initial_sync_done
-                    && can_join_period
-                {
-                    let deferred = !ll
-                        && tpl.availability_time_complete == Some(false)
-                        && !window.period_closed;
-                    if window.available.len() > usize::from(deferred) {
-                        join_period = Some(period_idx);
+                let deferred =
+                    !ll && tpl.availability_time_complete == Some(false) && !window.period_closed;
+                if idx == 0 {
+                    if is_live
+                        && !self.primary.schedule.initial_sync_done
+                        && can_join_period
+                        && window.available.len() > usize::from(deferred)
+                    {
+                        primary_can_join = true;
                     }
+                } else {
+                    audio_has_segments = window.available.len() > usize::from(deferred);
                 }
+            }
+            if primary_can_join && (audio_has_segments || join_period.is_none()) {
+                join_period = Some(period_idx);
             }
         }
         Ok(join_period)
@@ -127,21 +141,26 @@ impl DashPullEngine {
             .ok_or(DashClientError::EmptyManifest)?;
 
         let (primary, audio) = select_representations_for(period, self.preferred_layer.as_deref())?;
+        let base_offset = self.evicted_period_offset_secs;
+        let published = PeriodClock::last_published(
+            mpd,
+            now_unix_ms,
+            base_offset,
+            self.preferred_layer.as_deref(),
+        );
+        let clock = PeriodClock::new(mpd, period_idx, now_unix_ms, base_offset, published);
+        let clock_elapsed = clock.elapsed;
+        let continuing = self.primary.schedule.initial_sync_done;
         let mut context = PeriodPlan {
             mode: self.mode,
             require_complete,
             fetched_url,
             mpd,
             period_idx,
-            clock: PeriodClock::new(
-                mpd,
-                period_idx,
-                now_unix_ms,
-                PeriodClock::last_published(mpd, self.preferred_layer.as_deref()),
-            ),
+            clock,
+            join_anchor: &mut self.join_anchor,
             remaining_budget,
         };
-        let continuing = self.primary.schedule.initial_sync_done;
         let primary_plan =
             context.track(DashTrackRole::Primary, &mut self.primary.schedule, primary)?;
         let audio_plan = if let Some(audio) = audio {
@@ -177,11 +196,17 @@ impl DashPullEngine {
         } else {
             (primary_plan.target_seg_secs / 2.0).max(0.25)
         };
-        let reload_secs = mpd
+        let mut reload_secs = mpd
             .minimum_update_period
             .map(|d| d.as_secs_f64())
             .unwrap_or(default_reload)
             .max(MIN_RELOAD_FLOOR_SECS);
+        if is_live
+            && let Some(el) = clock_elapsed
+            && el < 0.0
+        {
+            reload_secs = reload_secs.min((-el).max(MIN_RELOAD_FLOOR_SECS));
+        }
         self.reload_delay = reload_delay(reload_secs)?;
 
         let has_media_segments = !primary_plan.segments.is_empty()
@@ -283,6 +308,7 @@ struct PeriodPlan<'a> {
     mpd: &'a Mpd,
     period_idx: usize,
     clock: PeriodClock,
+    join_anchor: &'a mut Option<JoinAnchor>,
     remaining_budget: &'a mut usize,
 }
 
@@ -301,9 +327,11 @@ impl PeriodPlan<'_> {
             mpd,
             period_idx,
             clock,
+            ref mut join_anchor,
             ref mut remaining_budget,
         } = *self;
         let is_live = mpd.mpd_type == MpdType::Dynamic;
+        let pre_period_start = is_live && clock.elapsed.is_some_and(|e| e < 0.0);
         let period = &mpd.periods[period_idx];
 
         let Selection {
@@ -316,7 +344,7 @@ impl PeriodPlan<'_> {
         let init_url =
             if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
                 let resolved = join_preserving_query(&base, &init_rel)?;
-                if track.committed_init_url.as_ref() != Some(&resolved) {
+                if !pre_period_start && track.committed_init_url.as_ref() != Some(&resolved) {
                     Some(resolved)
                 } else {
                     None
@@ -441,7 +469,19 @@ impl PeriodPlan<'_> {
         }
 
         let start_idx = if !track.initial_sync_done && is_live {
-            if ll_cte {
+            if role == DashTrackRole::Audio
+                && let Some(anchor) = **join_anchor
+            {
+                match anchor {
+                    JoinAnchor::PeriodStart => 0,
+                    JoinAnchor::PresentationSecs(target_pts) => available
+                        .iter()
+                        .rposition(|&(num, st)| {
+                            segment_pts_secs(tpl, track.extent, num, st) <= target_pts + 0.05
+                        })
+                        .unwrap_or(0),
+                }
+            } else if ll_cte {
                 available.len().saturating_sub(1)
             } else {
                 available.len().saturating_sub(2)
@@ -449,6 +489,20 @@ impl PeriodPlan<'_> {
         } else {
             0
         };
+
+        if role == DashTrackRole::Primary && !track.initial_sync_done && !available.is_empty() {
+            if !is_live {
+                **join_anchor = Some(JoinAnchor::PeriodStart);
+            } else {
+                let (first_num, first_st) = available[start_idx];
+                let pts = segment_pts_secs(tpl, track.extent, first_num, first_st);
+                **join_anchor = Some(if start_idx == 0 && (require_complete || pts <= 0.0) {
+                    JoinAnchor::PeriodStart
+                } else {
+                    JoinAnchor::PresentationSecs(pts)
+                });
+            }
+        }
 
         let mut segments = Vec::new();
         let last_idx = available.len().saturating_sub(1);
@@ -481,6 +535,25 @@ impl PeriodPlan<'_> {
             target_seg_secs,
         })
     }
+}
+
+fn segment_pts_secs(
+    tpl: &SegmentTemplate,
+    extent: Option<TrackExtent>,
+    number: u64,
+    seg_time: Option<u64>,
+) -> f64 {
+    let origin = extent
+        .and_then(|e| e.origin(tpl))
+        .unwrap_or_else(|| tpl.presentation_time_offset.unwrap_or(0));
+    let ticks = seg_time.unwrap_or_else(|| {
+        origin.saturating_add(
+            number
+                .saturating_sub(tpl.start_number)
+                .saturating_mul(tpl.duration.unwrap_or(0)),
+        )
+    });
+    (ticks.saturating_sub(origin) as f64) / (tpl.timescale.max(1) as f64)
 }
 
 fn estimate_target_seg_secs(tpl: &SegmentTemplate) -> f64 {

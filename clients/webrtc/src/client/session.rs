@@ -127,6 +127,9 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         controls: Option<mpsc::Receiver<C>>,
     ) -> WebRtcClientResult<()> {
         let target = Url::parse(url)?;
+        time::Instant::now()
+            .checked_add(self.config.ice_timeout)
+            .ok_or(WebRtcClientError::Timeout("ICE establishment"))?;
         let http = Arc::new(HttpClient::<B>::new(self.config.http.clone(), &target)?);
         // OPTIONS, POST and answer processing share a signaling deadline.
         // Keep the resource owner outside this timeout so an incomplete
@@ -148,8 +151,12 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let cert = WebRtcCertificate::generate()?;
         let transport = Transport::bind(&self.config)?;
         let ips = self.effective_ips_for_sockets(transport.sockets());
+        let ice_now = time::Instant::now();
+        ice_now
+            .checked_add(self.config.ice_timeout)
+            .ok_or(WebRtcClientError::Timeout("ICE establishment"))?;
         let mut ice = self.build_initial_ice_agent(
-            time::Instant::now().into_std(),
+            ice_now.into_std(),
             IceRole::Controlling,
             &ips,
             transport.sockets(),
@@ -932,5 +939,31 @@ mod tests {
             }
             created.resource.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn ice_timeout_overflow_is_rejected_cleanly_before_signaling() {
+        let client = WebRtcClient::<MockHttpBackend>::with_backend(WebRtcClientConfig {
+            transport_policy: IceTransportPolicy::TcpOnly,
+            ice_timeout: Duration::MAX,
+            ..Default::default()
+        });
+        let (_tx, rx) = mpsc::channel(1);
+        let err = client
+            .push_with_spec(
+                "http://127.0.0.1:8000/whip/live/overflow",
+                WhipPublishSpec {
+                    video_codec: Some(RtpVideoCodec::Vp8),
+                    ..Default::default()
+                },
+                rx,
+                None,
+            )
+            .await
+            .expect_err("overflowing ice_timeout must be rejected");
+        assert!(
+            matches!(err, WebRtcClientError::Timeout("ICE establishment")),
+            "expected Timeout(\"ICE establishment\"), got {err:?}"
+        );
     }
 }

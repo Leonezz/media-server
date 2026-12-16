@@ -129,6 +129,8 @@ pub fn spawn_fmp4_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHan
         tx,
         task,
         network: false,
+        recording: false,
+        abort: None,
     }
 }
 

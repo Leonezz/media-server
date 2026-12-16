@@ -272,7 +272,7 @@ impl InspectByteReader {
         }
     }
 
-    fn run_scope<T, E>(
+    fn run_scope<T, E: fmt::Display>(
         &mut self,
         desc: &'static FieldDescriptor,
         index: Option<u32>,
@@ -280,14 +280,24 @@ impl InspectByteReader {
     ) -> Result<T, E> {
         let start = BitPos::from_byte(self.pos);
         let before_logical = self.logical_bits;
-        let id = self.builder.enter_scope(desc, index, start, BitOrder::Msb0);
+        let scope_id = self.builder.enter_scope(desc, index, start, BitOrder::Msb0);
+        let diags_before = self.builder.diagnostics_len();
         let res = f(self);
-        let end = BitPos::from_byte(self.pos);
+        let scope_end = BitPos::from_byte(self.pos);
         let eff = self.logical_bits.saturating_sub(before_logical);
-        let failed = res
-            .is_err()
-            .then(|| self.builder.latest_child_failure_since(id));
-        self.builder.exit_scope(id, end, eff, failed);
+        let failed = if let Err(ref err) = res {
+            if self.builder.diagnostics_len() == diags_before {
+                self.builder.push_diagnostic(
+                    scope_id,
+                    BitSpan::empty(scope_end, BitOrder::Msb0),
+                    err.to_string(),
+                );
+            }
+            Some(self.builder.latest_child_failure_since(scope_id))
+        } else {
+            None
+        };
+        self.builder.exit_scope(scope_id, scope_end, eff, failed);
         res
     }
 
@@ -311,6 +321,7 @@ impl InspectByteReader {
         let scope_id =
             self.builder
                 .enter_scope(desc, None, BitPos::from_byte(start_byte), S::BIT_ORDER);
+        let diags_before = self.builder.diagnostics_len();
 
         let source = make_source(self, start_byte);
         let taken_builder = std::mem::take(&mut self.builder);
@@ -341,6 +352,15 @@ impl InspectByteReader {
                 source_after.logical_bits_read(),
             )
         };
+        if let Err(ref err) = res
+            && self.builder.diagnostics_len() == diags_before
+        {
+            self.builder.push_diagnostic(
+                scope_id,
+                BitSpan::empty(scope_end, S::BIT_ORDER),
+                err.to_string(),
+            );
+        }
         self.logical_bits += full_slice_logical_bits;
 
         self.builder

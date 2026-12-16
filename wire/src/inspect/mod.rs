@@ -730,4 +730,129 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn mount_subtree_here_propagates_rbsp_escapes_to_enclosing_byte_scopes() {
+        let f = SubScopeTest::F;
+        // Prefix byte [0xAA], then 6-byte NALU slice: 1-byte header [0x67] + 5-byte EBSP [0x00, 0x00, 0x03, 0x01, 0x80]
+        let wire = Bytes::from_static(&[0xAA, 0x67, 0x00, 0x00, 0x03, 0x01, 0x80]);
+        let mut reader = InspectByteReader::new_root(SubScopeTest::SCHEMA.root, wire);
+        let res = reader.scope(f.outer, |outer| {
+            let _ = outer.u8(f.field)?;
+            outer.sub_bytes(f.sub, 6, |nalu| {
+                let _hdr = nalu.u8(f.field)?;
+                let body_start = nalu.current_byte_offset() as u32;
+                let body = nalu.remaining_bytes(f.field);
+                let sps_rep = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &body, |bits| {
+                    bits.u32_bits(DemoRbspSchema::F.field_b, 24)
+                });
+                nalu.mount_subtree_here(body_start, sps_rep.tree);
+                Ok::<_, WireCodecError>(())
+            })
+        });
+        let rep = reader.finish_exact(res);
+        assert!(rep.is_ok());
+        assert_eq!(rep.tree.ebsp_escapes, vec![4]);
+        for path in ["", "outer", "outer.sub", "outer.sub.demo_rbsp"] {
+            let node = rep.tree.find_by_path(path).unwrap();
+            assert!(
+                node.span.has_emulation_prevention(),
+                "expected emulation prevention on `{path}`: {:?}",
+                node.span
+            );
+            assert_eq!(
+                node.span.wire_bits() - u64::from(node.span.effective_bits),
+                8,
+                "expected 1 skipped 0x03 byte (8 bits) on `{path}`"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_and_bit_subscopes_anchor_diagnostics_to_failing_scope_and_offset() {
+        let f = SubScopeTest::F;
+
+        // 1. TrailingBytes inside sub_bytes anchors diagnostic to `outer.sub` at exact child offset (byte 6),
+        //    not NodeId(0) at the outer pre-sliced end (byte 12).
+        let mut sub_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x11; 14]));
+        let sub_res = sub_reader.scope(f.outer, |outer| {
+            let _ = outer.u16_be(f.field)?; // 0..2
+            outer.sub_bytes(f.sub, 10, |child| {
+                let _ = child.u32_be(f.field)?; // 2..6, leaving 6 trailing bytes inside 2..12
+                Err::<(), _>(WireCodecError::TrailingBytes(child.remaining()))
+            })
+        });
+        let sub_rep = sub_reader.finish(sub_res);
+        assert!(matches!(
+            sub_rep.parsed,
+            Err(WireCodecError::TrailingBytes(6))
+        ));
+        assert_eq!(sub_rep.tree.diagnostics.len(), 1);
+        let sub_node = sub_rep.tree.find_by_path("outer.sub").unwrap();
+        assert_eq!(sub_node.status, NodeStatus::Invalid);
+        assert_eq!(sub_rep.tree.diagnostics[0].node_id, sub_node.id);
+        assert_eq!(
+            sub_rep.tree.diagnostics[0].span,
+            BitSpan::empty(BitPos::from_byte(6), BitOrder::Msb0)
+        );
+
+        // 2. Semantic error inside `InspectByteReader::scope` anchors to `outer.sub` at byte 5.
+        let mut scope_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x22; 8]));
+        let scope_res = scope_reader.scope(f.outer, |outer| {
+            let _ = outer.u8(f.field)?; // 0..1
+            outer.scope(f.sub, |inner| {
+                let _ = inner.u32_be(f.field)?; // 1..5
+                Err::<(), _>(WireCodecError::InvalidData("unsupported version"))
+            })
+        });
+        let scope_rep = scope_reader.finish(scope_res);
+        assert_eq!(scope_rep.tree.diagnostics.len(), 1);
+        let inner_node = scope_rep.tree.find_by_path("outer.sub").unwrap();
+        assert_eq!(scope_rep.tree.diagnostics[0].node_id, inner_node.id);
+        assert_eq!(
+            scope_rep.tree.diagnostics[0].span,
+            BitSpan::empty(BitPos::from_byte(5), BitOrder::Msb0)
+        );
+
+        // 3. Semantic error inside `msb_fields` (`run_bit_subscope`) and nested `InspectBitReader::scope`
+        //    anchors to the innermost failing bit scope at exact bit position.
+        let mut bit_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x55; 6]));
+        let bit_res = bit_reader.u8(f.field).and_then(|_| {
+            bit_reader.msb_fields::<4, _, (), WireCodecError, _>(f.bits, |bits| {
+                let _ = bits.bits(f.field, 3)?; // 1:0..1:3
+                Err(WireCodecError::InvalidData("bad bit header"))
+            })
+        });
+        let bit_rep = bit_reader.finish(bit_res);
+        assert_eq!(bit_rep.tree.diagnostics.len(), 1);
+        let bits_node = bit_rep.tree.find_by_path("bits").unwrap();
+        assert_eq!(bit_rep.tree.diagnostics[0].node_id, bits_node.id);
+        assert_eq!(
+            bit_rep.tree.diagnostics[0].span,
+            BitSpan::empty(BitPos::new(1, 3), BitOrder::Msb0)
+        );
+
+        let mut nested_bit_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x55; 6]));
+        let nested_bit_res = nested_bit_reader.u8(f.field).and_then(|_| {
+            nested_bit_reader.msb_fields::<4, _, (), WireCodecError, _>(f.bits, |bits| {
+                let _ = bits.bits(f.field, 2)?; // 1:0..1:2
+                bits.scope(f.sub, |sub_bits| {
+                    let _ = sub_bits.bits(f.field, 5)?; // 1:2..1:7
+                    Err(WireCodecError::InvalidData("bad nested bit scope"))
+                })
+            })
+        });
+        let nested_rep = nested_bit_reader.finish(nested_bit_res);
+        assert_eq!(nested_rep.tree.diagnostics.len(), 1);
+        let nested_node = nested_rep.tree.find_by_path("bits.sub").unwrap();
+        assert_eq!(nested_rep.tree.diagnostics[0].node_id, nested_node.id);
+        assert_eq!(
+            nested_rep.tree.diagnostics[0].span,
+            BitSpan::empty(BitPos::new(1, 7), BitOrder::Msb0)
+        );
+    }
 }

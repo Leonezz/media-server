@@ -93,3 +93,19 @@ pub enum ClientError {
 }
 
 pub type ClientResult<T> = Result<T, ClientError>;
+
+impl ClientError {
+    pub fn is_cancelled(&self) -> bool {
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(err) = cur {
+            if matches!(
+                err.downcast_ref::<client_utils::errors::ClientUtilsError>(),
+                Some(client_utils::errors::ClientUtilsError::Cancelled)
+            ) {
+                return true;
+            }
+            cur = err.source();
+        }
+        false
+    }
+}

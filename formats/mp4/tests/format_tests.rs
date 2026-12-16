@@ -2208,3 +2208,89 @@ fn mp4_review_regressions_dos_bounds_and_strict_encode_decode() {
         })
     ));
 }
+
+#[test]
+fn mp4_box_inspect_anchors_sub_bytes_trailing_and_child_version_diagnostics() {
+    use wire_codec::{BitOrder, BitPos, BitSpan};
+
+    // 1. `ftyp` box with 1 trailing byte inside `box_payload` (header size = 21: 8-byte header + 8-byte major/minor + 5 bytes)
+    //    anchors `InvalidField` directly to `ftyp` at byte 16 (not NodeId(0) at byte 21).
+    let mut ftyp_with_trailing = Vec::new();
+    ftyp_with_trailing.extend_from_slice(&21u32.to_be_bytes());
+    ftyp_with_trailing.extend_from_slice(b"ftyp");
+    ftyp_with_trailing.extend_from_slice(b"isom");
+    ftyp_with_trailing.extend_from_slice(&512u32.to_be_bytes());
+    ftyp_with_trailing.extend_from_slice(b"iso2");
+    ftyp_with_trailing.push(0xFF);
+
+    let ftyp_rep = Mp4Box::inspect_bytes(Bytes::from(ftyp_with_trailing));
+    assert!(matches!(
+        ftyp_rep.parsed,
+        Err(Mp4FormatError::InvalidField {
+            box_type: FourCC::FTYP,
+            ..
+        })
+    ));
+    assert_eq!(ftyp_rep.tree.diagnostics.len(), 1);
+    let ftyp_node = ftyp_rep.tree.find_by_path("box_payload.ftyp").unwrap();
+    assert_eq!(ftyp_node.status, NodeStatus::Invalid);
+    assert_eq!(ftyp_rep.tree.diagnostics[0].node_id, ftyp_node.id);
+    assert_eq!(
+        ftyp_rep.tree.diagnostics[0].span,
+        BitSpan::empty(BitPos::from_byte(16), BitOrder::Msb0)
+    );
+
+    // 2. Fixed-width `prft` box with 1 trailing byte inside `box_payload` triggers `finish_exact_sub`
+    //    `TrailingBytes(1)` anchored to `box_payload` at exact end of `prft` (byte 32, not byte 33).
+    let prft = ProducerReferenceTimeBox {
+        full_header: FullBoxHeader::new(0, 0),
+        reference_track_id: 1,
+        ntp_timestamp: 100,
+        media_time: 200,
+    };
+    let mut prft_payload = prft.encode_to_bytes().unwrap().to_vec();
+    assert_eq!(prft_payload.len(), 20);
+    prft_payload.push(0xEE);
+    let prft_box = encode_raw_box(FourCC::PRFT, &prft_payload).unwrap();
+    let prft_rep = Mp4Box::inspect_bytes(prft_box);
+    assert!(matches!(
+        prft_rep.parsed,
+        Err(Mp4FormatError::Wire(
+            wire_codec::WireCodecError::TrailingBytes(1)
+        ))
+    ));
+    assert_eq!(prft_rep.tree.diagnostics.len(), 1);
+    let payload_node = prft_rep.tree.find_by_path("box_payload").unwrap();
+    assert_eq!(payload_node.status, NodeStatus::Invalid);
+    assert_eq!(prft_rep.tree.diagnostics[0].node_id, payload_node.id);
+    assert_eq!(
+        prft_rep.tree.diagnostics[0].span,
+        BitSpan::empty(BitPos::from_byte(28), BitOrder::Msb0)
+    );
+
+    // 3. `moof` containing a child `tfhd` with unsupported version = 2 anchors diagnostic to `tfhd`, not root.
+    let bad_tfhd = encode_raw_box(FourCC::TFHD, &[2, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+    let bad_traf = encode_raw_box(FourCC::TRAF, &bad_tfhd).unwrap();
+    let bad_moof = encode_raw_box(FourCC::MOOF, &bad_traf).unwrap();
+
+    let moof_rep = Mp4Box::inspect_bytes(bad_moof);
+    assert!(matches!(
+        moof_rep.parsed,
+        Err(Mp4FormatError::UnsupportedVersion {
+            box_type: FourCC::TFHD,
+            version: 2
+        })
+    ));
+    assert_eq!(moof_rep.tree.diagnostics.len(), 1);
+    let diag_node = moof_rep
+        .tree
+        .get(moof_rep.tree.diagnostics[0].node_id)
+        .unwrap();
+    assert_eq!(diag_node.name(), "tfhd");
+    assert_ne!(diag_node.id, wire_codec::NodeId(0));
+    // 8 (moof) + 8 (traf) + 8 (tfhd) + 4 (FullBoxHeader) = byte 28
+    assert_eq!(
+        moof_rep.tree.diagnostics[0].span,
+        BitSpan::empty(BitPos::from_byte(28), BitOrder::Msb0)
+    );
+}

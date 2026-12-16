@@ -106,8 +106,8 @@ pub struct UnderlayFramingEngine {
     ignored_uni_streams: HashSet<StreamId>,
     active_app_bi: HashSet<StreamId>,
     active_app_uni: HashSet<StreamId>,
-    pending_bi: HashMap<StreamId, BytesMut>,
-    pending_uni: HashMap<StreamId, BytesMut>,
+    pending_bi: HashMap<StreamId, (BytesMut, bool)>,
+    pending_uni: HashMap<StreamId, (BytesMut, bool)>,
 }
 
 impl UnderlayFramingEngine {
@@ -386,19 +386,28 @@ impl UnderlayFramingEngine {
             return;
         }
 
-        let buf = self.pending_uni.entry(stream_id).or_default();
+        let (buf, pending_fin) = self.pending_uni.entry(stream_id).or_default();
         buf.extend_from_slice(data);
+        *pending_fin |= fin;
+        let fin = *pending_fin;
 
         let mut peek = ByteReader::from_slice(&buf[..]);
         let start_len = peek.remaining();
         let Some(stype) = peek.try_read_quic_varint() else {
+            if fin {
+                self.pending_uni.remove(&stream_id);
+                poll.actions.push(UnderlayAction::CloseConnection {
+                    code: 0x0108,
+                    reason: "truncated HTTP/3 unidirectional stream header".to_owned(),
+                });
+            }
             return;
         };
 
         match H3UniStreamType::from_wire(stype) {
             H3UniStreamType::Control => {
                 let consumed = start_len - peek.remaining();
-                let mut rest = self.pending_uni.remove(&stream_id).unwrap();
+                let (mut rest, _fin) = self.pending_uni.remove(&stream_id).unwrap();
                 rest.advance(consumed);
                 if self.peer_h3_control_stream.is_some() {
                     poll.actions.push(UnderlayAction::CloseConnection {
@@ -433,6 +442,14 @@ impl UnderlayFramingEngine {
             }
             H3UniStreamType::WebTransport => {
                 let Some(sid) = peek.try_read_quic_varint() else {
+                    if fin {
+                        self.pending_uni.remove(&stream_id);
+                        poll.actions.push(UnderlayAction::CloseConnection {
+                            code: 0x0108,
+                            reason: "truncated WebTransport unidirectional stream header"
+                                .to_owned(),
+                        });
+                    }
                     return; // Wait for full session_id varint
                 };
                 // Keep buffered if Extended CONNECT hasn't completed yet (out-of-order QUIC packets)
@@ -443,9 +460,12 @@ impl UnderlayFramingEngine {
                     return;
                 };
                 let consumed = start_len - peek.remaining();
-                let mut rest = self.pending_uni.remove(&stream_id).unwrap();
+                let (mut rest, fin) = self.pending_uni.remove(&stream_id).unwrap();
                 rest.advance(consumed);
                 if sid != expected_sid {
+                    if !fin {
+                        self.ignored_uni_streams.insert(stream_id);
+                    }
                     return;
                 }
                 if !fin {
@@ -493,17 +513,33 @@ impl UnderlayFramingEngine {
             return;
         }
 
-        let buf = self.pending_bi.entry(stream_id).or_default();
+        let (buf, pending_fin) = self.pending_bi.entry(stream_id).or_default();
         buf.extend_from_slice(data);
+        *pending_fin |= fin;
+        let fin = *pending_fin;
 
         let mut peek = ByteReader::from_slice(&buf[..]);
         let start_len = peek.remaining();
         let Some(first) = peek.try_read_quic_varint() else {
+            if fin {
+                self.pending_bi.remove(&stream_id);
+                poll.actions.push(UnderlayAction::CloseConnection {
+                    code: 0x0108,
+                    reason: "truncated HTTP/3 bidirectional stream header".to_owned(),
+                });
+            }
             return;
         };
 
         if first == H3_FRAME_WEBTRANSPORT_BI_STREAM {
             let Some(sid) = peek.try_read_quic_varint() else {
+                if fin {
+                    self.pending_bi.remove(&stream_id);
+                    poll.actions.push(UnderlayAction::CloseConnection {
+                        code: 0x0108,
+                        reason: "truncated WebTransport bidirectional stream header".to_owned(),
+                    });
+                }
                 return;
             };
             if !self.wt_connect_established {
@@ -513,7 +549,7 @@ impl UnderlayFramingEngine {
                 return;
             };
             let consumed = start_len - peek.remaining();
-            let mut rest = self.pending_bi.remove(&stream_id).unwrap();
+            let (mut rest, fin) = self.pending_bi.remove(&stream_id).unwrap();
             rest.advance(consumed);
             if sid != expected_sid {
                 return;
@@ -577,6 +613,11 @@ impl UnderlayFramingEngine {
                         });
                         // Flush any buffered out-of-order WebTransport child streams
                         self.flush_early_wt_streams(poll);
+                        if fin {
+                            poll.events.push(UnderlayEvent::SessionClosed {
+                                reason: "WebTransport CONNECT stream closed by peer".to_owned(),
+                            });
+                        }
                     }
                     Err(e) => {
                         poll.actions.push(UnderlayAction::CloseConnection {
@@ -586,7 +627,15 @@ impl UnderlayFramingEngine {
                     }
                 }
             }
-            Ok(Some(_)) | Ok(None) => {}
+            Ok(Some(_)) | Ok(None) => {
+                if fin {
+                    self.pending_bi.remove(&stream_id);
+                    poll.actions.push(UnderlayAction::CloseConnection {
+                        code: 0x0108,
+                        reason: "truncated WebTransport CONNECT request".to_owned(),
+                    });
+                }
+            }
             Err(e) => {
                 self.pending_bi.remove(&stream_id);
                 poll.actions.push(UnderlayAction::CloseConnection {
@@ -667,17 +716,23 @@ impl UnderlayFramingEngine {
     }
 
     fn flush_early_wt_streams(&mut self, poll: &mut UnderlayPoll) {
-        let bi_keys: Vec<StreamId> = self.pending_bi.keys().copied().collect();
-        for sid in bi_keys {
-            if let Some(buf) = self.pending_bi.remove(&sid) {
-                self.handle_wt_bi_stream(sid, &buf, false, poll);
-            }
+        let mut bi_streams: Vec<(StreamId, BytesMut, bool)> = self
+            .pending_bi
+            .drain()
+            .map(|(sid, (buf, fin))| (sid, buf, fin))
+            .collect();
+        bi_streams.sort_by_key(|(sid, ..)| *sid);
+        for (sid, buf, fin) in bi_streams {
+            self.handle_wt_bi_stream(sid, &buf, fin, poll);
         }
-        let uni_keys: Vec<StreamId> = self.pending_uni.keys().copied().collect();
-        for sid in uni_keys {
-            if let Some(buf) = self.pending_uni.remove(&sid) {
-                self.handle_wt_uni_stream(sid, &buf, false, poll);
-            }
+        let mut uni_streams: Vec<(StreamId, BytesMut, bool)> = self
+            .pending_uni
+            .drain()
+            .map(|(sid, (buf, fin))| (sid, buf, fin))
+            .collect();
+        uni_streams.sort_by_key(|(sid, ..)| *sid);
+        for (sid, buf, fin) in uni_streams {
+            self.handle_wt_uni_stream(sid, &buf, fin, poll);
         }
     }
 
@@ -717,4 +772,78 @@ fn negotiate_wt_subprotocol(available: &[String]) -> (MoqtVersion, Option<&'stat
         }
     }
     (MoqtVersion::Draft23, available.first().map(|_| "moqt-23"))
+}
+
+#[cfg(test)]
+mod tests {
+    use quinn_proto::Side;
+
+    use super::*;
+
+    #[test]
+    fn early_webtransport_child_streams_preserve_fin_until_connect_completes() {
+        let mut client =
+            UnderlayFramingEngine::new_client_from_alpn(ALPN_H3, "localhost:4443", "/moq").unwrap();
+        let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
+
+        let connect_sid = StreamId::new(Side::Client, Dir::Bi, 0);
+        let client_init = client.on_connection_established();
+        let _server_init = server.on_connection_established();
+        client.register_client_wt_connect_stream(connect_sid);
+
+        let connect_bytes = client_init
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                UnderlayAction::OpenClientWtConnectBi { initial_bytes } => Some(initial_bytes),
+                _ => None,
+            })
+            .unwrap();
+
+        // Build early WebTransport child streams targeting session_id == u64::from(connect_sid) == 0
+        let wt_session_id = u64::from(connect_sid);
+        let mut early_uni = BytesMut::new();
+        write_wt_uni_header(wt_session_id, &mut ByteWriter::new(&mut early_uni)).unwrap();
+        early_uni.extend_from_slice(b"catalog-snapshot");
+
+        let mut early_bi = BytesMut::new();
+        write_wt_bi_header(wt_session_id, &mut ByteWriter::new(&mut early_bi)).unwrap();
+        early_bi.extend_from_slice(b"req-payload");
+
+        let uni_sid = StreamId::new(Side::Client, Dir::Uni, 1);
+        let bi_sid = StreamId::new(Side::Client, Dir::Bi, 1);
+
+        // Arrive out-of-order on server BEFORE Extended CONNECT headers arrive, with split FIN on bi!
+        assert!(
+            server
+                .handle_stream_data(uni_sid, &early_uni, true)
+                .events
+                .is_empty()
+        );
+        assert!(
+            server
+                .handle_stream_data(bi_sid, &early_bi, false)
+                .events
+                .is_empty()
+        );
+        assert!(
+            server
+                .handle_stream_data(bi_sid, &[], true)
+                .events
+                .is_empty()
+        );
+
+        // Now deliver Extended CONNECT request -> flush_early_wt_streams must preserve fin: true!
+        let poll = server.handle_stream_data(connect_sid, &connect_bytes, false);
+        assert!(poll.events.contains(&UnderlayEvent::AppUniStreamData {
+            stream_id: uni_sid,
+            data: Bytes::from_static(b"catalog-snapshot"),
+            fin: true,
+        }));
+        assert!(poll.events.contains(&UnderlayEvent::AppBiStreamData {
+            stream_id: bi_sid,
+            data: Bytes::from_static(b"req-payload"),
+            fin: true,
+        }));
+    }
 }

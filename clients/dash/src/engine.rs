@@ -140,6 +140,8 @@ pub struct DashPullEngine {
     last_mpd: Option<(Url, Mpd, i64)>,
     active_period_idx: usize,
     active_period_id: Option<String>,
+    evicted_period_offset_secs: f64,
+    join_anchor: Option<plan::JoinAnchor>,
     mpd_remaining_budget: usize,
 
     queue: VecDeque<DashAction>,
@@ -158,18 +160,22 @@ impl DashPullEngine {
         preferred_layer: Option<String>,
         demux_config: Fmp4StreamDemuxConfig,
     ) -> Self {
+        let mut primary = DashTrackState::new(demux_config.clone());
+        primary.schedule.awaiting_video_keyframe = true;
         Self {
             mode,
             preferred_layer,
             require_complete: false,
-            demux_config: demux_config.clone(),
+            demux_config,
             sequencer: TapSequencer::new(),
-            primary: DashTrackState::new(demux_config),
+            primary,
             audio: None,
             manifest_url: None,
             last_mpd: None,
             active_period_idx: 0,
             active_period_id: None,
+            evicted_period_offset_secs: 0.0,
+            join_anchor: None,
             mpd_remaining_budget: MAX_MANIFEST_EXPANDED_SEGMENTS,
             queue: VecDeque::new(),
             static_seen: false,
@@ -277,42 +283,106 @@ impl DashPullEngine {
     }
 
     /// Update the preferred Representation ID / layer (`ClientControl::SelectLayer`).
-    /// Validates candidate static MPD plans against the whole-manifest cumulative segment budget
+    /// Validates candidate MPD plans and URLs against the whole-manifest cumulative segment budget
     /// before replacing the active layer or action queue.
     pub fn set_preferred_layer(&mut self, layer: Option<String>) -> DashClientResult<bool> {
         let normalized = layer.filter(|s| !s.is_empty());
         if self.preferred_layer == normalized {
             return Ok(false);
         }
-        // A layer change can interrupt the driver's sleep. Preserve exactly
-        // the remaining retry delay, including a shared audio track's retry.
-        if self.has_pending_retry()
-            && matches!(self.queue.front(), Some(DashAction::WaitThenReload { .. }))
-        {
-            if self.static_seen
-                && let Some((url, mpd, now_ms)) = self.last_mpd.clone()
-            {
-                self.apply_static_layer_switch(&url, &mpd, now_ms, normalized.clone(), true)?;
-            }
-            self.preferred_layer = normalized;
-            self.primary.schedule.committed_init_url = None;
-            return Ok(true);
-        }
+
         if self.static_seen
             && let Some((url, mpd, now_ms)) = self.last_mpd.clone()
         {
+            if self.is_effective_layer_noop(&mpd, normalized.as_deref()) {
+                self.preferred_layer = normalized;
+                return Ok(false);
+            }
+            if self.has_pending_retry() {
+                self.apply_static_layer_switch(&url, &mpd, now_ms, normalized.clone(), true)?;
+                let active_changed = self.active_period_rep_changes(&mpd, normalized.as_deref());
+                self.preferred_layer = normalized;
+                if active_changed {
+                    self.primary.schedule.committed_init_url = None;
+                }
+                self.ensure_retry_backoff_queued();
+                return Ok(true);
+            }
             self.apply_static_layer_switch(&url, &mpd, now_ms, normalized, false)?;
             return Ok(true);
         }
+
+        let mut active_changed = true;
+        if let Some((ref base_url, ref mpd, now_ms)) = self.last_mpd {
+            self.validate_mpd_for_layer(mpd, now_ms, normalized.as_deref())?;
+            self.validate_layer_urls(base_url, mpd, normalized.as_deref())?;
+            if self.is_effective_layer_noop(mpd, normalized.as_deref()) {
+                self.preferred_layer = normalized;
+                return Ok(false);
+            }
+            active_changed = self.active_period_rep_changes(mpd, normalized.as_deref());
+        }
+
+        if self.has_pending_retry() {
+            self.preferred_layer = normalized;
+            if active_changed {
+                self.primary.schedule.committed_init_url = None;
+            }
+            self.ensure_retry_backoff_queued();
+            return Ok(true);
+        }
+
         if let Some(ref url) = self.manifest_url {
             self.preferred_layer = normalized;
-            self.primary.schedule.committed_init_url = None;
-            self.queue.clear();
-            self.queue.push_back(DashAction::FetchManifest(url.clone()));
-            return Ok(true);
+            if active_changed {
+                self.primary.schedule.committed_init_url = None;
+                self.queue.clear();
+                self.queue.push_back(DashAction::FetchManifest(url.clone()));
+                return Ok(true);
+            }
+            return Ok(false);
         }
         self.preferred_layer = normalized;
         Ok(false)
+    }
+
+    fn active_period_rep_changes(&self, mpd: &Mpd, candidate_layer: Option<&str>) -> bool {
+        let Some(active_rep) = self.primary.schedule.representation.as_deref() else {
+            return true;
+        };
+        let Some(period) = mpd.periods.get(self.active_period_idx) else {
+            return true;
+        };
+        selection::select_representations_for(period, candidate_layer)
+            .map_or(true, |(primary, _)| primary.rep.id != active_rep)
+    }
+
+    fn is_effective_layer_noop(&self, mpd: &Mpd, candidate_layer: Option<&str>) -> bool {
+        if self.active_period_rep_changes(mpd, candidate_layer) {
+            return false;
+        }
+        mpd.periods.iter().all(|period| {
+            match (
+                selection::select_representations_for(period, self.preferred_layer.as_deref()),
+                selection::select_representations_for(period, candidate_layer),
+            ) {
+                (Ok((cur, _)), Ok((next, _))) => cur.rep.id == next.rep.id,
+                _ => false,
+            }
+        })
+    }
+
+    fn ensure_retry_backoff_queued(&mut self) {
+        if matches!(self.queue.front(), Some(DashAction::WaitThenReload { .. })) {
+            return;
+        }
+        self.queue.clear();
+        if let Some(ref url) = self.manifest_url {
+            self.queue.push_back(DashAction::WaitThenReload {
+                delay: MISSING_RETRY_DELAY,
+                url: url.clone(),
+            });
+        }
     }
 
     fn apply_static_layer_switch(
@@ -334,6 +404,8 @@ impl DashPullEngine {
         let prev_queue = std::mem::take(&mut self.queue);
         let prev_period_idx = self.active_period_idx;
         let prev_period_id = self.active_period_id.clone();
+        let prev_evicted_offset = self.evicted_period_offset_secs;
+        let prev_join_anchor = self.join_anchor;
         let prev_budget = self.mpd_remaining_budget;
 
         let switch_res = self
@@ -355,6 +427,8 @@ impl DashPullEngine {
             self.queue = prev_queue;
             self.active_period_idx = prev_period_idx;
             self.active_period_id = prev_period_id;
+            self.evicted_period_offset_secs = prev_evicted_offset;
+            self.join_anchor = prev_join_anchor;
             self.mpd_remaining_budget = prev_budget;
         }
         switch_res
