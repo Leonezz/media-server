@@ -1,5 +1,5 @@
 //! Resolve maps, byte ranges, and media requests in playback order.
-use super::{HlsAction, HlsInit, HlsTrackRole, HlsTrackState, Step, resolve_hls_url};
+use super::{HlsInit, HlsTrackRole, HlsTrackState, Step, resolve_hls_url};
 use crate::errors::{HlsClientError, HlsClientResult};
 use hls_formats::{
     playlist::MediaPlaylist,
@@ -68,7 +68,6 @@ pub(super) struct SegmentPlan<'a> {
     active_map: Option<(u64, HlsInit)>,
     latest_observed_map: Option<(u64, HlsInit)>,
     planned_init: Option<HlsInit>,
-    planned_init_msns: Vec<(HlsInit, u64)>,
     discontinuity_sequence: u64,
 }
 
@@ -84,7 +83,6 @@ impl<'a> SegmentPlan<'a> {
             active_map: None,
             latest_observed_map: None,
             planned_init: track.committed_init.clone(),
-            planned_init_msns: Vec::new(),
             discontinuity_sequence: media_disc_seq,
         };
         plan.advance_map(media.init_map.as_ref(), false, media.media_sequence)?;
@@ -107,13 +105,6 @@ impl<'a> SegmentPlan<'a> {
     pub(super) fn finish_map_tracking(self, track: &mut HlsTrackState) {
         if let Some(obs) = self.latest_observed_map {
             track.latest_observed_map = Some(obs);
-        }
-        if !self.planned_init_msns.is_empty() {
-            track.planned_init_msns.extend(self.planned_init_msns);
-            if track.planned_init_msns.len() > 16 {
-                let excess = track.planned_init_msns.len() - 16;
-                track.planned_init_msns.drain(..excess);
-            }
         }
     }
 
@@ -150,7 +141,6 @@ impl<'a> SegmentPlan<'a> {
 
     fn push_init(
         planned: &mut Option<HlsInit>,
-        planned_msns: &mut Vec<(HlsInit, u64)>,
         role: HlsTrackRole,
         map: &Option<(u64, HlsInit)>,
         out: &mut Vec<Step>,
@@ -158,11 +148,11 @@ impl<'a> SegmentPlan<'a> {
         if let Some((map_msn, init)) = map
             && planned.as_ref() != Some(init)
         {
-            out.push(Step::Request(HlsAction::FetchInit {
+            out.push(Step::Init {
                 role,
                 init: init.clone(),
-            }));
-            planned_msns.push((init.clone(), *map_msn));
+                map_msn: *map_msn,
+            });
             *planned = Some(init.clone());
         }
     }
@@ -172,7 +162,6 @@ impl<'a> SegmentPlan<'a> {
         track: &mut HlsTrackState,
         media: &MediaPlaylist,
         trailing_msn: u64,
-        max_msn: Option<u64>,
         out: &mut Vec<Step>,
     ) -> HlsClientResult<()> {
         let base_url = self.base_url;
@@ -277,18 +266,9 @@ impl<'a> SegmentPlan<'a> {
                     map,
                     discontinuity_sequence,
                 } => {
-                    if max_msn.is_some_and(|limit| *msn > limit) {
-                        continue;
-                    }
                     if !track.is_segment_fully_consumed(*msn) {
                         track.next_expected_msn.get_or_insert(*msn);
-                        Self::push_init(
-                            &mut self.planned_init,
-                            &mut self.planned_init_msns,
-                            track.role,
-                            map,
-                            out,
-                        );
+                        Self::push_init(&mut self.planned_init, track.role, map, out);
                         out.push(Step::Segment {
                             role: track.role,
                             url: url.clone(),
@@ -308,9 +288,6 @@ impl<'a> SegmentPlan<'a> {
                     map,
                     discontinuity_sequence,
                 } => {
-                    if max_msn.is_some_and(|limit| *msn > limit) {
-                        continue;
-                    }
                     let is_newer = !track.is_segment_fully_consumed(*msn)
                         && track
                             .last_consumed_part
@@ -324,13 +301,7 @@ impl<'a> SegmentPlan<'a> {
                         track.next_expected_part.get_or_insert((*msn, *part));
                     }
                     if !*gap {
-                        Self::push_init(
-                            &mut self.planned_init,
-                            &mut self.planned_init_msns,
-                            track.role,
-                            map,
-                            out,
-                        );
+                        Self::push_init(&mut self.planned_init, track.role, map, out);
                     }
                     out.push(Step::Part {
                         role: track.role,
@@ -353,7 +324,6 @@ impl<'a> SegmentPlan<'a> {
         &mut self,
         track: &mut HlsTrackState,
         media: &MediaPlaylist,
-        max_msn: Option<u64>,
         out: &mut Vec<Step>,
     ) -> HlsClientResult<()> {
         let base_url = self.base_url;
@@ -367,18 +337,12 @@ impl<'a> SegmentPlan<'a> {
         for (idx, seg) in media.segments.iter().enumerate() {
             self.advance_map(seg.init_map.as_ref(), seg.discontinuity, seg.sequence)?;
             let seg_br = resolve_subrange(&seg.uri, seg.byte_range, &mut seg_range_cursor)?;
-            if idx < start_idx || max_msn.is_some_and(|limit| seg.sequence > limit) {
+            if idx < start_idx {
                 continue;
             }
             if !track.is_segment_fully_consumed(seg.sequence) {
                 track.next_expected_msn.get_or_insert(seg.sequence);
-                Self::push_init(
-                    &mut self.planned_init,
-                    &mut self.planned_init_msns,
-                    track.role,
-                    &self.active_map,
-                    out,
-                );
+                Self::push_init(&mut self.planned_init, track.role, &self.active_map, out);
                 out.push(Step::Segment {
                     role: track.role,
                     url: resolve_hls_url(base_url, &seg.uri)?,

@@ -1,21 +1,37 @@
-//! Keep a playable rendition until the requested layer has a safe boundary.
+//! Probing a candidate never consumes or truncates either active queue.
+//! Only a complete, playable set of candidate tracks can replace them.
 use std::time::Duration;
 
 use hls_formats::types::PartialSegment;
 
 use super::{
-    HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MISSING_RETRY_DELAY,
-    MediaPlaylist, PendingReload, Step, Url, playlist::compute_trailing_msn, strip_hls_query,
+    HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MediaPlaylist,
+    SampleProgress, Step, Url,
+    playlist::{TrackPlan, compute_trailing_msn},
+    resolve_master_targets, strip_hls_query,
 };
+use crate::errors::HlsClientResult;
 
 pub(super) struct PendingVariant {
+    preference: Option<String>,
     primary: Url,
-    pub(super) audio: Option<Url>,
-    pub(super) checking: bool,
-    pub(super) checked_at: Option<(u64, u32)>,
+    audio: Option<Url>,
+    phase: Phase,
 }
 
-pub(super) fn current_switch_cursor(track: &HlsTrackState) -> Option<(u64, u32)> {
+enum Phase {
+    Ready,
+    Deferred(Option<(u64, u32)>),
+    Primary,
+    Audio(Box<PreparedTrack>),
+}
+
+struct PreparedTrack {
+    track: HlsTrackState,
+    plan: TrackPlan,
+}
+
+fn current_switch_cursor(track: &HlsTrackState) -> Option<(u64, u32)> {
     let msn = track.next_expected_msn?;
     let part = track
         .next_expected_part
@@ -25,528 +41,389 @@ pub(super) fn current_switch_cursor(track: &HlsTrackState) -> Option<(u64, u32)>
 }
 
 impl HlsPullEngine {
-    pub(super) fn changes_audio(&self, new_audio: Option<&Url>) -> bool {
-        let current_audio = self.audio.as_ref().and_then(|t| t.media_url.as_ref());
-        current_audio != new_audio
+    fn changes_audio(&self, new_audio: Option<&Url>) -> bool {
+        self.audio.as_ref().and_then(|t| t.media_url.as_ref()) != new_audio
     }
 
-    pub(super) fn audio_switch_target_msn(&self) -> Option<u64> {
-        if let Some(msn) = self.primary.next_expected_msn
-            && self.primary.has_partial_progress_on(msn)
+    /// Replacement or cancellation drops only the candidate. The active
+    /// rendition still owns its retry, init, reload and remaining media.
+    pub fn set_preferred_layer(&mut self, layer: Option<String>) -> bool {
+        if self
+            .pending_variant
+            .as_ref()
+            .is_some_and(|p| p.preference == layer)
         {
-            return Some(msn);
+            return false;
         }
-        self.primary.last_consumed_msn
+        if self.preferred_layer == layer {
+            return self.pending_variant.take().is_some();
+        }
+        let (Some(master), Some(master_url)) = (&self.master, &self.master_url) else {
+            self.preferred_layer = layer;
+            return false;
+        };
+        let Ok((primary, audio)) = resolve_master_targets(layer.as_deref(), master_url, master)
+        else {
+            return false;
+        };
+        if self.primary.media_url.as_ref() == Some(&primary) && !self.changes_audio(audio.as_ref())
+        {
+            self.preferred_layer = layer;
+            return self.pending_variant.take().is_some();
+        }
+        self.pending_variant = Some(PendingVariant {
+            preference: layer,
+            primary,
+            audio,
+            phase: Phase::Ready,
+        });
+        true
     }
 
-    pub(super) fn audio_hold_limit(&self) -> Option<u64> {
+    /// An interrupted active reload still belongs to its track. A probe
+    /// belongs to the pending selection and is resumed or cancelled with it.
+    pub(crate) fn interrupt_manifest(&mut self, role: HlsTrackRole, url: Url) {
+        if !self.is_variant_probe(role) {
+            self.enqueue_front(HlsAction::FetchPlaylist { role, url });
+        }
+    }
+
+    pub(super) fn is_variant_probe(&self, role: HlsTrackRole) -> bool {
+        matches!(
+            (self.pending_variant.as_ref().map(|p| &p.phase), role),
+            (Some(Phase::Primary), HlsTrackRole::Primary)
+                | (Some(Phase::Audio(_)), HlsTrackRole::Audio)
+        )
+    }
+
+    /// An absent optional rendition cannot invalidate the active queue.
+    /// Keep ordinary failures of the active playlist visible to the caller.
+    pub(crate) fn abandon_variant_probe(&mut self, role: HlsTrackRole) -> bool {
+        if !self.is_variant_probe(role) {
+            return false;
+        }
+        self.pending_variant = None;
+        true
+    }
+
+    /// Only the action pump can start a probe or advance the lagging track.
+    /// Exhausting the last audio snapshot must yield a real reload to the driver.
+    pub(super) fn next_switch_step(&mut self) -> Option<Step> {
         let pending = self.pending_variant.as_ref()?;
-        if !self.changes_audio(pending.audio.as_ref()) {
+        if let Phase::Audio(_) = pending.phase {
+            return Some(Step::Request(HlsAction::FetchPlaylist {
+                role: HlsTrackRole::Audio,
+                url: pending.audio.clone()?,
+            }));
+        }
+        let cursor = current_switch_cursor(&self.primary);
+        if matches!(pending.phase, Phase::Deferred(checked) if checked == cursor) {
             return None;
         }
-        self.audio_switch_target_msn()
-    }
-
-    pub(super) fn is_audio_caught_up_for_switch(&self, change_audio: bool) -> bool {
-        if !change_audio {
-            return true;
-        }
-        let Some(audio) = &self.audio else {
-            return true;
-        };
-        let Some(target_msn) = self.audio_switch_target_msn() else {
-            return true;
-        };
-        audio.is_segment_fully_consumed(target_msn) || audio.has_exhausted_endlist()
-    }
-
-    fn should_stage_variant_switch(&self, change_audio: bool) -> bool {
-        if !self.require_complete {
-            return false;
-        }
-        if self.primary.has_exhausted_endlist() {
-            return change_audio
-                && self
-                    .audio
-                    .as_ref()
-                    .is_some_and(|a| !a.has_exhausted_endlist());
-        }
-        self.primary.has_consumed_or_partial_media()
-            || (change_audio
-                && self
-                    .audio
-                    .as_ref()
-                    .is_some_and(HlsTrackState::has_consumed_or_partial_media))
-    }
-
-    /// Select a master-playlist variant without invalidating shared audio or
-    /// abandoning a dependency chain in ordered mode.
-    pub fn set_preferred_layer(&mut self, layer: Option<String>) -> bool {
-        if self.preferred_layer == layer {
-            return false;
-        }
-        self.preferred_layer = layer;
-        let (Some(master), Some(master_url)) = (&self.master, &self.master_url) else {
-            return false;
-        };
-        let Ok((primary, audio)) = self.resolve_master_targets(master_url, master) else {
-            return false;
-        };
-
-        let cancelled = self.pending_variant.take().is_some();
-        let change_audio = self.changes_audio(audio.as_ref());
-        let switched = self.primary.media_url.as_ref() != Some(&primary);
-        if !switched && !change_audio {
-            if cancelled {
-                self.reschedule_or_reload_primary();
-                self.reschedule_audio_if_needed();
-                self.promote_audio_reload_if_starved();
-            }
-            return cancelled;
-        }
-
-        if self.should_stage_variant_switch(change_audio) {
-            let target_msn = self.audio_switch_target_msn();
-            if change_audio && let Some(limit) = target_msn {
-                self.queue.retain(|step| {
-                    step.role() != Some(HlsTrackRole::Audio)
-                        || step.msn().is_none_or(|msn| msn <= limit)
-                });
-            }
+        if self.require_complete && !matches!(pending.phase, Phase::Primary) {
             if self.primary.has_exhausted_endlist() {
-                self.pending_variant = Some(PendingVariant {
-                    primary,
-                    audio,
-                    checking: false,
-                    checked_at: None,
-                });
-                self.ensure_audio_catchup_scheduled();
-                self.promote_audio_reload_if_starved();
-                return true;
+                self.pending_variant = None;
+                return None;
             }
-            let audio_ready = self.is_audio_caught_up_for_switch(change_audio);
-            let primary_mid_seg_audio_change = change_audio
-                && self
+            if self.changes_audio(pending.audio.as_ref()) {
+                let partial = self
                     .primary
                     .next_expected_msn
-                    .is_some_and(|msn| self.primary.has_partial_progress_on(msn))
-                && self.queue.iter().any(|step| {
-                    step.role() == Some(HlsTrackRole::Primary)
-                        && step.msn() == self.primary.next_expected_msn
-                });
-            if audio_ready && !primary_mid_seg_audio_change {
-                let checked_at = current_switch_cursor(&self.primary);
-                self.pending_variant = Some(PendingVariant {
-                    primary: primary.clone(),
-                    audio,
-                    checking: true,
-                    checked_at,
-                });
-                self.request_primary(primary);
-            } else {
-                self.queue.retain(|step| {
-                    if step.role() != Some(HlsTrackRole::Primary) {
-                        return true;
+                    .filter(|&m| self.primary.has_partial_progress_on(m));
+                if let Some(target) = partial.or(self.primary.last_consumed_msn)
+                    && let Some(audio) = &mut self.audio
+                    && !audio.is_segment_fully_consumed(target)
+                    && !audio.has_exhausted_endlist()
+                {
+                    if let Some(index) = self
+                        .queue
+                        .iter()
+                        .position(|s| s.role() == Some(HlsTrackRole::Audio))
+                    {
+                        return self.queue.remove(index);
                     }
-                    primary_mid_seg_audio_change
-                        && (step.msn().is_none() || step.msn() == target_msn)
-                });
-                self.pending_variant = Some(PendingVariant {
-                    primary,
-                    audio,
-                    checking: false,
-                    checked_at: None,
-                });
-                self.ensure_audio_catchup_scheduled();
-                self.promote_audio_reload_if_starved();
-            }
-            return true;
-        }
-
-        if switched || cancelled {
-            self.request_primary(primary.clone());
-        }
-        if switched {
-            self.primary.switch_variant(primary);
-        }
-        self.switch_audio(audio) || switched || cancelled
-    }
-
-    fn request_primary(&mut self, url: Url) {
-        self.primary.pending_reload = None;
-        self.queue
-            .retain(|a| a.role() != Some(HlsTrackRole::Primary));
-        self.enqueue_front(HlsAction::FetchPlaylist {
-            role: HlsTrackRole::Primary,
-            url,
-        });
-        self.promote_audio_reload_if_starved();
-    }
-
-    pub(super) fn probe_pending_variant(&mut self, boundary: Option<(u64, u32)>) {
-        let Some(url) = self.pending_variant.as_mut().map(|pending| {
-            pending.checking = true;
-            pending.checked_at = boundary;
-            pending.primary.clone()
-        }) else {
-            return;
-        };
-        self.request_primary(url);
-    }
-
-    pub(super) fn reschedule_or_reload_primary(&mut self) {
-        if let Some((saved_url, saved_media)) = self.primary.last_media.clone()
-            && self
-                .schedule_media_playlist(HlsTrackRole::Primary, &saved_url, &saved_media)
-                .is_ok()
-            && self
-                .queue
-                .iter()
-                .any(|step| step.role() == Some(HlsTrackRole::Primary))
-        {
-            return;
-        }
-        if !self.primary.has_exhausted_endlist()
-            && let Some(current) = self.primary.media_url.clone()
-        {
-            self.request_primary(strip_hls_query(&current));
-        }
-    }
-
-    fn reschedule_audio_if_needed(&mut self) {
-        if self
-            .queue
-            .iter()
-            .any(|step| step.role() == Some(HlsTrackRole::Audio))
-        {
-            return;
-        }
-        if let Some((saved_url, saved_media)) =
-            self.audio.as_ref().and_then(|a| a.last_media.clone())
-        {
-            let _ = self.schedule_media_playlist(HlsTrackRole::Audio, &saved_url, &saved_media);
-        }
-    }
-
-    pub(super) fn ensure_audio_catchup_scheduled(&mut self) {
-        if self
-            .queue
-            .iter()
-            .any(|step| step.role() == Some(HlsTrackRole::Audio))
-        {
-            return;
-        }
-        if let Some((saved_url, saved_media)) =
-            self.audio.as_ref().and_then(|a| a.last_media.clone())
-            && self
-                .schedule_media_playlist(HlsTrackRole::Audio, &saved_url, &saved_media)
-                .is_ok()
-            && self
-                .queue
-                .iter()
-                .any(|step| step.role() == Some(HlsTrackRole::Audio))
-        {
-            return;
-        }
-        if let Some(audio) = &mut self.audio
-            && !audio.is_finished()
-        {
-            let action = match audio.pending_reload.take() {
-                Some(PendingReload::Immediate(url)) => HlsAction::FetchPlaylist {
-                    role: HlsTrackRole::Audio,
-                    url,
-                },
-                Some(PendingReload::Delayed { delay, url }) => HlsAction::WaitThenReload {
-                    role: HlsTrackRole::Audio,
-                    delay,
-                    url,
-                },
-                None => {
-                    let Some(base) = audio.media_url.clone() else {
-                        return;
-                    };
-                    let delay = if audio.has_pending_retry() {
-                        MISSING_RETRY_DELAY
-                    } else {
-                        audio.unchanged_backoff_delay()
-                    };
-                    HlsAction::WaitThenReload {
-                        role: HlsTrackRole::Audio,
-                        delay,
-                        url: strip_hls_query(&base),
-                    }
+                    return audio.take_reload().map(Step::Request);
                 }
-            };
-            self.enqueue_back(action);
+                if let Some(msn) = partial
+                    && self
+                        .queue
+                        .iter()
+                        .any(|s| s.role() == Some(HlsTrackRole::Primary) && s.msn() == Some(msn))
+                {
+                    return None;
+                }
+            }
         }
+        let pending = self.pending_variant.as_mut()?;
+        pending.phase = Phase::Primary;
+        Some(Step::Request(HlsAction::FetchPlaylist {
+            role: HlsTrackRole::Primary,
+            url: pending.primary.clone(),
+        }))
     }
 
     pub(super) fn promote_audio_reload_if_starved(&mut self) {
-        let Some(audio) = &self.audio else {
-            return;
-        };
-        if audio.pending_reload.is_none() || audio.is_finished() {
-            return;
-        }
-        if self
-            .queue
-            .iter()
-            .any(|step| step.role() == Some(HlsTrackRole::Audio))
+        let Some(audio) = &mut self.audio else { return };
+        if audio.pending_reload.is_none()
+            || self.queue.is_empty()
+            || self
+                .queue
+                .iter()
+                .any(|s| s.role() == Some(HlsTrackRole::Audio))
         {
             return;
         }
-        if !self
-            .queue
-            .iter()
-            .any(|step| step.role() == Some(HlsTrackRole::Primary))
-        {
-            return;
-        }
-        if let Some(pending) = &self.pending_variant {
-            let change_audio = self.changes_audio(pending.audio.as_ref());
-            if change_audio && self.is_audio_caught_up_for_switch(true) {
-                return;
-            }
-        }
-        let audio_behind = match (self.primary.last_consumed_msn, audio.last_consumed_msn) {
-            (Some(p_msn), Some(a_msn)) => a_msn <= p_msn,
+        let behind = match (self.primary.last_consumed_msn, audio.last_consumed_msn) {
+            (Some(p), Some(a)) => a <= p,
             (Some(_), None) => true,
             _ => {
                 self.primary.has_consumed_or_partial_media()
                     && !audio.has_consumed_or_partial_media()
             }
         };
-        let checking_variant = self.pending_variant.as_ref().is_some_and(|p| p.checking);
-        if !audio_behind && !checking_variant {
-            return;
-        }
-        let Some(reload) = self.audio.as_mut().and_then(|a| a.pending_reload.take()) else {
-            return;
-        };
-        let action = match reload {
-            PendingReload::Immediate(url) => HlsAction::FetchPlaylist {
-                role: HlsTrackRole::Audio,
-                url,
-            },
-            PendingReload::Delayed { delay, url } => HlsAction::WaitThenReload {
-                role: HlsTrackRole::Audio,
-                delay,
-                url,
-            },
-        };
-        if !checking_variant {
+        if behind && let Some(action) = audio.take_reload() {
             self.enqueue_front(action);
-        } else {
-            self.enqueue_back(action);
         }
     }
 
-    /// Called after a media response from an active track has committed.
-    pub(super) fn recheck_variant(&mut self, _role: HlsTrackRole) {
-        if self.pending_variant.is_none() {
-            return;
+    fn reject_candidate(&mut self, mut pending: PendingVariant, ended: bool) {
+        if !ended {
+            // Keep the cursor even for a temporarily lagging candidate. Only
+            // a newly committed boundary may trigger another probe.
+            pending.phase = Phase::Deferred(current_switch_cursor(&self.primary));
+            self.pending_variant = Some(pending);
         }
-        let pending_audio = self.pending_variant.as_ref().and_then(|p| p.audio.clone());
-        let change_audio = self.changes_audio(pending_audio.as_ref());
-        if self.primary.has_exhausted_endlist() {
-            if self.is_audio_caught_up_for_switch(change_audio) {
-                self.pending_variant = None;
-            } else {
-                self.ensure_audio_catchup_scheduled();
-                self.promote_audio_reload_if_starved();
-            }
-            return;
-        }
-        if !self.is_audio_caught_up_for_switch(change_audio) {
-            self.ensure_audio_catchup_scheduled();
-            self.promote_audio_reload_if_starved();
-            return;
-        }
-        if change_audio
-            && let Some(msn) = self.primary.next_expected_msn
-            && self.primary.has_partial_progress_on(msn)
-            && self
-                .queue
-                .iter()
-                .any(|step| step.role() == Some(HlsTrackRole::Primary) && step.msn() == Some(msn))
+        if !self
+            .queue
+            .iter()
+            .any(|s| s.role() == Some(HlsTrackRole::Primary))
+            && !self.primary.has_exhausted_endlist()
+            && let Some(url) = &self.primary.media_url
         {
-            return;
-        }
-        let cursor = current_switch_cursor(&self.primary);
-        if self
-            .pending_variant
-            .as_ref()
-            .is_some_and(|pending| !pending.checking && pending.checked_at != cursor)
-        {
-            self.probe_pending_variant(cursor);
+            self.primary.pending_reload = None;
+            self.enqueue_front(HlsAction::FetchPlaylist {
+                role: HlsTrackRole::Primary,
+                url: strip_hls_query(url),
+            });
         }
     }
 
-    pub(super) fn accept_variant(&mut self, media: &MediaPlaylist) -> bool {
-        let Some(pending_audio) = self
-            .pending_variant
-            .as_ref()
-            .filter(|p| p.checking)
-            .map(|p| p.audio.clone())
-        else {
-            return true;
-        };
-        let change_audio = self.changes_audio(pending_audio.as_ref());
-        if !self.is_audio_caught_up_for_switch(change_audio) {
-            if let Some(pending) = &mut self.pending_variant {
-                pending.checking = false;
-                pending.checked_at = None;
-            }
-            self.ensure_audio_catchup_scheduled();
-            self.promote_audio_reload_if_starved();
-            return false;
-        }
-        let Some(boundary) = switch_boundary(self.mode, &self.primary, media, change_audio) else {
-            if candidate_ended_before_cursor(&self.primary, media) {
-                self.pending_variant = None;
-            } else if let Some(pending) = &mut self.pending_variant {
-                pending.checking = false;
-                if !candidate_has_reached_cursor(self.mode, &self.primary, media) {
-                    pending.checked_at = None;
+    pub(super) fn stage_candidate(
+        &mut self,
+        role: HlsTrackRole,
+        fetched_url: &Url,
+        media: &MediaPlaylist,
+    ) -> HlsClientResult<()> {
+        let mut pending = self.pending_variant.take().expect("active probe");
+        let change_audio = self.changes_audio(pending.audio.as_ref());
+        let (primary, audio) = match role {
+            HlsTrackRole::Primary => {
+                let boundary =
+                    if self.require_complete && self.primary.has_consumed_or_partial_media() {
+                        let Some(boundary) =
+                            switch_boundary(self.mode, &self.primary, media, change_audio)
+                        else {
+                            self.reject_candidate(
+                                pending,
+                                candidate_ended_before_cursor(&self.primary, media),
+                            );
+                            return Ok(());
+                        };
+                        boundary
+                    } else {
+                        SwitchBoundary::AtCursor
+                    };
+                let mut track =
+                    self.prepare_track(role, pending.primary.clone(), &self.primary, media);
+                if let SwitchBoundary::AfterSegment(msn) = boundary {
+                    track.mark_segment_consumed(msn);
                 }
-            }
-            self.reschedule_or_reload_primary();
-            self.promote_audio_reload_if_starved();
-            return false;
-        };
-
-        if let SwitchBoundary::AfterSegment(msn) = boundary {
-            self.primary.mark_segment_consumed(msn);
-            if change_audio && !self.is_audio_caught_up_for_switch(true) {
-                if let Some(pending) = &mut self.pending_variant {
-                    pending.checking = false;
-                    pending.checked_at = None;
-                }
-                self.ensure_audio_catchup_scheduled();
-                self.promote_audio_reload_if_starved();
-                return false;
-            }
-        }
-        let pending = self.pending_variant.take().expect("checked variant");
-        self.primary.switch_variant(pending.primary);
-        self.switch_audio(pending.audio);
-        true
-    }
-
-    fn switch_audio(&mut self, new_audio: Option<Url>) -> bool {
-        let mut switched = false;
-        match new_audio {
-            Some(audio_url) => {
-                let needs_fetch = self
-                    .audio
-                    .as_ref()
-                    .and_then(|a| a.media_url.as_ref())
-                    .is_none_or(|cur| cur != &audio_url);
-                if needs_fetch {
-                    let sync_from_primary = self.audio.is_none() && self.primary.initial_sync_done;
-                    let primary_last_msn = self.primary.last_consumed_msn;
-                    let primary_next_msn = self.primary.next_expected_msn;
-                    let primary_last_part = self.primary.last_consumed_part;
-                    let primary_next_part = self.primary.next_expected_part;
-                    let primary_partial = self.primary.partial;
-                    let audio_track = self.audio.get_or_insert_with(|| {
-                        let mut track =
-                            HlsTrackState::new(HlsTrackRole::Audio, self.demux_config.clone());
-                        if sync_from_primary {
-                            track.initial_sync_done = true;
-                            track.last_consumed_msn = primary_last_msn
-                                .or_else(|| primary_next_msn.and_then(|msn| msn.checked_sub(1)));
-                            track.next_expected_msn = primary_next_msn;
-                            track.last_consumed_part = primary_last_part.or_else(|| {
-                                primary_next_part.and_then(|(msn, part)| {
-                                    if part > 0 {
-                                        Some((msn, part - 1))
-                                    } else {
-                                        msn.checked_sub(1).map(|prev| (prev, u32::MAX))
-                                    }
-                                })
-                            });
-                            track.next_expected_part = primary_next_part;
-                            track.partial = primary_partial;
-                        }
-                        track
-                    });
-                    audio_track.switch_variant(audio_url.clone());
-                    self.queue.retain(|a| a.role() != Some(HlsTrackRole::Audio));
-                    self.enqueue_back(HlsAction::FetchPlaylist {
-                        role: HlsTrackRole::Audio,
-                        url: audio_url,
-                    });
-                    switched = true;
-                } else if self
-                    .audio
-                    .as_ref()
-                    .is_some_and(|a| a.committed_init.is_none() && a.last_media.is_some())
+                if pending.audio.is_none()
+                    && let Some(old_audio) = &self.audio
                 {
-                    let has_audio_media_without_init = !self.queue.iter().any(|step| {
-                        matches!(
-                            step,
-                            Step::Request(HlsAction::FetchInit {
-                                role: HlsTrackRole::Audio,
-                                ..
-                            })
-                        )
-                    }) && self.queue.iter().any(|step| {
-                        matches!(
-                            step,
-                            Step::Request(HlsAction::FetchSegment {
-                                role: HlsTrackRole::Audio,
-                                ..
-                            }) | Step::Segment {
-                                role: HlsTrackRole::Audio,
-                                ..
-                            } | Step::Part {
-                                role: HlsTrackRole::Audio,
-                                ..
-                            }
-                        )
-                    });
-                    if has_audio_media_without_init
-                        && let Some((saved_url, saved_media)) =
-                            self.audio.as_ref().and_then(|a| a.last_media.clone())
-                    {
-                        let _ = self.schedule_media_playlist(
-                            HlsTrackRole::Audio,
-                            &saved_url,
-                            &saved_media,
-                        );
-                    }
+                    track.merge_audio_progress(old_audio);
                 }
-            }
-            None if self.audio.is_some() => {
-                if let Some(old_audio) = self.audio.take() {
-                    let audio_max_msn = old_audio
-                        .partial
-                        .map(|(m, _, _)| m)
-                        .into_iter()
-                        .chain(old_audio.last_consumed_msn)
-                        .max();
-                    if let Some(max_msn) = audio_max_msn
-                        && self
-                            .primary
-                            .next_expected_msn
-                            .is_none_or(|next_p| max_msn >= next_p)
-                        && let Some((disc, prog)) = old_audio
-                            .partial
-                            .map(|(_, d, p)| (d, p))
-                            .or(old_audio.audio_watermark)
-                    {
-                        self.primary.audio_floor = Some((max_msn, disc, prog));
-                    }
+                let plan =
+                    track.plan_playlist(self.mode, self.require_complete, fetched_url, media)?;
+                if track.reloaded_for_skip {
+                    self.reject_candidate(pending, false);
+                    return Ok(());
                 }
-                self.queue.retain(|a| a.role() != Some(HlsTrackRole::Audio));
-                switched = true;
+                let primary = PreparedTrack { track, plan };
+                if change_audio && pending.audio.is_some() {
+                    pending.phase = Phase::Audio(Box::new(primary));
+                    self.pending_variant = Some(pending);
+                    return Ok(());
+                }
+                (primary, None)
             }
-            None => {}
-        }
-
-        switched
+            HlsTrackRole::Audio => {
+                let Phase::Audio(primary) = std::mem::replace(&mut pending.phase, Phase::Ready)
+                else {
+                    unreachable!("audio follows a prepared primary")
+                };
+                let source = self.audio.as_ref().unwrap_or(if self.require_complete {
+                    &primary.track
+                } else {
+                    &self.primary
+                });
+                if self.require_complete
+                    && source.has_consumed_or_partial_media()
+                    && let Some((msn, _)) = current_switch_cursor(source)
+                    && !can_switch_at_msn_start(self.mode, role, media, msn)
+                {
+                    self.reject_candidate(pending, candidate_ended_before_cursor(source, media));
+                    return Ok(());
+                }
+                let mut track = self.prepare_track(
+                    role,
+                    pending.audio.clone().expect("new rendition"),
+                    source,
+                    media,
+                );
+                let plan =
+                    track.plan_playlist(self.mode, self.require_complete, fetched_url, media)?;
+                if track.reloaded_for_skip
+                    || (self.require_complete
+                        && plan
+                            .actions
+                            .iter()
+                            .find(|s| s.msn().is_some())
+                            .is_some_and(|s| matches!(s, Step::Part { gap: true, .. })))
+                {
+                    self.reject_candidate(pending, false);
+                    return Ok(());
+                }
+                (*primary, Some(PreparedTrack { track, plan }))
+            }
+        };
+        self.preferred_layer = pending.preference;
+        self.commit_variant(primary, change_audio, audio);
+        Ok(())
     }
+
+    fn prepare_track(
+        &self,
+        role: HlsTrackRole,
+        url: Url,
+        source: &HlsTrackState,
+        media: &MediaPlaylist,
+    ) -> HlsTrackState {
+        let mut track = HlsTrackState::new(role, self.demux_config.clone());
+        track.media_url = Some(url);
+        track.require_random_access();
+        if source.has_consumed_or_partial_media() {
+            track.initial_sync_done = true;
+            track.last_consumed_msn = source.last_consumed_msn;
+            track.next_expected_msn = source.next_expected_msn;
+            track.last_consumed_part = source.last_consumed_part;
+            track.next_expected_part = source.next_expected_part;
+            track.progress = source.progress;
+            if role == HlsTrackRole::Audio
+                && let Some(progress) = &mut track.progress
+            {
+                progress.samples = progress.samples.audio_only();
+            }
+            if !self.require_complete || role == HlsTrackRole::Audio {
+                track.remap_partial_cursor(source, media);
+            }
+        }
+        track
+    }
+
+    fn commit_variant(
+        &mut self,
+        mut primary: PreparedTrack,
+        change_audio: bool,
+        audio: Option<PreparedTrack>,
+    ) {
+        self.queue
+            .retain(|step| !change_audio && step.role() == Some(HlsTrackRole::Audio));
+        std::mem::swap(&mut primary.track.demux, &mut self.primary.demux);
+        self.primary = primary.track;
+        self.commit_plan(primary.plan);
+        if change_audio {
+            self.audio = audio.map(|mut audio| {
+                if let Some(old) = &mut self.audio {
+                    std::mem::swap(&mut audio.track.demux, &mut old.demux);
+                }
+                self.commit_plan(audio.plan);
+                audio.track
+            });
+        }
+        self.promote_audio_reload_if_starved();
+    }
+}
+
+impl HlsTrackState {
+    fn merge_audio_progress(&mut self, old: &Self) {
+        let Some(audio) = old.progress else { return };
+        if self.next_expected_msn.is_some_and(|next| audio.msn < next) {
+            return;
+        }
+        if let Some(progress) = &mut self.progress
+            && progress.discontinuity == audio.discontinuity
+        {
+            progress.msn = progress.msn.max(audio.msn);
+            progress.samples.include_audio(audio.samples);
+        } else {
+            self.progress = Some(SampleProgress {
+                samples: audio.samples.audio_only(),
+                ..audio
+            });
+        }
+    }
+
+    /// A part number is local to a rendition. Skip only complete target
+    /// prefixes, then use per-track DTS to trim the first overlapping part.
+    fn remap_partial_cursor(&mut self, source: &Self, candidate: &MediaPlaylist) {
+        let Some((msn, part)) = current_switch_cursor(source).filter(|(_, p)| *p > 0) else {
+            return;
+        };
+        let elapsed = source
+            .last_media
+            .as_ref()
+            .filter(|(_, media)| same_discontinuity(media, candidate, msn))
+            .and_then(|(_, media)| parts_at(media, msn))
+            .and_then(|parts| prefix_duration(parts, part as usize))
+            .unwrap_or_default();
+        let Some(target) = parts_at(candidate, msn) else {
+            return;
+        };
+        let mut total = Duration::ZERO;
+        let count = target
+            .iter()
+            .take_while(|p| {
+                let Some(next) = Duration::try_from_secs_f64(p.duration)
+                    .ok()
+                    .and_then(|d| total.checked_add(d))
+                else {
+                    return false;
+                };
+                total = next;
+                total <= elapsed
+            })
+            .count() as u32;
+        self.last_consumed_part = count
+            .checked_sub(1)
+            .map(|p| (msn, p))
+            .or_else(|| self.last_consumed_msn.map(|m| (m, u32::MAX)));
+        self.next_expected_part = Some((msn, count));
+    }
+}
+
+fn same_discontinuity(current: &MediaPlaylist, candidate: &MediaPlaylist, msn: u64) -> bool {
+    let sequence_at = |media: &MediaPlaylist| {
+        let mut sequence = media.discontinuity_sequence.unwrap_or_default();
+        for segment in media.segments.iter().take_while(|s| s.sequence <= msn) {
+            sequence = sequence.checked_add(u64::from(segment.discontinuity))?;
+        }
+        if compute_trailing_msn(media) == msn && media.trailing_discontinuity {
+            sequence = sequence.checked_add(1)?;
+        }
+        Some(sequence)
+    };
+    sequence_at(current).is_some_and(|seq| Some(seq) == sequence_at(candidate))
 }
 
 enum SwitchBoundary {
@@ -568,7 +445,7 @@ fn switch_boundary(
         .filter(|&(part_msn, _)| part_msn == msn)
         .map_or(0, |(_, p)| p as usize);
     if part == 0 && !track.has_partial_progress_on(msn) {
-        return can_switch_at_msn_start(mode, track, candidate, msn)
+        return can_switch_at_msn_start(mode, track.role, candidate, msn)
             .then_some(SwitchBoundary::AtCursor);
     }
     if part == 0 {
@@ -576,6 +453,9 @@ fn switch_boundary(
     }
 
     let (_, current) = track.last_media.as_ref()?;
+    if !same_discontinuity(current, candidate, msn) {
+        return None;
+    }
     let active_parts = parts_at(current, msn)?;
     let target_parts = parts_at(candidate, msn)?;
     let elapsed = prefix_duration(active_parts, part)?;
@@ -598,43 +478,28 @@ fn switch_boundary(
     if active_parts.len() != part || elapsed.abs_diff(duration) > Duration::from_micros(1) {
         return None;
     }
-    can_switch_at_msn_start(mode, track, candidate, msn.checked_add(1)?)
+    can_switch_at_msn_start(mode, track.role, candidate, msn.checked_add(1)?)
         .then_some(SwitchBoundary::AfterSegment(msn))
 }
 
+/// An empty live edge does not establish a playable boundary, even if its
+/// next sequence number happens to match the active cursor.
 fn can_switch_at_msn_start(
     mode: HlsPullMode,
-    track: &HlsTrackState,
+    role: HlsTrackRole,
     candidate: &MediaPlaylist,
     msn: u64,
 ) -> bool {
-    let trailing_msn = compute_trailing_msn(candidate);
-    let first_present_msn = candidate
-        .segments
-        .first()
-        .map_or(trailing_msn, |s| s.sequence);
-    if first_present_msn > msn {
+    if mode == HlsPullMode::StandardSegments
+        && !candidate.segments.iter().any(|s| s.sequence == msn)
+    {
         return false;
     }
-    let candidate_has_parts = !candidate.trailing_parts.is_empty()
-        || candidate.segments.iter().any(|s| !s.parts.is_empty())
-        || candidate.part_inf.is_some();
-    let use_ll =
-        mode == HlsPullMode::AutoLowLatency && (track.uses_ll_parts() || candidate_has_parts);
-    if use_ll {
-        return is_msn_start_independent(candidate, msn);
-    }
-    if candidate.segments.iter().any(|s| s.sequence == msn) {
-        return is_msn_start_independent(candidate, msn);
-    }
-    if candidate.end_list {
-        return false;
-    }
-    let primary_already_has_msn = track
-        .last_media
-        .as_ref()
-        .is_some_and(|(_, m)| m.segments.iter().any(|s| s.sequence == msn));
-    !primary_already_has_msn && trailing_msn == msn
+    parts_at(candidate, msn).is_some_and(|parts| {
+        parts
+            .first()
+            .is_none_or(|part| !part.gap && (role == HlsTrackRole::Audio || part.independent))
+    })
 }
 
 fn candidate_ended_before_cursor(track: &HlsTrackState, candidate: &MediaPlaylist) -> bool {
@@ -660,40 +525,6 @@ fn candidate_ended_before_cursor(track: &HlsTrackState, candidate: &MediaPlaylis
     }
 }
 
-fn candidate_has_reached_cursor(
-    mode: HlsPullMode,
-    track: &HlsTrackState,
-    candidate: &MediaPlaylist,
-) -> bool {
-    let Some((msn, part)) = current_switch_cursor(track) else {
-        return false;
-    };
-    let trailing_msn = compute_trailing_msn(candidate);
-    let first_present_msn = candidate
-        .segments
-        .first()
-        .map_or(trailing_msn, |s| s.sequence);
-    if first_present_msn > msn || trailing_msn > msn {
-        return true;
-    }
-    let candidate_has_parts = !candidate.trailing_parts.is_empty()
-        || candidate.segments.iter().any(|s| !s.parts.is_empty())
-        || candidate.part_inf.is_some();
-    let use_ll =
-        mode == HlsPullMode::AutoLowLatency && (track.uses_ll_parts() || candidate_has_parts);
-    if use_ll {
-        parts_at(candidate, msn).is_some_and(|parts| {
-            if parts.is_empty() {
-                part == 0
-            } else {
-                (part as usize) < parts.len()
-            }
-        })
-    } else {
-        candidate.segments.iter().any(|s| s.sequence >= msn)
-    }
-}
-
 fn prefix_duration(parts: &[PartialSegment], count: usize) -> Option<Duration> {
     parts
         .get(..count)?
@@ -709,12 +540,4 @@ fn parts_at(media: &MediaPlaylist, msn: u64) -> Option<&[PartialSegment]> {
     }
     (!media.trailing_parts.is_empty() && compute_trailing_msn(media) == msn)
         .then_some(&media.trailing_parts)
-}
-
-fn is_msn_start_independent(media: &MediaPlaylist, msn: u64) -> bool {
-    parts_at(media, msn).is_some_and(|parts| {
-        parts
-            .first()
-            .is_none_or(|part| part.independent && !part.gap)
-    })
 }

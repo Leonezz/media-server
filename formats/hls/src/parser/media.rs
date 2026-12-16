@@ -35,21 +35,23 @@ pub(super) enum Tag<'a> {
     EndList,
 }
 
-enum InSegmentModifier<'a> {
-    Comment(&'a str),
-    Map(&'a str),
-    Discontinuity(&'a str),
-    ProgramDateTime { raw: &'a str, value: &'a str },
-    ByteRange { raw: &'a str, value: &'a str },
+impl Tag<'_> {
+    fn modifies_segment(&self) -> bool {
+        matches!(
+            self,
+            Self::Map
+                | Self::Discontinuity
+                | Self::ProgramDateTime(_)
+                | Self::ByteRange(_)
+                | Self::Part
+        )
+    }
 }
 
-impl<'a> InSegmentModifier<'a> {
-    fn raw(&self) -> &'a str {
-        match self {
-            Self::Comment(raw) | Self::Map(raw) | Self::Discontinuity(raw) => raw,
-            Self::ProgramDateTime { raw, .. } | Self::ByteRange { raw, .. } => raw,
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Playlist,
+    Segment,
 }
 
 #[derive(Default)]
@@ -86,8 +88,42 @@ pub(super) fn parse<'a>(
     mut next: Option<Line<'a>>,
 ) -> HlsFormatResult<MediaPlaylist> {
     let mut builder = MediaBuilder::default();
-    let f = MediaPlaylist::F;
-    while let Some(Line { raw, record }) = next {
+    // Hold borrowed lines from the first modifier through EXTINF. Shared
+    // tags and comments interleaved with PART cannot split its owning scope.
+    // SKIP closes header metadata before the first unskipped segment.
+    let mut prefix = Vec::new();
+    while let Some(line) = next {
+        match line.record {
+            Record::Media(Tag::ExtInf(value)) => {
+                builder.segment(c, &mut preamble, &mut prefix, line.raw, value)?;
+            }
+            Record::Media(ref tag) if tag.modifies_segment() => prefix.push(line),
+            Record::Media(Tag::Skip) | Record::Master(_) | Record::Uri => {
+                for previous in prefix.drain(..) {
+                    builder.line(c, &mut preamble, previous, Owner::Playlist)?;
+                }
+                builder.line(c, &mut preamble, line, Owner::Playlist)?;
+            }
+            _ if prefix.is_empty() => builder.line(c, &mut preamble, line, Owner::Playlist)?,
+            _ => prefix.push(line),
+        }
+        next = next_line(c);
+    }
+    for line in prefix {
+        builder.line(c, &mut preamble, line, Owner::Playlist)?;
+    }
+    builder.finish(preamble)
+}
+
+impl MediaBuilder {
+    fn line<'a>(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        preamble: &mut Preamble<'a>,
+        Line { raw, record }: Line<'a>,
+        owner: Owner,
+    ) -> HlsFormatResult<()> {
+        let f = MediaPlaylist::F;
         match record {
             Record::Comment => preamble.comment(c, raw),
             Record::IndependentSegments => {
@@ -100,7 +136,7 @@ pub(super) fn parse<'a>(
                 }
                 preamble.version = Some(uint(c, f.version, val, "#EXT-X-VERSION")?);
             }
-            Record::Media(tag) => builder.tag(c, &mut preamble, raw, tag)?,
+            Record::Media(tag) => self.tag(c, raw, tag, owner)?,
             Record::Uri => return unexpected_uri(c, raw),
             Record::Master(_) => {
                 return reject(
@@ -111,26 +147,23 @@ pub(super) fn parse<'a>(
                 );
             }
         }
-        next = next_line(c);
+        Ok(())
     }
-    builder.finish(preamble)
-}
 
-impl MediaBuilder {
     fn tag<'a>(
         &mut self,
         c: &mut impl TextCursor<'a>,
-        preamble: &mut Preamble<'a>,
         raw: &'a str,
         tag: Tag<'a>,
+        owner: Owner,
     ) -> HlsFormatResult<()> {
         if matches!(
             tag,
-            Tag::Part
-                | Tag::PreloadHint
+            Tag::PreloadHint
                 | Tag::RenditionReport
                 | Tag::EndList
                 | Tag::Skip
+                | Tag::Part
                 | Tag::ByteRange(_)
         ) && self.pending.byte_range.is_some()
         {
@@ -230,8 +263,16 @@ impl MediaBuilder {
                     })?;
                 self.skip = Some(skip);
             }
+            Tag::ExtInf(_) => unreachable!("EXTINF opens the segment scope"),
             Tag::Map => {
-                let map = c.scope_str(f.init_map, raw, InitMap::decode_text)?;
+                let field = if owner == Owner::Segment {
+                    MediaSegment::F.init_map
+                } else if self.header_map_allowed() && !self.pending.discontinuity {
+                    f.init_map
+                } else {
+                    f.trailing_init_map
+                };
+                let map = c.scope_str(field, raw, InitMap::decode_text)?;
                 if self.pending.discontinuity {
                     self.pending.post_discontinuity_init_map = Some(map);
                 } else {
@@ -239,14 +280,19 @@ impl MediaBuilder {
                 }
             }
             Tag::Discontinuity => {
-                c.record_str(MediaSegment::F.discontinuity, raw);
+                let field = if owner == Owner::Segment {
+                    MediaSegment::F.discontinuity
+                } else {
+                    f.trailing_discontinuity
+                };
+                c.record_str(field, raw);
                 self.pending.discontinuity = true;
             }
             Tag::ProgramDateTime(value) => {
                 self.pending.program_date_time = Some(
                     c.record_str(MediaSegment::F.program_date_time, value)
                         .to_owned(),
-                )
+                );
             }
             Tag::ByteRange(value) => {
                 self.pending.byte_range =
@@ -255,16 +301,19 @@ impl MediaBuilder {
                     })?);
             }
             Tag::Part => {
-                let part_index = self.pending.parts.len() as u32;
+                let field = if owner == Owner::Segment {
+                    MediaSegment::F.parts
+                } else {
+                    f.trailing_parts
+                };
                 let part = c.scope_str_indexed(
-                    MediaSegment::F.parts,
-                    part_index,
+                    field,
+                    self.pending.parts.len() as u32,
                     raw,
                     PartialSegment::decode_text,
                 )?;
                 self.pending.parts.push(part);
             }
-            Tag::ExtInf(value) => self.segment(c, preamble, raw, value)?,
             Tag::PreloadHint => self.preload_hints.push(c.scope_str_indexed(
                 f.preload_hints,
                 self.preload_hints.len() as u32,
@@ -285,10 +334,15 @@ impl MediaBuilder {
         Ok(())
     }
 
+    fn header_map_allowed(&self) -> bool {
+        self.segments.is_empty() && self.skip.is_none()
+    }
+
     fn segment<'a>(
         &mut self,
         c: &mut impl TextCursor<'a>,
         preamble: &mut Preamble<'a>,
+        prefix: &mut Vec<Line<'a>>,
         extinf_line: &'a str,
         extinf_value: &'a str,
     ) -> HlsFormatResult<()> {
@@ -302,76 +356,34 @@ impl MediaBuilder {
             };
             match line.record {
                 Record::Uri => break Some(line.raw),
-                Record::Comment => modifiers.push(InSegmentModifier::Comment(line.raw)),
-                Record::Media(Tag::Map) => modifiers.push(InSegmentModifier::Map(line.raw)),
-                Record::Media(Tag::Discontinuity) => {
-                    modifiers.push(InSegmentModifier::Discontinuity(line.raw))
-                }
-                Record::Media(Tag::ProgramDateTime(val)) => {
-                    modifiers.push(InSegmentModifier::ProgramDateTime {
-                        raw: line.raw,
-                        value: val,
-                    })
-                }
-                Record::Media(Tag::ByteRange(val)) => {
-                    modifiers.push(InSegmentModifier::ByteRange {
-                        raw: line.raw,
-                        value: val,
-                    })
+                Record::Comment => modifiers.push(line),
+                Record::Media(ref tag) if tag.modifies_segment() && !matches!(tag, Tag::Part) => {
+                    modifiers.push(line)
                 }
                 _ => break None,
             }
         };
 
-        let end_tok = uri.or_else(|| modifiers.last().map(InSegmentModifier::raw));
-        let span = record_span(c, extinf_line, end_tok);
-        let sequence = self.next_sequence;
+        let start = prefix.first().map_or(extinf_line, |line| line.raw);
+        let end = uri
+            .or_else(|| modifiers.last().map(|line| line.raw))
+            .unwrap_or(extinf_line);
+        let span = record_span(c, start, Some(end));
         let index = self.segments.len() as u32;
         let segment = c.scope_str_indexed(MediaPlaylist::F.segments, index, span, |sc| {
+            for line in prefix.drain(..) {
+                self.line(sc, preamble, line, Owner::Segment)?;
+            }
+            let sequence = self.next_sequence;
             let fields = MediaSegment::F;
             let (duration, title) = extinf_value.split_once(',').unwrap_or((extinf_value, ""));
             let duration = float(sc, fields.duration, duration.trim(), "#EXTINF")?;
             let title = title.trim();
             let title = (!title.is_empty()).then(|| sc.record_str(fields.title, title).to_owned());
 
-            for modifier in &modifiers {
-                match *modifier {
-                    InSegmentModifier::Comment(line) => preamble.comment(sc, line),
-                    InSegmentModifier::Map(line) => {
-                        let map = sc.scope_str(fields.init_map, line, InitMap::decode_text)?;
-                        if self.pending.discontinuity {
-                            self.pending.post_discontinuity_init_map = Some(map);
-                        } else {
-                            self.pending.init_map = Some(map);
-                        }
-                    }
-                    InSegmentModifier::Discontinuity(line) => {
-                        sc.record_str(fields.discontinuity, line);
-                        self.pending.discontinuity = true;
-                    }
-                    InSegmentModifier::ProgramDateTime { value, .. } => {
-                        self.pending.program_date_time =
-                            Some(sc.record_str(fields.program_date_time, value).to_owned());
-                    }
-                    InSegmentModifier::ByteRange { raw, value } => {
-                        if self.pending.byte_range.is_some() {
-                            return reject(
-                                sc,
-                                HlsPlaylist::F.tag,
-                                raw,
-                                HlsFormatError::UnexpectedEof {
-                                    tag: "#EXT-X-BYTERANGE",
-                                },
-                            );
-                        }
-                        self.pending.byte_range =
-                            Some(sc.scope_str(fields.byte_range, raw, |bsc| {
-                                ByteRange::decode_from_cursor(bsc, value)
-                            })?);
-                    }
-                }
+            for line in modifiers {
+                self.line(sc, preamble, line, Owner::Segment)?;
             }
-
             let uri = uri.ok_or(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })?;
             let uri = sc.record_str(fields.uri, uri).to_owned();
             self.next_sequence =
@@ -410,9 +422,9 @@ impl MediaBuilder {
                 tag: "#EXT-X-TARGETDURATION",
                 detail: "media playlist missing #EXT-X-TARGETDURATION".to_owned(),
             })?;
-        let (init_map, trailing_init_map) = if self.segments.is_empty() {
+        let (init_map, trailing_init_map) = if self.header_map_allowed() {
             (
-                self.pending.init_map.or(self.header_init_map),
+                self.pending.init_map,
                 self.pending.post_discontinuity_init_map,
             )
         } else {

@@ -119,26 +119,42 @@ async fn ordered_switch_from_muxed_parts_to_external_full_audio_delivers_each_sa
 #[tokio::test]
 async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playlist_and_init_order()
 {
-    check_layer_switch(false, true).await;
+    check_layer_switch(SwitchCase::Segments).await;
 }
 
 #[tokio::test]
 async fn e2e_ll_hls_switch_skips_dependent_part_and_resumes_on_new_layer_keyframe() {
-    check_layer_switch(true, false).await;
+    check_layer_switch(SwitchCase::LiveParts).await;
 }
 
 #[tokio::test]
 async fn e2e_ll_hls_ordered_keeps_old_layer_until_next_independent_part() {
-    check_layer_switch(true, true).await;
+    check_layer_switch(SwitchCase::OrderedParts).await;
 }
 
-async fn check_layer_switch(partial: bool, ordered: bool) {
+#[tokio::test]
+async fn missing_candidate_playlist_keeps_the_ordered_queue_and_current_init() {
+    check_layer_switch(SwitchCase::MissingCandidate).await;
+}
+
+#[derive(Clone, Copy)]
+enum SwitchCase {
+    Segments,
+    LiveParts,
+    OrderedParts,
+    MissingCandidate,
+}
+
+async fn check_layer_switch(case: SwitchCase) {
     use std::sync::{Arc, Mutex};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         sync::Notify,
     };
 
+    let partial = matches!(case, SwitchCase::LiveParts | SwitchCase::OrderedParts);
+    let ordered = !matches!(case, SwitchCase::LiveParts);
+    let missing = matches!(case, SwitchCase::MissingCandidate);
     let (init_mp4, segments) =
         build_video_only_fmp4_segments(&[(5, 640, 30), (5, 640, 30), (5, 640, 30)]);
     let seg_0 = segments[0].clone();
@@ -186,6 +202,10 @@ async fn check_layer_switch(partial: bool, ordered: bool) {
                             body.len()
                         );
                         let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else if missing && path == "/layers/high/index.m3u8" {
+                        sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
                     } else if path == "/layers/low/index.m3u8" || path == "/layers/high/index.m3u8"
                     {
                         let body = if partial {
@@ -310,7 +330,11 @@ async fn check_layer_switch(partial: bool, ordered: bool) {
     if partial && ordered {
         expected.extend(["/layers/low/dependent.m4s", "/layers/high/index.m3u8"]);
     }
-    expected.extend(["/layers/high/init.mp4", "/layers/high/seg_1.m4s"]);
+    if missing {
+        expected.push("/layers/low/seg_1.m4s");
+    } else {
+        expected.extend(["/layers/high/init.mp4", "/layers/high/seg_1.m4s"]);
+    }
     assert_eq!(observed, expected);
 }
 

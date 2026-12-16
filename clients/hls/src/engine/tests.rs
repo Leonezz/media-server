@@ -412,7 +412,9 @@ fn ordered_switch_can_finish_an_open_tail_at_a_rounded_extinf_boundary() {
     );
 }
 
+mod fixtures;
 mod recovery;
+mod variant_handoff;
 
 #[test]
 fn discontinuity_reopens_same_init_for_full_and_partial_segments() {

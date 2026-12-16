@@ -213,7 +213,19 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                     .saturating_add(5),
                             )
                         });
-                        match driver.manifest(&url, blocking).await? {
+                        let outcome = match driver
+                            .manifest(&url, blocking)
+                            .await
+                            .map_err(HlsClientError::from)
+                        {
+                            Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 })
+                                if engine.abandon_variant_probe(role) =>
+                            {
+                                continue;
+                            }
+                            result => result?,
+                        };
+                        match outcome {
                             ManifestFetchOutcome::Ok { final_url, body } => {
                                 engine.schedule_playlist_for(
                                     role,
@@ -225,7 +237,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 engine.schedule_blocking_reload_fallback(role)
                             }
                             ManifestFetchOutcome::LayerSwitchInterrupted => {
-                                engine.enqueue_front(HlsAction::FetchPlaylist { role, url })
+                                engine.interrupt_manifest(role, url);
                             }
                             ManifestFetchOutcome::Stopped => break,
                         }
@@ -259,7 +271,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 &url,
                                 byte_range.map(to_byte_slice_range),
                                 SegmentKind::Media,
-                                engine.track_input(role, MediaRequest::Full(msn)),
+                                engine.track_input(role, MediaRequest::Media(msn)),
                             )
                             .await?
                         {
@@ -284,7 +296,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                 &url,
                                 byte_range.map(to_byte_slice_range),
                                 SegmentKind::Media,
-                                engine.track_input(role, MediaRequest::Part(msn)),
+                                engine.track_input(role, MediaRequest::Media(msn)),
                             )
                             .await?
                         {

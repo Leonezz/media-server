@@ -71,6 +71,19 @@ pub struct MediaProgress {
 }
 
 impl MediaProgress {
+    /// A new audio rendition must not inherit a video decoder's position.
+    pub fn audio_only(self) -> Self {
+        Self {
+            audio: self.audio,
+            video: None,
+        }
+    }
+
+    /// Merge samples already delivered by an external audio rendition.
+    pub fn include_audio(&mut self, other: Self) {
+        self.audio = self.audio.max(other.audio);
+    }
+
     fn position(&mut self, frame: &MediaFrame) -> Option<&mut Option<u64>> {
         match frame {
             MediaFrame::Audio { .. } => Some(&mut self.audio),
@@ -82,24 +95,36 @@ impl MediaProgress {
 
 pub enum SegmentContinuation<'a> {
     Fresh,
-    Partial(&'a mut MediaProgress),
-    Resume(MediaProgress),
+    Resume {
+        after: MediaProgress,
+        progress: &'a mut MediaProgress,
+    },
 }
 
-impl SegmentContinuation<'_> {
-    fn include(&mut self, frame: &MediaFrame) -> bool {
-        let dts = frame.get_decode_timestamp_ns();
-        match self {
-            Self::Fresh => true,
-            Self::Partial(progress) => {
-                if let Some(last) = progress.position(frame) {
-                    *last = (*last).max(Some(dts));
-                }
-                true
-            }
-            Self::Resume(progress) => progress
-                .position(frame)
-                .is_none_or(|last| last.is_none_or(|t| dts > t)),
+impl<'a> SegmentContinuation<'a> {
+    /// Only filter samples already delivered *before* this response. Keep the
+    /// updated watermarks for later responses, including part-to-full promotion.
+    pub fn resume(progress: &'a mut MediaProgress) -> Self {
+        Self::Resume {
+            after: *progress,
+            progress,
+        }
+    }
+
+    fn already_delivered(&mut self, frame: &MediaFrame) -> bool {
+        let Self::Resume { after, .. } = self else {
+            return false;
+        };
+        after
+            .position(frame)
+            .is_some_and(|last| last.is_some_and(|t| frame.get_decode_timestamp_ns() <= t))
+    }
+
+    fn record(&mut self, frame: &MediaFrame) {
+        if let Self::Resume { progress, .. } = self
+            && let Some(last) = progress.position(frame)
+        {
+            *last = (*last).max(Some(frame.get_decode_timestamp_ns()));
         }
     }
 }
@@ -143,18 +168,18 @@ impl TrackInput<'_> {
             if index <= initial {
                 return true;
             }
-            if !self.continuation.include(&item.frame) {
+            if self.continuation.already_delivered(&item.frame) {
                 return false;
             }
-            if !*self.awaiting_video_keyframe || !matches!(item.frame, MediaFrame::Video { .. }) {
-                return true;
-            }
-            if item.frame.is_video_key_frame() {
+            if *self.awaiting_video_keyframe && matches!(item.frame, MediaFrame::Video { .. }) {
+                if !item.frame.is_video_key_frame() {
+                    dependent = true;
+                    return false;
+                }
                 *self.awaiting_video_keyframe = false;
-                return true;
             }
-            dependent = true;
-            false
+            self.continuation.record(&item.frame);
+            true
         });
         if dependent && self.require_complete {
             return Err(Mp4AdapterError::InvalidFragment(

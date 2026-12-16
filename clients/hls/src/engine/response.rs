@@ -1,0 +1,233 @@
+//! Commit completed requests, recover missing media and verify ordered EOF.
+//! Response-local sample positions become visible only after delivery succeeds.
+use httpfmp4_client::segmented::{MediaProgress, SegmentContinuation, TrackInput};
+
+use super::{
+    HlsAction, HlsInit, HlsPullEngine, HlsTrackRole, MISSING_RETRY_DELAY, MediaRequest,
+    SampleProgress, strip_hls_query,
+};
+use crate::errors::{HlsClientError, HlsClientResult};
+
+impl HlsPullEngine {
+    pub fn note_init_fetched(&mut self, role: HlsTrackRole, init: HlsInit) {
+        if let Some(track) = self.track_mut(role) {
+            if track
+                .committed_init
+                .as_ref()
+                .is_some_and(|prev| prev.discontinuity_sequence != init.discontinuity_sequence)
+            {
+                track.require_random_access();
+            }
+            track.note_discontinuity_sequence(init.discontinuity_sequence);
+            if !track.may_have_video() {
+                track.awaiting_independent_part = false;
+                track.awaiting_video_keyframe = false;
+            }
+            let map_msn = track.dispatched_init_msn.take().or(track.next_expected_msn);
+            track.committed_init = Some(init);
+            track.committed_init_msn = map_msn;
+        }
+    }
+
+    pub fn note_segment_fetched(&mut self, role: HlsTrackRole, msn: u64) {
+        self.segments_fetched += 1;
+        if let Some(track) = self.track_mut(role) {
+            track.commit_response_progress();
+            track.missing_segment_attempts.remove(&msn);
+            track.missing_part_attempts.retain(|&(m, _), _| m != msn);
+            track.mark_segment_consumed(msn);
+            track.awaiting_independent_part = false;
+        }
+        self.promote_audio_reload_if_starved();
+    }
+
+    pub fn note_part_fetched(&mut self, role: HlsTrackRole, msn: u64, part: u32) {
+        self.parts_fetched += 1;
+        let mut segment_completed = false;
+        if let Some(track) = self.track_mut(role) {
+            track.commit_response_progress();
+            let prev_msn = track.last_consumed_msn;
+            track.missing_part_attempts.remove(&(msn, part));
+            track.mark_part_consumed(msn, part);
+            track.awaiting_independent_part = false;
+            segment_completed = track.last_consumed_msn != prev_msn;
+        }
+        if role == HlsTrackRole::Audio || segment_completed {
+            self.promote_audio_reload_if_starved();
+        }
+    }
+
+    /// Record a missing full segment (`404` or empty body) for `role` and enqueue its per-track
+    /// retry/recovery inside [`HlsPullEngine`] so concurrent switches on another track preserve it.
+    pub fn schedule_missing_segment(
+        &mut self,
+        role: HlsTrackRole,
+        msn: u64,
+    ) -> HlsClientResult<()> {
+        self.schedule_missing_media(role, msn, None)
+    }
+
+    pub fn schedule_missing_part(
+        &mut self,
+        role: HlsTrackRole,
+        msn: u64,
+        part: u32,
+    ) -> HlsClientResult<()> {
+        self.schedule_missing_media(role, msn, Some(part))
+    }
+
+    fn schedule_missing_media(
+        &mut self,
+        role: HlsTrackRole,
+        msn: u64,
+        part: Option<u32>,
+    ) -> HlsClientResult<()> {
+        let require_complete = self.require_complete;
+        let (attempts, end_list_seen, backoff_delay, media_base, saved_media) = {
+            let Some(track) = self.track_mut(role) else {
+                return Ok(());
+            };
+            track.response_progress = None;
+            track.pending_reload = None;
+            let attempts = {
+                let slot = match part {
+                    Some(part) => track.missing_part_attempts.entry((msn, part)).or_default(),
+                    None => track.missing_segment_attempts.entry(msn).or_default(),
+                };
+                *slot = slot.saturating_add(1);
+                *slot
+            };
+            if attempts >= 2 && !require_complete {
+                if let Some(part) = part {
+                    track.missing_part_attempts.remove(&(msn, part));
+                    track.mark_part_consumed(msn, part);
+                } else {
+                    track.missing_segment_attempts.remove(&msn);
+                    track.mark_segment_consumed(msn);
+                }
+                track.require_random_access();
+            }
+            (
+                attempts,
+                track.end_list_seen,
+                track.unchanged_backoff_delay(),
+                track.media_url.clone(),
+                track.last_media.clone(),
+            )
+        };
+
+        if attempts < 2 {
+            self.queue.retain(|a| a.role() != Some(role));
+            if let Some(base) = media_base {
+                self.enqueue_front(HlsAction::WaitThenReload {
+                    role,
+                    delay: MISSING_RETRY_DELAY,
+                    url: strip_hls_query(&base),
+                });
+            }
+            return Ok(());
+        }
+
+        if require_complete {
+            self.queue.retain(|a| a.role() != Some(role));
+            return Err(match part {
+                Some(part) => HlsClientError::MissingPart { msn, part },
+                None => HlsClientError::MissingSegment { msn },
+            });
+        }
+
+        if part.is_some() {
+            self.parts_skipped += 1;
+        } else {
+            self.segments_skipped += 1;
+        }
+        if let Some((saved_url, saved_playlist)) = saved_media {
+            self.schedule_media_playlist(role, &saved_url, &saved_playlist)?;
+            if self.queue.iter().any(|a| a.role() == Some(role)) || end_list_seen {
+                return Ok(());
+            }
+        } else {
+            self.queue.retain(|a| a.role() != Some(role));
+            if end_list_seen {
+                return Ok(());
+            }
+        }
+
+        if let Some(track) = self.track_mut(role) {
+            track.pending_reload = None;
+        }
+        if let Some(base) = media_base {
+            self.enqueue_front(HlsAction::WaitThenReload {
+                role,
+                delay: backoff_delay,
+                url: strip_hls_query(&base),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn track_input(
+        &mut self,
+        role: HlsTrackRole,
+        request: MediaRequest,
+    ) -> TrackInput<'_> {
+        let track = match role {
+            HlsTrackRole::Primary => &mut self.primary,
+            HlsTrackRole::Audio => self
+                .audio
+                .as_mut()
+                .expect("only selected audio tracks have scheduled requests"),
+        };
+        let disc_seq = track.active_discontinuity_sequence.unwrap_or(0);
+        let continuation = match request {
+            MediaRequest::Init => SegmentContinuation::Fresh,
+            MediaRequest::Media(msn) => {
+                // A different part grid, a promoted full segment or a previously
+                // advanced audio track can all overlap the same media time.
+                // A request can still return 404. Commit its samples only on
+                // successful completion, retaining the previous handoff floor.
+                let progress = track.response_progress.insert(
+                    track
+                        .progress
+                        .filter(|p| p.msn >= msn && p.discontinuity == disc_seq)
+                        .unwrap_or(SampleProgress {
+                            msn,
+                            discontinuity: disc_seq,
+                            samples: MediaProgress::default(),
+                        }),
+                );
+                SegmentContinuation::resume(&mut progress.samples)
+            }
+        };
+        TrackInput {
+            primary: role == HlsTrackRole::Primary,
+            require_complete: self.require_complete,
+            continuation,
+            demux: &mut track.demux,
+            sequencer: &mut self.sequencer,
+            awaiting_video_keyframe: &mut track.awaiting_video_keyframe,
+            chunk_counter: None,
+        }
+    }
+
+    pub fn finish_eof(&self) -> HlsClientResult<()> {
+        if self.require_complete {
+            for track in [Some(&self.primary), self.audio.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(&msn) = track.missing_segment_attempts.keys().min() {
+                    return Err(HlsClientError::MissingSegment { msn });
+                }
+                if let Some(&(msn, part)) = track.missing_part_attempts.keys().min() {
+                    return Err(HlsClientError::MissingPart { msn, part });
+                }
+            }
+        }
+        self.primary.demux.finish_eof()?;
+        if let Some(ref audio) = self.audio {
+            audio.demux.finish_eof()?;
+        }
+        Ok(())
+    }
+}

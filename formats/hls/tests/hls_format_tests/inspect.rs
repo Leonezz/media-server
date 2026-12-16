@@ -1,0 +1,454 @@
+use super::*;
+
+#[test]
+fn text_inspect_master_and_ll_hls_media_playlists_record_exact_spans() {
+    let master_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Main\",URI=\"audio/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"
+layers/high/index.m3u8
+";
+    let report = HlsPlaylist::inspect_text(master_m3u8);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    assert_eq!(report.parsed.unwrap(), parse_playlist(master_m3u8).unwrap());
+
+    let span_slice = |path: &str| -> &str {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing syntax path `{path}` in:\n{}", report.tree));
+        &master_m3u8[node.span.byte_range()]
+    };
+
+    assert_eq!(span_slice("header"), "#EXTM3U");
+    assert_eq!(span_slice("media_rendition[0].media_type"), "AUDIO");
+    assert_eq!(span_slice("variant[0].bandwidth"), "2400000");
+    assert_eq!(span_slice("variant[0].resolution.width"), "1280");
+    assert_eq!(span_slice("variant[0].resolution.height"), "720");
+    assert_eq!(span_slice("variant[0].uri"), "layers/high/index.m3u8");
+
+    let media_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=0.75
+#EXT-X-PART-INF:PART-TARGET=0.25
+#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"
+#EXT-X-PART:DURATION=0.25,URI=\"part_10_0.m4s\",INDEPENDENT=YES
+#EXT-X-BYTERANGE:12345@0
+#EXTINF:2.0,seg10
+seg_10.m4s
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"part_11_0.m4s\"
+#EXT-X-RENDITION-REPORT:URI=\"../low/index.m3u8\",LAST-MSN=10,LAST-PART=0
+";
+    let media_report = HlsPlaylist::inspect_text(media_m3u8);
+    assert!(media_report.is_ok(), "tree:\n{}", media_report.tree);
+    assert_eq!(
+        media_report.parsed.unwrap(),
+        parse_playlist(media_m3u8).unwrap()
+    );
+
+    let media_slice = |path: &str| -> &str {
+        let node = media_report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing syntax path `{path}` in:\n{}", media_report.tree));
+        &media_m3u8[node.span.byte_range()]
+    };
+
+    assert_eq!(media_slice("part_inf.part_target"), "0.25");
+    assert_eq!(media_slice("segment[0].init_map.byte_range.length"), "720");
+    assert_eq!(media_slice("segment[0].init_map.byte_range.offset"), "0");
+    assert_eq!(
+        media_slice("segment[0].partial_segment[0].duration"),
+        "0.25"
+    );
+    assert_eq!(media_slice("segment[0].byte_range.length"), "12345");
+    assert_eq!(media_slice("segment[0].byte_range.offset"), "0");
+    assert_eq!(media_slice("segment[0].duration"), "2.0");
+    assert_eq!(media_slice("segment[0].title"), "seg10");
+    assert_eq!(media_slice("segment[0].uri"), "seg_10.m4s");
+    assert_eq!(media_slice("rendition_report[0].last_msn"), "10");
+}
+
+#[test]
+fn playlist_nodes_use_their_owning_model_descriptors() {
+    let master = HlsPlaylist::inspect_text(
+        "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"main\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv\n",
+    );
+    for (path, field) in [
+        ("media_rendition[0]", MasterPlaylist::F.media),
+        ("variant[0]", MasterPlaylist::F.variants),
+    ] {
+        assert!(std::ptr::eq(
+            master.tree.find_by_path(path).unwrap().desc,
+            field.descriptor()
+        ));
+    }
+    let media = HlsPlaylist::inspect_text(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-DISCONTINUITY\n#EXT-X-PART:DURATION=1,URI=\"p\"\n#EXTINF:1,\ns\n#EXT-X-ENDLIST\n",
+    );
+    for (path, field) in [
+        ("target_duration", MediaPlaylist::F.target_duration),
+        ("discontinuity", MediaSegment::F.discontinuity),
+        ("partial_segment[0]", MediaSegment::F.parts),
+        ("segment[0]", MediaPlaylist::F.segments),
+        ("end_list", MediaPlaylist::F.end_list),
+    ] {
+        assert!(std::ptr::eq(
+            media.tree.find_by_path(path).unwrap().desc,
+            field.descriptor()
+        ));
+    }
+    assert_eq!(
+        MediaPlaylist::F.target_duration.descriptor().unit,
+        Some("s")
+    );
+}
+
+#[test]
+fn uri_records_keep_their_spans_and_clear_only_committed_segment_state() {
+    let input = concat!(
+        "\u{feff}#EXTM3U\r\n#EXT-X-VERSION:9\r\n#EXT-X-TARGETDURATION:2\r\n",
+        "#EXT-X-MEDIA-SEQUENCE:7\r\n#EXT-X-SKIP:SKIPPED-SEGMENTS=2\r\n",
+        "#EXT-X-PART:URI=\"片,一\",DURATION=0.25,X-ONE=\"a,b\",X-TWO=2\r\n",
+        "#EXTINF:2,片名\r\n#EXT-X-BYTERANGE:8@0\r\n# encoder\r\n",
+        "#EXT-X-DISCONTINUITY\r\n#EXT-X-MAP:URI=\"a\"\r\n片段.m4s\r\n",
+        "#EXTINF:1,\r\nnext.m4s\r\n#EXT-X-DISCONTINUITY\r\n#EXT-X-MAP:URI=\"b\"",
+    );
+    let report = HlsPlaylist::inspect_text(input);
+    let plain = parse_playlist(input).unwrap();
+    assert_eq!(report.parsed.unwrap(), plain);
+    let HlsPlaylist::Media(media) = plain else {
+        panic!("expected media")
+    };
+    let [a, b] = media.segments.as_slice() else {
+        panic!("expected two segments")
+    };
+    assert_eq!((a.sequence, b.sequence), (9, 10));
+    assert_eq!(a.parts[0].uri, "片,一");
+    assert!(a.discontinuity && a.byte_range.is_some());
+    assert_eq!(a.init_map.as_ref().unwrap().uri, "a");
+    assert!(
+        b.parts.is_empty() && b.init_map.is_none() && !b.discontinuity && b.byte_range.is_none()
+    );
+    assert_eq!(media.trailing_init_map.as_ref().unwrap().uri, "b");
+    assert!(media.trailing_discontinuity);
+    for (path, raw) in [
+        ("segment[0].title", "片名"),
+        ("segment[0].uri", "片段.m4s"),
+        ("segment[1].uri", "next.m4s"),
+        ("partial_segment[0].unknown_attribute[0]", "X-ONE=\"a,b\""),
+        ("partial_segment[0].unknown_attribute[1]", "X-TWO=2"),
+        ("byte_range.length", "8"),
+        ("comment[0]", "# encoder"),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(&input[node.span.byte_range()], raw);
+    }
+}
+
+#[test]
+fn incomplete_uri_records_report_the_original_tag_or_invalid_value() {
+    for (raw, path, expected) in [
+        (
+            "#EXT-X-STREAM-INF:BANDWIDTH=bad\n# encoder\n",
+            "variant[0].bandwidth",
+            "bad",
+        ),
+        (
+            "#EXT-X-STREAM-INF:BANDWIDTH=1\n#EXT-X-VERSION:8\nv",
+            "variant[0]",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1",
+        ),
+        ("#EXTINF:bad,\n#EXT-X-ENDLIST", "segment[0].duration", "bad"),
+        (
+            "#EXTINF:1,\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"p\"",
+            "segment[0]",
+            "#EXTINF:1,",
+        ),
+        (
+            "#EXTINF:1,\n#EXT-X-RENDITION-REPORT:URI=\"r\"",
+            "segment[0]",
+            "#EXTINF:1,",
+        ),
+        (
+            "#EXT-X-MAP:URI=\"a\",URI=\"b\"",
+            "init_map.unknown_attribute",
+            "URI=\"b\"",
+        ),
+    ] {
+        let input = format!("#EXTM3U\n{raw}");
+        let report = HlsPlaylist::inspect_text(&input);
+        assert_eq!(
+            report.parsed.unwrap_err().to_string(),
+            parse_playlist(&input).unwrap_err().to_string()
+        );
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(&input[node.span.byte_range()], expected);
+        assert!(!report.tree.diagnostics.is_empty());
+    }
+}
+
+#[test]
+fn text_inspect_diagnostics_pin_exact_invalid_nodes() {
+    let missing_header = HlsPlaylist::inspect_text("#EXT-X-VERSION:7\n");
+    assert!(matches!(
+        missing_header.parsed,
+        Err(HlsFormatError::MissingHeader)
+    ));
+    assert!(!missing_header.tree.diagnostics.is_empty());
+    let header_node = missing_header.tree.find_by_path("header").unwrap();
+    assert_eq!(header_node.status, NodeStatus::Invalid);
+
+    let mixed = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nv.m3u8\n#EXT-X-TARGETDURATION:2\n";
+    let mixed_report = HlsPlaylist::inspect_text(mixed);
+    assert!(matches!(
+        mixed_report.parsed,
+        Err(HlsFormatError::MixedPlaylistType)
+    ));
+    assert!(!mixed_report.tree.diagnostics.is_empty());
+    let tag_node = mixed_report.tree.find_by_path("tag").unwrap();
+    assert_eq!(tag_node.status, NodeStatus::Invalid);
+    assert_eq!(
+        &mixed[tag_node.span.byte_range()],
+        "#EXT-X-TARGETDURATION:2"
+    );
+
+    let bad_bw = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=not_a_num\nv.m3u8\n";
+    let bad_bw_report = HlsPlaylist::inspect_text(bad_bw);
+    assert!(matches!(
+        bad_bw_report.parsed,
+        Err(HlsFormatError::InvalidNumber {
+            context: "BANDWIDTH",
+            ..
+        })
+    ));
+    assert!(!bad_bw_report.tree.diagnostics.is_empty());
+    let bw_node = bad_bw_report
+        .tree
+        .find_by_path("variant[0].bandwidth")
+        .unwrap();
+    assert_eq!(bw_node.status, NodeStatus::Invalid);
+    assert_eq!(&bad_bw[bw_node.span.byte_range()], "not_a_num");
+
+    let unterminated = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\n";
+    let unterminated_report = HlsPlaylist::inspect_text(unterminated);
+    assert!(matches!(
+        unterminated_report.parsed,
+        Err(HlsFormatError::InvalidAttribute { .. })
+    ));
+    assert!(!unterminated_report.tree.diagnostics.is_empty());
+
+    let dangling = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n";
+    let dangling_report = HlsPlaylist::inspect_text(dangling);
+    assert!(matches!(
+        dangling_report.parsed,
+        Err(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
+    ));
+    assert!(!dangling_report.tree.diagnostics.is_empty());
+}
+
+#[test]
+fn syntax_tree_preorder_nesting_hit_testing_part_indices_descriptors_and_dup_version() {
+    use wire_codec::{BitHit, BitPos};
+
+    // 1. Master playlist: owning descriptors for version & independent_segments + variant comment at depth=2
+    let master_input = "\
+#EXTM3U
+#EXT-X-VERSION:7
+# preamble comment
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-STREAM-INF:BANDWIDTH=1500000
+# inside variant comment
+720p/index.m3u8
+";
+    let master_rep = HlsPlaylist::inspect_text(master_input);
+    assert!(master_rep.is_ok(), "tree:\n{}", master_rep.tree);
+    assert_eq!(
+        master_rep.tree.preorder_ids(),
+        (0..master_rep.tree.nodes.len() as u32)
+            .map(wire_codec::NodeId)
+            .collect::<Vec<_>>()
+    );
+    assert!(std::ptr::eq(
+        master_rep.tree.find_by_path("version").unwrap().desc,
+        MasterPlaylist::F.version.descriptor()
+    ));
+    assert!(std::ptr::eq(
+        master_rep
+            .tree
+            .find_by_path("independent_segments")
+            .unwrap()
+            .desc,
+        MasterPlaylist::F.independent_segments.descriptor()
+    ));
+    let variant_comment = master_rep
+        .tree
+        .find_by_path("variant[0].comment[1]")
+        .unwrap();
+    assert_eq!(variant_comment.depth, 2);
+    let comment_offset = master_input.find("# inside variant comment").unwrap();
+    assert_eq!(
+        master_rep
+            .tree
+            .node_at_bit(BitPos::from_byte(comment_offset + 2)),
+        BitHit::Node(variant_comment.id)
+    );
+
+    // 2. Media playlist: owning descriptors, in-segment modifiers & comments at depth>=2, and per-segment part index reset
+    let media_input = "\
+#EXTM3U
+#EXT-X-VERSION:9
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-TARGETDURATION:2
+#EXT-X-PART:DURATION=0.5,URI=\"p0_0.m4s\"
+#EXT-X-PART:DURATION=0.5,URI=\"p0_1.m4s\"
+#EXTINF:2.0,seg0
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"init_a.mp4\"
+#EXT-X-PROGRAM-DATE-TIME:2026-12-16T00:00:00Z
+#EXT-X-BYTERANGE:4096@128
+# inside segment comment
+seg0.m4s
+#EXT-X-PART:DURATION=0.5,URI=\"p1_0.m4s\"
+#EXTINF:2.0,
+seg1.m4s
+#EXT-X-PART:DURATION=0.5,URI=\"p2_0.m4s\"
+";
+    let media_rep = HlsPlaylist::inspect_text(media_input);
+    assert!(media_rep.is_ok(), "tree:\n{}", media_rep.tree);
+    assert_eq!(
+        media_rep.tree.preorder_ids(),
+        (0..media_rep.tree.nodes.len() as u32)
+            .map(wire_codec::NodeId)
+            .collect::<Vec<_>>()
+    );
+    assert!(std::ptr::eq(
+        media_rep.tree.find_by_path("version").unwrap().desc,
+        MediaPlaylist::F.version.descriptor()
+    ));
+    assert!(std::ptr::eq(
+        media_rep
+            .tree
+            .find_by_path("independent_segments")
+            .unwrap()
+            .desc,
+        MediaPlaylist::F.independent_segments.descriptor()
+    ));
+
+    // Sibling nodes under every parent must have non-overlapping monotonic byte spans
+    for parent in &media_rep.tree.nodes {
+        let mut prev_end = parent.span.start.byte;
+        for child in media_rep
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(parent.id))
+        {
+            assert_eq!(child.depth, parent.depth + 1);
+            assert!(
+                child.span.start.byte >= prev_end,
+                "overlapping or out-of-order sibling {:?} after byte {prev_end} in:\n{}",
+                child,
+                media_rep.tree
+            );
+            assert!(child.span.end.byte <= parent.span.end.byte);
+            prev_end = child.span.end.byte;
+        }
+    }
+
+    let seg0_node = media_rep.tree.find_by_path("segment[0]").unwrap();
+    for (needle, expected_depth) in [
+        ("#EXT-X-DISCONTINUITY", 2u16),
+        ("init_a.mp4", 3u16),
+        ("2026-12-16T00:00:00Z", 2u16),
+        ("4096", 3u16),
+        ("# inside segment comment", 2u16),
+        ("seg0.m4s", 2u16),
+    ] {
+        let byte_pos = media_input.find(needle).unwrap();
+        let BitHit::Node(hit_id) = media_rep.tree.node_at_bit(BitPos::from_byte(byte_pos)) else {
+            panic!("expected node hit at `{needle}`");
+        };
+        assert_ne!(
+            hit_id, seg0_node.id,
+            "`node_at_bit` on `{needle}` must hit deep child, not outer segment[0]"
+        );
+        assert_eq!(media_rep.tree.get(hit_id).unwrap().depth, expected_depth);
+    }
+
+    // Part indices are local to their owner, including the open playlist tail.
+    let part_indices: Vec<Option<u32>> = media_rep
+        .tree
+        .nodes
+        .iter()
+        .filter(|n| std::ptr::eq(n.desc, MediaSegment::F.parts.descriptor()))
+        .map(|n| n.index)
+        .collect();
+    assert_eq!(part_indices, vec![Some(0), Some(1), Some(0)]);
+    let tail = media_rep.tree.find_by_path("trailing_parts[0]").unwrap();
+    assert!(std::ptr::eq(
+        tail.desc,
+        MediaPlaylist::F.trailing_parts.descriptor()
+    ));
+    assert_eq!(tail.index, Some(0));
+    assert_eq!(tail.depth, 1);
+
+    // 3. Duplicate #EXT-X-VERSION rejected anywhere in Master or Media playlists
+    for dup_ver in [
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-VERSION:7\n",
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nv.m3u8\n#EXT-X-VERSION:7\n",
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-VERSION:8\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-VERSION:7\n#EXT-X-VERSION:7\n",
+    ] {
+        assert!(matches!(
+            parse_playlist(dup_ver),
+            Err(HlsFormatError::InvalidTag {
+                tag: "#EXT-X-VERSION",
+                ..
+            })
+        ));
+        assert!(matches!(
+            HlsPlaylist::inspect_text(dup_ver).parsed,
+            Err(HlsFormatError::InvalidTag {
+                tag: "#EXT-X-VERSION",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn partial_segment_paths_belong_to_their_segment_or_the_trailing_playlist() {
+    use wire_codec::{BitHit, BitPos};
+    let input = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n\
+        #EXT-X-PART:DURATION=1,URI=\"10.0\"\n# first part\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:1,\n10.m4s\n\
+        #EXT-X-PART:DURATION=1,URI=\"11.0\"\n#EXTINF:1,\n11.m4s\n\
+        #EXT-X-PART:DURATION=1,URI=\"12.0\"\n";
+    let report = HlsPlaylist::inspect_text(input);
+    assert_eq!(report.parsed.unwrap(), parse_playlist(input).unwrap());
+    for (path, value) in [
+        ("segment[0].partial_segment[0].uri", "10.0"),
+        ("segment[1].partial_segment[0].uri", "11.0"),
+        ("trailing_parts[0].uri", "12.0"),
+    ] {
+        let BitHit::Node(id) = report
+            .tree
+            .node_at_bit(BitPos::from_byte(input.find(value).unwrap()))
+        else {
+            panic!()
+        };
+        assert_eq!(report.tree.node_path(id), path);
+        assert_eq!(report.tree.find_by_path(path).unwrap().id, id);
+    }
+}
