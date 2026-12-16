@@ -339,6 +339,96 @@ fn playlist_nodes_use_their_owning_model_descriptors() {
 }
 
 #[test]
+fn uri_records_keep_their_spans_and_clear_only_committed_segment_state() {
+    let input = concat!(
+        "\u{feff}#EXTM3U\r\n#EXT-X-VERSION:9\r\n#EXT-X-TARGETDURATION:2\r\n",
+        "#EXT-X-MEDIA-SEQUENCE:7\r\n#EXT-X-SKIP:SKIPPED-SEGMENTS=2\r\n",
+        "#EXT-X-PART:URI=\"片,一\",DURATION=0.25,X-ONE=\"a,b\",X-TWO=2\r\n",
+        "#EXTINF:2,片名\r\n#EXT-X-BYTERANGE:8@0\r\n# encoder\r\n",
+        "#EXT-X-DISCONTINUITY\r\n#EXT-X-MAP:URI=\"a\"\r\n片段.m4s\r\n",
+        "#EXTINF:1,\r\nnext.m4s\r\n#EXT-X-DISCONTINUITY\r\n#EXT-X-MAP:URI=\"b\"",
+    );
+    let report = HlsPlaylist::inspect_text(input);
+    let plain = parse_playlist(input).unwrap();
+    assert_eq!(report.parsed.unwrap(), plain);
+    let HlsPlaylist::Media(media) = plain else {
+        panic!("expected media")
+    };
+    let [a, b] = media.segments.as_slice() else {
+        panic!("expected two segments")
+    };
+    assert_eq!((a.sequence, b.sequence), (9, 10));
+    assert_eq!(a.parts[0].uri, "片,一");
+    assert!(a.discontinuity && a.byte_range.is_some());
+    assert_eq!(a.init_map.as_ref().unwrap().uri, "a");
+    assert!(
+        b.parts.is_empty() && b.init_map.is_none() && !b.discontinuity && b.byte_range.is_none()
+    );
+    assert_eq!(media.trailing_init_map.as_ref().unwrap().uri, "b");
+    assert!(media.trailing_discontinuity);
+    for (path, raw) in [
+        ("segment[0].title", "片名"),
+        ("segment[0].uri", "片段.m4s"),
+        ("segment[1].uri", "next.m4s"),
+        ("partial_segment[0].unknown_attribute[0]", "X-ONE=\"a,b\""),
+        ("partial_segment[0].unknown_attribute[1]", "X-TWO=2"),
+        ("byte_range.length", "8"),
+        ("comment[0]", "# encoder"),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(&input[node.span.byte_range()], raw);
+    }
+}
+
+#[test]
+fn incomplete_uri_records_report_the_original_tag_or_invalid_value() {
+    for (raw, path, expected) in [
+        (
+            "#EXT-X-STREAM-INF:BANDWIDTH=bad\n# encoder\n",
+            "variant[0].bandwidth",
+            "bad",
+        ),
+        (
+            "#EXT-X-STREAM-INF:BANDWIDTH=1\n#EXT-X-VERSION:8\nv",
+            "variant[0]",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1",
+        ),
+        ("#EXTINF:bad,\n#EXT-X-ENDLIST", "segment[0].duration", "bad"),
+        (
+            "#EXTINF:1,\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"p\"",
+            "segment[0]",
+            "#EXTINF:1,",
+        ),
+        (
+            "#EXTINF:1,\n#EXT-X-RENDITION-REPORT:URI=\"r\"",
+            "segment[0]",
+            "#EXTINF:1,",
+        ),
+        (
+            "#EXT-X-MAP:URI=\"a\",URI=\"b\"",
+            "init_map.unknown_attribute",
+            "URI=\"b\"",
+        ),
+    ] {
+        let input = format!("#EXTM3U\n{raw}");
+        let report = HlsPlaylist::inspect_text(&input);
+        assert_eq!(
+            report.parsed.unwrap_err().to_string(),
+            parse_playlist(&input).unwrap_err().to_string()
+        );
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(&input[node.span.byte_range()], expected);
+        assert!(!report.tree.diagnostics.is_empty());
+    }
+}
+
+#[test]
 fn text_inspect_diagnostics_pin_exact_invalid_nodes() {
     let missing_header = HlsPlaylist::inspect_text("#EXT-X-VERSION:7\n");
     assert!(matches!(

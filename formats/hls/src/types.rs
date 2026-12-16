@@ -2,10 +2,7 @@
 
 use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::{
-    errors::{HlsFormatError, HlsFormatResult},
-    parser,
-};
+use crate::errors::{HlsFormatError, HlsFormatResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "hls_byte_range")]
@@ -210,17 +207,6 @@ pub struct MediaRendition {
     pub uri: Option<String>,
 }
 
-impl TextInspect for MediaRendition {
-    type Error = HlsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let attrs = raw.strip_prefix("#EXT-X-MEDIA:").unwrap_or(raw);
-        parser::decode_media_rendition_cursor(cursor, attrs)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(name = "hls_variant_stream")]
 #[wire_transient(unknown_attribute)]
@@ -250,17 +236,6 @@ pub struct ServerControl {
     pub can_skip_until: Option<f64>,
 }
 
-impl TextInspect for ServerControl {
-    type Error = HlsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let attrs = raw.strip_prefix("#EXT-X-SERVER-CONTROL:").unwrap_or(raw);
-        parser::decode_server_control_cursor(cursor, attrs)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, WireSchema)]
 #[wire(name = "hls_part_inf")]
 #[wire_transient(unknown_attribute)]
@@ -269,34 +244,12 @@ pub struct PartInf {
     pub part_target: f64,
 }
 
-impl TextInspect for PartInf {
-    type Error = HlsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let attrs = raw.strip_prefix("#EXT-X-PART-INF:").unwrap_or(raw);
-        parser::decode_part_inf_cursor(cursor, attrs)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hls_init_map")]
 #[wire_transient(unknown_attribute)]
 pub struct InitMap {
     pub uri: String,
     pub byte_range: Option<ByteRange>,
-}
-
-impl TextInspect for InitMap {
-    type Error = HlsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let attrs = raw.strip_prefix("#EXT-X-MAP:").unwrap_or(raw);
-        parser::decode_init_map_cursor(cursor, attrs)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
@@ -309,17 +262,6 @@ pub struct PartialSegment {
     pub independent: bool,
     pub byte_range: Option<ByteRange>,
     pub gap: bool,
-}
-
-impl TextInspect for PartialSegment {
-    type Error = HlsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let attrs = raw.strip_prefix("#EXT-X-PART:").unwrap_or(raw);
-        parser::decode_part_cursor(cursor, attrs)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
@@ -360,17 +302,6 @@ pub struct PreloadHint {
     pub byte_range_length: Option<u64>,
 }
 
-impl TextInspect for PreloadHint {
-    type Error = HlsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let attrs = raw.strip_prefix("#EXT-X-PRELOAD-HINT:").unwrap_or(raw);
-        parser::decode_preload_hint_cursor(cursor, attrs)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hls_rendition_report")]
 #[wire_transient(unknown_attribute)]
@@ -380,34 +311,12 @@ pub struct RenditionReport {
     pub last_part: Option<u32>,
 }
 
-impl TextInspect for RenditionReport {
-    type Error = HlsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let attrs = raw.strip_prefix("#EXT-X-RENDITION-REPORT:").unwrap_or(raw);
-        parser::decode_rendition_report_cursor(cursor, attrs)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hls_skip_info")]
 #[wire_transient(unknown_attribute)]
 pub struct SkipInfo {
     pub skipped_segments: u64,
     pub recently_removed_dateranges: Option<String>,
-}
-
-impl TextInspect for SkipInfo {
-    type Error = HlsFormatError;
-    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
-
-    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
-        let raw = cursor.remaining_str().trim();
-        let attrs = raw.strip_prefix("#EXT-X-SKIP:").unwrap_or(raw);
-        parser::decode_skip_info_cursor(cursor, attrs)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
