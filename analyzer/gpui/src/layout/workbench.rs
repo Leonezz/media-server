@@ -7,6 +7,7 @@ use super::{
     filter_bar::FilterBar,
     live_bar::LiveBar,
     status_bar::StatusBar,
+    system::SystemStatus,
     top_bar::{TopBar, TopBarEvent},
 };
 
@@ -62,6 +63,7 @@ impl AnalyzerWorkbench {
     pub(super) fn new(
         services: AppServices,
         live_bar: Entity<LiveBar>,
+        system: Entity<SystemStatus>,
         layout: Entity<LayoutPreferences>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -75,7 +77,7 @@ impl AnalyzerWorkbench {
         let inspector = cx.new(|cx| MediaInspector::new(services.clone(), cx));
         let splits = layout.read(cx).bitstream.clone();
         let bitstream = cx.new(|cx| BitstreamView::new(services.clone(), splits, cx));
-        let status_bar = cx.new(|cx| StatusBar::new(services.clone(), cx));
+        let status_bar = cx.new(|cx| StatusBar::new(services.clone(), system, cx));
 
         let location = |store: &EngineStore| {
             let tab = store.active_tab();

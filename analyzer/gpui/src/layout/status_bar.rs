@@ -1,3 +1,4 @@
+use super::system::SystemStatus;
 use crate::{
     components::{action, icon_button, keycap, tool, workspace::status_strip},
     design::colors,
@@ -6,21 +7,28 @@ use crate::{
 use analyzer_app::{AppCommand, SessionState};
 use analyzer_core::EntityAnchor;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement,
-    Styled, Subscription, Window, assets::IconName, div, prelude::FluentBuilder, px,
+    Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, assets::IconName, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_kit::component::tooltip::Tooltip;
 
 pub struct StatusBar {
     services: AppServices,
+    system: Entity<SystemStatus>,
     _subscription: Subscription,
 }
 
 impl StatusBar {
-    pub fn new(services: AppServices, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        services: AppServices,
+        system: Entity<SystemStatus>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let subscription = cx.observe(&services.engine, |_, _, cx| cx.notify());
         Self {
             services,
+            system,
             _subscription: subscription,
         }
     }
@@ -83,7 +91,7 @@ impl Render for StatusBar {
         let hidden = tab
             .inspected_frame()
             .is_some_and(|frame| !tab.frame_visible(frame));
-        let width = window.viewport_size().width / crate::design::current().text_size.factor();
+        let width = SystemStatus::remaining_width(window);
         let hint = if !store.engine.live_bar_open && store.engine.live_start_pending() {
             "正在连接直播…"
         } else if store.engine.editing_input {
@@ -106,7 +114,13 @@ impl Render for StatusBar {
             ""
         };
 
-        status_strip()
+        let context = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .overflow_hidden()
+            .gap(px(6.))
             .when(
                 status.is_none() && hint.is_empty() && width >= px(560.),
                 |el| {
@@ -206,7 +220,15 @@ impl Render for StatusBar {
                         id.0
                     ))
                 }),
-                |el, text| el.child(div().flex_none().text_color(colors::accent()).child(text)),
+                |el, text| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors::accent())
+                            .child(text),
+                    )
+                },
             )
             .when(hidden, |el| {
                 el.child(
@@ -266,6 +288,7 @@ impl Render for StatusBar {
                         },
                     ),
                 )
-            })
+            });
+        status_strip().child(context).child(self.system.clone())
     }
 }

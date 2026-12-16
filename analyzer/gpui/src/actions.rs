@@ -19,6 +19,7 @@ gpui_kit::actions!(
         PrevRegion,
         ToggleSingleKeys,
         Preferences,
+        ShowSystemStatus,
         NextFrame,
         PrevFrame,
         NextKeyframe,
@@ -247,7 +248,7 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
             ],
         ),
         (
-            "布局与键盘",
+            "应用与偏好设置",
             vec![
                 item(
                     KeyboardHelp,
@@ -261,6 +262,22 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
                     IconName::Settings,
                     &[
                         "density", "layout", "accent", "theme", "contrast", "motion", "keyboard",
+                    ],
+                ),
+                item(
+                    ShowSystemStatus,
+                    "进程资源与软件更新…",
+                    IconName::Activity,
+                    &[
+                        "CPU",
+                        "GPU",
+                        "内存",
+                        "关于",
+                        "版本",
+                        "检查更新",
+                        "about",
+                        "update",
+                        "OTA",
                     ],
                 ),
                 item(

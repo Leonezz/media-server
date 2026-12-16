@@ -87,6 +87,8 @@ pub struct EngineStore {
     prediction_replay: Option<(DecodeKey, HybridVideoDecoder)>,
     caches: HashMap<SessionId, SessionCache>,
     live_handles: HashMap<SessionId, Arc<LiveCaptureHandle>>,
+    // Closing a tab invalidates callbacks but cannot cancel a disk write.
+    active_exports: usize,
     pub last_scroll: Option<ScrollRequest>,
 }
 
@@ -111,8 +113,17 @@ impl EngineStore {
             prediction_replay: None,
             caches: HashMap::new(),
             live_handles: HashMap::new(),
+            active_exports: 0,
             last_scroll: None,
         }
+    }
+
+    pub fn can_restart(&self) -> bool {
+        self.engine.tabs.is_empty()
+            && !self.engine.live_start_pending()
+            && self.files.is_empty()
+            && self.live_handles.is_empty()
+            && self.active_exports == 0
     }
 
     pub fn start_background_tasks(&mut self, cx: &mut Context<Self>) {

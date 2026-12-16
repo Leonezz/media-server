@@ -17,6 +17,7 @@ use gpui_kit::component::{
 
 use super::{
     live_bar::LiveBar,
+    system::SystemStatus,
     workbench::{AnalyzerWorkbench, LayoutPreferences},
 };
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
 
 pub struct AnalyzerWindow {
     services: AppServices,
+    system: Entity<SystemStatus>,
     live_bar: Entity<LiveBar>,
     focus: FocusHandle,
     layout: Entity<LayoutPreferences>,
@@ -84,6 +86,7 @@ impl AnalyzerWindow {
                     AnalyzerWorkbench::new(
                         this.services.clone(),
                         this.live_bar.clone(),
+                        this.system.clone(),
                         this.layout.clone(),
                         w,
                         cx,
@@ -104,6 +107,7 @@ impl AnalyzerWindow {
         });
         Self {
             services,
+            system: cx.new(|cx| SystemStatus::new(engine, cx)),
             live_bar,
             focus: cx.focus_handle(),
             layout: cx.new(LayoutPreferences::new),
@@ -368,10 +372,17 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
 
 impl Render for AnalyzerWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(workspace) = &self.workspace {
-            return workspace.clone().into_any_element();
-        }
-        self.start_page(cx)
+        let content = match &self.workspace {
+            Some(workspace) => workspace.clone().into_any_element(),
+            None => self.start_page(cx),
+        };
+        let system = self.system.clone();
+        div()
+            .size_full()
+            .on_action(move |_: &crate::actions::ShowSystemStatus, w, cx| {
+                system.update(cx, |status, cx| status.details(w, cx))
+            })
+            .child(content)
     }
 }
 
@@ -473,57 +484,70 @@ impl AnalyzerWindow {
             .bg(colors::deck())
             .text_color(colors::text_primary())
             .flex()
-            .items_center()
-            .justify_center()
-            .p_4()
+            .flex_col()
             .child(
                 div()
-                    .id("source-picker")
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .w_full()
-                    .max_w(px(if live { 780. } else { 588. }))
+                    .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .drag_over::<ExternalPaths>(|style, _, _, _| {
-                        style
-                            .border_color(colors::accent())
-                            .bg(colors::accent_dim())
-                    })
-                    .rounded(px(14.))
-                    .p_6()
-                    .shadow_sm()
-                    .border_1()
-                    .border_color(colors::border())
-                    .bg(colors::bg_panel())
-                    .child(crate::components::brand(true))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
                     .child(
-                        readout("source-heading", heading)
-                            .text_size(crate::design::metrics().title)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(heading),
-                    )
-                    .children(
-                        store
-                            .files
-                            .keys()
-                            .filter_map(|id| loading(&self.services.engine, *id, cx)),
-                    )
-                    .when_some(message, |el, (text, error)| {
-                        el.child(
-                            readout("source-message", text.clone())
-                                .text_sm()
-                                .text_color(if *error {
-                                    colors::danger()
-                                } else {
-                                    colors::text_secondary()
-                                })
-                                .child(text.clone()),
-                        )
-                    })
-                    .when(live, |el| el.child(self.live_bar.clone()))
-                    .when(!opening, |el| el.child(self.source_actions(live, cx))),
+                        div()
+                            .id("source-picker")
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .w_full()
+                            .max_w(px(if live { 780. } else { 588. }))
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                                style
+                                    .border_color(colors::accent())
+                                    .bg(colors::accent_dim())
+                            })
+                            .rounded(px(14.))
+                            .p_6()
+                            .shadow_sm()
+                            .border_1()
+                            .border_color(colors::border())
+                            .bg(colors::bg_panel())
+                            .child(crate::components::brand(true))
+                            .child(
+                                readout("source-heading", heading)
+                                    .text_size(crate::design::metrics().title)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(heading),
+                            )
+                            .children(
+                                store
+                                    .files
+                                    .keys()
+                                    .filter_map(|id| loading(&self.services.engine, *id, cx)),
+                            )
+                            .when_some(message, |el, (text, error)| {
+                                el.child(
+                                    readout("source-message", text.clone())
+                                        .text_sm()
+                                        .text_color(if *error {
+                                            colors::danger()
+                                        } else {
+                                            colors::text_secondary()
+                                        })
+                                        .child(text.clone()),
+                                )
+                            })
+                            .when(live, |el| el.child(self.live_bar.clone()))
+                            .when(!opening, |el| el.child(self.source_actions(live, cx))),
+                    ),
+            )
+            .child(
+                crate::components::workspace::status_strip()
+                    .justify_end()
+                    .child(self.system.clone()),
             )
             .into_any_element()
     }

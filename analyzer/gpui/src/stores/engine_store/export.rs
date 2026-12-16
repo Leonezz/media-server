@@ -133,6 +133,7 @@ impl EngineStore {
             let path = rx.await;
             let Ok(Some(open_recordings)) = this.update(cx, |store, _| {
                 store.engine.pending_export_session(task_id)?;
+                store.active_exports += 1;
                 Some(store.engine.protected_recordings())
             }) else {
                 return;
@@ -155,6 +156,7 @@ impl EngineStore {
                 Ok(Err(err)) => (format!("无法打开保存对话框 · {err}"), Some(request)),
             };
             let _ = this.update(cx, |store, cx| {
+                store.active_exports -= 1;
                 store.finish_export(task_id, message, retry.is_some(), retry, cx)
             });
         })
@@ -218,6 +220,21 @@ mod tests {
     use super::*;
     use analyzer_app::PreparedSession;
     use analyzer_core::{ExportRange, demo};
+
+    #[test]
+    fn update_restart_waits_for_writes_even_after_the_originating_tab_closes() {
+        let mut store = EngineStore::new(analyzer_runtime::open_example().sessions);
+        assert!(!store.can_restart());
+        let task = store.engine.begin_export();
+        store.active_exports += 1;
+        store
+            .engine
+            .reduce(AppCommand::CloseTab(store.engine.active_tab));
+        assert!(store.engine.pending_export_session(task).is_none());
+        assert!(!store.can_restart());
+        store.active_exports -= 1;
+        assert!(store.can_restart());
+    }
 
     #[test]
     fn retry_keeps_the_confirmed_snapshot_per_tab_and_ignores_stale_results() {

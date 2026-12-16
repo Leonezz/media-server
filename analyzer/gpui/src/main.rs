@@ -3,6 +3,7 @@ extern crate gpui_kit as gpui;
 mod actions;
 use analyzer_gpui::{components, design, interaction};
 mod layout;
+mod platform;
 mod presenters;
 mod stores;
 mod views;
@@ -15,6 +16,13 @@ use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, 
 use crate::{layout::AnalyzerWindow, presenters::PresenterRegistry};
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("YAMS Analyzer {}", platform::update::VERSION);
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -33,6 +41,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
+                    app_id: Some("cc.zhuwenq.yams-analyzer".into()),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },

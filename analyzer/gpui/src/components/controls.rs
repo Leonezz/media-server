@@ -1,10 +1,12 @@
+use std::sync::{Arc, LazyLock};
+
 use crate::design::{self, Accent, Density, TextSize, colors, metrics};
 use gpui::{
     App, Div, ElementId, FontWeight, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
     Window, assets::IconName, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
-    Icon, Selectable as _, Sizable as _,
+    Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 
@@ -116,6 +118,13 @@ pub fn divider() -> Div {
 }
 
 pub fn brand(show_name: bool) -> Div {
+    // The desktop packages and the in-app mark share one vector source.
+    static ICON: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            include_bytes!("../../assets/analyzer.svg").to_vec(),
+        ))
+    });
     div()
         .flex_none()
         .flex()
@@ -124,20 +133,7 @@ pub fn brand(show_name: bool) -> Div {
         .text_size(metrics().font + px(1.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors::text_primary())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(metrics().icon + px(8.))
-                .bg(colors::accent())
-                .rounded(px(7.))
-                .child(
-                    Icon::new(IconName::Aperture)
-                        .with_size(metrics().icon + px(1.))
-                        .text_color(colors::on_accent()),
-                ),
-        )
+        .child(gpui::img(ICON.clone()).size(metrics().icon + px(13.)))
         .when(show_name, |el| el.child("Analyzer"))
 }
 

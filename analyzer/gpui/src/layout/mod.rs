@@ -4,6 +4,7 @@ mod live_bar;
 mod locate;
 mod opening;
 mod status_bar;
+mod system;
 mod top_bar;
 mod workbench;
 

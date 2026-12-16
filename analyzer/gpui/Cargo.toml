@@ -28,3 +28,22 @@ analyzer-decode.workspace = true
 analyzer-live.workspace = true
 analyzer-runtime.workspace = true
 wire-codec.workspace = true
+observability = { workspace = true, features = ["cpu-stats"] }
+base64.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+semver.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal.workspace = true
+core-foundation.workspace = true
+io-kit-sys.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix.workspace = true
+zip.workspace = true

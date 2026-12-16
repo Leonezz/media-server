@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1=".12" y1="0" x2=".88" y2="1">
+      <stop stop-color="#167d82"/>
+      <stop offset=".5" stop-color="#083e50"/>
+      <stop offset="1" stop-color="#092137"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".25" y1="0" x2=".75" y2="1">
+      <stop stop-color="#a1fff5" stop-opacity=".52"/>
+      <stop offset=".6" stop-color="#67eddf" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#59b0de" stop-opacity=".42"/>
+    </linearGradient>
+    <linearGradient id="signal" x1="0" y1="0" x2=".95" y2=".5">
+      <stop stop-color="#f3fffd"/>
+      <stop offset=".55" stop-color="#94ffea"/>
+      <stop offset="1" stop-color="#23e5c3"/>
+    </linearGradient>
+    <path id="shape" d="M512 98 C713 98 791 98 858 166 S926 311 926 512 926 791 858 858 713 926 512 926 233 926 166 858 98 713 98 512 98 233 166 166 311 98 512 98Z"/>
+    <path id="bars" d="M227 482v60 M338 381v262 M449 288v448 M560 351v322 M671 414v196 M782 478v68"/>
+  </defs>
+  <use href="#shape" transform="translate(0 16)" fill="#061e32" opacity=".18"/>
+  <use href="#shape" fill="url(#tile)" stroke="url(#rim)" stroke-width="8"/>
+  <g fill="none" stroke-linecap="round" stroke-width="74">
+    <use href="#bars" transform="translate(0 13)" stroke="#031729" opacity=".35"/>
+    <use href="#bars" stroke="url(#signal)"/>
+  </g>
+</svg>
