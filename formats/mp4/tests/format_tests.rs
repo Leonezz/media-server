@@ -1688,6 +1688,41 @@ fn streaming_media_ext_cenc_and_mp4_box_ast_roundtrip() {
 }
 
 #[test]
+fn top_level_box_paths_and_payload_decoders_agree() {
+    let cases = [
+        (FourCC::FTYP, &b"iso6\0\0\0\0"[..], "ftyp"),
+        (FourCC::FREE, &b"free"[..], "free"),
+        (FourCC::SKIP, &b"skip"[..], "skip"),
+        (FourCC::new(*b"xtra"), &b"raw"[..], "unknown_payload"),
+    ];
+    for (kind, payload, path) in cases {
+        let bytes = encode_raw_box(kind, payload).unwrap();
+        let raw = parse_child_boxes(bytes.clone()).unwrap().pop().unwrap();
+        let plain = Mp4Box::decode_exact(bytes.clone()).unwrap();
+        let report = Mp4Box::inspect_bytes(bytes.clone());
+        assert_eq!(plain, report.parsed.unwrap());
+        assert_eq!(plain, Mp4Box::decode_from_raw(&raw).unwrap());
+        assert_eq!(plain.encode_to_box_bytes().unwrap(), bytes);
+        let node = report
+            .tree
+            .find_by_path(&format!("box_payload.{path}"))
+            .unwrap();
+        assert_eq!(node.span.byte_range(), 8..bytes.len());
+    }
+    let bytes = encode_raw_box(FourCC::FTYP, b"iso6\0\0\0\0x").unwrap();
+    let raw = parse_child_boxes(bytes.clone()).unwrap().pop().unwrap();
+    let reason = Mp4Box::decode_exact(bytes.clone()).unwrap_err().to_string();
+    assert_eq!(
+        Mp4Box::decode_from_raw(&raw).unwrap_err().to_string(),
+        reason
+    );
+    assert_eq!(
+        Mp4Box::inspect_bytes(bytes).parsed.unwrap_err().to_string(),
+        reason
+    );
+}
+
+#[test]
 fn bitfield_boxes_and_urn_emit_distinct_wire_inspect_nodes() {
     let sidx = SegmentIndexBox {
         full_header: FullBoxHeader::new(0, 0),

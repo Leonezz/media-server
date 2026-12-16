@@ -620,6 +620,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn variant_scopes_follow_the_enum_and_allow_wire_names_and_fallbacks() {
+        #[allow(dead_code)]
+        #[derive(WireSchema)]
+        #[wire(name = "record", variant_scopes)]
+        #[wire_transient(unknown_bytes)]
+        enum Record {
+            /// Segment data.
+            MediaData(u64),
+            #[wire(rename = "sync")]
+            SyncPoint {
+                offset: u32,
+            },
+            End,
+            #[wire(skip)]
+            Unknown,
+        }
+
+        let f = Record::F;
+        let scope: ScopeSpec = f.media_data;
+        assert_eq!(scope.descriptor().doc, Some("Segment data."));
+        assert_eq!(scope.descriptor().role, FieldRole::Scope);
+        assert_eq!(f.sync_point.descriptor().name, "sync");
+        assert_eq!(f.end.descriptor().name, "end");
+        assert_eq!(f.unknown_bytes.descriptor().role, FieldRole::Transient);
+        assert_eq!(Record::SCHEMA.items.len(), 4);
+    }
+
     #[derive(crate::WireSchema)]
     #[wire_transient(field)]
     #[wire_scope(outer)]

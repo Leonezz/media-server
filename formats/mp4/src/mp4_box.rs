@@ -19,25 +19,9 @@ use crate::{
 
 /// Top-level ISO BMFF / MP4 box AST enumerating all supported standard boxes plus [`RawBox`] fallback.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "mp4_box")]
+#[wire(name = "mp4_box", variant_scopes)]
 #[wire_scope(box_header)]
 #[wire_scope(box_payload)]
-#[wire_scope(ftyp)]
-#[wire_scope(styp)]
-#[wire_scope(pdin)]
-#[wire_scope(moov)]
-#[wire_scope(moof)]
-#[wire_scope(mdat)]
-#[wire_scope(free)]
-#[wire_scope(skip)]
-#[wire_scope(sidx)]
-#[wire_scope(ssix)]
-#[wire_scope(prft)]
-#[wire_scope(emsg)]
-#[wire_scope(mfra)]
-#[wire_scope(pssh)]
-#[wire_scope(meta)]
-#[wire_scope(udta)]
 #[wire_transient(unknown_payload)]
 pub enum Mp4Box {
     Ftyp(FileTypeBox),
@@ -56,6 +40,7 @@ pub enum Mp4Box {
     Pssh(ProtectionSystemSpecificHeaderBox),
     Meta(MetaBox),
     Udta(UserDataBox),
+    #[wire(skip)]
     Unknown(RawBox),
 }
 
@@ -85,43 +70,41 @@ impl Mp4Box {
 
     /// Parse a top-level [`Mp4Box`] from an already framed [`RawBox`].
     pub fn decode_from_raw(raw: &RawBox) -> Mp4FormatResult<Self> {
-        let t = raw.header.box_type;
-        let payload = raw.payload.clone();
-        Ok(if t == FourCC::FTYP {
-            Self::Ftyp(FileTypeBox::decode_exact(payload)?)
-        } else if t == FourCC::STYP {
-            Self::Styp(SegmentTypeBox::decode_exact(payload)?)
-        } else if t == FourCC::PDIN {
-            Self::Pdin(ProgressiveDownloadInfoBox::decode_exact(payload)?)
-        } else if t == FourCC::MOOV {
-            Self::Moov(Box::new(MovieBox::decode_exact(payload)?))
-        } else if t == FourCC::MOOF {
-            Self::Moof(MovieFragmentBox::decode_exact(payload)?)
-        } else if t == FourCC::MDAT {
-            Self::Mdat(MediaDataBox::decode_exact(payload)?)
-        } else if t == FourCC::FREE {
-            Self::Free(FreeSpaceBox::free(payload))
-        } else if t == FourCC::SKIP {
-            Self::Skip(FreeSpaceBox::skip(payload))
-        } else if t == FourCC::SIDX {
-            Self::Sidx(SegmentIndexBox::decode_exact(payload)?)
-        } else if t == FourCC::SSIX {
-            Self::Ssix(SubsegmentIndexBox::decode_exact(payload)?)
-        } else if t == FourCC::PRFT {
-            Self::Prft(ProducerReferenceTimeBox::decode_exact(payload)?)
-        } else if t == FourCC::EMSG {
-            Self::Emsg(EventMessageBox::decode_exact(payload)?)
-        } else if t == FourCC::MFRA {
-            Self::Mfra(MovieFragmentRandomAccessBox::decode_exact(payload)?)
-        } else if t == FourCC::PSSH {
-            Self::Pssh(ProtectionSystemSpecificHeaderBox::decode_exact(payload)?)
-        } else if t == FourCC::META {
-            Self::Meta(MetaBox::decode_exact(payload)?)
-        } else if t == FourCC::UDTA {
-            Self::Udta(UserDataBox::decode_exact(payload)?)
-        } else {
-            Self::Unknown(raw.clone())
-        })
+        Self::decode_payload(raw.header, &mut ByteReader::from_bytes(raw.payload.clone()))
+    }
+
+    fn decode_payload<C: ByteCursor>(header: BoxHeader, c: &mut C) -> Mp4FormatResult<Self> {
+        let f = &Self::F;
+        let parsed = match header.box_type {
+            FourCC::FTYP => Self::Ftyp(c.scope(f.ftyp, FileTypeBox::decode_wire)?),
+            FourCC::STYP => Self::Styp(c.scope(f.styp, SegmentTypeBox::decode_wire)?),
+            FourCC::PDIN => Self::Pdin(c.scope(f.pdin, ProgressiveDownloadInfoBox::decode_wire)?),
+            FourCC::MOOV => Self::Moov(Box::new(c.scope(f.moov, MovieBox::decode_wire)?)),
+            FourCC::MOOF => Self::Moof(c.scope(f.moof, MovieFragmentBox::decode_wire)?),
+            FourCC::MDAT => Self::Mdat(c.scope(f.mdat, MediaDataBox::decode_wire)?),
+            FourCC::FREE => Self::Free(c.scope(f.free, FreeSpaceBox::decode_wire)?),
+            FourCC::SKIP => {
+                let mut space = c.scope(f.skip, FreeSpaceBox::decode_wire)?;
+                space.box_type = FourCC::SKIP;
+                Self::Skip(space)
+            }
+            FourCC::SIDX => Self::Sidx(c.scope(f.sidx, SegmentIndexBox::decode_wire)?),
+            FourCC::SSIX => Self::Ssix(c.scope(f.ssix, SubsegmentIndexBox::decode_wire)?),
+            FourCC::PRFT => Self::Prft(c.scope(f.prft, ProducerReferenceTimeBox::decode_wire)?),
+            FourCC::EMSG => Self::Emsg(c.scope(f.emsg, EventMessageBox::decode_wire)?),
+            FourCC::MFRA => Self::Mfra(c.scope(f.mfra, MovieFragmentRandomAccessBox::decode_wire)?),
+            FourCC::PSSH => {
+                Self::Pssh(c.scope(f.pssh, ProtectionSystemSpecificHeaderBox::decode_wire)?)
+            }
+            FourCC::META => Self::Meta(c.scope(f.meta, MetaBox::decode_wire)?),
+            FourCC::UDTA => Self::Udta(c.scope(f.udta, UserDataBox::decode_wire)?),
+            _ => Self::Unknown(RawBox {
+                header,
+                payload: c.remaining_bytes(f.unknown_payload),
+            }),
+        };
+        finish_exact_sub(c)?;
+        Ok(parsed)
     }
 
     /// Serialize this box including its complete outer ISO BMFF box header.
@@ -168,77 +151,7 @@ impl WireInspect for Mp4Box {
             });
         }
         c.sub_bytes(f.box_payload, payload_len, |sub| {
-            let t = header.box_type;
-            let parsed = if t == FourCC::FTYP {
-                let b = sub.scope(f.ftyp, FileTypeBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Ftyp(b)
-            } else if t == FourCC::STYP {
-                let b = sub.scope(f.styp, SegmentTypeBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Styp(b)
-            } else if t == FourCC::PDIN {
-                let b = sub.scope(f.pdin, ProgressiveDownloadInfoBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Pdin(b)
-            } else if t == FourCC::MOOV {
-                let b = sub.scope(f.moov, MovieBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Moov(Box::new(b))
-            } else if t == FourCC::MOOF {
-                let b = sub.scope(f.moof, MovieFragmentBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Moof(b)
-            } else if t == FourCC::MDAT {
-                let b = sub.scope(f.mdat, MediaDataBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Mdat(b)
-            } else if t == FourCC::FREE {
-                let b = sub.scope(f.free, FreeSpaceBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Free(b)
-            } else if t == FourCC::SKIP {
-                let mut b = sub.scope(f.skip, FreeSpaceBox::decode_wire)?;
-                b.box_type = FourCC::SKIP;
-                finish_exact_sub(sub)?;
-                Self::Skip(b)
-            } else if t == FourCC::SIDX {
-                let b = sub.scope(f.sidx, SegmentIndexBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Sidx(b)
-            } else if t == FourCC::SSIX {
-                let b = sub.scope(f.ssix, SubsegmentIndexBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Ssix(b)
-            } else if t == FourCC::PRFT {
-                let b = sub.scope(f.prft, ProducerReferenceTimeBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Prft(b)
-            } else if t == FourCC::EMSG {
-                let b = sub.scope(f.emsg, EventMessageBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Emsg(b)
-            } else if t == FourCC::MFRA {
-                let b = sub.scope(f.mfra, MovieFragmentRandomAccessBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Mfra(b)
-            } else if t == FourCC::PSSH {
-                let b = sub.scope(f.pssh, ProtectionSystemSpecificHeaderBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Pssh(b)
-            } else if t == FourCC::META {
-                let b = sub.scope(f.meta, MetaBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Meta(b)
-            } else if t == FourCC::UDTA {
-                let b = sub.scope(f.udta, UserDataBox::decode_wire)?;
-                finish_exact_sub(sub)?;
-                Self::Udta(b)
-            } else {
-                let payload = sub.remaining_bytes(f.unknown_payload);
-                Self::Unknown(RawBox { header, payload })
-            };
-            Ok(parsed)
+            Self::decode_payload(header, sub)
         })
     }
 }
