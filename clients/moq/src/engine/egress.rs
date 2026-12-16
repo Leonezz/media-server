@@ -25,7 +25,7 @@ use smallvec::smallvec;
 use super::{
     MoqClientEngine, MoqClientEngineEvent, MoqPublishMode, MoqSessionMode, encode_loc_header_bytes,
 };
-use crate::errors::{MoqClientError, MoqClientResult};
+use crate::errors::{MoqClientResult, PublishFailure};
 
 const PENDING_ACCEPT_SOFT_EVENTS: usize = 256;
 const PENDING_ACCEPT_SOFT_BYTES: usize = 4 * 1024 * 1024;
@@ -62,26 +62,27 @@ struct PeerTrackSubscription {
     group_order: GroupOrder,
 }
 
-struct PublishDrain {
+pub(crate) struct PublishDrain {
     last_change: Instant,
     progress: StreamProgress,
 }
 
 impl PublishDrain {
-    fn deadline(
+    pub(crate) fn new(now: Instant, progress: StreamProgress) -> Self {
+        Self {
+            last_change: now,
+            progress,
+        }
+    }
+
+    pub(crate) fn deadline(
         &mut self,
         now: Instant,
         progress: StreamProgress,
         idle: Duration,
     ) -> MoqClientResult<Instant> {
-        // Renew only on genuine QUIC stream write progress, confirmed stream-carrying
-        // packet ACKs, or stream FIN acknowledgement. Keep-alive PING ACKs, duplicate ACKs,
-        // and unacknowledged STREAM PTO retransmissions cannot renew the drain budget.
-        if progress.stream_bytes_written > self.progress.stream_bytes_written
-            || progress.acked_stream_packets > self.progress.acked_stream_packets
-            || progress.finished_streams > self.progress.finished_streams
-            || progress.pending_fins < self.progress.pending_fins
-        {
+        // All three counters belong exclusively to this client's subgroup streams.
+        if progress != self.progress {
             self.progress = progress;
             self.last_change = now;
         }
@@ -103,6 +104,7 @@ pub(super) struct Publisher {
     subscribers: Vec<PeerTrackSubscription>,
     drain: Option<PublishDrain>,
     subgroups_finished: bool,
+    failure: Option<PublishFailure>,
 }
 
 impl Publisher {
@@ -119,6 +121,7 @@ impl Publisher {
             subscribers: Vec::new(),
             drain: None,
             subgroups_finished: false,
+            failure: None,
         }
     }
 
@@ -131,7 +134,7 @@ impl Publisher {
         self.subscribers.retain(|sub| sub.request_id != id);
     }
 
-    fn pending_unaccepted_counts(&self) -> (usize, usize) {
+    fn queued_counts(&self) -> (usize, usize) {
         let mut events = self.queued.len();
         let mut bytes = self.queued_bytes;
         for state in self.tracks.values() {
@@ -163,7 +166,11 @@ impl Publisher {
     }
 
     fn ready_to_finish(&self, publish_mode: MoqPublishMode) -> bool {
-        if self.drain.is_none() || self.subgroups_finished || !self.queued.is_empty() {
+        if self.failure.is_some()
+            || self.drain.is_none()
+            || self.subgroups_finished
+            || !self.queued.is_empty()
+        {
             return false;
         }
         match publish_mode {
@@ -179,58 +186,100 @@ impl Publisher {
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn start_push(&mut self, now: Instant, publish_mode: MoqPublishMode) {
-        let auth_params = self.auth_params();
+    pub(super) fn fail_publish(&mut self, error: PublishFailure) {
+        if self.publisher.failure.is_none() {
+            self.publisher.failure = Some(error);
+            self.pending_events
+                .push(MoqClientEngineEvent::PublishFailed(error));
+        }
+    }
+
+    pub(super) fn start_push(
+        &mut self,
+        now: Instant,
+        publish_mode: MoqPublishMode,
+    ) -> Result<(), PublishFailure> {
         if publish_mode == MoqPublishMode::PublishNamespace {
+            let auth = self.auth_params();
             let ns = self.namespace.clone();
-            if let Some(moqt) = self.driver.moqt_mut()
-                && moqt.send_publish_namespace(ns, auth_params).is_some()
-            {
-                self.publisher.namespace_requested_at = Some(now);
-            }
-        } else {
-            self.pending_events.push(MoqClientEngineEvent::PublishReady);
+            self.driver
+                .moqt_mut()
+                .and_then(|moqt| moqt.send_publish_namespace(ns, auth))
+                .ok_or(PublishFailure::RequestUnavailable)?;
+            self.publisher.namespace_requested_at = Some(now);
         }
         self.publisher.queued_bytes = 0;
-        while let Some(ev) = self.publisher.queued.pop_front() {
-            let _ = self.dispatch_egress_event(now, ev);
+        for ev in std::mem::take(&mut self.publisher.queued) {
+            self.dispatch_egress_event(now, ev)?;
         }
+        if publish_mode == MoqPublishMode::PublishTracks {
+            self.pending_events.push(MoqClientEngineEvent::PublishReady);
+        }
+        Ok(())
     }
 
     pub(super) fn accept_publish_track(
         &mut self,
-        now: Instant,
         track: FullTrackName,
         track_alias: TrackAlias,
         forward: bool,
         group_order: GroupOrder,
     ) {
         if let Some(kind) = MoqStandardTrackKind::from_track_name(&track.name) {
-            let queued = match self.publisher.tracks.remove(&kind) {
-                Some(PublishTrackState::PendingAccept { queue, .. }) => queue,
-                _ => VecDeque::new(),
+            let accepted = PublishTrackState::Accepted {
+                alias: track_alias,
+                forward,
+                group_order,
             };
-            self.publisher.tracks.insert(
-                kind,
-                PublishTrackState::Accepted {
-                    alias: track_alias,
-                    forward,
-                    group_order,
-                },
-            );
-            if forward {
-                for item in queued {
-                    self.transmit_egress_event_to_alias(now, track_alias, group_order, &item);
-                }
+            if let Some(PublishTrackState::PendingAccept {
+                queue,
+                queued_bytes,
+                ..
+            }) = self.publisher.tracks.insert(kind, accepted)
+                && forward
+            {
+                self.publisher.queued_bytes += queued_bytes;
+                self.publisher.queued.extend(queue);
             }
         }
+    }
+
+    /// Give the transport a turn to open and FIN each queued GOP before
+    /// starting the next. Otherwise a delayed PUBLISH_OK can evict complete
+    /// groups even when QUIC has room for all of them.
+    pub(super) fn replay_accepted(&mut self, now: Instant) -> bool {
+        if !self.setup_completed
+            || self.publisher.queued.is_empty()
+            || self.publisher.failure.is_some()
+            || !self.driver.can_accept_application_send()
+        {
+            return false;
+        }
+        for _ in 0..32 {
+            let Some(event) = self.publisher.queued.pop_front() else {
+                break;
+            };
+            self.publisher.queued_bytes -= egress_event_bytes(&event);
+            let ended = matches!(event, MoqEgressEvent::GroupEnded { .. });
+            if let Err(error) = self.dispatch_egress_event(now, event) {
+                self.fail_publish(error);
+                break;
+            }
+            if ended {
+                break;
+            }
+        }
+        true
     }
 
     /// Returns `true` when both the unaccepted track queue and the QUIC outbound queue
     /// are below their soft backpressure watermarks.
     pub fn can_accept_push_frame(&self) -> bool {
-        let (events, bytes) = self.publisher.pending_unaccepted_counts();
-        events < PENDING_ACCEPT_SOFT_EVENTS
+        let (events, bytes) = self.publisher.queued_counts();
+        self.publisher.failure.is_none()
+            && self.publisher.drain.is_none()
+            && events < PENDING_ACCEPT_SOFT_EVENTS
+            && (!self.setup_completed || self.publisher.queued.is_empty())
             && bytes < PENDING_ACCEPT_SOFT_BYTES
             && self.driver.can_accept_application_send()
     }
@@ -255,14 +304,20 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Push a [`MediaFrame`] for outbound packaging and transmission (in `MoqSessionMode::Push`).
     pub fn push_frame(&mut self, now: Instant, frame: &MediaFrame) -> MoqClientResult<()> {
+        if let Some(error) = self.publisher.failure {
+            return Err(error.into());
+        }
+        if self.publisher.drain.is_some() {
+            return Err(PublishFailure::InputClosed.into());
+        }
         let events = self.publisher.packager.push_frame(frame)?;
-        if !self.setup_completed {
+        if !self.setup_completed || !self.publisher.queued.is_empty() {
             let add_bytes: usize = events.iter().map(egress_event_bytes).sum();
-            let (cur_events, cur_bytes) = self.publisher.pending_unaccepted_counts();
+            let (cur_events, cur_bytes) = self.publisher.queued_counts();
             if cur_events.saturating_add(events.len()) > MAX_PENDING_ACCEPT_EVENTS
                 || cur_bytes.saturating_add(add_bytes) > MAX_PENDING_ACCEPT_BYTES
             {
-                return Err(MoqClientError::PublishQueueFull);
+                return Err(PublishFailure::QueueFull.into());
             }
             for ev in &events {
                 if let MoqEgressEvent::Object(obj) = ev {
@@ -279,7 +334,10 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
         }
         for ev in events {
-            self.dispatch_egress_event(now, ev)?;
+            if let Err(error) = self.dispatch_egress_event(now, ev) {
+                self.publisher.failure = Some(error);
+                return Err(error.into());
+            }
         }
         self.drive(now);
         Ok(())
@@ -287,10 +345,9 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Request graceful push drain after the caller finishes feeding all [`MediaFrame`]s.
     pub fn begin_graceful_push_drain(&mut self, now: Instant) {
-        self.publisher.drain.get_or_insert_with(|| PublishDrain {
-            last_change: now,
-            progress: self.driver.stream_progress(),
-        });
+        self.publisher
+            .drain
+            .get_or_insert_with(|| PublishDrain::new(now, self.driver.stream_progress()));
         self.drive(now);
     }
 
@@ -308,27 +365,17 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Returns `true` once all pushed media tracks have been bound, closed with `FIN`, and ACKed by the server.
     pub fn is_push_drain_complete(&self) -> bool {
-        if self.publisher.drain.is_none() {
-            return false;
-        }
-        let announce_ready = match self.mode {
-            MoqSessionMode::Push {
-                publish_mode: MoqPublishMode::PublishNamespace,
-                ..
-            } => self.publisher.namespace_accepted,
-            _ => true,
-        };
-        if self.publisher.produced.is_empty() {
-            return self.setup_completed
-                && announce_ready
-                && !self.driver.has_pending_outbound_data();
-        }
-        announce_ready
+        !self.closed_event_emitted
+            && self.publisher.failure.is_none()
             && self.publisher.subgroups_finished
-            && !self.driver.has_pending_outbound_data()
+            && !self.driver.has_pending_subgroups()
     }
 
-    fn dispatch_egress_event(&mut self, now: Instant, ev: MoqEgressEvent) -> MoqClientResult<()> {
+    fn dispatch_egress_event(
+        &mut self,
+        now: Instant,
+        ev: MoqEgressEvent,
+    ) -> Result<(), PublishFailure> {
         let MoqSessionMode::Push { publish_mode, .. } = self.mode else {
             return Ok(());
         };
@@ -340,7 +387,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                     MoqEgressEvent::Object(obj) => obj.track,
                 };
                 let ev_bytes = egress_event_bytes(&ev);
-                let (cur_events, cur_bytes) = self.publisher.pending_unaccepted_counts();
+                let (cur_events, cur_bytes) = self.publisher.queued_counts();
 
                 if let Some(state) = self.publisher.tracks.get_mut(&track_kind) {
                     match state {
@@ -352,7 +399,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                             if cur_events.saturating_add(1) > MAX_PENDING_ACCEPT_EVENTS
                                 || cur_bytes.saturating_add(ev_bytes) > MAX_PENDING_ACCEPT_BYTES
                             {
-                                return Err(MoqClientError::PublishQueueFull);
+                                return Err(PublishFailure::QueueFull);
                             }
                             *queued_bytes = queued_bytes.saturating_add(ev_bytes);
                             queue.push_back(ev);
@@ -375,7 +422,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 if cur_events.saturating_add(1) > MAX_PENDING_ACCEPT_EVENTS
                     || cur_bytes.saturating_add(ev_bytes) > MAX_PENDING_ACCEPT_BYTES
                 {
-                    return Err(MoqClientError::PublishQueueFull);
+                    return Err(PublishFailure::QueueFull);
                 }
 
                 let alias = TrackAlias(self.publisher.next_alias);
@@ -385,16 +432,19 @@ impl<T: WireTap> MoqClientEngine<T> {
                 let largest = self.publisher.packager.largest_location(track_kind);
                 let auth_params = self.auth_params();
 
-                if let Some(moqt) = self.driver.moqt_mut() {
-                    let _ = moqt.send_publish(
-                        full_track,
-                        alias,
-                        GroupOrder::Ascending,
-                        largest,
-                        true,
-                        auth_params,
-                    );
-                }
+                self.driver
+                    .moqt_mut()
+                    .and_then(|moqt| {
+                        moqt.send_publish(
+                            full_track,
+                            alias,
+                            GroupOrder::Ascending,
+                            largest,
+                            true,
+                            auth_params,
+                        )
+                    })
+                    .ok_or(PublishFailure::RequestUnavailable)?;
 
                 let mut queue = VecDeque::with_capacity(8);
                 queue.push_back(ev);
@@ -433,6 +483,16 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     pub(super) fn on_peer_subscribe_requested(&mut self, now: Instant, req: SubscribeRequest) {
+        if self.publisher.subgroups_finished {
+            if let Some(moqt) = self.driver.moqt_mut() {
+                moqt.reject_request(
+                    req.request_id,
+                    RequestErrorCode::GoingAway,
+                    "publication ended",
+                );
+            }
+            return;
+        }
         let MoqSessionMode::Push {
             publish_mode: MoqPublishMode::PublishNamespace,
             ..
@@ -641,8 +701,6 @@ impl<T: WireTap> MoqClientEngine<T> {
                 moqt.send_subgroup_object(alias, obj, group_order);
             }
         }
-        // Reset finished flag if a new object opened a subgroup after drain started
-        self.publisher.subgroups_finished = false;
     }
 
     pub(super) fn check_and_advance_push_drain(&mut self) -> bool {
@@ -674,31 +732,27 @@ mod tests {
     fn drain_needs_confirmed_progress_not_retransmissions_or_control_acknowledgements() {
         let start = Instant::now();
         let idle = Duration::from_secs(2);
-        let sample =
-            |stream_bytes_written, acked_stream_packets, finished_streams, pending_fins| {
-                StreamProgress {
-                    stream_bytes_written,
-                    acked_stream_packets,
-                    finished_streams,
-                    pending_fins,
-                }
-            };
+        let sample = |stream_bytes_written, released_bytes, finished_streams| StreamProgress {
+            stream_bytes_written,
+            released_bytes,
+            finished_streams,
+        };
         let mut drain = PublishDrain {
             last_change: start,
-            progress: sample(1024, 1, 0, 2),
+            progress: sample(1024, 1, 0),
         };
         for (t, progress, deadline) in [
             // No stream progress (e.g. only keep-alive PINGs ACKed & STREAM PTOs dropped)
-            (1, sample(1024, 1, 0, 2), 2),
+            (1, sample(1024, 1, 0), 2),
             // Steady ACK of already-transmitted stream packet over slow link (even with 0 new writes)
-            (1, sample(1024, 2, 0, 2), 3),
+            (1, sample(1024, 2, 0), 3),
             // Flow-control window opened and accepted more queued bytes into QUIC SendStream
-            (2, sample(2048, 2, 0, 2), 4),
+            (2, sample(2048, 2, 0), 4),
             // One stream's FIN confirmed by peer
-            (3, sample(2048, 2, 1, 1), 5),
+            (3, sample(2048, 2, 1), 5),
             // Further PINGs / retransmissions without stream ACKs do not extend deadline
-            (4, sample(2048, 2, 1, 1), 5),
-            (5, sample(2048, 2, 1, 1), 5),
+            (4, sample(2048, 2, 1), 5),
+            (5, sample(2048, 2, 1), 5),
         ] {
             assert_eq!(
                 drain
@@ -709,7 +763,7 @@ mod tests {
         }
         assert!(
             drain
-                .deadline(start, sample(2048, 2, 1, 1), Duration::MAX)
+                .deadline(start, sample(2048, 2, 1), Duration::MAX)
                 .is_err()
         );
     }

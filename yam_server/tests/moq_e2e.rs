@@ -21,10 +21,7 @@ use http_server::{
     config::{MoqEndpointInfo, ProtocolEndpointInfo, ServerProtocolsInfo},
     server::HttpServer,
 };
-use moq_client::{
-    client::{MoqClient, MoqClientConfig},
-    errors::MoqClientError,
-};
+use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_formats::{
     msf::MsfCatalogDocument,
     primitives::{GroupId, Location, ObjectId},
@@ -455,7 +452,7 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
 }
 
 #[tokio::test]
-async fn moq_subscriber_reports_upstream_close_without_a_local_stop() {
+async fn moq_subscriber_drains_clean_upstream_eof_without_a_local_stop() {
     run_rtmp_to_moq_bridge(BridgeExit::UpstreamClose).await;
 }
 
@@ -634,11 +631,39 @@ async fn run_rtmp_to_moq_bridge(exit: BridgeExit) {
             pub_resp.close().await.unwrap();
         }
         BridgeExit::UpstreamClose => {
+            // Leave more than one congestion window outstanding at EOF. A
+            // CONNECTION_CLOSE must not overtake the final media objects.
+            for index in 0..24 {
+                let mut packet = vec![0xf8; 960];
+                packet[1] = index;
+                pub_resp
+                    .send(MediaFrame::Audio {
+                        frame_info: AudioFrameInfo::new(
+                            AudioCodecCommon::OPUS,
+                            FrameType::CodedFrames,
+                            SampleRate::Hz48000,
+                            SampleFormat::S16,
+                            ChannelLayout::Stereo,
+                            (ts_ms + u64::from(index) * 20) * 1_000_000,
+                        ),
+                        payload: packet.into(),
+                    })
+                    .await
+                    .unwrap();
+            }
             pub_resp.close().await.unwrap();
-            assert!(matches!(
-                pull_result.await,
-                Err(MoqClientError::ConnectionClosed)
-            ));
+            pull_result
+                .await
+                .expect("clean upstream EOF must drain successfully");
+            let mut tail = Vec::new();
+            while let Some(item) = sub_rx.next().await {
+                if let MediaFrame::Audio { payload, .. } = item.frame
+                    && payload.len() == 960
+                {
+                    tail.push(payload[1]);
+                }
+            }
+            assert_eq!(tail, (0..24).collect::<Vec<_>>());
         }
     }
     tasks.shutdown().await;

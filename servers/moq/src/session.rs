@@ -27,6 +27,10 @@ use crate::{
     obs::MoqSessionObs,
 };
 
+// Bound the final QUIC acknowledgement wait even if unrelated control
+// traffic keeps the connection alive after the publication has ended.
+const SUBSCRIPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub enum SessionInput {
     ConnectionEvent(Box<ConnectionEvent>),
 }
@@ -48,6 +52,7 @@ pub struct MoqSessionTask {
     obs_hub: ObservabilityHub,
     bindings: SessionBindings,
     admissions: binding::Admissions,
+    drain_until: Option<time::Instant>,
 }
 
 impl MoqSessionTask {
@@ -78,6 +83,7 @@ impl MoqSessionTask {
             obs_hub,
             bindings: SessionBindings::new(peer_addr, center, auth),
             admissions: binding::Admissions::default(),
+            drain_until: None,
         }
     }
 
@@ -101,6 +107,16 @@ impl MoqSessionTask {
                 close_reason = "grant_expired";
                 break;
             }
+            if let Some(deadline) = self.drain_until {
+                if !self.driver.has_pending_subgroups() {
+                    close_reason = "upstream_ended";
+                    break;
+                }
+                if time::Instant::now() >= deadline {
+                    close_reason = "upstream_failed";
+                    break;
+                }
+            }
             let sleep_fut = async {
                 match next_deadline {
                     Some(dl) => time::sleep_until(time::Instant::from_std(dl)).await,
@@ -121,7 +137,7 @@ impl MoqSessionTask {
                     };
                     self.driver.handle_connection_event(event);
                 }
-                result = self.admissions.next() => {
+                result = self.admissions.next(), if self.drain_until.is_none() => {
                     if let Some(moqt)=self.driver.moqt_mut(){
                         self.admissions.complete(&mut self.bindings,moqt,result);
                     }
@@ -137,25 +153,30 @@ impl MoqSessionTask {
                         }
                     }
                 }
-                maybe_frame = recv_egress_frame(egress) => {
-                    let frame = match maybe_frame {
-                        Ok(Some(frame)) => frame,
+                maybe_frame = recv_egress_frame(egress), if self.drain_until.is_none() => {
+                    match maybe_frame {
+                        Ok(Some(frame)) => {
+                            if let Some(moqt) = self.driver.moqt_mut()
+                                && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
+                            {
+                                tracing::warn!(%error, "MoQ subscription failed");
+                                close_reason = "upstream_failed";
+                                break;
+                            }
+                        }
                         Ok(None) => {
-                            close_reason = "upstream_ended";
-                            break;
+                            // CONNECTION_CLOSE is not ordered after stream data.
+                            // Only signal clean EOF after the peer ACKs the tail.
+                            if let Some(moqt) = self.driver.moqt_mut() {
+                                moqt.finish_all_subgroups();
+                            }
+                            self.drain_until = Some(time::Instant::now() + SUBSCRIPTION_DRAIN_TIMEOUT);
                         }
                         Err(error) => {
                             tracing::warn!(%error, "MoQ subscription failed");
                             close_reason = "upstream_failed";
                             break;
                         }
-                    };
-                    if let Some(moqt) = self.driver.moqt_mut()
-                        && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
-                    {
-                        tracing::warn!(%error, "MoQ subscription failed");
-                        close_reason = "upstream_failed";
-                        break;
                     }
                 }
                 maybe_ctrl = recv_ingest_control(ingest) => {
@@ -177,7 +198,10 @@ impl MoqSessionTask {
             }
 
             let (done, dl) = self.step_and_flush(&mut tx_buf).await;
-            next_deadline = dl;
+            next_deadline = dl
+                .into_iter()
+                .chain(self.drain_until.map(time::Instant::into_std))
+                .min();
             if done {
                 break;
             }
@@ -231,8 +255,8 @@ impl MoqSessionTask {
                 }
             }
 
-            let had_moqt_events = !poll.moqt_events.is_empty();
-            if let Some(moqt) = self.driver.moqt_mut() {
+            let had_moqt_events = self.drain_until.is_none() && !poll.moqt_events.is_empty();
+            if had_moqt_events && let Some(moqt) = self.driver.moqt_mut() {
                 for event in poll.moqt_events {
                     self.admissions
                         .dispatch(&mut self.bindings, moqt, now, event);
@@ -244,7 +268,7 @@ impl MoqSessionTask {
 
             let budget_exhausted = self.flush_udp_transmits(Instant::now(), tx_buf).await;
 
-            if poll.is_closed {
+            if poll.close_reason.is_some() {
                 return (true, None);
             }
 

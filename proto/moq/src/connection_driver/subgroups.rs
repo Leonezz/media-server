@@ -1,0 +1,182 @@
+//! Progress of locally published subgroup streams. Control, CONNECT and FETCH
+//! streams can share a QUIC packet with media but never extend its idle budget.
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use moq_formats::transport::error_codes::StreamResetErrorCode;
+use quinn_proto::{Side, StreamId};
+use tokio_util::bytes::Bytes;
+
+use crate::moqt_engine::OutboundSubgroupKey;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamProgress {
+    pub stream_bytes_written: u64,
+    pub released_bytes: u64,
+    pub finished_streams: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoppedSubgroup {
+    pub key: OutboundSubgroupKey,
+    pub code: StreamResetErrorCode,
+}
+
+// Quinn retains write_chunks owners while it may have to retransmit their
+// contents. Observe release of the contiguous prefix at sub-datagram
+// granularity even for a large single object on a slow link. This only
+// renews the idle timer. Only StreamEvent::Finished proves delivery.
+const PROGRESS_CHUNK: usize = 1024;
+
+struct RetainedBytes {
+    bytes: Bytes,
+    released: Arc<AtomicU64>,
+}
+
+impl AsRef<[u8]> for RetainedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for RetainedBytes {
+    fn drop(&mut self) {
+        self.released
+            .fetch_add(self.bytes.len() as u64, Ordering::Relaxed);
+    }
+}
+
+struct Subgroup {
+    key: OutboundSubgroupKey,
+    // Servers wait for final delivery but do not use the client's idle timer.
+    released: Option<Arc<AtomicU64>>,
+}
+
+impl Subgroup {
+    fn released_bytes(&self) -> u64 {
+        self.released
+            .as_ref()
+            .map_or(0, |bytes| bytes.load(Ordering::Relaxed))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SubgroupWrites {
+    active: HashMap<StreamId, Subgroup>,
+    totals: StreamProgress,
+    stopped: Option<StoppedSubgroup>,
+}
+
+impl SubgroupWrites {
+    pub(super) fn open(&mut self, id: StreamId, key: OutboundSubgroupKey) {
+        self.active.insert(
+            id,
+            Subgroup {
+                key,
+                released: (id.initiator() == Side::Client).then(Arc::default),
+            },
+        );
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    pub(super) fn progress(&self) -> StreamProgress {
+        let mut progress = self.totals;
+        for stream in self.active.values() {
+            progress.released_bytes = progress
+                .released_bytes
+                .saturating_add(stream.released_bytes());
+        }
+        progress
+    }
+
+    pub(super) fn take_chunk(&self, id: StreamId, bytes: &mut Bytes) -> Bytes {
+        match self.active.get(&id).and_then(|s| s.released.as_ref()) {
+            Some(released) => Bytes::from_owner(RetainedBytes {
+                bytes: bytes.split_to(bytes.len().min(PROGRESS_CHUNK)),
+                released: released.clone(),
+            }),
+            None => std::mem::take(bytes),
+        }
+    }
+
+    pub(super) fn written(&mut self, id: StreamId, count: usize) {
+        if self.active.contains_key(&id) {
+            self.totals.stream_bytes_written = self
+                .totals
+                .stream_bytes_written
+                .saturating_add(count as u64);
+        }
+    }
+
+    fn retire(&mut self, id: StreamId) -> Option<OutboundSubgroupKey> {
+        let stream = self.active.remove(&id)?;
+        // Detach before a reset can dispose of any pending buffers.
+        self.totals.released_bytes = self
+            .totals
+            .released_bytes
+            .saturating_add(stream.released_bytes());
+        Some(stream.key)
+    }
+
+    pub(super) fn finished(&mut self, id: StreamId) {
+        if self.retire(id).is_some() {
+            self.totals.finished_streams = self.totals.finished_streams.saturating_add(1);
+        }
+    }
+
+    pub(super) fn stopped(&mut self, id: StreamId, code: StreamResetErrorCode) {
+        if let Some(key) = self.retire(id) {
+            self.cancel_open(key, code);
+        }
+    }
+
+    pub(super) fn cancel_open(&mut self, key: OutboundSubgroupKey, code: StreamResetErrorCode) {
+        self.stopped.get_or_insert(StoppedSubgroup { key, code });
+    }
+
+    pub(super) fn take_stopped(&mut self) -> Option<StoppedSubgroup> {
+        self.stopped.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moq_formats::primitives::{GroupId, SubgroupId, TrackAlias};
+    use quinn_proto::Dir;
+
+    #[test]
+    fn reset_discards_the_unacknowledged_suffix_without_renewing_the_idle_timer() {
+        let key = OutboundSubgroupKey {
+            track_alias: TrackAlias(1),
+            group_id: GroupId(2),
+            subgroup_id: SubgroupId(0),
+        };
+        let id = StreamId::new(Side::Client, Dir::Uni, 0);
+        let mut writes = SubgroupWrites::default();
+        writes.open(id, key);
+        let mut bytes = Bytes::from(vec![1; PROGRESS_CHUNK + 13]);
+        let prefix = writes.take_chunk(id, &mut bytes);
+        let suffix = writes.take_chunk(id, &mut bytes);
+        let retained = prefix.clone();
+        drop(prefix);
+        assert_eq!(writes.progress().released_bytes, 0);
+        drop(retained);
+        let before = writes.progress();
+        assert_eq!(before.released_bytes, PROGRESS_CHUNK as u64);
+        writes.stopped(id, StreamResetErrorCode::Cancelled);
+        drop(suffix);
+        writes.finished(id);
+        assert_eq!(writes.progress(), before);
+        assert_eq!(writes.take_stopped().unwrap().key, key);
+        assert!(!writes.pending());
+    }
+}

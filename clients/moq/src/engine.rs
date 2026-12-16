@@ -36,7 +36,7 @@ use moq_formats::{
     },
 };
 use moq_proto::{
-    connection_driver::QuicMoqConnectionDriver,
+    connection_driver::{ConnectionClose, QuicMoqConnectionDriver},
     moqt_engine::{MoqtEngineConfig, MoqtSessionEvent},
     underlay_engine::MoqUnderlayKind,
 };
@@ -49,7 +49,9 @@ use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::ByteWriter;
 
 use self::{catalog::CatalogSelection, egress::Publisher, fetch::StandaloneFetch};
+pub use crate::errors::PublishFailure;
 use crate::errors::{MoqClientError, MoqClientResult};
+pub(crate) use egress::PublishDrain;
 
 /// Client MOQT publishing announcement strategy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -124,7 +126,8 @@ pub enum MoqClientEngineEvent {
         request_id: RequestId,
         code: RequestErrorCode,
     },
-    Closed,
+    PublishFailed(PublishFailure),
+    Closed(ConnectionClose),
 }
 
 #[derive(Debug, Clone)]
@@ -383,13 +386,32 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
             }
 
-            if self.check_and_advance_push_drain() {
+            if let Some(stopped) = poll.stopped_subgroup
+                && matches!(
+                    self.mode,
+                    MoqSessionMode::Push {
+                        publish_mode: MoqPublishMode::PublishTracks,
+                        ..
+                    }
+                )
+            {
+                self.fail_publish(PublishFailure::StreamStopped {
+                    key: stopped.key,
+                    code: stopped.code,
+                });
+            }
+            if poll.close_reason.is_none()
+                && (self.replay_accepted(now) || self.check_and_advance_push_drain())
+            {
                 needs_redrive = true;
             }
 
-            if poll.is_closed && !self.closed_event_emitted {
+            if let Some(reason) = poll.close_reason
+                && !self.closed_event_emitted
+            {
                 self.closed_event_emitted = true;
-                self.pending_events.push(MoqClientEngineEvent::Closed);
+                self.pending_events
+                    .push(MoqClientEngineEvent::Closed(reason));
             }
 
             if !needs_redrive {
@@ -429,7 +451,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 group_order,
                 ..
             } => {
-                self.accept_publish_track(now, track, track_alias, forward, group_order);
+                self.accept_publish_track(track, track_alias, forward, group_order);
             }
             MoqtSessionEvent::SubscribeRequested { request, .. } => {
                 self.on_peer_subscribe_requested(now, request);
@@ -526,7 +548,11 @@ impl<T: WireTap> MoqClientEngine<T> {
         match self.mode {
             MoqSessionMode::PullSubscribe { .. } => self.subscribe_catalog(),
             MoqSessionMode::PullFetch { .. } => self.start_fetch(),
-            MoqSessionMode::Push { publish_mode, .. } => self.start_push(now, publish_mode),
+            MoqSessionMode::Push { publish_mode, .. } => {
+                if let Err(error) = self.start_push(now, publish_mode) {
+                    self.fail_publish(error);
+                }
+            }
         }
     }
 

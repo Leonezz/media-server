@@ -1,7 +1,23 @@
 use std::io;
 
-use moq_formats::transport::error_codes::RequestErrorCode;
+use moq_formats::transport::error_codes::{RequestErrorCode, StreamResetErrorCode};
+use moq_proto::{connection_driver::ConnectionClose, moqt_engine::OutboundSubgroupKey};
 use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum PublishFailure {
+    #[error("MoQ publication input has already ended")]
+    InputClosed,
+    #[error("MoQ outbound publish queue full")]
+    QueueFull,
+    #[error("MoQ publish request could not be queued")]
+    RequestUnavailable,
+    #[error("MoQ publication subgroup {key:?} stopped ({code:?})")]
+    StreamStopped {
+        key: OutboundSubgroupKey,
+        code: StreamResetErrorCode,
+    },
+}
 
 #[derive(Debug, Error)]
 pub enum MoqClientError {
@@ -35,11 +51,11 @@ pub enum MoqClientError {
     #[error("MoQ operation timed out during {0}")]
     Timeout(&'static str),
 
-    #[error("MoQ outbound publish queue full")]
-    PublishQueueFull,
+    #[error(transparent)]
+    PublishFailed(#[from] PublishFailure),
 
-    #[error("MoQ connection closed")]
-    ConnectionClosed,
+    #[error("MoQ connection closed ({0:?})")]
+    ConnectionClosed(ConnectionClose),
 }
 
 pub type MoqClientResult<T> = Result<T, MoqClientError>;

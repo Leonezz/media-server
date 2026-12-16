@@ -24,6 +24,7 @@ use moq_formats::{
     },
 };
 use moq_proto::{
+    connection_driver::ConnectionClose,
     moqt_engine::MoqtEngineConfig,
     tls::{MoqCertVerification, build_quic_client_config},
     underlay_engine::MoqUnderlayKind,
@@ -38,7 +39,7 @@ use tokio_util::bytes::BytesMut;
 use crate::{
     engine::{
         MoqClientEngine, MoqClientEngineEvent, MoqClientEngineParams, MoqFetchBatch,
-        MoqPublishMode, MoqSessionMode,
+        MoqPublishMode, MoqSessionMode, PublishDrain,
     },
     errors::{MoqClientError, MoqClientResult},
     url::MoqTargetUrl,
@@ -249,15 +250,21 @@ impl<T: WireTap> MoqClient<T> {
                         let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
                     }
-                    MoqClientEngineEvent::Closed => {
-                        drain_delivery_before_exit(
+                    MoqClientEngineEvent::Closed(reason) => {
+                        let drained = drain_delivery_before_exit(
                             &self.config.session,
                             &mut delivery,
                             &mut control_rx,
                         )
                         .await;
-                        return Err(MoqClientError::ConnectionClosed);
+                        return match reason {
+                            ConnectionClose::UpstreamEnded if engine.is_setup_completed() => {
+                                drained
+                            }
+                            _ => Err(MoqClientError::ConnectionClosed(reason)),
+                        };
                     }
+                    MoqClientEngineEvent::PublishFailed(error) => return Err(error.into()),
                     MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::FetchCompleted(_)
                     | MoqClientEngineEvent::PublishReady
@@ -374,13 +381,14 @@ impl<T: WireTap> MoqClient<T> {
                         let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Ok(batch);
                     }
+                    MoqClientEngineEvent::PublishFailed(error) => return Err(error.into()),
                     MoqClientEngineEvent::RequestRejected { code, .. } => {
                         engine.close(time::Instant::now().into_std(), "fetch rejected");
                         let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
                     }
-                    MoqClientEngineEvent::Closed => {
-                        return Err(MoqClientError::ConnectionClosed);
+                    MoqClientEngineEvent::Closed(reason) => {
+                        return Err(MoqClientError::ConnectionClosed(reason));
                     }
                     MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::VideoTrack { .. }
@@ -470,8 +478,7 @@ impl<T: WireTap> MoqClient<T> {
         let mut tx_buf = Vec::with_capacity(65536);
         let mut rx_buf = vec![0u8; 65536];
         let mut active_frame_rx = Some(frame_rx);
-        let mut blocked_state: Option<(Instant, moq_proto::connection_driver::StreamProgress)> =
-            None;
+        let mut blocked_state = None;
 
         loop {
             self.flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
@@ -488,11 +495,13 @@ impl<T: WireTap> MoqClient<T> {
                         let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
                         return Err(MoqClientError::RequestRejected { code });
                     }
-                    MoqClientEngineEvent::Closed => {
-                        if engine.is_push_drain_complete() {
-                            return Ok(());
-                        }
-                        return Err(MoqClientError::ConnectionClosed);
+                    MoqClientEngineEvent::PublishFailed(error) => {
+                        engine.close(time::Instant::now().into_std(), "publication failed");
+                        let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
+                        return Err(error.into());
+                    }
+                    MoqClientEngineEvent::Closed(reason) => {
+                        return Err(MoqClientError::ConnectionClosed(reason));
                     }
                     MoqClientEngineEvent::SetupCompleted { .. }
                     | MoqClientEngineEvent::VideoTrack { .. }
@@ -537,27 +546,10 @@ impl<T: WireTap> MoqClient<T> {
                     }
                     next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
                 } else if !engine.can_accept_push_frame() {
-                    let cur_prog = engine.stream_progress();
-                    let since = match &mut blocked_state {
-                        Some((last_at, prev_prog)) => {
-                            if cur_prog.stream_bytes_written > prev_prog.stream_bytes_written
-                                || cur_prog.acked_stream_packets > prev_prog.acked_stream_packets
-                                || cur_prog.finished_streams > prev_prog.finished_streams
-                                || cur_prog.pending_fins < prev_prog.pending_fins
-                            {
-                                *last_at = now;
-                                *prev_prog = cur_prog;
-                            }
-                            *last_at
-                        }
-                        None => {
-                            blocked_state = Some((now, cur_prog));
-                            now
-                        }
-                    };
-                    let stall_dl = since
-                        .checked_add(self.config.idle_timeout)
-                        .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("idle"))?;
+                    let progress = engine.stream_progress();
+                    let stall_dl = blocked_state
+                        .get_or_insert_with(|| PublishDrain::new(now, progress))
+                        .deadline(now, progress, self.config.idle_timeout)?;
                     if now >= stall_dl {
                         engine.close(now, "publish backpressure timeout");
                         let _ = self.flush_transmits(&udp, &mut engine, &mut tx_buf).await;
@@ -786,18 +778,18 @@ async fn drain_delivery_before_exit<S: FrameSink, C: Into<MoqControl> + Send>(
     session: &client_utils::sink::SessionOptions,
     delivery: &mut DeliveryDriver<S>,
     control_rx: &mut Option<mpsc::Receiver<C>>,
-) {
+) -> MoqClientResult<()> {
     let finish_media = delivery.drain(true);
     tokio::pin!(finish_media);
     loop {
         tokio::select! {
-            _ = session.cancellation.cancelled() => break,
+            _ = session.cancellation.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
             ctrl = recv_optional_control(control_rx) => match ctrl.map(Into::into) {
-                Some(MoqControl::Client(ClientControl::Stop)) => break,
+                Some(MoqControl::Client(ClientControl::Stop)) => return Ok(()),
                 Some(_) => {}
                 None => *control_rx = None,
             },
-            _ = &mut finish_media => break,
+            result = &mut finish_media => return result.map_err(Into::into),
         }
     }
 }
