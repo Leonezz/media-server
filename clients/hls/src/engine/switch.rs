@@ -1,4 +1,8 @@
 //! Keep a playable rendition until the requested layer has a safe boundary.
+use std::time::Duration;
+
+use hls_formats::types::PartialSegment;
+
 use super::{HlsAction, HlsPullEngine, HlsTrackRole, HlsTrackState, MediaPlaylist, Step, Url};
 
 pub(super) struct PendingVariant {
@@ -80,56 +84,21 @@ impl HlsPullEngine {
     }
 
     pub(super) fn accept_variant(&mut self, media: &MediaPlaylist) -> bool {
-        let is_checking = self
-            .pending_variant
-            .as_ref()
-            .is_some_and(|pending| pending.checking);
-        if !is_checking {
+        let Some(pending) = self.pending_variant.as_mut().filter(|p| p.checking) else {
             return true;
-        }
-
-        let mut rolled_over_msn: Option<u64> = None;
-        let can_switch = if self.primary.has_exhausted_endlist() {
-            true
-        } else if let Some((msn, part)) = self.primary.next_expected_part {
-            if let Some(seg) = media.segments.iter().find(|seg| seg.sequence == msn) {
-                if seg.parts.is_empty() {
-                    part == 0 && !self.primary.has_partial_progress_on(msn)
-                } else {
-                    let cnt = seg.parts.len() as u32;
-                    if part < cnt {
-                        seg.parts[part as usize].independent && !seg.parts[part as usize].gap
-                    } else if part == cnt {
-                        rolled_over_msn = Some(msn);
-                        is_msn_start_independent(media, msn.saturating_add(1))
-                    } else {
-                        false
-                    }
-                }
-            } else if super::playlist::compute_trailing_msn(media) == msn {
-                media
-                    .trailing_parts
-                    .get(part as usize)
-                    .is_some_and(|p| p.independent && !p.gap)
-            } else {
-                false
+        };
+        let current_audio = self.audio.as_ref().and_then(|t| t.media_url.as_ref());
+        let change_audio = current_audio != pending.audio.as_ref();
+        let Some(boundary) = switch_boundary(&self.primary, media, change_audio) else {
+            pending.checking = false;
+            if let Some(current) = self.primary.media_url.clone() {
+                self.request_primary(current);
             }
-        } else if let Some(next_msn) = self.primary.next_expected_msn {
-            is_msn_start_independent(media, next_msn)
-        } else {
-            true
+            return false;
         };
 
-        if !can_switch && let Some(current) = self.primary.media_url.clone() {
-            if let Some(pending) = &mut self.pending_variant {
-                pending.checking = false;
-            }
-            self.request_primary(current);
-            return false;
-        }
-
-        if let Some(done_msn) = rolled_over_msn {
-            self.primary.mark_segment_consumed(done_msn);
+        if let SwitchBoundary::AfterSegment(msn) = boundary {
+            self.primary.mark_segment_consumed(msn);
         }
         let pending = self.pending_variant.take().expect("checked variant");
         self.primary.switch_variant(pending.primary);
@@ -152,7 +121,6 @@ impl HlsPullEngine {
                     let primary_next_msn = self.primary.next_expected_msn;
                     let primary_last_part = self.primary.last_consumed_part;
                     let primary_next_part = self.primary.next_expected_part;
-                    let primary_known_counts = self.primary.known_segment_part_counts.clone();
                     let audio_track = self.audio.get_or_insert_with(|| {
                         let mut track =
                             HlsTrackState::new(HlsTrackRole::Audio, self.demux_config.clone());
@@ -171,7 +139,6 @@ impl HlsPullEngine {
                                 })
                             });
                             track.next_expected_part = primary_next_part;
-                            track.known_segment_part_counts = primary_known_counts;
                         }
                         track
                     });
@@ -234,19 +201,75 @@ impl HlsPullEngine {
     }
 }
 
-fn is_msn_start_independent(media: &MediaPlaylist, msn: u64) -> bool {
-    if let Some(seg) = media.segments.iter().find(|seg| seg.sequence == msn) {
-        if seg.parts.is_empty() {
-            true
-        } else {
-            seg.parts[0].independent && !seg.parts[0].gap
-        }
-    } else if super::playlist::compute_trailing_msn(media) == msn {
-        media
-            .trailing_parts
-            .first()
-            .is_some_and(|p| p.independent && !p.gap)
-    } else {
-        false
+enum SwitchBoundary {
+    AtCursor,
+    AfterSegment(u64),
+}
+
+/// Decide before mutating either track. The same part index in two renditions
+/// need not represent the same position in the segment.
+fn switch_boundary(
+    track: &HlsTrackState,
+    candidate: &MediaPlaylist,
+    change_audio: bool,
+) -> Option<SwitchBoundary> {
+    let msn = track.next_expected_msn?;
+    let part = track
+        .next_expected_part
+        .filter(|&(part_msn, _)| part_msn == msn)
+        .map_or(0, |(_, p)| p as usize);
+    if part == 0 {
+        return is_msn_start_independent(candidate, msn).then_some(SwitchBoundary::AtCursor);
     }
+
+    let (_, current) = track.last_media.as_ref()?;
+    let active_parts = parts_at(current, msn)?;
+    let target_parts = parts_at(candidate, msn)?;
+    let elapsed = prefix_duration(active_parts, part)?;
+    if elapsed != prefix_duration(target_parts, part)? {
+        return None;
+    }
+    if let Some(next) = target_parts.get(part) {
+        // A newly selected audio rendition might only offer whole segments.
+        // It cannot resume a partially delivered muxed audio segment by index.
+        return (!change_audio && next.independent && !next.gap)
+            .then_some(SwitchBoundary::AtCursor);
+    }
+
+    // The current playlist can still show a trailing, open segment when the
+    // candidate already advertises the next one. Require the entire published
+    // prefix and the candidate's EXTINF to agree before committing that roll.
+    let closed = candidate.segments.iter().find(|s| s.sequence == msn)?;
+    let duration = Duration::try_from_secs_f64(closed.duration).ok()?;
+    // The writer rounds PART and EXTINF independently to six decimal places.
+    if active_parts.len() != part || elapsed.abs_diff(duration) > Duration::from_micros(1) {
+        return None;
+    }
+    is_msn_start_independent(candidate, msn.checked_add(1)?)
+        .then_some(SwitchBoundary::AfterSegment(msn))
+}
+
+fn prefix_duration(parts: &[PartialSegment], count: usize) -> Option<Duration> {
+    parts
+        .get(..count)?
+        .iter()
+        .try_fold(Duration::ZERO, |sum, p| {
+            sum.checked_add(Duration::try_from_secs_f64(p.duration).ok()?)
+        })
+}
+
+fn parts_at(media: &MediaPlaylist, msn: u64) -> Option<&[PartialSegment]> {
+    if let Some(seg) = media.segments.iter().find(|seg| seg.sequence == msn) {
+        return Some(&seg.parts);
+    }
+    (!media.trailing_parts.is_empty() && super::playlist::compute_trailing_msn(media) == msn)
+        .then_some(&media.trailing_parts)
+}
+
+fn is_msn_start_independent(media: &MediaPlaylist, msn: u64) -> bool {
+    parts_at(media, msn).is_some_and(|parts| {
+        parts
+            .first()
+            .is_none_or(|part| part.independent && !part.gap)
+    })
 }

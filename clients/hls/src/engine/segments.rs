@@ -264,8 +264,11 @@ impl<'a> SegmentPlan<'a> {
                     if !is_newer || track.consumed_parts.contains(&(*msn, *part)) {
                         continue;
                     }
-                    track.next_expected_msn.get_or_insert(*msn);
-                    track.next_expected_part.get_or_insert((*msn, *part));
+                    // Parts later in this plan must not move the playback cursor
+                    // past an earlier full segment that has not been delivered.
+                    if *track.next_expected_msn.get_or_insert(*msn) == *msn {
+                        track.next_expected_part.get_or_insert((*msn, *part));
+                    }
                     if !*gap {
                         Self::push_init(&mut self.planned_init, track.role, map, out);
                     }

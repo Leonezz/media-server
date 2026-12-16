@@ -246,6 +246,8 @@ impl HlsTrackState {
         self.last_media = None;
         self.committed_init = None;
         self.partial = None;
+        // The new rendition may divide the same segment into different parts.
+        self.known_segment_part_counts.clear();
         self.missing_segment_attempts.clear();
         self.missing_part_attempts.clear();
         self.last_progress = None;

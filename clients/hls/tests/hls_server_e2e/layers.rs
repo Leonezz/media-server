@@ -1,6 +1,122 @@
 use super::*;
 
 #[tokio::test]
+async fn ordered_switch_from_muxed_parts_to_external_full_audio_delivers_each_sample_once() {
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // Two independent 600ms parts in MSN 10 and one in MSN 11. The external
+    // audio rendition exposes only whole segments on the same time line.
+    let frames = build_frames(&(0..90).map(|i| i * 20).collect::<Vec<_>>());
+    let mux = |video, audio| {
+        let mut muxer = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: video,
+            expect_audio: audio,
+            fragment_mode: FragmentMode::EveryKeyframe,
+            max_fragment_duration_ns: 1_200_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut chunks = Vec::new();
+        for frame in &frames {
+            chunks.extend(muxer.push_frame_traced(frame).unwrap().into_chunks());
+        }
+        chunks.extend(muxer.flush_traced().unwrap());
+        assert!(chunks[0].is_init);
+        chunks
+            .into_iter()
+            .map(|chunk| chunk.bytes)
+            .collect::<Vec<_>>()
+    };
+    let muxed = mux(true, true);
+    let video = mux(true, false);
+    let audio = mux(false, true);
+    assert_eq!((muxed.len(), video.len(), audio.len()), (4, 4, 3));
+
+    let master = b"#EXTM3U\n#EXT-X-VERSION:9\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"main\",DEFAULT=YES,URI=\"audio/index.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000,AUDIO=\"a\"\nlayers/split/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=500\nlayers/muxed/index.m3u8\n";
+    let primary = b"#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-PART-INF:PART-TARGET=0.6\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXT-X-PART:DURATION=0.6,URI=\"10.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.6,URI=\"10.1.m4s\",INDEPENDENT=YES\n#EXTINF:1.2,\n10.m4s\n\
+#EXT-X-PART:DURATION=0.6,URI=\"11.0.m4s\",INDEPENDENT=YES\n#EXTINF:0.6,\n11.m4s\n#EXT-X-ENDLIST\n";
+    let rendition = b"#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXTINF:1.2,\n10.m4s\n#EXTINF:0.6,\n11.m4s\n#EXT-X-ENDLIST\n";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/master.m3u8",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let (control, mut commands) = mpsc::channel(1);
+    let serve = async {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            let path = request.split_whitespace().nth(1).unwrap();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let body: &[u8] = match path {
+                "/master.m3u8" => master,
+                "/layers/muxed/index.m3u8" | "/layers/split/index.m3u8" => primary,
+                "/audio/index.m3u8" => rendition,
+                "/layers/muxed/init.mp4" => &muxed[0],
+                "/layers/muxed/10.0.m4s" => {
+                    control
+                        .send(ClientControl::SelectLayer("split".into()))
+                        .await
+                        .unwrap();
+                    &muxed[1]
+                }
+                "/layers/muxed/10.1.m4s" => &muxed[2],
+                "/layers/split/init.mp4" => &video[0],
+                "/layers/split/10.1.m4s" => &video[2],
+                "/layers/split/11.0.m4s" => &video[3],
+                "/audio/init.mp4" => &audio[0],
+                "/audio/10.m4s" => &audio[1],
+                "/audio/11.m4s" => &audio[2],
+                _ => panic!("unexpected request {path}"),
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        }
+    };
+    let (mut sink, mut rx) = frame_channel(256);
+    let client = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+        preferred_layer: Some("muxed".into()),
+        session: SessionOptions::ordered(),
+        ..Default::default()
+    });
+    let report = tokio::select! {
+        report = client.pull(&url, &mut sink, Some(&mut commands)) => report.unwrap(),
+        _ = serve => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("switch stalled"),
+    };
+    drop(sink);
+    assert_eq!(report.final_url.path(), "/layers/split/index.m3u8");
+    let mut audio_ts = Vec::new();
+    let mut video_ts = Vec::new();
+    while let Some(item) = rx.next().await {
+        let ts = item.frame.get_decode_timestamp_ns();
+        match item.frame {
+            MediaFrame::Audio { .. } => audio_ts.push(ts),
+            MediaFrame::Video { .. } => video_ts.push(ts),
+            _ => {}
+        }
+    }
+    let expected: Vec<_> = (0..90).map(|i| i * 20_000_000).collect();
+    assert_eq!(video_ts, expected);
+    assert_eq!(audio_ts, expected);
+}
+
+#[tokio::test]
 async fn e2e_hls_select_layer_during_inflight_segment_preserves_new_layer_playlist_and_init_order()
 {
     check_layer_switch(false, true).await;

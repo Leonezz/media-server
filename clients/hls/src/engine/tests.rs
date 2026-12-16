@@ -280,6 +280,138 @@ aseg10.cmfa\n\
     );
 }
 
+/// Follow the actual media requests across a switch, including any probes of
+/// the candidate and reloads of the current rendition before it is safe.
+fn ordered_switch_paths(low: &str, high: &str, switch_after: usize) -> Vec<String> {
+    let master = Url::parse("https://example.org/master.m3u8").unwrap();
+    let role = HlsTrackRole::Primary;
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::AutoLowLatency,
+        Some("low".into()),
+        Default::default(),
+    )
+    .with_require_complete(true);
+    engine
+        .schedule_playlist_for(
+            role,
+            &master,
+            "#EXTM3U\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000\nlayers/high/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=500\nlayers/low/index.m3u8\n",
+        )
+        .unwrap();
+    let mut paths = Vec::new();
+    for _ in 0..32 {
+        let url = match engine.next_action() {
+            HlsAction::FetchPlaylist { url, .. } => {
+                let playlist = if url.path().contains("/low/") {
+                    low
+                } else {
+                    high
+                };
+                engine.schedule_playlist_for(role, &url, playlist).unwrap();
+                continue;
+            }
+            HlsAction::FetchInit { init, .. } => {
+                engine.note_init_fetched(role, init);
+                continue;
+            }
+            HlsAction::FetchSegment { url, msn, .. } => {
+                engine.note_segment_fetched(role, msn);
+                url
+            }
+            HlsAction::FetchPart { url, msn, part, .. } => {
+                engine.note_part_fetched(role, msn, part);
+                url
+            }
+            HlsAction::Finished => {
+                assert_eq!(engine.parts_skipped(), 0);
+                return paths;
+            }
+            action => panic!("unexpected action {action:?} after {paths:?}"),
+        };
+        paths.push(url.path().strip_prefix("/layers/").unwrap().to_owned());
+        if paths.len() == switch_after {
+            assert!(engine.set_preferred_layer(Some("high".into())));
+        }
+    }
+    panic!("switch did not converge after {paths:?}")
+}
+
+#[test]
+fn ordered_switch_uses_the_next_segment_before_a_later_queued_part() {
+    let head = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n\
+#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n10.m4s\n";
+    let tail = "#EXTINF:1,\n11.m4s\n\
+#EXT-X-PART:DURATION=0.5,URI=\"12.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"12.1.m4s\"\n#EXTINF:1,\n12.m4s\n#EXT-X-ENDLIST\n";
+    let low = format!("{head}{tail}");
+    let high = format!(
+        "{head}#EXT-X-PART:DURATION=0.5,URI=\"11.0.m4s\",GAP=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"11.1.m4s\"\n{tail}"
+    );
+    assert_eq!(
+        ordered_switch_paths(&low, &high, 1),
+        ["low/10.m4s", "low/11.m4s", "high/12.0.m4s", "high/12.1.m4s"]
+    );
+}
+
+#[test]
+fn ordered_switch_must_not_close_a_segment_from_the_candidate_part_count() {
+    let head = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n\
+#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n";
+    let tail = "#EXTINF:1,\n10.m4s\n\
+#EXT-X-PART:DURATION=0.5,URI=\"11.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"11.1.m4s\"\n#EXTINF:1,\n11.m4s\n#EXT-X-ENDLIST\n";
+    let low = format!(
+        "{head}#EXT-X-PART:DURATION=0.44,URI=\"10.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.44,URI=\"10.1.m4s\"\n\
+#EXT-X-PART:DURATION=0.12,URI=\"10.2.m4s\"\n{tail}"
+    );
+    let high = format!(
+        "{head}#EXT-X-PART:DURATION=0.5,URI=\"10.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"10.1.m4s\",INDEPENDENT=YES\n{tail}"
+    );
+    // The first and second candidate boundaries are both later than our cursor.
+    for switch_after in [2, 1] {
+        assert_eq!(
+            ordered_switch_paths(&low, &high, switch_after),
+            [
+                "low/10.0.m4s",
+                "low/10.1.m4s",
+                "low/10.2.m4s",
+                "high/11.0.m4s",
+                "high/11.1.m4s"
+            ]
+        );
+    }
+}
+
+#[test]
+fn ordered_switch_can_finish_an_open_tail_at_a_rounded_extinf_boundary() {
+    let low = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n\
+#EXT-X-PART-INF:PART-TARGET=0.333333\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXT-X-PART:DURATION=0.333333,URI=\"10.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.333333,URI=\"10.1.m4s\"\n\
+#EXT-X-PART:DURATION=0.333333,URI=\"10.2.m4s\"\n";
+    let high = format!(
+        "{low}#EXTINF:1.0,\n10.m4s\n\
+#EXT-X-PART:DURATION=0.333333,URI=\"11.0.m4s\",INDEPENDENT=YES\n#EXT-X-ENDLIST\n"
+    );
+    assert_eq!(
+        ordered_switch_paths(low, &high, 3),
+        [
+            "low/10.0.m4s",
+            "low/10.1.m4s",
+            "low/10.2.m4s",
+            "high/11.0.m4s"
+        ]
+    );
+}
+
 mod recovery;
 
 #[test]
