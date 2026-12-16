@@ -34,6 +34,16 @@ use crate::{
     errors::{MoqClientError, MoqClientResult},
 };
 
+impl MoqSessionMode {
+    fn setup_stage(&self) -> &'static str {
+        match self {
+            Self::PullSubscribe { .. } => "subscribe setup",
+            Self::PullFetch { .. } => "fetch setup",
+            Self::Push { .. } => "publish setup",
+        }
+    }
+}
+
 /// Underlay selection policy when establishing a QUIC connection to a MoQ server.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MoqUnderlayPreference {
@@ -224,7 +234,7 @@ impl<T: WireTap> MoqClient<T> {
             &self.config.session,
             &mut control_rx,
             &mut controls,
-            "subscribe setup",
+            mode.setup_stage(),
             self.bind_and_connect(url, mode, setup_deadline),
         )
         .await?
@@ -251,6 +261,7 @@ impl<T: WireTap> MoqClient<T> {
             group_order: self.config.group_order,
         };
         let setup_deadline = self.setup_deadline()?;
+        let stage = mode.setup_stage();
         let mut session = time::timeout_at(
             time::Instant::from_std(setup_deadline),
             self.config
@@ -258,7 +269,7 @@ impl<T: WireTap> MoqClient<T> {
                 .until_cancelled(self.bind_and_connect(url, mode, setup_deadline)),
         )
         .await
-        .map_err(|_| MoqClientError::Timeout("fetch setup"))??;
+        .map_err(|_| MoqClientError::Timeout(stage))??;
         let result = session.fetch().await;
         session.finish(result).await
     }
@@ -294,7 +305,7 @@ impl<T: WireTap> MoqClient<T> {
             &self.config.session,
             &mut control_rx,
             &mut controls,
-            "publish setup",
+            mode.setup_stage(),
             self.bind_and_connect(url, mode, setup_deadline),
         )
         .await?

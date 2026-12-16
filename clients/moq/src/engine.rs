@@ -268,6 +268,19 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.subscribe_setup_completed
     }
 
+    /// A subscription is established only when its requested tracks have
+    /// been accepted. A terminal event already queued for the driver wins.
+    pub(crate) fn pending_setup(&self) -> Option<&MoqSessionMode> {
+        let ready = match self.mode {
+            MoqSessionMode::PullSubscribe { .. } => self.is_subscribe_setup_completed(),
+            MoqSessionMode::Push { .. } | MoqSessionMode::PullFetch { .. } => {
+                self.is_setup_completed()
+            }
+        };
+        (!ready && !self.closed_event_emitted && self.protocol_failure.is_none())
+            .then_some(&self.mode)
+    }
+
     pub const fn protocol_failure(&self) -> Option<&'static str> {
         self.protocol_failure
     }

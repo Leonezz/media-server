@@ -134,13 +134,34 @@ impl<T: WireTap> MoqClient<T> {
 }
 
 impl<T: WireTap> Session<'_, T> {
+    /// The operation deadline starts before DNS. A late wake can also land
+    /// past MOQT's later SETUP timer. Settle the earlier deadline before
+    /// advancing either protocol or accepting a late handshake datagram.
+    fn check_setup(&self, now: Instant) -> MoqClientResult<()> {
+        if now >= self.setup_deadline
+            && let Some(mode) = self.engine.pending_setup()
+        {
+            return Err(MoqClientError::Timeout(mode.setup_stage()));
+        }
+        Ok(())
+    }
+
+    fn handle_timeout(&mut self) -> MoqClientResult<()> {
+        let now = clock_now();
+        self.check_setup(now)?;
+        self.engine.handle_timeout(now);
+        Ok(())
+    }
+
     /// Receive a bounded batch. No await after consuming the first datagram.
     async fn receive(&mut self) -> MoqClientResult<()> {
         let mut packet = self.udp.recv_from(&mut self.rx).await?;
         for i in 0..32 {
             let (len, from) = packet;
+            let now = clock_now();
+            self.check_setup(now)?;
             self.engine
-                .handle_datagram(clock_now(), from, BytesMut::from(&self.rx[..len]));
+                .handle_datagram(now, from, BytesMut::from(&self.rx[..len]));
             if i == 31 {
                 break;
             }
@@ -154,6 +175,19 @@ impl<T: WireTap> Session<'_, T> {
     }
 
     async fn flush(&mut self) -> MoqClientResult<Option<Instant>> {
+        let Some(mode) = self.engine.pending_setup() else {
+            return self.flush_datagrams().await;
+        };
+        let stage = mode.setup_stage();
+        let deadline = self.setup_deadline;
+        let next = time::timeout_at(time::Instant::from_std(deadline), self.flush_datagrams())
+            .await
+            .map_err(|_| MoqClientError::Timeout(stage))??;
+        self.check_setup(clock_now())?;
+        Ok(Some(next.map_or(deadline, |d| d.min(deadline))))
+    }
+
+    async fn flush_datagrams(&mut self) -> MoqClientResult<Option<Instant>> {
         for _ in 0..64 {
             let Some((dst, size)) = self.engine.poll_transmit(clock_now(), &mut self.tx) else {
                 return Ok(self.engine.next_timeout(clock_now()));
@@ -194,7 +228,8 @@ impl<T: WireTap> Session<'_, T> {
             Err(_) => "client failed",
         };
         self.engine.close(clock_now(), reason);
-        let _ = self.flush().await;
+        // A setup timeout must still send its CONNECTION_CLOSE.
+        let _ = self.flush_datagrams().await;
         result
     }
 }

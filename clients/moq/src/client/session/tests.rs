@@ -1,6 +1,7 @@
 //! Observe the peer's close, independently of the client's return value.
 use std::time::Duration;
 
+use moq_formats::primitives::Location;
 use moq_server::{cert::build_quic_server_config, config::MoqServerConfig};
 use quinn_proto::{ConnectionError, DatagramEvent, Endpoint, EndpointConfig, Event};
 use tokio::sync::mpsc;
@@ -9,6 +10,37 @@ use super::*;
 
 #[tokio::test]
 async fn publication_timeout_closes_quic_while_waiting_for_setup() {
+    assert_setup_timeout("publish setup", async |client, url| {
+        let (_tx, rx) = mpsc::channel(1);
+        client.push(url, rx, None).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn subscription_timeout_closes_quic_while_waiting_for_setup() {
+    assert_setup_timeout("subscribe setup", async |client, url| {
+        let (tx, _rx) = mpsc::channel(1);
+        client.pull(url, tx, None).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fetch_timeout_closes_quic_while_waiting_for_setup() {
+    assert_setup_timeout("fetch setup", async |client, url| {
+        client
+            .fetch(url, "video", Location::ZERO, Location::ZERO)
+            .await
+            .map(drop)
+    })
+    .await;
+}
+
+async fn assert_setup_timeout(
+    stage: &'static str,
+    request: impl AsyncFnOnce(&MoqClient, &str) -> MoqClientResult<()>,
+) {
     let (server, resolver) = build_quic_server_config(&MoqServerConfig::default())
         .await
         .unwrap();
@@ -20,7 +52,6 @@ async fn publication_timeout_closes_quic_while_waiting_for_setup() {
         ..MoqClientConfig::default()
             .with_pinned_sha256_hashes(resolver.hashes_handle().current_sha256_hashes())
     });
-    let (_tx, rx) = mpsc::channel(1);
 
     // Complete QUIC and acknowledge transport packets, withholding MOQT SETUP.
     let peer = async {
@@ -67,11 +98,10 @@ async fn publication_timeout_closes_quic_while_waiting_for_setup() {
                     Event::Connected => established = true,
                     Event::ConnectionLost { reason } => {
                         assert!(established, "expected an established QUIC session");
-                        assert!(
-                            matches!(reason, ConnectionError::ApplicationClosed(_)),
-                            "{reason:?}"
-                        );
-                        return;
+                        let ConnectionError::ApplicationClosed(close) = reason else {
+                            panic!("expected a QUIC application close, got {reason:?}");
+                        };
+                        return close.reason;
                     }
                     _ => {}
                 }
@@ -86,13 +116,14 @@ async fn publication_timeout_closes_quic_while_waiting_for_setup() {
             }
         }
     };
-    let (result, ()) = time::timeout(Duration::from_secs(5), async {
-        tokio::join!(client.push(&url, rx, None), peer)
+    let (result, close_reason) = time::timeout(Duration::from_secs(5), async {
+        tokio::join!(request(&client, &url), peer)
     })
     .await
     .expect("client must send CONNECTION_CLOSE on a setup timeout");
     assert!(
-        matches!(result, Err(MoqClientError::Timeout("publish setup"))),
+        matches!(result, Err(MoqClientError::Timeout(name)) if name == stage),
         "{result:?}"
     );
+    assert_eq!(close_reason.as_ref(), b"client timeout");
 }

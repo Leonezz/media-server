@@ -55,13 +55,7 @@ impl<T: WireTap> Session<'_, T> {
             self.engine.drive(clock_now());
             let mut next_deadline = self.flush().await?;
             let now = clock_now();
-            if !self.engine.is_setup_completed() {
-                if now >= self.setup_deadline {
-                    return Err(MoqClientError::Timeout("publish setup"));
-                }
-                next_deadline =
-                    Some(next_deadline.map_or(self.setup_deadline, |d| d.min(self.setup_deadline)));
-            } else {
+            if self.engine.is_setup_completed() {
                 if let Some(neg_deadline) = self
                     .engine
                     .publish_negotiation_deadline(self.config.setup_timeout)?
@@ -140,7 +134,7 @@ impl<T: WireTap> Session<'_, T> {
                 }
 
                 () = sleep_until_optional(next_deadline) => {
-                    self.engine.handle_timeout(clock_now());
+                    self.handle_timeout()?;
                 }
             }
         }

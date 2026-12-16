@@ -45,20 +45,13 @@ impl<T: WireTap> Session<'_, T> {
             }
 
             let now = clock_now();
-            if !self.engine.is_setup_completed() && now >= self.setup_deadline {
-                return Err(MoqClientError::Timeout("fetch setup"));
-            }
             if now >= overall_deadline {
                 return Err(MoqClientError::Timeout("standalone FETCH"));
             }
 
             self.engine.drive(now);
-            let cap = if self.engine.is_setup_completed() {
-                overall_deadline
-            } else {
-                overall_deadline.min(self.setup_deadline)
-            };
-            let next_deadline = self.flush().await?.map(|d| d.min(cap)).or(Some(cap));
+            let next = self.flush().await?;
+            let next_deadline = Some(next.map_or(overall_deadline, |d| d.min(overall_deadline)));
 
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -67,7 +60,7 @@ impl<T: WireTap> Session<'_, T> {
                 result = self.receive() => result?,
 
                 () = sleep_until_optional(next_deadline) => {
-                    self.engine.handle_timeout(clock_now());
+                    self.handle_timeout()?;
                 }
             }
         }
