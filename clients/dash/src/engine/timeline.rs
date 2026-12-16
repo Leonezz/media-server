@@ -2,11 +2,17 @@
 use chrono::DateTime;
 use dash_formats::{
     mpd::Mpd,
-    types::{MpdType, Period, SegmentTemplate},
+    types::{MpdType, SegmentTemplate},
 };
 
-use super::{MAX_DYNAMIC_WINDOW_SEGMENTS, MAX_MANIFEST_EXPANDED_SEGMENTS};
+use super::{
+    MAX_DYNAMIC_WINDOW_SEGMENTS, MAX_MANIFEST_EXPANDED_SEGMENTS, TrackSchedule,
+    selection::{Selection, select_representations_for},
+};
 use crate::errors::{DashClientError, DashClientResult};
+
+mod boundary;
+pub(super) use boundary::TrackExtent;
 
 pub(super) fn effective_period_start_secs(mpd: &Mpd, period_idx: usize) -> f64 {
     let mut acc = 0.0f64;
@@ -72,174 +78,59 @@ pub(super) fn period_elapsed_secs(mpd: &Mpd, period_idx: usize, now_unix_ms: i64
     Some(ref_ms.saturating_sub(ast_ms) as f64 / 1000.0 - period_start)
 }
 
-const SUBFRAME_BOUNDARY_TOLERANCE_SECS: f64 = 0.05;
+/// Shared by the selected tracks. Wall time and advertised media are distinct
+/// from the availability offset used to start a low-latency request.
+#[derive(Clone, Copy)]
+pub(super) struct PeriodClock {
+    live: bool,
+    duration: Option<f64>,
+    pub(super) elapsed: Option<f64>,
+    depth: Option<f64>,
+    has_successor: bool,
+    published_successor: bool,
+}
 
-pub(super) fn period_has_published_timeline(period: &Period) -> bool {
-    period.adaptation_sets.iter().any(|aset| {
-        aset.segment_template
-            .as_ref()
-            .is_some_and(|tpl| !tpl.timeline.is_empty())
-            || aset.representations.iter().any(|rep| {
-                rep.segment_template
-                    .as_ref()
-                    .is_some_and(|tpl| !tpl.timeline.is_empty())
+impl PeriodClock {
+    /// Determine the publication frontier once for the whole MPD during preflight.
+    pub(super) fn last_published(mpd: &Mpd, preferred: Option<&str>) -> Option<usize> {
+        if mpd.mpd_type != MpdType::Dynamic
+            || mpd
+                .availability_start_time
+                .as_deref()
+                .and_then(parse_rfc3339_ms)
+                .is_some()
+        {
+            return None;
+        }
+        // Fixed-duration announcements and unused Representations do not prove
+        // that the selected presentation has published its first segment.
+        mpd.periods.iter().rposition(|period| {
+            select_representations_for(period, preferred)
+                .is_ok_and(|(primary, _)| !primary.template.timeline.is_empty())
+        })
+    }
+
+    pub(super) fn new(mpd: &Mpd, idx: usize, now_ms: i64, published: Option<usize>) -> Self {
+        let live = mpd.mpd_type == MpdType::Dynamic;
+        let elapsed = live
+            .then(|| period_elapsed_secs(mpd, idx, now_ms))
+            .flatten();
+        Self {
+            live,
+            duration: period_bound_duration_secs(mpd, idx),
+            elapsed,
+            depth: mpd.time_shift_buffer_depth.map(|d| d.as_secs_f64()),
+            has_successor: idx + 1 < mpd.periods.len(),
+            published_successor: published.is_some_and(|last| last > idx),
+        }
+    }
+
+    fn closed(self) -> bool {
+        !self.live
+            || self.elapsed.map_or(self.published_successor, |now| {
+                self.duration.is_some_and(|end| now >= end)
             })
-    })
-}
-
-pub(super) fn later_period_has_published_timeline(mpd: &Mpd, period_idx: usize) -> bool {
-    mpd.periods
-        .get(period_idx.saturating_add(1)..)
-        .is_some_and(|rest| rest.iter().any(period_has_published_timeline))
-}
-
-fn template_timeline_covers_bound(
-    tpl: &SegmentTemplate,
-    duration_secs: f64,
-    later_period_started: bool,
-) -> bool {
-    if tpl.timeline.is_empty() || tpl.timescale == 0 {
-        return false;
     }
-    let Some(last) = tpl.timeline.last() else {
-        return false;
-    };
-    if last.r.is_some_and(|r| r < 0) {
-        return later_period_started;
-    }
-    let Ok(dur_ticks) = checked_secs_to_ticks_round(duration_secs, tpl.timescale) else {
-        return false;
-    };
-    let pto = tpl.presentation_time_offset.unwrap_or(0);
-    let first_t0 = tpl.timeline[0].t.unwrap_or(pto);
-    let base_t = compute_timeline_base_t(pto, first_t0, Some(dur_ticks), None);
-    let Some(period_end) = base_t.checked_add(dur_ticks) else {
-        return false;
-    };
-    let eval_ctx = TimelineEvalContext {
-        is_live: true,
-        later_period_started,
-        period_end: Some(period_end),
-        live_end: None,
-    };
-    let mut cur_t: Option<u64> = None;
-    let mut end_ticks = first_t0;
-    for (idx, entry) in tpl.timeline.iter().enumerate() {
-        let t0 = entry.t.or(cur_t).unwrap_or(pto);
-        let Ok(count) = resolve_timeline_entry_count(tpl, idx, t0, eval_ctx) else {
-            return false;
-        };
-        if count == 0 {
-            cur_t = Some(t0);
-            end_ticks = end_ticks.max(t0);
-            continue;
-        }
-        let Some(span) = count.checked_mul(entry.d) else {
-            return false;
-        };
-        let Some(next_t) = t0.checked_add(span) else {
-            return false;
-        };
-        cur_t = Some(next_t);
-        end_ticks = end_ticks.max(next_t);
-    }
-    timeline_end_covers_period(
-        tpl,
-        end_ticks,
-        period_end,
-        tpl.timescale as f64,
-        later_period_started,
-    )
-}
-
-fn period_explicit_timelines_cover_bound(
-    period: &Period,
-    duration_secs: f64,
-    later_period_started: bool,
-) -> bool {
-    let mut saw_template = false;
-    for aset in &period.adaptation_sets {
-        for rep in &aset.representations {
-            if let Some(tpl) = rep
-                .segment_template
-                .as_ref()
-                .or(aset.segment_template.as_ref())
-            {
-                saw_template = true;
-                if !template_timeline_covers_bound(tpl, duration_secs, later_period_started) {
-                    return false;
-                }
-            }
-        }
-    }
-    saw_template
-}
-
-fn period_uses_explicit_timeline(period: &Period) -> bool {
-    let mut saw_template = false;
-    for aset in &period.adaptation_sets {
-        for rep in &aset.representations {
-            if let Some(tpl) = rep
-                .segment_template
-                .as_ref()
-                .or(aset.segment_template.as_ref())
-            {
-                saw_template = true;
-                if tpl.timeline.is_empty() {
-                    return false;
-                }
-            }
-        }
-    }
-    saw_template
-}
-
-/// Availability offsets permit early requests, never an early Period change.
-pub(super) fn period_closed(mpd: &Mpd, period_idx: usize, now_unix_ms: i64) -> bool {
-    if mpd.mpd_type != MpdType::Dynamic {
-        return true;
-    }
-    if let Some(elapsed) = period_elapsed_secs(mpd, period_idx, now_unix_ms) {
-        return period_bound_duration_secs(mpd, period_idx)
-            .is_some_and(|duration| elapsed >= duration);
-    }
-    if period_idx + 1 >= mpd.periods.len() {
-        return false;
-    }
-    let Some(period) = mpd.periods.get(period_idx) else {
-        return false;
-    };
-    if !period_uses_explicit_timeline(period) {
-        return false;
-    }
-    let later_started = later_period_has_published_timeline(mpd, period_idx);
-    if let Some(duration) = period_bound_duration_secs(mpd, period_idx) {
-        period_explicit_timelines_cover_bound(period, duration, later_started) || later_started
-    } else {
-        later_started
-    }
-}
-
-pub(super) fn implied_fixed_duration_last_number(
-    tpl: &SegmentTemplate,
-    implied_duration_secs: f64,
-) -> DashClientResult<Option<u64>> {
-    if !tpl.timeline.is_empty() || tpl.timescale == 0 || implied_duration_secs <= 0.0 {
-        return Ok(None);
-    }
-    let Some(dur) = tpl.duration.filter(|&d| d > 0) else {
-        return Ok(None);
-    };
-    let count = checked_secs_to_ticks_ceil(implied_duration_secs, tpl.timescale)?
-        .div_ceil(dur)
-        .max(1);
-    let last = tpl
-        .start_number
-        .checked_add(count - 1)
-        .ok_or(DashClientError::InvalidManifest(
-            "Period segment number overflow",
-        ))?;
-    Ok(Some(last))
 }
 
 const TWO_POW_64_F64: f64 = 18_446_744_073_709_551_616.0;
@@ -313,30 +204,6 @@ fn compute_timeline_base_t(
         Some(_) => first_t0,
         None => pto,
     }
-}
-
-fn timeline_end_covers_period(
-    tpl: &SegmentTemplate,
-    timeline_end_ticks: u64,
-    period_end: u64,
-    timescale_f: f64,
-    later_period_started: bool,
-) -> bool {
-    if timeline_end_ticks >= period_end {
-        return true;
-    }
-    let Some(last) = tpl.timeline.last() else {
-        return false;
-    };
-    if last.r.is_some_and(|r| r < 0) {
-        return false;
-    }
-    let rem_ticks = period_end - timeline_end_ticks;
-    if rem_ticks >= last.d {
-        return false;
-    }
-    let rem_secs = (rem_ticks as f64) / timescale_f;
-    rem_secs <= SUBFRAME_BOUNDARY_TOLERANCE_SECS || later_period_started
 }
 
 #[derive(Clone, Copy)]
@@ -418,37 +285,41 @@ pub(super) struct SegmentWindow {
     pub(super) available: Vec<(u64, Option<u64>)>,
     pub(super) declared_through: Option<u64>,
     pub(super) covers_period: bool,
+    pub(super) period_closed: bool,
+    pub(super) extent: Option<TrackExtent>,
 }
 
 pub(super) fn expand_available_segments(
-    mpd: &Mpd,
-    period_idx: usize,
-    tpl: &SegmentTemplate,
+    clock: PeriodClock,
+    source: Selection<'_>,
     ll_cte: bool,
+    previous: Option<&TrackSchedule>,
     last_consumed: Option<u64>,
-    now_unix_ms: i64,
     remaining_budget: &mut usize,
 ) -> DashClientResult<SegmentWindow> {
+    let tpl = source.template;
     if tpl.timescale == 0 {
         return Err(DashClientError::InvalidManifest(
             "<SegmentTemplate> timescale must be non-zero",
         ));
     }
-    let is_live = mpd.mpd_type == MpdType::Dynamic;
+    let prior = previous
+        .filter(|track| track.representation.as_deref() == Some(source.rep.id.as_str()))
+        .and_then(|track| track.extent);
+    let is_live = clock.live;
     let timescale = tpl.timescale;
     let timescale_f = timescale as f64;
     let pto = tpl.presentation_time_offset.unwrap_or(0);
-    let period_dur = period_bound_duration_secs(mpd, period_idx);
-    let live_elapsed = if is_live {
-        let offset = if ll_cte {
-            tpl.availability_time_offset.unwrap_or(0.0).max(0.0)
+    let period_dur = clock.duration;
+    let elapsed = clock.elapsed;
+    let period_closed = clock.closed();
+    let live_elapsed = elapsed.map(|now| {
+        if ll_cte {
+            now + tpl.availability_time_offset.unwrap_or(0.0).max(0.0)
         } else {
-            0.0
-        };
-        period_elapsed_secs(mpd, period_idx, now_unix_ms).map(|elapsed| elapsed + offset)
-    } else {
-        None
-    };
+            now
+        }
+    });
 
     if !tpl.timeline.is_empty() {
         let first_t0 = tpl.timeline[0].t.unwrap_or(pto);
@@ -458,7 +329,11 @@ pub(super) fn expand_available_segments(
         let el_ticks = live_elapsed
             .map(|el| checked_secs_to_ticks_floor(el, timescale))
             .transpose()?;
-        let base_t = compute_timeline_base_t(pto, first_t0, dur_ticks, el_ticks);
+        // Resolve an unanchored media clock only once. Wall time and the first
+        // visible S can both change during a single Period.
+        let base_t = prior
+            .and_then(|extent| extent.origin(tpl))
+            .unwrap_or_else(|| compute_timeline_base_t(pto, first_t0, dur_ticks, el_ticks));
         let period_end = dur_ticks
             .map(|ticks| {
                 base_t
@@ -477,10 +352,9 @@ pub(super) fn expand_available_segments(
                     ))
             })
             .transpose()?;
-        let later_period_started = is_live && later_period_has_published_timeline(mpd, period_idx);
         let eval_ctx = TimelineEvalContext {
             is_live,
-            later_period_started,
+            later_period_started: clock.published_successor,
             period_end,
             live_end,
         };
@@ -517,31 +391,39 @@ pub(super) fn expand_available_segments(
             timeline_end_ticks = timeline_end_ticks.max(next_cur_t);
         }
 
-        let covers_period = period_end.is_none_or(|end| {
-            timeline_end_covers_period(
-                tpl,
-                timeline_end_ticks,
-                end,
-                timescale_f,
-                later_period_started,
-            )
-        });
-        let mut declared_through = (scan_num > tpl.start_number).then(|| scan_num - 1);
-        // An open-ended S declares repeats up to the known Period end even
-        // while only its current prefix is fetchable.
-        if let Some(end) = period_end
-            && end > timeline_end_ticks
-            && let Some(last) = tpl.timeline.last()
-            && last.r.is_some_and(|r| r < 0)
-        {
-            let missing = (end - timeline_end_ticks).div_ceil(last.d);
-            declared_through = Some(scan_num.checked_add(missing - 1).ok_or(
-                DashClientError::InvalidManifest("Period segment number overflow"),
-            )?);
-        }
+        let extent = TrackExtent::timeline(
+            tpl,
+            base_t,
+            timeline_end_ticks,
+            scan_num,
+            boundary::frame_ticks(source),
+        );
+        let published = (scan_num > tpl.start_number).then(|| scan_num - 1);
+        let settled = period_dur
+            .map(|seconds| extent.settled_through(seconds))
+            .transpose()?
+            .flatten();
+        let covers_period = settled.is_none_or(|end| published.is_some_and(|last| last >= end));
+        let open = tpl
+            .timeline
+            .last()
+            .is_some_and(|s| s.r.is_some_and(|r| r < 0));
+        // Finite S entries only declare what is published. An open repeat also
+        // declares the exact number of segments up to a known Period end.
+        let declared_through = if open {
+            published.max(settled)
+        } else {
+            published
+        };
+        let period_closed = period_closed
+            || (elapsed.is_none()
+                && clock.has_successor
+                && period_dur.is_some()
+                && !open
+                && covers_period);
         let window_start_ticks = if is_live {
-            if let Some(tsbd) = mpd.time_shift_buffer_depth {
-                let tsbd_ticks = checked_secs_to_ticks_ceil(tsbd.as_secs_f64(), timescale)?;
+            if let Some(tsbd) = clock.depth {
+                let tsbd_ticks = checked_secs_to_ticks_ceil(tsbd, timescale)?;
                 let mut edge = timeline_end_ticks;
                 if let (Some(elapsed), Some(el_ticks)) = (live_elapsed, el_ticks)
                     && period_dur.is_some_and(|d| elapsed >= d)
@@ -597,6 +479,8 @@ pub(super) fn expand_available_segments(
             available: out,
             declared_through,
             covers_period,
+            period_closed,
+            extent: Some(extent),
         });
     }
 
@@ -606,23 +490,25 @@ pub(super) fn expand_available_segments(
         ));
     }
     let Some(dur) = tpl.duration else {
-        return Ok(SegmentWindow::default());
+        return Ok(SegmentWindow {
+            extent: prior,
+            ..Default::default()
+        });
     };
     let seg_dur_secs = (dur as f64) / timescale_f;
 
+    let extent = TrackExtent::fixed(tpl, dur);
     let mut window = SegmentWindow {
         covers_period: true,
+        period_closed,
+        declared_through: period_dur
+            .map(|seconds| extent.settled_through(seconds))
+            .transpose()?
+            .flatten(),
+        extent: Some(extent),
         ..Default::default()
     };
-    if let Some(duration) = period_dur {
-        let count = checked_secs_to_ticks_ceil(duration, timescale)?
-            .div_ceil(dur)
-            .max(1);
-        window.declared_through = Some(tpl.start_number.checked_add(count - 1).ok_or(
-            DashClientError::InvalidManifest("Period segment number overflow"),
-        )?);
-    }
-    if is_live && (live_elapsed.is_some() || !period_closed(mpd, period_idx, now_unix_ms)) {
+    if is_live && (live_elapsed.is_some() || !period_closed) {
         if let Some(elapsed) = live_elapsed {
             let complete = period_dur.is_some_and(|end| elapsed >= end);
             if elapsed < seg_dur_secs && !complete {
@@ -644,8 +530,8 @@ pub(super) fn expand_available_segments(
                 return Ok(window);
             }
             let latest_k = avail_count - 1;
-            let tsbd_first_k = if let Some(tsbd) = mpd.time_shift_buffer_depth {
-                let min_elapsed = (elapsed - tsbd.as_secs_f64()).max(0.0);
+            let tsbd_first_k = if let Some(tsbd) = clock.depth {
+                let min_elapsed = (elapsed - tsbd).max(0.0);
                 let min_ticks = checked_secs_to_ticks_floor(min_elapsed, timescale)?;
                 min_ticks / dur
             } else {

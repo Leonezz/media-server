@@ -286,6 +286,19 @@ fn dash_engine_demuxes_separate_video_and_audio_adaptation_sets_without_moov_clo
     assert_eq!(lineage_seqs, seqs);
 }
 
-mod recovery;
+fn take_segment(engine: &mut DashPullEngine, expected: &str) {
+    let action = engine.next_action().unwrap();
+    let DashAction::FetchSegment {
+        number, url, role, ..
+    } = action
+    else {
+        panic!("expected {expected}, got {action:?}")
+    };
+    assert_eq!(url.path(), expected);
+    engine.note_segment_fetched(role, number);
+}
 
+mod layer_switch;
+mod period_refresh;
+mod recovery;
 mod timeline;

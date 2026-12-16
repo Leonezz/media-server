@@ -1,16 +1,19 @@
-//! Select tracks and build the request queue for a single Period.
+//! Validate selected tracks and build the request queue for a single Period.
+use std::{collections::HashSet, time::Duration};
+
+use dash_formats::{
+    mpd::Mpd,
+    types::{AdaptationSet, MpdType, Period, Representation, SegmentTemplate},
+};
+use url::Url;
+
 use super::{
     DashAction, DashPullEngine, DashPullMode, DashTrackRole, DashTrackState,
     MAX_MANIFEST_EXPANDED_SEGMENTS, MIN_RELOAD_FLOOR_SECS, TrackSchedule,
-    timeline::expand_available_segments,
+    selection::{Selection, select_representations_for},
+    timeline::{PeriodClock, expand_available_segments},
 };
 use crate::errors::{DashClientError, DashClientResult};
-use dash_formats::{
-    mpd::Mpd,
-    types::{AdaptationSet, ContentType, MpdType, Period, Representation, SegmentTemplate},
-};
-use std::{collections::HashSet, time::Duration};
-use url::Url;
 
 impl DashPullEngine {
     /// Validate all Periods, selected AdaptationSets, `<SegmentTimeline>` entries, and checked
@@ -27,35 +30,38 @@ impl DashPullEngine {
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
         let mut join_period = None;
+        let active = self.matching_period(mpd, preferred_layer);
+        let published = PeriodClock::last_published(mpd, preferred_layer);
         if let Some(update) = mpd.minimum_update_period {
             reload_delay(update.as_secs_f64())?;
         }
         for (period_idx, period) in mpd.periods.iter().enumerate() {
             let (primary, audio) = select_representations_for(period, preferred_layer)?;
-            for (idx, (aset, rep)) in std::iter::once(primary).chain(audio).enumerate() {
-                let tpl = rep
-                    .segment_template
-                    .as_ref()
-                    .or(aset.segment_template.as_ref())
-                    .ok_or(DashClientError::MissingSegmentTemplate)?;
+            let clock = PeriodClock::new(mpd, period_idx, now_unix_ms, published);
+            for (idx, selected) in std::iter::once(primary).chain(audio).enumerate() {
+                let previous = if active != Some(period_idx) {
+                    None
+                } else if idx == 0 {
+                    Some(&self.primary.schedule)
+                } else {
+                    self.audio.as_ref().map(|track| &track.schedule)
+                };
+                let Selection {
+                    rep, template: tpl, ..
+                } = selected;
                 tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))?;
-                let ll = self.mode == DashPullMode::AutoLowLatency
-                    && is_live
-                    && tpl.availability_time_complete == Some(false);
+                let ll = selected.chunked(self.mode, is_live);
                 let window = expand_available_segments(
-                    mpd,
-                    period_idx,
-                    tpl,
+                    clock,
+                    selected,
                     ll,
+                    previous,
                     None,
-                    now_unix_ms,
                     &mut remaining_budget,
                 )?;
-                let can_join_period =
-                    match super::timeline::period_elapsed_secs(mpd, period_idx, now_unix_ms) {
-                        Some(elapsed) => elapsed >= 0.0,
-                        None => !tpl.timeline.is_empty(),
-                    };
+                let can_join_period = clock
+                    .elapsed
+                    .map_or(!tpl.timeline.is_empty(), |elapsed| elapsed >= 0.0);
                 if idx == 0
                     && is_live
                     && !self.primary.schedule.initial_sync_done
@@ -63,7 +69,7 @@ impl DashPullEngine {
                 {
                     let deferred = !ll
                         && tpl.availability_time_complete == Some(false)
-                        && !super::timeline::period_closed(mpd, period_idx, now_unix_ms);
+                        && !window.period_closed;
                     if window.available.len() > usize::from(deferred) {
                         join_period = Some(period_idx);
                     }
@@ -81,13 +87,13 @@ impl DashPullEngine {
     ) -> DashClientResult<()> {
         for period in &mpd.periods {
             let (primary, audio) = select_representations_for(period, preferred_layer)?;
-            for (aset, rep) in std::iter::once(primary).chain(audio) {
+            for selected in std::iter::once(primary).chain(audio) {
+                let Selection {
+                    aset,
+                    rep,
+                    template: tpl,
+                } = selected;
                 let base = resolve_representation_base_url(fetched_url, mpd, period, aset, rep)?;
-                let tpl = rep
-                    .segment_template
-                    .as_ref()
-                    .or(aset.segment_template.as_ref())
-                    .ok_or(DashClientError::MissingSegmentTemplate)?;
                 if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
                     join_preserving_query(&base, &init_rel)?;
                 }
@@ -97,19 +103,14 @@ impl DashPullEngine {
                         .first()
                         .and_then(|e| e.t)
                         .unwrap_or_else(|| tpl.presentation_time_offset.unwrap_or(0));
-                    if let Some(media_rel) = tpl.resolve_media(
-                        &rep.id,
-                        Some(rep.bandwidth),
-                        tpl.start_number,
-                        Some(sample_time),
-                    )? {
-                        join_preserving_query(&base, &media_rel)?;
-                    }
+                    let media_rel = selected.media(tpl.start_number, Some(sample_time))?;
+                    join_preserving_query(&base, &media_rel)?;
                 }
             }
         }
         Ok(())
     }
+
     pub(super) fn schedule_current_period(
         &mut self,
         fetched_url: &Url,
@@ -132,7 +133,12 @@ impl DashPullEngine {
             fetched_url,
             mpd,
             period_idx,
-            now_unix_ms,
+            clock: PeriodClock::new(
+                mpd,
+                period_idx,
+                now_unix_ms,
+                PeriodClock::last_published(mpd, self.preferred_layer.as_deref()),
+            ),
             remaining_budget,
         };
         let continuing = self.primary.schedule.initial_sync_done;
@@ -148,14 +154,15 @@ impl DashPullEngine {
         } else {
             if let Some(audio) = self.audio.as_mut() {
                 let track = &mut audio.schedule;
-                if let Some((number, count)) = track.outstanding() {
+                let pending = track.outstanding();
+                if let Some((number, count)) = pending {
                     if require_complete {
                         return Err(DashClientError::MissingSegment { number });
                     }
                     self.segments_skipped = self.segments_skipped.saturating_add(count);
                 }
-                track.reset_for_new_period();
-                track.covers_period = true;
+                track.reset_for_new_period(pending.is_some());
+                track.period_complete = true;
             }
             None
         };
@@ -181,7 +188,7 @@ impl DashPullEngine {
             || audio_plan
                 .as_ref()
                 .is_some_and(|ap| !ap.segments.is_empty());
-        if !has_media_segments && self.can_advance(mpd, now_unix_ms) {
+        if !has_media_segments && self.can_advance(mpd) {
             return Ok(());
         }
 
@@ -255,51 +262,10 @@ impl DashPullEngine {
     }
 }
 
-pub(super) type Selection<'a> = (&'a AdaptationSet, &'a Representation);
-
 fn reload_delay(seconds: f64) -> DashClientResult<Duration> {
     httpfmp4_client::segmented::reload_duration(seconds).ok_or(DashClientError::InvalidManifest(
         "reload delay exceeds the timer range",
     ))
-}
-
-pub(super) fn select_representations_for<'a>(
-    period: &'a Period,
-    preferred_layer: Option<&str>,
-) -> DashClientResult<(Selection<'a>, Option<Selection<'a>>)> {
-    let primary_aset = period
-        .adaptation_sets
-        .iter()
-        .find(|a| !a.representations.is_empty() && (is_muxed_aset(a) || is_video_aset(a)))
-        .or_else(|| {
-            period
-                .adaptation_sets
-                .iter()
-                .find(|a| !a.representations.is_empty() && is_audio_aset(a))
-        })
-        .or_else(|| {
-            period
-                .adaptation_sets
-                .iter()
-                .find(|a| !a.representations.is_empty())
-        })
-        .ok_or(DashClientError::EmptyManifest)?;
-
-    let primary_rep = pick_representation(primary_aset, preferred_layer);
-
-    let audio_pair = if !is_muxed_aset(primary_aset) && !is_pure_audio_aset(primary_aset) {
-        period
-            .adaptation_sets
-            .iter()
-            .find(|a| {
-                !std::ptr::eq(*a, primary_aset) && !a.representations.is_empty() && is_audio_aset(a)
-            })
-            .map(|aset| (aset, pick_representation(aset, None)))
-    } else {
-        None
-    };
-
-    Ok(((primary_aset, primary_rep), audio_pair))
 }
 
 struct TrackSchedulePlan {
@@ -316,7 +282,7 @@ struct PeriodPlan<'a> {
     fetched_url: &'a Url,
     mpd: &'a Mpd,
     period_idx: usize,
-    now_unix_ms: i64,
+    clock: PeriodClock,
     remaining_budget: &'a mut usize,
 }
 
@@ -325,7 +291,7 @@ impl PeriodPlan<'_> {
         &mut self,
         role: DashTrackRole,
         track: &mut TrackSchedule,
-        (aset, rep): Selection<'_>,
+        selected: Selection<'_>,
     ) -> DashClientResult<TrackSchedulePlan> {
         let mut newly_skipped = 0;
         let Self {
@@ -334,19 +300,18 @@ impl PeriodPlan<'_> {
             fetched_url,
             mpd,
             period_idx,
-            now_unix_ms,
+            clock,
             ref mut remaining_budget,
         } = *self;
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let period = &mpd.periods[period_idx];
 
+        let Selection {
+            aset,
+            rep,
+            template: tpl,
+        } = selected;
         let base = resolve_representation_base_url(fetched_url, mpd, period, aset, rep)?;
-
-        let tpl = rep
-            .segment_template
-            .as_ref()
-            .or(aset.segment_template.as_ref())
-            .ok_or(DashClientError::MissingSegmentTemplate)?;
 
         let init_url =
             if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
@@ -360,24 +325,22 @@ impl PeriodPlan<'_> {
                 None
             };
 
-        let ll_cte = mode == DashPullMode::AutoLowLatency
-            && is_live
-            && tpl.availability_time_complete == Some(false);
+        let ll_cte = selected.chunked(mode, is_live);
 
         let target_seg_secs = estimate_target_seg_secs(tpl);
         let window = expand_available_segments(
-            mpd,
-            period_idx,
-            tpl,
+            clock,
+            selected,
             ll_cte,
+            Some(track),
             track.last_consumed_number,
-            now_unix_ms,
             remaining_budget,
         )?;
 
         let mut available = window.available;
-        let has_video = !is_pure_audio_aset(aset);
-        track.covers_period = window.covers_period;
+        let has_video = !selected.audio_only();
+        track.period_complete = window.period_closed && window.covers_period;
+        track.extent = window.extent;
         track.declared_through = track.declared_through.max(window.declared_through);
         if role == DashTrackRole::Primary
             && has_video
@@ -471,7 +434,7 @@ impl PeriodPlan<'_> {
             track.missing_attempts.retain(|&num, _| num >= min_msn);
         }
 
-        let active = is_live && !super::timeline::period_closed(mpd, period_idx, now_unix_ms);
+        let active = is_live && !window.period_closed;
         if active && !ll_cte && tpl.availability_time_complete == Some(false) {
             // In standard non-CTE mode, avoid blocking on the still-active trailing CTE segment.
             available.pop();
@@ -492,11 +455,8 @@ impl PeriodPlan<'_> {
         for (offset, (number, seg_time)) in available[start_idx..].iter().enumerate() {
             let abs_idx = start_idx + offset;
             let is_newer = track.last_consumed_number.is_none_or(|last| *number > last);
-            if is_newer
-                && !track.consumed_segments.contains(number)
-                && let Some(media_rel) =
-                    tpl.resolve_media(&rep.id, Some(rep.bandwidth), *number, *seg_time)?
-            {
+            if is_newer && !track.consumed_segments.contains(number) {
+                let media_rel = selected.media(*number, *seg_time)?;
                 let seg_url = join_preserving_query(&base, &media_rel)?;
                 track.next_expected_number.get_or_insert(*number);
                 track.declared_through = track.declared_through.max(Some(*number));
@@ -520,62 +480,6 @@ impl PeriodPlan<'_> {
             ll_cte,
             target_seg_secs,
         })
-    }
-}
-
-fn is_muxed_aset(a: &AdaptationSet) -> bool {
-    matches!(a.content_type, Some(ContentType::Muxed))
-}
-
-fn is_video_aset(a: &AdaptationSet) -> bool {
-    matches!(a.content_type, Some(ContentType::Video))
-        || a.mime_type
-            .as_deref()
-            .is_some_and(|m| m.starts_with("video/"))
-        || a.representations.iter().any(|r| {
-            r.mime_type
-                .as_deref()
-                .is_some_and(|m| m.starts_with("video/"))
-                || r.width.is_some()
-                || r.height.is_some()
-        })
-}
-
-fn is_audio_aset(a: &AdaptationSet) -> bool {
-    matches!(a.content_type, Some(ContentType::Audio))
-        || a.mime_type
-            .as_deref()
-            .is_some_and(|m| m.starts_with("audio/"))
-        || a.representations.iter().any(|r| {
-            r.mime_type
-                .as_deref()
-                .is_some_and(|m| m.starts_with("audio/"))
-                || r.audio_sampling_rate.is_some()
-        })
-}
-
-fn is_pure_audio_aset(a: &AdaptationSet) -> bool {
-    is_audio_aset(a) && !is_video_aset(a) && !is_muxed_aset(a)
-}
-
-fn pick_representation<'a>(aset: &'a AdaptationSet, preferred: Option<&str>) -> &'a Representation {
-    if let Some(wanted) = preferred {
-        let needle = format!("layers/{wanted}/");
-        aset.representations
-            .iter()
-            .find(|r| {
-                r.id == wanted
-                    || r.base_url
-                        .as_deref()
-                        .is_some_and(|u| u.contains(&needle) || u == wanted)
-            })
-            .or_else(|| aset.representations.iter().max_by_key(|r| r.bandwidth))
-            .unwrap_or(&aset.representations[0])
-    } else {
-        aset.representations
-            .iter()
-            .max_by_key(|r| r.bandwidth)
-            .unwrap_or(&aset.representations[0])
     }
 }
 

@@ -28,18 +28,6 @@ fn live_periods(second_start: u64, include_first: bool, depth: u64, low_latency:
     )
 }
 
-fn take_segment(engine: &mut DashPullEngine, expected: &str) {
-    let action = engine.next_action().unwrap();
-    let DashAction::FetchSegment {
-        number, url, role, ..
-    } = action
-    else {
-        panic!("expected {expected}, got {action:?}")
-    };
-    assert_eq!(url.path(), expected);
-    engine.note_segment_fetched(role, number);
-}
-
 #[test]
 fn eviction_settles_the_whole_period_including_unavailable_and_deferred_segments() {
     let url = Url::parse("https://example.org/manifest.mpd").unwrap();
@@ -632,7 +620,13 @@ fn incremental_timeline_and_open_fixed_duration_eviction_settle_missing_tail() {
         engine.schedule_manifest_at(&url, inc_p0, 2500).unwrap();
         take_segment(&mut engine, "/p0-1.m4s");
         take_segment(&mut engine, "/p0-2.m4s");
-        assert!(!engine.primary.schedule.covers_period);
+        let schedule = &engine.primary.schedule;
+        assert!(!schedule.period_complete);
+        assert_eq!(schedule.declared_through, Some(2));
+        assert_eq!(
+            schedule.extent.unwrap().settled_through(10.0).unwrap(),
+            Some(3)
+        );
         assert!(engine.primary.schedule.outstanding().is_none());
 
         let res = engine.schedule_manifest_at(&url, inc_evicted, 12_000);

@@ -6,18 +6,16 @@ use std::{
 };
 
 use client_utils::tap::TapSequencer;
-use dash_formats::{
-    mpd::Mpd,
-    parser::parse_mpd,
-    types::{MpdType, Period, SegmentTemplate},
-};
+use dash_formats::{mpd::Mpd, parser::parse_mpd, types::MpdType};
 use httpfmp4_client::{engine::HttpFmp4DemuxEngine, segmented::TrackInput};
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
 
 use crate::errors::{DashClientError, DashClientResult};
 
+mod period;
 mod plan;
+mod selection;
 mod timeline;
 
 const MIN_RELOAD_FLOOR_SECS: f64 = 0.15;
@@ -83,7 +81,8 @@ struct TrackSchedule {
     next_expected_number: Option<u64>,
     // The queue contains only the currently fetchable subset.
     declared_through: Option<u64>,
-    covers_period: bool,
+    period_complete: bool,
+    extent: Option<timeline::TrackExtent>,
     representation: Option<String>,
     missing_attempts: HashMap<u64, u8>,
     initial_sync_done: bool,
@@ -93,25 +92,25 @@ struct TrackSchedule {
 impl TrackSchedule {
     /// First outstanding number and count, including requests not yet issued.
     fn outstanding(&self) -> Option<(u64, u64)> {
+        self.outstanding_through(self.declared_through)
+    }
+
+    fn outstanding_through(&self, last: Option<u64>) -> Option<(u64, u64)> {
         let first = self.next_expected_number?;
-        let last = self.declared_through?;
+        let last = last?;
         if first > last || self.last_consumed_number == Some(u64::MAX) {
             return None;
         }
         Some((first, (last - first).saturating_add(1)))
     }
 
-    fn reset_for_new_period(&mut self) {
-        self.awaiting_video_keyframe |= self.outstanding().is_some();
-        self.committed_init_url = None;
-        self.consumed_segments.clear();
-        self.last_consumed_number = None;
-        self.next_expected_number = None;
-        self.declared_through = None;
-        self.covers_period = false;
-        self.representation = None;
-        self.missing_attempts.clear();
-        // An empty Period (or its init alone) does not finish initial sync.
+    fn reset_for_new_period(&mut self, gap: bool) {
+        // Only an actual media join carries over to subsequent Periods.
+        *self = Self {
+            initial_sync_done: self.initial_sync_done,
+            awaiting_video_keyframe: self.awaiting_video_keyframe || gap,
+            ..Default::default()
+        };
     }
 
     fn mark_segment_consumed(&mut self, number: u64) {
@@ -388,8 +387,8 @@ impl DashPullEngine {
             return Ok(next);
         }
         if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
-            while self.can_advance(&mpd, now_ms) {
-                self.advance_to_period(&mpd, self.active_period_idx + 1)?;
+            while self.can_advance(&mpd) {
+                self.advance_to_period(&mpd, self.active_period_idx + 1, None)?;
                 let mut budget = self.mpd_remaining_budget;
                 let res = self.schedule_current_period(&url, &mpd, now_ms, &mut budget);
                 self.mpd_remaining_budget = budget;
@@ -542,146 +541,6 @@ impl DashPullEngine {
         Ok(())
     }
 
-    pub(super) fn can_advance(&self, mpd: &Mpd, now_ms: i64) -> bool {
-        self.active_period_idx + 1 < mpd.periods.len()
-            && timeline::period_closed(mpd, self.active_period_idx, now_ms)
-            && (self.static_seen
-                || (self.primary.schedule.covers_period
-                    && self
-                        .audio
-                        .as_ref()
-                        .is_none_or(|track| track.schedule.covers_period)))
-            && !self.has_pending_retry()
-    }
-
-    fn advance_to_period(&mut self, mpd: &Mpd, next_idx: usize) -> DashClientResult<()> {
-        // A sliding MPD can evict an entire Period during a reload. Settle
-        // both tracks before a new Period can reuse their segment numbers.
-        self.check_pending_segments()?;
-        self.segments_skipped = self
-            .outstanding()
-            .fold(self.segments_skipped, |sum, (_, count)| {
-                sum.saturating_add(count)
-            });
-        self.active_period_idx = next_idx;
-        self.active_period_id = mpd.periods.get(next_idx).and_then(|p| p.id.clone());
-        self.primary.schedule.reset_for_new_period();
-        if let Some(ref mut audio) = self.audio {
-            audio.schedule.reset_for_new_period();
-        }
-        Ok(())
-    }
-
-    fn settle_evicted_period(
-        &mut self,
-        previous: &Mpd,
-        next_mpd: &Mpd,
-        next_idx: usize,
-    ) -> DashClientResult<()> {
-        let prev_idx = self.active_period_idx;
-        let implied_dur = if timeline::period_bound_duration_secs(previous, prev_idx).is_none() {
-            let prev_start = timeline::effective_period_start_secs(previous, prev_idx);
-            next_mpd
-                .periods
-                .first()
-                .and_then(|p| p.start)
-                .map(|s| s.as_secs_f64() - prev_start)
-                .filter(|&d| d > 0.0)
-        } else {
-            None
-        };
-
-        let (prev_primary_tpl, prev_audio_tpl) = previous
-            .periods
-            .get(prev_idx)
-            .and_then(|p| plan::select_representations_for(p, self.preferred_layer.as_deref()).ok())
-            .map_or((None, None), |((p_aset, p_rep), audio_opt)| {
-                let p_tpl = p_rep
-                    .segment_template
-                    .as_ref()
-                    .or(p_aset.segment_template.as_ref());
-                let a_tpl = audio_opt.and_then(|(a_aset, a_rep)| {
-                    a_rep
-                        .segment_template
-                        .as_ref()
-                        .or(a_aset.segment_template.as_ref())
-                });
-                (p_tpl, a_tpl)
-            });
-
-        let primary_settlement = compute_evicted_track_settlement(
-            &self.primary.schedule,
-            prev_primary_tpl,
-            implied_dur,
-        )?;
-        let audio_settlement = match &self.audio {
-            Some(audio) => Some(compute_evicted_track_settlement(
-                &audio.schedule,
-                prev_audio_tpl,
-                implied_dur,
-            )?),
-            None => None,
-        };
-
-        if self.require_complete {
-            let earliest_missing = [
-                primary_settlement.and_then(|(first, last)| (first <= last).then_some(first)),
-                audio_settlement
-                    .flatten()
-                    .and_then(|(first, last)| (first <= last).then_some(first)),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-            if let Some(number) = earliest_missing {
-                return Err(DashClientError::MissingSegment { number });
-            }
-        }
-
-        if let Some((first, last)) = primary_settlement {
-            self.primary
-                .schedule
-                .next_expected_number
-                .get_or_insert(first);
-            self.primary.schedule.declared_through =
-                self.primary.schedule.declared_through.max(Some(last));
-        }
-        if let (Some(audio), Some(Some((first, last)))) = (&mut self.audio, audio_settlement) {
-            audio.schedule.next_expected_number.get_or_insert(first);
-            audio.schedule.declared_through = audio.schedule.declared_through.max(Some(last));
-        }
-
-        self.advance_to_period(next_mpd, next_idx)
-    }
-
-    fn sync_active_period(&mut self, mpd: &Mpd, join: Option<usize>) -> DashClientResult<()> {
-        if mpd.periods.is_empty() {
-            return Err(DashClientError::EmptyManifest);
-        }
-        let Some((_, previous, _)) = self.last_mpd.clone() else {
-            self.active_period_idx = join.unwrap_or(0);
-            self.active_period_id = mpd.periods[self.active_period_idx].id.clone();
-            return Ok(());
-        };
-        let found = if let Some(id) = &self.active_period_id {
-            mpd.periods.iter().position(|p| p.id.as_ref() == Some(id))
-        } else {
-            find_matching_anonymous_period(
-                &previous,
-                self.active_period_idx,
-                mpd,
-                self.primary.schedule.last_consumed_number,
-            )
-        };
-        if let Some(idx) = found
-            && join.is_none_or(|desired| desired == idx)
-        {
-            self.active_period_idx = idx;
-            return Ok(());
-        }
-        self.settle_evicted_period(&previous, mpd, join.unwrap_or(0))
-    }
-
     fn schedule_mpd(
         &mut self,
         fetched_url: &Url,
@@ -699,191 +558,14 @@ impl DashPullEngine {
                 self.schedule_current_period(fetched_url, mpd, now_unix_ms, &mut remaining_budget);
             self.mpd_remaining_budget = remaining_budget;
             res?;
-            if !self.queue.is_empty() || !self.can_advance(mpd, now_unix_ms) {
+            if !self.queue.is_empty() || !self.can_advance(mpd) {
                 break;
             }
             // Current period has 0 unconsumed segments and a subsequent Period is present in the MPD.
-            self.advance_to_period(mpd, self.active_period_idx + 1)?;
+            self.advance_to_period(mpd, self.active_period_idx + 1, None)?;
         }
         Ok(())
     }
-}
-
-fn compute_evicted_track_settlement(
-    schedule: &TrackSchedule,
-    prev_tpl: Option<&SegmentTemplate>,
-    implied_dur: Option<f64>,
-) -> DashClientResult<Option<(u64, u64)>> {
-    let mut effective_last = schedule.declared_through;
-    if schedule.initial_sync_done {
-        if let (Some(dur), Some(tpl)) = (implied_dur, prev_tpl)
-            && let Some(implied_last) = timeline::implied_fixed_duration_last_number(tpl, dur)?
-        {
-            effective_last = effective_last.max(Some(implied_last));
-        }
-        if !schedule.covers_period {
-            let unreached_tail = schedule
-                .declared_through
-                .map(|d| d.saturating_add(1))
-                .or(schedule.next_expected_number)
-                .or_else(|| schedule.last_consumed_number.map(|n| n.saturating_add(1)))
-                .or_else(|| prev_tpl.map(|t| t.start_number));
-            effective_last = effective_last.max(unreached_tail);
-        }
-    }
-    let first = schedule
-        .next_expected_number
-        .or_else(|| schedule.last_consumed_number.map(|n| n.saturating_add(1)))
-        .or_else(|| {
-            if schedule.initial_sync_done {
-                prev_tpl.map(|t| t.start_number)
-            } else {
-                None
-            }
-        });
-    match (first, effective_last) {
-        (Some(first), Some(last)) if schedule.last_consumed_number != Some(u64::MAX) => {
-            Ok(Some((first, last)))
-        }
-        _ => Ok(None),
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct TemplateIdentity<'a> {
-    aset_base_url: Option<&'a str>,
-    initialization: Option<&'a str>,
-    media: Option<&'a str>,
-    start_number: u64,
-    timescale: u64,
-    presentation_time_offset: Option<u64>,
-    duration: Option<u64>,
-}
-
-#[derive(PartialEq, Eq)]
-struct AnonymousPeriodIdentity<'a> {
-    base_url: Option<&'a str>,
-    primary: Option<TemplateIdentity<'a>>,
-    audio: Option<TemplateIdentity<'a>>,
-}
-
-fn anonymous_period_identity<'a>(period: &'a Period) -> AnonymousPeriodIdentity<'a> {
-    fn extract<'a>((aset, rep): plan::Selection<'a>) -> Option<TemplateIdentity<'a>> {
-        let tpl = rep
-            .segment_template
-            .as_ref()
-            .or(aset.segment_template.as_ref())?;
-        Some(TemplateIdentity {
-            aset_base_url: aset.base_url.as_deref(),
-            initialization: tpl.initialization.as_deref(),
-            media: tpl.media.as_deref(),
-            start_number: tpl.start_number,
-            timescale: tpl.timescale,
-            presentation_time_offset: tpl.presentation_time_offset,
-            duration: tpl.duration,
-        })
-    }
-    let (primary, audio) = match plan::select_representations_for(period, None) {
-        Ok((p, a)) => (extract(p), a.and_then(extract)),
-        Err(_) => (None, None),
-    };
-    AnonymousPeriodIdentity {
-        base_url: period.base_url.as_deref(),
-        primary,
-        audio,
-    }
-}
-
-fn timeline_reset_below_consumed(period: &Period, last_consumed: Option<u64>) -> bool {
-    let Some(last) = last_consumed else {
-        return false;
-    };
-    let Ok(((aset, rep), _)) = plan::select_representations_for(period, None) else {
-        return false;
-    };
-    let Some(tpl) = rep
-        .segment_template
-        .as_ref()
-        .or(aset.segment_template.as_ref())
-    else {
-        return false;
-    };
-    if tpl.timeline.is_empty() || last <= tpl.start_number {
-        return false;
-    }
-    let mut total = 0u64;
-    for entry in &tpl.timeline {
-        let Some(r) = entry.r else {
-            total = total.saturating_add(1);
-            continue;
-        };
-        if r < 0 {
-            return false;
-        }
-        total = total.saturating_add((r as u64).saturating_add(1));
-    }
-    tpl.start_number.saturating_add(total) <= last
-}
-
-fn find_matching_anonymous_period(
-    prev_mpd: &Mpd,
-    prev_idx: usize,
-    next_mpd: &Mpd,
-    primary_last_consumed: Option<u64>,
-) -> Option<usize> {
-    let prev_p = prev_mpd.periods.get(prev_idx)?;
-    if prev_p.id.is_some() {
-        return None;
-    }
-    let prev_id = anonymous_period_identity(prev_p);
-    let prev_eff_start = timeline::effective_period_start_secs(prev_mpd, prev_idx);
-
-    let matches_candidate = |next_idx: usize, next_p: &Period| -> bool {
-        if next_p.id.is_some() {
-            return false;
-        }
-        if let (Some(d1), Some(d2)) = (prev_p.duration, next_p.duration)
-            && d1 != d2
-        {
-            return false;
-        }
-        let start_ok = match (prev_p.start, next_p.start) {
-            (Some(s1), Some(s2)) => s1 == s2,
-            (Some(s1), None) => {
-                timeline::effective_period_start_secs(next_mpd, next_idx) == s1.as_secs_f64()
-            }
-            (None, Some(s2)) => prev_eff_start == s2.as_secs_f64(),
-            (None, None) => true,
-        };
-        if !start_ok || anonymous_period_identity(next_p) != prev_id {
-            return false;
-        }
-        if prev_p.start.is_none()
-            && next_p.start.is_none()
-            && timeline_reset_below_consumed(next_p, primary_last_consumed)
-        {
-            return false;
-        }
-        true
-    };
-
-    // Prefer a candidate that also preserves effective Period start time when multiple
-    // anonymous Periods share the same template identity.
-    next_mpd
-        .periods
-        .iter()
-        .enumerate()
-        .position(|(idx, p)| {
-            matches_candidate(idx, p)
-                && timeline::effective_period_start_secs(next_mpd, idx) == prev_eff_start
-        })
-        .or_else(|| {
-            next_mpd
-                .periods
-                .iter()
-                .enumerate()
-                .position(|(idx, p)| matches_candidate(idx, p))
-        })
 }
 
 #[cfg(test)]
