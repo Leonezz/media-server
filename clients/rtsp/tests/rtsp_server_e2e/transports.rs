@@ -231,13 +231,22 @@ async fn test_rtsp_udp_unicast_multicodec_e2e() {
 
 #[tokio::test]
 async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a_large_frame() {
-    use client_utils::tap::WireTap;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use client_utils::{errors::ClientUtilsError, sink::ClientControl, tap::WireTap};
     use codec_common::video::VideoFrameUnit;
     use media_core::MediaFrame;
+    use rtsp_client::errors::RtspClientError;
     use tokio_util::sync::CancellationToken;
 
-    struct StopOnRtp(CancellationToken);
-    impl WireTap for StopOnRtp {
+    struct CancelOnRtp {
+        cancel: CancellationToken,
+        rtp_sent: Arc<AtomicUsize>,
+    }
+    impl WireTap for CancelOnRtp {
         const ENABLED: bool = true;
 
         fn on_event(&mut self, _: std::time::Instant, event: TapEvent) {
@@ -249,16 +258,31 @@ async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a
                     ..
                 }
             ) {
-                self.0.cancel();
+                self.rtp_sent.fetch_add(1, Ordering::Relaxed);
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    struct StopControlOnRtp(tokio::sync::mpsc::Sender<ClientControl>);
+    impl WireTap for StopControlOnRtp {
+        const ENABLED: bool = true;
+
+        fn on_event(&mut self, _: std::time::Instant, event: TapEvent) {
+            if matches!(
+                event,
+                TapEvent::TransportUnit {
+                    direction: TapDir::Tx,
+                    kind: TapTransportKind::Rtp { .. },
+                    ..
+                }
+            ) {
+                let _ = self.0.try_send(ClientControl::Stop);
             }
         }
     }
 
     let env = TestRtspEnv::start().await;
-    let url = format!("rtsp://{}/live/cancel-batch", env.addr);
-    let config = RtspClientConfig::default();
-    let stop = StopOnRtp(config.session.cancellation.clone());
-    let (tx, task) = start_publisher(&url, RtspClient::new(config).with_tap(stop), None);
     let mut seq = build_codec_opus_sequence(VideoCodecCommon::VP8);
     let MediaFrame::Video {
         payload: VideoFrameUnit::Vp8 { frame },
@@ -270,6 +294,36 @@ async fn recording_cancellation_during_first_batch_does_not_submit_the_rest_of_a
     let mut large = frame.to_vec();
     large.resize(512 * 1024, 0x77);
     *frame = large.into();
+
+    // Hard CancellationToken cancellation returns Err(Cancelled) after the first 32-packet batch.
+    let url = format!("rtsp://{}/live/cancel-batch", env.addr);
+    let config = RtspClientConfig::default();
+    let rtp_sent = Arc::new(AtomicUsize::new(0));
+    let tap = CancelOnRtp {
+        cancel: config.session.cancellation.clone(),
+        rtp_sent: rtp_sent.clone(),
+    };
+    let (tx, task) = start_publisher(&url, RtspClient::new(config).with_tap(tap), None);
+    send_frames(&tx, seq.clone()).await;
+    let err = tokio::time::timeout(Duration::from_secs(4), task)
+        .await
+        .expect("RTSP client timed out")
+        .expect("RTSP client task panicked")
+        .expect_err("hard cancellation must return Err(Cancelled)");
+    assert!(matches!(
+        err,
+        RtspClientError::ClientUtils(ClientUtilsError::Cancelled)
+    ));
+    assert_eq!(rtp_sent.load(Ordering::Relaxed), 32);
+
+    // Requested ClientControl::Stop also stops after the first 32-packet batch and returns Ok(report).
+    let url = format!("rtsp://{}/live/stop-batch", env.addr);
+    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(1);
+    let (tx, task) = start_publisher(
+        &url,
+        RtspClient::default().with_tap(StopControlOnRtp(ctrl_tx)),
+        Some(ctrl_rx),
+    );
     send_frames(&tx, seq.clone()).await;
     let report = finish(task).await;
     assert_eq!(report.rtp_packets_sent, 32);
