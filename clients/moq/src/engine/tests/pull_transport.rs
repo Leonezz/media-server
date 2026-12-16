@@ -1,0 +1,438 @@
+use moq_formats::transport::{
+    data_streams::{
+        FetchHeader, FetchObjectRecord, SubgroupHeader, SubgroupIdMode, SubgroupObjectRecord,
+        UniStreamHeader,
+    },
+    error_codes::StreamResetErrorCode,
+    messages::{FetchOkMessage, RequestStreamMessage, SubscribeOkMessage},
+};
+use quinn_proto::{Dir, StreamId, VarInt};
+use wire_codec::{WireDecode, WireEncode, WireEncodeWith};
+
+use super::{transport::QuicLink, *};
+
+impl QuicLink {
+    async fn with_video_catalog(credit: RequestId) -> Self {
+        let mut link = QuicLink::before_setup_mode(MoqSessionMode::PullSubscribe {
+            want_video: true,
+            want_audio: false,
+            filter: SubscriptionFilter::LatestObject,
+            group_order: GroupOrder::Ascending,
+        })
+        .await;
+        link.complete_setup(credit);
+        assert!(!link.client.is_subscribe_setup_completed());
+        assert!(!link.client.can_accept_clean_upstream_eof());
+
+        // Accept SUBSCRIBE("catalog") on request 0 and deliver MSF catalog snapshot.
+        let cat_bi = link.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::Subscribe(cat_req) =
+            RequestStreamMessage::decode_exact(link.received(cat_bi)).unwrap()
+        else {
+            panic!("expected catalog SUBSCRIBE");
+        };
+        assert_eq!(cat_req.track.name, "catalog");
+        link.write(
+            cat_bi,
+            RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+                request_id: cat_req.request_id,
+                track_alias: TrackAlias(1),
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+
+        let mut egress = MoqEgressEngine::new(2);
+        let _ = egress
+            .push_frame(&MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::Vp8(Default::default())),
+                layer_id: None,
+            })
+            .unwrap();
+        let cat_obj = egress
+            .latest_cached_group(MoqStandardTrackKind::Catalog)
+            .into_iter()
+            .next()
+            .unwrap();
+        let cat_uni = link.peer.streams().open(Dir::Uni).unwrap();
+        let mut cat_wire = UniStreamHeader::Subgroup(SubgroupHeader {
+            track_alias: TrackAlias(1),
+            group_id: cat_obj.group_id,
+            subgroup_id_mode: SubgroupIdMode::Zero,
+            publisher_priority: Some(MoqStandardTrackKind::Catalog.default_publisher_priority()),
+            has_properties: false,
+            end_of_group_on_fin: true,
+        })
+        .encode_to_bytes()
+        .unwrap()
+        .to_vec();
+        cat_wire.extend_from_slice(
+            &SubgroupObjectRecord {
+                object_id_delta: 0,
+                properties: Vec::new(),
+                status: ObjectStatus::Normal,
+                payload: cat_obj.payload,
+            }
+            .encode_with_to_bytes(false)
+            .unwrap(),
+        );
+        link.write(cat_uni, cat_wire.into());
+        link.peer.send_stream(cat_uni).finish().unwrap();
+        link.exchange();
+
+        link
+    }
+
+    fn video_subscription(&mut self) -> (StreamId, RequestId) {
+        // Catalog arrived and SUBSCRIBE("video") is in flight, awaiting SUBSCRIBE_OK:
+        assert!(!self.client.is_subscribe_setup_completed());
+        assert!(!self.client.can_accept_clean_upstream_eof());
+
+        let vid_bi = self.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::Subscribe(vid_req) =
+            RequestStreamMessage::decode_exact(self.received(vid_bi)).unwrap()
+        else {
+            panic!("expected video SUBSCRIBE");
+        };
+        assert_eq!(vid_req.track.name, "video");
+        (vid_bi, vid_req.request_id)
+    }
+
+    async fn subscribed_video(credit: RequestId) -> Self {
+        let mut link = Self::with_video_catalog(credit).await;
+        let (vid_bi, video_id) = link.video_subscription();
+        link.write(
+            vid_bi,
+            RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+                request_id: video_id,
+                track_alias: TrackAlias(2),
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        link.exchange();
+        assert!(link.client.is_subscribe_setup_completed());
+        assert!(link.client.can_accept_clean_upstream_eof());
+
+        link
+    }
+
+    fn open_video(&mut self, group: u64) -> StreamId {
+        let vid_uni = self.peer.streams().open(Dir::Uni).unwrap();
+        let vid_hdr = UniStreamHeader::Subgroup(SubgroupHeader {
+            track_alias: TrackAlias(2),
+            group_id: GroupId(group),
+            subgroup_id_mode: SubgroupIdMode::Zero,
+            publisher_priority: Some(MoqStandardTrackKind::Video.default_publisher_priority()),
+            has_properties: true,
+            end_of_group_on_fin: false,
+        })
+        .encode_to_bytes()
+        .unwrap();
+        self.write(vid_uni, vid_hdr);
+        self.exchange();
+        assert!(!self.client.can_accept_clean_upstream_eof());
+
+        vid_uni
+    }
+    fn send_keyframe(&mut self, group: u64) {
+        let stream = self.open_video(group);
+        let record = SubgroupObjectRecord {
+            object_id_delta: 0,
+            properties: vec![LocProperty::Timestamp(group * 33_000)],
+            status: ObjectStatus::Normal,
+            payload: make_synthetic_vp8_keyframe(),
+        }
+        .encode_with_to_bytes(true)
+        .unwrap();
+        self.write(stream, record);
+        self.peer.send_stream(stream).finish().unwrap();
+        self.exchange();
+    }
+
+    fn start_video_fetch(&mut self) -> (StreamId, RequestId) {
+        let mode = FetchMode::Standalone {
+            track: FullTrackName::new(self.client.namespace.clone(), "video"),
+            start: Location::ZERO,
+            end: Location::ZERO,
+        };
+        let request_id = self
+            .client
+            .send_fetch(self.now, mode, GroupOrder::Ascending)
+            .unwrap();
+        self.exchange();
+        let request = self.peer.streams().accept(Dir::Bi).unwrap();
+        (request, request_id)
+    }
+
+    fn accept_fetch(&mut self, request: StreamId, request_id: RequestId) {
+        self.write(
+            request,
+            RequestStreamMessage::FetchOk(FetchOkMessage {
+                request_id,
+                group_order: GroupOrder::Ascending,
+                end_of_track: true,
+                end_location: Location::ZERO,
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        self.peer.send_stream(request).finish().unwrap();
+        self.exchange();
+    }
+}
+
+#[tokio::test]
+async fn pull_subscribe_and_fetch_fail_on_missing_credit() {
+    // 1. PullSubscribe with 0 request credit fails immediately on SETUP.
+    let mut sub_zero = QuicLink::before_setup_mode(MoqSessionMode::PullSubscribe {
+        want_video: true,
+        want_audio: true,
+        filter: SubscriptionFilter::LatestObject,
+        group_order: GroupOrder::Ascending,
+    })
+    .await;
+    assert!(!sub_zero.client.is_subscribe_setup_completed());
+    assert!(!sub_zero.client.can_accept_clean_upstream_eof());
+    sub_zero.complete_setup(RequestId(0));
+    let evs = sub_zero.client.poll_events();
+    assert!(
+        evs.iter()
+            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+        "{evs:?}"
+    );
+
+    // 2. PullFetch with 0 request credit fails immediately on SETUP.
+    let mut fetch_zero = QuicLink::before_setup_mode(MoqSessionMode::PullFetch {
+        track_name: "video".to_owned(),
+        start: Location::ZERO,
+        end: Location {
+            group: GroupId(1),
+            object: ObjectId(0),
+        },
+        group_order: GroupOrder::Ascending,
+    })
+    .await;
+    fetch_zero.complete_setup(RequestId(0));
+    let fetch_evs = fetch_zero.client.poll_events();
+    assert!(
+        fetch_evs
+            .iter()
+            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+        "{fetch_evs:?}"
+    );
+
+    let mut link = QuicLink::with_video_catalog(RequestId(2)).await;
+    let credit_evs = link.client.poll_events();
+    assert!(
+        credit_evs
+            .iter()
+            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+        "exhausted credit on post-catalog track SUBSCRIBE must fail explicitly: {credit_evs:?}"
+    );
+
+    assert!(!link.client.is_subscribe_setup_completed());
+    assert!(!link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn request_fin_before_subscribe_ok_cannot_complete_setup_or_eof() {
+    let mut link = QuicLink::with_video_catalog(RequestId(4)).await;
+    let (request, _) = link.video_subscription();
+    link.peer.send_stream(request).finish().unwrap();
+    link.exchange();
+    assert!(!link.client.is_subscribe_setup_completed());
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    let events = link.client.poll_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            MoqClientEngineEvent::Closed(_)
+                | MoqClientEngineEvent::RequestRejected { .. }
+                | MoqClientEngineEvent::ProtocolError(_)
+        )),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_credit_for_in_session_fetch_is_explicit() {
+    let mut link = QuicLink::subscribed_video(RequestId(4)).await;
+    let _ = link.client.poll_events();
+    let mode = FetchMode::Standalone {
+        track: FullTrackName::new(link.client.namespace.clone(), "video"),
+        start: Location::ZERO,
+        end: Location::ZERO,
+    };
+    let _ = link
+        .client
+        .send_fetch(link.now, mode, GroupOrder::Ascending);
+    link.exchange();
+    assert!(link.peer.streams().accept(Dir::Bi).is_none());
+    let events = link.client.poll_events();
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+        "{events:?}"
+    );
+    assert!(!link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn unfinished_video_blocks_eof_until_fin() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let video = link.open_video(0);
+    link.peer.send_stream(video).finish().unwrap();
+    link.exchange();
+    assert!(link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn reset_of_partial_video_is_not_clean_eof() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let video = link.open_video(0);
+    let record = SubgroupObjectRecord {
+        object_id_delta: 0,
+        properties: Vec::new(),
+        status: ObjectStatus::Normal,
+        payload: make_synthetic_vp8_keyframe(),
+    }
+    .encode_with_to_bytes(true)
+    .unwrap();
+    link.write(video, record.slice(..record.len() - 1));
+    link.exchange();
+    let reason = VarInt::from_u64(StreamResetErrorCode::DeliveryTimeout.to_code()).unwrap();
+    link.peer.send_stream(video).reset(reason).unwrap();
+    link.exchange();
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    assert!(link.client.poll_events().iter().any(|event| matches!(
+        event,
+        MoqClientEngineEvent::MediaInterrupted {
+            code: StreamResetErrorCode::DeliveryTimeout,
+            needs_video_keyframe: true
+        }
+    )));
+    link.send_keyframe(1);
+    assert!(
+        link.client.can_accept_clean_upstream_eof(),
+        "a newer independent group restores live playback"
+    );
+}
+
+#[tokio::test]
+async fn late_reset_of_an_older_group_preserves_a_newer_recovery_boundary() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let stale = link.open_video(2);
+    link.send_keyframe(3);
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    let reason = VarInt::from_u64(StreamResetErrorCode::DeliveryTimeout.to_code()).unwrap();
+    link.peer.send_stream(stale).reset(reason).unwrap();
+    link.exchange();
+    assert!(link.client.can_accept_clean_upstream_eof());
+    assert!(
+        link.client.poll_events().iter().any(|event| matches!(
+            event,
+            MoqClientEngineEvent::MediaInterrupted {
+                code: StreamResetErrorCode::DeliveryTimeout,
+                needs_video_keyframe: false
+            }
+        )),
+        "Ordered must still see the gap"
+    );
+}
+
+#[tokio::test]
+async fn fetch_data_fin_waits_for_fetch_ok() {
+    let mut link = QuicLink::before_setup_mode(MoqSessionMode::PullFetch {
+        track_name: "catalog".to_owned(),
+        start: Location::ZERO,
+        end: Location::ZERO,
+        group_order: GroupOrder::Ascending,
+    })
+    .await;
+    link.complete_setup(RequestId(4));
+    let request = link.peer.streams().accept(Dir::Bi).unwrap();
+    let RequestStreamMessage::Fetch(req) =
+        RequestStreamMessage::decode_exact(link.received(request)).unwrap()
+    else {
+        panic!("expected FETCH")
+    };
+    let request_id = req.request_id;
+    let header = UniStreamHeader::Fetch(FetchHeader { request_id });
+    let data = link.peer.streams().open(Dir::Uni).unwrap();
+    link.write(data, header.encode_to_bytes().unwrap());
+    link.peer.send_stream(data).finish().unwrap();
+    link.exchange();
+    assert!(
+        !link
+            .client
+            .poll_events()
+            .iter()
+            .any(|e| matches!(e, MoqClientEngineEvent::FetchCompleted(_)))
+    );
+
+    link.accept_fetch(request, request_id);
+    let events = link.client.poll_events();
+    assert!(
+        matches!(events.as_slice(), [MoqClientEngineEvent::FetchCompleted(batch)] if batch.objects.is_empty()),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_session_fetch_does_not_publish_a_frame_before_fetch_ok() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let _ = link.client.poll_events();
+    let (request, request_id) = link.start_video_fetch();
+    let header = UniStreamHeader::Fetch(FetchHeader { request_id });
+    let data = link.peer.streams().open(Dir::Uni).unwrap();
+    link.write(data, header.encode_to_bytes().unwrap());
+    let object = FetchObjectRecord {
+        group_id: GroupId(0),
+        subgroup_id: SubgroupId(0),
+        object_id: ObjectId(0),
+        publisher_priority: Default::default(),
+        properties: vec![LocProperty::Timestamp(0)],
+        status: ObjectStatus::Normal,
+        payload: make_synthetic_vp8_keyframe(),
+    }
+    .encode_to_bytes()
+    .unwrap();
+    link.write(data, object);
+    link.peer.send_stream(data).finish().unwrap();
+    link.exchange();
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    assert!(
+        link.client.poll_events().is_empty(),
+        "unaccepted FETCH data leaked into the live sink"
+    );
+    link.accept_fetch(request, request_id);
+    let samples = link.client.poll_events().into_iter().filter(|event|
+        matches!(event, MoqClientEngineEvent::Frame(item) if item.frame.is_video_key_frame())
+    ).count();
+    assert_eq!(samples, 1);
+    assert!(link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn keepalive_cannot_leave_an_in_session_fetch_response_pending_forever() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let _ = link.client.poll_events();
+    let _ = link.start_video_fetch();
+    link.now += MoqtEngineConfig::default().setup_timeout;
+    link.client.handle_timeout(link.now);
+    let events = link.client.poll_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            MoqClientEngineEvent::Closed(_) | MoqClientEngineEvent::ProtocolError(_)
+        )),
+        "{events:?}"
+    );
+    assert!(!link.client.can_accept_clean_upstream_eof());
+}

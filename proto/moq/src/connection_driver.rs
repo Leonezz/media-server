@@ -298,6 +298,14 @@ impl QuicMoqConnectionDriver {
         self.conn.rtt()
     }
 
+    /// Allow a peer to receive a bootstrap group, select tracks and send the
+    /// corresponding SUBSCRIBEs independently of the group's FIN ACK. Use two
+    /// round trips, each at least QUIC's default maximum ACK delay (25 ms).
+    /// The session arms this window once and retains its own hard drain cap.
+    pub fn subscription_handoff_window(&self) -> Duration {
+        self.rtt().max(Duration::from_millis(25)).saturating_mul(2)
+    }
+
     pub fn stream_progress(&self) -> StreamProgress {
         self.subgroups.progress()
     }
@@ -573,7 +581,7 @@ impl QuicMoqConnectionDriver {
     }
 
     fn drain_readable_stream(&mut self, now: Instant, sid: StreamId) {
-        let mut reset = false;
+        let mut reset = None;
         let mut chunks_collected: Vec<(Bytes, bool)> = Vec::new();
         {
             let mut recv = self.conn.recv_stream(sid);
@@ -591,7 +599,7 @@ impl QuicMoqConnectionDriver {
                                 match chunks.next(0) {
                                     Ok(None) => chunks_collected.push((Bytes::new(), true)),
                                     Ok(Some(_)) => self.reads.insert(sid),
-                                    Err(ReadError::Reset(_)) => reset = true,
+                                    Err(ReadError::Reset(code)) => reset = Some(code),
                                     Err(ReadError::Blocked) => {}
                                 }
                                 break;
@@ -602,8 +610,8 @@ impl QuicMoqConnectionDriver {
                             break;
                         }
                         Err(ReadError::Blocked) => break,
-                        Err(ReadError::Reset(_)) => {
-                            reset = true;
+                        Err(ReadError::Reset(code)) => {
+                            reset = Some(code);
                             break;
                         }
                     }
@@ -612,7 +620,25 @@ impl QuicMoqConnectionDriver {
             }
         }
 
-        if reset {
+        // A RESET can follow several complete records in this same read.
+        // Preserve that prefix before retiring the data stream. A reset
+        // request stream, in contrast, never starts a new application action.
+        if reset.is_some() && sid.dir() == Dir::Bi {
+            chunks_collected.clear();
+        }
+        for (bytes, fin) in chunks_collected {
+            if self.close_reason.is_some() {
+                break;
+            }
+            let Some(ul) = &mut self.underlay else {
+                continue;
+            };
+            let poll = ul.handle_stream_data(sid, &bytes, fin);
+            self.apply_underlay_poll(now, poll);
+        }
+        if let Some(code) = reset
+            && self.close_reason.is_none()
+        {
             if self
                 .underlay
                 .as_mut()
@@ -624,20 +650,9 @@ impl QuicMoqConnectionDriver {
                     "critical stream reset",
                 );
             } else if let Some(moqt) = &mut self.moqt {
-                moqt.handle_stream_reset(sid);
+                moqt.handle_stream_reset(sid, StreamResetErrorCode::from_code(code.into_inner()));
                 self.pump_moqt_actions(now);
             }
-            return;
-        }
-        for (bytes, fin) in chunks_collected {
-            if self.close_reason.is_some() {
-                break;
-            }
-            let Some(ul) = &mut self.underlay else {
-                continue;
-            };
-            let poll = ul.handle_stream_data(sid, &bytes, fin);
-            self.apply_underlay_poll(now, poll);
         }
     }
 

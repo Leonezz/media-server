@@ -170,7 +170,10 @@ impl SessionBindings {
                     egress.cancel(request_id);
                 }
             }
-            MoqtSessionEvent::PublishRequested { .. }
+            // Live publishers can shed an old GOP under congestion. No FIN
+            // or synthetic media is delivered for the discarded suffix.
+            MoqtSessionEvent::InboundDataReset { .. }
+            | MoqtSessionEvent::PublishRequested { .. }
             | MoqtSessionEvent::PublishNamespaceRequested { .. }
             | MoqtSessionEvent::SubscribeRequested { .. }
             | MoqtSessionEvent::FetchRequested { .. }

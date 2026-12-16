@@ -28,7 +28,7 @@ impl MoqtSessionEngine {
             .map(|sub| sub.pending_buf.len())
     }
 
-    pub(crate) fn handle_stream_reset(&mut self, id: StreamId) {
+    pub(crate) fn handle_stream_reset(&mut self, id: StreamId, code: StreamResetErrorCode) {
         if self.control_stream == Some(id) {
             self.fail_session(
                 SessionErrorCode::ProtocolViolation,
@@ -37,11 +37,25 @@ impl MoqtSessionEngine {
         } else if id.dir() == quinn_proto::Dir::Bi {
             self.cancel_peer_stream(id);
             self.reset_local_stream(id);
-        } else if let Some(state) = self.inbound_uni.remove(&id)
-            && let Some(UniStreamHeader::Fetch(header)) = state.header
-            && self.inbound_fetches.contains_key(&header.request_id)
-        {
-            self.reject_reset_request(header.request_id);
+        } else {
+            let header = self.inbound_uni.remove(&id).and_then(|state| state.header);
+            if let Some(UniStreamHeader::Fetch(header)) = header {
+                if self.inbound_fetches.contains_key(&header.request_id) {
+                    self.reject_reset_request(header.request_id);
+                }
+                return;
+            }
+            let subgroup = match header {
+                Some(UniStreamHeader::Subgroup(header)) => self
+                    .inbound_alias_to_track
+                    .get(&header.track_alias)
+                    .map(|track| (track.clone(), header.track_alias, header.group_id)),
+                _ => None,
+            };
+            if subgroup.is_some() || self.role == crate::underlay_engine::MoqEndpointRole::Client {
+                self.pending_events
+                    .push(MoqtSessionEvent::InboundDataReset { subgroup, code });
+            }
         }
     }
 
@@ -264,11 +278,12 @@ impl MoqtSessionEngine {
             }
         }
 
+        // Even if the final record was truncated, preceding complete records
+        // remain part of an ordered consumer's committed prefix.
+        self.pending_events.extend(emitted);
         if let Some((code, reason)) = protocol_err {
             self.fail_session(code, reason);
-            return;
         }
-        self.pending_events.extend(emitted);
     }
 
     pub fn handle_datagram(&mut self, data: Bytes) {
@@ -296,9 +311,13 @@ impl MoqtSessionEngine {
     }
 
     /// Transmit a single object as an unreliable MOQT `OBJECT_DATAGRAM`.
-    pub fn send_datagram_object(&mut self, track_alias: TrackAlias, obj: &PackagedMoqObject) {
+    pub fn send_datagram_object(
+        &mut self,
+        track_alias: TrackAlias,
+        obj: &PackagedMoqObject,
+    ) -> bool {
         if self.closed {
-            return;
+            return false;
         }
         let dgram = ObjectDatagram {
             track_alias,
@@ -313,6 +332,9 @@ impl MoqtSessionEngine {
         if let Ok(bytes) = dgram.encode_to_bytes() {
             self.pending_actions
                 .push(MoqtTransportAction::SendDatagram { bytes });
+            true
+        } else {
+            false
         }
     }
 

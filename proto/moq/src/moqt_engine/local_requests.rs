@@ -55,6 +55,20 @@ enum RequestState {
     Published,
 }
 
+impl RequestState {
+    fn awaiting_response(&self) -> bool {
+        matches!(
+            self,
+            Self::Subscribe {
+                accepted: false,
+                ..
+            } | Self::Publishing(..)
+                | Self::Announcing(_)
+                | Self::Fetching
+        )
+    }
+}
+
 impl LocalRequests {
     pub(super) fn new(role: MoqEndpointRole) -> Self {
         Self {
@@ -479,6 +493,20 @@ impl MoqtSessionEngine {
             }
         }
         if fin {
+            // A locally cancelled or rejected request has already been removed.
+            // For a live request, FIN only closes an accepted response. In
+            // particular it cannot authorize data that raced ahead of FETCH_OK.
+            if self
+                .local
+                .by_id
+                .get(&id)
+                .is_some_and(|req| req.state.awaiting_response())
+            {
+                return self.fail_session(
+                    SessionErrorCode::ProtocolViolation,
+                    "request stream ended before its response",
+                );
+            }
             self.finish_local_request(id);
         }
     }

@@ -11,18 +11,51 @@ use moq_adapter::ingest::MoqIngestEngine;
 use moq_formats::{
     codec_id::WebCodecsCodec,
     msf::{MsfCatalog, MsfTrack, MsfTrackRole},
-    primitives::{FullTrackName, RequestId, SubscriberPriority, TrackNamespace},
+    primitives::{
+        FullTrackName, GroupId, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
+    },
     transport::params::{GroupOrder, MessageParameter, SubscriptionFilter},
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 
 use super::{MoqClientEngine, MoqClientEngineEvent, MoqSessionMode};
 
+struct SelectedTrack {
+    id: RequestId,
+    video: bool,
+    alias: Option<TrackAlias>,
+    order: GroupOrder,
+    boundary: Option<GroupId>,
+    interrupted: bool,
+}
+
+impl SelectedTrack {
+    fn follows(&self, next: GroupId, previous: GroupId) -> bool {
+        match self.order {
+            GroupOrder::Descending => next < previous,
+            _ => next > previous,
+        }
+    }
+
+    fn interrupt(&mut self, group: Option<GroupId>) -> bool {
+        // QUIC streams can be reordered. A reset of an earlier group cannot
+        // invalidate an independent frame that has already arrived after it.
+        if let Some(group) = group {
+            if self.boundary.is_some_and(|last| self.follows(last, group)) {
+                return false;
+            }
+            self.boundary = Some(group);
+        }
+        self.interrupted = true;
+        self.video
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CatalogSelection {
     request_id: Option<RequestId>,
     preferred_video: Option<String>,
-    subscriptions: HashMap<String, (RequestId, bool)>,
+    subscriptions: HashMap<String, SelectedTrack>,
     emitted: HashMap<String, Arc<MediaFrame>>,
 }
 
@@ -30,7 +63,57 @@ impl CatalogSelection {
     pub(super) fn video_requests(&self) -> impl Iterator<Item = RequestId> + '_ {
         self.subscriptions
             .values()
-            .filter_map(|&(id, video)| video.then_some(id))
+            .filter_map(|track| track.video.then_some(track.id))
+    }
+
+    pub(super) fn accepted(&mut self, name: &str, id: RequestId, alias: TrackAlias) -> bool {
+        let Some(track) = self
+            .subscriptions
+            .get_mut(name)
+            .filter(|track| track.id == id)
+        else {
+            return false;
+        };
+        track.alias = Some(alias);
+        track.video
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.subscriptions.values().any(|track| track.interrupted)
+    }
+
+    pub(super) fn interrupt(
+        &mut self,
+        subgroup: Option<(FullTrackName, TrackAlias, GroupId)>,
+    ) -> Option<bool> {
+        if let Some((name, alias, group)) = subgroup {
+            let track = self.subscriptions.get_mut(&name.name)?;
+            return (track.alias == Some(alias)).then(|| track.interrupt(Some(group)));
+        }
+        // QUIC may discard the header entirely. Require a fresh independent
+        // boundary for every active track before declaring a clean live EOF.
+        let mut video = false;
+        for track in self.subscriptions.values_mut() {
+            video |= track.interrupt(None);
+        }
+        Some(video)
+    }
+
+    pub(super) fn observe_media(
+        &mut self,
+        name: &str,
+        alias: TrackAlias,
+        group: GroupId,
+        frame: &MediaFrame,
+    ) {
+        if let Some(track) = self.subscriptions.get_mut(name)
+            && track.alias == Some(alias)
+            && (frame.is_video_key_frame() || matches!(frame, MediaFrame::Audio { .. }))
+            && track.boundary.is_none_or(|last| track.follows(group, last))
+        {
+            track.boundary = Some(group);
+            track.interrupted = false;
+        }
     }
 
     pub(super) fn cancel(&mut self, moqt: &mut MoqtSessionEngine) {
@@ -57,15 +140,15 @@ impl CatalogSelection {
             return Ok(());
         };
         let declared: HashSet<&str> = cat.tracks.iter().map(|t| t.name.as_str()).collect();
-        self.subscriptions.retain(|name, &mut (id, video)| {
+        self.subscriptions.retain(|name, track| {
             let keep = declared.contains(name.as_str())
-                && (!video
+                && (!track.video
                     || self
                         .preferred_video
                         .as_ref()
                         .is_none_or(|target| target == name));
             if !keep {
-                moqt.cancel_request(id);
+                moqt.cancel_request(track.id);
             }
             keep
         });
@@ -94,8 +177,17 @@ impl CatalogSelection {
             else {
                 return Err("media SUBSCRIBE request credit unavailable");
             };
-            self.subscriptions
-                .insert(track.name.clone(), (id, is_video));
+            self.subscriptions.insert(
+                track.name.clone(),
+                SelectedTrack {
+                    id,
+                    video: is_video,
+                    alias: None,
+                    order: group_order,
+                    boundary: None,
+                    interrupted: false,
+                },
+            );
             has_video |= is_video;
         }
         Ok(())

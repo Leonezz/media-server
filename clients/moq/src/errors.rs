@@ -12,6 +12,8 @@ pub enum PublishFailure {
     QueueFull,
     #[error("MoQ publish request could not be queued")]
     RequestUnavailable,
+    #[error("MoQ object could not be queued for transmission")]
+    ObjectUnavailable,
     #[error("MoQ publication subgroup {key:?} stopped ({code:?})")]
     StreamStopped {
         key: OutboundSubgroupKey,
@@ -45,8 +47,14 @@ pub enum MoqClientError {
     #[error("moq protocol error: {0}")]
     Proto(#[from] moq_proto::errors::MoqProtoError),
 
+    #[error("too many pending MoQ FETCH controls")]
+    ControlQueueFull,
+
     #[error("MOQT request rejected ({code:?})")]
     RequestRejected { code: RequestErrorCode },
+
+    #[error("MoQ media stream reset before FIN ({0:?})")]
+    MediaInterrupted(StreamResetErrorCode),
 
     #[error("MoQ operation timed out during {0}")]
     Timeout(&'static str),

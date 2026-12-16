@@ -132,6 +132,50 @@ fn split_fin_before_event_delivery_preserves_other_subscriptions() {
 }
 
 #[test]
+fn response_fin_without_acceptance_fails_every_local_request_kind() {
+    for kind in ["SUBSCRIBE", "FETCH", "PUBLISH", "PUBLISH_NAMESPACE"] {
+        let (mut client, mut server) = pair();
+        let id = match kind {
+            "SUBSCRIBE" => client.send_server_subscribe(track(), Default::default()),
+            "FETCH" => client.send_fetch(
+                FetchMode::Standalone {
+                    track: track(),
+                    start: Location::ZERO,
+                    end: Location::ZERO,
+                },
+                Default::default(),
+                GroupOrder::Ascending,
+                vec![],
+            ),
+            "PUBLISH" => client.send_publish(
+                track(),
+                TrackAlias(1),
+                GroupOrder::Ascending,
+                None,
+                true,
+                vec![],
+            ),
+            _ => client.send_publish_namespace(track().namespace, vec![]),
+        }
+        .unwrap();
+        let stream = open(&mut client, &mut server, id);
+        client.handle_bi_stream_data(stream, &[], true);
+        let poll = client.poll();
+        assert!(
+            matches!(
+                poll.actions.as_slice(),
+                [MoqtTransportAction::CloseSession {
+                    code: SessionErrorCode::ProtocolViolation,
+                    ..
+                }]
+            ),
+            "{kind}: {poll:?}"
+        );
+        assert!(poll.events.is_empty());
+    }
+}
+
+#[test]
 fn rejected_request_cannot_be_updated_or_revived_by_a_late_fin() {
     for split_fin in [false, true] {
         let (mut client, mut server) = pair();
@@ -465,8 +509,8 @@ fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
         .send_publish_namespace(track().namespace, vec![])
         .unwrap();
     let sid = open(&mut client, &mut server, id);
-    server.handle_stream_reset(sid);
-    server.handle_stream_reset(sid);
+    server.handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
+    server.handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
     assert!(!server.peer_request_active(id));
     assert!(
         matches!(server.poll().events.as_slice(), [MoqtSessionEvent::RequestCancelled { request_id }] if *request_id == id)
@@ -474,7 +518,7 @@ fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
     let uni = StreamId::new(Side::Client, Dir::Uni, 0);
     server.handle_uni_stream_data(uni, &[0x40], false);
     assert!(server.inbound_uni.contains_key(&uni));
-    server.handle_stream_reset(uni);
+    server.handle_stream_reset(uni, StreamResetErrorCode::Cancelled);
     assert!(!server.inbound_uni.contains_key(&uni));
     assert!(server.poll().events.is_empty());
 }

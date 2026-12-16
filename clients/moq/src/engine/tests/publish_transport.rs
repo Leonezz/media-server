@@ -1,182 +1,17 @@
-//! Drive the client against a raw QUIC peer so a test can withhold individual
-//! packets, choose the initial MOQT credit, or stop a partially received stream.
 use moq_formats::{
     primitives::SubscriberPriority,
     transport::{
         data_streams::{SubgroupObjectRecord, UniStreamHeader},
         error_codes::StreamResetErrorCode,
-        messages::{
-            ControlStreamMessage, PublishOkMessage, RequestStreamMessage, SetupMessage,
-            SubscribeRequest,
-        },
-        params::SetupOption,
+        messages::{PublishOkMessage, RequestStreamMessage, SubscribeRequest},
     },
 };
-use quinn_proto::{Connection, Dir, ReadError, StreamId, VarInt};
-use wire_codec::{WireDecode, WireDecodeWith, WireEncode, WireEncodeWith};
+use quinn_proto::{Dir, VarInt};
+use wire_codec::{WireDecode, WireDecodeWith, WireEncode};
 
-use super::*;
-use crate::engine::PublishFailure;
+use super::{transport::QuicLink, *};
 
-struct PublishLink {
-    now: Instant,
-    client: MoqClientEngine<MemoryTap>,
-    endpoint: Endpoint,
-    handle: ConnectionHandle,
-    peer: Connection,
-}
-
-impl PublishLink {
-    async fn before_setup_mode(mode: MoqSessionMode) -> Self {
-        let srv_cfg_raw = MoqServerConfig::default();
-        let (quic_server_cfg, cert_resolver) =
-            build_quic_server_config(&srv_cfg_raw).await.unwrap();
-        let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
-        let quic_client_cfg = build_quic_client_config(
-            &[ALPN_MOQT.to_vec()],
-            MoqCertVerification::PinnedSha256Hex(pinned_hashes),
-            Duration::from_secs(30),
-            None,
-        )
-        .unwrap();
-        let mut endpoint = Endpoint::new(
-            Arc::new(EndpointConfig::default()),
-            Some(Arc::new(quic_server_cfg)),
-            true,
-            None,
-        );
-        let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51020);
-        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
-        let now = Instant::now();
-        let mut client = MoqClientEngine::connect(
-            now,
-            quic_client_cfg,
-            MoqClientEngineParams {
-                local_addr: local,
-                remote_addr: remote,
-                server_name: "localhost".to_owned(),
-                authority: "localhost:4443".to_owned(),
-                transport_path: "/moq".to_owned(),
-                namespace: TrackNamespace::from_yams_stream("live", "drain_test"),
-                mode,
-                auth: None,
-                moqt_cfg: MoqtEngineConfig::default(),
-            },
-            MemoryTap::new(),
-        )
-        .unwrap();
-        let mut buf = Vec::new();
-        let (_, size) = client.poll_transmit(now, &mut buf).unwrap();
-        let initial = BytesMut::from(&buf[..size]);
-        buf.clear();
-        let Some(DatagramEvent::NewConnection(incoming)) =
-            endpoint.handle(now, local, Some(remote.ip()), None, initial, &mut buf)
-        else {
-            panic!("expected a QUIC Initial");
-        };
-        let (handle, peer) = endpoint.accept(incoming, now, &mut buf, None).unwrap();
-        let mut link = Self {
-            now,
-            client,
-            endpoint,
-            handle,
-            peer,
-        };
-        link.exchange();
-        assert!(!link.client.is_setup_completed());
-        link
-    }
-
-    async fn before_setup(mode: MoqPublishMode) -> Self {
-        Self::before_setup_mode(MoqSessionMode::Push {
-            publish_mode: mode,
-            audio_over_datagram: false,
-        })
-        .await
-    }
-
-    fn complete_setup(&mut self, credit: RequestId) {
-        let control = self.peer.streams().accept(Dir::Bi).unwrap();
-        let setup = ControlStreamMessage::Setup(SetupMessage {
-            options: vec![SetupOption::MaxRequestId(credit)],
-        });
-        self.write(control, setup.encode_to_bytes().unwrap());
-        self.exchange();
-        assert!(self.client.is_setup_completed());
-    }
-
-    fn write(&mut self, id: StreamId, bytes: Bytes) {
-        assert_eq!(
-            self.peer.send_stream(id).write(&bytes).unwrap(),
-            bytes.len()
-        );
-    }
-
-    fn deliver(&mut self, packet: BytesMut) {
-        let Some(DatagramEvent::ConnectionEvent(handle, event)) = self.endpoint.handle(
-            self.now,
-            self.client.local_addr,
-            Some(self.client.remote_addr.ip()),
-            None,
-            packet,
-            &mut Vec::new(),
-        ) else {
-            panic!("established QUIC connection must receive the packet");
-        };
-        assert_eq!(handle, self.handle);
-        self.peer.handle_event(event);
-    }
-
-    fn send_to_client(&mut self) -> bool {
-        while let Some(event) = self.peer.poll_endpoint_events() {
-            if let Some(reply) = self.endpoint.handle_event(self.handle, event) {
-                self.peer.handle_event(reply);
-            }
-        }
-        let mut sent = false;
-        let mut buf = Vec::new();
-        while let Some(tx) = self.peer.poll_transmit(self.now, 1, &mut buf) {
-            self.client.handle_datagram(
-                self.now,
-                self.client.remote_addr,
-                BytesMut::from(&buf[..tx.size]),
-            );
-            buf.clear();
-            sent = true;
-        }
-        sent
-    }
-
-    fn exchange(&mut self) {
-        let mut buf = Vec::new();
-        for _ in 0..32 {
-            while let Some((_, size)) = self.client.poll_transmit(self.now, &mut buf) {
-                self.deliver(BytesMut::from(&buf[..size]));
-            }
-            if !self.send_to_client() {
-                return;
-            }
-        }
-        panic!("the in-memory QUIC link did not quiesce");
-    }
-
-    fn received(&mut self, id: StreamId) -> Bytes {
-        let mut bytes = BytesMut::new();
-        let mut stream = self.peer.recv_stream(id);
-        let mut chunks = stream.read(true).unwrap();
-        loop {
-            match chunks.next(usize::MAX) {
-                Ok(Some(chunk)) => bytes.extend_from_slice(&chunk.bytes),
-                Ok(None) => break,
-                Err(ReadError::Blocked) if id.dir() == Dir::Bi => break,
-                Err(ReadError::Blocked) => panic!("missing FIN on media stream {id}"),
-                Err(err) => panic!("unexpected read error on {id}: {err:?}"),
-            }
-        }
-        let _ = chunks.finalize();
-        bytes.freeze()
-    }
-
+impl QuicLink {
     fn accept_publish(&mut self) {
         self.exchange();
         let id = self.peer.streams().accept(Dir::Bi).unwrap();
@@ -246,7 +81,7 @@ fn keyframe(timestamp_ms: u64, size: usize) -> MediaFrame {
 
 #[tokio::test]
 async fn delayed_publish_ok_does_not_evict_queued_complete_gops() {
-    let mut link = PublishLink::before_setup(MoqPublishMode::PublishTracks).await;
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
     link.complete_setup(RequestId(256));
     link.push_config();
     link.accept_publish();
@@ -286,7 +121,7 @@ async fn delayed_publish_ok_does_not_evict_queued_complete_gops() {
 
 #[tokio::test]
 async fn stop_sending_for_partial_video_does_not_acknowledge_fin() {
-    let mut link = PublishLink::draining_video().await;
+    let mut link = QuicLink::draining_video().await;
     let mut buf = Vec::new();
     let mut stopped = false;
     let mut dropped = 0;
@@ -325,7 +160,7 @@ async fn stop_sending_for_partial_video_does_not_acknowledge_fin() {
 
 #[tokio::test]
 async fn rejected_subscriptions_cannot_extend_a_stalled_media_drain() {
-    let mut link = PublishLink::draining_video().await;
+    let mut link = QuicLink::draining_video().await;
     let idle = Duration::from_millis(1200);
     let deadline = link.client.drain_deadline(link.now, idle).unwrap().unwrap();
     assert_eq!(deadline, link.now + idle);
@@ -373,7 +208,7 @@ async fn rejected_subscriptions_cannot_extend_a_stalled_media_drain() {
     assert!(!link.client.is_push_drain_complete());
 }
 
-fn assert_setup_rejects_missing_credit(mut link: PublishLink) {
+fn assert_setup_rejects_missing_credit(mut link: QuicLink) {
     link.complete_setup(RequestId(0));
     assert!(!link.client.can_accept_push_frame());
     let events = link.client.poll_events();
@@ -394,13 +229,13 @@ fn assert_setup_rejects_missing_credit(mut link: PublishLink) {
 
 #[tokio::test]
 async fn namespace_publish_with_zero_request_credit_cannot_silently_consume_input() {
-    let link = PublishLink::before_setup(MoqPublishMode::PublishNamespace).await;
+    let link = QuicLink::before_setup(MoqPublishMode::PublishNamespace).await;
     assert_setup_rejects_missing_credit(link);
 }
 
 #[tokio::test]
 async fn track_publish_with_exhausted_credit_fails_without_waiting_for_an_unsent_request() {
-    let mut link = PublishLink::before_setup(MoqPublishMode::PublishTracks).await;
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
     // The catalog consumes request 0. The video track needs request 2.
     link.complete_setup(RequestId(2));
     link.push_config();
@@ -428,42 +263,29 @@ async fn track_publish_with_exhausted_credit_fails_without_waiting_for_an_unsent
 
 #[tokio::test]
 async fn queued_track_publish_reports_missing_credit_when_setup_completes() {
-    let mut link = PublishLink::before_setup(MoqPublishMode::PublishTracks).await;
+    let mut link = QuicLink::before_setup(MoqPublishMode::PublishTracks).await;
     link.push_config();
     assert_setup_rejects_missing_credit(link);
 }
 
 #[tokio::test]
-async fn local_live_eviction_does_not_fail_publish_while_peer_stop_sending_fails_announce() {
-    // 1. Live PublishTracks: when outbound QUIC packets are held back so multiple
-    // video subgroups remain unfinished, exceeding max_pending_video_groups (2)
-    // locally evicts the oldest group without emitting PublishFailed(StreamStopped).
-    let mut link = PublishLink::before_setup(MoqPublishMode::PublishTracks).await;
+async fn local_live_eviction_does_not_fail_publish() {
+    // QUIC grants no uni streams, so an older GOP must actually be evicted.
+    let mut link = QuicLink::blocked_publisher().await;
     link.complete_setup(RequestId(256));
     link.push_config();
     link.accept_publish();
-    let _catalog = link.peer.streams().accept(Dir::Uni).unwrap();
-
     link.client.push_frame(link.now, &keyframe(0, 256)).unwrap();
     link.accept_publish();
-    let _g0 = link.peer.streams().accept(Dir::Uni).unwrap();
-
-    // Hold outbound packets in flight while pushing 3 large GOPs so local live GOP
-    // eviction resets stale group streams on the sender side.
-    let mut held_packets = Vec::new();
-    let mut buf = Vec::new();
     for ts in [33, 66, 99] {
         link.client
             .push_frame(link.now, &keyframe(ts, 4096))
             .unwrap();
-        while let Some((_, size)) = link.client.poll_transmit(link.now, &mut buf) {
-            held_packets.push(BytesMut::from(&buf[..size]));
-        }
+
+        link.exchange();
     }
-    for pkt in held_packets {
-        link.deliver(pkt);
-    }
-    link.exchange();
+    assert!(link.peer.streams().accept(Dir::Uni).is_none());
+    assert!(link.client.driver.moqt().unwrap().groups_reset_dropped() > 0);
     let events = link.client.poll_events();
     assert!(
         !events
@@ -471,89 +293,94 @@ async fn local_live_eviction_does_not_fail_publish_while_peer_stop_sending_fails
             .any(|ev| matches!(ev, MoqClientEngineEvent::PublishFailed(_))),
         "local live congestion eviction must not report peer STOP_SENDING failure: {events:?}"
     );
-    while link.peer.streams().accept(Dir::Uni).is_some() {}
     link.client.begin_graceful_push_drain(link.now);
-    link.now += Duration::from_millis(30);
-    link.peer.handle_timeout(link.now);
-    link.exchange();
-    assert!(link.client.is_push_drain_complete());
+    link.grant_uni_credit();
+}
 
-    // 2. PublishNamespace: genuine peer STOP_SENDING on a subscribed media subgroup
-    // before FIN ACK must fail the publication!
-    let mut announce_link = PublishLink::before_setup(MoqPublishMode::PublishNamespace).await;
-    announce_link.complete_setup(RequestId(256));
-    let ns_req_id = announce_link.peer.streams().accept(Dir::Bi).unwrap();
-    let RequestStreamMessage::PublishNamespace(ns_req) =
-        RequestStreamMessage::decode_exact(announce_link.received(ns_req_id)).unwrap()
-    else {
-        panic!("expected PUBLISH_NAMESPACE");
-    };
-    announce_link.write(
-        ns_req_id,
-        RequestStreamMessage::RequestOk(moq_formats::transport::messages::RequestOkMessage {
-            request_id: ns_req.request_id,
-            parameters: Vec::new(),
-        })
-        .encode_to_bytes()
-        .unwrap(),
-    );
-    announce_link.push_config();
-    announce_link
-        .client
-        .push_frame(announce_link.now, &keyframe(0, 8192))
-        .unwrap();
-    let sub_bi = announce_link.peer.streams().open(Dir::Bi).unwrap();
-    announce_link.write(
-        sub_bi,
-        RequestStreamMessage::Subscribe(SubscribeRequest {
-            request_id: RequestId::SERVER_INITIAL,
-            track: FullTrackName::new(announce_link.client.namespace.clone(), "video"),
-            parameters: Vec::new(),
-        })
-        .encode_to_bytes()
-        .unwrap(),
-    );
-    assert!(announce_link.send_to_client());
-    announce_link
-        .client
-        .begin_graceful_push_drain(announce_link.now);
-
-    let mut stopped = false;
-    while let Some((_, size)) = announce_link
-        .client
-        .poll_transmit(announce_link.now, &mut buf)
-    {
-        if stopped {
-            continue;
-        }
-        announce_link.deliver(BytesMut::from(&buf[..size]));
-        if let Some(uni_id) = announce_link.peer.streams().accept(Dir::Uni) {
-            let reason = VarInt::from_u64(StreamResetErrorCode::DeliveryTimeout.to_code()).unwrap();
-            announce_link.peer.recv_stream(uni_id).stop(reason).unwrap();
-            stopped = true;
-        }
-    }
-    assert!(stopped);
-    announce_link.now += Duration::from_millis(30);
-    announce_link.peer.handle_timeout(announce_link.now);
-    assert!(announce_link.send_to_client());
-    assert!(!announce_link.client.is_push_drain_complete());
-    let announce_events = announce_link.client.poll_events();
-    assert!(
-        announce_events.iter().any(|ev| matches!(
-            ev,
-            MoqClientEngineEvent::PublishFailed(PublishFailure::StreamStopped {
-                code: StreamResetErrorCode::DeliveryTimeout,
-                ..
+#[tokio::test]
+async fn peer_stop_sending_fails_announce_even_with_concurrent_unsubscribe() {
+    for cancel in [false, true] {
+        let mut buf = Vec::new();
+        let mut announce_link = QuicLink::before_setup(MoqPublishMode::PublishNamespace).await;
+        announce_link.complete_setup(RequestId(256));
+        let ns_req_id = announce_link.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::PublishNamespace(ns_req) =
+            RequestStreamMessage::decode_exact(announce_link.received(ns_req_id)).unwrap()
+        else {
+            panic!("expected PUBLISH_NAMESPACE");
+        };
+        announce_link.write(
+            ns_req_id,
+            RequestStreamMessage::RequestOk(moq_formats::transport::messages::RequestOkMessage {
+                request_id: ns_req.request_id,
+                parameters: Vec::new(),
             })
-        )),
-        "{announce_events:?}"
-    );
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        announce_link.push_config();
+        announce_link
+            .client
+            .push_frame(announce_link.now, &keyframe(0, 8192))
+            .unwrap();
+        let sub_bi = announce_link.peer.streams().open(Dir::Bi).unwrap();
+        announce_link.write(
+            sub_bi,
+            RequestStreamMessage::Subscribe(SubscribeRequest {
+                request_id: RequestId::SERVER_INITIAL,
+                track: FullTrackName::new(announce_link.client.namespace.clone(), "video"),
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        assert!(announce_link.send_to_client());
+        announce_link
+            .client
+            .begin_graceful_push_drain(announce_link.now);
+
+        let mut stopped = false;
+        while let Some((_, size)) = announce_link
+            .client
+            .poll_transmit(announce_link.now, &mut buf)
+        {
+            if stopped {
+                continue;
+            }
+            announce_link.deliver(BytesMut::from(&buf[..size]));
+            if let Some(uni_id) = announce_link.peer.streams().accept(Dir::Uni) {
+                let reason =
+                    VarInt::from_u64(StreamResetErrorCode::DeliveryTimeout.to_code()).unwrap();
+                announce_link.peer.recv_stream(uni_id).stop(reason).unwrap();
+
+                if cancel {
+                    announce_link.peer.send_stream(sub_bi).finish().unwrap();
+                }
+                stopped = true;
+            }
+        }
+        assert!(stopped);
+        announce_link.now += Duration::from_millis(30);
+        announce_link.peer.handle_timeout(announce_link.now);
+        assert!(announce_link.send_to_client());
+        assert!(!announce_link.client.is_push_drain_complete());
+        let announce_events = announce_link.client.poll_events();
+        assert!(
+            announce_events.iter().any(|ev| matches!(
+                ev,
+                MoqClientEngineEvent::PublishFailed(PublishFailure::StreamStopped {
+                    code: StreamResetErrorCode::DeliveryTimeout,
+                    ..
+                })
+            )),
+            "{announce_events:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn multi_track_pending_accept_preserves_per_track_object_order() {
-    let mut link = PublishLink::before_setup(MoqPublishMode::PublishTracks).await;
+    let mut link = QuicLink::blocked_publisher().await;
     link.complete_setup(RequestId(256));
     link.push_config();
     link.client
@@ -572,8 +399,6 @@ async fn multi_track_pending_accept_preserves_per_track_object_order() {
         .unwrap();
     // Accept "catalog" first.
     link.accept_publish();
-    let _catalog = link.peer.streams().accept(Dir::Uni).unwrap();
-
     // Queue multiple video GOPs so accepting "video" leaves overflow in publisher.queued
     // when the video group window (2) fills, AND push Audio(0) so "audio" enters PendingAccept.
     for ts in [0, 33, 66] {
@@ -630,6 +455,8 @@ async fn multi_track_pending_accept_preserves_per_track_object_order() {
     );
     assert!(link.send_to_client());
 
+    assert!(link.client.driver.is_video_group_window_full());
+    assert!(!link.client.can_accept_push_frame());
     // Push second audio object in the same audio group while "audio" is still PendingAccept.
     link.client
         .push_frame(link.now, &audio_frame(40_000_000, 2))
@@ -651,10 +478,9 @@ async fn multi_track_pending_accept_preserves_per_track_object_order() {
     );
     link.client.begin_graceful_push_drain(link.now);
     link.exchange();
-    link.now += Duration::from_millis(30);
-    link.peer.handle_timeout(link.now);
-    link.exchange();
 
+    assert!(link.peer.streams().accept(Dir::Uni).is_none());
+    link.grant_uni_credit();
     let mut audio_markers = Vec::new();
     while let Some(id) = link.peer.streams().accept(Dir::Uni) {
         let (UniStreamHeader::Subgroup(header), mut rest) =
@@ -676,183 +502,4 @@ async fn multi_track_pending_accept_preserves_per_track_object_order() {
         [1, 2],
         "PendingAccept replay must preserve strict chronological order within the audio track"
     );
-}
-
-#[tokio::test]
-async fn pull_subscribe_and_fetch_fail_on_missing_credit_and_gate_clean_upstream_eof() {
-    // 1. PullSubscribe with 0 request credit fails immediately on SETUP.
-    let mut sub_zero = PublishLink::before_setup_mode(MoqSessionMode::PullSubscribe {
-        want_video: true,
-        want_audio: true,
-        filter: SubscriptionFilter::LatestObject,
-        group_order: GroupOrder::Ascending,
-    })
-    .await;
-    assert!(!sub_zero.client.is_subscribe_setup_completed());
-    assert!(!sub_zero.client.can_accept_clean_upstream_eof());
-    sub_zero.complete_setup(RequestId(0));
-    let evs = sub_zero.client.poll_events();
-    assert!(
-        evs.iter()
-            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
-        "{evs:?}"
-    );
-
-    // 2. PullFetch with 0 request credit fails immediately on SETUP.
-    let mut fetch_zero = PublishLink::before_setup_mode(MoqSessionMode::PullFetch {
-        track_name: "video".to_owned(),
-        start: moq_formats::primitives::Location::ZERO,
-        end: moq_formats::primitives::Location {
-            group: GroupId(1),
-            object: moq_formats::primitives::ObjectId(0),
-        },
-        group_order: GroupOrder::Ascending,
-    })
-    .await;
-    fetch_zero.complete_setup(RequestId(0));
-    let fetch_evs = fetch_zero.client.poll_events();
-    assert!(
-        fetch_evs
-            .iter()
-            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
-        "{fetch_evs:?}"
-    );
-
-    // 3. PullSubscribe gates is_subscribe_setup_completed & can_accept_clean_upstream_eof,
-    // and fails with ProtocolError if credit allows "catalog" (id 0) but exhausts on "video" (id 2).
-    for credit in [RequestId(2), RequestId(64)] {
-        let mut link = PublishLink::before_setup_mode(MoqSessionMode::PullSubscribe {
-            want_video: true,
-            want_audio: false,
-            filter: SubscriptionFilter::LatestObject,
-            group_order: GroupOrder::Ascending,
-        })
-        .await;
-        link.complete_setup(credit);
-        assert!(!link.client.is_subscribe_setup_completed());
-        assert!(!link.client.can_accept_clean_upstream_eof());
-
-        // Accept SUBSCRIBE("catalog") on request 0 and deliver MSF catalog snapshot.
-        let cat_bi = link.peer.streams().accept(Dir::Bi).unwrap();
-        let RequestStreamMessage::Subscribe(cat_req) =
-            RequestStreamMessage::decode_exact(link.received(cat_bi)).unwrap()
-        else {
-            panic!("expected catalog SUBSCRIBE");
-        };
-        assert_eq!(cat_req.track.name, "catalog");
-        link.write(
-            cat_bi,
-            RequestStreamMessage::SubscribeOk(
-                moq_formats::transport::messages::SubscribeOkMessage {
-                    request_id: cat_req.request_id,
-                    track_alias: moq_formats::primitives::TrackAlias(1),
-                    parameters: Vec::new(),
-                },
-            )
-            .encode_to_bytes()
-            .unwrap(),
-        );
-
-        let mut egress = MoqEgressEngine::new(2);
-        let _ = egress
-            .push_frame(&MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::Vp8(Default::default())),
-                layer_id: None,
-            })
-            .unwrap();
-        let cat_obj = egress
-            .latest_cached_group(MoqStandardTrackKind::Catalog)
-            .into_iter()
-            .next()
-            .unwrap();
-        let cat_uni = link.peer.streams().open(Dir::Uni).unwrap();
-        let mut cat_wire =
-            UniStreamHeader::Subgroup(moq_formats::transport::data_streams::SubgroupHeader {
-                track_alias: moq_formats::primitives::TrackAlias(1),
-                group_id: cat_obj.group_id,
-                subgroup_id_mode: moq_formats::transport::data_streams::SubgroupIdMode::Zero,
-                publisher_priority: Some(
-                    MoqStandardTrackKind::Catalog.default_publisher_priority(),
-                ),
-                has_properties: false,
-                end_of_group_on_fin: true,
-            })
-            .encode_to_bytes()
-            .unwrap()
-            .to_vec();
-        cat_wire.extend_from_slice(
-            &SubgroupObjectRecord {
-                object_id_delta: 0,
-                properties: Vec::new(),
-                status: moq_formats::transport::data_streams::ObjectStatus::Normal,
-                payload: cat_obj.payload,
-            }
-            .encode_with_to_bytes(false)
-            .unwrap(),
-        );
-        link.write(cat_uni, cat_wire.into());
-        link.peer.send_stream(cat_uni).finish().unwrap();
-        link.exchange();
-
-        if credit == RequestId(2) {
-            let credit_evs = link.client.poll_events();
-            assert!(
-                credit_evs
-                    .iter()
-                    .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
-                "exhausted credit on post-catalog track SUBSCRIBE must fail explicitly: {credit_evs:?}"
-            );
-            continue;
-        }
-
-        // Catalog arrived and SUBSCRIBE("video") is in flight, awaiting SUBSCRIBE_OK:
-        assert!(!link.client.is_subscribe_setup_completed());
-        assert!(!link.client.can_accept_clean_upstream_eof());
-
-        let vid_bi = link.peer.streams().accept(Dir::Bi).unwrap();
-        let RequestStreamMessage::Subscribe(vid_req) =
-            RequestStreamMessage::decode_exact(link.received(vid_bi)).unwrap()
-        else {
-            panic!("expected video SUBSCRIBE");
-        };
-        assert_eq!(vid_req.track.name, "video");
-        link.write(
-            vid_bi,
-            RequestStreamMessage::SubscribeOk(
-                moq_formats::transport::messages::SubscribeOkMessage {
-                    request_id: vid_req.request_id,
-                    track_alias: moq_formats::primitives::TrackAlias(2),
-                    parameters: Vec::new(),
-                },
-            )
-            .encode_to_bytes()
-            .unwrap(),
-        );
-        link.exchange();
-        assert!(link.client.is_subscribe_setup_completed());
-        assert!(link.client.can_accept_clean_upstream_eof());
-
-        // While an inbound video subgroup stream is open without FIN, UpstreamEnded is NOT clean!
-        let vid_uni = link.peer.streams().open(Dir::Uni).unwrap();
-        let vid_hdr =
-            UniStreamHeader::Subgroup(moq_formats::transport::data_streams::SubgroupHeader {
-                track_alias: moq_formats::primitives::TrackAlias(2),
-                group_id: GroupId(0),
-                subgroup_id_mode: moq_formats::transport::data_streams::SubgroupIdMode::Zero,
-                publisher_priority: Some(MoqStandardTrackKind::Video.default_publisher_priority()),
-                has_properties: false,
-                end_of_group_on_fin: false,
-            })
-            .encode_to_bytes()
-            .unwrap();
-        link.write(vid_uni, vid_hdr);
-        link.exchange();
-        assert!(!link.client.can_accept_clean_upstream_eof());
-
-        // Once the subgroup stream finishes cleanly, UpstreamEnded is accepted as clean EOF.
-        link.peer.send_stream(vid_uni).finish().unwrap();
-        link.exchange();
-        assert!(link.client.can_accept_clean_upstream_eof());
-    }
 }

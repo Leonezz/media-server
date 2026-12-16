@@ -93,6 +93,7 @@ impl MoqSessionTask {
         stats_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
         let mut close_reason = "closed";
+        let mut handoff_until = None;
 
         // Initial drive for server handshake flight
         let (terminated, mut next_deadline) = self.step_and_flush(&mut tx_buf).await;
@@ -108,11 +109,29 @@ impl MoqSessionTask {
                 break;
             }
             if let Some(deadline) = self.drain_until {
+                let now = time::Instant::now();
                 if !self.driver.has_pending_subgroups() && self.admissions.is_idle() {
-                    close_reason = "upstream_ended";
-                    break;
+                    // A catalog ACK can precede the track requests it enabled.
+                    // Give the peer one bounded opportunity to claim the
+                    // remaining tracks. Repeated requests cannot restart it.
+                    let until = *handoff_until.get_or_insert_with(|| {
+                        now.checked_add(self.driver.subscription_handoff_window())
+                            .unwrap_or(deadline)
+                            .min(deadline)
+                    });
+                    if now >= until
+                        || !self
+                            .bindings
+                            .egress()
+                            .is_some_and(Egress::has_unclaimed_media)
+                    {
+                        close_reason = "upstream_ended";
+                        break;
+                    }
+                    next_deadline =
+                        Some(next_deadline.map_or(until.into_std(), |dl| dl.min(until.into_std())));
                 }
-                if time::Instant::now() >= deadline {
+                if now >= deadline {
                     close_reason = "upstream_failed";
                     break;
                 }

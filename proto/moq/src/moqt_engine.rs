@@ -166,6 +166,12 @@ pub enum MoqtSessionEvent {
         error_code: RequestErrorCode,
         reason: String,
     },
+    /// QUIC can discard all stream bytes on reset, including the header.
+    /// A known FETCH reset is reported as RequestRejected instead.
+    InboundDataReset {
+        subgroup: Option<(FullTrackName, TrackAlias, GroupId)>,
+        code: StreamResetErrorCode,
+    },
     InboundObject {
         track: FullTrackName,
         track_alias: TrackAlias,
@@ -440,6 +446,10 @@ impl MoqtSessionEngine {
 
     pub const fn is_setup_completed(&self) -> bool {
         self.setup_completed
+    }
+
+    pub const fn is_closed(&self) -> bool {
+        self.closed
     }
 
     pub const fn groups_reset_dropped(&self) -> u64 {
