@@ -25,7 +25,7 @@ use crate::{
         SimulcastSpec,
     },
     errors::ClientError,
-    pipeline::{MediaSinkHandle, SinkCompletion, SinkReport, spawn_cancel_bridge},
+    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport, spawn_cancel_bridge},
     tap::ClientTap,
     target::{
         ProtocolKind, build_client_auth, build_http_config, build_moq_cert_verification,
@@ -350,8 +350,8 @@ pub fn spawn_protocol_push_sink(
     MediaSinkHandle {
         tx: frame_tx,
         task,
-        network: true,
-        recording: false,
-        abort: Some(abort_handle),
+        kind: SinkKind::Network {
+            abort: abort_handle,
+        },
     }
 }

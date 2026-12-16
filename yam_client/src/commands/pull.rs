@@ -58,27 +58,31 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
     let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
-    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let timeout_guard = args.timeout.map(|t| {
-        let c = cancel.clone();
-        let flag = timed_out.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(t).await;
-            flag.store(true, std::sync::atomic::Ordering::Release);
-            c.cancel();
-        })
-    });
-
-    let report = run_with_tap(source, sinks, args.duration, args.max_frames, cancel, tap).await;
+    let pipeline = run_with_tap(
+        source,
+        sinks,
+        args.duration,
+        args.max_frames,
+        cancel.clone(),
+        tap,
+    );
+    tokio::pin!(pipeline);
+    let report = match args.timeout {
+        Some(limit) => match tokio::time::timeout(limit, &mut pipeline).await {
+            Ok(result) => result,
+            Err(_) => {
+                // Keep ownership of the running pipeline until every worker has
+                // stopped and staged files have been discarded.
+                cancel.cancel();
+                match pipeline.await {
+                    Err(error) if !error.is_cancelled() => Err(error),
+                    _ => Err(ClientError::Timeout("overall pull")),
+                }
+            }
+        },
+        None => pipeline.await,
+    };
     ctrl_c.abort();
-    if let Some(t) = timeout_guard {
-        t.abort();
-    }
-    if timed_out.load(std::sync::atomic::Ordering::Acquire)
-        && (report.is_ok() || report.as_ref().is_err_and(ClientError::is_cancelled))
-    {
-        return Err(ClientError::Timeout("overall pull"));
-    }
     report
 }
 
@@ -159,18 +163,21 @@ mod tests {
         WhepModeChoice,
     };
 
-    #[tokio::test(start_paused = true)]
-    async fn pull_overall_timeout_returns_err_timeout_instead_of_cancelled_or_ok() {
-        // Use a non-routable / unlistening TCP endpoint with long connect_timeout so the overall
-        // --timeout fires first inside the sandbox (or fails immediately if socket creation is
-        // denied; verify timeout promotion directly via execute with a longer connect_timeout).
+    #[tokio::test]
+    async fn pull_timeout_stops_a_stalled_handshake_and_preserves_recordings() {
+        // Keep an actual local endpoint open without replying to the handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mp4");
+        std::fs::write(&path, b"previous").unwrap();
         let global = GlobalOpts {
             connect_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(30),
             ..Default::default()
         };
         let args = PullArgs {
-            source: "rtmp://localhost:19359/live/timeout_check".to_owned(),
+            source: format!("rtmp://{addr}/live/timeout_check"),
             protocol: None,
             output: None,
             out_format: None,
@@ -193,19 +200,19 @@ mod tests {
             moq_fetch: None,
             assertions: PullAssertions::default(),
         };
-        // Note: inside the sandbox without network, Dialer may fail synchronously with PermissionDenied
-        // before 50ms, OR if DNS/connect blocks for >=50ms (e.g. timeout=0ms!), let's test timeout=0ms so
-        // the timer fires on the very first poll before any socket connect error!
-        let args_zero = PullArgs {
-            timeout: Some(Duration::ZERO),
-            ..args
-        };
-        let err = execute(global, args_zero)
-            .await
-            .expect_err("pull --timeout 0ms must fail with Timeout");
-        assert!(
-            matches!(err, ClientError::Timeout("overall pull")),
-            "expected Timeout(\"overall pull\"), got {err:?}"
-        );
+        for output in [None, Some("-".into()), Some(path.clone())] {
+            let input = PullArgs {
+                discard: output.is_none(),
+                output,
+                ..args.clone()
+            };
+            let err = execute(global.clone(), input).await.unwrap_err();
+            assert!(
+                matches!(err, ClientError::Timeout("overall pull")),
+                "{err:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

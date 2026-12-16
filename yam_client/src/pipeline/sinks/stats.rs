@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use crate::{
     cli::{AudioCodecExpect, PullAssertions, VideoCodecExpect},
     errors::ClientResult,
-    pipeline::{MediaSinkHandle, SinkCompletion, SinkReport},
+    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
 };
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -240,9 +240,7 @@ pub fn spawn_stats_sink(kind: &'static str) -> MediaSinkHandle {
     MediaSinkHandle {
         tx,
         task,
-        network: false,
-        recording: false,
-        abort: None,
+        kind: SinkKind::Local,
     }
 }
 

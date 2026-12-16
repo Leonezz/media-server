@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSinkHandle, SinkCompletion, SinkReport},
+    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
     tap::ClientTap,
 };
 
@@ -277,9 +277,7 @@ pub(super) fn spawn_recording(
     MediaSinkHandle {
         tx,
         task,
-        network: false,
-        recording: true,
-        abort: None,
+        kind: SinkKind::Recording,
     }
 }
 

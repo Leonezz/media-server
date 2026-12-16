@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::FileOutputFormat,
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSinkHandle, SinkCompletion, SinkReport},
+    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
 };
 
 use super::recording::spawn_recording;
@@ -128,9 +128,7 @@ pub fn spawn_fmp4_sink(path: PathBuf, cancel: CancellationToken) -> MediaSinkHan
     MediaSinkHandle {
         tx,
         task,
-        network: false,
-        recording: false,
-        abort: None,
+        kind: SinkKind::Local,
     }
 }
 
