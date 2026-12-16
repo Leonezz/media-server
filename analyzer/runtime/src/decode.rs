@@ -18,6 +18,18 @@ use image::RgbaImage;
 // The queue coalesces seeks and channel changes to one pending request per open session.
 const MAX_IN_FLIGHT: usize = 2;
 
+// A queue or delivery span can change threads. The worker and its nested
+// stages are strictly synchronous. Never hold an entered span across await.
+#[cfg(feature = "diagnostics")]
+macro_rules! decode_span {
+    ($target:literal, $name:literal, $key:ident $(, $field:ident = $value:expr)*) => {
+        tracing::trace_span!(target: $target, $name,
+            session = $key.session_id.0, frame = $key.frame_id.0, generation = $key.decode_gen.0,
+            audio = matches!($key.mode, DecodeMode::Audio),
+            $($field = $value),*)
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeMode {
     Video(ChannelView),
@@ -117,6 +129,8 @@ struct Request {
     key: DecodeKey,
     session: Arc<AnalysisSession>,
     cached: Option<DecodedPicture>,
+    #[cfg(feature = "diagnostics")]
+    queue_wait: tracing::Span,
 }
 
 #[derive(Default)]
@@ -136,6 +150,8 @@ pub struct Completion {
     session_id: SessionId,
     decoders: SessionDecoders,
     result: Option<DecodeOutput>,
+    #[cfg(feature = "diagnostics")]
+    delivery: tracing::Span,
 }
 
 impl DecodeJob {
@@ -145,17 +161,39 @@ impl DecodeJob {
             key,
             session,
             cached,
+            #[cfg(feature = "diagnostics")]
+            queue_wait,
         } = self.request;
+        #[cfg(feature = "diagnostics")]
+        drop(queue_wait);
+        #[cfg(feature = "diagnostics")]
+        let worker = decode_span!(
+            "analyzer::perf",
+            "Decode worker",
+            key,
+            reference = self.reference_only,
+            cache_hit = cached.is_some(),
+            cancelled = false
+        )
+        .entered();
         let cancelled = || self.cancelled.load(Ordering::Relaxed);
         let result = (|| {
             if cancelled() {
                 return None;
             }
             let DecodeMode::Video(channel) = key.mode else {
-                let chunk = self.decoders.audio.decode_audio(&session, key.frame_id);
+                let chunk = {
+                    #[cfg(feature = "diagnostics")]
+                    let _decode =
+                        tracing::trace_span!(target: "analyzer::perf", "Audio decode").entered();
+                    self.decoders.audio.decode_audio(&session, key.frame_id)
+                };
                 if cancelled() {
                     return None;
                 }
+                #[cfg(feature = "diagnostics")]
+                let _analysis =
+                    tracing::trace_span!(target: "analyzer::perf", "Audio analysis").entered();
                 let analysis = chunk
                     .map(|chunk| chunk.analysis())
                     .map_err(|err| err.to_string());
@@ -166,6 +204,9 @@ impl DecodeJob {
                 picture.revision = session.revision;
                 picture
             } else {
+                #[cfg(feature = "diagnostics")]
+                let _decode =
+                    tracing::trace_span!(target: "analyzer::perf", "Video decode").entered();
                 let state =
                     self.decoders
                         .video
@@ -194,6 +235,9 @@ impl DecodeJob {
                     && let Some(map) = &frame.blocks
                     && let Some(refs) = session.picture_references(key.frame_id)
                 {
+                    #[cfg(feature = "diagnostics")]
+                    let _references =
+                        tracing::trace_span!(target: "analyzer::perf", "Reference usage").entered();
                     picture.reference_usage = ReferenceUsage::analyze(
                         refs,
                         frame.width,
@@ -206,20 +250,40 @@ impl DecodeJob {
                 if cancelled() {
                     return None;
                 }
+                #[cfg(feature = "diagnostics")]
+                let _histogram =
+                    tracing::trace_span!(target: "analyzer::perf", "YUV histogram").entered();
                 picture.histogram = Some(Arc::new(frame.yuv_histogram()));
             }
             if cancelled() {
                 return None;
             }
             let bgra = picture.state.frame().and_then(|frame| {
+                #[cfg(feature = "diagnostics")]
+                let _convert = tracing::trace_span!(target: "analyzer::perf", "BGRA conversion",
+                    width = frame.width, height = frame.height)
+                .entered();
                 RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra(channel))
             });
             Some(DecodeOutput::Video(RenderedPicture { key, picture, bgra }))
         })();
+        #[cfg(feature = "diagnostics")]
+        {
+            worker.record("cancelled", result.is_none());
+            drop(worker);
+        }
         Completion {
             session_id: key.session_id,
             decoders: self.decoders,
             result,
+            #[cfg(feature = "diagnostics")]
+            delivery: decode_span!(
+                "analyzer::wait",
+                "Wait for foreground",
+                key,
+                reference = self.reference_only,
+                discarded = true
+            ),
         }
     }
 }
@@ -240,7 +304,14 @@ impl DecodeQueue {
         session: Arc<AnalysisSession>,
         cached: Option<DecodedPicture>,
     ) {
-        self.pending.retain(|r| r.key.session_id != key.session_id);
+        self.pending.retain(|r| {
+            let keep = r.key.session_id != key.session_id;
+            #[cfg(feature = "diagnostics")]
+            if !keep {
+                r.queue_wait.record("coalesced", true);
+            }
+            keep
+        });
         if let Some((_, flag)) = self.running.get(&key.session_id) {
             flag.store(true, Ordering::Relaxed);
         }
@@ -259,6 +330,14 @@ impl DecodeQueue {
             key,
             session,
             cached,
+            #[cfg(feature = "diagnostics")]
+            queue_wait: decode_span!(
+                "analyzer::wait",
+                "Wait for decoder",
+                key,
+                coalesced = false,
+                cancelled = false
+            ),
         });
     }
 
@@ -304,12 +383,23 @@ impl DecodeQueue {
         if flag.load(Ordering::Relaxed) {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        completion
+            .delivery
+            .record("discarded", completion.result.is_none());
         self.idle.insert(id, completion.decoders);
         completion.result
     }
 
     pub fn retain(&mut self, mut current: impl FnMut(DecodeKey) -> bool) {
-        self.pending.retain(|r| current(r.key));
+        self.pending.retain(|r| {
+            let keep = current(r.key);
+            #[cfg(feature = "diagnostics")]
+            if !keep {
+                r.queue_wait.record("cancelled", true);
+            }
+            keep
+        });
         for (key, flag) in self.running.values() {
             if !current(*key) {
                 flag.store(true, Ordering::Relaxed);

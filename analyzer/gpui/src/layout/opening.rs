@@ -377,12 +377,17 @@ impl Render for AnalyzerWindow {
             None => self.start_page(cx),
         };
         let system = self.system.clone();
-        div()
-            .size_full()
-            .on_action(move |_: &crate::actions::ShowSystemStatus, w, cx| {
-                system.update(cx, |status, cx| status.details(w, cx))
-            })
-            .child(content)
+        let root =
+            div()
+                .size_full()
+                .on_action(move |_: &crate::actions::ShowSystemStatus, w, cx| {
+                    system.update(cx, |status, cx| status.details(w, cx))
+                });
+        #[cfg(feature = "diagnostics")]
+        let root = root.on_action(|_: &crate::actions::ToggleProfiler, _, cx| {
+            crate::diagnostics::Recorder::toggle(cx)
+        });
+        root.child(content)
     }
 }
 

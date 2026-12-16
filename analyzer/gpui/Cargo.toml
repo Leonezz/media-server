@@ -13,9 +13,17 @@ path = "src/main.rs"
 [features]
 default = []
 linux-desktop = ["gpui-kit/x11"]
+diagnostics = [
+    "gpui-kit/profiler",
+    "analyzer-runtime/diagnostics",
+    "dep:arc-swap",
+    "dep:fxprof-processed-profile",
+]
 
 [dependencies]
 gpui-kit.workspace = true
+arc-swap = { workspace = true, optional = true }
+fxprof-processed-profile = { workspace = true, optional = true }
 image.workspace = true
 rodio.workspace = true
 smallvec.workspace = true

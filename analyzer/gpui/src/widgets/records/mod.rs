@@ -257,9 +257,17 @@ impl Render for RecordList {
                                 return Vec::new();
                             }
                             let tab = this.services.engine.read(cx).active_tab();
+                            #[cfg(feature = "diagnostics")]
+                            let batch =
+                                tracing::trace_span!(target: "analyzer::perf", "Record rows",
+                                session = tab.id.0, first = range.start, requested = range.len(),
+                                rows = tracing::field::Empty)
+                                .entered();
                             let items = range
                                 .filter_map(|row_idx| Some((row_idx, rows.item(tab, row_idx)?)))
                                 .collect::<Vec<_>>();
+                            #[cfg(feature = "diagnostics")]
+                            batch.record("rows", items.len());
                             let max_bytes = items
                                 .iter()
                                 .filter_map(|(_, item)| match item {

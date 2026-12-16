@@ -9,6 +9,9 @@ use gpui::{
 };
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 
+#[cfg(feature = "diagnostics")]
+use crate::diagnostics::{Recorder, SECONDS};
+
 use crate::{
     components::{action, bytes, heading, primary, readout, tool},
     design::{self, colors, layout::Workspace, metrics},
@@ -56,6 +59,8 @@ impl SystemStatus {
                 if this
                     .update(cx, |status, cx| {
                         status.usage = usage;
+                        #[cfg(feature = "diagnostics")]
+                        cx.global_mut::<Recorder>().poll();
                         cx.notify();
                     })
                     .is_err()
@@ -134,8 +139,16 @@ impl SystemStatus {
             return;
         }
         let owner = cx.entity();
-        let details = cx.new(|cx| Details {
+        let details = cx.new(|cx: &mut Context<Details>| Details {
+            #[cfg(not(feature = "diagnostics"))]
             _observe: cx.observe(&owner, |_, _, cx| cx.notify()),
+            #[cfg(feature = "diagnostics")]
+            _observe: cx.observe_in(&owner, window, |this, _, window, cx| {
+                this.latency = window_latency(window);
+                cx.notify();
+            }),
+            #[cfg(feature = "diagnostics")]
+            latency: window_latency(window),
             owner,
         });
         window.open_dialog(cx, move |dialog, window, _| {
@@ -188,6 +201,23 @@ impl Render for SystemStatus {
             UpdateState::Installed { .. } => Some("已更新"),
             _ => None,
         };
+        let icon = if badge.is_some() {
+            IconName::Download
+        } else {
+            IconName::Activity
+        };
+        #[cfg(feature = "diagnostics")]
+        let recording = cx
+            .global::<Recorder>()
+            .remaining()
+            .map(|seconds| match seconds {
+                0 => "保存中".to_owned(),
+                n => format!("录制 {n}s"),
+            });
+        #[cfg(feature = "diagnostics")]
+        let icon = recording.as_ref().map_or(icon, |_| IconName::Activity);
+        #[cfg(feature = "diagnostics")]
+        let badge = recording.as_deref().or(badge);
         let label = format!(
             "进程资源与软件更新 · CPU {cpu} · GPU {gpu} · 内存 {ram} · {}",
             badge.unwrap_or(update::VERSION)
@@ -198,11 +228,7 @@ impl Render for SystemStatus {
             .accessibility_label(label.clone())
             .tooltip(label)
             .px(px(4.))
-            .icon(if badge.is_some() {
-                IconName::Download
-            } else {
-                IconName::Activity
-            })
+            .icon(icon)
             .when(badge.is_some(), |button| {
                 button.text_color(colors::accent())
             })
@@ -233,6 +259,8 @@ impl Render for SystemStatus {
 struct Details {
     owner: Entity<SystemStatus>,
     _observe: Subscription,
+    #[cfg(feature = "diagnostics")]
+    latency: String,
 }
 
 impl Render for Details {
@@ -336,7 +364,7 @@ impl Render for Details {
         // last row even when a short window has room for the entire panel.
         let body_height =
             window.viewport_size().height - px(128.) * design::current().text_size.factor();
-        div()
+        let body = div()
             .id("system-details")
             .max_h(body_height.max(px(0.)))
             .overflow_y_scroll()
@@ -346,10 +374,18 @@ impl Render for Details {
             .text_size(metrics().font)
             .text_color(colors::text_secondary())
             .child(heading(format!("软件更新  ·  v{}", update::VERSION)))
-            .child(readout("update-state", message.clone()).flex_none()
-                .when(matches!(status.update, UpdateState::Failed(_)), |d| d.text_color(colors::danger()))
-                .child(message))
-            .child(actions)
+            .child(
+                readout("update-state", message.clone())
+                    .flex_none()
+                    .when(matches!(status.update, UpdateState::Failed(_)), |d| {
+                        d.text_color(colors::danger())
+                    })
+                    .child(message),
+            )
+            .child(actions);
+        #[cfg(feature = "diagnostics")]
+        let body = body.child(profile_controls(window, &self.latency, cx));
+        body
             .child(div().flex_none().w_full().h(px(1.)).bg(colors::border()))
             .child(heading("当前进程  ·  每秒采样"))
             .child(div().flex_none().flex().flex_col().children(rows.into_iter().map(|(name, value)| {
@@ -360,4 +396,110 @@ impl Render for Details {
             .child(div().flex_none().text_size(metrics().small).text_color(colors::text_muted())
                 .child("CPU 以单核为 100%。GPU 占用按本进程的执行时间估算，资源分配量可能与常驻内存重叠。系统未提供的读数显示为 —。"))
     }
+}
+
+#[cfg(feature = "diagnostics")]
+fn window_latency(window: &Window) -> String {
+    // GPUI snapshots clone histograms. Only read them while the panel is open,
+    // on the existing status tick, never from a per-frame render callback.
+    let draw = window.frame_duration_snapshot().draw_duration_histogram;
+    let input = window.input_latency_snapshot().latency_histogram;
+    let millis = |ns| format!("{:.1} ms", ns as f64 / 1_000_000.);
+    let draw = if draw.is_empty() {
+        unavailable()
+    } else {
+        millis(draw.value_at_quantile(0.95))
+    };
+    let input = if input.is_empty() {
+        unavailable()
+    } else {
+        millis(input.value_at_quantile(0.95))
+    };
+    format!("本窗口累计 P95  ·  绘制 {draw}  ·  输入至提交 {input}")
+}
+
+#[cfg(feature = "diagnostics")]
+fn profile_controls(
+    window: &Window,
+    latency: &str,
+    cx: &Context<Details>,
+) -> impl IntoElement + use<> {
+    use gpui::DebugFrameOverlayMode;
+
+    let recorder = cx.global::<Recorder>();
+    let remaining = recorder.remaining();
+    let (message, label, failed) = match remaining {
+        Some(0) => ("正在保存 Firefox Profiler 文件…".into(), "保存中", false),
+        Some(n) => (format!("正在录制，{n} 秒后自动导出。"), "停止并导出", false),
+        None => {
+            let (text, failed) = match &recorder.last {
+                Some(Ok(report)) => (
+                    format!(
+                        "已保存 {} 个标记，丢失 {} 个。用 Firefox Profiler 打开 JSON。",
+                        report.count, report.lost
+                    ),
+                    report.lost > 0,
+                ),
+                Some(Err(error)) => (format!("录制失败 · {error}"), true),
+                None => (
+                    format!("录制 GPUI 帧、列表和解码任务，{SECONDS} 秒后自动保存到本机。"),
+                    false,
+                ),
+            };
+            (text, "开始录制", failed)
+        }
+    };
+    let overlay = match window.debug_frame_overlay_mode() {
+        DebugFrameOverlayMode::Hidden => "帧耗时 · 关",
+        DebugFrameOverlayMode::Minimal => "帧耗时 · 简洁",
+        DebugFrameOverlayMode::Full => "帧耗时 · 详细",
+    };
+    let saved = recorder.last.as_ref().and_then(|r| r.as_ref().ok());
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_t_1()
+        .border_color(colors::border())
+        .pt_3()
+        .child(heading("性能诊断"))
+        .child(readout("profile-latency", latency.to_owned()).child(latency.to_owned()))
+        .child(
+            readout("profile-state", message.clone())
+                .when(failed, |el| el.text_color(colors::warning()))
+                .child(message),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    primary("toggle-profile")
+                        .label(label)
+                        .disabled(remaining == Some(0))
+                        .on_click(|_, w, cx| {
+                            let starting = cx.global::<Recorder>().remaining().is_none();
+                            Recorder::toggle(cx);
+                            if starting && cx.global::<Recorder>().remaining().is_some() {
+                                w.close_dialog(cx);
+                            }
+                        }),
+                )
+                .child(
+                    action("frame-overlay")
+                        .label(overlay)
+                        .tooltip("切换 GPUI 帧耗时浮层")
+                        .on_click(|_, w, _| w.cycle_debug_frame_overlay_mode()),
+                )
+                .when_some(saved.filter(|_| remaining.is_none()), |el, report| {
+                    let path = report.path.clone();
+                    el.child(
+                        action("show-profile")
+                            .label("显示文件")
+                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    )
+                }),
+        )
 }

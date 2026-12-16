@@ -3,6 +3,7 @@
 
     python3 analyzer/gpui/scripts/perf.py run [movie.flv]
     python3 analyzer/gpui/scripts/perf.py cpu [--pid PID] [--seconds 5]
+    python3 analyzer/gpui/scripts/perf.py profile [--seconds 15] [movie.flv]
 
 Run the second command in another terminal with the desired view already open.
 Repeat the interaction while the recorder is active. An idle window draws on
@@ -64,6 +65,17 @@ def analyzer_pid(requested):
 
 def launch(args, system):
     env = os.environ.copy()
+    if args.mode == "profile":
+        env["YAMS_ANALYZER_PROFILE_DIR"] = str(args.out.resolve())
+        if args.seconds is not None:
+            env["YAMS_ANALYZER_PROFILE_SECONDS"] = str(args.seconds)
+        else:
+            env.pop("YAMS_ANALYZER_PROFILE_SECONDS", None)
+            modifier = "Cmd" if system == "Darwin" else "Ctrl"
+            print(
+                f"Start a recording from the resource panel or press {modifier}+Shift+P.",
+                flush=True,
+            )
     if args.hud:
         env.update(MTL_HUD_ENABLED="1", MTL_HUD_LOG_ENABLED="1")
     if args.binary:
@@ -89,6 +101,8 @@ def launch(args, system):
     ]
     if system == "Linux":
         command += ["--features", "linux-desktop"]
+    if args.mode == "profile":
+        command += ["--features", "diagnostics"]
     os.execvpe("cargo", [*command, "--", *files], env)
 
 
@@ -159,6 +173,23 @@ def main():
     else:
         run.set_defaults(hud=False)
     run.add_argument("files", nargs="*", help="local media files")
+    profile = commands.add_parser(
+        "profile",
+        help="open an instrumented build with GPUI and tracing markers",
+        description="Use the resource panel to record on demand. Add --seconds to "
+        "record from startup. Open the saved JSON in Firefox Profiler.",
+    )
+    profile.set_defaults(binary=None, hud=False)
+    profile.add_argument(
+        "--seconds", type=int, help="record at launch for 1–120 seconds"
+    )
+    profile.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / "target/analyzer-profiles",
+        help="directory for private Firefox profiles",
+    )
+    profile.add_argument("files", nargs="*", help="local media files")
     modes = (
         TEMPLATES
         if system == "Darwin"
@@ -185,7 +216,13 @@ def main():
             help="parent of a new private directory per capture",
         )
     args = parser.parse_args()
-    if args.mode == "run":
+    if (
+        args.mode == "profile"
+        and args.seconds is not None
+        and not 1 <= args.seconds <= 120
+    ):
+        parser.error("--seconds must be between 1 and 120")
+    if args.mode in ("run", "profile"):
         launch(args, system)
         return
     if args.seconds <= 0:

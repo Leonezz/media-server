@@ -1,5 +1,16 @@
 use super::*;
 
+fn project_rows(tab: &analyzer_app::SessionState) -> Vec<SyntaxRow> {
+    #[cfg(feature = "diagnostics")]
+    let span = tracing::trace_span!(target: "analyzer::perf", "Project syntax",
+        session = tab.id.0, rows = tracing::field::Empty)
+    .entered();
+    let rows = tab.syntax_rows();
+    #[cfg(feature = "diagnostics")]
+    span.record("rows", rows.len());
+    rows
+}
+
 impl BitstreamView {
     pub(super) fn render_inspect_body(
         &mut self,
@@ -10,7 +21,7 @@ impl BitstreamView {
         let store = self.services.engine.read(cx);
         let tab = store.active_tab();
         let data_mode = tab.inspector_data_mode;
-        let visible_nodes = tab.syntax_rows();
+        let visible_nodes = project_rows(tab);
         let selected_node = tab
             .selection
             .selected_node_id
@@ -216,6 +227,10 @@ impl BitstreamView {
             "syntax-tree-scroll",
             visible_nodes.len(),
             move |range, _, cx| {
+                #[cfg(feature = "diagnostics")]
+                let _batch = tracing::trace_span!(target: "analyzer::perf", "Syntax rows",
+                    first = range.start, rows = range.len(), total = visible_nodes.len())
+                .entered();
                 let tab = services.engine.read(cx).active_tab();
                 range
                     .map(|index| {
@@ -285,7 +300,7 @@ impl BitstreamView {
                     ),
             );
         };
-        let rows = tab.syntax_rows();
+        let rows = project_rows(tab);
         let selected = tab.selection.selected_node_id;
         let row = rows
             .iter()

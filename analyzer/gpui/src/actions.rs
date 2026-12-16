@@ -1,5 +1,8 @@
 use gpui::{Action, KeyBinding, assets::IconName};
 
+#[cfg(feature = "diagnostics")]
+gpui_kit::actions!(yams_analyzer, [ToggleProfiler]);
+
 gpui_kit::actions!(
     yams_analyzer,
     [
@@ -280,6 +283,13 @@ pub(crate) fn palette(single_keys: bool) -> Vec<(&'static str, Vec<PaletteItem>)
                         "OTA",
                     ],
                 ),
+                #[cfg(feature = "diagnostics")]
+                item(
+                    ToggleProfiler,
+                    "开始或停止性能录制",
+                    IconName::Activity,
+                    &["profiler", "diagnostics", "fxprof", "tracing", "性能"],
+                ),
                 item(
                     ToggleGuide,
                     "显示或隐藏上下文讲解",
@@ -319,6 +329,16 @@ pub fn build_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-f", FocusFilter, global_ctx),
         KeyBinding::new("cmd-e", ExportSlice, global_ctx),
         KeyBinding::new("cmd-shift-e", ExportReport, global_ctx),
+        #[cfg(feature = "diagnostics")]
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-p"
+            } else {
+                "ctrl-shift-p"
+            },
+            ToggleProfiler,
+            None,
+        ),
         KeyBinding::new("escape", DismissTransient, global_ctx),
         KeyBinding::new("cmd-q", Quit, None),
         // Single-key & arrow shortcuts disabled while typing inside Filter/Live URL input

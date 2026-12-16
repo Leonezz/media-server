@@ -242,6 +242,8 @@ impl EngineStore {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "diagnostics")]
+        let _dispatch = crate::diagnostics::command(&cmd, self.engine.active_tab);
         // Every entry point must check before reduce reserves a new task,
         // which would invalidate the range form already on screen.
         if matches!(
@@ -272,7 +274,11 @@ impl EngineStore {
         {
             cache.retry = None;
         }
-        let effects = self.engine.reduce(cmd);
+        let effects = {
+            #[cfg(feature = "diagnostics")]
+            let _reduce = tracing::trace_span!(target: "analyzer::perf", "Reduce").entered();
+            self.engine.reduce(cmd)
+        };
         if let Some(sid) = closing
             && self.engine.tab_by_id(sid).is_none()
         {
@@ -496,6 +502,8 @@ impl EngineStore {
 
     fn publish_audio(&mut self, audio: AnalyzedAudio) -> bool {
         let key = audio.key;
+        #[cfg(feature = "diagnostics")]
+        let publish = crate::diagnostics::publish(key, false);
         let Some(tab) = self.engine.tab_by_id(key.session_id) else {
             return false;
         };
@@ -508,11 +516,15 @@ impl EngineStore {
             decode_gen: key.decode_gen,
         });
         self.caches.entry(key.session_id).or_default().audio = Some(audio);
+        #[cfg(feature = "diagnostics")]
+        publish.record("accepted", true);
         true
     }
 
     fn publish_picture(&mut self, result: RenderedPicture, cx: &mut Context<Self>) {
         let key = result.key;
+        #[cfg(feature = "diagnostics")]
+        let publish = crate::diagnostics::publish(key, false);
         let Some(tab) = self.engine.tab_by_id(key.session_id) else {
             return;
         };
@@ -538,6 +550,8 @@ impl EngineStore {
         if self.engine.active_tab == key.session_id {
             self.reconcile_pair(cx);
         }
+        #[cfg(feature = "diagnostics")]
+        publish.record("accepted", true);
         cx.notify();
     }
 

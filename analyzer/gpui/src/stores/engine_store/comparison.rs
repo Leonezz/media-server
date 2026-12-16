@@ -310,6 +310,8 @@ impl EngineStore {
     }
 
     pub(super) fn publish_pair(&mut self, result: RenderedPicture) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let publish = crate::diagnostics::publish(result.key, true);
         if self.engine.secondary_tab().is_some() {
             return false;
         }
@@ -325,6 +327,8 @@ impl EngineStore {
         }
         // An auxiliary result must never acknowledge the primary decode or change selection.
         pair.frame = Some(DisplayFrame::new(result));
+        #[cfg(feature = "diagnostics")]
+        publish.record("accepted", true);
         true
     }
 }

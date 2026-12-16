@@ -190,6 +190,14 @@ impl InspectorPresenter for HexAsciiPresenter {
                             let view = view.clone();
                             let services = services.clone();
                             move |range, _window, _cx| {
+                                #[cfg(feature = "diagnostics")]
+                                let _batch = tracing::trace_span!(
+                                    target: "analyzer::perf", "Hex rows",
+                                    first = range.start, rows = range.len(), columns,
+                                    bytes = range.end.saturating_mul(columns).min(total_bytes)
+                                        .saturating_sub(range.start.saturating_mul(columns)),
+                                )
+                                .entered();
                                 range
                                     .map(|row_idx| {
                                         render_hex_row(

@@ -96,6 +96,10 @@ impl PacketRows {
                 self.scanned = 0;
                 self.ids.clear();
             }
+            #[cfg(feature = "diagnostics")]
+            let _scan = tracing::trace_span!(target: "analyzer::perf", "Filter packets",
+                session = tab.id.0, reused = self.scanned, scanned = count - self.scanned)
+            .entered();
             for packet in tab.session.packets.range(self.scanned..) {
                 let index = packet.id.0 as usize;
                 if packet.frame_id.is_some()
@@ -154,6 +158,16 @@ pub(super) struct ListRows {
 impl ListRows {
     pub(super) fn cached(cache: &mut Option<Rc<Self>>, tab: &SessionState) -> Rc<Self> {
         let key = RowsKey::new(tab);
+        #[cfg(feature = "diagnostics")]
+        let _lookup = tracing::trace_span!(target: "analyzer::perf", "Record cache",
+            session = tab.id.0,
+            hit = cache.as_ref().is_some_and(|r| r.key == key),
+            cold = cache.is_none(),
+            revision_changed = cache.as_ref().is_some_and(|r| r.key.revision != key.revision),
+            list_changed = cache.as_ref().is_some_and(|r| r.key.list != key.list),
+            expansion_changed = cache.as_ref().is_some_and(|r| r.key.expanded != key.expanded)
+        )
+        .entered();
         if let Some(existing) = cache
             && existing.key == key
         {
