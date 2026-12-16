@@ -147,7 +147,7 @@ async fn test_rtsps_tls13_push_and_pull_e2e() {
         VideoCodecCommon::AV1,
         RtspClient::default().with_tap(pub_tap.clone()),
         RtspClient::default(),
-        [],
+        async |_| {},
     )
     .await;
 
