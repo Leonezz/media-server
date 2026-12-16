@@ -1,6 +1,127 @@
 use super::*;
 
 #[test]
+fn a_live_candidate_is_rechecked_against_the_reloaded_manifest() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0"><AdaptationSet contentType="video">
+        <Representation id="low" bandwidth="100">
+          <SegmentTemplate media="low-$Number$.m4s" initialization="low.mp4">
+            <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+        <Representation id="high" bandwidth="200">
+          <SegmentTemplate media="high-$Number$.m4s" startNumber="1">
+            <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+        </Representation>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    for stale in [
+        mpd.replace("high-$Number$", "http://[/$Number$"),
+        mpd.replace(r#"startNumber="1""#, r#"startNumber="5""#),
+        mpd.replace(
+            r#"startNumber="1">
+            <SegmentTimeline><S t="0" d="1" r="1"/>"#,
+            r#"startNumber="1"><SegmentTimeline><S t="0" d="1"/>"#,
+        ),
+    ] {
+        let mut e = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(true);
+        e.schedule_manifest_at(&url, mpd, 2500).unwrap();
+        let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
+            panic!()
+        };
+        e.note_init_fetched(role, &init);
+        take_segment(&mut e, "/low-1.m4s");
+        assert!(e.set_preferred_layer(Some("high".into())).unwrap());
+        assert_eq!(
+            e.next_action().unwrap(),
+            DashAction::FetchManifest(url.clone())
+        );
+        e.schedule_manifest_at(&url, &stale, 2600).unwrap();
+        assert_eq!(e.preferred_layer.as_deref(), Some("low"));
+        take_segment(&mut e, "/low-2.m4s");
+        assert_eq!(e.segments_skipped(), 0);
+    }
+}
+
+#[test]
+fn a_layer_only_present_in_a_later_period_does_not_restart_current_initialization() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let mpd = r#"<MPD type="static" profiles="vod" minBufferTime="PT1S">
+      <Period id="p0" duration="PT2S"><AdaptationSet contentType="video">
+        <SegmentTemplate duration="1" initialization="p0.mp4" media="p0-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+      </AdaptationSet></Period>
+      <Period id="p1" duration="PT1S"><AdaptationSet contentType="video">
+        <SegmentTemplate duration="1" media="$RepresentationID$-$Number$.m4s"/>
+        <Representation id="low" bandwidth="100"/>
+        <Representation id="high" bandwidth="200"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let mut e = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    )
+    .with_require_complete(true);
+    e.schedule_manifest_at(&url, mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url } = e.next_action().unwrap() else {
+        panic!()
+    };
+    e.note_init_fetched(role, &url);
+    take_segment(&mut e, "/p0-1.m4s");
+    e.set_preferred_layer(Some("high".into())).unwrap();
+    take_segment(&mut e, "/p0-2.m4s");
+    take_segment(&mut e, "/high-1.m4s");
+    assert_eq!(e.next_action().unwrap(), DashAction::Finished);
+}
+
+#[test]
+fn candidate_must_cover_the_ordered_cursor_before_replacing_the_queue() {
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    for kind in ["dynamic", "static"] {
+        let mpd = format!(
+            r#"<MPD type="{kind}" profiles="live" minBufferTime="PT1S">
+          <Period id="p0"><AdaptationSet contentType="video">
+            <Representation id="low" bandwidth="100">
+              <SegmentTemplate startNumber="1" media="low-$Number$.m4s">
+                <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+            <Representation id="high" bandwidth="200">
+              <SegmentTemplate startNumber="5" media="high-$Number$.m4s">
+                <SegmentTimeline><S t="4" d="1" r="1"/></SegmentTimeline>
+              </SegmentTemplate>
+            </Representation>
+          </AdaptationSet></Period>
+        </MPD>"#
+        );
+        let mut e = DashPullEngine::new(
+            DashPullMode::StandardSegments,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(true);
+        e.schedule_manifest_at(&url, &mpd, 6500).unwrap();
+        take_segment(&mut e, "/low-1.m4s");
+        let queue = e.queue.clone();
+        assert!(matches!(
+            e.set_preferred_layer(Some("high".into())),
+            Err(DashClientError::MissingSegment { number: 2 })
+        ));
+        assert_eq!(e.preferred_layer.as_deref(), Some("low"));
+        assert_eq!(e.queue, queue);
+        take_segment(&mut e, "/low-2.m4s");
+    }
+}
+
+#[test]
 fn static_retry_rejects_candidate_without_media_and_preserves_pending_segment() {
     let url = Url::parse("https://example.org/live.mpd").unwrap();
     let mpd = r#"<MPD type="static" profiles="on-demand" mediaPresentationDuration="PT3S" minBufferTime="PT1S">
@@ -104,7 +225,7 @@ fn unanchored_timeline_preserves_base_t_across_layer_switch_and_sliding_start_nu
       <Period id="p0" start="PT0S">
         <AdaptationSet contentType="video">
           <SegmentTemplate timescale="1000" startNumber="12" media="v-$Number$.m4s">
-            <SegmentTimeline><S t="11000" d="1000" r="1"/></SegmentTimeline>
+            <SegmentTimeline><S t="11000" d="1000" r="-1"/></SegmentTimeline>
           </SegmentTemplate>
           <Representation id="v" bandwidth="500"/>
         </AdaptationSet>
@@ -112,17 +233,16 @@ fn unanchored_timeline_preserves_base_t_across_layer_switch_and_sliding_start_nu
     </MPD>"#;
     let mut e2 = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
     e2.schedule_manifest_at(&url, slid_pto_mpd, 10_500).unwrap();
-    assert_eq!(
-        e2.primary
-            .schedule
-            .extent
-            .unwrap()
-            .origin(&dash_formats::types::SegmentTemplate {
-                timescale: 1000,
-                ..Default::default()
-            }),
-        Some(0)
-    );
+    assert!(matches!(
+        e2.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+    e2.schedule_manifest_at(&url, slid_pto_mpd, 12_500).unwrap();
+    take_segment(&mut e2, "/v-12.m4s");
+    assert!(matches!(
+        e2.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
 }
 
 #[test]

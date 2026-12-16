@@ -369,6 +369,8 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
     let mut content_type = None;
     let mut mime_type = None;
     let mut codecs = None;
+    let mut frame_rate = None;
+    let mut audio_sampling_rate = None;
     let mut segment_alignment = None;
     let mut start_with_sap = None;
     let mut lang = None;
@@ -389,6 +391,14 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
             }
             "mimeType" => mime_type = Some(record_attribute(c, f.mime_type, attr)?),
             "codecs" => codecs = Some(record_attribute(c, f.codecs, attr)?),
+            "frameRate" => frame_rate = Some(record_attribute(c, f.frame_rate, attr)?),
+            "audioSamplingRate" => {
+                audio_sampling_rate = Some(parse_audio_sampling_rate_cursor(
+                    c,
+                    f.audio_sampling_rate,
+                    attr,
+                )?);
+            }
             "segmentAlignment" => {
                 segment_alignment = Some(parse_bool_cursor(
                     c,
@@ -453,6 +463,8 @@ fn decode_adaptation_set_cursor<'a, C: TextCursor<'a>>(
         content_type,
         mime_type,
         codecs,
+        frame_rate,
+        audio_sampling_rate,
         segment_alignment,
         start_with_sap,
         lang,

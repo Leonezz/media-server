@@ -45,9 +45,9 @@ impl<'a> Selection<'a> {
             && self.template.availability_time_complete == Some(false)
     }
 
-    pub(super) fn media(self, number: u64, time: Option<u64>) -> DashClientResult<String> {
+    pub(super) fn media(self, number: u64, time: u64) -> DashClientResult<String> {
         self.template
-            .resolve_media(&self.rep.id, Some(self.rep.bandwidth), number, time)?
+            .resolve_media(&self.rep.id, Some(self.rep.bandwidth), number, Some(time))?
             .filter(|url| !url.trim().is_empty())
             .ok_or(DashClientError::InvalidManifest(
                 "media segment template has no URL",
@@ -109,6 +109,7 @@ fn is_muxed_aset(a: &AdaptationSet) -> bool {
 
 fn is_video_aset(a: &AdaptationSet) -> bool {
     matches!(a.content_type, Some(ContentType::Video))
+        || a.frame_rate.is_some()
         || a.mime_type
             .as_deref()
             .is_some_and(|m| m.starts_with("video/"))
@@ -118,11 +119,13 @@ fn is_video_aset(a: &AdaptationSet) -> bool {
                 .is_some_and(|m| m.starts_with("video/"))
                 || r.width.is_some()
                 || r.height.is_some()
+                || r.frame_rate.is_some()
         })
 }
 
 fn is_audio_aset(a: &AdaptationSet) -> bool {
     matches!(a.content_type, Some(ContentType::Audio))
+        || a.audio_sampling_rate.is_some()
         || a.mime_type
             .as_deref()
             .is_some_and(|m| m.starts_with("audio/"))

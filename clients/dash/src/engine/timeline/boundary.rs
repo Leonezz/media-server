@@ -10,7 +10,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(in crate::engine) struct TrackExtent {
     timescale: u64,
-    pub(in crate::engine) start_number: u64,
+    start_number: u64,
     tail: Tail,
 }
 
@@ -80,12 +80,18 @@ impl TrackExtent {
         }
     }
 
-    pub(in crate::engine) fn can_continue_to(self, next: &SegmentTemplate) -> bool {
+    pub(in crate::engine) fn can_continue_to(
+        self,
+        old: &SegmentTemplate,
+        next: &SegmentTemplate,
+    ) -> bool {
         if next.start_number < self.start_number {
             return false;
         }
         match self.tail {
-            Tail::Fixed { .. } => next.timeline.is_empty(),
+            Tail::Fixed { duration } => {
+                next.timeline.is_empty() && next.duration.is_none_or(|d| d == duration)
+            }
             Tail::Timeline {
                 pto,
                 first_t,
@@ -101,7 +107,15 @@ impl TrackExtent {
                     return true;
                 };
                 let next_first_t = first_entry.t.unwrap_or(pto);
-                if next_first_t < first_t {
+                // Monotone endpoints alone cannot distinguish a new Period with
+                // reused numbers. Check the actual timestamp at the overlap.
+                if next_first_t < first_t
+                    || (next.start_number == self.start_number && next_first_t != first_t)
+                    || (next.start_number >= next_number && next_first_t < end)
+                    || (next.start_number < next_number
+                        && timeline_start_at(old, next.start_number)
+                            .is_some_and(|t| t != next_first_t))
+                {
                     return false;
                 }
                 if repeat.is_some() {
@@ -168,7 +182,29 @@ impl TrackExtent {
     }
 }
 
-pub(in crate::engine) fn min_timeline_d(tpl: &SegmentTemplate) -> Option<u64> {
+/// Locate one number in a previously validated timeline without expanding repeats.
+fn timeline_start_at(tpl: &SegmentTemplate, number: u64) -> Option<u64> {
+    let mut remaining = number.checked_sub(tpl.start_number)?;
+    let mut time = tpl.presentation_time_offset.unwrap_or(0);
+    for (i, entry) in tpl.timeline.iter().enumerate() {
+        time = entry.t.unwrap_or(time);
+        let count = match entry.r.unwrap_or(0) {
+            r if r >= 0 => r as u64 + 1,
+            _ => match tpl.timeline.get(i + 1).and_then(|next| next.t) {
+                Some(next) => next.checked_sub(time)?.checked_div(entry.d)?,
+                None => return time.checked_add(remaining.checked_mul(entry.d)?),
+            },
+        };
+        if remaining < count {
+            return time.checked_add(remaining.checked_mul(entry.d)?);
+        }
+        remaining -= count;
+        time = time.checked_add(count.checked_mul(entry.d)?)?;
+    }
+    None
+}
+
+fn min_timeline_d(tpl: &SegmentTemplate) -> Option<u64> {
     tpl.timeline.iter().map(|s| s.d).filter(|&d| d > 0).min()
 }
 
@@ -182,14 +218,22 @@ fn fallback_subsegment_ticks(tpl: &SegmentTemplate) -> u64 {
     }
 }
 
-fn observable_audio_cadence(tpl: &SegmentTemplate, candidates: &[u64]) -> Option<u64> {
+fn observable_audio_cadence(
+    tpl: &SegmentTemplate,
+    candidates: &[u64],
+    declared_aac: bool,
+) -> Option<u64> {
     if !(7350..=192000).contains(&tpl.timescale) {
         return None;
     }
     candidates.iter().copied().find(|&d| {
-        tpl.timeline
-            .windows(2)
-            .any(|pair| pair[0].d.abs_diff(pair[1].d) == d)
+        // An AAC declaration and sample-aligned durations are evidence even
+        // when only one run remains. Otherwise require observable variation.
+        (declared_aac
+            || tpl
+                .timeline
+                .windows(2)
+                .any(|pair| pair[0].d.abs_diff(pair[1].d) == d))
             && tpl.timeline.iter().all(|s| s.d.is_multiple_of(d))
     })
 }
@@ -203,7 +247,7 @@ pub(super) fn frame_ticks(source: Selection<'_>) -> u64 {
     } = source;
     let scale = u128::from(tpl.timescale);
     if !source.audio_only() {
-        let Some(rate) = rep.frame_rate.as_deref() else {
+        let Some(rate) = rep.frame_rate.as_deref().or(aset.frame_rate.as_deref()) else {
             return fallback_subsegment_ticks(tpl);
         };
         let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
@@ -238,7 +282,8 @@ pub(super) fn frame_ticks(source: Selection<'_>) -> u64 {
             .as_deref()
             .is_some_and(|c| c == "mp4a.40.2" || c.starts_with("mp4a"));
 
-    if let Some(rate) = rep.audio_sampling_rate.filter(|&rate| is_aac && rate != 0) {
+    let sampling_rate = rep.audio_sampling_rate.or(aset.audio_sampling_rate);
+    if let Some(rate) = sampling_rate.filter(|&rate| is_aac && rate != 0) {
         let rate_u = u128::from(rate);
         let aligned = |samples: u128| {
             tpl.timeline
@@ -259,16 +304,13 @@ pub(super) fn frame_ticks(source: Selection<'_>) -> u64 {
         return u64::try_from(samples * scale / rate_u).unwrap_or(0);
     }
 
-    if rep
-        .audio_sampling_rate
-        .is_none_or(|rate| u64::from(rate) == tpl.timescale)
-    {
+    if sampling_rate.is_none_or(|rate| u64::from(rate) == tpl.timescale) {
         let candidates: &[u64] = if is_he_aac {
             &[1920, 2048, 960, 1024]
         } else {
             &[960, 1024]
         };
-        if let Some(observed) = observable_audio_cadence(tpl, candidates) {
+        if let Some(observed) = observable_audio_cadence(tpl, candidates, is_aac) {
             return observed;
         }
     }

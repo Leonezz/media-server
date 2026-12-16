@@ -1,18 +1,51 @@
 //! Match the active Period across MPD reloads and settle both tracks before reusing numbers.
-use dash_formats::{
-    mpd::Mpd,
-    types::{Period, SegmentTemplate},
-};
+use dash_formats::{mpd::Mpd, types::Period};
 
 use super::{
-    DashPullEngine, TrackSchedule, selection,
-    timeline::{self, TrackExtent},
+    DashPullEngine, TrackSchedule,
+    selection::{Selection, select_representations_for, select_representations_with_audio_for},
+    timeline,
 };
 use crate::errors::{DashClientError, DashClientResult};
 
+/// Determine the window origin once. Preflight and scheduling must charge the
+/// same segments, including on the first refresh after an entire Period exits.
+#[derive(Clone, Copy)]
+pub(super) struct PeriodRefresh {
+    pub(super) index: usize,
+    pub(super) offset_secs: f64,
+    transition: Transition,
+}
+
+#[derive(Clone, Copy)]
+enum Transition {
+    First,
+    Resume,
+    Replace { duration: Option<f64> },
+}
+
+impl PeriodRefresh {
+    pub(super) fn active_index(self) -> Option<usize> {
+        matches!(self.transition, Transition::Resume).then_some(self.index)
+    }
+
+    pub(super) fn join(mut self, target: Option<usize>) -> Self {
+        // Only the initial media join can override a retained, empty Period.
+        if let Some(index) = target
+            && index != self.index
+        {
+            self.index = index;
+            if matches!(self.transition, Transition::Resume) {
+                self.transition = Transition::Replace { duration: None };
+            }
+        }
+        self
+    }
+}
+
 impl DashPullEngine {
-    pub(super) fn can_advance(&self, mpd: &Mpd) -> bool {
-        self.active_period_idx + 1 < mpd.periods.len()
+    pub(super) fn can_advance(&self, period_count: usize) -> bool {
+        self.active_period_idx + 1 < period_count
             && (self.static_seen
                 || (self.primary.schedule.period_complete
                     && self
@@ -22,208 +55,126 @@ impl DashPullEngine {
             && !self.has_pending_retry()
     }
 
-    pub(super) fn find_matching_period(
-        &self,
-        mpd: &Mpd,
-        preferred: Option<&str>,
-    ) -> Option<(usize, f64)> {
-        let (_, previous, _) = self.last_mpd.as_ref()?;
-        let ast_shift_secs = Self::ast_shift_secs(previous, mpd);
-        if let Some(id) = &self.active_period_id {
-            let idx = mpd.periods.iter().position(|p| p.id.as_ref() == Some(id))?;
-            let evicted = self.active_period_idx.saturating_sub(idx);
-            let new_offset = self.shifted_base_offset(previous, evicted, ast_shift_secs);
-            return Some((idx, new_offset));
-        }
-
-        let old_idx = self.active_period_idx;
-        let _old = previous.periods.get(old_idx)?;
-        let active_primary_rep = self
-            .primary
-            .schedule
-            .representation
-            .as_deref()
-            .or(preferred);
-        let active_audio_rep = self
-            .audio
-            .as_ref()
-            .and_then(|a| a.schedule.representation.as_deref());
-        let primary_extent = self
-            .primary
-            .schedule
-            .extent
-            .filter(|_| self.primary.schedule.initial_sync_done);
-        let audio_extent = self
-            .audio
-            .as_ref()
-            .and_then(|a| a.schedule.extent.filter(|_| a.schedule.initial_sync_done));
-
-        for evicted in 0..=old_idx {
-            let candidate_idx = old_idx - evicted;
-            if candidate_idx >= mpd.periods.len() {
-                continue;
-            }
-            let new_offset = self.shifted_base_offset(previous, evicted, ast_shift_secs);
-            let overlap_len = (previous.periods.len() - evicted).min(mpd.periods.len());
-            let mut overlap_ok = true;
-
-            for offset in 0..overlap_len {
-                let prev_idx = evicted + offset;
-                let prev_p = &previous.periods[prev_idx];
-                let cand_p = &mpd.periods[offset];
-                if prev_p.id != cand_p.id || prev_p.base_url != cand_p.base_url {
-                    overlap_ok = false;
-                    break;
-                }
-                if prev_p.id.is_some() {
-                    continue;
-                }
-                let prev_start = timeline::abs_period_start_secs(
-                    previous,
-                    prev_idx,
-                    self.evicted_period_offset_secs,
-                );
-                let cand_start = timeline::abs_period_start_secs(mpd, offset, new_offset);
-                let same_start = (cand_start - prev_start).abs() <= 1e-6;
-                if !same_start && (prev_p.start.is_some() || cand_p.start.is_some()) {
-                    overlap_ok = false;
-                    break;
-                }
-                if let Some(before) = prev_p.duration
-                    && cand_p.duration != Some(before)
-                {
-                    overlap_ok = false;
-                    break;
-                }
-
-                if prev_idx == old_idx {
-                    if selection::select_representations_for(cand_p, preferred).is_err() {
-                        overlap_ok = false;
-                        break;
-                    }
-                    let implicit = prev_p.start.is_none() && cand_p.start.is_none();
-                    let consumed = self
-                        .primary
-                        .schedule
-                        .last_consumed_number
-                        .filter(|_| implicit);
-                    let audio_consumed = self
-                        .audio
-                        .as_ref()
-                        .and_then(|a| a.schedule.last_consumed_number.filter(|_| implicit));
-                    if !same_active_tracks(
-                        prev_p,
-                        cand_p,
-                        active_primary_rep,
-                        active_audio_rep,
-                        primary_extent,
-                        audio_extent,
-                        consumed,
-                        audio_consumed,
-                    ) {
-                        overlap_ok = false;
-                        break;
-                    }
-                } else if !same_passive_tracks(prev_p, cand_p, preferred) {
-                    overlap_ok = false;
-                    break;
-                }
-            }
-
-            if overlap_ok {
-                return Some((candidate_idx, new_offset));
-            }
-        }
-        None
-    }
-
-    fn ast_shift_secs(previous: &Mpd, next: &Mpd) -> f64 {
-        match (
-            previous
-                .availability_start_time
-                .as_deref()
-                .and_then(timeline::parse_rfc3339_ms),
-            next.availability_start_time
-                .as_deref()
-                .and_then(timeline::parse_rfc3339_ms),
-        ) {
-            (Some(old_ast), Some(new_ast)) if new_ast > old_ast => {
-                (new_ast - old_ast) as f64 / 1000.0
-            }
-            _ => 0.0,
+    pub(super) fn current_period(&self) -> PeriodRefresh {
+        PeriodRefresh {
+            index: self.active_period_idx,
+            offset_secs: self.evicted_period_offset_secs,
+            transition: Transition::Resume,
         }
     }
 
-    fn shifted_base_offset(
-        &self,
-        previous: &Mpd,
-        evicted_count: usize,
-        ast_shift_secs: f64,
-    ) -> f64 {
-        let raw = if evicted_count == 0 || previous.periods.is_empty() {
-            self.evicted_period_offset_secs
-        } else if evicted_count < previous.periods.len() {
-            timeline::abs_period_start_secs(
-                previous,
-                evicted_count,
-                self.evicted_period_offset_secs,
-            )
-        } else {
-            let last_idx = previous.periods.len() - 1;
-            let last_start = timeline::abs_period_start_secs(
-                previous,
-                last_idx,
-                self.evicted_period_offset_secs,
-            );
-            let last_dur = timeline::period_bound_duration_secs(
-                previous,
-                last_idx,
-                self.evicted_period_offset_secs,
-            )
-            .unwrap_or(0.0);
-            last_start + last_dur
-        };
-        (raw - ast_shift_secs).max(0.0)
-    }
-
-    pub(super) fn sync_active_period(
-        &mut self,
-        mpd: &Mpd,
-        join: Option<usize>,
-    ) -> DashClientResult<()> {
-        let next_idx = join.unwrap_or(0);
-        let next = mpd
-            .periods
-            .get(next_idx)
-            .ok_or(DashClientError::EmptyManifest)?;
+    pub(super) fn period_refresh(&self, mpd: &Mpd) -> PeriodRefresh {
         let Some((_, previous, _)) = self.last_mpd.as_ref() else {
-            self.active_period_idx = next_idx;
-            self.active_period_id = next.id.clone();
-            self.evicted_period_offset_secs = 0.0;
-            return Ok(());
+            return PeriodRefresh {
+                index: 0,
+                offset_secs: 0.0,
+                transition: Transition::First,
+            };
         };
-        if let Some((idx, new_offset)) =
-            self.find_matching_period(mpd, self.preferred_layer.as_deref())
-            && join.is_none_or(|desired| desired == idx)
-        {
-            self.active_period_idx = idx;
-            self.evicted_period_offset_secs = new_offset;
-            return Ok(());
-        }
-
-        // A successor can supply the first known end for an evicted open Period.
+        let shift = ast_shift_secs(previous, mpd);
         let old_idx = self.active_period_idx;
         let old_offset = self.evicted_period_offset_secs;
+        let old_start = timeline::abs_period_start_secs(previous, old_idx, old_offset);
+
+        // A durable ID identifies the Period even when the manifest drops its prefix.
+        // For anonymous Periods only the active media and its predecessors provide
+        // evidence. A future announcement may be replaced or withdrawn at any time.
+        let offset_for = |index: usize| {
+            let evicted = old_idx.saturating_sub(index);
+            (timeline::abs_period_start_secs(previous, evicted, old_offset) - shift).max(0.0)
+        };
+        let matched = if let Some(id) = &self.active_period_id {
+            mpd.periods.iter().position(|p| p.id.as_ref() == Some(id))
+        } else {
+            let old = &previous.periods[old_idx];
+            (0..mpd.periods.len().min(old_idx + 1)).rev().find(|&idx| {
+                let candidate = &mpd.periods[idx];
+                if candidate.id.is_some()
+                    || old.base_url != candidate.base_url
+                    || old
+                        .duration
+                        .is_some_and(|duration| candidate.duration != Some(duration))
+                {
+                    return false;
+                }
+                let start = timeline::abs_period_start_secs(mpd, idx, offset_for(idx));
+                if (start + shift - old_start).abs() > 1e-6 {
+                    return false;
+                }
+                let evicted = old_idx - idx;
+                previous.periods[evicted..old_idx]
+                    .iter()
+                    .zip(&mpd.periods[..idx])
+                    .all(|(before, after)| {
+                        same_predecessor(before, after, self.preferred_layer.as_deref())
+                    })
+                    && self.same_active_tracks(old, candidate)
+            })
+        };
+        if let Some(index) = matched {
+            return PeriodRefresh {
+                index,
+                offset_secs: offset_for(index),
+                transition: Transition::Resume,
+            };
+        }
+
+        // Convert the successor's start to the old clock before settling a
+        // previously open Period. The new window itself uses the new clock.
         let duration =
             timeline::period_bound_duration_secs(previous, old_idx, old_offset).or_else(|| {
-                let start = timeline::abs_period_start_secs(previous, old_idx, old_offset);
-                let end = mpd.periods.first()?.start?.as_secs_f64();
-                (end > start).then_some(end - start)
+                let end = mpd.periods.first()?.start?.as_secs_f64() + shift;
+                (end > old_start).then_some(end - old_start)
             });
-        let ast_shift = Self::ast_shift_secs(previous, mpd);
-        let new_offset = self.shifted_base_offset(previous, old_idx + 1, ast_shift);
-        self.advance_to_period(mpd, next_idx, duration)?;
-        self.evicted_period_offset_secs = new_offset;
+        PeriodRefresh {
+            index: 0,
+            offset_secs: (old_start + duration.unwrap_or(0.0) - shift).max(0.0),
+            transition: Transition::Replace { duration },
+        }
+    }
+
+    fn same_active_tracks(&self, previous: &Period, candidate: &Period) -> bool {
+        let primary = &self.primary.schedule;
+        let audio = self.audio.as_ref().map(|track| &track.schedule);
+        let bound_primary = primary
+            .representation
+            .as_deref()
+            .or(self.preferred_layer.as_deref());
+        let bound_audio = audio.and_then(|track| track.representation.as_deref());
+        let Ok((old, old_audio)) =
+            select_representations_with_audio_for(previous, bound_primary, bound_audio)
+        else {
+            return false;
+        };
+        let Ok((new, new_audio)) =
+            select_representations_with_audio_for(candidate, bound_primary, bound_audio)
+        else {
+            return false;
+        };
+        same_source(old, new, primary)
+            && match (old_audio, new_audio) {
+                (None, _) => true,
+                (Some(old), Some(new)) => audio.is_none_or(|track| same_source(old, new, track)),
+                // A disappearing audio track is settled by the track planner.
+                (Some(_), None) => true,
+            }
+    }
+
+    pub(super) fn apply_period_refresh(
+        &mut self,
+        mpd: &Mpd,
+        refresh: PeriodRefresh,
+    ) -> DashClientResult<()> {
+        match refresh.transition {
+            Transition::First | Transition::Resume => {
+                self.active_period_idx = refresh.index;
+                self.active_period_id = mpd.periods[refresh.index].id.clone();
+            }
+            Transition::Replace { duration } => {
+                self.advance_to_period(mpd, refresh.index, duration)?
+            }
+        }
+        self.evicted_period_offset_secs = refresh.offset_secs;
         Ok(())
     }
 
@@ -276,55 +227,40 @@ impl TrackSchedule {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn same_active_tracks(
-    old_period: &Period,
-    cand_period: &Period,
-    active_primary_rep: Option<&str>,
-    active_audio_rep: Option<&str>,
-    primary_extent: Option<TrackExtent>,
-    audio_extent: Option<TrackExtent>,
-    primary_consumed: Option<u64>,
-    audio_consumed: Option<u64>,
-) -> bool {
-    let Ok((old_primary, old_audio)) = selection::select_representations_with_audio_for(
-        old_period,
-        active_primary_rep,
-        active_audio_rep,
+fn ast_shift_secs(previous: &Mpd, next: &Mpd) -> f64 {
+    let ast = |mpd: &Mpd| {
+        mpd.availability_start_time
+            .as_deref()
+            .and_then(timeline::parse_rfc3339_ms)
+    };
+    match (ast(previous), ast(next)) {
+        (Some(before), Some(after)) => (after - before) as f64 / 1000.0,
+        _ => 0.0,
+    }
+}
+
+fn same_source(old: Selection<'_>, next: Selection<'_>, track: &TrackSchedule) -> bool {
+    same_template_header(old, next)
+        && track
+            .extent
+            .filter(|_| track.initial_sync_done)
+            .is_none_or(|extent| extent.can_continue_to(old.template, next.template))
+}
+
+fn same_predecessor(old: &Period, next: &Period, preferred: Option<&str>) -> bool {
+    if old.id.is_some() || next.id.is_some() {
+        return old.id == next.id;
+    }
+    let (Ok((before, _)), Ok((after, _))) = (
+        select_representations_for(old, preferred),
+        select_representations_for(next, preferred),
     ) else {
         return false;
     };
-    let Ok((next_primary, next_audio)) = selection::select_representations_with_audio_for(
-        cand_period,
-        active_primary_rep,
-        active_audio_rep,
-    ) else {
-        return false;
-    };
-    same_source(old_primary, next_primary, primary_extent, primary_consumed)
-        && match (old_audio, next_audio) {
-            (None, None) => true,
-            (Some(old), Some(next)) => same_source(old, next, audio_extent, audio_consumed),
-            _ => false,
-        }
+    old.base_url == next.base_url && same_template_header(before, after)
 }
 
-fn same_passive_tracks(old_period: &Period, cand_period: &Period, preferred: Option<&str>) -> bool {
-    let Ok((old_p, old_a)) = selection::select_representations_for(old_period, preferred) else {
-        return false;
-    };
-    let Ok((next_p, next_a)) = selection::select_representations_for(cand_period, preferred) else {
-        return false;
-    };
-    passive_source_can_continue(old_p, next_p)
-        && match (old_a, next_a) {
-            (None, None) => true,
-            (Some(oa), Some(na)) => passive_source_can_continue(oa, na),
-            _ => false,
-        }
-}
-
-fn same_template_header(old: selection::Selection<'_>, next: selection::Selection<'_>) -> bool {
+fn same_template_header(old: Selection<'_>, next: Selection<'_>) -> bool {
     old.aset.base_url == next.aset.base_url
         && old.rep.base_url == next.rep.base_url
         && old.template.initialization == next.template.initialization
@@ -332,84 +268,4 @@ fn same_template_header(old: selection::Selection<'_>, next: selection::Selectio
         && old.template.timescale == next.template.timescale
         && old.template.presentation_time_offset.unwrap_or(0)
             == next.template.presentation_time_offset.unwrap_or(0)
-}
-
-fn same_source(
-    old: selection::Selection<'_>,
-    next: selection::Selection<'_>,
-    old_extent: Option<TrackExtent>,
-    consumed: Option<u64>,
-) -> bool {
-    if !same_template_header(old, next) {
-        return false;
-    }
-    if let Some(extent) = old_extent
-        && !extent.can_continue_to(next.template)
-    {
-        return false;
-    }
-
-    let next = next.template;
-    // startNumber is the moving lower bound. An overlapping or advancing window
-    // retains the watermark. A finite timeline wholly below it has restarted.
-    let Some(last) = consumed else { return true };
-    if next.timeline.is_empty() || next.start_number >= last {
-        return true;
-    }
-    let mut exclusive_end = next.start_number;
-    for entry in &next.timeline {
-        let repeat = entry.r.unwrap_or(0);
-        if repeat < 0 {
-            return true;
-        }
-        exclusive_end = exclusive_end.saturating_add(repeat as u64 + 1);
-        if exclusive_end > last {
-            return true;
-        }
-    }
-    false
-}
-
-fn finite_timeline_bounds(tpl: &SegmentTemplate) -> Option<(u64, u64, u64)> {
-    let first = tpl.timeline.first()?;
-    let pto = tpl.presentation_time_offset.unwrap_or(0);
-    let first_t = first.t.unwrap_or(pto);
-    let mut cur_t: Option<u64> = None;
-    let mut end_t = first_t;
-    let mut excl_num = tpl.start_number;
-    for entry in &tpl.timeline {
-        let r = entry.r.unwrap_or(0);
-        if r < 0 {
-            return None;
-        }
-        let count = (r as u64).saturating_add(1);
-        let t0 = entry.t.or(cur_t).unwrap_or(pto);
-        let next_t = t0.saturating_add(count.saturating_mul(entry.d));
-        cur_t = Some(next_t);
-        end_t = end_t.max(next_t);
-        excl_num = excl_num.saturating_add(count);
-    }
-    Some((first_t, end_t, excl_num))
-}
-
-fn passive_source_can_continue(
-    old: selection::Selection<'_>,
-    next: selection::Selection<'_>,
-) -> bool {
-    if !same_template_header(old, next) {
-        return false;
-    }
-    if old.template.duration.is_some() != next.template.duration.is_some() {
-        return false;
-    }
-    if next.template.start_number < old.template.start_number {
-        return false;
-    }
-    if let (Some((old_first_t, old_end, old_excl)), Some((next_first_t, next_end, next_excl))) = (
-        finite_timeline_bounds(old.template),
-        finite_timeline_bounds(next.template),
-    ) {
-        return next_first_t >= old_first_t && next_end >= old_end && next_excl >= old_excl;
-    }
-    true
 }

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use client_utils::tap::TapSequencer;
+use client_utils::{http::CredentialScope, tap::TapSequencer};
 use dash_formats::{mpd::Mpd, parser::parse_mpd, types::MpdType};
 use httpfmp4_client::{engine::HttpFmp4DemuxEngine, segmented::TrackInput};
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
@@ -16,6 +16,7 @@ use crate::errors::{DashClientError, DashClientResult};
 mod period;
 mod plan;
 mod selection;
+mod switch;
 mod timeline;
 
 const MIN_RELOAD_FLOOR_SECS: f64 = 0.15;
@@ -71,7 +72,7 @@ impl DashTrackState {
     }
 }
 
-/// Only the bounded scheduling state participates in a static layer switch.
+/// Only the bounded scheduling state participates in a layer switch.
 /// The demuxer and buffered samples stay owned by the active track.
 #[derive(Clone, Default)]
 struct TrackSchedule {
@@ -129,6 +130,8 @@ impl TrackSchedule {
 pub struct DashPullEngine {
     mode: DashPullMode,
     preferred_layer: Option<String>,
+    pending_layer: Option<Option<String>>,
+    http_scope: Option<CredentialScope>,
     require_complete: bool,
     demux_config: Fmp4StreamDemuxConfig,
     sequencer: TapSequencer,
@@ -165,6 +168,8 @@ impl DashPullEngine {
         Self {
             mode,
             preferred_layer,
+            pending_layer: None,
+            http_scope: None,
             require_complete: false,
             demux_config,
             sequencer: TapSequencer::new(),
@@ -190,6 +195,11 @@ impl DashPullEngine {
     /// Require complete ordered delivery without segment gaps (`DeliveryPolicy::Ordered`).
     pub fn with_require_complete(mut self, require_complete: bool) -> Self {
         self.require_complete = require_complete;
+        self
+    }
+
+    pub(crate) fn with_http_scope(mut self, scope: CredentialScope) -> Self {
+        self.http_scope = Some(scope);
         self
     }
 
@@ -282,158 +292,6 @@ impl DashPullEngine {
         self.manifest_url.as_ref()
     }
 
-    /// Update the preferred Representation ID / layer (`ClientControl::SelectLayer`).
-    /// Validates candidate MPD plans and URLs against the whole-manifest cumulative segment budget
-    /// before replacing the active layer or action queue.
-    pub fn set_preferred_layer(&mut self, layer: Option<String>) -> DashClientResult<bool> {
-        let normalized = layer.filter(|s| !s.is_empty());
-        if self.preferred_layer == normalized {
-            return Ok(false);
-        }
-
-        if self.static_seen
-            && let Some((url, mpd, now_ms)) = self.last_mpd.clone()
-        {
-            if self.is_effective_layer_noop(&mpd, normalized.as_deref()) {
-                self.preferred_layer = normalized;
-                return Ok(false);
-            }
-            if self.has_pending_retry() {
-                self.apply_static_layer_switch(&url, &mpd, now_ms, normalized.clone(), true)?;
-                let active_changed = self.active_period_rep_changes(&mpd, normalized.as_deref());
-                self.preferred_layer = normalized;
-                if active_changed {
-                    self.primary.schedule.committed_init_url = None;
-                }
-                self.ensure_retry_backoff_queued();
-                return Ok(true);
-            }
-            self.apply_static_layer_switch(&url, &mpd, now_ms, normalized, false)?;
-            return Ok(true);
-        }
-
-        let mut active_changed = true;
-        if let Some((ref base_url, ref mpd, now_ms)) = self.last_mpd {
-            self.validate_mpd_for_layer(mpd, now_ms, normalized.as_deref())?;
-            self.validate_layer_urls(base_url, mpd, normalized.as_deref())?;
-            if self.is_effective_layer_noop(mpd, normalized.as_deref()) {
-                self.preferred_layer = normalized;
-                return Ok(false);
-            }
-            active_changed = self.active_period_rep_changes(mpd, normalized.as_deref());
-        }
-
-        if self.has_pending_retry() {
-            self.preferred_layer = normalized;
-            if active_changed {
-                self.primary.schedule.committed_init_url = None;
-            }
-            self.ensure_retry_backoff_queued();
-            return Ok(true);
-        }
-
-        if let Some(ref url) = self.manifest_url {
-            self.preferred_layer = normalized;
-            if active_changed {
-                self.primary.schedule.committed_init_url = None;
-                self.queue.clear();
-                self.queue.push_back(DashAction::FetchManifest(url.clone()));
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        self.preferred_layer = normalized;
-        Ok(false)
-    }
-
-    fn active_period_rep_changes(&self, mpd: &Mpd, candidate_layer: Option<&str>) -> bool {
-        let Some(active_rep) = self.primary.schedule.representation.as_deref() else {
-            return true;
-        };
-        let Some(period) = mpd.periods.get(self.active_period_idx) else {
-            return true;
-        };
-        selection::select_representations_for(period, candidate_layer)
-            .map_or(true, |(primary, _)| primary.rep.id != active_rep)
-    }
-
-    fn is_effective_layer_noop(&self, mpd: &Mpd, candidate_layer: Option<&str>) -> bool {
-        if self.active_period_rep_changes(mpd, candidate_layer) {
-            return false;
-        }
-        mpd.periods.iter().all(|period| {
-            match (
-                selection::select_representations_for(period, self.preferred_layer.as_deref()),
-                selection::select_representations_for(period, candidate_layer),
-            ) {
-                (Ok((cur, _)), Ok((next, _))) => cur.rep.id == next.rep.id,
-                _ => false,
-            }
-        })
-    }
-
-    fn ensure_retry_backoff_queued(&mut self) {
-        if matches!(self.queue.front(), Some(DashAction::WaitThenReload { .. })) {
-            return;
-        }
-        self.queue.clear();
-        if let Some(ref url) = self.manifest_url {
-            self.queue.push_back(DashAction::WaitThenReload {
-                delay: MISSING_RETRY_DELAY,
-                url: url.clone(),
-            });
-        }
-    }
-
-    fn apply_static_layer_switch(
-        &mut self,
-        url: &Url,
-        mpd: &Mpd,
-        now_ms: i64,
-        normalized: Option<String>,
-        dry_run: bool,
-    ) -> DashClientResult<()> {
-        self.validate_mpd_for_layer(mpd, now_ms, normalized.as_deref())?;
-
-        let prev_layer = std::mem::replace(&mut self.preferred_layer, normalized.clone());
-        let prev_primary = self.primary.schedule.clone();
-        let prev_audio = self.audio.as_ref().map(|track| track.schedule.clone());
-        let prev_skipped = self.segments_skipped;
-        let prev_delay = self.reload_delay;
-        self.primary.schedule.committed_init_url = None;
-        let prev_queue = std::mem::take(&mut self.queue);
-        let prev_period_idx = self.active_period_idx;
-        let prev_period_id = self.active_period_id.clone();
-        let prev_evicted_offset = self.evicted_period_offset_secs;
-        let prev_join_anchor = self.join_anchor;
-        let prev_budget = self.mpd_remaining_budget;
-
-        let switch_res = self
-            .schedule_mpd(url, mpd, now_ms, None)
-            .and_then(|()| self.validate_layer_urls(url, mpd, normalized.as_deref()));
-
-        if dry_run || switch_res.is_err() {
-            self.preferred_layer = prev_layer;
-            self.primary.schedule = prev_primary;
-            if let Some(track) = &mut self.audio {
-                if let Some(schedule) = prev_audio {
-                    track.schedule = schedule;
-                } else {
-                    self.audio = None;
-                }
-            }
-            self.segments_skipped = prev_skipped;
-            self.reload_delay = prev_delay;
-            self.queue = prev_queue;
-            self.active_period_idx = prev_period_idx;
-            self.active_period_id = prev_period_id;
-            self.evicted_period_offset_secs = prev_evicted_offset;
-            self.join_anchor = prev_join_anchor;
-            self.mpd_remaining_budget = prev_budget;
-        }
-        switch_res
-    }
-
     /// Parse and validate a fetched `.mpd` XML document at an explicit `now_unix_ms` timestamp,
     /// populating the engine's action queue without popping the first action.
     pub fn schedule_manifest_at(
@@ -444,12 +302,15 @@ impl DashPullEngine {
     ) -> DashClientResult<()> {
         self.manifests_fetched += 1;
         let mpd = parse_mpd(body)?;
-        let join =
-            self.validate_mpd_for_layer(&mpd, now_unix_ms, self.preferred_layer.as_deref())?;
-        if self.manifest_url.is_none() {
-            self.manifest_url = Some(fetched_url.clone());
+        if !self.try_pending_layer(fetched_url, &mpd, now_unix_ms)? {
+            let refresh =
+                self.validate_mpd_for_layer(&mpd, now_unix_ms, self.preferred_layer.as_deref())?;
+            if self.manifest_url.is_none() {
+                self.manifest_url = Some(fetched_url.clone());
+            }
+            self.apply_period_refresh(&mpd, refresh)?;
+            self.schedule_mpd(fetched_url, &mpd, now_unix_ms)?;
         }
-        self.schedule_mpd(fetched_url, &mpd, now_unix_ms, join)?;
         self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
         Ok(())
     }
@@ -461,12 +322,9 @@ impl DashPullEngine {
             return Ok(next);
         }
         if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
-            while self.can_advance(&mpd) {
+            while self.can_advance(mpd.periods.len()) {
                 self.advance_to_period(&mpd, self.active_period_idx + 1, None)?;
-                let mut budget = self.mpd_remaining_budget;
-                let res = self.schedule_current_period(&url, &mpd, now_ms, &mut budget);
-                self.mpd_remaining_budget = budget;
-                res?;
+                self.schedule_current_period(&url, &mpd, now_ms)?;
                 if let Some(next) = self.queue.pop_front() {
                     return Ok(next);
                 }
@@ -549,7 +407,7 @@ impl DashPullEngine {
         self.segments_skipped += 1;
         if self.static_seen {
             if let Some((url, mpd, now_ms)) = self.last_mpd.clone() {
-                self.schedule_mpd(&url, &mpd, now_ms, None)?;
+                self.schedule_mpd(&url, &mpd, now_ms)?;
                 return Ok(());
             }
             self.queue.clear();
@@ -620,19 +478,13 @@ impl DashPullEngine {
         fetched_url: &Url,
         mpd: &Mpd,
         now_unix_ms: i64,
-        join: Option<usize>,
     ) -> DashClientResult<()> {
-        self.queue.clear();
         self.static_seen = mpd.mpd_type != MpdType::Dynamic;
-        self.sync_active_period(mpd, join)?;
-        let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
+        self.mpd_remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
 
         loop {
-            let res =
-                self.schedule_current_period(fetched_url, mpd, now_unix_ms, &mut remaining_budget);
-            self.mpd_remaining_budget = remaining_budget;
-            res?;
-            if !self.queue.is_empty() || !self.can_advance(mpd) {
+            self.schedule_current_period(fetched_url, mpd, now_unix_ms)?;
+            if !self.queue.is_empty() || !self.can_advance(mpd.periods.len()) {
                 break;
             }
             // Current period has 0 unconsumed segments and a subsequent Period is present in the MPD.

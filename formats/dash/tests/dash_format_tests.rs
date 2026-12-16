@@ -11,6 +11,33 @@ use dash_formats::{
 use wire_codec::{ByteWriter, NodeStatus, TextInspect, WireDecode, WireEncode};
 
 #[test]
+fn adaptation_set_rates_roundtrip_with_typed_inspection_and_validation() {
+    let xml = r#"<MPD profiles="p" type="dynamic" minBufferTime="PT1S">
+      <Period><AdaptationSet frameRate="30000/1001" audioSamplingRate="48000">
+        <Representation id="x" bandwidth="100" frameRate="24" audioSamplingRate="44100"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let parsed = parse_mpd(xml).unwrap();
+    let report = Mpd::inspect_text(xml);
+    assert_eq!(report.parsed.unwrap(), parsed);
+    for (field, value) in [
+        ("frame_rate", "30000/1001"),
+        ("audio_sampling_rate", "48000"),
+    ] {
+        let path = format!("period[0].adaptation_sets[0].{field}");
+        let node = report.tree.find_by_path(&path).expect("typed rate field");
+        assert_eq!(&xml[node.span.byte_range()], value);
+    }
+    let rendered = parsed.try_to_xml().unwrap();
+    assert_eq!(parse_mpd(&rendered).unwrap(), parsed);
+    assert!(rendered.contains(r#"frameRate="30000/1001""#));
+    assert!(rendered.contains(r#"audioSamplingRate="48000""#));
+    let invalid = xml.replace("48000", "0");
+    assert!(parse_mpd(&invalid).is_err());
+    assert!(Mpd::inspect_text(&invalid).parsed.is_err());
+}
+
+#[test]
 fn static_vod_mpd_roundtrip() {
     let mpd = Mpd {
         mpd_type: MpdType::Static,
@@ -35,6 +62,8 @@ fn static_vod_mpd_roundtrip() {
                 content_type: Some(ContentType::Video),
                 mime_type: Some("video/mp4".to_owned()),
                 codecs: Some("avc1.64001f".to_owned()),
+                frame_rate: None,
+                audio_sampling_rate: None,
                 segment_alignment: Some(true),
                 start_with_sap: Some(1),
                 lang: Some("und".to_owned()),
@@ -121,6 +150,8 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                 content_type: Some(ContentType::Video),
                 mime_type: Some("video/mp4".to_owned()),
                 codecs: None,
+                frame_rate: None,
+                audio_sampling_rate: None,
                 segment_alignment: Some(true),
                 start_with_sap: Some(1),
                 lang: None,

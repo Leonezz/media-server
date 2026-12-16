@@ -194,6 +194,8 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
         content_type: Some(content_type),
         mime_type: Some(if any_video { "video/mp4" } else { "audio/mp4" }.to_owned()),
         codecs: None,
+        frame_rate: None,
+        audio_sampling_rate: None,
         segment_alignment,
         start_with_sap: all_independent.then_some(1),
         lang: None,

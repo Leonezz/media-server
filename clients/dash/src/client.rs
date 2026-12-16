@@ -158,7 +158,8 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
 
         let mut engine =
             DashPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux)
-                .with_require_complete(require_complete);
+                .with_require_complete(require_complete)
+                .with_http_scope(http_client.scope().clone());
 
         let config = SegmentedConfig {
             session,
@@ -175,7 +176,9 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         let result: DashClientResult<()> = async {
             while driver.running() {
                 if let Some(layer) = driver.take_pending_layer() {
-                    engine.set_preferred_layer(layer)?;
+                    // SelectLayer is a best-effort control with no reply channel.
+                    // Its candidate is isolated; rejection leaves this session playable.
+                    let _ = engine.set_preferred_layer(layer);
                 }
                 match engine.next_action()? {
                     DashAction::Finished => {

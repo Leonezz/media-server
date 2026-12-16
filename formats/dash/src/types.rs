@@ -519,6 +519,9 @@ pub struct AdaptationSet {
     pub content_type: Option<ContentType>,
     pub mime_type: Option<String>,
     pub codecs: Option<String>,
+    pub frame_rate: Option<String>,
+    #[wire(unit = "Hz")]
+    pub audio_sampling_rate: Option<u32>,
     pub segment_alignment: Option<bool>,
     pub start_with_sap: Option<u8>,
     pub lang: Option<String>,
