@@ -21,11 +21,14 @@ use crate::{
     writer,
 };
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(name = "hls_master_playlist")]
 pub struct MasterPlaylist {
     pub version: Option<u8>,
     pub independent_segments: bool,
+    #[wire(rename = "media_rendition")]
     pub media: Vec<MediaRendition>,
+    #[wire(rename = "variant")]
     pub variants: Vec<VariantStream>,
 }
 
@@ -84,9 +87,11 @@ impl WireEncode for MasterPlaylist {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[wire(name = "hls_media_playlist")]
 pub struct MediaPlaylist {
     pub version: Option<u8>,
+    #[wire(unit = "s")]
     pub target_duration: u64,
     pub media_sequence: u64,
     pub discontinuity_sequence: Option<u64>,
@@ -96,6 +101,7 @@ pub struct MediaPlaylist {
     pub part_inf: Option<PartInf>,
     pub skip: Option<SkipInfo>,
     pub init_map: Option<InitMap>,
+    #[wire(rename = "segment")]
     pub segments: Vec<MediaSegment>,
     /// Initialization map declared after the last completed [`MediaSegment`]
     /// (typically preceding [`Self::trailing_parts`] across a codec/init change).
@@ -105,7 +111,9 @@ pub struct MediaPlaylist {
     /// Partial segments belonging to the currently active (incomplete) segment
     /// following the last completed [`MediaSegment`].
     pub trailing_parts: Vec<PartialSegment>,
+    #[wire(rename = "preload_hint")]
     pub preload_hints: Vec<PreloadHint>,
+    #[wire(rename = "rendition_report")]
     pub rendition_reports: Vec<RenditionReport>,
     pub end_list: bool,
 }
@@ -168,28 +176,8 @@ impl WireEncode for MediaPlaylist {
 #[derive(Debug, Clone, PartialEq, WireSchema)]
 #[wire(name = "hls_playlist")]
 #[wire_transient(header)]
-#[wire_transient(version)]
-#[wire_transient(target_duration, unit = "s")]
-#[wire_transient(media_sequence)]
-#[wire_transient(discontinuity_sequence)]
-#[wire_transient(playlist_type)]
-#[wire_transient(independent_segments)]
-#[wire_transient(discontinuity)]
-#[wire_transient(program_date_time)]
-#[wire_transient(end_list)]
 #[wire_transient(comment)]
 #[wire_transient(tag)]
-#[wire_scope(media_rendition)]
-#[wire_scope(variant)]
-#[wire_scope(server_control)]
-#[wire_scope(part_inf)]
-#[wire_scope(skip)]
-#[wire_scope(init_map)]
-#[wire_scope(byte_range)]
-#[wire_scope(partial_segment)]
-#[wire_scope(segment)]
-#[wire_scope(preload_hint)]
-#[wire_scope(rendition_report)]
 #[allow(clippy::large_enum_variant)]
 pub enum HlsPlaylist {
     Master(MasterPlaylist),

@@ -304,6 +304,41 @@ seg_10.m4s
 }
 
 #[test]
+fn playlist_nodes_use_their_owning_model_descriptors() {
+    let master = HlsPlaylist::inspect_text(
+        "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"main\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv\n",
+    );
+    for (path, field) in [
+        ("media_rendition[0]", MasterPlaylist::F.media),
+        ("variant[0]", MasterPlaylist::F.variants),
+    ] {
+        assert!(std::ptr::eq(
+            master.tree.find_by_path(path).unwrap().desc,
+            field.descriptor()
+        ));
+    }
+    let media = HlsPlaylist::inspect_text(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-DISCONTINUITY\n#EXT-X-PART:DURATION=1,URI=\"p\"\n#EXTINF:1,\ns\n#EXT-X-ENDLIST\n",
+    );
+    for (path, field) in [
+        ("target_duration", MediaPlaylist::F.target_duration),
+        ("discontinuity", MediaSegment::F.discontinuity),
+        ("partial_segment[0]", MediaSegment::F.parts),
+        ("segment[0]", MediaPlaylist::F.segments),
+        ("end_list", MediaPlaylist::F.end_list),
+    ] {
+        assert!(std::ptr::eq(
+            media.tree.find_by_path(path).unwrap().desc,
+            field.descriptor()
+        ));
+    }
+    assert_eq!(
+        MediaPlaylist::F.target_duration.descriptor().unit,
+        Some("s")
+    );
+}
+
+#[test]
 fn text_inspect_diagnostics_pin_exact_invalid_nodes() {
     let missing_header = HlsPlaylist::inspect_text("#EXT-X-VERSION:7\n");
     assert!(matches!(

@@ -422,5 +422,6 @@ pub struct MediaSegment {
     pub discontinuity: bool,
     pub program_date_time: Option<String>,
     pub init_map: Option<InitMap>,
+    #[wire(rename = "partial_segment")]
     pub parts: Vec<PartialSegment>,
 }

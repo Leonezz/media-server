@@ -1,6 +1,6 @@
 //! RFC 8216bis M3U8 line and attribute-list parser backed by `wire_codec::TextCursor`.
 
-use wire_codec::{FieldSpec, TextCursor, TextInspect};
+use wire_codec::{FieldSpec, TextCursor, TextInspect, WireSchema};
 
 use crate::{
     errors::{HlsFormatError, HlsFormatResult},
@@ -11,6 +11,13 @@ use crate::{
         SkipInfo, VariantStream,
     },
 };
+
+// These tags can precede the first line that selects the playlist kind.
+#[derive(Default, WireSchema)]
+struct Preamble {
+    version: Option<u8>,
+    independent_segments: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlaylistKindHint {
@@ -40,8 +47,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
     })?;
 
     let mut kind = PlaylistKindHint::Unknown;
-    let mut version: Option<u8> = None;
-    let mut independent_segments = false;
+    let mut preamble = Preamble::default();
 
     // Master state
     let mut media_renditions = Vec::new();
@@ -84,7 +90,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
             if let Some((stream_line, stream_rest)) = pending_stream_inf.take() {
                 let span_sub = span_between(c, stream_line, line);
                 let variant =
-                    c.scope_str_indexed(HlsPlaylist::F.variant, variant_idx, span_sub, |sc| {
+                    c.scope_str_indexed(MasterPlaylist::F.variants, variant_idx, span_sub, |sc| {
                         let pv = decode_variant_inf_cursor(sc, stream_rest)?;
                         sc.record_str(VariantStream::F.uri, line);
                         Ok::<_, HlsFormatError>(VariantStream {
@@ -103,34 +109,35 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
             }
             if let Some((extinf_line, extinf_rest)) = pending_extinf.take() {
                 let span_sub = span_between(c, extinf_line, line);
-                let seg = c.scope_str_indexed(HlsPlaylist::F.segment, seg_idx, span_sub, |sc| {
-                    let (duration, title) = decode_extinf_cursor(sc, extinf_rest)?;
-                    sc.record_str(MediaSegment::F.uri, line);
-                    let seq = next_sequence.unwrap_or(media_sequence);
-                    let next_seq =
-                        seq.checked_add(1)
-                            .ok_or_else(|| HlsFormatError::InvalidNumber {
-                                context: "#EXT-X-MEDIA-SEQUENCE",
-                                detail: "media sequence number overflow".to_owned(),
-                            })?;
-                    next_sequence = Some(next_seq);
-                    Ok::<_, HlsFormatError>(MediaSegment {
-                        sequence: seq,
-                        duration,
-                        title,
-                        uri: line.to_owned(),
-                        byte_range: pending_byte_range.take(),
-                        discontinuity: std::mem::take(&mut pending_discontinuity),
-                        program_date_time: pending_program_date_time.take(),
-                        init_map: if current_init_dirty {
-                            current_init_dirty = false;
-                            current_init_map.clone()
-                        } else {
-                            None
-                        },
-                        parts: std::mem::take(&mut pending_parts),
-                    })
-                })?;
+                let seg =
+                    c.scope_str_indexed(MediaPlaylist::F.segments, seg_idx, span_sub, |sc| {
+                        let (duration, title) = decode_extinf_cursor(sc, extinf_rest)?;
+                        sc.record_str(MediaSegment::F.uri, line);
+                        let seq = next_sequence.unwrap_or(media_sequence);
+                        let next_seq =
+                            seq.checked_add(1)
+                                .ok_or_else(|| HlsFormatError::InvalidNumber {
+                                    context: "#EXT-X-MEDIA-SEQUENCE",
+                                    detail: "media sequence number overflow".to_owned(),
+                                })?;
+                        next_sequence = Some(next_seq);
+                        Ok::<_, HlsFormatError>(MediaSegment {
+                            sequence: seq,
+                            duration,
+                            title,
+                            uri: line.to_owned(),
+                            byte_range: pending_byte_range.take(),
+                            discontinuity: std::mem::take(&mut pending_discontinuity),
+                            program_date_time: pending_program_date_time.take(),
+                            init_map: if current_init_dirty {
+                                current_init_dirty = false;
+                                current_init_map.clone()
+                            } else {
+                                None
+                            },
+                            parts: std::mem::take(&mut pending_parts),
+                        })
+                    })?;
                 seg_idx += 1;
                 segments.push(seg);
                 continue;
@@ -148,7 +155,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
 
         if let Some((stream_line, stream_rest)) = pending_stream_inf {
             if line.starts_with("#EXT") {
-                c.scope_str_indexed(HlsPlaylist::F.variant, variant_idx, stream_line, |sc| {
+                c.scope_str_indexed(MasterPlaylist::F.variants, variant_idx, stream_line, |sc| {
                     let _ = decode_variant_inf_cursor(sc, stream_rest)?;
                     Err::<(), _>(HlsFormatError::UnexpectedEof {
                         tag: "#EXT-X-STREAM-INF",
@@ -163,26 +170,26 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
         }
 
         if line == "#EXT-X-INDEPENDENT-SEGMENTS" {
-            c.record_str(HlsPlaylist::F.independent_segments, line);
-            independent_segments = true;
+            c.record_str(Preamble::F.independent_segments, line);
+            preamble.independent_segments = true;
             continue;
         }
         if line == "#EXT-X-ENDLIST" {
             if let Some((extinf_line, extinf_rest)) = pending_extinf.take() {
-                c.scope_str_indexed(HlsPlaylist::F.segment, seg_idx, extinf_line, |sc| {
+                c.scope_str_indexed(MediaPlaylist::F.segments, seg_idx, extinf_line, |sc| {
                     let _ = decode_extinf_cursor(sc, extinf_rest)?;
                     Err::<(), _>(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
                 })?;
                 unreachable!()
             }
             set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
-            c.record_str(HlsPlaylist::F.end_list, line);
+            c.record_str(MediaPlaylist::F.end_list, line);
             end_list = true;
             continue;
         }
         if line == "#EXT-X-DISCONTINUITY" {
             set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
-            c.record_str(HlsPlaylist::F.discontinuity, line);
+            c.record_str(MediaSegment::F.discontinuity, line);
             pending_discontinuity = true;
             continue;
         }
@@ -195,9 +202,9 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
 
         match tag {
             "#EXT-X-VERSION" => {
-                version = Some(parse_u8_cursor(
+                preamble.version = Some(parse_u8_cursor(
                     c,
-                    HlsPlaylist::F.version,
+                    Preamble::F.version,
                     rest.trim(),
                     "#EXT-X-VERSION",
                 )?);
@@ -205,7 +212,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
             "#EXT-X-MEDIA" => {
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Master, line)?;
                 let rendition =
-                    c.scope_str_indexed(HlsPlaylist::F.media_rendition, media_idx, line, |sc| {
+                    c.scope_str_indexed(MasterPlaylist::F.media, media_idx, line, |sc| {
                         decode_media_rendition_cursor(sc, rest)
                     })?;
                 media_idx += 1;
@@ -215,7 +222,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Master, line)?;
                 let mut check = wire_codec::PlainTextReader::new(c.root_str());
                 if decode_variant_inf_cursor(&mut check, rest).is_err() {
-                    c.scope_str_indexed(HlsPlaylist::F.variant, variant_idx, line, |sc| {
+                    c.scope_str_indexed(MasterPlaylist::F.variants, variant_idx, line, |sc| {
                         decode_variant_inf_cursor(sc, rest)
                     })?;
                     unreachable!()
@@ -226,7 +233,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
                 target_duration = Some(parse_u64_cursor(
                     c,
-                    HlsPlaylist::F.target_duration,
+                    MediaPlaylist::F.target_duration,
                     rest.trim(),
                     "#EXT-X-TARGETDURATION",
                 )?);
@@ -251,7 +258,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                 seen_media_sequence = true;
                 media_sequence = parse_u64_cursor(
                     c,
-                    HlsPlaylist::F.media_sequence,
+                    MediaPlaylist::F.media_sequence,
                     rest.trim(),
                     "#EXT-X-MEDIA-SEQUENCE",
                 )?;
@@ -261,7 +268,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
                 discontinuity_sequence = Some(parse_u64_cursor(
                     c,
-                    HlsPlaylist::F.discontinuity_sequence,
+                    MediaPlaylist::F.discontinuity_sequence,
                     rest.trim(),
                     "#EXT-X-DISCONTINUITY-SEQUENCE",
                 )?);
@@ -270,20 +277,21 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
                 let val_str = rest.trim();
                 playlist_type = Some(c.try_map_str(
-                    HlsPlaylist::F.playlist_type,
+                    MediaPlaylist::F.playlist_type,
                     val_str,
                     PlaylistType::parse,
                 )?);
             }
             "#EXT-X-SERVER-CONTROL" => {
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
-                server_control = Some(c.scope_str(HlsPlaylist::F.server_control, line, |sc| {
-                    decode_server_control_cursor(sc, rest)
-                })?);
+                server_control =
+                    Some(c.scope_str(MediaPlaylist::F.server_control, line, |sc| {
+                        decode_server_control_cursor(sc, rest)
+                    })?);
             }
             "#EXT-X-PART-INF" => {
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
-                part_inf = Some(c.scope_str(HlsPlaylist::F.part_inf, line, |sc| {
+                part_inf = Some(c.scope_str(MediaPlaylist::F.part_inf, line, |sc| {
                     decode_part_inf_cursor(sc, rest)
                 })?);
             }
@@ -298,7 +306,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                     })?;
                     unreachable!()
                 }
-                let info = c.scope_str(HlsPlaylist::F.skip, line, |sc| {
+                let info = c.scope_str(MediaPlaylist::F.skip, line, |sc| {
                     decode_skip_info_cursor(sc, rest)
                 })?;
                 let base_seq = next_sequence.unwrap_or(media_sequence);
@@ -313,7 +321,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
             }
             "#EXT-X-MAP" => {
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
-                let map = c.scope_str(HlsPlaylist::F.init_map, line, |sc| {
+                let map = c.scope_str(MediaPlaylist::F.init_map, line, |sc| {
                     decode_init_map_cursor(sc, rest)
                 })?;
                 current_init_map = Some(map);
@@ -322,30 +330,29 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
             "#EXT-X-PROGRAM-DATE-TIME" => {
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
                 let val_str = rest.trim();
-                c.record_str(HlsPlaylist::F.program_date_time, val_str);
+                c.record_str(MediaSegment::F.program_date_time, val_str);
                 pending_program_date_time = Some(val_str.to_owned());
             }
             "#EXT-X-BYTERANGE" => {
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
                 let br_str = rest.trim();
-                let br = c.scope_str(HlsPlaylist::F.byte_range, line, |sc| {
+                let br = c.scope_str(MediaSegment::F.byte_range, line, |sc| {
                     ByteRange::decode_from_cursor(sc, br_str)
                 })?;
                 pending_byte_range = Some(br);
             }
             "#EXT-X-PART" => {
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
-                let part =
-                    c.scope_str_indexed(HlsPlaylist::F.partial_segment, part_idx, line, |sc| {
-                        decode_part_cursor(sc, rest)
-                    })?;
+                let part = c.scope_str_indexed(MediaSegment::F.parts, part_idx, line, |sc| {
+                    decode_part_cursor(sc, rest)
+                })?;
                 part_idx += 1;
                 pending_parts.push(part);
             }
             "#EXTINF" => {
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
                 if let Some((prev_line, prev_rest)) = pending_extinf.take() {
-                    c.scope_str_indexed(HlsPlaylist::F.segment, seg_idx, prev_line, |sc| {
+                    c.scope_str_indexed(MediaPlaylist::F.segments, seg_idx, prev_line, |sc| {
                         let _ = decode_extinf_cursor(sc, prev_rest)?;
                         Err::<(), _>(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
                     })?;
@@ -353,7 +360,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                 }
                 let mut check = wire_codec::PlainTextReader::new(c.root_str());
                 if decode_extinf_cursor(&mut check, rest).is_err() {
-                    c.scope_str_indexed(HlsPlaylist::F.segment, seg_idx, line, |sc| {
+                    c.scope_str_indexed(MediaPlaylist::F.segments, seg_idx, line, |sc| {
                         decode_extinf_cursor(sc, rest)
                     })?;
                     unreachable!()
@@ -362,7 +369,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
             }
             "#EXT-X-PRELOAD-HINT" => {
                 if let Some((extinf_line, extinf_rest)) = pending_extinf.take() {
-                    c.scope_str_indexed(HlsPlaylist::F.segment, seg_idx, extinf_line, |sc| {
+                    c.scope_str_indexed(MediaPlaylist::F.segments, seg_idx, extinf_line, |sc| {
                         let _ = decode_extinf_cursor(sc, extinf_rest)?;
                         Err::<(), _>(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
                     })?;
@@ -370,7 +377,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
                 }
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
                 let hint =
-                    c.scope_str_indexed(HlsPlaylist::F.preload_hint, preload_idx, line, |sc| {
+                    c.scope_str_indexed(MediaPlaylist::F.preload_hints, preload_idx, line, |sc| {
                         decode_preload_hint_cursor(sc, rest)
                     })?;
                 preload_idx += 1;
@@ -378,17 +385,19 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
             }
             "#EXT-X-RENDITION-REPORT" => {
                 if let Some((extinf_line, extinf_rest)) = pending_extinf.take() {
-                    c.scope_str_indexed(HlsPlaylist::F.segment, seg_idx, extinf_line, |sc| {
+                    c.scope_str_indexed(MediaPlaylist::F.segments, seg_idx, extinf_line, |sc| {
                         let _ = decode_extinf_cursor(sc, extinf_rest)?;
                         Err::<(), _>(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
                     })?;
                     unreachable!()
                 }
                 set_kind_cursor(c, &mut kind, PlaylistKindHint::Media, line)?;
-                let report =
-                    c.scope_str_indexed(HlsPlaylist::F.rendition_report, report_idx, line, |sc| {
-                        decode_rendition_report_cursor(sc, rest)
-                    })?;
+                let report = c.scope_str_indexed(
+                    MediaPlaylist::F.rendition_reports,
+                    report_idx,
+                    line,
+                    |sc| decode_rendition_report_cursor(sc, rest),
+                )?;
                 report_idx += 1;
                 rendition_reports.push(report);
             }
@@ -400,7 +409,7 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
     }
 
     if let Some((stream_line, stream_rest)) = pending_stream_inf.take() {
-        c.scope_str_indexed(HlsPlaylist::F.variant, variant_idx, stream_line, |sc| {
+        c.scope_str_indexed(MasterPlaylist::F.variants, variant_idx, stream_line, |sc| {
             let _ = decode_variant_inf_cursor(sc, stream_rest)?;
             Err::<(), _>(HlsFormatError::UnexpectedEof {
                 tag: "#EXT-X-STREAM-INF",
@@ -409,13 +418,17 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
         unreachable!()
     }
     if let Some((extinf_line, extinf_rest)) = pending_extinf.take() {
-        c.scope_str_indexed(HlsPlaylist::F.segment, seg_idx, extinf_line, |sc| {
+        c.scope_str_indexed(MediaPlaylist::F.segments, seg_idx, extinf_line, |sc| {
             let _ = decode_extinf_cursor(sc, extinf_rest)?;
             Err::<(), _>(HlsFormatError::UnexpectedEof { tag: "#EXTINF" })
         })?;
         unreachable!()
     }
 
+    let Preamble {
+        version,
+        independent_segments,
+    } = preamble;
     match kind {
         PlaylistKindHint::Master => Ok(HlsPlaylist::Master(MasterPlaylist {
             version,
