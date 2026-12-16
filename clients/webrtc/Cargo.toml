@@ -37,9 +37,10 @@ wire-codec = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-client-utils = { workspace = true, default-features = false, features = ["test-support"] }
+client-utils = { workspace = true, features = ["test-support"] }
 stream-types = { workspace = true }
-stream-center = { workspace = true }
+stream-center = { workspace = true, features = ["test-support"] }
+webrtc-signaling = { workspace = true, features = ["test-support"] }
 codec-av1 = { workspace = true }
 codec-h264 = { workspace = true }
 codec-hevc = { workspace = true }

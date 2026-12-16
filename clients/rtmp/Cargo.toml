@@ -28,9 +28,9 @@ wire-codec = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-client-utils = { workspace = true, default-features = false, features = ["test-support"] }
+client-utils = { workspace = true, features = ["test-support"] }
 server-utils={workspace=true}
-stream-center = { workspace = true }
+stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }
 codec-common = { workspace = true }

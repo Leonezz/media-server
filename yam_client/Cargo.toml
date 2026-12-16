@@ -54,6 +54,7 @@ webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+client-utils = { workspace = true, features = ["test-support"] }
 http-server = { workspace = true }
 moq-server = { workspace = true }
 mp4-formats = { workspace = true }
@@ -61,8 +62,9 @@ observability = { workspace = true }
 rtmp-server = { workspace = true }
 rtsp-server = { workspace = true }
 server-utils = { workspace = true }
-stream-center = { workspace = true }
+stream-center = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 turn-server = { workspace = true }
 webrtc-server = { workspace = true }
+webrtc-signaling = { workspace = true, features = ["test-support"] }
 yam_server = { workspace = true }

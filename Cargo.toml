@@ -61,9 +61,9 @@ repository = "https://github.com/leonezz/media-server"
 
 [workspace.dependencies]
 bytes = "1"
-tokio = "1.54.1"
-tokio-util = "0.7.20"
-tracing = "0.1.44"
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
+tokio-util = { version = "0.7.20", features = ["full"] }
+tracing = { version = "0.1.44", features = ["log"] }
 async-trait = "0.1"
 opentelemetry-http = { version = "0.33", default-features = false, features = ["reqwest-blocking"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
@@ -73,19 +73,19 @@ opentelemetry = { version = "0.33", default-features = false, features = ["trace
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
-tracing-subscriber = "0.3.23"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "local-time", "registry", "std", "time"] }
 tracing-appender = "0.2.5"
-clap = "4.6.10"
+clap = { version = "4.6.10", features = ["derive", "env"] }
 quick-xml = { version = "0.41.0", default-features = false }
 thiserror = "2.0.21"
 same-file = "1"
 tempfile = "3"
 imbl = { version = "6.1", features = ["serde"] }
-serde = "1.0.229"
-serde_json = "1.0.154"
+serde = { version = "1.0.229", features = ["alloc", "derive", "rc"] }
+serde_json = { version = "1.0.154", features = ["alloc", "preserve_order", "raw_value"] }
 config = "0.15.27"
 num = "0.4.3"
-uuid = "1.29.3"
+uuid = { version = "1.29.3", features = ["v4", "v7", "fast-rng", "macro-diagnostics", "serde"] }
 hmac = "0.12.1"
 md-5 = "0.10.6"
 sha1 = "0.10.7"
@@ -98,7 +98,7 @@ url = "2.5.9"
 tower = "0.5"
 percent-encoding = "2"
 chrono = "0.4.45"
-time = "0.3.55"
+time = { version = "0.3.55", features = ["formatting", "local-offset", "macros", "parsing"] }
 axum = "0.8.9"
 scopeguard = "1.2.0"
 rand = "0.9.5"
@@ -107,7 +107,7 @@ socket2 = "0.6.1"
 pnet = "0.35.0"
 dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"] }
 rcgen = { version = "0.14.10", default-features = false }
-p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+p256 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8"] }
 aes = "0.9.4"
 aes-gcm = "0.11.1"
 ctr = "0.10.1"
@@ -117,9 +117,9 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 hdrhistogram = { version = "7.5", default-features = false }
 schemars = "0.8"
-proc-macro2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
-syn = { version = "2", default-features = false, features = ["derive", "parsing", "printing", "proc-macro"] }
+syn = { version = "2", features = ["clone-impls", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"] }
 libc = "0.2"
 pprof = { version = "0.14", default-features = false, features = ["flamegraph"] }
 fxprof-processed-profile = "0.8"
@@ -130,9 +130,9 @@ rustls-pki-types = "1"
 http = "1.6"
 http-body = "1.0"
 http-body-util = "0.1"
-hyper = "1.13"
-hyper-util = "0.1"
-smallvec = "1.16"
+hyper = { version = "1.13", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["client", "http1", "server", "service", "tokio"] }
+smallvec = { version = "1.16", features = ["const_generics", "const_new", "union"] }
 memmap2 = "0.9"
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 image = { version = "0.25", default-features = false }
@@ -251,6 +251,17 @@ cpu-profiling = ["cpu-stats", "observability/cpu-profiling", "yam_server/cpu-pro
 otlp = ["observability/otlp", "yam_server/otlp"]
 # Convenience bundle enabling all optional observability probes & exporters
 full-observability = ["cpu-profiling", "otlp"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.dev.build-override]
+debug = false
+opt-level = 1
 
 # Dedicated optimized profile preserving frame-friendly debug line tables for CPU flamegraphs:
 # Usage: RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling --features cpu-profiling

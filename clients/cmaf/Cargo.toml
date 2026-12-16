@@ -27,12 +27,13 @@ mp4-formats = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
-client-utils = { workspace = true, default-features = false, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+client-utils = { workspace = true, features = ["test-support"] }
 codec-common = { workspace = true }
 codec-h264 = { workspace = true }
 futures = { workspace = true }
 http-server = { workspace = true }
 httpfmp4-client = { workspace = true, default-features = false }
 server-utils = { workspace = true }
-stream-center = { workspace = true }
+stream-center = { workspace = true, features = ["test-support"] }
 stream-types = { workspace = true }

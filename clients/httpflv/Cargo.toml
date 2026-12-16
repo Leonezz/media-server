@@ -27,7 +27,8 @@ flv-formats = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
-client-utils = { workspace = true, default-features = false, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+client-utils = { workspace = true, features = ["test-support"] }
 stream-types = { workspace = true }
 codec-aac = { workspace = true }
 codec-av1 = { workspace = true }
@@ -40,5 +41,5 @@ codec-vp9 = { workspace = true }
 futures = { workspace = true }
 http-server = { workspace = true }
 server-utils = { workspace = true }
-stream-center = { workspace = true }
+stream-center = { workspace = true, features = ["test-support"] }
 uuid = { workspace = true, features = ["v7", "fast-rng"] }
