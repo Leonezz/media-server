@@ -22,31 +22,34 @@ impl CmafSegmenter {
             .saturating_add(mux.pending_bytes)
             .saturating_add(sample.payload.len())
             > cfg.max_segment_bytes;
-        // Until both configurations arrive only one track can be buffered.
-        // A timestamp hole does not use any of its media-duration budget.
-        if !mux.ready() && !full {
-            let run_start = mux
-                .video
+        let run_start = if !mux.initialized() {
+            mux.video
                 .samples
                 .iter()
                 .chain(&mux.audio.samples)
                 .rev()
                 .find(|s| s.gap_before)
                 .map(|s| s.dts_ns)
-                .or_else(|| mux.first_ns());
-            if sample.gap_before
+                .or_else(|| mux.first_ns())
+        } else {
+            mux.first_ns()
+        };
+        // Until both configurations arrive only one track can be buffered.
+        // A timestamp hole does not use any of its media-duration budget.
+        if !mux.ready()
+            && !full
+            && (sample.gap_before
                 || cfg.max_segment_duration_ns == 0
                 || run_start.is_none_or(|start| {
                     dts.saturating_sub(start)
                         .saturating_add(next.track.step_ns())
                         <= cfg.max_segment_duration_ns
-                })
-            {
-                return Cut::Keep;
-            }
+                }))
+        {
+            return Cut::Keep;
         }
         let first = if segment.parts.is_empty() {
-            let Some(first) = mux.first_ns() else {
+            let Some(first) = run_start else {
                 return Cut::Keep;
             };
             first
@@ -60,6 +63,34 @@ impl CmafSegmenter {
         let gap = (sample.gap_before || overrun) && !self.peer_covers(next);
         if gap || ceiling || full {
             return Cut::Segment { gap };
+        }
+        // A track still catching up inside an already-published or post-gap
+        // peer interval must buffer until media advances past the frontier.
+        let frontier_ns = mux
+            .base_ns
+            .map(|base| {
+                base.saturating_add(segment.end_ns.max(self.previous_end_ns.unwrap_or_default()))
+            })
+            .into_iter()
+            .chain(
+                (segment.parts.is_empty() && segment.discontinuity)
+                    .then(|| {
+                        [mux.video.samples.first(), mux.audio.samples.first()]
+                            .into_iter()
+                            .flatten()
+                            .map(|s| s.dts_ns)
+                            .max()
+                    })
+                    .flatten(),
+            )
+            .max();
+        if frontier_ns.is_some_and(|frontier| {
+            dts < frontier
+                || (dts == frontier
+                    && matches!(next.track, Track::Video(_))
+                    && !mux.video.samples.is_empty())
+        }) {
+            return Cut::Keep;
         }
         let part_due = mux.span_ns(dts) >= cfg.part_target_duration_ns;
         match next.track {

@@ -106,6 +106,13 @@ impl HlsAction {
 /// of it can still invalidate the entire plan.
 enum Step {
     Request(HlsAction),
+    Segment {
+        role: HlsTrackRole,
+        msn: u64,
+        url: Url,
+        byte_range: Option<ByteRange>,
+        discontinuity_sequence: u64,
+    },
     Part {
         role: HlsTrackRole,
         msn: u64,
@@ -114,6 +121,7 @@ enum Step {
         byte_range: Option<ByteRange>,
         independent: bool,
         gap: bool,
+        discontinuity_sequence: u64,
     },
 }
 
@@ -121,7 +129,7 @@ impl Step {
     fn role(&self) -> Option<HlsTrackRole> {
         match self {
             Self::Request(action) => action.role(),
-            Self::Part { role, .. } => Some(*role),
+            Self::Segment { role, .. } | Self::Part { role, .. } => Some(*role),
         }
     }
 }
@@ -170,6 +178,8 @@ struct HlsTrackState {
     reloaded_for_skip: bool,
     end_list_seen: bool,
     initial_sync_done: bool,
+    observed_discontinuity_sequence: u64,
+    active_discontinuity_sequence: Option<u64>,
     awaiting_independent_part: bool,
     awaiting_video_keyframe: bool,
 }
@@ -200,6 +210,8 @@ impl HlsTrackState {
             reloaded_for_skip: false,
             end_list_seen: false,
             initial_sync_done: false,
+            observed_discontinuity_sequence: 0,
+            active_discontinuity_sequence: None,
             awaiting_independent_part: false,
             awaiting_video_keyframe: false,
         }
@@ -219,6 +231,16 @@ impl HlsTrackState {
         self.awaiting_video_keyframe = video;
     }
 
+    fn note_discontinuity_sequence(&mut self, disc_seq: u64) {
+        if self
+            .active_discontinuity_sequence
+            .is_some_and(|prev| prev != disc_seq)
+        {
+            self.require_random_access();
+        }
+        self.active_discontinuity_sequence = Some(disc_seq);
+    }
+
     fn switch_variant(&mut self, url: Url) {
         self.media_url = Some(url);
         self.last_media = None;
@@ -231,10 +253,69 @@ impl HlsTrackState {
         self.blocking_reload_disabled = false;
         self.end_list_seen = false;
         self.reloaded_for_skip = false;
+        self.observed_discontinuity_sequence = 0;
+        self.active_discontinuity_sequence = None;
         // A new primary may have different tracks. Only its own moov can
         // establish that a random access point is unnecessary.
         self.awaiting_independent_part = self.role == HlsTrackRole::Primary;
         self.awaiting_video_keyframe = self.awaiting_independent_part;
+    }
+
+    pub(super) fn uses_ll_parts(&self) -> bool {
+        self.next_expected_part.is_some()
+            || self.last_media.as_ref().is_some_and(|(_, m)| {
+                !m.trailing_parts.is_empty() || m.segments.iter().any(|s| !s.parts.is_empty())
+            })
+    }
+
+    pub(super) fn has_consumed_or_partial_media(&self) -> bool {
+        self.last_consumed_msn.is_some()
+            || self.last_consumed_part.is_some()
+            || self.partial.is_some()
+    }
+
+    pub(super) fn has_partial_progress_on(&self, msn: u64) -> bool {
+        self.partial.is_some_and(|(m, _)| m == msn)
+            || self
+                .last_consumed_part
+                .is_some_and(|(pm, pp)| pm == msn && pp != u32::MAX)
+            || self.consumed_parts.iter().any(|&(pm, _)| pm == msn)
+    }
+
+    pub(super) fn has_exhausted_endlist(&self) -> bool {
+        if !self.end_list_seen || self.has_pending_retry() {
+            return false;
+        }
+        let Some((_, media)) = &self.last_media else {
+            return true;
+        };
+        for seg in &media.segments {
+            if !self.is_segment_fully_consumed(seg.sequence) {
+                if seg.parts.is_empty() {
+                    return false;
+                }
+                let last_part = (seg.parts.len() - 1) as u32;
+                let all_parts_done = self
+                    .last_consumed_part
+                    .is_some_and(|last| last >= (seg.sequence, last_part));
+                if !all_parts_done {
+                    return false;
+                }
+            }
+        }
+        if !media.trailing_parts.is_empty() {
+            let trailing_msn = playlist::compute_trailing_msn(media);
+            if !self.is_segment_fully_consumed(trailing_msn) {
+                let last_part = (media.trailing_parts.len() - 1) as u32;
+                let all_parts_done = self
+                    .last_consumed_part
+                    .is_some_and(|last| last >= (trailing_msn, last_part));
+                if !all_parts_done {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     #[inline]
@@ -537,6 +618,24 @@ impl HlsPullEngine {
     pub fn next_action(&mut self) -> HlsAction {
         while let Some(step) = self.queue.pop_front() {
             let next = match step {
+                Step::Segment {
+                    role,
+                    msn,
+                    url,
+                    byte_range,
+                    discontinuity_sequence,
+                } => {
+                    let Some(track) = self.track_mut(role) else {
+                        continue;
+                    };
+                    track.note_discontinuity_sequence(discontinuity_sequence);
+                    HlsAction::FetchSegment {
+                        role,
+                        url,
+                        msn,
+                        byte_range,
+                    }
+                }
                 Step::Part {
                     role,
                     msn,
@@ -545,11 +644,13 @@ impl HlsPullEngine {
                     byte_range,
                     independent,
                     gap,
+                    discontinuity_sequence,
                 } => {
                     let ordered = self.require_complete;
                     let Some(track) = self.track_mut(role) else {
                         continue;
                     };
+                    track.note_discontinuity_sequence(discontinuity_sequence);
                     if gap && ordered {
                         return HlsAction::MissingPart { role, msn, part };
                     }
@@ -637,6 +738,7 @@ impl HlsPullEngine {
             {
                 track.require_random_access();
             }
+            track.note_discontinuity_sequence(init.discontinuity_sequence);
             if !track.may_have_video() {
                 track.awaiting_independent_part = false;
                 track.awaiting_video_keyframe = false;

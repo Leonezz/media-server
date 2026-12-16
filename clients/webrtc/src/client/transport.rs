@@ -86,11 +86,16 @@ impl Transport {
                 return self.check_tcp(selected_path(engine));
             }
             result = self.outbound.flush_one() => {
-                if let Some(packet) = self.outbound.take_sent_rtp() { engine.record_sent_rtp(&packet, Instant::now()); }
+                if let Some(packet) = self.outbound.take_sent_rtp() { engine.record_sent_rtp(&packet, tokio::time::Instant::now().into_std()); }
                 return self.check_write(result, selected_path(engine));
             },
         };
-        engine.handle_packet(Instant::now(), transport, peer, data)
+        engine.handle_packet(
+            tokio::time::Instant::now().into_std(),
+            transport,
+            peer,
+            data,
+        )
     }
 
     pub(super) fn flush<T: WireTap>(
@@ -100,7 +105,7 @@ impl Transport {
         self.outbound.select(selected_path(engine));
         while let Some(packet) = engine.pop_transmit() {
             if let Some(sent) = self.send(packet, selected_path(engine))? {
-                engine.record_sent_rtp(&sent, Instant::now());
+                engine.record_sent_rtp(&sent, tokio::time::Instant::now().into_std());
             }
         }
         Ok(())

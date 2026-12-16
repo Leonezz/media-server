@@ -483,16 +483,13 @@ impl ByteCursor for InspectByteReader {
         };
         let res = f(&mut child);
         self.builder = child.builder;
-        let eff = if res.is_ok() {
-            (byte_len * 8) as u32
+        let full_slice_logical_bits =
+            child.logical_bits + ((end_byte.saturating_sub(child.pos) * 8) as u32);
+        self.logical_bits += full_slice_logical_bits;
+        let (scope_end, eff) = if res.is_ok() {
+            (BitPos::from_byte(end_byte), full_slice_logical_bits)
         } else {
-            child.logical_bits
-        };
-        self.logical_bits += eff;
-        let scope_end = if res.is_ok() {
-            BitPos::from_byte(end_byte)
-        } else {
-            BitPos::from_byte(child.pos)
+            (BitPos::from_byte(child.pos), child.logical_bits)
         };
         let failed = if res.is_err() {
             Some(self.builder.latest_child_failure_since(scope_id))

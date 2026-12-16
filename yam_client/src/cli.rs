@@ -689,14 +689,13 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     if trimmed.is_empty() {
         return Err("duration cannot be empty".into());
     }
-    if let Some(ms) = trimmed.strip_suffix("ms") {
+    let dur = if let Some(ms) = trimmed.strip_suffix("ms") {
         let v: u64 = ms
             .trim()
             .parse()
             .map_err(|e| format!("invalid milliseconds '{trimmed}': {e}"))?;
-        return Ok(Duration::from_millis(v));
-    }
-    if let Some(sec) = trimmed.strip_suffix('s') {
+        Duration::from_millis(v)
+    } else if let Some(sec) = trimmed.strip_suffix('s') {
         let v: f64 = sec
             .trim()
             .parse()
@@ -704,9 +703,8 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         if !v.is_finite() || v < 0.0 {
             return Err(format!("invalid duration '{trimmed}'"));
         }
-        return Ok(Duration::from_secs_f64(v));
-    }
-    if let Some(min) = trimmed.strip_suffix('m') {
+        Duration::try_from_secs_f64(v).map_err(|_| format!("invalid duration '{trimmed}'"))?
+    } else if let Some(min) = trimmed.strip_suffix('m') {
         let v: f64 = min
             .trim()
             .parse()
@@ -714,15 +712,21 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         if !v.is_finite() || v < 0.0 {
             return Err(format!("invalid duration '{trimmed}'"));
         }
-        return Ok(Duration::from_secs_f64(v * 60.0));
+        Duration::try_from_secs_f64(v * 60.0)
+            .map_err(|_| format!("invalid duration '{trimmed}'"))?
+    } else {
+        let v: f64 = trimmed
+            .parse()
+            .map_err(|e| format!("invalid duration '{trimmed}': {e}"))?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!("invalid duration '{trimmed}'"));
+        }
+        Duration::try_from_secs_f64(v).map_err(|_| format!("invalid duration '{trimmed}'"))?
+    };
+    if dur.is_zero() {
+        return Err("duration must be greater than 0".into());
     }
-    let v: f64 = trimmed
-        .parse()
-        .map_err(|e| format!("invalid duration '{trimmed}': {e}"))?;
-    if !v.is_finite() || v < 0.0 {
-        return Err(format!("invalid duration '{trimmed}'"));
-    }
-    Ok(Duration::from_secs_f64(v))
+    Ok(dur)
 }
 
 pub fn parse_bitrate(s: &str) -> Result<u64, String> {
@@ -972,5 +976,32 @@ mod tests {
         ])
         .unwrap();
         assert!(hls_std.global.no_low_latency);
+    }
+
+    #[test]
+    fn parse_duration_rejects_zero_negative_and_overflow_values() {
+        for zero in ["0", "0s", "0.0s", "0ms", "0m"] {
+            let err = parse_duration(zero).unwrap_err();
+            assert_eq!(err, "duration must be greater than 0", "input={zero}");
+        }
+        for flag in ["--connect-timeout", "--idle-timeout", "--duration"] {
+            assert!(
+                ClientCli::try_parse_from([
+                    "yam_client",
+                    "push",
+                    "rtmp://127.0.0.1:1935/live/demo",
+                    flag,
+                    "0s",
+                ])
+                .is_err(),
+                "CLI must reject {flag} 0s"
+            );
+        }
+        for invalid in ["", "-1s", "NaNs", "infs", "1e100s"] {
+            assert!(parse_duration(invalid).is_err(), "input={invalid}");
+        }
+        assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
+        assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
     }
 }

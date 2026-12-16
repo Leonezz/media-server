@@ -35,6 +35,9 @@ pub enum MoqClientError {
     #[error("MoQ operation timed out during {0}")]
     Timeout(&'static str),
 
+    #[error("MoQ outbound publish queue full")]
+    PublishQueueFull,
+
     #[error("MoQ connection closed")]
     ConnectionClosed,
 }

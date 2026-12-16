@@ -619,4 +619,87 @@ mod tests {
             SyntaxValue::UInt(42)
         );
     }
+
+    #[derive(crate::WireSchema)]
+    #[wire_transient(field)]
+    #[wire_scope(outer)]
+    #[wire_scope(sub)]
+    #[wire_scope(bits)]
+    struct SubScopeTest;
+
+    #[test]
+    fn sub_bytes_and_bit_subscopes_keep_effective_bits_synced_on_failure_and_rbsp_escapes() {
+        let f = SubScopeTest::F;
+
+        // 1. Failing mid-slice inside sub_bytes must not create phantom emulation prevention
+        //    on the sub_bytes scope, enclosing scopes, or root.
+        let mut reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0xAA; 16]));
+        let sub_err = reader.scope(f.outer, |outer| {
+            outer.sub_bytes(f.sub, 12, |child| {
+                let _ = child.u32_be(f.field)?;
+                Err::<(), _>(WireCodecError::InvalidData("invalid box body"))
+            })
+        });
+        let sub_rep = reader.finish(sub_err);
+        assert!(sub_rep.parsed.is_err());
+        for node in &sub_rep.tree.nodes {
+            assert_eq!(
+                node.span.wire_bits(),
+                u64::from(node.span.effective_bits),
+                "unexpected effective_bits mismatch on {:?}",
+                node
+            );
+            assert!(!node.span.has_emulation_prevention());
+        }
+
+        // 2. Failing mid-slice inside msb_fields must not create phantom emulation prevention
+        //    on the bit subscope, enclosing scopes, or root.
+        let mut bit_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x55; 10]));
+        let bit_err = bit_reader.scope(f.outer, |outer| {
+            outer.msb_fields::<8, _, (), WireCodecError, _>(f.bits, |bits| {
+                let _ = bits.bits(f.field, 5)?;
+                Err(WireCodecError::InvalidData("invalid bitfield"))
+            })
+        });
+        let bit_rep = bit_reader.finish(bit_err);
+        assert!(bit_rep.parsed.is_err());
+        for node in &bit_rep.tree.nodes {
+            assert_eq!(
+                node.span.wire_bits(),
+                u64::from(node.span.effective_bits),
+                "unexpected effective_bits mismatch on {:?}",
+                node
+            );
+            assert!(!node.span.has_emulation_prevention());
+        }
+
+        // 3. Successful sub_bytes wrapping rbsp_bits (including unread trailing bytes) preserves
+        //    emulation-prevention escape accounting on rbsp_bits, sub_bytes, and root.
+        let mut rbsp_reader = InspectByteReader::new_root(
+            SubScopeTest::SCHEMA.root,
+            Bytes::from_static(&[0xFF, 0x00, 0x00, 0x03, 0x01, 0xEE, 0xDD]),
+        );
+        let rbsp_ok = rbsp_reader.u8(f.field).and_then(|_| {
+            rbsp_reader.sub_bytes(f.sub, 6, |child| {
+                child.rbsp_bits(f.bits, 4, |bits| bits.u32_bits(f.field, 24))
+            })
+        });
+        let rbsp_rep = rbsp_reader.finish_exact(rbsp_ok);
+        assert_eq!(rbsp_rep.parsed.unwrap(), 0x000001);
+        assert_eq!(rbsp_rep.tree.ebsp_escapes, vec![3]);
+        for path in ["", "sub", "sub.bits"] {
+            let node = rbsp_rep.tree.find_by_path(path).unwrap();
+            assert!(
+                node.span.has_emulation_prevention(),
+                "expected emulation prevention on `{path}`: {:?}",
+                node.span
+            );
+            assert_eq!(
+                node.span.wire_bits() - u64::from(node.span.effective_bits),
+                8
+            );
+        }
+    }
 }

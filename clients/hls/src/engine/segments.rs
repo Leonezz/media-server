@@ -86,6 +86,10 @@ impl<'a> SegmentPlan<'a> {
         Ok(plan)
     }
 
+    pub(super) fn discontinuity_sequence(&self) -> u64 {
+        self.discontinuity_sequence
+    }
+
     /// Count tags before filtering consumed, unavailable, or dependent media.
     fn advance_map(&mut self, map: Option<&InitMap>, discontinuity: bool) -> HlsClientResult<()> {
         if discontinuity {
@@ -138,6 +142,7 @@ impl<'a> SegmentPlan<'a> {
                 url: Url,
                 byte_range: Option<ByteRange>,
                 map: Option<HlsInit>,
+                discontinuity_sequence: u64,
             },
             Part {
                 msn: u64,
@@ -147,6 +152,7 @@ impl<'a> SegmentPlan<'a> {
                 independent: bool,
                 gap: bool,
                 map: Option<HlsInit>,
+                discontinuity_sequence: u64,
             },
         }
 
@@ -163,6 +169,7 @@ impl<'a> SegmentPlan<'a> {
                     url: resolve_hls_url(base_url, &seg.uri)?,
                     byte_range: seg_br,
                     map: self.active_map.clone(),
+                    discontinuity_sequence: self.discontinuity_sequence,
                 });
             } else {
                 for (idx, p) in seg.parts.iter().enumerate() {
@@ -175,6 +182,7 @@ impl<'a> SegmentPlan<'a> {
                         independent: p.independent,
                         gap: p.gap,
                         map: self.active_map.clone(),
+                        discontinuity_sequence: self.discontinuity_sequence,
                     });
                 }
             }
@@ -194,6 +202,7 @@ impl<'a> SegmentPlan<'a> {
                 independent: p.independent,
                 gap: p.gap,
                 map: self.active_map.clone(),
+                discontinuity_sequence: self.discontinuity_sequence,
             });
         }
 
@@ -224,16 +233,18 @@ impl<'a> SegmentPlan<'a> {
                     url,
                     byte_range,
                     map,
+                    discontinuity_sequence,
                 } => {
                     if !track.is_segment_fully_consumed(*msn) {
                         track.next_expected_msn.get_or_insert(*msn);
                         Self::push_init(&mut self.planned_init, track.role, map, out);
-                        out.push(Step::Request(HlsAction::FetchSegment {
+                        out.push(Step::Segment {
                             role: track.role,
                             url: url.clone(),
                             msn: *msn,
                             byte_range: *byte_range,
-                        }));
+                            discontinuity_sequence: *discontinuity_sequence,
+                        });
                     }
                 }
                 LlItem::Part {
@@ -244,6 +255,7 @@ impl<'a> SegmentPlan<'a> {
                     independent,
                     gap,
                     map,
+                    discontinuity_sequence,
                 } => {
                     let is_newer = !track.is_segment_fully_consumed(*msn)
                         && track
@@ -265,6 +277,7 @@ impl<'a> SegmentPlan<'a> {
                         byte_range: *byte_range,
                         independent: *independent,
                         gap: *gap,
+                        discontinuity_sequence: *discontinuity_sequence,
                     });
                 }
             }
@@ -296,14 +309,19 @@ impl<'a> SegmentPlan<'a> {
             if !track.is_segment_fully_consumed(seg.sequence) {
                 track.next_expected_msn.get_or_insert(seg.sequence);
                 Self::push_init(&mut self.planned_init, track.role, &self.active_map, out);
-                out.push(Step::Request(HlsAction::FetchSegment {
+                out.push(Step::Segment {
                     role: track.role,
                     url: resolve_hls_url(base_url, &seg.uri)?,
                     msn: seg.sequence,
                     byte_range: seg_br,
-                }));
+                    discontinuity_sequence: self.discontinuity_sequence,
+                });
             }
         }
+        self.advance_map(
+            media.trailing_init_map.as_ref(),
+            media.trailing_discontinuity,
+        )?;
         Ok(())
     }
 }

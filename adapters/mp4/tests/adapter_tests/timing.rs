@@ -261,6 +261,126 @@ fn sixty_fps_single_frame_flush_and_aac_1024_tfdt_continuity() {
 }
 
 #[test]
+fn sixty_fps_unbounded_first_frame_flush_recovers_exact_dts_and_pts_without_permanent_drift() {
+    use mp4_adapter::live::FragmentMode;
+
+    let base = build_h264_and_opus_test_frames();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: true,
+        fragment_mode: FragmentMode::LowLatency {
+            max_fragment_duration_ns: 200_000_000,
+            flush_on_video_frame: true,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    mux.push_frame(&base[0]).unwrap();
+    mux.push_frame(&base[1]).unwrap();
+
+    let mut wire = Vec::new();
+    // Push Frame 0 (0ms) and Audio 0..=200ms BEFORE Video Frame 1 arrives so Frame 0 flushes
+    // without lookahead using DEFAULT_VIDEO_STEP_NS (3000 ticks).
+    if let Some(chunk) = mux
+        .push_frame(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr],
+            },
+        })
+        .unwrap()
+    {
+        wire.extend_from_slice(&chunk);
+    }
+    for ms in (0..=200u64).step_by(20) {
+        if let Some(chunk) = mux
+            .push_frame(&MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::OPUS,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ms * 1_000_000,
+                ),
+                payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+            })
+            .unwrap()
+        {
+            wire.extend_from_slice(&chunk);
+        }
+    }
+
+    // Now push 60fps Video Frames 1..=6 (1500-tick intervals).
+    for i in 1..=6u64 {
+        let v_ts = (i * 1_500 * 1_000_000_000 + 45_000) / 90_000;
+        if let Some(chunk) = mux
+            .push_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::CodedFrames,
+                    MediaFrameTimestamp::with_timestamp_nano(v_ts),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![pframe.clone()],
+                },
+            })
+            .unwrap()
+        {
+            wire.extend_from_slice(&chunk);
+        }
+    }
+    if let Some(tail) = mux.flush().unwrap() {
+        wire.extend_from_slice(&tail);
+    }
+
+    let mut video_samples = Vec::new();
+    for (kind, payload) in extract_top_level_boxes(&wire) {
+        if kind == FourCC::MOOF {
+            let moof = MovieFragmentBox::decode_exact(payload).unwrap();
+            for traf in &moof.trafs {
+                if traf.tfhd.track_id != 1 {
+                    continue;
+                }
+                let mut dts = traf.tfdt.unwrap().base_media_decode_time;
+                for s in &traf.truns[0].samples {
+                    let dur = u64::from(s.duration.unwrap());
+                    let cts = s.composition_time_offset.unwrap_or(0);
+                    let pts = (dts as i64 + cts) as u64;
+                    assert!(dur >= 1);
+                    video_samples.push((dts, pts, dur));
+                    dts += dur;
+                }
+            }
+        }
+    }
+
+    assert_eq!(video_samples.len(), 7);
+    for win in video_samples.windows(2) {
+        assert_eq!(
+            win[0].0 + win[0].2,
+            win[1].0,
+            "non-overlapping contiguous tfdt"
+        );
+    }
+    // Frame 0: [0, 3000), Frame 1: [3000, 3001), Frame 2: [3001, 4500), Frame 3+: exact 1500*k!
+    assert_eq!(video_samples[0], (0, 0, 3_000));
+    assert_eq!(video_samples[1], (3_000, 3_000, 1));
+    assert_eq!(video_samples[2], (3_001, 3_001, 1_499));
+    assert_eq!(video_samples[3], (4_500, 4_500, 1_500));
+    assert_eq!(video_samples[4], (6_000, 6_000, 1_500));
+    assert_eq!(video_samples[5], (7_500, 7_500, 1_500));
+}
+
+#[test]
 fn mp4_and_fmp4_steady_1fps_video_preserves_last_frame_and_total_duration() {
     let base = build_h264_and_opus_test_frames();
     let vcfg = base[0].clone();

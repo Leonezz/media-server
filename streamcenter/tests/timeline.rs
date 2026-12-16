@@ -1169,3 +1169,70 @@ async fn announced_video_without_a_frame_has_a_deadline_and_audio_cannot_request
     assert_eq!(center.describe(&id).await.unwrap().subscriber_count, 1);
     publisher.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn frames_with_invalid_layer_ids_are_not_recorded_into_describe_or_available_layers() {
+    let (tx, id) = center();
+    let publisher = tx
+        .publish(PublishRequest::new(PublishProtocol::WebRTC, id.clone()))
+        .await
+        .unwrap();
+
+    for bad_rid in ["", ".", "..", "hi lo", "tab\trid", "ctrl\x07rid"] {
+        publisher
+            .send(config(640).with_video_layer(Some(bad_rid.into())))
+            .await
+            .unwrap();
+        publisher
+            .send(video(0, 640, true).with_video_layer(Some(bad_rid.into())))
+            .await
+            .unwrap();
+    }
+
+    for (rid, width) in [("high", 1280u16), ("low", 320u16)] {
+        publisher
+            .send(config(u32::from(width)).with_video_layer(Some(rid.into())))
+            .await
+            .unwrap();
+        publisher
+            .send(video(0, width, true).with_video_layer(Some(rid.into())))
+            .await
+            .unwrap();
+    }
+
+    let desc = timeout(Duration::from_secs(2), async {
+        loop {
+            let d = tx.describe(&id).await.unwrap();
+            if d.snapshot.layers.contains_key("low") && d.snapshot.layers.contains_key("high") {
+                break d;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(desc.selected_layer.as_deref(), Some("high"));
+    assert_eq!(desc.snapshot.layers.len(), 2);
+    for bad_rid in ["", ".", "..", "hi lo", "tab\trid", "ctrl\x07rid"] {
+        assert!(!desc.snapshot.layers.contains_key(bad_rid));
+        assert!(tx.describe_layer(&id, Some(bad_rid)).await.is_err());
+    }
+
+    let sub = tx
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::WebRTC,
+            id.clone(),
+            PlaybackOptions::default(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sub.available_layers(), ["high", "low"]);
+    let sel = sub.select_layer(Some("low".into())).await.unwrap();
+    assert_eq!(
+        sel.available_layers,
+        vec!["high".to_owned(), "low".to_owned()]
+    );
+    sub.close().await.unwrap();
+    publisher.close().await.unwrap();
+}

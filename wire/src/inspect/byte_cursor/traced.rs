@@ -341,7 +341,7 @@ impl InspectByteReader {
                 source_after.logical_bits_read(),
             )
         };
-        self.logical_bits += scope_eff;
+        self.logical_bits += full_slice_logical_bits;
 
         self.builder
             .exit_scope(scope_id, scope_end, scope_eff, failed);

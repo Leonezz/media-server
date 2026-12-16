@@ -218,15 +218,16 @@ impl CmafSegmenter {
     ) -> Mp4AdapterResult<()> {
         let independent = self.mux.video_cfg.is_none()
             || self.mux.video.samples.first().is_some_and(|s| s.is_sync);
-        let floor = self
-            .segment
-            .end_ns
-            .max(self.previous_end_ns.unwrap_or_default());
-        let mut fragments = self.mux.flush(boundary.not_before(floor))?;
+        let mut fragments = self.mux.flush(boundary)?;
         let Some(first) = fragments.first() else {
             return Ok(());
         };
         let first_ns = first.start_ns;
+        let floor_ns = self.previous_end_ns.unwrap_or_default();
+        let post_gap_start_ns = fragments
+            .iter()
+            .filter_map(|f| f.first_start_from(floor_ns))
+            .min();
         let end_ns = fragments.iter().map(|f| f.end_ns).max().expect("nonempty");
         // A local gap can require an extra tfdt without advancing the
         // presentation clock twice. Publish the runs together as one part.
@@ -245,18 +246,19 @@ impl CmafSegmenter {
             // Track clocks have different resolutions. Only a break selected by
             // the planner can start a new timeline, never a rounding difference.
             segment.start_ns = if segment.discontinuity {
-                first_ns
+                post_gap_start_ns.unwrap_or_else(|| first_ns.max(floor_ns))
             } else {
                 self.previous_end_ns.unwrap_or(first_ns)
             };
             segment.end_ns = segment.start_ns;
         }
         let start_ns = segment.end_ns;
+        // A trailing catch-up sample flushed at EOF or a hard byte limit can end
+        // within an interval already covered by a straddling peer packet. Keep
+        // each track's tfdt intact and advance the part timeline minimally.
+        let end_ns = end_ns.max(start_ns.saturating_add(1_000));
         segment.end_ns = end_ns;
-        let duration_ns = end_ns
-            .checked_sub(start_ns)
-            .filter(|&dur| dur > 0)
-            .ok_or_else(|| Mp4AdapterError::InvalidFragment("non-advancing CMAF part".into()))?;
+        let duration_ns = end_ns - start_ns;
         let bytes = merge_init_and_segment(&self.styp, &raw);
         segment.parts.push(CmafPartMeta {
             part_index,
@@ -323,8 +325,19 @@ impl CmafSegmenter {
                 if cut != Cut::Keep {
                     self.ensure_init(&mut events)?;
                     let boundary = match next.track {
-                        Track::Video(_) => Boundary::video_cut(&next),
-                        Track::Audio { .. } => Boundary::before(&next),
+                        Track::Video(_)
+                            if self.mux.base_ns.is_none_or(|base| {
+                                let floor = self
+                                    .segment
+                                    .end_ns
+                                    .max(self.previous_end_ns.unwrap_or_default());
+                                next.sample.dts_ns > base.saturating_add(floor)
+                                    || self.mux.video.samples.is_empty()
+                            }) =>
+                        {
+                            Boundary::video_cut(&next)
+                        }
+                        _ => Boundary::before(&next),
                     };
                     self.flush_part(boundary, &mut events)?;
                     if let Cut::Segment { gap } = cut {

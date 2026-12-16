@@ -1014,3 +1014,98 @@ async fn tap_cannot_truncate_a_recording_through_another_name() {
     assert_eq!(fs::read(existing).unwrap(), b"original");
     assert_no_temp_files(dir.path());
 }
+
+#[tokio::test]
+async fn pipe_whip_201_answer_without_ice_establishment_fails_and_preserves_sibling_recording() {
+    use std::time::Duration;
+    use webrtc_client::errors::WebRtcClientError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let in_mp4 = dir.path().join("in_whip.mp4");
+    write_short_avc_movie(&in_mp4);
+
+    let out_mp4 = dir.path().join("sibling_whip.mp4");
+    let sentinel = b"SENTINEL_EXISTING_MP4_BEFORE_UNESTABLISHED_WHIP";
+    fs::write(&out_mp4, sentinel).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut tmp).await {
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(at) = buf.windows(4).position(|b| b == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..at]);
+                        let content_len = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= at + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_line = String::from_utf8_lossy(&buf)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                if req_line.starts_with("POST ") {
+                    let sdp = concat!(
+                        "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+                        "a=group:BUNDLE 0\r\na=ice-ufrag:srvufrag\r\na=ice-pwd:srvPassword12345678901234\r\n",
+                        "a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n",
+                        "a=setup:active\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\n",
+                        "a=mid:0\r\na=recvonly\r\na=rtpmap:96 H264/90000\r\n",
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nContent-Type: application/sdp\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sdp}",
+                        sdp.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let whip_url = format!("http://{addr}/webrtc/v1/whip/live/no_ice");
+    let mut args = default_pipe_args(
+        in_mp4.display().to_string(),
+        vec![out_mp4.display().to_string(), whip_url],
+    );
+    args.ice_policy = IcePolicyChoice::UdpOnly;
+    let global = GlobalOpts {
+        connect_timeout: Duration::from_millis(350),
+        idle_timeout: Duration::from_millis(350),
+        ..Default::default()
+    };
+
+    let err = commands::pipe::execute(global, args)
+        .await
+        .expect_err("WHIP session without ICE establishment must fail pipeline");
+    assert!(
+        matches!(
+            err,
+            ClientError::WebRtc(WebRtcClientError::Timeout("ICE establishment"))
+        ),
+        "expected WebRtc Timeout(\"ICE establishment\"), got {err:?}"
+    );
+    assert_eq!(
+        fs::read(&out_mp4).unwrap(),
+        sentinel,
+        "sibling staged recording must NOT be committed when WHIP ICE fails"
+    );
+    assert_no_temp_files(dir.path());
+}

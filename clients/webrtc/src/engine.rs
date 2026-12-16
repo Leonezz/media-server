@@ -168,6 +168,13 @@ impl<T: WireTap> WebRtcClientEngine<T> {
     }
 
     #[inline]
+    pub fn close_reason(&self) -> Option<&'static str> {
+        self.transport
+            .close_reason()
+            .map(webrtc_proto::peer::CloseReason::as_str)
+    }
+
+    #[inline]
     pub fn tap(&self) -> &T {
         &self.tap
     }

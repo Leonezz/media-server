@@ -28,7 +28,7 @@ pub(crate) enum InitKind {
 
 #[derive(Default)]
 pub(crate) struct TrackBuffer {
-    next_dts_ticks: u64,
+    pub(super) next_dts_ticks: u64,
     pub(crate) samples: Vec<BufferedSample>,
 }
 
@@ -53,7 +53,6 @@ pub(crate) struct Boundary {
     next_audio: Option<u64>,
     audio_before: Option<u64>,
     startup_prefix: Option<usize>,
-    floor_ns: u64,
 }
 
 impl Boundary {
@@ -87,11 +86,6 @@ impl Boundary {
             ..Self::default()
         }
     }
-
-    pub(crate) fn not_before(mut self, floor_ns: u64) -> Self {
-        self.floor_ns = floor_ns;
-        self
-    }
 }
 
 pub(crate) struct Fragment {
@@ -101,6 +95,18 @@ pub(crate) struct Fragment {
     pub(crate) audio_samples: usize,
     pub(crate) start_ns: u64,
     pub(crate) end_ns: u64,
+    video_start_ns: Option<u64>,
+    audio_start_ns: Option<u64>,
+}
+
+impl Fragment {
+    pub(crate) fn first_start_from(&self, floor_ns: u64) -> Option<u64> {
+        [self.video_start_ns, self.audio_start_ns]
+            .into_iter()
+            .flatten()
+            .filter(|&start| start >= floor_ns)
+            .min()
+    }
 }
 
 struct TrackFragment {
@@ -238,6 +244,8 @@ impl FragmentMux {
             let mut prepared = Vec::with_capacity(2);
             let mut start_ns = u64::MAX;
             let mut end_ns = 0;
+            let mut video_start_ns = None;
+            let mut audio_start_ns = None;
             if !video.is_empty() {
                 let track = prepare_track_fragment(
                     TrackSpec {
@@ -248,12 +256,13 @@ impl FragmentMux {
                     base,
                     boundary.next_video.filter(|_| videos.peek().is_none()),
                     video,
-                    video_cursor.max(rescale_ns_to_ticks(boundary.floor_ns, VIDEO_TIMESCALE)),
+                    video_cursor,
                     &mut payload,
                 )?;
                 video_cursor = track.next_dts_ticks;
                 start_ns = track.start_ns;
                 end_ns = track.end_ns;
+                video_start_ns = Some(track.start_ns);
                 prepared.push(track.prepared);
             }
             if !audio.is_empty() {
@@ -270,12 +279,13 @@ impl FragmentMux {
                     base,
                     next_audio.filter(|_| audios.peek().is_none()),
                     audio,
-                    audio_cursor.max(rescale_ns_to_ticks(boundary.floor_ns, cfg.timescale)),
+                    audio_cursor,
                     &mut payload,
                 )?;
                 audio_cursor = track.next_dts_ticks;
                 start_ns = start_ns.min(track.start_ns);
                 end_ns = end_ns.max(track.end_ns);
+                audio_start_ns = Some(track.start_ns);
                 prepared.push(track.prepared);
             }
             let sequence = u32::try_from(stats.fragments_written + 1).map_err(|_| {
@@ -297,6 +307,8 @@ impl FragmentMux {
                 audio_samples: audio.len(),
                 start_ns,
                 end_ns,
+                video_start_ns,
+                audio_start_ns,
             });
         }
         if !fragments.is_empty() {
@@ -356,8 +368,7 @@ fn prepare_track_fragment(
 
     let tfdt_base_ticks = sample_points[0].0;
     let next_dts_ticks = next_dts_ns
-        .map(|ns| rescale_ns_to_ticks(ns.saturating_sub(base_ns), timescale))
-        .filter(|&next| next >= cursor);
+        .map(|ns| rescale_ns_to_ticks(ns.saturating_sub(base_ns), timescale).max(cursor));
     let SampleTimings {
         durations,
         ctts: ctts_info,

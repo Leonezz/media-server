@@ -1,5 +1,7 @@
 use std::{
+    any::Any,
     collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -8,8 +10,9 @@ use moq_formats::{
     transport::{error_codes::SessionErrorCode, params::AuthToken},
 };
 use quinn_proto::{
-    Connection, ConnectionError, Dir, EndpointEvent, Event, FinishError, ReadError, StreamEvent,
-    StreamId, Transmit, VarInt, WriteError,
+    Connection, ConnectionError, Dir, EndpointEvent, Event, FinishError, ReadError, RttEstimator,
+    StreamEvent, StreamId, Transmit, VarInt, WriteError,
+    congestion::{Controller, ControllerFactory, ControllerMetrics, CubicConfig},
 };
 use tokio_util::bytes::{Buf, Bytes, BytesMut};
 
@@ -65,11 +68,174 @@ struct PendingUniOpen {
 
 /// QUIC stream delivery observations. Packet counts alone include PINGs,
 /// ACK-only traffic and retransmissions when the peer has gone away.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamProgress {
-    pub stream_frames: u64,
-    pub ack_frames: u64,
+    pub stream_bytes_written: u64,
+    pub acked_stream_packets: u64,
+    pub finished_streams: u64,
     pub pending_fins: usize,
+}
+
+const MAX_TRACKED_STREAM_PACKETS: usize = 8192;
+
+#[derive(Default)]
+struct StreamAckState {
+    prev_poll_buf_len: u64,
+    poll_packets: Vec<(Instant, u64)>,
+    in_flight_stream_packets: VecDeque<(Instant, u64)>,
+    acked_stream_packets: u64,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct StreamAckTracker(Arc<Mutex<StreamAckState>>);
+
+impl StreamAckTracker {
+    fn begin_poll_transmit(&self) {
+        if let Ok(mut st) = self.0.lock() {
+            st.prev_poll_buf_len = 0;
+            st.poll_packets.clear();
+        }
+    }
+
+    fn finish_poll_transmit(&self, stream_frames_sent: u64) {
+        if let Ok(mut st) = self.0.lock() {
+            st.prev_poll_buf_len = 0;
+            if stream_frames_sent > 0 {
+                let keep = (stream_frames_sent as usize).min(st.poll_packets.len());
+                let start = st.poll_packets.len() - keep;
+                let tail: Vec<(Instant, u64)> = st.poll_packets.drain(start..).collect();
+                for item in tail {
+                    if st.in_flight_stream_packets.len() >= MAX_TRACKED_STREAM_PACKETS {
+                        st.in_flight_stream_packets.pop_front();
+                    }
+                    st.in_flight_stream_packets.push_back(item);
+                }
+            }
+            st.poll_packets.clear();
+        }
+    }
+
+    fn on_packet_sent(&self, now: Instant, cumulative_buf_len: u64) {
+        if let Ok(mut st) = self.0.lock() {
+            let pkt_size = cumulative_buf_len.saturating_sub(st.prev_poll_buf_len);
+            st.prev_poll_buf_len = cumulative_buf_len;
+            if pkt_size > 0 {
+                st.poll_packets.push((now, pkt_size));
+            }
+        }
+    }
+
+    fn on_packet_acked(&self, sent: Instant, bytes: u64) {
+        if let Ok(mut st) = self.0.lock()
+            && let Some(pos) = st
+                .in_flight_stream_packets
+                .iter()
+                .position(|&(t, sz)| t == sent && sz == bytes)
+        {
+            st.in_flight_stream_packets.remove(pos);
+            st.acked_stream_packets = st.acked_stream_packets.saturating_add(1);
+        }
+    }
+
+    fn acked_stream_packets(&self) -> u64 {
+        self.0.lock().map_or(0, |st| st.acked_stream_packets)
+    }
+}
+
+pub(crate) struct AckTrackingController {
+    inner: Box<dyn Controller>,
+    tracker: StreamAckTracker,
+}
+
+impl AckTrackingController {
+    fn new(inner: Box<dyn Controller>) -> Self {
+        Self {
+            inner,
+            tracker: StreamAckTracker::default(),
+        }
+    }
+
+    fn tracker(&self) -> StreamAckTracker {
+        self.tracker.clone()
+    }
+}
+
+impl Controller for AckTrackingController {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        self.tracker.on_packet_sent(now, bytes);
+        self.inner.on_sent(now, bytes, last_packet_number);
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.tracker.on_packet_acked(sent, bytes);
+        self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.inner
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.inner
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.inner.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        self.inner.window()
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        self.inner.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            inner: self.inner.clone_box(),
+            tracker: self.tracker.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.inner.initial_window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AckTrackingCubicFactory(CubicConfig);
+
+impl ControllerFactory for AckTrackingCubicFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        let cubic = Arc::new(self.0.clone()).build(now, current_mtu);
+        Box::new(AckTrackingController::new(cubic))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -159,6 +325,9 @@ pub struct QuicMoqConnectionDriver {
     reads: ReadQueue,
     send_buffers: HashMap<StreamId, OutboundStreamBuffer>,
     in_flight_fin_streams: HashSet<StreamId>,
+    stream_bytes_written: u64,
+    finished_streams: u64,
+    ack_tracker: Option<StreamAckTracker>,
     pending_h3_ctrl_uni: Option<Bytes>,
     pending_client_wt_connect_bi: Option<Bytes>,
     pending_bi_opens: VecDeque<PendingBiOpen>,
@@ -175,6 +344,7 @@ impl QuicMoqConnectionDriver {
         wt_path_prefix: impl Into<String>,
         moqt_cfg: MoqtEngineConfig,
     ) -> Self {
+        let ack_tracker = extract_ack_tracker(&conn);
         Self {
             role: MoqEndpointRole::Server,
             conn,
@@ -190,6 +360,9 @@ impl QuicMoqConnectionDriver {
             reads: ReadQueue::default(),
             send_buffers: HashMap::new(),
             in_flight_fin_streams: HashSet::new(),
+            stream_bytes_written: 0,
+            finished_streams: 0,
+            ack_tracker,
             pending_h3_ctrl_uni: None,
             pending_client_wt_connect_bi: None,
             pending_bi_opens: VecDeque::new(),
@@ -208,6 +381,7 @@ impl QuicMoqConnectionDriver {
         record_wire_traces: bool,
         moqt_cfg: MoqtEngineConfig,
     ) -> Self {
+        let ack_tracker = extract_ack_tracker(&conn);
         Self {
             role: MoqEndpointRole::Client,
             conn,
@@ -223,6 +397,9 @@ impl QuicMoqConnectionDriver {
             reads: ReadQueue::default(),
             send_buffers: HashMap::new(),
             in_flight_fin_streams: HashSet::new(),
+            stream_bytes_written: 0,
+            finished_streams: 0,
+            ack_tracker,
             pending_h3_ctrl_uni: None,
             pending_client_wt_connect_bi: None,
             pending_bi_opens: VecDeque::new(),
@@ -267,12 +444,49 @@ impl QuicMoqConnectionDriver {
     }
 
     pub fn stream_progress(&self) -> StreamProgress {
-        let stats = self.conn.stats();
+        let acked_stream_packets = self
+            .ack_tracker
+            .as_ref()
+            .map_or(0, StreamAckTracker::acked_stream_packets);
         StreamProgress {
-            stream_frames: stats.frame_tx.stream,
-            ack_frames: stats.frame_rx.acks,
+            stream_bytes_written: self.stream_bytes_written,
+            acked_stream_packets,
+            finished_streams: self.finished_streams,
             pending_fins: self.in_flight_fin_streams.len(),
         }
+    }
+
+    /// Soft backpressure watermark below [`Self::within_send_budget`] so application producers
+    /// pause reading input frames instead of overflowing the hard QUIC send queue limit.
+    pub fn can_accept_application_send(&self) -> bool {
+        let streams = self.send_buffers.len()
+            + self.in_flight_fin_streams.len()
+            + self.pending_bi_opens.len()
+            + self.pending_uni_opens.len();
+        if streams >= MAX_PENDING_STREAMS / 2 {
+            return false;
+        }
+        let max_bytes = crate::moqt_engine::MAX_QUEUED_STREAM_BYTES / 4;
+        let max_chunks = MAX_PENDING_CHUNKS / 2;
+        let mut remaining = max_bytes;
+        let chunks = self
+            .send_buffers
+            .values()
+            .flat_map(|buf| buf.chunks.iter().map(Bytes::len))
+            .chain(self.pending_bi_opens.iter().map(|p| p.initial_bytes.len()))
+            .chain(self.pending_uni_opens.iter().map(|p| p.initial_bytes.len()))
+            .chain(
+                self.moqt
+                    .iter()
+                    .flat_map(MoqtSessionEngine::pending_subgroup_bytes),
+            );
+        for (index, bytes) in chunks.enumerate() {
+            if index >= max_chunks || bytes > remaining {
+                return false;
+            }
+            remaining -= bytes;
+        }
+        true
     }
 
     /// Returns `true` if any outbound stream data or `FIN` is still queued locally or awaiting peer QUIC `ACK`.
@@ -317,7 +531,16 @@ impl QuicMoqConnectionDriver {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         buf.clear();
-        self.conn.poll_transmit(now, max_datagrams, buf)
+        let prev_stream_frames = self.conn.stats().frame_tx.stream;
+        if let Some(tracker) = &self.ack_tracker {
+            tracker.begin_poll_transmit();
+        }
+        let tx = self.conn.poll_transmit(now, max_datagrams, buf);
+        if let Some(tracker) = &self.ack_tracker {
+            let cur_stream_frames = self.conn.stats().frame_tx.stream;
+            tracker.finish_poll_transmit(cur_stream_frames.saturating_sub(prev_stream_frames));
+        }
+        tx
     }
 
     /// Advance all Sans-I/O state machines (`Connection` -> `Underlay` -> `MoqtSessionEngine` -> `Connection`)
@@ -363,7 +586,9 @@ impl QuicMoqConnectionDriver {
                         Dir::Uni => self.try_open_queued_uni_streams(),
                     },
                     StreamEvent::Finished { id } => {
-                        self.in_flight_fin_streams.remove(&id);
+                        if self.in_flight_fin_streams.remove(&id) {
+                            self.finished_streams = self.finished_streams.saturating_add(1);
+                        }
                     }
                     StreamEvent::Stopped { id, .. } => self.stop_outbound(id),
                 },
@@ -888,7 +1113,9 @@ impl QuicMoqConnectionDriver {
     }
 
     fn stop_outbound(&mut self, sid: StreamId) {
-        self.in_flight_fin_streams.remove(&sid);
+        if self.in_flight_fin_streams.remove(&sid) {
+            self.finished_streams = self.finished_streams.saturating_add(1);
+        }
         self.send_buffers.remove(&sid);
         if let Some(moqt) = &mut self.moqt {
             moqt.notify_stream_stopped(sid);
@@ -909,6 +1136,8 @@ impl QuicMoqConnectionDriver {
         while let Some(mut chunk) = buf.chunks.pop_front() {
             match send.write(&chunk) {
                 Ok(written) => {
+                    self.stream_bytes_written =
+                        self.stream_bytes_written.saturating_add(written as u64);
                     if written < chunk.len() {
                         chunk.advance(written);
                         buf.chunks.push_front(chunk);
@@ -943,6 +1172,15 @@ impl QuicMoqConnectionDriver {
             self.send_buffers.remove(&sid);
         }
     }
+}
+
+fn extract_ack_tracker(conn: &Connection) -> Option<StreamAckTracker> {
+    conn.congestion_state()
+        .clone_box()
+        .into_any()
+        .downcast::<AckTrackingController>()
+        .ok()
+        .map(|ctrl| ctrl.tracker())
 }
 
 fn connection_error_label(err: &ConnectionError) -> String {

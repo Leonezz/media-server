@@ -580,3 +580,498 @@ fn period_eviction_settles_retry_on_either_track_even_after_a_layer_change() {
         }
     }
 }
+
+#[test]
+fn incremental_timeline_and_open_fixed_duration_eviction_settle_missing_tail() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+
+    // 1. Incremental `<SegmentTimeline>` (`r >= 0`) where only 2s of a 10s Period were published
+    //    (`covers_period == false`), both segments 1 & 2 were consumed (`outstanding() == None`),
+    //    and `p0` is evicted before segments 3..=10 are ever published!
+    let inc_p0 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z" timeShiftBufferDepth="PT60S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p0-$Number$.m4s">
+            <SegmentTimeline>
+              <S t="0" d="1000" r="1"/>
+            </SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT10S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p1-$Number$.m4s">
+            <SegmentTimeline>
+              <S t="0" d="1000" r="0"/>
+            </SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let inc_evicted = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z" timeShiftBufferDepth="PT60S">
+      <Period id="p1" start="PT10S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p1-$Number$.m4s">
+            <SegmentTimeline>
+              <S t="0" d="1000" r="1"/>
+            </SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+
+    for ordered in [true, false] {
+        let mut engine =
+            DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+                .with_require_complete(ordered);
+        engine.schedule_manifest_at(&url, inc_p0, 2500).unwrap();
+        take_segment(&mut engine, "/p0-1.m4s");
+        take_segment(&mut engine, "/p0-2.m4s");
+        assert!(!engine.primary.schedule.covers_period);
+        assert!(engine.primary.schedule.outstanding().is_none());
+
+        let res = engine.schedule_manifest_at(&url, inc_evicted, 12_000);
+        if ordered {
+            assert!(
+                matches!(res, Err(DashClientError::MissingSegment { number: 3 })),
+                "expected MissingSegment {{ number: 3 }}, got {res:?}"
+            );
+        } else {
+            res.unwrap();
+            assert!(engine.segments_skipped() >= 1);
+            assert!(engine.primary.schedule.awaiting_video_keyframe);
+            take_segment(&mut engine, "/p1-1.m4s");
+        }
+    }
+
+    // 2. Open-ended `p0` (`period_dur == None` in first MPD, fixed `duration="1"`), segments 1 & 2
+    //    consumed at t = 2.5s, then `p0` evicts and new MPD starts with `<Period id="p1" start="PT10S">`.
+    let open_p0 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z" timeShiftBufferDepth="PT60S">
+      <Period id="p0" start="PT0S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1" duration="1" startNumber="1" media="p0-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let evicted_to_p1 = live_periods(10, false, 60, false);
+
+    for ordered in [true, false] {
+        let mut engine =
+            DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+                .with_require_complete(ordered);
+        engine.schedule_manifest_at(&url, open_p0, 2500).unwrap();
+        take_segment(&mut engine, "/p0-1.m4s");
+        take_segment(&mut engine, "/p0-2.m4s");
+
+        let res = engine.schedule_manifest_at(&url, &evicted_to_p1, 12_500);
+        if ordered {
+            assert!(
+                matches!(res, Err(DashClientError::MissingSegment { number: 3 })),
+                "expected MissingSegment {{ number: 3 }}, got {res:?}"
+            );
+        } else {
+            res.unwrap();
+            assert_eq!(engine.segments_skipped(), 8);
+            assert!(engine.primary.schedule.awaiting_video_keyframe);
+            take_segment(&mut engine, "/p1-1.m4s");
+        }
+    }
+}
+
+#[test]
+fn dynamic_mpd_without_ast_does_not_preexpand_unclosed_period_and_joins_latest_published_timeline()
+{
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+
+    // 1. Pre-announced `p1` without AST must NOT expand future segments of `p0` for fixed `@duration`
+    //    or open `r="-1"` `<SegmentTimeline>`.
+    let fixed_no_ast = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S" duration="PT60S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1" duration="1" startNumber="1" media="p0-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT60S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1" duration="1" startNumber="1" media="p1-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let open_r_no_ast = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0" start="PT0S" duration="PT60S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="-1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT60S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="p1-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+
+    for xml in [fixed_no_ast, open_r_no_ast] {
+        let mut engine =
+            DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+                .with_require_complete(true);
+        engine.schedule_manifest_at(&url, xml, 5000).unwrap();
+        take_segment(&mut engine, "/p0-1.m4s");
+        assert!(
+            matches!(
+                engine.next_action().unwrap(),
+                DashAction::WaitThenReload { .. }
+            ),
+            "must wait on p0 instead of expanding 60 unproduced segments or jumping early to p1"
+        );
+        assert_eq!(engine.active_period_id.as_deref(), Some("p0"));
+    }
+
+    // 2. Without AST, initial live join selects `p1` once `p1` publishes `<SegmentTimeline>` entries,
+    //    and continuing playback from an unbounded `p0` transitions to `p1` once `p1` has timeline entries!
+    let p0_only_no_ast = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p1-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let p1_published_no_ast = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p1-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+
+    // Continuing engine stays on `p0` while `p1`'s timeline is empty, then transitions once `p1` publishes!
+    let mut cont = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    cont.schedule_manifest_at(&url, p0_only_no_ast, 0).unwrap();
+    take_segment(&mut cont, "/p0-1.m4s");
+    take_segment(&mut cont, "/p0-2.m4s");
+    assert!(matches!(
+        cont.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+    assert_eq!(cont.active_period_id.as_deref(), Some("p0"));
+    cont.schedule_manifest_at(&url, p1_published_no_ast, 0)
+        .unwrap();
+    take_segment(&mut cont, "/p1-1.m4s");
+    take_segment(&mut cont, "/p1-2.m4s");
+
+    // Fresh live join without AST joins `p1` directly!
+    let mut fresh = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    fresh
+        .schedule_manifest_at(&url, p1_published_no_ast, 0)
+        .unwrap();
+    take_segment(&mut fresh, "/p1-1.m4s");
+    take_segment(&mut fresh, "/p1-2.m4s");
+}
+
+#[test]
+fn segment_timeline_unanchored_pts_subframe_aac_boundary_and_non_final_mpd_duration() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+
+    // 1. Un-anchored `<S t="900000" d="90000" r="-1"/>` (omitted `presentationTimeOffset`) in a PT3S Period.
+    let unanchored_mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT3S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="90000" startNumber="1" media="p0-$Number$.m4s">
+            <SegmentTimeline><S t="900000" d="90000" r="-1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT3S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="90000" duration="90000" startNumber="1" media="p1-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut eng1 = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    // At t = 2.5s: 2 segments ([900000..1080000)) available, `covers_period == false`.
+    eng1.schedule_manifest_at(&url, unanchored_mpd, 2500)
+        .unwrap();
+    take_segment(&mut eng1, "/p0-1.m4s");
+    take_segment(&mut eng1, "/p0-2.m4s");
+    assert!(matches!(
+        eng1.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+    // At t = 4.5s: 3rd segment of `p0` + 1st segment of `p1`!
+    eng1.schedule_manifest_at(&url, unanchored_mpd, 4500)
+        .unwrap();
+    take_segment(&mut eng1, "/p0-3.m4s");
+    take_segment(&mut eng1, "/p1-1.m4s");
+
+    // 2. Sub-frame 48kHz AAC Period boundary: PT15S = 720,000 ticks, 703 x 1024-tick AAC frames = 719,872 ticks
+    //    (128 ticks = 2.67ms short of 720,000 ticks). Audio `covers_period` must be `true` so `p0 -> p1` advances!
+    let subframe_aac_mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT15S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="90000" startNumber="1" media="v0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="450000" r="2"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio" mimeType="audio/mp4">
+          <SegmentTemplate timescale="48000" startNumber="1" media="a0-$Number$.m4s">
+            <SegmentTimeline>
+              <S t="0" d="239616" r="1"/>
+              <S d="240640"/>
+            </SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="a" bandwidth="128"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT15S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="90000" duration="90000" startNumber="1" media="v1-$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio" mimeType="audio/mp4">
+          <SegmentTemplate timescale="48000" duration="48000" startNumber="1" media="a1-$Number$.m4s"/>
+          <Representation id="a" bandwidth="128"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut eng2 = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    // Join `p0` at t = 14.5s (before `p1` starts at PT15S), consume tail of `p0`, then reload at t = 16.5s!
+    eng2.schedule_manifest_at(&url, subframe_aac_mpd, 14_500)
+        .unwrap();
+    take_segment(&mut eng2, "/v0-2.m4s");
+    take_segment(&mut eng2, "/a0-2.m4s");
+    take_segment(&mut eng2, "/v0-3.m4s");
+    take_segment(&mut eng2, "/a0-3.m4s");
+    assert_eq!(eng2.active_period_id.as_deref(), Some("p0"));
+    eng2.schedule_manifest_at(&url, subframe_aac_mpd, 16_500)
+        .unwrap();
+    take_segment(&mut eng2, "/v1-1.m4s");
+    take_segment(&mut eng2, "/a1-1.m4s");
+    assert_eq!(eng2.active_period_id.as_deref(), Some("p1"));
+
+    // 3. `mediaPresentationDuration` must ONLY bound the final Period, never an earlier Period without `@duration`!
+    let mpd_dur_non_final = r#"<MPD type="static" profiles="on-demand" minBufferTime="PT1S"
+      mediaPresentationDuration="PT60S">
+      <Period id="p0">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1" duration="1" startNumber="1" media="p0-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT2S" duration="PT2S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1" duration="1" startNumber="1" media="p1-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut eng3 = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    eng3.schedule_manifest_at(&url, mpd_dur_non_final, 0)
+        .unwrap();
+    // `p0` is bounded by `p1@start = PT2S` (2 segments), NOT 60 segments! And if `p1@start` is also omitted:
+    let mpd_dur_no_p1_start = mpd_dur_non_final.replace(" start=\"PT2S\" duration=\"PT2S\"", "");
+    let mut eng4 = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    eng4.schedule_manifest_at(&url, &mpd_dur_no_p1_start, 0)
+        .unwrap();
+    take_segment(&mut eng4, "/p0-1.m4s");
+    // Immediately enters `p1` rather than expanding 60 segments for `p0`!
+    take_segment(&mut eng4, "/p1-1.m4s");
+}
+
+#[test]
+fn anonymous_periods_without_start_zero_segment_init_skip_and_static_retry_switch_validation() {
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+
+    // 1. Consecutive anonymous Periods WITHOUT `id` and WITHOUT `@start` on eviction.
+    let anon_p0 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period duration="PT3S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let anon_p1 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period>
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p1-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    for ordered in [true, false] {
+        let mut eng = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+            .with_require_complete(ordered);
+        eng.schedule_manifest_at(&url, anon_p0, 0).unwrap();
+        take_segment(&mut eng, "/p0-1.m4s");
+        take_segment(&mut eng, "/p0-2.m4s");
+        let res = eng.schedule_manifest_at(&url, anon_p1, 0);
+        if ordered {
+            assert!(matches!(
+                res,
+                Err(DashClientError::MissingSegment { number: 3 })
+            ));
+        } else {
+            res.unwrap();
+            assert_eq!(eng.segments_skipped(), 1);
+            assert!(eng.primary.schedule.awaiting_video_keyframe);
+            take_segment(&mut eng, "/p1-1.m4s");
+            take_segment(&mut eng, "/p1-2.m4s");
+        }
+    }
+
+    // 2. Closed 0-segment Period `p0` with `initialization="p0_init.mp4"` must NOT leave a stray
+    //    `FetchInit` blocking `schedule_mpd` from advancing to `p1`!
+    let empty_closed_p0 = r#"<MPD type="static" profiles="on-demand" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period id="p0" duration="PT0S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" initialization="p0_init.mp4" media="p0-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" duration="PT2S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="p1_init.mp4" media="p1-$Number$.m4s"/>
+          <Representation id="v0" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut eng_skip_init =
+        DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    eng_skip_init
+        .schedule_manifest_at(&url, empty_closed_p0, 0)
+        .unwrap();
+    let first_act = eng_skip_init.next_action().unwrap();
+    assert_eq!(
+        first_act,
+        DashAction::FetchInit {
+            role: DashTrackRole::Primary,
+            url: Url::parse("https://example.org/p1_init.mp4").unwrap(),
+        }
+    );
+    eng_skip_init.note_init_fetched(
+        DashTrackRole::Primary,
+        &Url::parse("https://example.org/p1_init.mp4").unwrap(),
+    );
+    take_segment(&mut eng_skip_init, "/p1-1.m4s");
+    take_segment(&mut eng_skip_init, "/p1-2.m4s");
+    assert_eq!(eng_skip_init.next_action().unwrap(), DashAction::Finished);
+
+    // 3. Static MPD layer switch during `has_pending_retry()` validates target layer URLs and continuity
+    //    without mutating active state on failure!
+    let static_retry_mpd = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"
+        profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" mediaPresentationDuration="PT3S" minBufferTime="PT1S">
+        <Period duration="PT3S">
+          <AdaptationSet contentType="video">
+            <Representation id="low" bandwidth="100">
+              <SegmentTemplate duration="1" startNumber="1" initialization="low-init.mp4" media="low-$Number$.m4s"/>
+            </Representation>
+            <Representation id="bad_url" bandwidth="1000">
+              <SegmentTemplate duration="1" startNumber="1" initialization="high-init.mp4" media="http://[/$Number$.m4s"/>
+            </Representation>
+            <Representation id="good_high" bandwidth="2000">
+              <SegmentTemplate duration="1" startNumber="1" initialization="high-init.mp4" media="high-$Number$.m4s"/>
+            </Representation>
+          </AdaptationSet>
+        </Period>
+    </MPD>"#;
+    let mut retry_eng = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    retry_eng
+        .schedule_manifest_at(&url, static_retry_mpd, 0)
+        .unwrap();
+    let low_init = Url::parse("https://example.org/low-init.mp4").unwrap();
+    assert_eq!(
+        retry_eng.next_action().unwrap(),
+        DashAction::FetchInit {
+            role: DashTrackRole::Primary,
+            url: low_init.clone(),
+        }
+    );
+    retry_eng.note_init_fetched(DashTrackRole::Primary, &low_init);
+    take_segment(&mut retry_eng, "/low-1.m4s");
+
+    // Segment 2 fails once with 404 -> enters `has_pending_retry()` with `WaitThenReload` at queue front.
+    assert!(matches!(
+        retry_eng.next_action().unwrap(),
+        DashAction::FetchSegment { number: 2, .. }
+    ));
+    retry_eng
+        .schedule_missing_segment(DashTrackRole::Primary, 2)
+        .unwrap();
+    assert!(retry_eng.has_pending_retry());
+
+    // Switching to `bad_url` during pending retry MUST fail with `DashClientError::Url` and preserve `low` + `committed_init_url`!
+    let err = retry_eng
+        .set_preferred_layer(Some("bad_url".into()))
+        .unwrap_err();
+    assert!(matches!(err, DashClientError::Url(_)));
+    assert_eq!(retry_eng.preferred_layer.as_deref(), Some("low"));
+    assert_eq!(
+        retry_eng.primary.schedule.committed_init_url.as_ref(),
+        Some(&low_init)
+    );
+    assert!(matches!(
+        retry_eng.queue.front(),
+        Some(DashAction::WaitThenReload { .. })
+    ));
+
+    // Switching to `good_high` during pending retry succeeds and preserves the pending `WaitThenReload`!
+    assert!(
+        retry_eng
+            .set_preferred_layer(Some("good_high".into()))
+            .unwrap()
+    );
+    assert_eq!(retry_eng.preferred_layer.as_deref(), Some("good_high"));
+    assert!(retry_eng.primary.schedule.committed_init_url.is_none());
+    assert!(matches!(
+        retry_eng.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+}

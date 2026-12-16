@@ -52,6 +52,19 @@ impl HlsPullEngine {
             // need or skipped past unconsumed segments, perform one full non-skip playlist reload
             // BEFORE evaluating missing/evicted segments or pruning retry records.
             if media.skip.is_some() {
+                let media_disc_seq = media.discontinuity_sequence.unwrap_or_default();
+                let has_start_map = media.init_map.is_some()
+                    || if let Some(first) = media.segments.first() {
+                        first.init_map.is_some()
+                    } else {
+                        media.trailing_init_map.is_some()
+                    };
+                let has_pre_disc_start_map = media.init_map.is_some()
+                    || if let Some(first) = media.segments.first() {
+                        !first.discontinuity && first.init_map.is_some()
+                    } else {
+                        !media.trailing_discontinuity && media.trailing_init_map.is_some()
+                    };
                 let missed_unconsumed = track.initial_sync_done
                     && (track
                         .next_expected_msn
@@ -59,16 +72,16 @@ impl HlsPullEngine {
                         || track
                             .last_consumed_msn
                             .is_some_and(|last| last.saturating_add(1) < first_present_msn));
-                let missing_init = track.committed_init.is_none()
-                    && media.init_map.is_none()
-                    && media
-                        .segments
-                        .first()
-                        .and_then(|s| s.init_map.as_ref())
-                        .is_none();
-                let ambiguous_discontinuity = track.committed_init.as_ref().is_some_and(|init| {
-                    init.discontinuity_sequence > media.discontinuity_sequence.unwrap_or_default()
-                });
+                let missing_init = track.committed_init.is_none() && !has_start_map;
+                let ambiguous_discontinuity = track.observed_discontinuity_sequence
+                    > media_disc_seq
+                    || track.committed_init.as_ref().is_some_and(|init| {
+                        init.discontinuity_sequence > media_disc_seq
+                            || ((init.discontinuity_sequence
+                                != track.observed_discontinuity_sequence
+                                || init.discontinuity_sequence != media_disc_seq)
+                                && !has_pre_disc_start_map)
+                    });
                 if missed_unconsumed || missing_init || ambiguous_discontinuity {
                     if track.reloaded_for_skip {
                         return Err(HlsClientError::InvalidPlaylist(
@@ -259,6 +272,15 @@ impl HlsPullEngine {
             } else {
                 plan.schedule_standard_track(track, media, &mut new_actions)?;
             }
+            track.observed_discontinuity_sequence = track
+                .observed_discontinuity_sequence
+                .max(plan.discontinuity_sequence());
+            if (!media.segments.is_empty() || !media.trailing_parts.is_empty())
+                && new_actions.is_empty()
+                && track.active_discontinuity_sequence.is_none()
+            {
+                track.active_discontinuity_sequence = Some(plan.discontinuity_sequence());
+            }
 
             let queued_media_count = new_actions.len();
             if !media.segments.is_empty() || !media.trailing_parts.is_empty() || media.end_list {
@@ -285,6 +307,28 @@ impl HlsPullEngine {
         self.parts_skipped += newly_skipped_parts;
         match schedule_res {
             Ok(Some(new_actions)) => {
+                if role == HlsTrackRole::Primary {
+                    if self.primary.has_exhausted_endlist() {
+                        self.pending_variant = None;
+                    } else if self
+                        .pending_variant
+                        .as_ref()
+                        .is_some_and(|pending| !pending.checking)
+                        && let Some(boundary) =
+                            first_independent_switch_boundary(&self.primary, &new_actions)
+                        && self
+                            .pending_variant
+                            .as_ref()
+                            .is_some_and(|pending| pending.checked_at != Some(boundary))
+                    {
+                        if let Some(pending) = &mut self.pending_variant {
+                            pending.checked_at = Some(boundary);
+                        }
+                        self.primary.pending_reload = None;
+                        self.recheck_variant(HlsTrackRole::Primary);
+                        return Ok(());
+                    }
+                }
                 self.queue.retain(|a| a.role() != Some(role));
                 self.queue.extend(new_actions);
                 Ok(())
@@ -296,6 +340,28 @@ impl HlsPullEngine {
             }
         }
     }
+}
+
+fn first_independent_switch_boundary(
+    track: &HlsTrackState,
+    actions: &[Step],
+) -> Option<(u64, Option<u32>)> {
+    for step in actions {
+        match step {
+            Step::Part {
+                msn,
+                part,
+                independent,
+                gap,
+                ..
+            } => return (*independent && !*gap).then_some((*msn, Some(*part))),
+            Step::Segment { msn, .. } => {
+                return (!track.has_partial_progress_on(*msn)).then_some((*msn, None));
+            }
+            Step::Request(_) => continue,
+        }
+    }
+    None
 }
 
 pub(super) fn compute_trailing_msn(media: &MediaPlaylist) -> u64 {

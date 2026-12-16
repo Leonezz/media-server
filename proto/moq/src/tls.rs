@@ -227,6 +227,9 @@ pub fn build_quic_client_config(
     transport.datagram_send_buffer_size(1_048_576);
     transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(keep_alive);
+    transport.congestion_controller_factory(Arc::new(
+        crate::connection_driver::AckTrackingCubicFactory::default(),
+    ));
     client_cfg.transport_config(Arc::new(transport));
 
     Ok(client_cfg)

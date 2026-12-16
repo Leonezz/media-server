@@ -810,3 +810,10 @@ fn xml_token_errors_in_skipped_subtrees_keep_the_same_failure_offset() {
         );
     }
 }
+
+#[test]
+fn iso_duration_normalizes_negative_zero_to_positive_zero() {
+    let dur = IsoDuration::try_from_secs_f64(-0.0).unwrap();
+    assert!(dur.as_secs_f64().is_sign_positive());
+    assert_eq!(dur.to_string(), "PT0S");
+}

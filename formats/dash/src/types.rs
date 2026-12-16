@@ -82,7 +82,9 @@ impl IsoDuration {
         if !seconds.is_finite() || seconds < 0.0 {
             return Err(DashFormatError::InvalidDuration(seconds.to_string()));
         }
-        Ok(Self { seconds })
+        Ok(Self {
+            seconds: if seconds == 0.0 { 0.0 } else { seconds },
+        })
     }
 
     pub fn from_millis(ms: u64) -> Self {

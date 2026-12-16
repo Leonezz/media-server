@@ -51,11 +51,15 @@ impl DashPullEngine {
                     now_unix_ms,
                     &mut remaining_budget,
                 )?;
+                let can_join_period =
+                    match super::timeline::period_elapsed_secs(mpd, period_idx, now_unix_ms) {
+                        Some(elapsed) => elapsed >= 0.0,
+                        None => !tpl.timeline.is_empty(),
+                    };
                 if idx == 0
                     && is_live
                     && !self.primary.schedule.initial_sync_done
-                    && super::timeline::period_elapsed_secs(mpd, period_idx, now_unix_ms)
-                        .is_some_and(|elapsed| elapsed >= 0.0)
+                    && can_join_period
                 {
                     let deferred = !ll
                         && tpl.availability_time_complete == Some(false)
@@ -67,6 +71,44 @@ impl DashPullEngine {
             }
         }
         Ok(join_period)
+    }
+
+    pub(super) fn validate_layer_urls(
+        &self,
+        fetched_url: &Url,
+        mpd: &Mpd,
+        preferred_layer: Option<&str>,
+    ) -> DashClientResult<()> {
+        for period in &mpd.periods {
+            let (primary, audio) = select_representations_for(period, preferred_layer)?;
+            for (aset, rep) in std::iter::once(primary).chain(audio) {
+                let base = resolve_representation_base_url(fetched_url, mpd, period, aset, rep)?;
+                let tpl = rep
+                    .segment_template
+                    .as_ref()
+                    .or(aset.segment_template.as_ref())
+                    .ok_or(DashClientError::MissingSegmentTemplate)?;
+                if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
+                    join_preserving_query(&base, &init_rel)?;
+                }
+                if tpl.duration.is_some() || !tpl.timeline.is_empty() {
+                    let sample_time = tpl
+                        .timeline
+                        .first()
+                        .and_then(|e| e.t)
+                        .unwrap_or_else(|| tpl.presentation_time_offset.unwrap_or(0));
+                    if let Some(media_rel) = tpl.resolve_media(
+                        &rep.id,
+                        Some(rep.bandwidth),
+                        tpl.start_number,
+                        Some(sample_time),
+                    )? {
+                        join_preserving_query(&base, &media_rel)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     pub(super) fn schedule_current_period(
         &mut self,
@@ -134,6 +176,14 @@ impl DashPullEngine {
             .unwrap_or(default_reload)
             .max(MIN_RELOAD_FLOOR_SECS);
         self.reload_delay = reload_delay(reload_secs)?;
+
+        let has_media_segments = !primary_plan.segments.is_empty()
+            || audio_plan
+                .as_ref()
+                .is_some_and(|ap| !ap.segments.is_empty());
+        if !has_media_segments && self.can_advance(mpd, now_unix_ms) {
+            return Ok(());
+        }
 
         // Queue any required `FetchInit` actions before media segments.
         if let Some(init_url) = primary_plan.init_url {
@@ -205,7 +255,7 @@ impl DashPullEngine {
     }
 }
 
-type Selection<'a> = (&'a AdaptationSet, &'a Representation);
+pub(super) type Selection<'a> = (&'a AdaptationSet, &'a Representation);
 
 fn reload_delay(seconds: f64) -> DashClientResult<Duration> {
     httpfmp4_client::segmented::reload_duration(seconds).ok_or(DashClientError::InvalidManifest(
@@ -213,7 +263,7 @@ fn reload_delay(seconds: f64) -> DashClientResult<Duration> {
     ))
 }
 
-fn select_representations_for<'a>(
+pub(super) fn select_representations_for<'a>(
     period: &'a Period,
     preferred_layer: Option<&str>,
 ) -> DashClientResult<(Selection<'a>, Option<Selection<'a>>)> {
@@ -290,19 +340,7 @@ impl PeriodPlan<'_> {
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let period = &mpd.periods[period_idx];
 
-        let mut base = fetched_url.clone();
-        if let Some(ref b) = mpd.base_url {
-            base = join_preserving_query(&base, b)?;
-        }
-        if let Some(ref b) = period.base_url {
-            base = join_preserving_query(&base, b)?;
-        }
-        if let Some(ref b) = aset.base_url {
-            base = join_preserving_query(&base, b)?;
-        }
-        if let Some(ref b) = rep.base_url {
-            base = join_preserving_query(&base, b)?;
-        }
+        let base = resolve_representation_base_url(fetched_url, mpd, period, aset, rep)?;
 
         let tpl = rep
             .segment_template
@@ -550,6 +588,29 @@ fn estimate_target_seg_secs(tpl: &SegmentTemplate) -> f64 {
         return ((last.d as f64) / ts).max(0.1);
     }
     2.0
+}
+
+fn resolve_representation_base_url(
+    fetched_url: &Url,
+    mpd: &Mpd,
+    period: &Period,
+    aset: &AdaptationSet,
+    rep: &Representation,
+) -> DashClientResult<Url> {
+    let mut base = fetched_url.clone();
+    if let Some(ref b) = mpd.base_url {
+        base = join_preserving_query(&base, b)?;
+    }
+    if let Some(ref b) = period.base_url {
+        base = join_preserving_query(&base, b)?;
+    }
+    if let Some(ref b) = aset.base_url {
+        base = join_preserving_query(&base, b)?;
+    }
+    if let Some(ref b) = rep.base_url {
+        base = join_preserving_query(&base, b)?;
+    }
+    Ok(base)
 }
 
 fn same_origin(a: &Url, b: &Url) -> bool {

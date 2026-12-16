@@ -145,14 +145,31 @@ impl FragmentMux {
                 if cfg.selected_layer != frame_info.layer_id {
                     return Ok(Input::Ignored);
                 }
-                let dts_ns = frame_info.timestamp.dts();
+                let raw_dts_ns = frame_info.timestamp.dts();
+                let raw_pts_ns = frame_info.timestamp.pts();
+                let dts_ns = match (self.video_cadence.last_ns, self.base_ns) {
+                    (None, Some(base_ns)) if raw_dts_ns < base_ns => self
+                        .audio
+                        .samples
+                        .first()
+                        .map(|sample| sample.dts_ns)
+                        .or_else(|| self.audio_end_ns())
+                        .unwrap_or(base_ns)
+                        .max(base_ns),
+                    _ => raw_dts_ns,
+                };
+                let pts_ns = if dts_ns > raw_dts_ns {
+                    raw_pts_ns.saturating_add(dts_ns - raw_dts_ns)
+                } else {
+                    raw_pts_ns
+                };
                 let (cadence, gap) = self.video_cadence.after(dts_ns);
                 Ok(Input::Sample(PendingSample {
                     track: Track::Video(cadence),
                     sample: BufferedSample {
                         ingested_at: frame_info.ingested_at,
                         dts_ns,
-                        pts_ns: frame_info.timestamp.pts(),
+                        pts_ns,
                         is_sync: frame_info.frame_type == FrameType::KeyFrame,
                         gap_before: gap,
                         intrinsic_duration_ticks: None,
@@ -170,10 +187,25 @@ impl FragmentMux {
                 // Audio has no composition offset. A repeated or late input must
                 // advance by the packet duration on both clocks, including the
                 // clock used to detect the next gap.
-                let dts_ns = frame_info
-                    .timestamp_nano
-                    .max(self.base_ns.unwrap_or_default())
-                    .max(self.audio_end_ns().unwrap_or_default());
+                let floor_ns = match (self.audio_end_ns(), self.base_ns) {
+                    (Some(end_ns), _) => end_ns,
+                    (None, Some(base_ns)) if frame_info.timestamp_nano < base_ns => self
+                        .video
+                        .samples
+                        .first()
+                        .map_or_else(
+                            || {
+                                base_ns.saturating_add(rescale_ticks_to_ns(
+                                    self.video.next_dts_ticks,
+                                    super::VIDEO_TIMESCALE,
+                                ))
+                            },
+                            |sample| sample.dts_ns,
+                        )
+                        .max(base_ns),
+                    (None, base_ns) => base_ns.unwrap_or_default(),
+                };
+                let dts_ns = frame_info.timestamp_nano.max(floor_ns);
                 let ticks = cfg.sample_ticks(frame_info, payload);
                 let step_ns = rescale_ticks_to_ns(u64::from(ticks), cfg.timescale);
                 let gap = self

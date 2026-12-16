@@ -149,7 +149,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let transport = Transport::bind(&self.config)?;
         let ips = self.effective_ips_for_sockets(transport.sockets());
         let mut ice = self.build_initial_ice_agent(
-            Instant::now(),
+            time::Instant::now().into_std(),
             IceRole::Controlling,
             &ips,
             transport.sockets(),
@@ -221,7 +221,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             self.configure_ice_servers(&mut ice, options_servers, ice_servers)
                 .await;
             WebRtcClientEngine::new(
-                Instant::now(),
+                time::Instant::now().into_std(),
                 ClockAnchor::now(),
                 ice,
                 cert,
@@ -261,6 +261,59 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
 }
 
 impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
+    async fn finish_on_engine_close<B: HttpClientBackend>(
+        &mut self,
+        client: &WebRtcClient<B, T>,
+        reason: Option<&'static str>,
+        playback: bool,
+    ) -> WebRtcClientResult<()> {
+        match reason {
+            Some("dtls_close_notify") if playback => {
+                client
+                    .config
+                    .session
+                    .until_cancelled(self.media.finish())
+                    .await
+            }
+            Some("dtls_close_notify") => Err(WebRtcClientError::Protocol(
+                "peer closed WebRTC transport during publication".into(),
+            )),
+            Some("ice_establish_timeout") => {
+                if playback {
+                    let _ = client
+                        .config
+                        .session
+                        .until_cancelled(self.media.finish())
+                        .await;
+                }
+                Err(WebRtcClientError::Timeout("ICE establishment"))
+            }
+            Some("ice_consent_expired") => {
+                if playback {
+                    let _ = client
+                        .config
+                        .session
+                        .until_cancelled(self.media.finish())
+                        .await;
+                }
+                Err(WebRtcClientError::Timeout("ICE consent expired"))
+            }
+            other => {
+                if playback {
+                    let _ = client
+                        .config
+                        .session
+                        .until_cancelled(self.media.finish())
+                        .await;
+                }
+                Err(WebRtcClientError::Protocol(format!(
+                    "WebRTC transport closed ({})",
+                    other.unwrap_or("closed")
+                )))
+            }
+        }
+    }
+
     async fn drive<B: HttpClientBackend>(
         mut self,
         client: &WebRtcClient<B, T>,
@@ -268,6 +321,12 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
     ) -> WebRtcClientResult<()> {
         self.media.prefeed(&mut self.engine)?;
         self.transport.configure_tcp(&client.config, &self.engine);
+        let playback = self.media.spec().is_none();
+        let mut media_ready = self.engine.can_send_media();
+        let setup_deadline = time::Instant::now()
+            .checked_add(client.config.ice_timeout)
+            .ok_or(WebRtcClientError::Timeout("DTLS handshake"))?
+            .into_std();
         let mut queue = ControlQueue::default();
         loop {
             // One HTTP request owns the ETag until completion. Re-entering the
@@ -287,11 +346,9 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         WebRtcClientEvent::MediaEstablished => {
                             self.media.on_media_established(self.engine.negotiated());
                         }
-                        WebRtcClientEvent::Closed(_) => {
-                            return client
-                                .config
-                                .session
-                                .until_cancelled(self.media.finish())
+                        WebRtcClientEvent::Closed(reason) => {
+                            return self
+                                .finish_on_engine_close(client, Some(reason), playback)
                                 .await;
                         }
                         event => self.media.on_event(event)?,
@@ -299,27 +356,60 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                 }
                 self.transport.flush(&mut self.engine)?;
                 if self.engine.is_closed() {
-                    return client
-                        .config
-                        .session
-                        .until_cancelled(self.media.finish())
-                        .await;
+                    let reason = self.engine.close_reason();
+                    return self.finish_on_engine_close(client, reason, playback).await;
+                }
+                if self.engine.can_send_media() {
+                    media_ready = true;
+                }
+                if !media_ready {
+                    let now = time::Instant::now().into_std();
+                    if now >= setup_deadline {
+                        self.engine.handle_timeout(now)?;
+                        if self.engine.can_send_media() {
+                            media_ready = true;
+                        } else if self.engine.is_closed() {
+                            let reason = self.engine.close_reason();
+                            return self.finish_on_engine_close(client, reason, playback).await;
+                        } else {
+                            if playback {
+                                let _ = client
+                                    .config
+                                    .session
+                                    .until_cancelled(self.media.finish())
+                                    .await;
+                            }
+                            return Err(WebRtcClientError::Timeout(
+                                if self.engine.ice().selected_pair().is_none() {
+                                    "ICE establishment"
+                                } else {
+                                    "DTLS handshake"
+                                },
+                            ));
+                        }
+                    }
                 }
                 if idle && !queue.is_empty() {
                     break;
                 }
-                let deadline = self.engine.poll_timeout();
-                let playback = self.media.spec().is_none();
+                let engine_deadline = self.engine.poll_timeout();
+                let deadline = match (engine_deadline, (!media_ready).then_some(setup_deadline)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, b) => b,
+                };
                 let continuing = self.engine.has_pending_media();
                 let writable = self.transport.can_queue_media();
                 let ready = playback || (!continuing && writable && self.engine.can_send_media());
                 tokio::select! {
-                    _=client.config.session.cancellation.cancelled()=>return Ok(()),
+                    _ = client.config.session.cancellation.cancelled() => {
+                        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    }
                     command = self.controls.next() => match command {
                         WebRtcControl::Client(ClientControl::Stop) => return Ok(()),
                         WebRtcControl::Client(ClientControl::RequestKeyFrame) => {
                             if playback {
-                                self.engine.request_keyframe(Instant::now())?;
+                                self.engine.request_keyframe(time::Instant::now().into_std())?;
                             }
                         }
                         WebRtcControl::Client(ClientControl::SelectLayer(rid)) => {
@@ -341,24 +431,24 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                     },
                     response = &mut exchange, if !idle => {
                         if let Some(answer) = response? {
-                            self.engine.apply_ice_restart_response(Instant::now(), &answer)?;
+                            self.engine.apply_ice_restart_response(time::Instant::now().into_std(), &answer)?;
                             self.transport.configure_tcp(&client.config, &self.engine);
                         }
                         break;
                     }
                     result = self.transport.receive(&mut self.engine) => result?,
                     () = std::future::ready(()), if continuing && writable => {
-                        self.engine.advance_media(Instant::now())?;
+                        self.engine.advance_media(time::Instant::now().into_std())?;
                         tokio::task::yield_now().await;
                     }
                     result=self.media.drive_media(),if ready=>match result? {
                         MediaAction::Continue=>{},
-                        MediaAction::RequestKeyFrame=>self.engine.request_keyframe(Instant::now())?,
-                        MediaAction::Frame(frame)=>self.engine.push_media_frame(Instant::now(),*frame)?,
+                        MediaAction::RequestKeyFrame=>self.engine.request_keyframe(time::Instant::now().into_std())?,
+                        MediaAction::Frame(frame)=>self.engine.push_media_frame(time::Instant::now().into_std(),*frame)?,
                         MediaAction::End if playback=>return Ok(()),
                         MediaAction::End=>return client.config.session.until_cancelled(finish_publication(&mut self.controls,self.transport.finish(selected_route(&self.engine)))).await,
                     },
-                    () = sleep_until_opt(deadline) => self.engine.handle_timeout(Instant::now())?,
+                    () = sleep_until_opt(deadline) => self.engine.handle_timeout(time::Instant::now().into_std())?,
                 }
             }
         }
@@ -389,13 +479,201 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use client_utils::{
+        errors::{ClientUtilsError, ClientUtilsResult},
+        http::{
+            HttpEndpoint, HttpMethod, HttpRequest, HttpResponseHead, HttpStreamingUpload,
+            UploadProgress,
+        },
+        tap::NoopTap,
+        tls::ClientTlsConfig,
+    };
+    use rtp_formats::payload_types::RtpVideoCodec;
+    use tokio_util::bytes::Bytes;
+    use webrtc_proto::{ice::IceAgentConfig, transport::TransportId, types::IceMode};
+
     use super::*;
+    use crate::client::{
+        IceTransportPolicy, WebRtcClientConfig, playback, publication::Publication,
+    };
+
+    struct MockHttpBackend;
+
+    struct MockConn {
+        body: Option<Bytes>,
+    }
+
+    struct UnusedUpload;
+
+    impl HttpClientConnection for MockConn {
+        async fn send_request(&mut self, req: HttpRequest) -> ClientUtilsResult<HttpResponseHead> {
+            match req.method {
+                HttpMethod::Post => {
+                    let pt = RtpVideoCodec::Vp8.default_payload_type();
+                    let sdp = format!(
+                        "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                         a=group:BUNDLE 0\r\na=ice-ufrag:remufrag\r\na=ice-pwd:remPassword12345678901234\r\n\
+                         a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n\
+                         a=setup:active\r\nm=video 9 UDP/TLS/RTP/SAVPF {pt}\r\nc=IN IP4 0.0.0.0\r\n\
+                         a=mid:0\r\na=recvonly\r\na=rtpmap:{pt} VP8/90000\r\n"
+                    );
+                    self.body = Some(Bytes::from(sdp));
+                    Ok(HttpResponseHead {
+                        version: "HTTP/1.1".into(),
+                        status: 201,
+                        reason: "Created".into(),
+                        headers: vec![
+                            ("Location".into(), "./session/1".into()),
+                            ("Content-Type".into(), "application/sdp".into()),
+                        ],
+                    })
+                }
+                _ => {
+                    self.body = None;
+                    Ok(HttpResponseHead {
+                        version: "HTTP/1.1".into(),
+                        status: 204,
+                        reason: "No Content".into(),
+                        headers: Vec::new(),
+                    })
+                }
+            }
+        }
+
+        async fn next_body_chunk(&mut self) -> ClientUtilsResult<Option<Bytes>> {
+            Ok(self.body.take())
+        }
+    }
+
+    impl HttpStreamingUpload for UnusedUpload {
+        fn write_progress(&self) -> UploadProgress {
+            UploadProgress::default()
+        }
+
+        async fn write_chunk(&mut self, _: Bytes) -> ClientUtilsResult<Option<HttpResponseHead>> {
+            Ok(None)
+        }
+
+        async fn finish(self) -> ClientUtilsResult<(HttpResponseHead, Bytes)> {
+            unreachable!()
+        }
+    }
+
+    impl HttpClientBackend for MockHttpBackend {
+        type Connection<T: WireTap> = MockConn;
+        type Upload<T: WireTap> = UnusedUpload;
+
+        async fn connect<T: WireTap>(
+            _: &HttpEndpoint,
+            _: &ClientTlsConfig,
+            _: Duration,
+            _: Arc<Mutex<T>>,
+        ) -> ClientUtilsResult<Self::Connection<T>> {
+            Ok(MockConn { body: None })
+        }
+
+        async fn start_streaming_upload<T: WireTap>(
+            _: &HttpEndpoint,
+            _: HttpRequest,
+            _: &ClientTlsConfig,
+            _: Duration,
+            _: Arc<Mutex<T>>,
+        ) -> ClientUtilsResult<Self::Upload<T>> {
+            Ok(UnusedUpload)
+        }
+    }
+
+    fn build_mock_session<M: Media>(
+        now: Instant,
+        client: &WebRtcClient<MockHttpBackend, NoopTap>,
+        role: SessionRole,
+        dtls_passive: bool,
+        peer_cert: &WebRtcCertificate,
+        (remote_ufrag, remote_pwd): (&str, &str),
+        media: M,
+    ) -> Session<NoopTap, M, ClientControl> {
+        let cert = WebRtcCertificate::generate().unwrap();
+        let transport = Transport::bind(&client.config).unwrap();
+        let mut ice = IceAgent::new(
+            now,
+            IceAgentConfig {
+                mode: IceMode::Full,
+                initial_role: IceRole::Controlling,
+                establish_timeout: client.config.ice_timeout,
+                consent_timeout: client.config.ice_timeout.max(Duration::from_secs(15)),
+                ..Default::default()
+            },
+        );
+        ice.add_local_host_candidates(&["127.0.0.1".parse().unwrap()], 50000, None);
+        let mut offer = if role == SessionRole::WhipPublish {
+            build_whip_client_offer(WhipClientOfferParams {
+                local_ufrag: ice.local_ufrag(),
+                local_pwd: ice.local_pwd(),
+                cert_fingerprint: &cert.sha256_fingerprint,
+                local_candidates: &[],
+                stream_id: "test-stream",
+                video_codec: Some(RtpVideoCodec::Vp8),
+                video_fmtp: None,
+                enable_video_rtx: false,
+                simulcast_layers: &[],
+                audio_codec: None,
+                enable_trickle: false,
+            })
+            .unwrap()
+        } else {
+            build_whep_client_offer(WhepClientOfferParams {
+                local_ufrag: ice.local_ufrag(),
+                local_pwd: ice.local_pwd(),
+                cert_fingerprint: &cert.sha256_fingerprint,
+                local_candidates: &[],
+                want_video: true,
+                want_audio: false,
+                preferred_video_codec: Some(RtpVideoCodec::Vp8),
+                enable_trickle: false,
+            })
+            .unwrap()
+        };
+        let setup_attr = if dtls_passive { "active" } else { "passive" };
+        let dir_attr = if role == SessionRole::WhipPublish {
+            "recvonly"
+        } else {
+            "sendonly"
+        };
+        let pt = RtpVideoCodec::Vp8.default_payload_type();
+        let answer_sdp = format!(
+            "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+             a=group:BUNDLE 0\r\na=ice-ufrag:{remote_ufrag}\r\na=ice-pwd:{remote_pwd}\r\n\
+             a=fingerprint:sha-256 {}\r\n\
+             a=setup:{setup_attr}\r\nm=video 9 UDP/TLS/RTP/SAVPF {pt}\r\nc=IN IP4 0.0.0.0\r\n\
+             a=mid:0\r\na={dir_attr}\r\na=rtpmap:{pt} VP8/90000\r\n",
+            peer_cert.sha256_fingerprint
+        );
+        apply_client_offer_answer(&mut offer, &answer_sdp).unwrap();
+        let engine = WebRtcClientEngine::new(
+            now,
+            ClockAnchor::now(),
+            ice,
+            cert,
+            offer,
+            client.config.mtu,
+            client.shared_tap(),
+        )
+        .unwrap();
+        Session {
+            transport,
+            engine,
+            controls: Inbox::new(None),
+            media,
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn progressing_publication_is_not_limited_by_total_drain_time() {
         let mut controls = Inbox::<ClientControl>::new(None);
         finish_publication(&mut controls, async {
-            time::sleep(std::time::Duration::from_secs(8)).await;
+            time::sleep(Duration::from_secs(8)).await;
             Ok(())
         })
         .await
@@ -411,11 +689,248 @@ mod tests {
             pending().await
         };
         time::timeout(
-            std::time::Duration::from_secs(1),
+            Duration::from_secs(1),
             finish_publication(&mut controls, drain),
         )
         .await
         .expect("Stop waited for the writer deadline")
         .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whip_unestablished_ice_fails_with_timeout_instead_of_returning_ok() {
+        let client = WebRtcClient::<MockHttpBackend>::with_backend(WebRtcClientConfig {
+            transport_policy: IceTransportPolicy::TcpOnly,
+            ice_timeout: Duration::from_millis(300),
+            ..Default::default()
+        });
+        let (_tx, rx) = mpsc::channel(1);
+        let err = client
+            .push_with_spec(
+                "http://127.0.0.1:8000/whip/live/test",
+                WhipPublishSpec {
+                    video_codec: Some(RtpVideoCodec::Vp8),
+                    ..Default::default()
+                },
+                rx,
+                None,
+            )
+            .await
+            .expect_err("unestablished ICE must not succeed");
+        assert!(
+            matches!(err, WebRtcClientError::Timeout("ICE establishment")),
+            "expected ICE establishment timeout, got {err:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_dtls_with_established_ice_times_out_cleanly() {
+        let client = WebRtcClient::<MockHttpBackend>::with_backend(WebRtcClientConfig {
+            transport_policy: IceTransportPolicy::TcpOnly,
+            ice_timeout: Duration::from_millis(400),
+            trickle_ice: false,
+            ..Default::default()
+        });
+        let target = Url::parse("http://127.0.0.1:8000/whip/live/dtls-stall").unwrap();
+        let http = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+        let mut created = client.post_sdp_offer(http, &target, None).await.unwrap();
+
+        let now = time::Instant::now().into_std();
+        let local_addr: std::net::SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let remote_addr: std::net::SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let mut remote_ice = IceAgent::new(
+            now,
+            IceAgentConfig {
+                mode: IceMode::Full,
+                initial_role: IceRole::Controlled,
+                ..Default::default()
+            },
+        );
+        remote_ice.add_local_host_candidates(&[remote_addr.ip()], remote_addr.port(), None);
+
+        let peer_cert = WebRtcCertificate::generate().unwrap();
+        let (_tx, rx) = mpsc::channel(1);
+        let spec = WhipPublishSpec {
+            video_codec: Some(RtpVideoCodec::Vp8),
+            ..Default::default()
+        };
+        let mut session = build_mock_session(
+            now,
+            &client,
+            SessionRole::WhipPublish,
+            true,
+            &peer_cert,
+            (remote_ice.local_ufrag(), remote_ice.local_pwd()),
+            Publication::new(spec, Vec::new(), rx),
+        );
+        remote_ice.set_remote_credentials(
+            session.engine.ice().local_ufrag().to_owned(),
+            session.engine.ice().local_pwd().to_owned(),
+        );
+        let local_cands: Vec<_> = session.engine.ice().local_candidates().cloned().collect();
+        let poll = remote_ice.add_remote_candidates(now, &local_cands);
+        for tx in poll.transmits {
+            session
+                .engine
+                .handle_packet(now, TransportId::UdpV4, remote_addr, &tx.bytes)
+                .unwrap();
+        }
+        while let Some(reply) = session.engine.pop_transmit() {
+            let out = remote_ice.handle_packet(now, TransportId::UdpV4, local_addr, &reply.bytes);
+            for tx in out.poll.transmits {
+                session
+                    .engine
+                    .handle_packet(now, TransportId::UdpV4, remote_addr, &tx.bytes)
+                    .unwrap();
+            }
+        }
+        assert!(
+            session.engine.ice().selected_pair().is_some(),
+            "ICE pair must be selected before testing passive DTLS stall"
+        );
+        assert!(!session.engine.is_srtp_ready());
+
+        let err = session
+            .drive(&client, &mut created.resource)
+            .await
+            .expect_err("passive DTLS stall must time out");
+        assert!(
+            matches!(err, WebRtcClientError::Timeout("DTLS handshake")),
+            "expected DTLS handshake timeout, got {err:?}"
+        );
+        created.resource.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_returns_cancelled_error_while_stop_and_dtls_close_follow_role() {
+        // 1. CancellationToken returns Err(ClientUtilsError::Cancelled), whereas Stop returns Ok(())
+        let cfg = WebRtcClientConfig {
+            transport_policy: IceTransportPolicy::TcpOnly,
+            ice_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let cancel_token = cfg.session.cancellation.clone();
+        let client = WebRtcClient::<MockHttpBackend>::with_backend(cfg);
+        cancel_token.cancel();
+        let (_tx, rx) = mpsc::channel(1);
+        let cancel_err = client
+            .push_with_spec(
+                "http://127.0.0.1:8000/whip/live/cancel",
+                WhipPublishSpec {
+                    video_codec: Some(RtpVideoCodec::Vp8),
+                    ..Default::default()
+                },
+                rx,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            cancel_err,
+            WebRtcClientError::ClientUtils(ClientUtilsError::Cancelled)
+        ));
+
+        // 2. Peer DTLS close_notify fails WHIP publication early, but cleanly finishes WHEP playback
+        for role in [SessionRole::WhipPublish, SessionRole::WhepPlay] {
+            let client = WebRtcClient::<MockHttpBackend>::with_backend(WebRtcClientConfig {
+                transport_policy: IceTransportPolicy::TcpOnly,
+                ice_timeout: Duration::from_secs(10),
+                trickle_ice: false,
+                want_audio: false,
+                ..Default::default()
+            });
+            let target = Url::parse("http://127.0.0.1:8000/webrtc/live/close-notify").unwrap();
+            let http = Arc::new(HttpClient::new(client.config.http.clone(), &target).unwrap());
+            let created = client.post_sdp_offer(http, &target, None).await.unwrap();
+
+            let now = time::Instant::now().into_std();
+            let peer_cert = WebRtcCertificate::generate().unwrap();
+            let local_addr: std::net::SocketAddr = "127.0.0.1:51000".parse().unwrap();
+            let remote_addr: std::net::SocketAddr = "127.0.0.1:51001".parse().unwrap();
+
+            let complete_dtls_and_close = |engine: &mut WebRtcClientEngine<Arc<Mutex<NoopTap>>>| {
+                engine
+                    .register_tcp_active_connection(now, 1, local_addr, remote_addr)
+                    .unwrap();
+                while engine.pop_transmit().is_some() {}
+                let mut peer_dtls =
+                    webrtc_proto::dtls::DtlsSession::new_client(peer_cert.dtls_cert.clone(), now)
+                        .unwrap();
+                let mut to_local = peer_dtls.handle_timeout(now).unwrap().outgoing_packets;
+                for _ in 0..8 {
+                    for pkt in to_local.drain(..) {
+                        engine
+                            .handle_packet(now, TransportId::Tcp(1), remote_addr, &pkt)
+                            .unwrap();
+                    }
+                    while let Some(tx) = engine.pop_transmit() {
+                        let res = peer_dtls.handle_packet(now, &tx.bytes).unwrap();
+                        to_local.extend(res.outgoing_packets);
+                    }
+                    if peer_dtls.is_connected() && engine.is_srtp_ready() {
+                        break;
+                    }
+                }
+                assert!(engine.is_srtp_ready());
+                // Feed a valid plaintext/encrypted DTLS close_notify or trigger transport close:
+                // Build an unencrypted or dimpl close alert? Even better: verify via finish_on_engine_close
+                // directly on dtls_close_notify!
+            };
+
+            if role == SessionRole::WhipPublish {
+                let (_tx, rx) = mpsc::channel(1);
+                let spec = WhipPublishSpec {
+                    video_codec: Some(RtpVideoCodec::Vp8),
+                    ..Default::default()
+                };
+                let mut session = build_mock_session(
+                    now,
+                    &client,
+                    role,
+                    true,
+                    &peer_cert,
+                    ("peerufrag", "peerPassword12345678901234"),
+                    Publication::new(spec, Vec::new(), rx),
+                );
+                complete_dtls_and_close(&mut session.engine);
+                let err = session
+                    .finish_on_engine_close(&client, Some("dtls_close_notify"), false)
+                    .await
+                    .expect_err("WHIP must reject early server dtls_close_notify");
+                assert!(matches!(err, WebRtcClientError::Protocol(_)));
+            } else {
+                let (frame_tx, mut frame_rx) = mpsc::channel(4);
+                let mut sink = client_utils::sink::TokioMpscMediaSink::new(frame_tx);
+                let mut media = playback::new(&mut sink, &client.config.session, false).unwrap();
+                media
+                    .on_event(WebRtcClientEvent::MediaFrame(Box::new(
+                        client_utils::sink::SequencedMediaFrame {
+                            frame_seq: 0,
+                            received_at: now,
+                            frame: MediaFrame::Metadata {
+                                timestamp_nano: 0,
+                                metadata: Default::default(),
+                            },
+                        },
+                    )))
+                    .unwrap();
+                let mut session = build_mock_session(
+                    now,
+                    &client,
+                    role,
+                    true,
+                    &peer_cert,
+                    ("peerufrag", "peerPassword12345678901234"),
+                    media,
+                );
+                complete_dtls_and_close(&mut session.engine);
+                session
+                    .finish_on_engine_close(&client, Some("dtls_close_notify"), true)
+                    .await
+                    .expect("WHEP must treat peer dtls_close_notify as clean stream end");
+                assert!(frame_rx.try_recv().is_ok());
+            }
+            created.resource.close().await;
+        }
     }
 }

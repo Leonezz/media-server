@@ -6,7 +6,6 @@ use std::{
     time::Instant,
 };
 
-use client_utils::dial::TransportStream;
 use rand::Rng;
 use tokio::{
     io::{AsyncWriteExt, ReadBuf},
@@ -119,7 +118,7 @@ impl UdpTracks {
 
 pub(super) async fn flush_all_outbound(
     engine: &mut RtspClientEngine,
-    transport: &mut tokio::io::WriteHalf<TransportStream>,
+    transport: &mut (impl tokio::io::AsyncWrite + Unpin),
     udp_sockets: &UdpTracks,
 ) -> RtspClientResult<()> {
     while engine.has_pending_udp() {

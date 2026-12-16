@@ -7,8 +7,7 @@ use std::{
 
 use client_utils::{
     dial::{
-        ConnectedStream, Dialer, PendingWrite, TransportStream, wait_deadline, wait_protocol_timer,
-        write_step,
+        ConnectedStream, Dialer, PendingWrite, TransportStream, wait_protocol_timer, write_step,
     },
     sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink},
     tap::{NoopTap, WireTap},
@@ -130,11 +129,12 @@ impl<T: WireTap> RtmpClient<T> {
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtmpClientResult<RtmpSessionReport> {
         let session = &self.config.session;
+        let write_timeout = self.config.engine.write_timeout;
         let ConnectedStream {
             stream,
             local_addr,
             peer_addr,
-            ..
+            setup_deadline,
         } = session
             .setup(
                 &mut control_rx,
@@ -146,7 +146,7 @@ impl<T: WireTap> RtmpClient<T> {
             )
             .await?;
         let (mut reader, mut transport) = tokio::io::split(stream);
-        let mut flush_pending = false;
+        let mut flush = PendingWrite::default();
 
         let (c1_entropy, c2_entropy) = generate_handshake_entropy();
         let mut engine = RtmpClientEngine::new(
@@ -217,7 +217,11 @@ impl<T: WireTap> RtmpClient<T> {
                 }
             }
             let deadline = engine.poll_timeout();
+            let setup = (!engine.is_playing()).then_some(setup_deadline);
             tokio::select! {
+                _ = flush.stalled(write_timeout), if flush.is_pending() && !engine.has_pending_outbound() => {
+                    return Err(RtmpClientError::WriteStallTimeout(write_timeout));
+                }
                 _=session.cancellation.cancelled()=> {
                     engine.initiate_close(Instant::now(),&mut self.tap)?;
                     let _ = session.until_cancelled(finish(&mut engine, &mut transport)).await;
@@ -232,10 +236,13 @@ impl<T: WireTap> RtmpClient<T> {
                         break;
                     }
                 }
-                result=write_step(&mut transport,engine.out_buf()),if engine.has_pending_outbound()||flush_pending=>{
-                    let written=result?;
-                    flush_pending=written.is_some();
-                    if let Some(n)=written{engine.on_outbound_written(Instant::now(),n);}
+                result = write_step(&mut transport, engine.out_buf()), if engine.has_pending_outbound() || flush.is_pending() => {
+                    let written = result?;
+                    flush.complete();
+                    if let Some(n) = written {
+                        engine.on_outbound_written(Instant::now(), n);
+                        flush.start();
+                    }
                 }
                 result=delivery.progress()=>{
                     if result?==DeliveryProgress::ConsumerClosed {
@@ -245,7 +252,8 @@ impl<T: WireTap> RtmpClient<T> {
                         break;
                     }
                 }
-                _ = wait_deadline(deadline) => {
+                timer = wait_protocol_timer(deadline, setup) => {
+                    timer?;
                     if let Some(kind) = engine.handle_timeout(Instant::now()) {
                         return Err(match kind {
                             RtmpClientTimeout::ReadIdle => {

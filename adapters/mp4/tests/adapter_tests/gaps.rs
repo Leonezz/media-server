@@ -271,14 +271,19 @@ fn startup_holes_do_not_freeze_tracks_or_inflate_part_duration() {
 #[test]
 fn late_tracks_cannot_reopen_published_intervals() {
     let base = build_h264_and_opus_test_frames();
-    for frames in [
-        [(2, 0), (5, 40)]
-            .into_iter()
-            .chain((0..=300).step_by(20).map(|ms| (3, ms)))
-            .chain([(5, 80), (5, 160)])
-            .collect::<Vec<_>>(),
+    let delayed_video = [(2, 0), (5, 40)]
+        .into_iter()
+        .chain((0..=300).step_by(20).map(|ms| (3, ms)))
+        .chain([(5, 80), (5, 160)])
+        .collect::<Vec<_>>();
+    for (case_idx, frames) in [
+        delayed_video,
         vec![(2, 1000), (5, 1040), (2, 1300), (3, 500)],
-    ] {
+        vec![(2, 1000), (5, 1040), (2, 1300), (3, 1020)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut mux = CmafSegmenter::new(Default::default()).unwrap();
         let mut events = vec![];
         for frame in &base[..2] {
@@ -290,23 +295,120 @@ fn late_tracks_cannot_reopen_published_intervals() {
         events.extend(mux.finish().unwrap());
         let mut end = 0;
         let mut count = 0;
+        let mut track_cursors = [0u64; 2];
+        let mut video_samples = Vec::new();
         for part in events.iter().filter_map(|e| match e {
             CmafEvent::Part(p) => Some(p),
             _ => None,
         }) {
             assert!(part.start_ns >= end && part.duration_ns > 0);
-            for (track, scale) in [(1, 90_000_u64), (2, 48_000)] {
+            for (slot, track) in [(0usize, 1u32), (1usize, 2u32)] {
                 for (dts, dur) in samples(&part.bytes, track) {
                     assert!(dur > 0);
-                    assert!(dts * 1_000_000_000 + 500_000_000 >= part.start_ns * scale);
+                    assert!(
+                        dts >= track_cursors[slot],
+                        "track {track} tfdt regressed: {dts} < {}",
+                        track_cursors[slot]
+                    );
+                    track_cursors[slot] = dts + dur;
+                    if track == 1 {
+                        video_samples.push((dts, dur));
+                    }
                     count += 1;
+                }
+            }
+            for (kind, raw) in extract_top_level_boxes(&part.bytes) {
+                if kind == FourCC::MOOF {
+                    let moof = MovieFragmentBox::decode_exact(raw).unwrap();
+                    for traf in &moof.trafs {
+                        for trun in &traf.truns {
+                            assert!(
+                                trun.samples
+                                    .iter()
+                                    .all(|s| s.composition_time_offset.unwrap_or_default() == 0)
+                            );
+                        }
+                    }
                 }
             }
             end = part.start_ns + part.duration_ns;
         }
+        if case_idx == 0 {
+            assert_eq!(
+                video_samples,
+                vec![(0, 3600), (3600, 3600), (7200, 3600), (14400, 3600)],
+                "delayed video frames must preserve continuous tfdt=7200 (80ms) and >=3600-tick durations"
+            );
+        }
         assert_eq!(count, frames.len());
         completed(events);
     }
+}
+
+#[test]
+fn startup_gap_run_hitting_byte_or_duration_limit_does_not_inject_false_discontinuity() {
+    let base = build_h264_and_opus_test_frames();
+
+    // 1. Run 1 at 0ms, >10s startup gap, then continuous Run 2 at 11_000ms crossing max_segment_bytes
+    //    while still waiting for VideoConfig (!mux.ready()).
+    let mut by_bytes = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: true,
+        max_segment_duration_ns: 10_000_000_000,
+        max_segment_bytes: 16,
+        max_pending_frames: 512,
+        ..Default::default()
+    })
+    .unwrap();
+    by_bytes.push_frame(&base[1]).unwrap();
+    let mut events = Vec::new();
+    for ms in [0, 11_000, 11_020, 11_040, 11_060, 11_080] {
+        events.extend(by_bytes.push_frame(&at(&base[3], ms)).unwrap());
+    }
+    events.extend(by_bytes.finish().unwrap());
+    let segs_bytes = completed(events);
+    assert!(segs_bytes.len() >= 3);
+    assert!(!segs_bytes[0].discontinuity);
+    assert!(
+        segs_bytes[1].discontinuity,
+        "true startup gap between Run 1 (0ms) and Run 2 (11s) must mark discontinuity"
+    );
+    assert_eq!(segs_bytes[1].start_ns, 11_000_000_000);
+    for seg in &segs_bytes[2..] {
+        assert!(
+            !seg.discontinuity,
+            "byte-limit split inside continuous Run 2 must not emit a false discontinuity: {seg:?}"
+        );
+    }
+
+    // 2. Run 1 at 0ms, >10s startup gap, then continuous Run 2 at 11_000ms..=21_040ms crossing
+    //    max_segment_duration_ns (10s) while still waiting for VideoConfig (!mux.ready()).
+    let mut by_dur = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: true,
+        max_segment_duration_ns: 10_000_000_000,
+        max_pending_frames: 1_024,
+        ..Default::default()
+    })
+    .unwrap();
+    by_dur.push_frame(&base[1]).unwrap();
+    let mut dur_events = Vec::new();
+    dur_events.extend(by_dur.push_frame(&at(&base[3], 0)).unwrap());
+    for ms in (11_000..=21_040).step_by(20) {
+        dur_events.extend(by_dur.push_frame(&at(&base[3], ms)).unwrap());
+    }
+    dur_events.extend(by_dur.finish().unwrap());
+    let segs_dur = completed(dur_events);
+    assert_eq!(segs_dur.len(), 3);
+    assert!(!segs_dur[0].discontinuity);
+    assert!(segs_dur[1].discontinuity);
+    assert_eq!(segs_dur[1].start_ns, 11_000_000_000);
+    assert_eq!(segs_dur[1].duration_ns, 10_000_000_000);
+    assert!(
+        !segs_dur[2].discontinuity,
+        "duration-ceiling split inside continuous Run 2 must not emit a false discontinuity"
+    );
+    assert_eq!(segs_dur[2].start_ns, 21_000_000_000);
 }
 
 #[test]
