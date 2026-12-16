@@ -249,7 +249,7 @@ impl FragmentMux {
                 let floor_ns = self.audio_end_ns().or(self.base_ns).unwrap_or_default();
                 let dts_ns = translated_ts.max(floor_ns);
                 let ticks = cfg.sample_ticks(frame_info, payload);
-                let step_ns = rescale_ticks_to_ns(u64::from(ticks), cfg.timescale);
+                let step_ns = rescale_ticks_to_ns(u64::from(ticks), cfg.timescale.get());
                 let gap = self
                     .audio_tail
                     .as_ref()

@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::{fmt::Write as _, num::NonZeroU32};
 
 use bytes::{Bytes, BytesMut};
 use codec_aac::mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig};
@@ -528,7 +528,7 @@ pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> (u32, bool) {
 pub fn encode_audio_sample_entry(
     _track_id: u32,
     config: &AudioConfig,
-) -> Mp4AdapterResult<(SampleEntry, u32)> {
+) -> Mp4AdapterResult<(SampleEntry, NonZeroU32)> {
     let fmt = config.audio_format()?;
     let channels = u16::from(fmt.channels.count());
     let sample_rate_hz = fmt.sample_rate.as_hz();
@@ -536,6 +536,9 @@ pub fn encode_audio_sample_entry(
 
     match config {
         AudioConfig::AAC(asc) => {
+            let timescale = NonZeroU32::new(sample_rate_hz).ok_or_else(|| {
+                Mp4AdapterError::UnsupportedCodec("AAC sample rate must be non-zero".into())
+            })?;
             let asc_bytes = asc.to_bytes()?;
             // ISO/IEC 14496-14 §3.1.2 mandates `ES_ID = 0` inside `esds` stored in MP4 sample entries.
             let esds = EsdsBox::from_aac_audio_specific_config(0, asc_bytes, 0);
@@ -546,7 +549,7 @@ pub fn encode_audio_sample_entry(
                     btrt: None,
                     chnl: None,
                 },
-                sample_rate_hz,
+                timescale,
             ))
         }
         AudioConfig::Opus(opus) => {
@@ -560,7 +563,7 @@ pub fn encode_audio_sample_entry(
                     btrt: None,
                     chnl: None,
                 },
-                48_000,
+                NonZeroU32::new(48_000).expect("Opus media clock"),
             ))
         }
     }

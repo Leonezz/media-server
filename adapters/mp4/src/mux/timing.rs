@@ -78,6 +78,26 @@ pub(super) struct SampleTimings {
     pub(super) total_duration: u64,
 }
 
+impl SampleTimings {
+    /// Use the same deltas and composition offsets as stts/ctts, including
+    /// in a reordered tail. A track without offsets needs no additional scan.
+    pub(super) fn presentation_bounds(&self) -> (i128, i128) {
+        let Some((_, offsets)) = &self.ctts else {
+            return (0, i128::from(self.total_duration));
+        };
+        let mut first = i128::MAX;
+        let mut end = i128::MIN;
+        let mut dts = 0;
+        for (&duration, &offset) in self.durations.iter().zip(offsets) {
+            let pts = dts + i128::from(offset);
+            first = first.min(pts);
+            end = end.max(pts + i128::from(duration));
+            dts += i128::from(duration);
+        }
+        (first, end)
+    }
+}
+
 /// A track's final sample takes the following DTS when continuous, otherwise
 /// its intrinsic packet duration or the established video cadence.
 pub(super) fn compute_sample_timings(

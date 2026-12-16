@@ -304,7 +304,7 @@ impl FragmentMux {
                 let track = prepare_track_fragment(
                     TrackSpec {
                         track_id: self.audio_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
-                        timescale: cfg.timescale,
+                        timescale: cfg.timescale.get(),
                         default_step_ticks: cfg.default_sample_ticks,
                     },
                     base,

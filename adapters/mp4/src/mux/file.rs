@@ -9,7 +9,7 @@ use super::{
     MuxVideoConfig, VIDEO_TIMESCALE, build_mux_audio_config, encode_video_sample_payload,
     timing::{
         Cadence, SampleTimings, compute_sample_timings, rescale_ns_to_ticks,
-        rescale_signed_ns_to_ticks,
+        rescale_signed_ns_to_ticks, rescale_ticks_to_ns,
     },
 };
 use crate::{
@@ -63,96 +63,108 @@ fn rle_stsc(records: &[StdSampleRecord]) -> SampleToChunkBox {
     }
 }
 
-fn rle_stts(durations: &[u32]) -> TimeToSampleBox {
-    let mut entries: Vec<SttsEntry> = Vec::new();
-    for &dur in durations {
-        if let Some(last) = entries.last_mut()
-            && last.sample_delta == dur
-        {
-            last.sample_count = last.sample_count.saturating_add(1);
-            continue;
-        }
+/// stts and ctts count consecutive equal values in decode order.
+fn timing_runs<T: Copy + Eq>(values: &[T]) -> impl Iterator<Item = Mp4AdapterResult<(u32, T)>> {
+    values.chunk_by(|a, b| a == b).map(|run| {
+        let count = u32::try_from(run.len())
+            .map_err(|_| Mp4AdapterError::InvalidSampleTable("timing run exceeds u32".into()))?;
+        Ok((count, run[0]))
+    })
+}
+
+fn rle_stts(durations: &[u32]) -> Mp4AdapterResult<TimeToSampleBox> {
+    let mut entries = Vec::new();
+    for run in timing_runs(durations) {
+        let (sample_count, sample_delta) = run?;
         entries.push(SttsEntry {
-            sample_count: 1,
-            sample_delta: dur,
+            sample_count,
+            sample_delta,
         });
     }
-    TimeToSampleBox {
+    Ok(TimeToSampleBox {
         full_header: FullBoxHeader::new(0, 0),
         entries,
-    }
-}
-
-fn rle_ctts(negative: bool, offsets: &[i64]) -> CompositionOffsetBox {
-    if negative {
-        let mut entries: Vec<CttsEntryV1> = Vec::new();
-        for &off in offsets {
-            let val = i32::try_from(off).unwrap_or(0);
-            if let Some(last) = entries.last_mut()
-                && last.sample_offset == val
-            {
-                last.sample_count = last.sample_count.saturating_add(1);
-                continue;
-            }
-            entries.push(CttsEntryV1 {
-                sample_count: 1,
-                sample_offset: val,
-            });
-        }
-        CompositionOffsetBox {
-            full_header: FullBoxHeader::new(1, 0),
-            entries: CttsEntries::V1(entries),
-        }
-    } else {
-        let mut entries: Vec<CttsEntryV0> = Vec::new();
-        for &off in offsets {
-            let val = u32::try_from(off).unwrap_or(0);
-            if let Some(last) = entries.last_mut()
-                && last.sample_offset == val
-            {
-                last.sample_count = last.sample_count.saturating_add(1);
-                continue;
-            }
-            entries.push(CttsEntryV0 {
-                sample_count: 1,
-                sample_offset: val,
-            });
-        }
-        CompositionOffsetBox {
-            full_header: FullBoxHeader::new(0, 0),
-            entries: CttsEntries::V0(entries),
-        }
-    }
-}
-
-fn build_edit_box(
-    start_delay_movie_ticks: u64,
-    media_duration_movie_ticks: u64,
-) -> Option<EditBox> {
-    if start_delay_movie_ticks == 0 {
-        return None;
-    }
-    let use_v1 = start_delay_movie_ticks > u64::from(u32::MAX)
-        || media_duration_movie_ticks > u64::from(u32::MAX);
-    Some(EditBox {
-        elst: EditListBox {
-            full_header: FullBoxHeader::new(u8::from(use_v1), 0),
-            entries: vec![
-                EditListEntry {
-                    segment_duration: start_delay_movie_ticks,
-                    media_time: -1,
-                    media_rate_integer: 1,
-                    media_rate_fraction: 0,
-                },
-                EditListEntry {
-                    segment_duration: media_duration_movie_ticks,
-                    media_time: 0,
-                    media_rate_integer: 1,
-                    media_rate_fraction: 0,
-                },
-            ],
-        },
     })
+}
+
+fn rle_ctts(negative: bool, offsets: &[i64]) -> Mp4AdapterResult<CompositionOffsetBox> {
+    let version = u8::from(negative);
+    let mut entries = if negative {
+        CttsEntries::V1(Vec::new())
+    } else {
+        CttsEntries::V0(Vec::new())
+    };
+    for run in timing_runs(offsets) {
+        let (sample_count, offset) = run?;
+        let invalid = |_| {
+            Mp4AdapterError::InvalidSampleTable(format!(
+                "composition offset {offset} does not fit ctts v{version}"
+            ))
+        };
+        match &mut entries {
+            CttsEntries::V0(v) => v.push(CttsEntryV0 {
+                sample_count,
+                sample_offset: u32::try_from(offset).map_err(invalid)?,
+            }),
+            CttsEntries::V1(v) => v.push(CttsEntryV1 {
+                sample_count,
+                sample_offset: i32::try_from(offset).map_err(invalid)?,
+            }),
+        }
+    }
+    Ok(CompositionOffsetBox {
+        full_header: FullBoxHeader::new(version, 0),
+        entries,
+    })
+}
+
+/// An edit is a presentation interval. Decode duration alone can cut off
+/// delayed pictures, and the last decoded picture need not be the last shown.
+fn track_presentation(
+    timing: &SampleTimings,
+    delay_ns: u64,
+    timescale: NonZeroU32,
+) -> Mp4AdapterResult<(u64, Option<EditBox>)> {
+    let overflow = || Mp4AdapterError::InvalidSampleTable("track presentation overflow".into());
+    let (first, end) = timing.presentation_bounds();
+    // Negative composition offsets stay signed in ctts. A normal elst entry
+    // begins at a non-negative media time (the sentinel -1 means empty).
+    let media_time = i64::try_from(first.max(0)).map_err(|_| overflow())?;
+    let start_ns = delay_ns
+        .checked_add(rescale_ticks_to_ns(media_time as u64, timescale.get()))
+        .ok_or_else(overflow)?;
+    let delay = rescale_ns_to_ticks(start_ns, MOVIE_TIMESCALE);
+    let span = u128::try_from(end - i128::from(media_time)).map_err(|_| overflow())?;
+    let duration =
+        u64::try_from((span * u128::from(MOVIE_TIMESCALE)).div_ceil(u128::from(timescale.get())))
+            .map_err(|_| overflow())?;
+    let total = delay.checked_add(duration).ok_or_else(overflow)?;
+    if delay == 0 && media_time == 0 {
+        return Ok((total, None));
+    }
+    let use_v1 = delay > u64::from(u32::MAX)
+        || duration > u64::from(u32::MAX)
+        || media_time > i64::from(i32::MAX);
+    let mut entries = Vec::with_capacity(2);
+    if delay != 0 {
+        entries.push(EditListEntry {
+            segment_duration: delay,
+            media_time: -1,
+            media_rate_integer: 1,
+            media_rate_fraction: 0,
+        });
+    }
+    entries.push(EditListEntry {
+        segment_duration: duration,
+        media_time,
+        media_rate_integer: 1,
+        media_rate_fraction: 0,
+    });
+    let elst = EditListBox {
+        full_header: FullBoxHeader::new(u8::from(use_v1), 0),
+        entries,
+    };
+    Ok((total, Some(EditBox { elst })))
 }
 
 fn write_mdat_header_64<W: Write>(writer: &mut W, total_box_size: u64) -> Mp4AdapterResult<()> {
@@ -290,7 +302,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         let acfg = self.audio_cfg.as_ref().ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable("missing audio config".to_owned())
         })?;
-        let timescale = acfg.timescale;
+        let timescale = acfg.timescale.get();
         let intrinsic_ticks = acfg.sample_ticks(info, payload);
         self.ensure_file_header()?;
         let track_start_ns = *self.audio_first_dts_ns.get_or_insert(info.timestamp_nano);
@@ -473,26 +485,22 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 .iter()
                 .map(|s| (s.dts_ticks, s.pts_ticks, s.intrinsic_duration_ticks))
                 .collect();
-            let SampleTimings {
-                durations,
-                ctts: ctts_info,
-                total_duration: media_duration_ticks,
-            } = compute_sample_timings(
+            let timings = compute_sample_timings(
                 &sample_points,
                 self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                 None,
             );
-            let track_duration_movie = u64::try_from(
-                (u128::from(media_duration_ticks) * u128::from(MOVIE_TIMESCALE))
-                    / u128::from(VIDEO_TIMESCALE),
-            )
-            .unwrap_or(u64::MAX);
             let delay_ns = self
                 .video_first_dts_ns
                 .unwrap_or(base_dts_ns)
                 .saturating_sub(base_dts_ns);
-            let delay_movie_ticks = rescale_ns_to_ticks(delay_ns, MOVIE_TIMESCALE);
-            let tkhd_duration = delay_movie_ticks.saturating_add(track_duration_movie);
+            let timescale = NonZeroU32::new(VIDEO_TIMESCALE).expect("video media clock");
+            let (tkhd_duration, edts) = track_presentation(&timings, delay_ns, timescale)?;
+            let SampleTimings {
+                durations,
+                total_duration: media_duration_ticks,
+                ctts: ctts_info,
+            } = timings;
             max_movie_duration = max_movie_duration.max(tkhd_duration);
 
             let sizes: Vec<u32> = self.video_samples.iter().map(|s| s.size).collect();
@@ -518,7 +526,6 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 vcfg.height.min(u32::from(u16::MAX)) as u16,
                 tkhd_duration,
             );
-            tkhd.duration = tkhd_duration;
             if tkhd.duration > u64::from(u32::MAX) {
                 tkhd.full_header.version = 1;
             }
@@ -529,14 +536,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 ),
                 creation_time: 0,
                 modification_time: 0,
-                timescale: NonZeroU32::new(VIDEO_TIMESCALE).expect("non-zero"),
+                timescale,
                 duration: media_duration_ticks,
                 language: *b"und",
             };
             tracks.push(TrackBox {
                 tkhd,
                 tref: None,
-                edts: build_edit_box(delay_movie_ticks, track_duration_movie),
+                edts,
                 mdia: MediaBox {
                     mdhd,
                     hdlr: HandlerBox::video("VideoHandler"),
@@ -548,8 +555,10 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                                 full_header: FullBoxHeader::new(0, 0),
                                 entries: self.video_entries.clone(),
                             },
-                            stts: rle_stts(&durations),
-                            ctts: ctts_info.map(|(neg, offs)| rle_ctts(neg, &offs)),
+                            stts: rle_stts(&durations)?,
+                            ctts: ctts_info
+                                .map(|(neg, offs)| rle_ctts(neg, &offs))
+                                .transpose()?,
                             stsc: rle_stsc(&self.video_samples),
                             stsz: SampleSizeBox {
                                 full_header: FullBoxHeader::new(0, 0),
@@ -580,23 +589,18 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 .iter()
                 .map(|s| (s.dts_ticks, s.pts_ticks, s.intrinsic_duration_ticks))
                 .collect();
-            let default_audio_step = acfg.default_sample_ticks.max(1);
-            let SampleTimings {
-                durations,
-                total_duration: media_duration_ticks,
-                ..
-            } = compute_sample_timings(&sample_points, default_audio_step, None);
-            let track_duration_movie = u64::try_from(
-                (u128::from(media_duration_ticks) * u128::from(MOVIE_TIMESCALE))
-                    / u128::from(acfg.timescale.max(1)),
-            )
-            .unwrap_or(u64::MAX);
+            let timings =
+                compute_sample_timings(&sample_points, acfg.default_sample_ticks.max(1), None);
             let delay_ns = self
                 .audio_first_dts_ns
                 .unwrap_or(base_dts_ns)
                 .saturating_sub(base_dts_ns);
-            let delay_movie_ticks = rescale_ns_to_ticks(delay_ns, MOVIE_TIMESCALE);
-            let tkhd_duration = delay_movie_ticks.saturating_add(track_duration_movie);
+            let (tkhd_duration, edts) = track_presentation(&timings, delay_ns, acfg.timescale)?;
+            let SampleTimings {
+                durations,
+                total_duration: media_duration_ticks,
+                ..
+            } = timings;
             max_movie_duration = max_movie_duration.max(tkhd_duration);
 
             let sizes: Vec<u32> = self.audio_samples.iter().map(|s| s.size).collect();
@@ -612,14 +616,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 ),
                 creation_time: 0,
                 modification_time: 0,
-                timescale: NonZeroU32::new(acfg.timescale.max(1)).expect("non-zero"),
+                timescale: acfg.timescale,
                 duration: media_duration_ticks,
                 language: *b"und",
             };
             tracks.push(TrackBox {
                 tkhd,
                 tref: None,
-                edts: build_edit_box(delay_movie_ticks, track_duration_movie),
+                edts,
                 mdia: MediaBox {
                     mdhd,
                     hdlr: HandlerBox::audio("SoundHandler"),
@@ -631,7 +635,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                                 full_header: FullBoxHeader::new(0, 0),
                                 entries: self.audio_entries.clone(),
                             },
-                            stts: rle_stts(&durations),
+                            stts: rle_stts(&durations)?,
                             ctts: None,
                             stsc: rle_stsc(&self.audio_samples),
                             stsz: SampleSizeBox {

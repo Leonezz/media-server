@@ -9,7 +9,7 @@ pub use file::Mp4Muxer;
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
 
-use std::io::Write;
+use std::{io::Write, num::NonZeroU32};
 
 use bytes::{Bytes, BytesMut};
 use codec_common::{audio::AudioFrameInfo, video::VideoFrameUnit};
@@ -72,7 +72,7 @@ pub(crate) struct MuxVideoConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct MuxAudioConfig {
     pub(crate) entry: SampleEntry,
-    pub(crate) timescale: u32,
+    pub(crate) timescale: NonZeroU32,
     pub(crate) default_sample_ticks: u32,
     pub(crate) is_opus: bool,
 }
@@ -89,8 +89,8 @@ impl MuxAudioConfig {
         }
         .max(1);
         info.duration_nano.map_or(packet, |duration| {
-            timing::rescale_ns_to_ticks(duration.get(), self.timescale).clamp(1, u64::from(packet))
-                as u32
+            timing::rescale_ns_to_ticks(duration.get(), self.timescale.get())
+                .clamp(1, u64::from(packet)) as u32
         })
     }
 }

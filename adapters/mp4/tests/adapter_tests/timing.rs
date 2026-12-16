@@ -1,6 +1,106 @@
 use super::*;
 
 #[test]
+fn mp4_does_not_replace_an_unrepresentable_composition_offset_with_zero() {
+    let base = build_h264_and_opus_test_frames();
+    // The unsigned offset fits v0 in the second case, but the following
+    // negative offset requires the entire table to use signed v1 entries.
+    for (first_pts, signed) in [(48_000_000_000_000, false), (24_000_000_000_000, true)] {
+        let mut output = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut output);
+        mux.write_frame(&base[0]).unwrap();
+        let mut frame = base[2].clone();
+        let MediaFrame::Video { frame_info, .. } = &mut frame else {
+            unreachable!()
+        };
+        frame_info.timestamp = MediaFrameTimestamp::new(first_pts, 0);
+        mux.write_frame(&frame).unwrap();
+        if signed {
+            let mut next = base[5].clone();
+            let MediaFrame::Video { frame_info, .. } = &mut next else {
+                unreachable!()
+            };
+            frame_info.timestamp = MediaFrameTimestamp::new(1, 33_333_333);
+            mux.write_frame(&next).unwrap();
+        }
+        assert!(matches!(
+            mux.finish(),
+            Err(mp4_adapter::errors::Mp4AdapterError::InvalidSampleTable(_))
+        ));
+    }
+}
+
+#[test]
+fn zero_aac_timescale_is_rejected_before_any_muxer_accepts_the_config() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::{
+        AudioSpecificConfig, sampling_frequency_index::SamplingFrequencyIndex,
+    };
+    let mut asc = AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap();
+    asc.sampling_frequency_index = SamplingFrequencyIndex::Escape;
+    asc.sampling_frequency = Some(0);
+    let config = AudioConfig::from(asc);
+    let frame = MediaFrame::AudioConfig {
+        timestamp_nano: 0,
+        audio_format: config.audio_format().unwrap(),
+        config: Box::new(config),
+    };
+    let mut file = Cursor::new(Vec::new());
+    let mut fragmented = Vec::new();
+    assert!(Mp4Muxer::new(&mut file).write_frame(&frame).is_err());
+    assert!(
+        Fmp4Muxer::new(&mut fragmented, Fmp4MuxConfig::default())
+            .write_frame(&frame)
+            .is_err()
+    );
+    assert!(file.into_inner().is_empty() && fragmented.is_empty());
+}
+
+#[test]
+fn delayed_b_frames_are_inside_the_mp4_presentation_edit_through_eos() {
+    // 120 fps with two frames of decoder delay. The reference picture with
+    // the greatest PTS precedes the last B-frame in decode order.
+    let base = build_h264_and_opus_test_frames();
+    for order in [&[0, 3, 1, 2][..], &[0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 11, 10]] {
+        let mut output = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut output);
+        for frame in [&base[0], &base[1], &base[3]] {
+            mux.write_frame(frame).unwrap();
+        }
+        let timestamp = |i: u64| 4_666_667 + i * 1_000_000_000 / 120;
+        for (i, &picture) in order.iter().enumerate() {
+            let mut frame = base[if i == 0 { 2 } else { 5 }].clone();
+            let MediaFrame::Video { frame_info, .. } = &mut frame else {
+                unreachable!()
+            };
+            frame_info.timestamp =
+                MediaFrameTimestamp::new(timestamp(picture + 2), timestamp(i as u64));
+            mux.write_frame(&frame).unwrap();
+        }
+        mux.finish().unwrap();
+        let boxes = extract_top_level_boxes(output.get_ref());
+        let (_, raw) = boxes.into_iter().find(|(t, _)| *t == FourCC::MOOV).unwrap();
+        let movie = MovieBox::decode_exact(raw).unwrap();
+        let track = &movie.tracks[0];
+        let edits = &track.edts.as_ref().unwrap().elst.entries;
+        assert_eq!(edits.len(), 2);
+        assert!(edits[0].is_empty());
+        let media = &edits[1];
+        let count = order.len() as u64;
+        let end = (count + 2) * 750;
+        assert!(
+            media.media_time as u64 + media.segment_duration * 90 >= end,
+            "an edit ending at the last DTS trims presented pictures"
+        );
+        assert_eq!(track.mdia.mdhd.duration, count * 750);
+        assert_eq!(media.media_time, 1_500);
+        assert_eq!(edits[0].segment_duration, 21);
+        assert_eq!(media.segment_duration, (count * 1_000).div_ceil(120));
+        assert_eq!(track.tkhd.duration, 21 + media.segment_duration);
+        assert_eq!(movie.mvhd.duration, track.tkhd.duration);
+    }
+}
+
+#[test]
 fn negative_cts_bframe_and_tkhd_delay_duration_and_esds_es_id_zero() {
     use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 
@@ -63,7 +163,7 @@ fn negative_cts_bframe_and_tkhd_delay_duration_and_esds_es_id_zero() {
         },
     ];
 
-    // 1. Standard Mp4Muxer: ctts v1 negative offset, tkhd.duration = delay + media_duration, esds es_id = 0
+    // 1. Standard Mp4Muxer: ctts v1 negative offset, tkhd.duration covers the displayed tail, esds es_id = 0
     let mut mp4_cur = Cursor::new(Vec::new());
     let mut mp4_mux = Mp4Muxer::new(&mut mp4_cur);
     for f in &frames {
@@ -77,9 +177,10 @@ fn negative_cts_bframe_and_tkhd_delay_duration_and_esds_es_id_zero() {
     let v_trak = &moov.tracks[0];
     let a_trak = &moov.tracks[1];
 
-    // Video media duration = 2 * 3000 ticks = 6000 ticks @ 90kHz => (6000 * 1000) / 90000 = 66 movie ticks;
-    // start delay = 200ms = 200 movie ticks => tkhd.duration = 266!
-    assert_eq!(v_trak.tkhd.duration, 266);
+    // Decode lasts 6,000 ticks, but the first picture is presented at tick
+    // 6,000 and lasts another 3,000. The edit must cover it after the 200 ms delay.
+    assert_eq!(v_trak.mdia.mdhd.duration, 6_000);
+    assert_eq!(v_trak.tkhd.duration, 300);
     let elst_sum: u64 = v_trak
         .edts
         .as_ref()

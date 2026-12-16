@@ -123,7 +123,7 @@ pub(super) fn build_fragmented_init_segment(
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {
                     full_header: FullBoxHeader::new(0, 0),
-                    timescale: NonZeroU32::new(acfg.timescale.max(1)).expect("non-zero"),
+                    timescale: acfg.timescale,
                     duration: 0,
                     ..MediaHeaderBox::default()
                 },
