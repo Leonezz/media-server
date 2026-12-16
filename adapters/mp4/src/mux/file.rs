@@ -253,7 +253,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         self.ensure_file_header()?;
         let track_start_ns = *self.video_first_dts_ns.get_or_insert(sample.dts_ns);
         let rel_dts_ns = sample.dts_ns.saturating_sub(track_start_ns);
-        let rel_pts_ns = i128::from(sample.pts_ns) - i128::from(track_start_ns);
+        let rel_pts_ns = sample.pts_ns - i128::from(track_start_ns);
 
         let mut dts_ticks = rescale_ns_to_ticks(rel_dts_ns, VIDEO_TIMESCALE);
         if dts_ticks < self.video_last_dts_ticks {
@@ -406,7 +406,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 let sample = BufferedSample {
                     ingested_at: frame_info.ingested_at,
                     dts_ns: frame_info.timestamp.dts(),
-                    pts_ns: frame_info.timestamp.pts(),
+                    pts_ns: i128::from(frame_info.timestamp.pts()),
                     is_sync: frame_info.frame_type == FrameType::KeyFrame,
                     gap_before: false,
                     intrinsic_duration_ticks: None,

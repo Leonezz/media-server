@@ -157,12 +157,15 @@ impl CmafSegmenter {
         Ok(Self {
             config,
             styp: encode_styp_box()?,
-            mux: FragmentMux::new(TrackSelection::Expected {
-                video: config.expect_video,
-                audio: config.expect_audio,
-                max_frames: config.max_pending_frames,
-                max_bytes: config.max_pending_bytes,
-            }),
+            mux: FragmentMux::new(
+                TrackSelection::Expected {
+                    video: config.expect_video,
+                    audio: config.expect_audio,
+                    max_frames: config.max_pending_frames,
+                    max_bytes: config.max_pending_bytes,
+                },
+                config.max_segment_bytes,
+            ),
             msn: 0,
             segment: OpenSegment::default(),
             previous_end_ns: None,
@@ -324,26 +327,7 @@ impl CmafSegmenter {
                 }
                 if cut != Cut::Keep {
                     self.ensure_init(&mut events)?;
-                    let boundary = match next.track {
-                        Track::Video { .. }
-                            if self.mux.base_ns.is_none_or(|base| {
-                                let floor = base.saturating_add(
-                                    self.segment
-                                        .end_ns
-                                        .max(self.previous_end_ns.unwrap_or_default()),
-                                );
-                                if self.mux.video.samples.is_empty() {
-                                    next.sample.dts_ns >= floor
-                                } else {
-                                    next.sample.dts_ns > floor
-                                }
-                            }) =>
-                        {
-                            Boundary::video_cut(&next)
-                        }
-                        _ => Boundary::before(&next),
-                    };
-                    self.flush_part(boundary, &mut events)?;
+                    self.flush_part(self.cut_boundary(&next), &mut events)?;
                     if let Cut::Segment { gap } = cut {
                         self.finish_segment(gap, &mut events);
                     }

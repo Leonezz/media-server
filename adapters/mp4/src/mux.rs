@@ -24,7 +24,6 @@ use crate::{
 
 pub(crate) const MOVIE_TIMESCALE: u32 = 1_000;
 pub(crate) const VIDEO_TIMESCALE: u32 = 90_000;
-pub(crate) const MAX_SAMPLE_STEP_NS: u64 = 500_000_000; // 500ms pre-flush A/V skew threshold
 pub(crate) const DEFAULT_FRAGMENT_DURATION_NS: u64 = 2_000_000_000; // 2s
 pub(crate) const DEFAULT_MAX_FRAGMENT_DURATION_NS: u64 = 10_000_000_000; // 10s ceiling
 pub(crate) const DEFAULT_MAX_FRAGMENT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB ceiling
@@ -100,7 +99,8 @@ impl MuxAudioConfig {
 pub(crate) struct BufferedSample {
     pub(crate) ingested_at: std::time::Instant,
     pub(crate) dts_ns: u64,
-    pub(crate) pts_ns: u64,
+    /// Presentation can precede the common origin when a track is rebased.
+    pub(crate) pts_ns: i128,
     pub(crate) is_sync: bool,
     /// A missing interval cannot be expressed by stretching the previous trun.
     pub(crate) gap_before: bool,
@@ -146,7 +146,7 @@ impl<W: Write> Fmp4Muxer<W> {
         Self {
             writer,
             config,
-            mux: FragmentMux::new(TrackSelection::Configured),
+            mux: FragmentMux::new(TrackSelection::Configured, config.max_fragment_bytes),
         }
     }
 
@@ -176,7 +176,6 @@ impl<W: Write> Fmp4Muxer<W> {
             Some(target.unwrap_or(0)),
             target.unwrap_or(DEFAULT_FRAGMENT_DURATION_NS),
             self.config.max_fragment_duration_ns,
-            self.config.max_fragment_bytes,
         ) {
             self.flush_fragment(Boundary::before(&next))?;
         }

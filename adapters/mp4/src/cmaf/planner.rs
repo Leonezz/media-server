@@ -1,7 +1,7 @@
 //! Decide cuts before committing the next sample. Lookahead affects the old
 //! tail only on a continuous track. A real gap is represented by the next tfdt.
 use super::CmafSegmenter;
-use crate::mux::{PendingSample, Track};
+use crate::mux::{Boundary, PendingSample, Track};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cut {
@@ -17,11 +17,7 @@ impl CmafSegmenter {
         let cfg = &self.config;
         let sample = &next.sample;
         let dts = sample.dts_ns;
-        let full = segment
-            .bytes
-            .saturating_add(mux.pending_bytes)
-            .saturating_add(sample.payload.len())
-            > cfg.max_segment_bytes;
+        let full = mux.exceeds_payload_limit(next, segment.bytes);
         let run_start = if !mux.initialized() {
             mux.video
                 .samples
@@ -66,30 +62,7 @@ impl CmafSegmenter {
         }
         // A track still catching up inside an already-published or post-gap
         // peer interval must buffer until media advances past the frontier.
-        let frontier_ns = mux
-            .base_ns
-            .map(|base| {
-                base.saturating_add(segment.end_ns.max(self.previous_end_ns.unwrap_or_default()))
-            })
-            .into_iter()
-            .chain(
-                (segment.parts.is_empty() && segment.discontinuity)
-                    .then(|| {
-                        [mux.video.samples.first(), mux.audio.samples.first()]
-                            .into_iter()
-                            .flatten()
-                            .map(|s| s.dts_ns)
-                            .max()
-                    })
-                    .flatten(),
-            )
-            .max();
-        if frontier_ns.is_some_and(|frontier| {
-            dts < frontier
-                || (dts == frontier
-                    && matches!(next.track, Track::Video { .. })
-                    && !mux.video.samples.is_empty())
-        }) {
+        if self.catching_up(next) {
             return Cut::Keep;
         }
         let part_due = mux.span_ns(dts) >= cfg.part_target_duration_ns;
@@ -133,6 +106,46 @@ impl CmafSegmenter {
                 }
             }
         }
+    }
+
+    /// Audio can cross a video cut only while the incoming picture advances
+    /// the published frontier. A forced cut during catch-up must release it.
+    pub(super) fn cut_boundary(&self, next: &PendingSample) -> Boundary {
+        if matches!(next.track, Track::Video { .. }) && !self.catching_up(next) {
+            self.mux.video_cut(next)
+        } else {
+            Boundary::before(next)
+        }
+    }
+
+    fn catching_up(&self, next: &PendingSample) -> bool {
+        let mux = &self.mux;
+        let segment = &self.segment;
+        let dts = next.sample.dts_ns;
+        let frontier_ns = mux
+            .base_ns
+            .map(|base| {
+                base.saturating_add(segment.end_ns.max(self.previous_end_ns.unwrap_or_default()))
+            })
+            .into_iter()
+            .chain(
+                (segment.parts.is_empty() && segment.discontinuity)
+                    .then(|| {
+                        [mux.video.samples.first(), mux.audio.samples.first()]
+                            .into_iter()
+                            .flatten()
+                            .map(|s| s.dts_ns)
+                            .max()
+                    })
+                    .flatten(),
+            )
+            .max();
+        frontier_ns.is_some_and(|frontier| {
+            dts < frontier
+                || (dts == frontier
+                    && matches!(next.track, Track::Video { .. })
+                    && !mux.video.samples.is_empty())
+        })
     }
 
     fn peer_covers(&self, next: &PendingSample) -> bool {

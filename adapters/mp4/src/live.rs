@@ -155,12 +155,15 @@ impl Fmp4StreamMuxEngine {
         }
         Ok(Self {
             config,
-            mux: FragmentMux::new(TrackSelection::Expected {
-                video: config.expect_video,
-                audio: config.expect_audio,
-                max_frames: config.max_pending_frames,
-                max_bytes: config.max_pending_bytes,
-            }),
+            mux: FragmentMux::new(
+                TrackSelection::Expected {
+                    video: config.expect_video,
+                    audio: config.expect_audio,
+                    max_frames: config.max_pending_frames,
+                    max_bytes: config.max_pending_bytes,
+                },
+                config.max_fragment_bytes,
+            ),
         })
     }
 
@@ -241,6 +244,7 @@ impl Fmp4StreamMuxEngine {
                 };
                 let video = matches!(next.track, Track::Video { .. });
                 let close_video = video
+                    && self.mux.ready()
                     && !self.mux.video.samples.is_empty()
                     && matches!(
                         self.config.fragment_mode,
@@ -249,20 +253,18 @@ impl Fmp4StreamMuxEngine {
                             ..
                         }
                     );
-                if self.mux.ready()
-                    && (close_video
-                        || self.mux.should_split(
-                            &next,
-                            keyframe_min_ns,
-                            audio_target_ns,
-                            self.config.max_fragment_duration_ns,
-                            self.config.max_fragment_bytes,
-                        ))
+                if close_video
+                    || self.mux.should_split(
+                        &next,
+                        keyframe_min_ns,
+                        audio_target_ns,
+                        self.config.max_fragment_duration_ns,
+                    )
                 {
                     // A packet already at the next video DTS belongs to
                     // the next chunk. Keep its native audio duration.
                     let boundary = if close_video {
-                        Boundary::video_cut(&next)
+                        self.mux.video_cut(&next)
                     } else {
                         Boundary::before(&next)
                     };

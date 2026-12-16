@@ -28,12 +28,14 @@ pub(crate) enum InitKind {
 
 #[derive(Default)]
 pub(crate) struct TrackBuffer {
+    pub(super) clock: Option<super::tracks::TrackClock>,
     pub(super) next_dts_ticks: u64,
     pub(crate) samples: Vec<BufferedSample>,
 }
 
 pub(crate) struct FragmentMux {
     pub(super) selection: TrackSelection,
+    pub(super) payload_limit: usize,
     pub(crate) video_cfg: Option<MuxVideoConfig>,
     pub(crate) audio_cfg: Option<MuxAudioConfig>,
     video_id: Option<u32>,
@@ -41,8 +43,6 @@ pub(crate) struct FragmentMux {
     pub(crate) video: TrackBuffer,
     pub(crate) audio: TrackBuffer,
     pub(crate) video_cadence: Cadence,
-    pub(super) video_shift_ns: u64,
-    pub(super) audio_shift_ns: u64,
     pub(super) audio_tail: Option<super::tracks::AudioTail>,
     pub(crate) pending_bytes: usize,
     pub(crate) base_ns: Option<u64>,
@@ -69,15 +69,6 @@ impl Boundary {
                 next_audio: next,
                 ..Self::default()
             },
-        }
-    }
-
-    /// At a video cut, audio at or beyond the incoming DTS belongs to the
-    /// next part. It is left in place, including on an encoding error.
-    pub(crate) fn video_cut(pending: &PendingSample) -> Self {
-        Self {
-            audio_before: Some(pending.sample.dts_ns),
-            ..Self::before(pending)
         }
     }
 
@@ -119,9 +110,10 @@ struct TrackFragment {
 }
 
 impl FragmentMux {
-    pub(crate) fn new(selection: TrackSelection) -> Self {
+    pub(crate) fn new(selection: TrackSelection, payload_limit: usize) -> Self {
         Self {
             selection,
+            payload_limit,
             video_cfg: None,
             audio_cfg: None,
             video_id: None,
@@ -129,8 +121,6 @@ impl FragmentMux {
             video: TrackBuffer::default(),
             audio: TrackBuffer::default(),
             video_cadence: Cadence::default(),
-            video_shift_ns: 0,
-            audio_shift_ns: 0,
             audio_tail: None,
             pending_bytes: 0,
             base_ns: None,
@@ -159,20 +149,57 @@ impl FragmentMux {
             .map_or(0, |start| dts_ns.saturating_sub(start))
     }
 
+    /// Include previously emitted parts of a CMAF segment when planning its next cut.
+    pub(crate) fn exceeds_payload_limit(&self, next: &PendingSample, prior: usize) -> bool {
+        prior
+            .saturating_add(self.pending_bytes)
+            .saturating_add(next.sample.payload.len())
+            > self.payload_limit
+    }
+
+    /// Audio starting at the next video DTS normally travels with the
+    /// next sample. A hard cut must leave enough room for that sample, even
+    /// when every buffered packet would otherwise stay on the new side.
+    pub(crate) fn video_cut(&self, next: &PendingSample) -> Boundary {
+        let dts = next.sample.dts_ns;
+        let available = self.payload_limit.saturating_sub(next.sample.payload.len());
+        if self.pending_bytes > available {
+            let audio = &self.audio.samples;
+            let split = audio.partition_point(|s| s.dts_ns < dts);
+            let retained = audio[split..]
+                .iter()
+                .map(|s| s.payload.len())
+                .sum::<usize>();
+            if retained > available {
+                return Boundary::before(next);
+            }
+        }
+        Boundary {
+            audio_before: Some(dts),
+            ..Boundary::before(next)
+        }
+    }
+
     pub(crate) fn should_split(
         &self,
         next: &PendingSample,
         keyframe_min_ns: Option<u64>,
         audio_target_ns: u64,
         max_duration_ns: u64,
-        max_bytes: usize,
     ) -> bool {
         let sample = &next.sample;
         if self.pending_samples() == 0 {
             return false;
         }
+        // Startup may wait for a second track, but only within the same
+        // hard payload budget as an initialized fragment.
+        if self.exceeds_payload_limit(next, 0) {
+            return true;
+        }
+        if !self.ready() {
+            return false;
+        }
         if sample.gap_before
-            || self.pending_bytes.saturating_add(sample.payload.len()) > max_bytes
             || (max_duration_ns > 0 && self.span_ns(sample.dts_ns) >= max_duration_ns)
         {
             return true;
@@ -354,10 +381,8 @@ fn prepare_track_fragment(
         let dts = rescale_ns_to_ticks(sample.dts_ns.saturating_sub(base_ns), timescale).max(cursor);
         // A cut on the other track may already have committed the input DTS.
         // Move presentation and decode times together, preserving signed CTS.
-        let offset = rescale_signed_ns_to_ticks(
-            i128::from(sample.pts_ns) - i128::from(sample.dts_ns),
-            timescale,
-        );
+        let offset =
+            rescale_signed_ns_to_ticks(sample.pts_ns - i128::from(sample.dts_ns), timescale);
         let pts = i64::try_from(dts)
             .ok()
             .and_then(|t| t.checked_add(offset))

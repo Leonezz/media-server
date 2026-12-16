@@ -1,6 +1,9 @@
 use super::*;
 use mp4_adapter::cmaf::CmafSegment;
 
+#[path = "gaps/epochs.rs"]
+mod epochs;
+
 fn samples(raw: &[u8], track_id: u32) -> Vec<(u64, u64)> {
     let mut samples = vec![];
     for (kind, bytes) in extract_top_level_boxes(raw) {
