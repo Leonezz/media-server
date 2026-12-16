@@ -180,7 +180,7 @@ pub(crate) async fn run_with_tap(
     tokio::pin!(limit);
     let mut frames_forwarded = 0;
     let mut reached_limit = false;
-    let mut sink_closed = false;
+    let mut unexpected_close = false;
     let mut permits = Vec::with_capacity(sinks.len());
     'forward: while !sinks.is_empty() {
         if max_frames.is_some_and(|max| frames_forwarded >= max) {
@@ -188,6 +188,7 @@ pub(crate) async fn run_with_tap(
             break;
         }
         let frame = tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
             _ = &mut limit => {
                 reached_limit = true;
@@ -202,6 +203,7 @@ pub(crate) async fn run_with_tap(
         // Reserve before delivery so a deadline cannot split one frame across outputs.
         for sink in &sinks {
             let permit = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break 'forward,
                 _ = &mut limit => {
                     reached_limit = true;
@@ -210,7 +212,9 @@ pub(crate) async fn run_with_tap(
                 permit = sink.tx.reserve() => permit,
             };
             let Ok(permit) = permit else {
-                sink_closed = true;
+                // The protocol can handle Stop and drop its receiver between
+                // polling cancellation and reserve(). Still join it for errors.
+                unexpected_close = !cancel.is_cancelled();
                 break 'forward;
             };
             permits.push(permit);
@@ -224,10 +228,10 @@ pub(crate) async fn run_with_tap(
         frames_forwarded += u64::from(media);
     }
     drop(permits);
-    if reached_limit || sink_closed || sinks.is_empty() {
+    if reached_limit || unexpected_close || sinks.is_empty() {
         source.stop.cancel();
     }
-    if sink_closed {
+    if unexpected_close {
         cancel.cancel();
     }
     source.rx.close();
@@ -236,7 +240,7 @@ pub(crate) async fn run_with_tap(
     let (source_result, results) = tokio::join!(source.task, futures::future::join_all(tasks));
     let source = join_result(source_result)?;
     let completed = results.into_iter().collect::<ClientResult<Vec<_>>>()?;
-    if sink_closed {
+    if unexpected_close {
         return Err(ClientError::Encoder("sink closed during delivery".into()));
     }
     let sinks = finish_sinks(completed, cancel, tap).await?;
@@ -371,6 +375,65 @@ mod tests {
             .await
             .unwrap();
         assert!(!cancel.is_cancelled());
+    }
+
+    // Park the pump in reserve(), then make the stop and the channel close
+    // visible in the same poll, as a protocol responding to Stop can do.
+    async fn close_during_reservation(
+        stop: bool,
+        outcome: ClientResult<()>,
+    ) -> ClientResult<PipelineReport> {
+        let cancel = CancellationToken::new();
+        let frame = MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Default::default(),
+        };
+        let (input, rx) = mpsc::channel(1);
+        input.try_send(frame.clone()).unwrap();
+        let source = MediaSourceHandle {
+            rx,
+            stop: cancel.child_token(),
+            keyframe_tx: None,
+            task: tokio::spawn(async { Ok(SourceReport::default()) }),
+        };
+        let (tx, output) = mpsc::channel(1);
+        tx.try_send(frame).unwrap();
+        let sink = MediaSinkHandle {
+            tx,
+            network: true,
+            task: tokio::spawn(async move {
+                outcome?;
+                Ok(SinkCompletion::Complete(SinkReport::default()))
+            }),
+        };
+        let pump = run_fanout_pump(source, vec![sink], None, None, cancel.clone());
+        tokio::pin!(pump);
+        assert!(futures::poll!(&mut pump).is_pending());
+        assert_eq!(input.capacity(), 1);
+        if stop {
+            cancel.cancel();
+        }
+        drop(output);
+        pump.await
+    }
+
+    #[tokio::test]
+    async fn requested_stop_during_reservation_is_not_an_unexpected_sink_close() {
+        for _ in 0..32 {
+            close_during_reservation(true, Ok(())).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unexpected_sink_close_and_protocol_failure_survive_shutdown() {
+        assert!(matches!(
+            close_during_reservation(false, Ok(())).await,
+            Err(ClientError::Encoder(message)) if message == "sink closed during delivery"
+        ));
+        assert!(matches!(
+            close_during_reservation(true, Err(ClientError::Timeout("publish drain"))).await,
+            Err(ClientError::Timeout("publish drain"))
+        ));
     }
 
     async fn cancel_during_drain(max_frames: Option<u64>) {
