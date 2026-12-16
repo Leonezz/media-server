@@ -41,6 +41,7 @@ pub(crate) struct FragmentMux {
     pub(crate) video: TrackBuffer,
     pub(crate) audio: TrackBuffer,
     pub(crate) video_cadence: Cadence,
+    pub(super) video_shift_ns: u64,
     pub(super) audio_tail: Option<super::tracks::AudioTail>,
     pub(crate) pending_bytes: usize,
     pub(crate) base_ns: Option<u64>,
@@ -59,7 +60,7 @@ impl Boundary {
     pub(crate) fn before(pending: &PendingSample) -> Self {
         let next = (!pending.sample.gap_before).then_some(pending.sample.dts_ns);
         match pending.track {
-            Track::Video(_) => Self {
+            Track::Video { .. } => Self {
                 next_video: next,
                 ..Self::default()
             },
@@ -127,6 +128,7 @@ impl FragmentMux {
             video: TrackBuffer::default(),
             audio: TrackBuffer::default(),
             video_cadence: Cadence::default(),
+            video_shift_ns: 0,
             audio_tail: None,
             pending_bytes: 0,
             base_ns: None,
@@ -174,7 +176,7 @@ impl FragmentMux {
             return true;
         }
         match next.track {
-            Track::Video(_) => {
+            Track::Video { .. } => {
                 sample.is_sync
                     && self.video.samples.first().is_some_and(|first| {
                         keyframe_min_ns

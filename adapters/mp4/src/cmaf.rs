@@ -317,7 +317,7 @@ impl CmafSegmenter {
                 // cadence alone would accept it as continuous lookahead.
                 if cut == (Cut::Segment { gap: true }) && !next.sample.gap_before {
                     next.sample.gap_before = true;
-                    if let Track::Video(cadence) = &mut next.track {
+                    if let Track::Video { cadence, .. } = &mut next.track {
                         *cadence = self.mux.video_cadence;
                         cadence.last_ns = Some(next.sample.dts_ns);
                     }
@@ -325,7 +325,7 @@ impl CmafSegmenter {
                 if cut != Cut::Keep {
                     self.ensure_init(&mut events)?;
                     let boundary = match next.track {
-                        Track::Video(_)
+                        Track::Video { .. }
                             if self.mux.base_ns.is_none_or(|base| {
                                 let floor = self
                                     .segment

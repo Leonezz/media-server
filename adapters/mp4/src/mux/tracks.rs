@@ -27,14 +27,14 @@ pub(crate) enum TrackSelection {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Track {
-    Video(Cadence),
+    Video { cadence: Cadence, shift_ns: u64 },
     Audio { step_ns: u64 },
 }
 
 impl Track {
     pub(crate) fn step_ns(self) -> u64 {
         match self {
-            Self::Video(cadence) => cadence.step_ns(),
+            Self::Video { cadence, .. } => cadence.step_ns(),
             Self::Audio { step_ns } => step_ns,
         }
     }
@@ -147,25 +147,34 @@ impl FragmentMux {
                 }
                 let raw_dts_ns = frame_info.timestamp.dts();
                 let raw_pts_ns = frame_info.timestamp.pts();
-                let dts_ns = match (self.video_cadence.last_ns, self.base_ns) {
-                    (None, Some(base_ns)) if raw_dts_ns < base_ns => self
-                        .audio
-                        .samples
-                        .first()
-                        .map(|sample| sample.dts_ns)
-                        .or_else(|| self.audio_end_ns())
-                        .unwrap_or(base_ns)
-                        .max(base_ns),
-                    _ => raw_dts_ns,
+                // Only a first sample predating the already committed origin
+                // needs a new anchor. Translate the whole track once, preserving
+                // frame intervals and signed CTS across fragment boundaries.
+                let shift_ns = match (self.video_cadence.last_ns, self.base_ns) {
+                    (None, Some(base_ns)) if raw_dts_ns < base_ns => {
+                        self.audio
+                            .samples
+                            .first()
+                            .map(|sample| sample.dts_ns)
+                            .or_else(|| self.audio_end_ns())
+                            .unwrap_or(base_ns)
+                            .max(base_ns)
+                            - raw_dts_ns
+                    }
+                    _ => self.video_shift_ns,
                 };
-                let pts_ns = if dts_ns > raw_dts_ns {
-                    raw_pts_ns.saturating_add(dts_ns - raw_dts_ns)
-                } else {
-                    raw_pts_ns
+                let translate = |ns: u64| {
+                    ns.checked_add(shift_ns).ok_or_else(|| {
+                        Mp4AdapterError::InvalidFragment(
+                            "video timestamp overflow after rebasing".into(),
+                        )
+                    })
                 };
+                let dts_ns = translate(raw_dts_ns)?;
+                let pts_ns = translate(raw_pts_ns)?;
                 let (cadence, gap) = self.video_cadence.after(dts_ns);
                 Ok(Input::Sample(PendingSample {
-                    track: Track::Video(cadence),
+                    track: Track::Video { cadence, shift_ns },
                     sample: BufferedSample {
                         ingested_at: frame_info.ingested_at,
                         dts_ns,
@@ -241,8 +250,9 @@ impl FragmentMux {
     pub(crate) fn push(&mut self, pending: PendingSample) {
         self.pending_bytes += pending.sample.payload.len();
         match pending.track {
-            Track::Video(cadence) => {
+            Track::Video { cadence, shift_ns } => {
                 self.video_cadence = cadence;
+                self.video_shift_ns = shift_ns;
                 self.video.samples.push(pending.sample);
             }
             Track::Audio { step_ns } => {

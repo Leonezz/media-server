@@ -87,14 +87,14 @@ impl CmafSegmenter {
         if frontier_ns.is_some_and(|frontier| {
             dts < frontier
                 || (dts == frontier
-                    && matches!(next.track, Track::Video(_))
+                    && matches!(next.track, Track::Video { .. })
                     && !mux.video.samples.is_empty())
         }) {
             return Cut::Keep;
         }
         let part_due = mux.span_ns(dts) >= cfg.part_target_duration_ns;
         match next.track {
-            Track::Video(_) => {
+            Track::Video { .. } => {
                 let has_video = !segment.parts.is_empty() || !mux.video.samples.is_empty();
                 let resume = mux.video_cadence.last_ns.is_some()
                     && mux.video.samples.is_empty()
@@ -148,7 +148,7 @@ impl CmafSegmenter {
             return true;
         }
         match next.track {
-            Track::Video(_) => self.mux.audio_end_ns().is_some_and(|end| end >= dts),
+            Track::Video { .. } => self.mux.audio_end_ns().is_some_and(|end| end >= dts),
             Track::Audio { .. } => {
                 self.mux.video_cadence.last_ns.is_some_and(|last| {
                     last.saturating_add(self.mux.video_cadence.step_ns()) >= dts

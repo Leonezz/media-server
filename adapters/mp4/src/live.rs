@@ -239,7 +239,7 @@ impl Fmp4StreamMuxEngine {
                         ..
                     } => (None, max_fragment_duration_ns),
                 };
-                let video = matches!(next.track, Track::Video(_));
+                let video = matches!(next.track, Track::Video { .. });
                 let close_video = video
                     && !self.mux.video.samples.is_empty()
                     && matches!(

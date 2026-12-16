@@ -269,6 +269,131 @@ fn startup_holes_do_not_freeze_tracks_or_inflate_part_duration() {
 }
 
 #[test]
+fn late_first_video_preserves_frame_spacing_and_signed_cts_after_audio_flush() {
+    let base = build_h264_and_opus_test_frames();
+    for (first_ms, anchor) in [(900, 19_800), (999, 19_800), (1000, 0), (1240, 21_600)] {
+        let mut mux = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+        let mut raw = vec![];
+        for frame in &base[..2] {
+            mux.push_frame(frame).unwrap();
+        }
+        for ms in (1000..=1200).step_by(20) {
+            if let Some(chunk) = mux.push_frame(&at(&base[3], ms)).unwrap() {
+                raw.extend_from_slice(&chunk);
+            }
+        }
+        assert_eq!(samples(&raw, 2).last(), Some(&(9_600, 960)));
+        for i in 0..11 {
+            let ms = first_ms + i * 40;
+            let mut frame = at(&base[if i == 0 { 2 } else { 5 }], ms);
+            let MediaFrame::Video { frame_info, .. } = &mut frame else {
+                unreachable!()
+            };
+            frame_info
+                .timestamp
+                .set_pts_ms(if i % 2 == 0 { ms + 10 } else { ms - 10 });
+            if let Some(chunk) = mux.push_frame(&frame).unwrap() {
+                raw.extend_from_slice(&chunk);
+            }
+        }
+        if let Some(chunk) = mux.flush().unwrap() {
+            raw.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            samples(&raw, 1),
+            (0..11)
+                .map(|i| (anchor + i * 3600, 3600))
+                .collect::<Vec<_>>()
+        );
+        let mut offsets = vec![];
+        for (kind, bytes) in extract_top_level_boxes(&raw) {
+            if kind == FourCC::MOOF {
+                for traf in MovieFragmentBox::decode_exact(bytes).unwrap().trafs {
+                    if traf.tfhd.track_id == 1 {
+                        offsets.extend(
+                            traf.truns
+                                .into_iter()
+                                .flat_map(|run| run.samples)
+                                .map(|sample| sample.composition_time_offset.unwrap_or_default()),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            offsets,
+            [900, -900].into_iter().cycle().take(11).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn rejected_late_video_does_not_commit_its_clock() {
+    let base = build_h264_and_opus_test_frames();
+    let mut mux = Fmp4StreamMuxEngine::new(Default::default()).unwrap();
+    for frame in &base[..2] {
+        mux.push_frame(frame).unwrap();
+    }
+    for ms in (1000..=1200).step_by(20) {
+        mux.push_frame(&at(&base[3], ms)).unwrap();
+    }
+    let mut invalid = at(&base[2], 900);
+    let MediaFrame::Video { frame_info, .. } = &mut invalid else {
+        unreachable!()
+    };
+    frame_info.timestamp.set_pts(u64::MAX);
+    assert!(matches!(
+        mux.push_frame(&invalid),
+        Err(mp4_adapter::errors::Mp4AdapterError::InvalidFragment(_))
+    ));
+    let mut video = vec![];
+    for (idx, ms) in [(2, 990), (5, 1030)] {
+        if let Some(chunk) = mux.push_frame(&at(&base[idx], ms)).unwrap() {
+            video.extend(samples(&chunk, 1));
+        }
+    }
+    if let Some(chunk) = mux.flush().unwrap() {
+        video.extend(samples(&chunk, 1));
+    }
+    assert_eq!(video, [(19_800, 3600), (23_400, 3600)]);
+}
+
+#[test]
+fn late_first_video_keeps_one_clock_across_cmaf_segments() {
+    let base = build_h264_and_opus_test_frames();
+    let mut mux = CmafSegmenter::new(CmafSegmenterConfig {
+        max_segment_duration_ns: 300_000_000,
+        target_segment_duration_ns: 300_000_000,
+        min_segment_duration_ns: 200_000_000,
+        part_target_duration_ns: 100_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut events = vec![];
+    for frame in &base[..2] {
+        events.extend(mux.push_frame(frame).unwrap());
+    }
+    for ms in (1000..=1340).step_by(20) {
+        events.extend(mux.push_frame(&at(&base[3], ms)).unwrap());
+    }
+    for i in 0..13 {
+        events.extend(
+            mux.push_frame(&at(&base[if i == 0 { 2 } else { 5 }], 900 + i * 40))
+                .unwrap(),
+        );
+    }
+    events.extend(mux.finish().unwrap());
+    let segments = completed(events);
+    let video: Vec<_> = segments.iter().flat_map(|s| samples(&s.bytes, 1)).collect();
+    assert_eq!(
+        video,
+        (0..13)
+            .map(|i| (27_000 + i * 3600, 3600))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn late_tracks_cannot_reopen_published_intervals() {
     let base = build_h264_and_opus_test_frames();
     let delayed_video = [(2, 0), (5, 40)]
