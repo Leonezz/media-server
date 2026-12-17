@@ -2,16 +2,20 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use client_utils::tap::WireTap;
 use futures::{
-    SinkExt, StreamExt,
+    StreamExt,
     stream::{self, BoxStream},
 };
 use tokio::{net::TcpStream, sync::mpsc, time};
-use tokio_util::{bytes::Bytes, codec::Framed, task::AbortOnDropHandle};
+use tokio_util::{
+    bytes::{Bytes, BytesMut},
+    codec::{Encoder, FramedRead},
+    task::AbortOnDropHandle,
+};
 use webrtc_formats::{rfc4571::Rfc4571Framed, sdp_extension::rfc8445::Candidate};
 use webrtc_proto::transport::{TransportId, WriteError};
 
@@ -39,10 +43,11 @@ pub(super) struct Tcp {
     rx: mpsc::Receiver<Incoming>,
     dials: BoxStream<'static, (SocketAddr, Option<TcpStream>)>,
     fallback: bool,
+    write_timeout: Duration,
 }
 
 impl Tcp {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(write_timeout: Duration) -> Self {
         let (tx, rx) = mpsc::channel(QUEUE_CAP);
         Self {
             connections: HashMap::new(),
@@ -51,6 +56,7 @@ impl Tcp {
             rx,
             dials: stream::empty().boxed(),
             fallback: false,
+            write_timeout,
         }
     }
 
@@ -116,14 +122,14 @@ impl Tcp {
                     let id = self.next_id;
                     self.next_id += 1;
                     let _ = stream.set_nodelay(true);
-                    engine.register_tcp_active_connection(Instant::now(), id, local, peer)?;
+                    engine.register_tcp_active_connection(time::Instant::now().into_std(), id, local, peer)?;
                     self.attach(id, peer, stream);
                 }
             }
             Some(event) = self.rx.recv() => match event {
                 Incoming::Frame(id, data) => {
                     if let Some(conn) = self.connections.get(&id) {
-                        engine.handle_packet(Instant::now(), TransportId::Tcp(id), conn.peer, &data)?;
+                        engine.handle_packet(time::Instant::now().into_std(), TransportId::Tcp(id), conn.peer, &data)?;
                     }
                 }
                 Incoming::Closed(id) => {
@@ -136,7 +142,13 @@ impl Tcp {
 
     fn attach(&mut self, id: u64, peer: SocketAddr, stream: TcpStream) {
         let (outbound, rx) = mpsc::channel(QUEUE_CAP);
-        let worker = AbortOnDropHandle::new(tokio::spawn(forward(stream, id, self.tx.clone(), rx)));
+        let worker = AbortOnDropHandle::new(tokio::spawn(forward(
+            stream,
+            id,
+            self.tx.clone(),
+            rx,
+            self.write_timeout,
+        )));
         self.connections.insert(
             id,
             Connection {
@@ -174,18 +186,49 @@ async fn forward(
     id: u64,
     tx: mpsc::Sender<Incoming>,
     mut outbound: mpsc::Receiver<Bytes>,
+    write_timeout: Duration,
 ) -> Result<(), WriteError> {
-    let mut framed = Framed::new(stream, Rfc4571Framed::default());
+    use tokio::io::AsyncWriteExt;
+    let mut codec = Rfc4571Framed::default();
+    let mut framed = FramedRead::new(stream, codec);
+    let mut buffer = BytesMut::new();
+    let mut error = WriteError::Closed;
+    let mut read_eof = false;
     loop {
         tokio::select! {
-            incoming = framed.next(), if !tx.is_closed() => {
-                let Some(Ok(frame)) = incoming else { break };
-                if frame.is_empty() { tokio::task::yield_now().await; continue; }
-                let _ = tx.send(Incoming::Frame(id, frame.freeze())).await;
+            incoming = framed.next(), if !read_eof => {
+                match incoming {
+                    Some(Ok(frame)) => {
+                        if frame.is_empty() {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        if !tx.is_closed() {
+                            let _ = tx.send(Incoming::Frame(id, frame.freeze())).await;
+                        }
+                    }
+                    Some(Err(_)) | None => {
+                        if tx.is_closed() {
+                            read_eof = true;
+                        } else {
+                            break;
+                        }
+                    }
+                }
             }
             outgoing = outbound.recv() => {
-                let Some(bytes) = outgoing else { return Ok(()) };
-                if framed.send(bytes).await.is_err() {
+                let Some(bytes) = outgoing else {
+                    let _ = time::timeout(write_timeout, framed.get_mut().shutdown()).await;
+                    while let Ok(n) = framed.get_ref().try_read(&mut [0u8; 2048]) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    return Ok(());
+                };
+                if codec.encode(bytes, &mut buffer).is_err() { break; }
+                if let Err(e) = write_packet(framed.get_mut(), &mut buffer, write_timeout).await {
+                    error = e;
                     break;
                 }
             }
@@ -193,25 +236,74 @@ async fn forward(
     }
     drop(outbound);
     let _ = tx.send(Incoming::Closed(id)).await;
-    Err(WriteError::Closed)
+    Err(error)
+}
+
+async fn write_packet(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &mut BytesMut,
+    idle: Duration,
+) -> Result<(), WriteError> {
+    use tokio::io::AsyncWriteExt;
+    while !bytes.is_empty() {
+        let n = time::timeout(idle, writer.write_buf(bytes))
+            .await
+            .map_err(|_| WriteError::Timeout)?
+            .map_err(|_| WriteError::Closed)?;
+        if n == 0 {
+            return Err(WriteError::Closed);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn tcp_writer_renews_on_partial_writes_but_stops_when_the_peer_stalls() {
+        use tokio::io::AsyncReadExt;
+        let (mut writer, mut peer) = tokio::io::duplex(1);
+        let mut bytes = BytesMut::from(&b"abcd"[..]);
+        let (result, ()) = tokio::join!(
+            write_packet(&mut writer, &mut bytes, Duration::from_secs(1)),
+            async {
+                for expected in b"ab" {
+                    time::sleep(Duration::from_millis(700)).await;
+                    assert_eq!(peer.read_u8().await.unwrap(), *expected);
+                }
+            }
+        );
+        assert_eq!(result, Err(WriteError::Timeout));
+        assert_eq!(&bytes[..], b"d");
+        assert_eq!(peer.read_u8().await.unwrap(), b'c');
+    }
+
     #[tokio::test]
     async fn publication_drain_waits_for_the_selected_tcp_writer() {
+        use tokio_util::codec::FramedWrite;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = listener.local_addr().unwrap();
-        let (client, server) = tokio::join!(TcpStream::connect(peer), listener.accept());
-        let mut tcp = Tcp::new();
-        tcp.attach(1, peer, client.unwrap());
+        let (client, (server, _)) =
+            tokio::try_join!(TcpStream::connect(peer), listener.accept()).unwrap();
+        let mut tcp = Tcp::new(Duration::from_secs(5));
+        tcp.attach(1, peer, client);
         let tail = Bytes::from_static(b"last frame");
-        tcp.sender(1).unwrap().try_send(tail.clone()).unwrap();
-        let mut framed = Framed::new(server.unwrap().0, Rfc4571Framed::default());
+        let (srv_rx, srv_tx) = server.into_split();
+        let mut framed = FramedRead::new(srv_rx, Rfc4571Framed::default());
+        let mut srv_writer = FramedWrite::new(srv_tx, Rfc4571Framed::default());
         time::timeout(Duration::from_secs(2), async {
             tcp.stop_reading();
+            // Deliver RTCP bytes while the client is draining with `rx` closed so
+            // `forward` must discard unread inbound data rather than resetting TCP.
+            use futures::SinkExt;
+            srv_writer
+                .send(Bytes::from_static(b"rtcp-rr-during-drain"))
+                .await
+                .unwrap();
+            time::sleep(Duration::from_millis(10)).await;
+            tcp.sender(1).unwrap().try_send(tail.clone()).unwrap();
             tcp.finish(Some(TransportId::Tcp(1))).await.unwrap();
             assert_eq!(framed.next().await.unwrap().unwrap(), tail);
             assert!(framed.next().await.is_none());

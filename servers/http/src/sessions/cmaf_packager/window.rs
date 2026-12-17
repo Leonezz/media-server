@@ -1,0 +1,612 @@
+//! In-memory sliding-window CMAF segment, LL-HLS partial-segment, and LL-DASH snapshot store.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::OnceLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use tokio_util::bytes::Bytes;
+
+use dash_formats::types::SegmentTimelineEntry;
+use hls_formats::{
+    playlist::MediaPlaylist,
+    types::{
+        InitMap, MediaSegment, PartInf, PartialSegment, PreloadHint, PreloadHintType, ServerControl,
+    },
+};
+use mp4_adapter::{
+    cmaf::{CmafInitSegment, CmafPart, CmafSegment},
+    mux::encode_styp_box,
+};
+
+#[derive(Debug, Clone)]
+pub struct DashWindowSnapshot {
+    pub init: CmafInitSegment,
+    pub bandwidth_bps: u64,
+    pub availability_start_unix_ms: i64,
+    pub start_number: u64,
+    pub timeline: Vec<SegmentTimelineEntry>,
+    pub all_segments_independent: bool,
+    pub ended: bool,
+    pub target_seg_ms: u64,
+    pub part_target_ms: u64,
+    pub window_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CmafCursor {
+    pub init_ready: bool,
+    pub latest_msn: Option<u64>,
+    pub latest_part: Option<(u64, u32)>,
+    pub current_msn: u64,
+    pub ended: bool,
+    pub failed: bool,
+    pub closed: bool,
+}
+
+impl CmafCursor {
+    pub(super) fn media_ready(self) -> bool {
+        self.init_ready && (self.latest_part.is_some() || self.latest_msn.is_some())
+    }
+}
+
+#[derive(Debug)]
+pub struct CmafWindow {
+    window_segments: usize,
+    part_window_segments: u64,
+    latched_hls_target_duration: OnceLock<u64>,
+    dash_anchor: OnceLock<i64>,
+    evicted_end_ms: u64,
+    discontinuity_sequence: u64,
+    max_observed_part_ns: u64,
+    pub(super) styp_bytes: Bytes,
+    estimated_start_unix_ms: i64,
+    pub(super) init: Option<CmafInitSegment>,
+    segments: VecDeque<CmafSegment>,
+    part_cache: BTreeMap<(u64, u32), CmafPart>,
+    segment_part_counts: BTreeMap<u64, u32>,
+    pub cursor: CmafCursor,
+}
+
+#[inline]
+const fn ns_to_ms_round(ns: u64) -> u64 {
+    ns.saturating_add(500_000) / 1_000_000
+}
+
+/// Project absolute endpoints onto the MPD timescale. When a sub-millisecond
+/// segment needs a whole tick, carry its end forward even after eviction.
+fn dash_interval(start_ns: u64, end_ns: u64, floor_ms: u64, min_ms: u64) -> (u64, u64) {
+    let start = ns_to_ms_round(start_ns).max(floor_ms);
+    let end = ns_to_ms_round(end_ns).max(start.saturating_add(min_ms));
+    (start, end)
+}
+
+impl CmafWindow {
+    pub fn new(window_segments: usize) -> Self {
+        debug_assert!((2..=128).contains(&window_segments));
+        Self {
+            window_segments,
+            part_window_segments: 3,
+            latched_hls_target_duration: OnceLock::new(),
+            dash_anchor: OnceLock::new(),
+            evicted_end_ms: 0,
+            discontinuity_sequence: 0,
+            max_observed_part_ns: 0,
+            styp_bytes: encode_styp_box().unwrap_or_default(),
+            estimated_start_unix_ms: now_unix_ms(),
+            init: None,
+            segments: VecDeque::new(),
+            part_cache: BTreeMap::new(),
+            segment_part_counts: BTreeMap::new(),
+            cursor: CmafCursor::default(),
+        }
+    }
+
+    pub fn set_init(&mut self, init: CmafInitSegment) {
+        if self.segments.is_empty() && self.active_part_count() == 0 {
+            self.estimated_start_unix_ms = now_unix_ms();
+        }
+        self.init = Some(init);
+        self.cursor.init_ready = true;
+    }
+
+    fn active_parts(&self) -> impl DoubleEndedIterator<Item = &CmafPart> {
+        let msn = self.cursor.current_msn;
+        self.part_cache
+            .range((msn, 0)..=(msn, u32::MAX))
+            .map(|(_, part)| part)
+    }
+
+    pub(super) fn active_part_count(&self) -> usize {
+        match self.cursor.latest_part {
+            Some((msn, index)) if msn == self.cursor.current_msn => index as usize + 1,
+            _ => 0,
+        }
+    }
+
+    fn observe_end(&mut self, end_ns: u64) {
+        if self.dash_anchor.get().is_some() {
+            return;
+        }
+        let elapsed_ms = i64::try_from(ns_to_ms_round(end_ns)).unwrap_or(i64::MAX);
+        self.estimated_start_unix_ms = self
+            .estimated_start_unix_ms
+            .min(now_unix_ms().saturating_sub(elapsed_ms));
+    }
+
+    pub fn push_part(&mut self, part: CmafPart) {
+        let key = (part.msn, part.part_index);
+        self.max_observed_part_ns = self.max_observed_part_ns.max(part.duration_ns);
+        self.observe_end(part.start_ns.saturating_add(part.duration_ns));
+        self.part_cache.insert(key, part);
+        self.cursor.latest_part = Some(key);
+    }
+
+    pub fn push_segment(&mut self, seg: CmafSegment) {
+        let msn = seg.msn;
+        let part_count = seg.parts.len() as u32;
+        for p in &seg.parts {
+            self.max_observed_part_ns = self.max_observed_part_ns.max(p.duration_ns);
+        }
+        self.observe_end(seg.start_ns.saturating_add(seg.duration_ns));
+        self.segments.push_back(seg);
+        while self.segments.len() > self.window_segments {
+            let old = self.segments.pop_front().expect("window is over capacity");
+            self.discontinuity_sequence += u64::from(old.discontinuity);
+            self.evicted_end_ms = dash_interval(
+                old.start_ns,
+                old.start_ns.saturating_add(old.duration_ns),
+                self.evicted_end_ms,
+                1,
+            )
+            .1;
+        }
+        self.cursor.latest_msn = Some(msn);
+        self.cursor.current_msn = msn + 1;
+
+        self.segment_part_counts.insert(msn, part_count);
+        let max_retained_counts = (self.window_segments as u64)
+            .saturating_mul(2)
+            .max(self.part_window_segments + 2);
+        let min_count_msn = msn.saturating_sub(max_retained_counts);
+        self.segment_part_counts.retain(|&k, _| k >= min_count_msn);
+
+        let min_part_msn = msn.saturating_sub(self.part_window_segments);
+        self.part_cache
+            .retain(|&(p_msn, _), _| p_msn >= min_part_msn);
+    }
+
+    pub fn mark_ended(&mut self) {
+        self.cursor.ended = true;
+    }
+
+    pub fn mark_failed(&mut self) {
+        self.cursor.failed = true;
+    }
+
+    pub fn mark_closed(&mut self) {
+        self.cursor.closed = true;
+    }
+
+    /// Returns `true` only when every retained segment (and the first part of any in-progress
+    /// active segment) begins with an independent random-access point (SAP type 1).
+    pub fn all_segments_independent(&self) -> bool {
+        self.segments.iter().all(|s| s.independent)
+            && self.active_parts().next().is_none_or(|p| p.independent)
+    }
+
+    #[inline]
+    pub fn finalized_part_count(&self, msn: u64) -> Option<u32> {
+        self.segment_part_counts.get(&msn).copied()
+    }
+
+    pub fn estimated_bandwidth_bps(&self) -> u64 {
+        let mut total_bytes = 0u64;
+        let mut total_ns = 0u64;
+        for seg in &self.segments {
+            total_bytes = total_bytes.saturating_add(seg.bytes.len() as u64);
+            total_ns = total_ns.saturating_add(seg.duration_ns);
+        }
+        if total_ns == 0 {
+            for part in self.part_cache.values() {
+                total_bytes = total_bytes.saturating_add(part.raw_moof_mdat.len() as u64);
+                total_ns = total_ns.saturating_add(part.duration_ns);
+            }
+        }
+        if total_ns == 0 || total_bytes == 0 {
+            return 1_500_000;
+        }
+        let bps = (u128::from(total_bytes) * 8 * 1_000_000_000) / u128::from(total_ns);
+        u64::try_from(bps).unwrap_or(u64::MAX).max(100_000)
+    }
+
+    pub fn get_segment_bytes(&self, msn: u64) -> Option<Bytes> {
+        self.segments
+            .iter()
+            .find(|seg| seg.msn == msn)
+            .map(|seg| seg.bytes.clone())
+    }
+
+    pub fn get_part_bytes(&self, msn: u64, part_index: u32) -> Option<Bytes> {
+        self.part_cache
+            .get(&(msn, part_index))
+            .map(|p| p.bytes.clone())
+    }
+
+    pub fn get_part_raw_moof_mdat(&self, msn: u64, part_index: u32) -> Option<Bytes> {
+        self.part_cache
+            .get(&(msn, part_index))
+            .map(|p| p.raw_moof_mdat.clone())
+    }
+
+    pub fn dash_snapshot(
+        &self,
+        configured_target_seg_ns: u64,
+        configured_part_target_ns: u64,
+    ) -> Option<DashWindowSnapshot> {
+        let init = self.init.clone()?;
+        let start_number = self
+            .segments
+            .front()
+            .map_or(self.cursor.current_msn, |s| s.msn);
+        let target_seg_ms = ns_to_ms_round(configured_target_seg_ns).max(1);
+        let part_target_ms = ns_to_ms_round(configured_part_target_ns).max(1);
+
+        // Round absolute boundaries once. A gap belongs to neither adjacent segment.
+        let mut timeline = Vec::with_capacity(self.segments.len() + 1);
+        let mut floor_ms = self.evicted_end_ms;
+        let mut append = |start_ns, end_ns, minimum_ms| {
+            let (start, end) = dash_interval(start_ns, end_ns, floor_ms, minimum_ms);
+            floor_ms = end;
+            timeline.push(SegmentTimelineEntry {
+                t: Some(start),
+                d: end - start,
+                r: None,
+            });
+        };
+        for seg in &self.segments {
+            append(
+                seg.start_ns,
+                seg.start_ns.saturating_add(seg.duration_ns),
+                1,
+            );
+        }
+        if !self.cursor.ended {
+            let mut parts = self.active_parts();
+            if let Some(first) = parts.next() {
+                let last = parts.next_back().unwrap_or(first);
+                append(
+                    first.start_ns,
+                    last.start_ns.saturating_add(last.duration_ns),
+                    target_seg_ms,
+                );
+            }
+        }
+        let first = timeline.first()?.t?;
+        let last = timeline.last()?;
+        // The period spans any time gaps, even though each S@d covers only emitted media.
+        let window_duration_ms = last.t?.saturating_add(last.d).saturating_sub(first);
+
+        Some(DashWindowSnapshot {
+            init,
+            bandwidth_bps: self.estimated_bandwidth_bps(),
+            availability_start_unix_ms: *self
+                .dash_anchor
+                .get_or_init(|| self.estimated_start_unix_ms),
+            start_number,
+            timeline,
+            all_segments_independent: self.all_segments_independent(),
+            ended: self.cursor.ended,
+            target_seg_ms,
+            part_target_ms,
+            window_duration_ms: window_duration_ms.max(1),
+        })
+    }
+
+    pub fn render_hls_media_playlist(
+        &self,
+        configured_part_target_ns: u64,
+        configured_target_seg_ns: u64,
+        configured_max_seg_ns: u64,
+        asset_prefix: &str,
+        query_suffix: &str,
+    ) -> MediaPlaylist {
+        let media_sequence = self
+            .segments
+            .front()
+            .map_or(self.cursor.current_msn, |s| s.msn);
+
+        let min_part_msn = self
+            .cursor
+            .current_msn
+            .saturating_sub(self.part_window_segments);
+        let max_part_ns = configured_part_target_ns.max(self.max_observed_part_ns);
+        // RFC 8216 §6.2.1: latch the enforceable ceiling on first publication.
+        let target_duration = *self.latched_hls_target_duration.get_or_init(|| {
+            let ceiling_ns = if self.init.as_ref().is_some_and(|init| !init.has_video) {
+                configured_target_seg_ns.min(configured_max_seg_ns)
+            } else {
+                configured_max_seg_ns
+            };
+            // Waiting for the second track can produce a longer first
+            // audio-only segment than the steady-state target.
+            let active_ns = self
+                .active_parts()
+                .fold(0u64, |sum, part| sum.saturating_add(part.duration_ns));
+            let longest = self
+                .segments
+                .iter()
+                .map(|s| s.duration_ns)
+                .max()
+                .unwrap_or(0);
+            ceiling_ns
+                .max(active_ns)
+                .max(longest)
+                .div_ceil(1_000_000_000)
+                .max(1)
+        });
+        let part_target = ((max_part_ns as f64) / 1_000_000_000.0).max(0.05);
+        let part_hold_back = part_target * 3.0;
+
+        let init_map = InitMap {
+            uri: format!("{asset_prefix}init.mp4{query_suffix}"),
+            byte_range: None,
+        };
+
+        let mut segments = Vec::with_capacity(self.segments.len());
+        let mut has_any_parts = self.active_part_count() > 0;
+
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let parts = if seg.msn >= min_part_msn {
+                has_any_parts = has_any_parts || !seg.parts.is_empty();
+                seg.parts
+                    .iter()
+                    .map(|p| PartialSegment {
+                        uri: format!(
+                            "{asset_prefix}part_{}_{}.m4s{query_suffix}",
+                            seg.msn, p.part_index
+                        ),
+                        duration: (p.duration_ns as f64) / 1_000_000_000.0,
+                        independent: p.independent,
+                        byte_range: None,
+                        gap: false,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            segments.push(MediaSegment {
+                sequence: seg.msn,
+                duration: (seg.duration_ns as f64) / 1_000_000_000.0,
+                title: None,
+                uri: format!("{asset_prefix}seg_{}.m4s{query_suffix}", seg.msn),
+                byte_range: None,
+                discontinuity: seg.discontinuity,
+                gap: false,
+                program_date_time: None,
+                init_map: if idx == 0 {
+                    Some(init_map.clone())
+                } else {
+                    None
+                },
+                parts,
+            });
+        }
+
+        let trailing_parts: Vec<PartialSegment> = self
+            .active_parts()
+            .map(|p| PartialSegment {
+                uri: format!(
+                    "{asset_prefix}part_{}_{}.m4s{query_suffix}",
+                    self.cursor.current_msn, p.part_index
+                ),
+                duration: (p.duration_ns as f64) / 1_000_000_000.0,
+                independent: p.independent,
+                byte_range: None,
+                gap: false,
+            })
+            .collect();
+
+        let preload_hints = if !self.cursor.ended {
+            let next_part_idx = self.active_part_count();
+            vec![PreloadHint {
+                hint_type: PreloadHintType::Part,
+                uri: format!(
+                    "{asset_prefix}part_{}_{}.m4s{query_suffix}",
+                    self.cursor.current_msn, next_part_idx
+                ),
+                byte_range_start: None,
+                byte_range_length: None,
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let include_ll_parts = has_any_parts || !self.cursor.ended;
+        let part_inf = include_ll_parts.then_some(PartInf { part_target });
+        let server_control = if self.cursor.ended && !has_any_parts {
+            None
+        } else {
+            Some(ServerControl {
+                can_block_reload: !self.cursor.ended,
+                part_hold_back: part_inf.is_some().then_some(part_hold_back),
+                hold_back: Some((target_duration as f64) * 3.0),
+                can_skip_until: None,
+            })
+        };
+
+        MediaPlaylist {
+            version: Some(if has_any_parts || !preload_hints.is_empty() {
+                9
+            } else {
+                7
+            }),
+            target_duration,
+            media_sequence,
+            discontinuity_sequence: Some(self.discontinuity_sequence),
+            playlist_type: None,
+            independent_segments: self.all_segments_independent(),
+            server_control,
+            part_inf,
+            skip: None,
+            init_map: if segments.is_empty() && self.init.is_some() {
+                Some(init_map)
+            } else {
+                None
+            },
+            segments,
+            trailing_init_map: None,
+            trailing_discontinuity: self
+                .active_parts()
+                .next()
+                .is_some_and(|part| part.discontinuity),
+            trailing_parts,
+            preload_hints,
+            rendition_reports: Vec::new(),
+            end_list: self.cursor.ended,
+        }
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio_window() -> CmafWindow {
+        let mut window = CmafWindow::new(2);
+        window.set_init(CmafInitSegment {
+            bytes: Bytes::new(),
+            video_codec_rfc6381: None,
+            audio_codec_rfc6381: Some("opus".into()),
+            video_dimensions: None,
+            has_video: false,
+            has_audio: true,
+        });
+        window
+    }
+
+    fn segment(msn: u64, start_ns: u64, duration_ns: u64) -> CmafSegment {
+        CmafSegment {
+            msn,
+            start_ns,
+            duration_ns,
+            discontinuity: false,
+            independent: true,
+            parts: Vec::new(),
+            bytes: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn dash_anchor_is_stable_when_media_jumps_ahead_of_wall_time() {
+        let mut window = audio_window();
+        let snapshot = |w: &CmafWindow| w.dash_snapshot(2_000_000_000, 250_000_000).unwrap();
+        window.push_segment(segment(0, 0, 1_000_000_000));
+        let first = snapshot(&window);
+        window.push_segment(segment(1, 11_000_000_000, 1_000_000_000));
+        let next = snapshot(&window);
+        assert_eq!(
+            first.availability_start_unix_ms,
+            next.availability_start_unix_ms
+        );
+        assert_eq!(next.timeline[1].t, Some(11_000));
+    }
+
+    #[test]
+    fn dash_submillisecond_segments_do_not_overlap_or_move_on_eviction() {
+        let mut window = audio_window();
+        for msn in 0..4 {
+            window.push_segment(segment(msn, msn * 300_000, 300_000));
+            let snap = window.dash_snapshot(2_000_000_000, 250_000_000).unwrap();
+            for (idx, entry) in snap.timeline.iter().enumerate() {
+                assert_eq!(entry.t, Some(snap.start_number + idx as u64));
+                assert_eq!(entry.d, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn hls_audio_fallback_includes_long_first_segment_in_latched_target() {
+        let mut window = audio_window();
+        let render = |w: &CmafWindow| {
+            w.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "")
+        };
+        window.push_segment(segment(0, 0, 64 * 40_000_000));
+        assert_eq!(render(&window).target_duration, 3);
+        window.push_segment(segment(1, 2_560_000_000, 2_000_000_000));
+        window.push_segment(segment(2, 4_560_000_000, 2_000_000_000));
+        assert_eq!(render(&window).target_duration, 3);
+    }
+
+    #[test]
+    fn gap_survives_active_part_finalization_and_sliding_window_eviction() {
+        let mut window = CmafWindow::new(2);
+        window.set_init(CmafInitSegment {
+            bytes: Bytes::new(),
+            video_codec_rfc6381: Some("vp08".into()),
+            audio_codec_rfc6381: None,
+            video_dimensions: Some((320, 180)),
+            has_video: true,
+            has_audio: false,
+        });
+        let segment = |msn, start_ns, duration_ns| CmafSegment {
+            discontinuity: msn == 1,
+            ..segment(msn, start_ns, duration_ns)
+        };
+        let hls = |win: &CmafWindow| {
+            win.render_hls_media_playlist(200_000_000, 500_000_000, 2_000_000_000, "", "")
+        };
+        let dash = |win: &CmafWindow| win.dash_snapshot(500_000_000, 200_000_000).unwrap();
+
+        window.push_segment(segment(0, 0, 1_333_500_000));
+        window.push_part(CmafPart {
+            msn: 1,
+            part_index: 0,
+            start_ns: 2_375_250_000,
+            duration_ns: 333_250_000,
+            discontinuity: true,
+            independent: true,
+            raw_moof_mdat: Bytes::new(),
+            bytes: Bytes::new(),
+        });
+        let live = hls(&window);
+        assert!(live.trailing_discontinuity);
+        assert_eq!(live.trailing_parts.len(), 1);
+        assert_eq!(live.discontinuity_sequence, Some(0));
+        let active = dash(&window);
+        assert_eq!(active.timeline[0].d, 1334);
+        assert_eq!(active.timeline[1].t, Some(2375));
+        assert_eq!(active.timeline[1].d, 500);
+
+        window.push_segment(segment(1, 2_375_250_000, 333_250_000));
+        let completed = hls(&window);
+        assert!(completed.segments[1].discontinuity);
+        assert!(!completed.trailing_discontinuity);
+        assert!(completed.trailing_parts.is_empty());
+        let finalized = dash(&window);
+        assert_eq!(finalized.timeline[1].t, Some(2375));
+        // Difference of rounded endpoints, not rounded duration.
+        assert_eq!(finalized.timeline[1].d, 334);
+        assert_eq!(finalized.window_duration_ms, 2709);
+
+        window.push_segment(segment(2, 2_708_500_000, 500_000_000));
+        let first = hls(&window);
+        assert!(first.segments[0].discontinuity);
+        assert_eq!(first.discontinuity_sequence, Some(0));
+        assert_eq!(dash(&window).window_duration_ms, 834);
+
+        window.push_segment(segment(3, 3_208_500_000, 500_000_000));
+        let evicted = hls(&window);
+        assert_eq!(evicted.discontinuity_sequence, Some(1));
+        assert!(evicted.segments.iter().all(|s| !s.discontinuity));
+        assert_eq!(dash(&window).window_duration_ms, 1000);
+    }
+}

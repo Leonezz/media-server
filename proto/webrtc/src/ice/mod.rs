@@ -397,4 +397,24 @@ mod tests {
             Some(TransportId::Tcp(7))
         );
     }
+
+    #[test]
+    fn ice_agent_handles_duration_max_deadlines_without_overflow_panic() {
+        let now = Instant::now();
+        let mut agent = IceAgent::new(
+            now,
+            IceAgentConfig {
+                mode: IceMode::Full,
+                initial_role: IceRole::Controlling,
+                establish_timeout: Duration::MAX,
+                consent_timeout: Duration::MAX,
+                ..Default::default()
+            },
+        );
+        assert_eq!(agent.next_timeout(), None);
+        assert!(agent.start_gathering(now).events.is_empty());
+        assert!(agent.handle_timeout(now).events.is_empty());
+        let _ = agent.begin_ice_restart(now);
+        assert!(agent.handle_timeout(now).events.is_empty());
+    }
 }

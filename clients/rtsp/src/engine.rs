@@ -194,7 +194,7 @@ pub struct RtspClientEngine {
     pending_sample: Option<PendingSample>,
     interleaved_channels: HashMap<u8, (usize, bool)>,
     tap_seq: TapSequencer,
-    last_rx_at: Instant,
+    read_idle_since: Option<Instant>,
     pending_write_since: Option<Instant>,
     total_rx_bytes: u64,
     total_tx_bytes: u64,
@@ -291,7 +291,7 @@ impl RtspClientEngine {
             pending_sample: None,
             interleaved_channels: HashMap::new(),
             tap_seq: TapSequencer::new(),
-            last_rx_at: now,
+            read_idle_since: Some(now),
             pending_write_since: None,
             total_rx_bytes: 0,
             total_tx_bytes: 0,
@@ -305,6 +305,23 @@ impl RtspClientEngine {
     #[inline]
     pub fn phase(&self) -> RtspClientPhase {
         self.phase
+    }
+
+    /// Waiting for sink capacity suspends only the peer-inactivity watchdog.
+    /// RTCP, session keepalive and pending writes still have real deadlines.
+    pub(crate) fn pause_read_idle(&mut self) {
+        self.read_idle_since = None;
+    }
+
+    pub(crate) fn resume_read_idle(&mut self, now: Instant) {
+        self.read_idle_since = Some(now);
+    }
+
+    fn read_idle_deadline(&self) -> Option<Instant> {
+        if self.phase == RtspClientPhase::Recording {
+            return None;
+        }
+        self.read_idle_since?.checked_add(self.config.read_timeout)
     }
 
     #[inline]
@@ -385,7 +402,7 @@ impl RtspClientEngine {
     #[inline]
     pub fn feed_inbound(&mut self, now: Instant, bytes: &[u8]) {
         if !bytes.is_empty() {
-            self.last_rx_at = now;
+            self.resume_read_idle(now);
             self.total_rx_bytes = self.total_rx_bytes.saturating_add(bytes.len() as u64);
             self.in_buf.extend_from_slice(bytes);
         }
@@ -457,8 +474,8 @@ impl RtspClientEngine {
         if let Some(ka) = self.keepalive_deadline {
             consider(ka);
         }
-        if self.phase != RtspClientPhase::Recording {
-            consider(self.last_rx_at + self.config.read_timeout);
+        if let Some(deadline) = self.read_idle_deadline() {
+            consider(deadline);
         }
         if let Some(since) = self.pending_write_since {
             consider(since + self.config.write_timeout);
@@ -482,8 +499,9 @@ impl RtspClientEngine {
         {
             return Ok(Some(RtspClientTimeout::WriteStall));
         }
-        if self.phase != RtspClientPhase::Recording
-            && now.saturating_duration_since(self.last_rx_at) >= self.config.read_timeout
+        if self
+            .read_idle_deadline()
+            .is_some_and(|deadline| now >= deadline)
         {
             return Ok(Some(RtspClientTimeout::ReadIdle));
         }

@@ -10,11 +10,29 @@ pub enum ClientError {
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 
+    #[error("recording publication failed: {source}. Rollback errors: {}", .failures.join(", "))]
+    RecordingRollback {
+        source: io::Error,
+        failures: Vec<String>,
+    },
+
     #[error("invalid URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
 
     #[error("http-flv client error: {0}")]
     HttpFlv(#[from] httpflv_client::errors::HttpFlvClientError),
+
+    #[error("http-fmp4 client error: {0}")]
+    HttpFmp4(#[from] httpfmp4_client::errors::HttpFmp4ClientError),
+
+    #[error("cmaf client error: {0}")]
+    Cmaf(#[from] cmaf_client::errors::CmafClientError),
+
+    #[error("hls client error: {0}")]
+    Hls(#[from] hls_client::errors::HlsClientError),
+
+    #[error("dash client error: {0}")]
+    Dash(#[from] dash_client::errors::DashClientError),
 
     #[error("rtmp client error: {0}")]
     Rtmp(#[from] rtmp_client::errors::RtmpClientError),
@@ -75,3 +93,19 @@ pub enum ClientError {
 }
 
 pub type ClientResult<T> = Result<T, ClientError>;
+
+impl ClientError {
+    pub fn is_cancelled(&self) -> bool {
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(err) = cur {
+            if matches!(
+                err.downcast_ref::<client_utils::errors::ClientUtilsError>(),
+                Some(client_utils::errors::ClientUtilsError::Cancelled)
+            ) {
+                return true;
+            }
+            cur = err.source();
+        }
+        false
+    }
+}

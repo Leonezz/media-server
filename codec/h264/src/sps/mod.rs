@@ -159,23 +159,25 @@ impl Sps {
             0
         }
     }
-}
 
-impl From<&Sps> for NalUnit {
-    fn from(value: &Sps) -> Self {
+    pub fn try_to_nalu(&self) -> Result<NalUnit, H264CodecError> {
         let mut writer = MsbBitWriter::with_capacity(32);
-        value
-            .encode_bits(&mut writer)
-            .expect("valid H.264 Sps encoding");
+        self.encode_bits(&mut writer)?;
         writer.write_rbsp_trailing_bits();
-        Self {
+        Ok(NalUnit {
             header: NaluHeader {
                 forbidden_zero_bit: false,
                 nal_ref_idc: 3,
                 nal_unit_type: NALUType::SPS,
             },
             body: writer.into_ebsp_bytes(),
-        }
+        })
+    }
+}
+
+impl From<&Sps> for NalUnit {
+    fn from(value: &Sps) -> Self {
+        value.try_to_nalu().expect("valid H.264 Sps encoding")
     }
 }
 

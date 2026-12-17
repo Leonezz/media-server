@@ -1,0 +1,38 @@
+[package]
+name = "httpfmp4-client"
+description = "Sans-I/O HTTP/HTTPS-fMP4 pull client with dual HTTP backends and WireTap lineage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[features]
+default = ["hyper-client"]
+hyper-client = ["client-utils/hyper-client"]
+
+[dependencies]
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
+tokio-util = { workspace = true }
+url = { workspace = true }
+
+client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
+media-core = { workspace = true }
+mp4-adapter = { workspace = true }
+mp4-formats = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+client-utils = { workspace = true, features = ["test-support"] }
+wire-codec = { workspace = true }
+codec-common = { workspace = true }
+codec-h264 = { workspace = true }
+futures = { workspace = true }
+http-server = { workspace = true }
+server-utils = { workspace = true }
+stream-center = { workspace = true, features = ["test-support"] }
+stream-types = { workspace = true }

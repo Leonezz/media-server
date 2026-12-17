@@ -1,6 +1,8 @@
-use super::*;
 use clap::Parser;
+
 use ice_formats::IceServerConfig;
+
+use super::*;
 
 #[test]
 fn explicit_arguments_override_defaults() {
@@ -344,4 +346,196 @@ fn development_defaults_cover_udp_and_ignore_empty_otel_overrides() {
         .validate()
         .is_err()
     );
+}
+
+#[test]
+fn http_fmp4_and_cmaf_packager_config_validate_and_apply_overrides() {
+    use http_server::sessions::{
+        cmaf_packager::CmafPackagerManager, httpfmp4::session::HttpFmp4SessionConfigError,
+    };
+
+    let cfg = load(
+        &[
+            "--fmp4-fragment-mode",
+            "every-keyframe",
+            "--cmaf-window-segments",
+            "8",
+            "--cmaf-target-segment-duration-ms",
+            "8000",
+            "--cmaf-part-target-duration-ms",
+            "400",
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.httpfmp4_config.fragment_mode(),
+        FragmentMode::EveryKeyframe
+    );
+    assert_eq!(cfg.cmaf_packager.window_segments(), 8);
+    assert_eq!(
+        cfg.cmaf_packager.segmenter().target_segment_duration_ns,
+        8_000_000_000
+    );
+    assert_eq!(
+        cfg.cmaf_packager.segmenter().part_target_duration_ns,
+        400_000_000
+    );
+    assert_eq!(cfg.cmaf_packager.block_timeout(), Duration::from_secs(24));
+
+    for bad in [
+        ["--fmp4-fragment-mode", "invalid"].as_slice(),
+        ["--fmp4-fragment-mode", "low_latency"].as_slice(),
+        ["--fmp4-fragment-mode", "every_keyframe"].as_slice(),
+        ["--cmaf-window-segments", "1"].as_slice(),
+        ["--cmaf-window-segments", "129"].as_slice(),
+        ["--cmaf-target-segment-duration-ms", "100"].as_slice(),
+        ["--cmaf-target-segment-duration-ms", "60001"].as_slice(),
+        [
+            "--cmaf-target-segment-duration-ms",
+            "2000",
+            "--cmaf-part-target-duration-ms",
+            "2000",
+        ]
+        .as_slice(),
+        ["--cmaf-part-target-duration-ms", "2500"].as_slice(),
+    ] {
+        assert!(load(bad, &[]).is_err(), "expected error for {:?}", bad);
+    }
+
+    for env_bad in [
+        ("YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS", "0"),
+        ("YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS", "60001"),
+        (
+            "YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS",
+            "18446744073709551615",
+        ),
+        ("YAM_HTTP_CMAF_IDLE_TIMEOUT_MS", "3999"),
+        ("YAM_HTTP_CMAF_IDLE_TIMEOUT_MS", "86400001"),
+        ("YAM_HTTP_CMAF_EOS_GRACE_MS", "3600001"),
+    ] {
+        assert!(
+            load(&[], &[env_bad]).is_err(),
+            "expected error for {:?}",
+            env_bad
+        );
+    }
+
+    // Regression (Comment #13): Verify the exact same invalid cases fail consistently with matching
+    // reasons across CLI (`yam_server`), library `try_new` / `builder`, and embedded `AppConfig` /
+    // `HttpServer` setup — with zero silent clamping!
+    let cmaf_cases = [
+        (
+            vec!["--cmaf-window-segments", "1"],
+            vec![],
+            CmafPackagerConfig::builder().window_segments(1).build(),
+            CmafPackagerConfigError::InvalidWindowSegments,
+        ),
+        (
+            vec![
+                "--cmaf-target-segment-duration-ms",
+                "2000",
+                "--cmaf-part-target-duration-ms",
+                "2000",
+            ],
+            vec![],
+            CmafPackagerConfig::builder()
+                .segmenter(CmafSegmenterConfig {
+                    target_segment_duration_ns: 2_000_000_000,
+                    part_target_duration_ns: 2_000_000_000,
+                    ..Default::default()
+                })
+                .build(),
+            CmafPackagerConfigError::InvalidPartTargetDuration,
+        ),
+        (
+            vec!["--cmaf-target-segment-duration-ms", "2000"],
+            vec![("YAM_HTTP_CMAF_IDLE_TIMEOUT_MS", "3999")],
+            CmafPackagerConfig::builder()
+                .idle_timeout(Duration::from_millis(3999))
+                .segmenter(CmafSegmenterConfig {
+                    target_segment_duration_ns: 2_000_000_000,
+                    ..Default::default()
+                })
+                .build(),
+            CmafPackagerConfigError::InvalidIdleTimeout,
+        ),
+    ];
+
+    for (args, env, lib_res, expected_err) in cmaf_cases {
+        let cli_err = rejected(load(&args, &env)).to_string();
+        let lib_err = lib_res.expect_err("library constructor must reject invalid CMAF config");
+        assert_eq!(lib_err, expected_err);
+        assert!(
+            cli_err.contains(lib_err.reason()),
+            "CLI error `{cli_err}` did not match library error `{}`",
+            lib_err.reason()
+        );
+    }
+
+    assert_eq!(
+        CmafPackagerConfig::try_new(
+            1,
+            256,
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+            Duration::from_secs(6),
+            CmafSegmenterConfig::default(),
+        ),
+        Err(CmafPackagerConfigError::InvalidWindowSegments)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder().max_packagers(0).build(),
+        Err(CmafPackagerConfigError::InvalidMaxPackagers)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .init_timeout(Duration::ZERO)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidInitTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .block_timeout(Duration::ZERO)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidBlockTimeout)
+    );
+
+    let fmp4_cli_err = rejected(load(
+        &[],
+        &[("YAM_HTTP_FMP4_MAX_FRAGMENT_DURATION_MS", "0")],
+    ))
+    .to_string();
+    let fmp4_lib_err = HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
+        max_fragment_duration_ns: 0,
+        flush_on_video_frame: true,
+    })
+    .expect_err("HttpFmp4SessionConfig::try_new must reject 0ns fragment duration");
+    assert_eq!(
+        fmp4_lib_err,
+        HttpFmp4SessionConfigError::InvalidMaxFragmentDuration
+    );
+    assert!(fmp4_cli_err.contains(fmp4_lib_err.reason()));
+
+    // Valid configs preserve exact un-clamped values in both CmafPackagerManager and embedded AppConfig.
+    let valid_cmaf = CmafPackagerConfig::builder()
+        .window_segments(2)
+        .max_packagers(4)
+        .build()
+        .unwrap();
+    let mgr = CmafPackagerManager::new(valid_cmaf.clone());
+    assert_eq!(mgr.config().window_segments(), 2);
+    assert_eq!(mgr.config().max_packagers(), 4);
+    let valid_fmp4 = HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
+        max_fragment_duration_ns: 150_000_000,
+        flush_on_video_frame: false,
+    })
+    .unwrap();
+    let embedded = load(&[], &[])
+        .unwrap()
+        .with_cmaf_packager_config(valid_cmaf.clone())
+        .with_httpfmp4_config(valid_fmp4);
+    assert_eq!(embedded.cmaf_packager, valid_cmaf);
+    assert_eq!(embedded.httpfmp4_config, valid_fmp4);
 }

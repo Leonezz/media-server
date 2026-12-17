@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use stream_types::EndpointInfo;
+
+use serde::{Deserialize, Serialize};
 
 use codec_common::{audio::AudioConfig, video::VideoConfig};
 use observability::StallStats;
-use serde::{Deserialize, Serialize};
+use stream_types::EndpointInfo;
 
 use crate::{
     events::SubscriptionId,
@@ -94,6 +95,7 @@ pub fn publish_protocol_label(p: &PublishProtocol) -> &str {
         PublishProtocol::RTSP => "rtsp",
         PublishProtocol::WebRTC => "webrtc",
         PublishProtocol::MoQ => "moq",
+        PublishProtocol::CmafIngest => "cmaf",
         PublishProtocol::Custom(s) => s.as_str(),
     }
 }
@@ -102,6 +104,9 @@ pub fn play_protocol_label(p: &PlayProtocol) -> &str {
     match p {
         PlayProtocol::RTMP => "rtmp",
         PlayProtocol::HTTPFLV => "httpflv",
+        PlayProtocol::HTTPFMP4 => "httpfmp4",
+        PlayProtocol::HLS => "hls",
+        PlayProtocol::DASH => "dash",
         PlayProtocol::RTSP => "rtsp",
         PlayProtocol::WebRTC => "webrtc",
         PlayProtocol::MoQ => "moq",

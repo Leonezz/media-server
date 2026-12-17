@@ -31,9 +31,11 @@ impl FourCC {
     pub const FREE: Self = Self(*b"free");
     pub const SKIP: Self = Self(*b"skip");
     pub const UUID: Self = Self(*b"uuid");
+    pub const PDIN: Self = Self(*b"pdin");
     pub const MVHD: Self = Self(*b"mvhd");
     pub const TRAK: Self = Self(*b"trak");
     pub const TKHD: Self = Self(*b"tkhd");
+    pub const TREF: Self = Self(*b"tref");
     pub const EDTS: Self = Self(*b"edts");
     pub const ELST: Self = Self(*b"elst");
     pub const MDIA: Self = Self(*b"mdia");
@@ -42,11 +44,19 @@ impl FourCC {
     pub const MINF: Self = Self(*b"minf");
     pub const VMHD: Self = Self(*b"vmhd");
     pub const SMHD: Self = Self(*b"smhd");
+    pub const NMHD: Self = Self(*b"nmhd");
+    pub const STHD: Self = Self(*b"sthd");
+    pub const HMHD: Self = Self(*b"hmhd");
     pub const DINF: Self = Self(*b"dinf");
+    pub const DREF: Self = Self(*b"dref");
+    pub const URL_: Self = Self(*b"url ");
+    pub const URN_: Self = Self(*b"urn ");
     pub const STBL: Self = Self(*b"stbl");
     pub const MVEX: Self = Self(*b"mvex");
     pub const MEHD: Self = Self(*b"mehd");
     pub const TREX: Self = Self(*b"trex");
+    pub const LEVA: Self = Self(*b"leva");
+    pub const TREP: Self = Self(*b"trep");
     pub const MOOF: Self = Self(*b"moof");
     pub const MFHD: Self = Self(*b"mfhd");
     pub const TRAF: Self = Self(*b"traf");
@@ -54,10 +64,21 @@ impl FourCC {
     pub const TFDT: Self = Self(*b"tfdt");
     pub const TRUN: Self = Self(*b"trun");
     pub const SIDX: Self = Self(*b"sidx");
+    pub const SSIX: Self = Self(*b"ssix");
+    pub const PRFT: Self = Self(*b"prft");
     pub const MFRA: Self = Self(*b"mfra");
     pub const TFRA: Self = Self(*b"tfra");
     pub const MFRO: Self = Self(*b"mfro");
     pub const EMSG: Self = Self(*b"emsg");
+    pub const UDTA: Self = Self(*b"udta");
+    pub const CPRT: Self = Self(*b"cprt");
+
+    // Track reference types & sample grouping types
+    pub const CDSC: Self = Self(*b"cdsc");
+    pub const SYNC: Self = Self(*b"sync");
+    pub const DPND: Self = Self(*b"dpnd");
+    pub const SUBT: Self = Self(*b"subt");
+    pub const ROLL: Self = Self(*b"roll");
 
     // Sample table boxes
     pub const STSD: Self = Self(*b"stsd");
@@ -69,6 +90,9 @@ impl FourCC {
     pub const STCO: Self = Self(*b"stco");
     pub const CO64: Self = Self(*b"co64");
     pub const STSS: Self = Self(*b"stss");
+    pub const SDTP: Self = Self(*b"sdtp");
+    pub const SBGP: Self = Self(*b"sbgp");
+    pub const SGPD: Self = Self(*b"sgpd");
 
     // Sample entry formats
     pub const AVC1: Self = Self(*b"avc1");
@@ -80,8 +104,10 @@ impl FourCC {
     pub const VP09: Self = Self(*b"vp09");
     pub const MP4A: Self = Self(*b"mp4a");
     pub const OPUS: Self = Self(*b"Opus");
+    pub const ENCV: Self = Self(*b"encv");
+    pub const ENCA: Self = Self(*b"enca");
 
-    // Codec configuration & auxiliary child boxes
+    // Codec configuration & visual/audio auxiliary child boxes
     pub const AVCC: Self = Self(*b"avcC");
     pub const HVCC: Self = Self(*b"hvcC");
     pub const AV1C: Self = Self(*b"av1C");
@@ -91,6 +117,25 @@ impl FourCC {
     pub const PASP: Self = Self(*b"pasp");
     pub const BTRT: Self = Self(*b"btrt");
     pub const COLR: Self = Self(*b"colr");
+    pub const CLAP: Self = Self(*b"clap");
+    pub const CLLI: Self = Self(*b"clli");
+    pub const MDCV: Self = Self(*b"mdcv");
+    pub const FIEL: Self = Self(*b"fiel");
+    pub const CHNL: Self = Self(*b"chnl");
+    pub const NCLX: Self = Self(*b"nclx");
+    pub const RICC: Self = Self(*b"rICC");
+    pub const PROF: Self = Self(*b"prof");
+
+    // CENC / protection boxes (ISO/IEC 23001-7 & 14496-12 §8.12)
+    pub const PSSH: Self = Self(*b"pssh");
+    pub const SINF: Self = Self(*b"sinf");
+    pub const FRMA: Self = Self(*b"frma");
+    pub const SCHM: Self = Self(*b"schm");
+    pub const SCHI: Self = Self(*b"schi");
+    pub const TENC: Self = Self(*b"tenc");
+    pub const SENC: Self = Self(*b"senc");
+    pub const SAIZ: Self = Self(*b"saiz");
+    pub const SAIO: Self = Self(*b"saio");
 
     // Handler types
     pub const VIDE: Self = Self(*b"vide");

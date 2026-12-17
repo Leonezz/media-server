@@ -12,9 +12,11 @@ crate-type = ["lib"]
 [features]
 default = []
 framed = ["dep:tokio-util"]
+xml = ["dep:quick-xml"]
 
 [dependencies]
 bytes = { workspace = true }
+quick-xml = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"], optional = true }
 wire-macros = { workspace = true }

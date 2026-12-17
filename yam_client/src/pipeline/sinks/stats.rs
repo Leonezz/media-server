@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use crate::{
     cli::{AudioCodecExpect, PullAssertions, VideoCodecExpect},
     errors::ClientResult,
-    pipeline::{MediaSinkHandle, SinkReport},
+    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
 };
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -226,7 +226,7 @@ pub fn spawn_stats_sink(kind: &'static str) -> MediaSinkHandle {
         let consumed = stats.video_frames + stats.audio_frames;
         let bytes = stats.bytes_total;
 
-        ClientResult::Ok(SinkReport {
+        ClientResult::Ok(SinkCompletion::Complete(SinkReport {
             kind: kind.into(),
             target: None,
             frames_consumed: consumed,
@@ -234,10 +234,14 @@ pub fn spawn_stats_sink(kind: &'static str) -> MediaSinkHandle {
             elapsed_ms: started.elapsed().as_millis() as u64,
             stats: Some(stats),
             detail: None,
-        })
+        }))
     });
 
-    MediaSinkHandle { tx, task }
+    MediaSinkHandle {
+        tx,
+        task,
+        kind: SinkKind::Local,
+    }
 }
 
 fn video_codec_name(codec: VideoCodecCommon) -> &'static str {

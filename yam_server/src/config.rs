@@ -4,16 +4,21 @@ use std::{
     time::Duration,
 };
 
+use http_server::sessions::{
+    cmaf_packager::{CmafPackagerConfig, CmafPackagerConfigError},
+    httpfmp4::session::HttpFmp4SessionConfig,
+};
 use moq_server::config::{CertificateSource, MoqServerConfig};
+use mp4_adapter::{cmaf::CmafSegmenterConfig, live::FragmentMode};
 use observability::{OtlpConfig, OtlpEndpoint};
 use rtmp_server::config::RtmpSessionConfig;
+use server_utils::auth::{AdmissionService, PlayIntent};
 use webrtc_server::config::WebRtcServerConfig;
 
 use crate::{
     cli::AppCli,
     errors::{AppError, AppResult},
 };
-use server_utils::auth::{AdmissionService, PlayIntent};
 
 mod input;
 #[cfg(test)]
@@ -57,6 +62,8 @@ pub struct AppConfig {
     pub(crate) rtmp_server: Service<SocketAddr>,
     pub(crate) rtmp_session: RtmpSessionConfig,
     pub(crate) http_server: Service<SocketAddr>,
+    pub(crate) httpfmp4_config: HttpFmp4SessionConfig,
+    pub(crate) cmaf_packager: CmafPackagerConfig,
     pub(crate) rtsp_server: Service<SocketAddr>,
     pub(crate) webrtc_server: Service<WebRtcServerConfig>,
     pub(crate) moq_server: Service<MoqServerConfig>,
@@ -97,6 +104,16 @@ impl AppConfig {
     /// Embedded deployments supply their own credential verifier and policy.
     pub fn with_admission(mut self, service: AdmissionService) -> Self {
         self.access = Some(Access::Service(service));
+        self
+    }
+
+    pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
+        self.cmaf_packager = config;
+        self
+    }
+
+    pub fn with_httpfmp4_config(mut self, config: HttpFmp4SessionConfig) -> Self {
+        self.httpfmp4_config = config;
         self
     }
 
@@ -269,6 +286,8 @@ impl TryFrom<RawAppConfig> for AppConfig {
                     raw.get("http_server.port", 8000)?,
                 ),
             },
+            httpfmp4_config: raw.httpfmp4()?,
+            cmaf_packager: raw.cmaf_packager()?,
             rtsp_server: Service {
                 enable: raw.get("rtsp_server.enable", true)?,
                 config: SocketAddr::new(
@@ -290,6 +309,89 @@ impl TryFrom<RawAppConfig> for AppConfig {
 }
 
 impl RawAppConfig {
+    fn httpfmp4(&self) -> AppResult<HttpFmp4SessionConfig> {
+        let max_frag_ms: u64 = self.get("http_server.fmp4_max_fragment_duration_ms", 200)?;
+        let max_fragment_duration_ns = max_frag_ms.saturating_mul(1_000_000);
+        HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
+            max_fragment_duration_ns,
+            flush_on_video_frame: true,
+        })
+        .map_err(|err| self.error("http_server.fmp4_max_fragment_duration_ms", err.reason()))?;
+        let mode = match self.value("http_server.fmp4_fragment_mode") {
+            None | Some("low-latency") => FragmentMode::LowLatency {
+                max_fragment_duration_ns,
+                flush_on_video_frame: true,
+            },
+            Some("every-keyframe") => FragmentMode::EveryKeyframe,
+            Some(_) => {
+                return Err(self.error(
+                    "http_server.fmp4_fragment_mode",
+                    "expected low-latency or every-keyframe",
+                ));
+            }
+        };
+        HttpFmp4SessionConfig::try_new(mode)
+            .map_err(|err| self.error("http_server.fmp4_max_fragment_duration_ms", err.reason()))
+    }
+
+    fn cmaf_packager(&self) -> AppResult<CmafPackagerConfig> {
+        let defaults = CmafPackagerConfig::default();
+        let window_segments: usize = self.get(
+            "http_server.cmaf_window_segments",
+            defaults.window_segments(),
+        )?;
+        let target_ms: u64 = self.get("http_server.cmaf_target_segment_duration_ms", 2000)?;
+        let part_ms: u64 = self.get("http_server.cmaf_part_target_duration_ms", 250)?;
+        let min_idle_ms = target_ms.saturating_mul(2);
+        let default_idle_ms = min_idle_ms.max(defaults.idle_timeout().as_millis() as u64);
+        let idle_timeout_ms: u64 = self.get("http_server.cmaf_idle_timeout_ms", default_idle_ms)?;
+        let eos_grace_ms: u64 = self.get(
+            "http_server.cmaf_eos_grace_ms",
+            defaults.eos_grace().as_millis() as u64,
+        )?;
+        let target_ns = target_ms.saturating_mul(1_000_000);
+        let part_ns = part_ms.saturating_mul(1_000_000);
+        let block_timeout = Duration::from_millis((target_ms.saturating_mul(3)).max(6_000));
+        CmafPackagerConfig::builder()
+            .window_segments(window_segments)
+            .idle_timeout(Duration::from_millis(idle_timeout_ms))
+            .eos_grace(Duration::from_millis(eos_grace_ms))
+            .block_timeout(block_timeout)
+            .segmenter(CmafSegmenterConfig {
+                min_segment_duration_ns: (target_ns / 4).max(200_000_000),
+                target_segment_duration_ns: target_ns,
+                part_target_duration_ns: part_ns,
+                max_segment_duration_ns: defaults
+                    .segmenter()
+                    .max_segment_duration_ns
+                    .max(target_ns),
+                ..defaults.segmenter()
+            })
+            .build()
+            .map_err(|err| {
+                let field = match err {
+                    CmafPackagerConfigError::InvalidWindowSegments => {
+                        "http_server.cmaf_window_segments"
+                    }
+                    CmafPackagerConfigError::InvalidTargetSegmentDuration
+                    | CmafPackagerConfigError::InvalidMaxSegmentDuration => {
+                        "http_server.cmaf_target_segment_duration_ms"
+                    }
+                    CmafPackagerConfigError::InvalidPartTargetDuration => {
+                        "http_server.cmaf_part_target_duration_ms"
+                    }
+                    CmafPackagerConfigError::InvalidIdleTimeout => {
+                        "http_server.cmaf_idle_timeout_ms"
+                    }
+                    CmafPackagerConfigError::InvalidEosGrace => "http_server.cmaf_eos_grace_ms",
+                    CmafPackagerConfigError::InvalidMaxPackagers
+                    | CmafPackagerConfigError::InvalidInitTimeout
+                    | CmafPackagerConfigError::InvalidBlockTimeout => "http_server",
+                };
+                self.error(field, err.reason())
+            })
+    }
+
     fn webrtc(&self, address: IpAddr) -> AppResult<WebRtcServerConfig> {
         let defaults = WebRtcServerConfig::default();
         let announced_ips = self

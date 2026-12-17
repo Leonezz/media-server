@@ -173,6 +173,47 @@ fn extract_first_doc_line(attrs: &[Attribute]) -> Option<String> {
     None
 }
 
+fn field_modifiers(attrs: &[Attribute]) -> syn::Result<FieldModifiers> {
+    let mut mods = FieldModifiers {
+        doc: extract_first_doc_line(attrs),
+        ..Default::default()
+    };
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("wire")) {
+        let metas = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+        for meta in metas {
+            apply_modifier_meta(&mut mods, &meta)?;
+        }
+    }
+    Ok(mods)
+}
+
+fn variant_scope(variant: &syn::Variant) -> syn::Result<Option<SchemaItem>> {
+    let mods = field_modifiers(&variant.attrs)?;
+    if mods.skip {
+        return Ok(None);
+    }
+    if mods.unit.is_some() || !matches!(mods.display, DisplayMode::Default) {
+        return Err(Error::new_spanned(
+            variant,
+            "variant scopes accept only rename, doc and skip",
+        ));
+    }
+    let ident = &variant.ident;
+    let raw = ident.to_string();
+    let name = to_snake_case(raw.strip_prefix("r#").unwrap_or(&raw));
+    let rust_ident = syn::parse_str(&name)
+        .or_else(|_| syn::parse_str(&format!("r#{name}")))
+        .map_err(|_| Error::new_spanned(ident, "cannot derive a field handle for this variant"))?;
+    Ok(Some(SchemaItem {
+        rust_ident,
+        wire_name: mods.rename.unwrap_or(name),
+        role: ItemRole::Scope,
+        display: DisplayMode::Default,
+        unit: None,
+        doc: mods.doc,
+    }))
+}
+
 fn parse_extra_attr(attr: &Attribute, role: ItemRole) -> syn::Result<SchemaItem> {
     let metas: Punctuated<Meta, Token![,]> =
         attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
@@ -203,7 +244,7 @@ fn parse_extra_attr(attr: &Attribute, role: ItemRole) -> syn::Result<SchemaItem>
     if mods.skip {
         return Err(Error::new_spanned(
             attr,
-            "`skip` is only valid on struct `#[wire(...)]` fields",
+            "`skip` is only valid on fields and enum variants",
         ));
     }
     let wire_name = mods.rename.unwrap_or_else(|| ident.to_string());
@@ -271,6 +312,9 @@ fn to_screaming_snake_case(s: &str) -> String {
 /// Supported attributes:
 /// - Container:
 ///   - `#[wire(name = "custom_root_name")]`
+///   - `#[wire(variant_scopes)]` derives a snake_case scope for each enum variant.
+///     Variant attributes can rename the wire path, document it or skip an opaque
+///     fallback. Discriminants and shared framing stay explicit on the enum.
 ///   - `#[wire_scope(ident, rename = "...", doc = "...")]`
 ///   - `#[wire_transient(ident, rename = "...", hex, binary, fourcc, unit = "...", doc = "...")]`
 ///   - `#[wire_computed(ident, rename = "...", unit = "...", doc = "...")]`
@@ -295,6 +339,7 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let root_doc = extract_first_doc_line(&input.attrs);
 
     let mut extra_items = Vec::new();
+    let mut variant_scopes = false;
 
     for attr in &input.attrs {
         if attr.path().is_ident("wire") {
@@ -305,10 +350,15 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     && (nv.path.is_ident("name") || nv.path.is_ident("rename"))
                 {
                     root_wire_name = extract_str_lit(&nv.value)?;
+                } else if matches!(meta, Meta::Path(path) if path.is_ident("variant_scopes")) {
+                    if !matches!(input.data, Data::Enum(_)) {
+                        return Err(Error::new_spanned(meta, "variant_scopes requires an enum"));
+                    }
+                    variant_scopes = true;
                 } else {
                     return Err(Error::new_spanned(
                         meta,
-                        "container `#[wire(...)]` only accepts `name = \"...\"`",
+                        "expected a schema name or `variant_scopes`",
                     ));
                 }
             }
@@ -328,19 +378,7 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
             Fields::Named(named) => {
                 for field in &named.named {
                     let ident = field.ident.clone().unwrap();
-                    let mut mods = FieldModifiers {
-                        doc: extract_first_doc_line(&field.attrs),
-                        ..Default::default()
-                    };
-                    for attr in &field.attrs {
-                        if attr.path().is_ident("wire") {
-                            let metas: Punctuated<Meta, Token![,]> = attr
-                                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
-                            for meta in &metas {
-                                apply_modifier_meta(&mut mods, meta)?;
-                            }
-                        }
-                    }
+                    let mods = field_modifiers(&field.attrs)?;
                     if mods.skip {
                         continue;
                     }
@@ -362,19 +400,7 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     if !has_wire {
                         continue;
                     }
-                    let mut mods = FieldModifiers {
-                        doc: extract_first_doc_line(&field.attrs),
-                        ..Default::default()
-                    };
-                    for attr in &field.attrs {
-                        if attr.path().is_ident("wire") {
-                            let metas: Punctuated<Meta, Token![,]> = attr
-                                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
-                            for meta in &metas {
-                                apply_modifier_meta(&mut mods, meta)?;
-                            }
-                        }
-                    }
+                    let mods = field_modifiers(&field.attrs)?;
                     if mods.skip {
                         continue;
                     }
@@ -401,6 +427,13 @@ fn expand_wire_schema(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 }
             }
         },
+        Data::Enum(data) if variant_scopes => {
+            for variant in &data.variants {
+                if let Some(scope) = variant_scope(variant)? {
+                    items.push(scope);
+                }
+            }
+        }
         Data::Enum(_) => {}
         Data::Union(_) => {
             return Err(Error::new_spanned(

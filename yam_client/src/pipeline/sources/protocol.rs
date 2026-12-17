@@ -1,10 +1,14 @@
 use std::time::{Duration, Instant};
 
 use client_utils::{
-    http::DefaultHttpBackend,
+    http::{DefaultHttpBackend, redact_url_for_debug},
     sink::{ClientControl, SessionOptions, TokioMpscMediaSink},
 };
+use dash_client::client::{DashClient, DashClientConfig};
+use hls_client::client::{HlsClient, HlsClientConfig};
 use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
+use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
+use media_core::delivery::DeliveryPolicy;
 use moq_client::client::{MoqClient, MoqClientConfig, MoqControl};
 use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
@@ -23,12 +27,12 @@ use crate::{
         TimedLayerSwitch, WhepModeChoice,
     },
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSourceHandle, SourceReport},
+    pipeline::{MediaSourceHandle, SourceReport, spawn_cancel_bridge},
     tap::ClientTap,
     target::{
         ProtocolKind, build_http_config, build_moq_cert_verification, build_tls_config,
         discover_moq_hashes, map_ice_policy, map_moq_underlay, map_rtsp_transport, map_whep_mode,
-        parse_headers, parse_ice_servers,
+        parse_headers, parse_ice_servers, redact_url_str,
     },
 };
 
@@ -49,6 +53,7 @@ pub struct ProtocolPullConfig {
     pub ice_restart_rebind: bool,
     pub moq_underlay: MoqUnderlayChoice,
     pub moq_fetch: Option<MoqFetchModeChoice>,
+    pub ordered: bool,
 }
 
 pub fn spawn_protocol_pull_source(
@@ -56,14 +61,26 @@ pub fn spawn_protocol_pull_source(
     tap: ClientTap,
     cancel: CancellationToken,
 ) -> ClientResult<MediaSourceHandle> {
+    let delivery = if cfg.ordered {
+        let timeout = cfg
+            .global
+            .idle_timeout
+            .max(DeliveryPolicy::DEFAULT_ORDERED_STALL_TIMEOUT);
+        DeliveryPolicy::try_ordered(timeout)
+            .map_err(client_utils::errors::ClientUtilsError::from)?
+    } else {
+        DeliveryPolicy::live()
+    };
     let (frame_tx, frame_rx) = mpsc::channel(128);
 
+    let stop = cancel.child_token();
+    let cancel = stop.clone();
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let hard_cancel = CancellationToken::new();
         let session = SessionOptions {
+            delivery,
             cancellation: hard_cancel.clone(),
-            ..Default::default()
         };
 
         match cfg.protocol {
@@ -80,28 +97,152 @@ pub fn spawn_protocol_pull_source(
                 let url = Url::parse(&cfg.url)?;
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx,
                     ClientControl::Stop,
                 );
                 let report = HttpFlvClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
-                tap.flush();
                 Ok(SourceReport {
                     kind: "httpflv".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_emitted,
                     bytes_received: report.bytes_received,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: Some(serde_json::json!({
                         "status": report.response_head.status,
                         "tags_received": report.tags_received,
-                        "final_url": report.final_url.as_str(),
+                        "final_url": redact_url_for_debug(&report.final_url),
+                    })),
+                })
+            }
+            ProtocolKind::Httpfmp4 => {
+                let mut http = build_http_config(&cfg.global)?;
+                http.connect_timeout = cfg.global.connect_timeout;
+                let client_cfg = HttpFmp4ClientConfig {
+                    session,
+                    http,
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    extra_headers: parse_headers(&cfg.global.headers)?,
+                    ..Default::default()
+                };
+                let url = Url::parse(&cfg.url)?;
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx,
+                    ClientControl::Stop,
+                );
+                let report = HttpFmp4Client::<DefaultHttpBackend>::new(client_cfg)
+                    .with_tap(tap)
+                    .pull(&url, &mut sink, Some(&mut ctrl_rx))
+                    .await?;
+                Ok(SourceReport {
+                    kind: "httpfmp4".into(),
+                    target: Some(redact_url_str(&cfg.url)),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: report.bytes_received,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "status": report.response_head.status,
+                        "boxes_received": report.boxes_received,
+                        "final_url": redact_url_for_debug(&report.final_url),
+                    })),
+                })
+            }
+            ProtocolKind::Hls => {
+                let mut http = build_http_config(&cfg.global)?;
+                http.connect_timeout = cfg.global.connect_timeout;
+                let client_cfg = HlsClientConfig {
+                    session,
+                    http,
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    extra_headers: parse_headers(&cfg.global.headers)?,
+                    low_latency: !cfg.global.no_low_latency,
+                    preferred_layer: cfg.layer.clone(),
+                    ..Default::default()
+                };
+                let url = Url::parse(&cfg.url)?;
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx.clone(),
+                    ClientControl::Stop,
+                );
+                let sched = spawn_adaptive_http_controls(&cfg, ctrl_tx);
+                let report_res = HlsClient::<DefaultHttpBackend>::new(client_cfg)
+                    .with_tap(tap)
+                    .pull(&url, &mut sink, Some(&mut ctrl_rx))
+                    .await;
+                for t in sched {
+                    t.abort();
+                }
+                let report = report_res?;
+                Ok(SourceReport {
+                    kind: "hls".into(),
+                    target: Some(redact_url_str(&cfg.url)),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: report.bytes_received,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "playlists_fetched": report.playlists_fetched,
+                        "segments_fetched": report.segments_fetched,
+                        "parts_fetched": report.parts_fetched,
+                        "boxes_received": report.boxes_received,
+                        "final_url": redact_url_for_debug(&report.final_url),
+                    })),
+                })
+            }
+            ProtocolKind::Dash => {
+                let mut http = build_http_config(&cfg.global)?;
+                http.connect_timeout = cfg.global.connect_timeout;
+                let client_cfg = DashClientConfig {
+                    session,
+                    http,
+                    read_idle_timeout: cfg.global.idle_timeout,
+                    extra_headers: parse_headers(&cfg.global.headers)?,
+                    low_latency: !cfg.global.no_low_latency,
+                    preferred_layer: cfg.layer.clone(),
+                    ..Default::default()
+                };
+                let url = Url::parse(&cfg.url)?;
+                let mut sink = TokioMpscMediaSink::new(frame_tx);
+                let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel.clone(),
+                    hard_cancel.clone(),
+                    ctrl_tx.clone(),
+                    ClientControl::Stop,
+                );
+                let sched = spawn_adaptive_http_controls(&cfg, ctrl_tx);
+                let report_res = DashClient::<DefaultHttpBackend>::new(client_cfg)
+                    .with_tap(tap)
+                    .pull(&url, &mut sink, Some(&mut ctrl_rx))
+                    .await;
+                for t in sched {
+                    t.abort();
+                }
+                let report = report_res?;
+                Ok(SourceReport {
+                    kind: "dash".into(),
+                    target: Some(redact_url_str(&cfg.url)),
+                    frames_emitted: report.frames_emitted,
+                    bytes_received: report.bytes_received,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    detail: Some(serde_json::json!({
+                        "manifests_fetched": report.manifests_fetched,
+                        "segments_fetched": report.segments_fetched,
+                        "chunks_received": report.chunks_received,
+                        "boxes_received": report.boxes_received,
+                        "final_url": redact_url_for_debug(&report.final_url),
                     })),
                 })
             }
@@ -115,21 +256,19 @@ pub fn spawn_protocol_pull_source(
                 client_cfg.engine.read_timeout = cfg.global.idle_timeout;
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx,
                     ClientControl::Stop,
                 );
                 let report = RtmpClient::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&cfg.url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
-                tap.flush();
                 Ok(SourceReport {
                     kind: "rtmp".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_received,
                     bytes_received: report.total_rx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -152,7 +291,7 @@ pub fn spawn_protocol_pull_source(
 
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx.clone(),
@@ -166,17 +305,15 @@ pub fn spawn_protocol_pull_source(
                     })
                 });
                 let report = RtspClient::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull(&cfg.url, &mut sink, Some(&mut ctrl_rx))
                     .await?;
-                stopper.abort();
                 if let Some(t) = kf_task {
                     t.abort();
                 }
-                tap.flush();
                 Ok(SourceReport {
                     kind: "rtsp".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: report.frames_received,
                     bytes_received: report.total_rx_bytes,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -202,7 +339,7 @@ pub fn spawn_protocol_pull_source(
                 };
                 let mut sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, ctrl_rx) = mpsc::channel::<WebRtcControl>(16);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx.clone(),
@@ -210,18 +347,16 @@ pub fn spawn_protocol_pull_source(
                 );
                 let sched = spawn_whep_controls(&cfg, ctrl_tx);
                 let res = WebRtcClient::<DefaultHttpBackend>::new(client_cfg)
-                    .with_tap(tap.clone())
+                    .with_tap(tap)
                     .pull_with_webrtc_control(&cfg.url, &mut sink, Some(ctrl_rx))
                     .await;
-                stopper.abort();
                 for t in sched {
                     t.abort();
                 }
-                tap.flush();
                 res?;
                 Ok(SourceReport {
                     kind: "whep".into(),
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: 0,
                     bytes_received: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
@@ -229,7 +364,11 @@ pub fn spawn_protocol_pull_source(
                 })
             }
             ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
-                let discovered = discover_moq_hashes(&cfg.global).await?;
+                let discovered = tokio::select! {
+                    _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
+                    result = tokio::time::timeout(cfg.global.connect_timeout, discover_moq_hashes(&cfg.global)) =>
+                        result.map_err(|_| ClientError::Timeout("discovering MoQ certificate"))??,
+                };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
                 let subscription_filter = match cfg.moq_fetch {
                     Some(MoqFetchModeChoice::Absolute) => SubscriptionFilter::AbsoluteStart {
@@ -252,8 +391,15 @@ pub fn spawn_protocol_pull_source(
                     subscription_filter,
                     ..Default::default()
                 };
-                let client = MoqClient::new(client_cfg).with_tap(tap.clone());
+                let client = MoqClient::new(client_cfg).with_tap(tap);
                 if matches!(cfg.moq_fetch, Some(MoqFetchModeChoice::Standalone)) {
+                    let cancel_fetch = cancel.clone();
+                    let hard_cancel_fetch = hard_cancel.clone();
+                    let stopper =
+                        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                            cancel_fetch.cancelled().await;
+                            hard_cancel_fetch.cancel();
+                        }));
                     let batch = client
                         .fetch(
                             &cfg.url,
@@ -265,17 +411,22 @@ pub fn spawn_protocol_pull_source(
                             },
                         )
                         .await?;
+                    drop(stopper);
                     let objects_len = batch.objects.len();
                     let frames_len = batch.frames.len() as u64;
                     for seq_frame in batch.frames {
-                        if frame_tx.send(seq_frame.frame).await.is_err() {
-                            break;
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            res = frame_tx.send(seq_frame.frame) => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    tap.flush();
                     return Ok(SourceReport {
                         kind: "moq-fetch".into(),
-                        target: Some(cfg.url),
+                        target: Some(redact_url_str(&cfg.url)),
                         frames_emitted: frames_len,
                         bytes_received: 0,
                         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -285,7 +436,7 @@ pub fn spawn_protocol_pull_source(
 
                 let sink = TokioMpscMediaSink::new(frame_tx);
                 let (ctrl_tx, ctrl_rx) = mpsc::channel::<MoqControl>(16);
-                let stopper = spawn_cancel_bridge(
+                let _stopper = spawn_cancel_bridge(
                     cancel.clone(),
                     hard_cancel.clone(),
                     ctrl_tx.clone(),
@@ -295,49 +446,59 @@ pub fn spawn_protocol_pull_source(
                 let res = client
                     .pull_with_moq_control(&cfg.url, sink, Some(ctrl_rx))
                     .await;
-                stopper.abort();
                 for t in sched {
                     t.abort();
                 }
-                tap.flush();
                 res?;
                 Ok(SourceReport {
                     kind: match cfg.protocol {
                         ProtocolKind::MoqWebTransport => "moq-wt".into(),
                         _ => "moq-quic".into(),
                     },
-                    target: Some(cfg.url),
+                    target: Some(redact_url_str(&cfg.url)),
                     frames_emitted: 0,
                     bytes_received: 0,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     detail: None,
                 })
             }
-            ProtocolKind::Whip => Err(ClientError::InvalidArgument(
-                "WHIP is an ingest protocol and cannot be used as a pull source".into(),
-            )),
+            ProtocolKind::Whip | ProtocolKind::Cmaf => Err(ClientError::InvalidArgument(format!(
+                "{:?} is an ingest protocol and cannot be used as a pull source",
+                cfg.protocol
+            ))),
         }
     });
 
     Ok(MediaSourceHandle {
+        stop,
         rx: frame_rx,
         task,
         keyframe_tx: None,
     })
 }
 
-fn spawn_cancel_bridge<C: Send + 'static>(
-    cancel: CancellationToken,
-    hard_cancel: CancellationToken,
-    tx: mpsc::Sender<C>,
-    stop_cmd: C,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        cancel.cancelled().await;
-        let _ = tx.send(stop_cmd).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        hard_cancel.cancel();
-    })
+fn spawn_adaptive_http_controls(
+    cfg: &ProtocolPullConfig,
+    tx: mpsc::Sender<ClientControl>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    for sw in &cfg.switch_layer_after {
+        let tx = tx.clone();
+        let after = sw.after;
+        let rid = sw.rid.clone();
+        handles.push(tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(ClientControl::SelectLayer(rid)).await;
+        }));
+    }
+    if let Some(after) = cfg.auto_layer_after {
+        let tx = tx.clone();
+        handles.push(tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(ClientControl::SelectLayer(String::new())).await;
+        }));
+    }
+    handles
 }
 
 fn spawn_whep_controls(

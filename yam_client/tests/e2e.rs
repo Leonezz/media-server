@@ -227,6 +227,7 @@ async fn push_and_pull_with_assertions_and_flv_capture() {
                 source: pull_url,
                 protocol: None,
                 output: Some(flv_out.clone()),
+                out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
                 discard: false,
                 duration: Some(Duration::from_millis(1200)),
@@ -330,6 +331,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             input: push_src_url,
             outputs: vec![rtsp_relay_url.clone(), flv_out.display().to_string()],
             in_format: None,
+            out_format: None,
             in_protocol: None,
             out_protocol: None,
             loop_input: false,
@@ -359,6 +361,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
                 source: rtsp_relay_url,
                 protocol: None,
                 output: None,
+                out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
                 discard: false,
                 duration: Some(Duration::from_millis(1200)),
@@ -397,11 +400,27 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
     srv.shutdown().await;
 }
 
-#[tokio::test]
-async fn matrix_verifies_cross_protocol_ingest_egress_and_advanced() {
+const MATRIX_ALL_EGRESSES: &[MatrixEgress] = &[
+    MatrixEgress::Httpflv,
+    MatrixEgress::HttpflvStd,
+    MatrixEgress::Rtmp,
+    MatrixEgress::Rtsp,
+    MatrixEgress::Whep,
+    MatrixEgress::WhepServerOffer,
+    MatrixEgress::MoqQuic,
+    MatrixEgress::MoqWt,
+];
+
+async fn run_matrix_slice(
+    ingest: Vec<MatrixIngest>,
+    egress: Vec<MatrixEgress>,
+    include_advanced: bool,
+    stream_prefix: &str,
+    expected_total: usize,
+) {
     let srv = TestServer::start().await;
     let report = timeout(
-        Duration::from_secs(240),
+        Duration::from_secs(90),
         commands::matrix::execute(
             GlobalOpts::default(),
             MatrixArgs {
@@ -409,26 +428,11 @@ async fn matrix_verifies_cross_protocol_ingest_egress_and_advanced() {
                 rtmp_port: Some(srv.rtmp_port),
                 rtsp_port: Some(srv.rtsp_port),
                 moq_port: Some(srv.moq_port),
-                ingest: vec![
-                    MatrixIngest::Rtmp,
-                    MatrixIngest::Rtsp,
-                    MatrixIngest::Whip,
-                    MatrixIngest::MoqQuic,
-                    MatrixIngest::MoqWt,
-                ],
-                egress: vec![
-                    MatrixEgress::Httpflv,
-                    MatrixEgress::HttpflvStd,
-                    MatrixEgress::Rtmp,
-                    MatrixEgress::Rtsp,
-                    MatrixEgress::Whep,
-                    MatrixEgress::WhepServerOffer,
-                    MatrixEgress::MoqQuic,
-                    MatrixEgress::MoqWt,
-                ],
-                include_advanced: true,
-                stream_prefix: "e2e_mtx".into(),
-                case_duration: Duration::from_millis(2500),
+                ingest,
+                egress,
+                include_advanced,
+                stream_prefix: stream_prefix.into(),
+                case_duration: Duration::from_millis(3000),
             },
         ),
     )
@@ -447,8 +451,73 @@ async fn matrix_verifies_cross_protocol_ingest_egress_and_advanced() {
         "matrix had {} failures: {failed:?}",
         report.failed
     );
-    assert_eq!(report.total, 44);
+    assert_eq!(report.total, expected_total);
     srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_rtmp_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::Rtmp],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_rtmp",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_rtsp_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::Rtsp],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_rtsp",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_whip_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::Whip],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_whip",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_moq_quic_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::MoqQuic],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_moqq",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_moq_wt_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::MoqWt],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_moqwt",
+        8,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_verifies_advanced_scenarios() {
+    run_matrix_slice(vec![], vec![], true, "e2e_mtx_adv", 4).await;
 }
 
 #[tokio::test]
@@ -532,7 +601,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             MediaBox, MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox,
             SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox,
             SampleToChunkBox, StscEntry, SttsEntry, SyncSampleBox, TimeToSampleBox, TrackBox,
-            TrackHeaderBox, VisualSampleEntryHeader,
+            TrackHeaderBox, VisualSampleEntryHeader, VisualSampleExtensions,
         },
         fourcc::FourCC,
         header::{FullBoxHeader, encode_box, encode_raw_box},
@@ -614,6 +683,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             tracks: vec![
                 TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 333),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -623,6 +693,8 @@ async fn e2e_mp4_input_push_and_pipe() {
                         },
                         hdlr: HandlerBox::video("Video"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: SampleTableBox {
                                 stsd: SampleDescriptionBox {
                                     full_header: FullBoxHeader::new(0, 0),
@@ -632,6 +704,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                                         avcc,
                                         pasp: None,
                                         btrt: None,
+                                        visual_ext: VisualSampleExtensions::default(),
                                     }],
                                 },
                                 stts: TimeToSampleBox {
@@ -662,12 +735,18 @@ async fn e2e_mp4_input_push_and_pipe() {
                                     full_header: FullBoxHeader::new(0, 0),
                                     sample_numbers: vec![NonZeroU32::new(1).unwrap()],
                                 }),
+                                sdtp: None,
+                                sbgp: Vec::new(),
+                                sgpd: Vec::new(),
                             },
                         },
                     },
+                    udta: None,
+                    meta: None,
                 },
                 TrackBox {
                     tkhd: TrackHeaderBox::default_audio(2, 300),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -677,6 +756,8 @@ async fn e2e_mp4_input_push_and_pipe() {
                         },
                         hdlr: HandlerBox::audio("Audio"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: SampleTableBox {
                                 stsd: SampleDescriptionBox {
                                     full_header: FullBoxHeader::new(0, 0),
@@ -684,6 +765,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                                         audio: AudioSampleEntryHeader::new(2, 48_000),
                                         dops,
                                         btrt: None,
+                                        chnl: None,
                                     }],
                                 },
                                 stts: TimeToSampleBox {
@@ -711,12 +793,20 @@ async fn e2e_mp4_input_push_and_pipe() {
                                     offsets: vec![a_chunk_off],
                                 },
                                 stss: None,
+                                sdtp: None,
+                                sbgp: Vec::new(),
+                                sgpd: Vec::new(),
                             },
                         },
                     },
+                    udta: None,
+                    meta: None,
                 },
             ],
             mvex: None,
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
         },
     )
     .unwrap();
@@ -739,6 +829,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             input: mp4_path.display().to_string(),
             outputs: vec![flv_out.display().to_string()],
             in_format: None,
+            out_format: None,
             in_protocol: None,
             out_protocol: None,
             loop_input: false,
@@ -803,6 +894,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                 source: pull_url,
                 protocol: None,
                 output: None,
+                out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
                 discard: false,
                 duration: Some(Duration::from_millis(1200)),
@@ -859,6 +951,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             SampleTableBox, SampleToChunkBox, TfhdFlags, TimeToSampleBox, TrackBox,
             TrackExtendsBox, TrackFragmentBox, TrackFragmentDecodeTimeBox, TrackFragmentHeaderBox,
             TrackHeaderBox, TrackRunBox, TrunFlags, TrunSample, VisualSampleEntryHeader,
+            VisualSampleExtensions,
         },
         fourcc::FourCC,
         header::{FullBoxHeader, encode_box, encode_raw_box},
@@ -920,6 +1013,9 @@ async fn e2e_fmp4_input_push_and_pipe() {
             offsets: Vec::new(),
         },
         stss: None,
+        sdtp: None,
+        sbgp: Vec::new(),
+        sgpd: Vec::new(),
     };
 
     let ftyp = encode_box(
@@ -943,6 +1039,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             tracks: vec![
                 TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 0),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -952,18 +1049,24 @@ async fn e2e_fmp4_input_push_and_pipe() {
                         },
                         hdlr: HandlerBox::video("Video"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: empty_stbl(SampleEntry::Avc {
                                 kind: AvcSampleEntryKind::Avc1,
                                 visual: VisualSampleEntryHeader::new(256, 144),
                                 avcc,
                                 pasp: None,
                                 btrt: None,
+                                visual_ext: VisualSampleExtensions::default(),
                             }),
                         },
                     },
+                    udta: None,
+                    meta: None,
                 },
                 TrackBox {
                     tkhd: TrackHeaderBox::default_audio(2, 0),
+                    tref: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -973,13 +1076,18 @@ async fn e2e_fmp4_input_push_and_pipe() {
                         },
                         hdlr: HandlerBox::audio("Sound"),
                         minf: MediaInformationBox {
+                            media_header: None,
+                            dinf: None,
                             stbl: empty_stbl(SampleEntry::Opus {
                                 audio: AudioSampleEntryHeader::new(2, 48_000),
                                 dops,
                                 btrt: None,
+                                chnl: None,
                             }),
                         },
                     },
+                    udta: None,
+                    meta: None,
                 },
             ],
             mvex: Some(MovieExtendsBox {
@@ -1005,7 +1113,12 @@ async fn e2e_fmp4_input_push_and_pipe() {
                         default_sample_flags: SampleFlags::keyframe(),
                     },
                 ],
+                leva: None,
+                treps: Vec::new(),
             }),
+            udta: None,
+            meta: None,
+            pssh: Vec::new(),
         },
     )
     .unwrap();
@@ -1082,6 +1195,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                         full_header: FullBoxHeader::new(0, 0),
                         sequence_number: seq,
                     },
+                    pssh: Vec::new(),
                     trafs: vec![
                         TrackFragmentBox {
                             tfhd: TrackFragmentHeaderBox {
@@ -1109,6 +1223,12 @@ async fn e2e_fmp4_input_push_and_pipe() {
                                 first_sample_flags: None,
                                 samples: v_trun_samples.clone(),
                             }],
+                            sdtp: None,
+                            sbgp: Vec::new(),
+                            sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                         TrackFragmentBox {
                             tfhd: TrackFragmentHeaderBox {
@@ -1134,6 +1254,12 @@ async fn e2e_fmp4_input_push_and_pipe() {
                                 first_sample_flags: None,
                                 samples: a_trun_samples.clone(),
                             }],
+                            sdtp: None,
+                            sbgp: Vec::new(),
+                            sgpd: Vec::new(),
+                            saiz: Vec::new(),
+                            saio: Vec::new(),
+                            senc: None,
                         },
                     ],
                 },
@@ -1170,6 +1296,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             input: fmp4_path.display().to_string(),
             outputs: vec![flv_out.display().to_string()],
             in_format: None,
+            out_format: None,
             in_protocol: None,
             out_protocol: None,
             loop_input: false,
@@ -1238,6 +1365,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                 source: pull_url,
                 protocol: None,
                 output: None,
+                out_format: None,
                 flv_mode: FlvOutputMode::Enhanced,
                 discard: false,
                 duration: Some(Duration::from_millis(1200)),
@@ -1279,6 +1407,664 @@ async fn e2e_fmp4_input_push_and_pipe() {
     let push_rep = push_handle.await.unwrap().unwrap();
     assert_eq!(push_rep.source.kind, "mp4");
     assert!(push_rep.frames_forwarded >= 20);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe_mp4 = dir.path().join("pipe_out.mp4");
+    let pipe_m4s = dir.path().join("pipe_out.m4s");
+
+    // 1. Offline pipe from synthetic -> simultaneous standard MP4 + fragmented MP4 outputs.
+    let pipe_rep = commands::pipe::execute(
+        GlobalOpts::default(),
+        PipeArgs {
+            input: "synthetic".into(),
+            outputs: vec![
+                pipe_mp4.display().to_string(),
+                pipe_m4s.display().to_string(),
+            ],
+            in_format: None,
+            out_format: None,
+            in_protocol: None,
+            out_protocol: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            duration: Some(Duration::from_millis(1500)),
+            max_frames: None,
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pipe_rep.sinks.len(), 2);
+    assert_eq!(pipe_rep.sinks[0].kind, "mp4-file");
+    assert_eq!(pipe_rep.sinks[1].kind, "fmp4-file");
+
+    for (path, expect_fragmented) in [(&pipe_mp4, false), (&pipe_m4s, true)] {
+        let file = std::fs::File::open(path).unwrap();
+        let mut demux = mp4_adapter::demux::Mp4Demuxer::open(
+            file,
+            mp4_adapter::demux::Mp4DemuxConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(demux.file_info().is_fragmented, expect_fragmented);
+        let mut video = 0usize;
+        let mut audio = 0usize;
+        while let Some(frame) = demux.next_frame().unwrap() {
+            match frame {
+                media_core::MediaFrame::Video { .. } => video += 1,
+                media_core::MediaFrame::Audio { .. } => audio += 1,
+                _ => {}
+            }
+        }
+        assert!(video > 5, "expected video samples in {}", path.display());
+        assert!(audio > 5, "expected audio samples in {}", path.display());
+    }
+
+    // 2. Live push + pull recording directly to `.mp4`.
+    let srv = TestServer::start().await;
+    let push_url = format!("rtmp://127.0.0.1:{}/live/e2e_pull_mp4", srv.rtmp_port);
+    let push_handle = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: push_url,
+            protocol: None,
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(4)),
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_pull_mp4").await;
+
+    let pull_mp4 = dir.path().join("live_pull.mp4");
+    let pull_url = format!(
+        "http://127.0.0.1:{}/live_stream/v1/live/e2e_pull_mp4.flv?flv=enhanced",
+        srv.http_port
+    );
+    let pull_rep = timeout(
+        Duration::from_secs(8),
+        commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: pull_url,
+                protocol: None,
+                output: Some(pull_mp4.clone()),
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: false,
+                duration: Some(Duration::from_millis(1200)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(AudioCodecExpect::Opus),
+                    min_video_frames: Some(5),
+                    min_audio_frames: Some(5),
+                    max_ttff_ms: Some(3000),
+                    check_monotonic_pts: false,
+                },
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(pull_rep.sinks[1].kind, "mp4-file");
+    assert!(pull_rep.sinks[1].bytes_sent > 100);
+
+    let file = std::fs::File::open(&pull_mp4).unwrap();
+    let mut demux =
+        mp4_adapter::demux::Mp4Demuxer::open(file, mp4_adapter::demux::Mp4DemuxConfig::default())
+            .unwrap();
+    assert!(!demux.file_info().is_fragmented);
+    assert!(demux.file_info().total_video_samples >= 5);
+    assert!(demux.file_info().total_audio_samples >= 5);
+    let mut v_cnt = 0usize;
+    while let Some(frame) = demux.next_frame().unwrap() {
+        if matches!(frame, media_core::MediaFrame::Video { .. }) {
+            v_cnt += 1;
+        }
+    }
+    assert!(v_cnt >= 5);
+
+    let _ = push_handle.await;
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
+    let srv = TestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. CMAF HTTP ingest -> simultaneous HTTP-fMP4 + HTTP-FLV egress.
+    let cmaf_url = format!("{}/cmaf/v1/live/e2e_cmaf", srv.http_base());
+    let cmaf_push = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: cmaf_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(5)),
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_cmaf").await;
+
+    let fmp4_pull_url = format!("{}/fmp4/v1/live/e2e_cmaf.mp4", srv.http_base());
+    let flv_pull_url = format!(
+        "{}/live_stream/v1/live/e2e_cmaf.flv?flv=enhanced",
+        srv.http_base()
+    );
+    let fmp4_fut = commands::pull::execute(
+        GlobalOpts::default(),
+        PullArgs {
+            source: fmp4_pull_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Httpfmp4),
+            output: None,
+            out_format: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            discard: true,
+            duration: Some(Duration::from_millis(1800)),
+            max_frames: None,
+            timeout: None,
+            assertions: PullAssertions {
+                expect_video: Some(VideoCodecExpect::H264),
+                expect_audio: Some(AudioCodecExpect::Opus),
+                min_video_frames: Some(5),
+                min_audio_frames: Some(5),
+                max_ttff_ms: Some(3000),
+                check_monotonic_pts: false,
+            },
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_fetch: None,
+        },
+    );
+    let flv_fut = commands::pull::execute(
+        GlobalOpts::default(),
+        PullArgs {
+            source: flv_pull_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Httpflv),
+            output: None,
+            out_format: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            discard: true,
+            duration: Some(Duration::from_millis(1800)),
+            max_frames: None,
+            timeout: None,
+            assertions: PullAssertions {
+                expect_video: Some(VideoCodecExpect::H264),
+                expect_audio: Some(AudioCodecExpect::Opus),
+                min_video_frames: Some(5),
+                min_audio_frames: Some(5),
+                max_ttff_ms: Some(3000),
+                check_monotonic_pts: false,
+            },
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_fetch: None,
+        },
+    );
+    let (fmp4_rep, flv_rep) = timeout(Duration::from_secs(10), async {
+        tokio::join!(fmp4_fut, flv_fut)
+    })
+    .await
+    .unwrap();
+    let fmp4_rep = fmp4_rep.unwrap();
+    let flv_rep = flv_rep.unwrap();
+    assert_eq!(fmp4_rep.source.kind, "httpfmp4");
+    assert_eq!(flv_rep.source.kind, "httpflv");
+    let _ = cmaf_push.await;
+
+    // 2. RTMP push -> HTTP-fMP4 pull saving to standard `.mp4`.
+    let rtmp_url = format!("rtmp://127.0.0.1:{}/live/e2e_rtmp_to_fmp4", srv.rtmp_port);
+    let rtmp_push = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: rtmp_url,
+            protocol: None,
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(4)),
+            synthetic: SyntheticArgs::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_rtmp_to_fmp4").await;
+
+    let recorded_mp4 = dir.path().join("rtmp_via_httpfmp4.mp4");
+    let httpfmp4_url = format!("{}/fmp4/v1/live/e2e_rtmp_to_fmp4.mp4", srv.http_base());
+    let rec_rep = timeout(
+        Duration::from_secs(8),
+        commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: httpfmp4_url,
+                protocol: None,
+                output: Some(recorded_mp4.clone()),
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: false,
+                duration: Some(Duration::from_millis(1500)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(AudioCodecExpect::Opus),
+                    min_video_frames: Some(5),
+                    min_audio_frames: Some(5),
+                    max_ttff_ms: Some(3000),
+                    check_monotonic_pts: false,
+                },
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rec_rep.source.kind, "httpfmp4");
+    assert_eq!(rec_rep.sinks[1].kind, "mp4-file");
+
+    let file = std::fs::File::open(&recorded_mp4).unwrap();
+    let mut demux =
+        mp4_adapter::demux::Mp4Demuxer::open(file, mp4_adapter::demux::Mp4DemuxConfig::default())
+            .unwrap();
+    assert!(!demux.file_info().is_fragmented);
+    assert!(demux.file_info().total_video_samples >= 5);
+    assert!(demux.file_info().total_audio_samples >= 5);
+    let mut v_cnt = 0usize;
+    while let Some(frame) = demux.next_frame().unwrap() {
+        if matches!(frame, media_core::MediaFrame::Video { .. }) {
+            v_cnt += 1;
+        }
+    }
+    assert!(v_cnt >= 5);
+
+    let _ = rtmp_push.await;
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_hls_pull_and_cross_protocol() {
+    let srv = TestServer::start().await;
+
+    // 1. CMAF ingest push -> HLS master.m3u8 pull + index.m3u8 pull.
+    let cmaf_url = format!("{}/cmaf/v1/live/e2e_cmaf_hls", srv.http_base());
+    let cmaf_push = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: cmaf_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(4)),
+            synthetic: SyntheticArgs {
+                gop: 15,
+                ..Default::default()
+            },
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_cmaf_hls").await;
+
+    let master_url = format!("{}/hls/v1/live/e2e_cmaf_hls/master.m3u8", srv.http_base());
+    let index_url = format!("{}/hls/v1/live/e2e_cmaf_hls/index.m3u8", srv.http_base());
+    let make_pull = |url: String| {
+        commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: url,
+                protocol: None,
+                output: None,
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: true,
+                duration: Some(Duration::from_millis(2000)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(AudioCodecExpect::Opus),
+                    min_video_frames: Some(5),
+                    min_audio_frames: Some(5),
+                    max_ttff_ms: Some(4000),
+                    check_monotonic_pts: false,
+                },
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        )
+    };
+    let (master_rep, index_rep) = timeout(Duration::from_secs(10), async {
+        tokio::join!(make_pull(master_url), make_pull(index_url))
+    })
+    .await
+    .unwrap();
+    assert_eq!(master_rep.unwrap().source.kind, "hls");
+    assert_eq!(index_rep.unwrap().source.kind, "hls");
+    let _ = cmaf_push.await;
+
+    // 2. Verify matrix integration for CMAF/RTMP ingest -> HLS egress.
+    let matrix_rep = timeout(
+        Duration::from_secs(20),
+        commands::matrix::execute(
+            GlobalOpts::default(),
+            MatrixArgs {
+                http: srv.http_base(),
+                rtmp_port: Some(srv.rtmp_port),
+                rtsp_port: Some(srv.rtsp_port),
+                moq_port: Some(srv.moq_port),
+                ingest: vec![MatrixIngest::Rtmp],
+                egress: vec![MatrixEgress::Hls],
+                include_advanced: false,
+                stream_prefix: "hls_mat".to_owned(),
+                case_duration: Duration::from_millis(2500),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(matrix_rep.total, 1);
+    assert_eq!(
+        matrix_rep.failed, 0,
+        "matrix failures: {:?}",
+        matrix_rep.cases
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_dash_pull_and_cross_protocol() {
+    let srv = TestServer::start().await;
+
+    // 1. CMAF ingest push -> MPEG-DASH / LL-DASH manifest.mpd pull.
+    let cmaf_url = format!("{}/cmaf/v1/live/e2e_cmaf_dash", srv.http_base());
+    let cmaf_push = tokio::spawn(commands::push::execute(
+        GlobalOpts::default(),
+        PushArgs {
+            target: cmaf_url,
+            protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
+            source: PushSourceKind::Synthetic,
+            input: None,
+            loop_input: false,
+            pace: PaceMode::Realtime,
+            video_track: None,
+            audio_track: None,
+            duration: Some(Duration::from_secs(4)),
+            synthetic: SyntheticArgs {
+                gop: 15,
+                ..Default::default()
+            },
+            rtsp_transport: RtspTransportMode::Tcp,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_publish_mode: yam_client::cli::MoqPublishModeChoice::Publish,
+        },
+    ));
+    srv.wait_stream_active("e2e_cmaf_dash").await;
+
+    let mpd_url = format!(
+        "{}/dash/v1/live/e2e_cmaf_dash/manifest.mpd",
+        srv.http_base()
+    );
+    let pull_rep = timeout(
+        Duration::from_secs(10),
+        commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: mpd_url,
+                protocol: None,
+                output: None,
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: true,
+                duration: Some(Duration::from_millis(2000)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions {
+                    expect_video: Some(VideoCodecExpect::H264),
+                    expect_audio: Some(AudioCodecExpect::Opus),
+                    min_video_frames: Some(5),
+                    min_audio_frames: Some(5),
+                    max_ttff_ms: Some(4000),
+                    check_monotonic_pts: false,
+                },
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(pull_rep.source.kind, "dash");
+    let _ = cmaf_push.await;
+
+    // 2. Verify matrix integration for RTMP ingest -> DASH egress.
+    let matrix_rep = timeout(
+        Duration::from_secs(20),
+        commands::matrix::execute(
+            GlobalOpts::default(),
+            MatrixArgs {
+                http: srv.http_base(),
+                rtmp_port: Some(srv.rtmp_port),
+                rtsp_port: Some(srv.rtsp_port),
+                moq_port: Some(srv.moq_port),
+                ingest: vec![MatrixIngest::Rtmp],
+                egress: vec![MatrixEgress::Dash],
+                include_advanced: false,
+                stream_prefix: "dash_mat".to_owned(),
+                case_duration: Duration::from_millis(2500),
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(matrix_rep.total, 1);
+    assert_eq!(
+        matrix_rep.failed, 0,
+        "matrix failures: {:?}",
+        matrix_rep.cases
+    );
+
+    // 3. Verify failed pull into `.mp4` / `.m4s` does NOT leave a corrupt 0-byte file on disk
+    //    AND NEVER deletes a user's pre-existing `.mp4` / `.m4s` file!
+    let dir = tempfile::tempdir().unwrap();
+    let bad_mp4 = dir.path().join("should_not_exist.mp4");
+    let bad_url = format!("{}/fmp4/v1/live/nonexistent_stream.mp4", srv.http_base());
+    let err = commands::pull::execute(
+        GlobalOpts::default(),
+        PullArgs {
+            source: bad_url.clone(),
+            protocol: None,
+            output: Some(bad_mp4.clone()),
+            out_format: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            discard: false,
+            duration: Some(Duration::from_millis(500)),
+            max_frames: None,
+            timeout: None,
+            assertions: PullAssertions::default(),
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::UdpAndTcp,
+            ice_servers: Vec::new(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_fetch: None,
+        },
+    )
+    .await;
+    assert!(err.is_err());
+    assert!(
+        !bad_mp4.exists(),
+        "failed pull must not leave a 0-byte .mp4 file on disk"
+    );
+
+    let existing_payload = b"existing recording bytes";
+    for fname in ["existing_keep.mp4", "existing_keep.m4s"] {
+        let existing_path = dir.path().join(fname);
+        std::fs::write(&existing_path, existing_payload).unwrap();
+        let err = commands::pull::execute(
+            GlobalOpts::default(),
+            PullArgs {
+                source: bad_url.clone(),
+                protocol: None,
+                output: Some(existing_path.clone()),
+                out_format: None,
+                flv_mode: FlvOutputMode::Enhanced,
+                discard: false,
+                duration: Some(Duration::from_millis(500)),
+                max_frames: None,
+                timeout: None,
+                assertions: PullAssertions::default(),
+                rtsp_transport: RtspTransportMode::Tcp,
+                whep_mode: WhepModeChoice::ClientOffer,
+                ice_policy: IcePolicyChoice::UdpAndTcp,
+                ice_servers: Vec::new(),
+                layer: None,
+                switch_layer_after: Vec::new(),
+                auto_layer_after: None,
+                request_keyframe_after: None,
+                ice_restart_after: None,
+                ice_restart_rebind: false,
+                moq_underlay: MoqUnderlayChoice::Auto,
+                moq_fetch: None,
+            },
+        )
+        .await;
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&existing_path).unwrap(), existing_payload);
+    }
 
     srv.shutdown().await;
 }

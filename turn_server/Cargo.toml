@@ -12,7 +12,7 @@ crate-type = ["lib"]
 [dependencies]
 server-utils = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
-tokio = { workspace = true, features = ["full", "tracing"] }
+tokio = { workspace = true }
 tracing = { workspace = true }
 
 turn_server_core = { package = "turn-server", path = "../servers/turn" }

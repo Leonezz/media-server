@@ -1,0 +1,762 @@
+//! Exercise the real demuxer across rendition changes. Every fixture fragment
+//! contains 25 samples per track at 20ms intervals, starting at DTS zero.
+use std::time::Instant;
+
+use client_utils::{sink::SequencedMediaFrame, tap::NoopTap};
+use media_core::MediaFrame;
+
+use super::{
+    fixtures::{Fmp4TrackFixture, build_av_fmp4_fixtures},
+    *,
+};
+use HlsTrackRole::{Audio, Primary};
+
+const MASTER: &str = "#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"A\",DEFAULT=YES,URI=\"a/index.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"b\",NAME=\"B\",DEFAULT=YES,URI=\"b/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=500,AUDIO=\"a\"
+layers/split/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=600,AUDIO=\"b\"
+layers/second/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=700
+layers/muxed/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800
+layers/high/index.m3u8
+";
+
+fn playlist(entries: &str) -> String {
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n\
+         #EXT-X-MAP:URI=\"init.mp4\"\n{entries}"
+    )
+}
+
+const TEN: &str = "#EXTINF:1,\n10.m4s\n";
+const VOD: &str = "#EXTINF:1,\n10.m4s\n#EXTINF:1,\n11.m4s\n#EXTINF:1,\n12.m4s\n#EXT-X-ENDLIST\n";
+
+struct Playback {
+    engine: HlsPullEngine,
+    muxed: Fmp4TrackFixture,
+    video: Fmp4TrackFixture,
+    audio: Fmp4TrackFixture,
+    out: Vec<SequencedMediaFrame>,
+}
+
+impl Playback {
+    fn start(ordered: bool, primary: &str, audio: Option<&str>) -> Self {
+        let first = if audio.is_some() { "split" } else { "muxed" };
+        let mut engine = HlsPullEngine::new(
+            HlsPullMode::AutoLowLatency,
+            Some(first.into()),
+            Default::default(),
+        )
+        .with_require_complete(ordered);
+        let master = Url::parse("https://example.org/master.m3u8").unwrap();
+        engine
+            .schedule_playlist_for(Primary, &master, MASTER)
+            .unwrap();
+        for body in [Some(primary), audio].into_iter().flatten() {
+            let HlsAction::FetchPlaylist { role, url } = engine.next_action() else {
+                panic!("expected initial playlist");
+            };
+            engine
+                .schedule_playlist_for(role, &url, &playlist(body))
+                .unwrap();
+        }
+        let (muxed, video, audio) = build_av_fmp4_fixtures();
+        Self {
+            engine,
+            muxed,
+            video,
+            audio,
+            out: Vec::new(),
+        }
+    }
+
+    fn media(&mut self, action: HlsAction) {
+        let (role, url, request, fragments) = match &action {
+            HlsAction::FetchInit { role, init } => (*role, &init.url, MediaRequest::Init, None),
+            HlsAction::FetchSegment { role, url, msn, .. } => {
+                let i = (*msn as usize - 10) * 2;
+                (*role, url, MediaRequest::Media(*msn), Some(i..i + 2))
+            }
+            HlsAction::FetchPart {
+                role,
+                url,
+                msn,
+                part,
+                ..
+            } => {
+                let i = (*msn as usize - 10) * 2 + *part as usize;
+                let count = if url.path().ends_with("whole.part") {
+                    2
+                } else {
+                    1
+                };
+                (*role, url, MediaRequest::Media(*msn), Some(i..i + count))
+            }
+            _ => panic!("expected media, got {action:?}"),
+        };
+        let (init, chunks) = if role == Audio {
+            &self.audio
+        } else if url.path().contains("/split/") || url.path().contains("/second/") {
+            &self.video
+        } else {
+            &self.muxed
+        };
+        let payload = match fragments {
+            Some(range) => chunks[range].concat(),
+            None => init.to_vec(),
+        };
+        self.engine
+            .track_input(role, request)
+            .push(&payload, Instant::now(), &mut NoopTap, &mut self.out)
+            .unwrap();
+        match action {
+            HlsAction::FetchInit { init, .. } => self.engine.note_init_fetched(role, init),
+            HlsAction::FetchSegment { msn, .. } => self.engine.note_segment_fetched(role, msn),
+            HlsAction::FetchPart { msn, part, .. } => {
+                self.engine.note_part_fetched(role, msn, part)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn consume(&mut self, count: usize) {
+        for _ in 0..count {
+            let action = self.engine.next_action();
+            self.media(action);
+        }
+    }
+
+    fn start_primary(&mut self) {
+        for role in [Some(Primary), self.engine.audio.as_ref().map(|_| Audio)]
+            .into_iter()
+            .flatten()
+        {
+            let action = self.engine.next_action();
+            assert!(matches!(action, HlsAction::FetchInit { role: got, .. } if got == role));
+            self.media(action);
+        }
+        let action = self.engine.next_action();
+        assert!(matches!(
+            action,
+            HlsAction::FetchSegment {
+                role: Primary,
+                msn: 10,
+                ..
+            }
+        ));
+        self.media(action);
+    }
+
+    fn finish(&mut self, mut manifest: impl FnMut(HlsTrackRole, &Url) -> String) {
+        for _ in 0..32 {
+            match self.engine.next_action() {
+                HlsAction::Finished => return self.engine.finish_eof().unwrap(),
+                HlsAction::FetchPlaylist { role, url }
+                | HlsAction::WaitThenReload { role, url, .. } => {
+                    self.engine
+                        .schedule_playlist_for(role, &url, &manifest(role, &url))
+                        .unwrap();
+                }
+                action => self.media(action),
+            }
+        }
+        panic!("no progress after 32 actions");
+    }
+
+    fn assert_contiguous(&self, count: u64) {
+        let expected: Vec<_> = (0..count).map(|i| i * 20_000_000).collect();
+        for audio in [false, true] {
+            let dts: Vec<_> = self
+                .out
+                .iter()
+                .filter(|item| match item.frame {
+                    MediaFrame::Video { .. } => !audio,
+                    MediaFrame::Audio { .. } => audio,
+                    _ => false,
+                })
+                .map(|item| item.frame.get_decode_timestamp_ns())
+                .collect();
+            let track = if audio { "audio" } else { "video" };
+            assert_eq!(dts.len(), expected.len(), "wrong {track} sample count");
+            assert_eq!(dts, expected, "{track} duplication or loss");
+        }
+    }
+}
+
+#[test]
+fn split_vod_interleaves_segments_and_parts_by_duration() {
+    let parts = (10..13)
+        .map(|msn| {
+            format!(
+                "#EXT-X-PART:DURATION=0.5,URI=\"{msn}.0\",INDEPENDENT=YES\n\
+             #EXT-X-PART:DURATION=0.5,URI=\"{msn}.1\",INDEPENDENT=YES\n\
+             #EXTINF:1,\n{msn}.m4s\n"
+            )
+        })
+        .collect::<String>();
+    let mut p = Playback::start(
+        true,
+        VOD,
+        Some(&format!(
+            "#EXT-X-PART-INF:PART-TARGET=0.5\n{parts}#EXT-X-ENDLIST\n"
+        )),
+    );
+    p.consume(2); // both initialization segments
+    for msn in 10..13 {
+        let segment = p.engine.next_action();
+        assert!(
+            matches!(segment, HlsAction::FetchSegment { role: Primary, msn: n, .. } if n == msn)
+        );
+        p.media(segment);
+        for part in [0, 1] {
+            let piece = p.engine.next_action();
+            assert!(
+                matches!(piece, HlsAction::FetchPart { role: Audio, msn: n, part: i, .. } if n == msn && i == part)
+            );
+            p.media(piece);
+        }
+    }
+    assert_eq!(p.engine.next_action(), HlsAction::Finished);
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn split_vod_recording_keeps_preroll_across_gops_in_the_first_segment() {
+    use mp4_adapter::{live::Fmp4StreamDemuxEngine, mux::Fmp4Muxer};
+    let mut p = Playback::start(true, VOD, Some(VOD));
+    p.finish(|_, _| panic!("static presentation must not reload"));
+    p.assert_contiguous(150);
+    let mut bytes = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut bytes, Default::default());
+    for item in p.out {
+        let mut frame = item.frame;
+        if let MediaFrame::Video { frame_info, .. } = &mut frame {
+            // Simulate one audio packet of preroll relative to the first picture.
+            frame_info.timestamp = codec_common::MediaFrameTimestamp::with_timestamp_nano(
+                frame_info.timestamp.dts() + 20_000_000,
+            );
+        }
+        mux.write_frame(&frame).unwrap();
+    }
+    let stats = mux.finish().unwrap();
+    assert_eq!((stats.video_frames, stats.audio_frames), (150, 150));
+    let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&bytes, &mut frames).unwrap();
+    demux.finish_eof().unwrap();
+    for audio in [true, false] {
+        let dts: Vec<_> = frames
+            .iter()
+            .filter(|frame| match frame {
+                MediaFrame::Video { .. } => !audio,
+                MediaFrame::Audio { .. } => audio,
+                _ => false,
+            })
+            .map(MediaFrame::get_decode_timestamp_ns)
+            .collect();
+        let origin = if audio { 0 } else { 20_000_000 };
+        assert_eq!(dts.len(), 150);
+        for (index, timestamp) in dts.into_iter().enumerate() {
+            assert_eq!(timestamp, origin + index as u64 * 20_000_000);
+        }
+    }
+}
+
+#[test]
+fn lagging_external_audio_waits_for_a_real_reload_before_switching() {
+    for target in ["muxed", "second"] {
+        let mut p = Playback::start(true, VOD, Some(TEN));
+        p.start_primary();
+        p.consume(1); // audio 10
+        let url = match p.engine.next_action() {
+            HlsAction::WaitThenReload {
+                role: Audio, url, ..
+            }
+            | HlsAction::FetchPlaylist { role: Audio, url } => url,
+            other => panic!("expected audio refresh, got {other:?}"),
+        };
+        p.engine
+            .schedule_playlist_for(Audio, &url, &playlist(TEN))
+            .unwrap();
+        p.consume(1); // video 11
+        assert!(p.engine.set_preferred_layer(Some(target.into())));
+        for body in [TEN, TEN, VOD] {
+            let HlsAction::WaitThenReload {
+                role: Audio,
+                delay,
+                url,
+            } = p.engine.next_action()
+            else {
+                panic!("the exhausted audio snapshot must yield to the driver");
+            };
+            assert!(!delay.is_zero());
+            p.engine
+                .schedule_playlist_for(Audio, &url, &playlist(body))
+                .unwrap();
+        }
+        p.finish(|_, _| playlist(VOD));
+        assert!(p.engine.media_url().unwrap().path().contains(target));
+        p.assert_contiguous(150);
+    }
+}
+
+#[test]
+fn rejected_or_cancelled_switch_keeps_the_entire_old_audio_plan() {
+    for cancel in [false, true] {
+        let mut p = Playback::start(true, VOD, Some(VOD));
+        p.start_primary();
+        assert!(p.engine.set_preferred_layer(Some("muxed".into())));
+        p.consume(1); // audio 10
+        if cancel {
+            assert!(p.engine.set_preferred_layer(Some("split".into())));
+        }
+        let mut probes = 0;
+        p.finish(|_, url| {
+            assert!(url.path().contains("/muxed/") && !cancel);
+            probes += 1;
+            playlist(&format!("{TEN}#EXT-X-ENDLIST\n"))
+        });
+        assert_eq!(probes, usize::from(!cancel));
+        p.assert_contiguous(150);
+    }
+}
+
+#[test]
+fn temporary_candidate_lag_cannot_starve_playable_media() {
+    let mut p = Playback::start(true, VOD, None);
+    p.consume(2);
+    p.engine.set_preferred_layer(Some("high".into()));
+    let mut probes = 0;
+    p.finish(|_, url| {
+        assert!(url.path().contains("/high/"));
+        probes += 1;
+        assert!(
+            probes <= 2,
+            "candidate re-probed without advancing the cursor"
+        );
+        playlist(TEN)
+    });
+    assert_eq!(probes, 2);
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn a_new_audio_group_must_cover_the_handoff_before_committing_either_track() {
+    for split in [true, false] {
+        let mut p = Playback::start(true, VOD, split.then_some(VOD));
+        p.start_primary();
+        let active = p.engine.media_url().unwrap().clone();
+        assert!(p.engine.set_preferred_layer(Some("second".into())));
+        p.finish(|role, _| match role {
+            Primary => playlist(VOD),
+            Audio => playlist(&format!("{TEN}#EXT-X-ENDLIST\n")),
+        });
+        assert_eq!(p.engine.media_url(), Some(&active));
+        p.assert_contiguous(150);
+    }
+}
+
+#[test]
+fn promoted_audio_tail_updates_the_watermark_before_muxing() {
+    let mut p = Playback::start(true, TEN, Some(TEN));
+    p.consume(4); // both tracks through 10
+    let url = p.engine.audio.as_ref().unwrap().media_url.clone().unwrap();
+    let half = format!("{TEN}#EXT-X-PART:DURATION=0.5,URI=\"11.0\",INDEPENDENT=YES\n");
+    p.engine
+        .schedule_playlist_for(Audio, &url, &playlist(&half))
+        .unwrap();
+    p.consume(1);
+    let promoted = format!("{TEN}#EXTINF:1,\n11.m4s\n");
+    p.engine
+        .schedule_playlist_for(Audio, &url, &playlist(&promoted))
+        .unwrap();
+    p.consume(1);
+    assert!(p.engine.set_preferred_layer(Some("muxed".into())));
+    p.finish(|_, _| playlist(VOD));
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn live_switch_maps_progress_by_time_when_part_boundaries_change() {
+    let long = "#EXT-X-PART:DURATION=1,URI=\"whole.part\",INDEPENDENT=YES\n";
+    let short = "#EXT-X-PART:DURATION=0.5,URI=\"10.0\",INDEPENDENT=YES\n";
+    let halves = format!("{short}#EXT-X-PART:DURATION=0.5,URI=\"10.1\",INDEPENDENT=YES\n");
+    for (before, after) in [(long, halves.as_str()), (short, long)] {
+        for target in ["high", "second"] {
+            let mut p = Playback::start(false, before, None);
+            p.consume(2); // init, part 0
+            assert!(p.engine.set_preferred_layer(Some(target.into())));
+            p.finish(|_, _| playlist(&format!("{after}{VOD}")));
+            p.assert_contiguous(150);
+        }
+    }
+}
+
+#[test]
+fn delta_map_after_skip_is_applied_to_the_first_trailing_part() {
+    let url = Url::parse("https://example.org/index.m3u8").unwrap();
+    let mut engine = HlsPullEngine::new(HlsPullMode::AutoLowLatency, None, Default::default());
+    let full = playlist(&format!(
+        "{TEN}#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:1,\n11.m4s\n"
+    ));
+    engine.schedule_playlist_for(Primary, &url, &full).unwrap();
+    for msn in [10, 11] {
+        let HlsAction::FetchInit { init, .. } = engine.next_action() else {
+            panic!()
+        };
+        engine.note_init_fetched(Primary, init);
+        assert!(matches!(engine.next_action(), HlsAction::FetchSegment { msn: m, .. } if m == msn));
+        engine.note_segment_fetched(Primary, msn);
+    }
+    let delta = playlist(
+        "#EXT-X-SKIP:SKIPPED-SEGMENTS=2\n#EXT-X-MAP:URI=\"c.mp4\"\n#EXT-X-PART:DURATION=0.5,URI=\"12.0\",INDEPENDENT=YES\n",
+    );
+    engine.schedule_playlist_for(Primary, &url, &delta).unwrap();
+    assert!(
+        matches!(engine.next_action(), HlsAction::FetchInit { init, .. } if init.url.path() == "/c.mp4")
+    );
+    assert!(matches!(
+        engine.next_action(),
+        HlsAction::FetchPart {
+            msn: 12,
+            part: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn missing_future_audio_does_not_erase_the_last_delivered_samples() {
+    let mut p = Playback::start(true, TEN, Some(VOD));
+    p.consume(5); // P10, A10 and A11
+    let HlsAction::FetchSegment {
+        role: Audio,
+        msn: 12,
+        ..
+    } = p.engine.next_action()
+    else {
+        panic!()
+    };
+    // The driver borrows TrackInput before it knows whether the request succeeded.
+    let _ = p.engine.track_input(Audio, MediaRequest::Media(12));
+    p.engine.schedule_missing_segment(Audio, 12).unwrap();
+    assert!(p.engine.set_preferred_layer(Some("muxed".into())));
+    p.finish(|_, _| playlist(VOD));
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn part_positions_cannot_be_transferred_across_a_discontinuity() {
+    let parts = "#EXT-X-PART:DURATION=0.5,URI=\"10.0\",INDEPENDENT=YES\n\
+        #EXT-X-PART:DURATION=0.5,URI=\"10.1\",INDEPENDENT=YES\n";
+    let body = format!("{parts}{VOD}");
+    let other_timeline = playlist(&format!("#EXT-X-DISCONTINUITY-SEQUENCE:1\n{body}"));
+    for ordered in [true, false] {
+        let mut p = Playback::start(ordered, &body, None);
+        p.consume(2);
+        assert!(p.engine.set_preferred_layer(Some("high".into())));
+        let HlsAction::FetchPlaylist { role, url } = p.engine.next_action() else {
+            panic!()
+        };
+        p.engine
+            .schedule_playlist_for(role, &url, &other_timeline)
+            .unwrap();
+        if ordered {
+            assert!(
+                matches!(p.engine.next_action(), HlsAction::FetchPart { part: 1, url, .. } if url.path().contains("/muxed/"))
+            );
+        } else {
+            p.consume(1); // new init
+            assert!(
+                matches!(p.engine.next_action(), HlsAction::FetchPart { part: 0, url, .. } if url.path().contains("/high/"))
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unresolved_delta_is_not_a_playable_candidate() {
+    let mut p = Playback::start(true, VOD, None);
+    p.consume(2);
+    p.engine.set_preferred_layer(Some("high".into()));
+    let HlsAction::FetchPlaylist { role, url } = p.engine.next_action() else {
+        panic!()
+    };
+    let delta = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:10\n\
+                 #EXT-X-SKIP:SKIPPED-SEGMENTS=1\n#EXTINF:1,\n11.m4s\n";
+    p.engine.schedule_playlist_for(role, &url, delta).unwrap();
+    assert!(p.engine.media_url().unwrap().path().contains("/muxed/"));
+    assert!(
+        matches!(p.engine.next_action(), HlsAction::FetchSegment { msn: 11, url, .. } if url.path().contains("/muxed/"))
+    );
+}
+
+#[test]
+fn repeated_map_uris_commit_the_position_of_the_dispatched_init() {
+    let mut p = Playback::start(
+        true,
+        &format!(
+            "{TEN}#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:1,\n11.m4s\n\
+                    #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n12.m4s\n#EXT-X-ENDLIST\n"
+        ),
+        None,
+    );
+    for msn in 10..=12 {
+        p.consume(2);
+        assert_eq!(p.engine.primary.committed_init_msn, Some(msn));
+    }
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn cancelling_while_inspecting_new_audio_preserves_the_active_plan() {
+    let mut p = Playback::start(true, VOD, Some(VOD));
+    p.start_primary();
+    p.engine.set_preferred_layer(Some("second".into()));
+    p.consume(1); // audio 10
+    let HlsAction::FetchPlaylist { role: Primary, url } = p.engine.next_action() else {
+        panic!()
+    };
+    p.engine
+        .schedule_playlist_for(Primary, &url, &playlist(VOD))
+        .unwrap();
+    assert!(
+        matches!(p.engine.next_action(), HlsAction::FetchPlaylist { role: Audio, url } if url.path() == "/b/index.m3u8")
+    );
+    p.engine.set_preferred_layer(Some("split".into()));
+    p.finish(|_, _| panic!("cancellation must not re-fetch either active playlist"));
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn live_edge_must_advertise_the_next_segment_before_ordered_handoff() {
+    let mut p = Playback::start(true, TEN, None);
+    p.consume(2);
+    p.engine.set_preferred_layer(Some("high".into()));
+    let HlsAction::FetchPlaylist { role, url } = p.engine.next_action() else {
+        panic!()
+    };
+    p.engine
+        .schedule_playlist_for(role, &url, &playlist(TEN))
+        .unwrap();
+    assert!(p.engine.media_url().unwrap().path().contains("/muxed/"));
+    let HlsAction::WaitThenReload { url, delay, .. } = p.engine.next_action() else {
+        panic!("rejected probe must preserve active RFC 8216 reload timer")
+    };
+    assert!(!delay.is_zero());
+    assert!(url.path().contains("/muxed/"));
+    p.engine
+        .schedule_playlist_for(Primary, &url, &playlist(VOD))
+        .unwrap();
+    p.finish(|_, _| playlist(VOD));
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn an_unavailable_candidate_can_be_selected_again_without_mutating_the_active_master() {
+    let mut p = Playback::start(true, VOD, None);
+    p.consume(2);
+    assert!(!p.engine.abandon_variant_probe(Primary));
+    for missing in [true, false] {
+        assert!(p.engine.set_preferred_layer(Some("high".into())));
+        let HlsAction::FetchPlaylist { role, url } = p.engine.next_action() else {
+            panic!("expected a candidate request");
+        };
+        assert!(url.path().contains("/high/"));
+        if missing {
+            assert!(p.engine.abandon_variant_probe(role));
+        } else {
+            // A nested master is not a usable media candidate.
+            p.engine.schedule_playlist_for(role, &url, MASTER).unwrap();
+        }
+        assert!(p.engine.media_url().unwrap().path().contains("/muxed/"));
+        assert_eq!(p.engine.preferred_layer.as_deref(), Some("muxed"));
+    }
+    p.finish(|_, _| panic!("the active VOD plan is complete"));
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn external_audio_switch_commits_when_active_audio_already_consumed_ahead_to_endlist_or_live_edge()
+{
+    let two_segs = "#EXTINF:1,\n10.m4s\n#EXTINF:1,\n11.m4s\n";
+
+    // 1. VOD (#EXT-X-ENDLIST): Primary consumed MSN 10 (at cursor 11), while active Audio `a`
+    //    already consumed all of [10, 11, 12] (at EOF cursor 13). Switching to `second` (audio `b`
+    //    with [10, 11, 12] + #EXT-X-ENDLIST) must commit video at MSN 11 and finish contiguously!
+    {
+        let mut p = Playback::start(true, VOD, Some(VOD));
+        // Drain audio 10 through 12 while keeping primary 11 and 12 queued.
+        p.start_primary();
+        let mut deferred_primary = Vec::new();
+        while let Some(step) = p.engine.queue.pop_front() {
+            if step.role() == Some(Primary) {
+                deferred_primary.push(step);
+            } else {
+                p.engine.queue.push_front(step);
+                let act = p.engine.next_action();
+                p.media(act);
+            }
+        }
+        p.engine.queue.extend(deferred_primary);
+        assert!(p.engine.audio.as_ref().unwrap().has_exhausted_endlist());
+
+        assert!(p.engine.set_preferred_layer(Some("second".into())));
+        p.finish(|_, _| playlist(VOD));
+        assert!(
+            p.engine.media_url().unwrap().path().contains("/second/"),
+            "VOD switch must commit to /second/, got {:?}",
+            p.engine.media_url()
+        );
+        p.assert_contiguous(150);
+    }
+
+    // 2. Live edge (no #EXT-X-ENDLIST): Primary consumed MSN 10 (at cursor 11), while active Audio `a`
+    //    already consumed [10, 11] (at live-edge cursor 12). Candidate `second` and `b` are both at [10, 11].
+    //    Switch must commit immediately at Primary MSN 11, then reload `second` and `b` for MSN 12!
+    {
+        let mut p = Playback::start(true, two_segs, Some(two_segs));
+        p.start_primary();
+        let mut deferred_primary = Vec::new();
+        while let Some(step) = p.engine.queue.pop_front() {
+            if step.role() == Some(Primary) {
+                deferred_primary.push(step);
+            } else {
+                p.engine.queue.push_front(step);
+                let act = p.engine.next_action();
+                p.media(act);
+            }
+        }
+        p.engine.queue.extend(deferred_primary);
+        assert_eq!(p.engine.audio.as_ref().unwrap().next_expected_msn, Some(12));
+
+        assert!(p.engine.set_preferred_layer(Some("second".into())));
+        // Probe Primary (`second`) and Audio (`b`) at live edge `two_segs` ([10, 11])!
+        for expected_role in [Primary, Audio] {
+            let HlsAction::FetchPlaylist { role, url } = p.engine.next_action() else {
+                panic!("expected candidate probe for {expected_role:?}");
+            };
+            assert_eq!(role, expected_role);
+            p.engine
+                .schedule_playlist_for(role, &url, &playlist(two_segs))
+                .unwrap();
+        }
+        assert!(
+            p.engine.media_url().unwrap().path().contains("/second/"),
+            "live-edge switch must commit to /second/ without waiting for MSN 12"
+        );
+        // Reloads now deliver MSN 12 + ENDLIST for both `second` and `b`.
+        p.finish(|_, _| playlist(VOD));
+        p.assert_contiguous(150);
+    }
+}
+
+#[test]
+fn rejected_probe_preserves_blocking_ll_hls_query_and_queued_primary_parts_do_not_stall_on_audio_reload()
+ {
+    // 1. `reject_candidate` preserves `PendingReload::Immediate` `_HLS_msn` / `_HLS_part` query on Primary!
+    let ll_live = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n\
+        #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES\n#EXT-X-PART-INF:PART-TARGET=0.5\n\
+        #EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+        #EXT-X-PART:DURATION=0.5,URI=\"10.0\",INDEPENDENT=YES\n";
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::AutoLowLatency,
+        Some("muxed".into()),
+        Default::default(),
+    )
+    .with_require_complete(true);
+    let master = Url::parse("https://example.org/master.m3u8").unwrap();
+    engine
+        .schedule_playlist_for(Primary, &master, MASTER)
+        .unwrap();
+    let HlsAction::FetchPlaylist { url: muxed_url, .. } = engine.next_action() else {
+        panic!()
+    };
+    engine
+        .schedule_playlist_for(Primary, &muxed_url, ll_live)
+        .unwrap();
+    let HlsAction::FetchInit { init, .. } = engine.next_action() else {
+        panic!()
+    };
+    engine.note_init_fetched(Primary, init);
+    assert!(matches!(
+        engine.next_action(),
+        HlsAction::FetchPart {
+            msn: 10,
+            part: 0,
+            ..
+        }
+    ));
+    engine.note_part_fetched(Primary, 10, 0);
+
+    assert!(engine.set_preferred_layer(Some("high".into())));
+    let HlsAction::FetchPlaylist { url: high_url, .. } = engine.next_action() else {
+        panic!()
+    };
+    // Candidate `high` has not produced `(10, 1)` yet, so probe is rejected.
+    engine
+        .schedule_playlist_for(Primary, &high_url, ll_live)
+        .unwrap();
+    let next = engine.next_action();
+    let HlsAction::FetchPlaylist {
+        role: Primary,
+        url: reload_url,
+    } = next
+    else {
+        panic!("expected preserved immediate blocking FetchPlaylist, got {next:?}");
+    };
+    assert!(reload_url.path().contains("/muxed/"));
+    assert_eq!(reload_url.query(), Some("_HLS_msn=10&_HLS_part=1"));
+
+    // 2. `next_switch_step` lets already-queued Primary parts of partial MSN 11 run before issuing
+    //    an Audio `WaitThenReload` when `Audio` has consumed MSN 10 and not yet published MSN 11!
+    let mut p = Playback::start(true, TEN, Some(TEN));
+    p.consume(4); // Both Primary and Audio consume init + MSN 10 (`last_consumed_msn == Some(10)`).
+    let p_url = p.engine.media_url().unwrap().clone();
+    let a_url = p.engine.audio.as_ref().unwrap().media_url.clone().unwrap();
+    let primary_11_parts = format!(
+        "{TEN}#EXT-X-PART-INF:PART-TARGET=0.5\n\
+         #EXT-X-PART:DURATION=0.5,URI=\"11.0\",INDEPENDENT=YES\n\
+         #EXT-X-PART:DURATION=0.5,URI=\"11.1\"\n#EXTINF:1,\n11.m4s\n"
+    );
+    p.engine
+        .schedule_playlist_for(Primary, &p_url, &playlist(&primary_11_parts))
+        .unwrap();
+    // Drain the promoted Audio reload (Audio still only has MSN 10, so `audio.pending_reload` becomes `Delayed`).
+    assert!(matches!(
+        p.engine.next_action(),
+        HlsAction::WaitThenReload { role: Audio, .. }
+    ));
+    p.engine
+        .schedule_playlist_for(Audio, &a_url, &playlist(TEN))
+        .unwrap();
+
+    // Primary consumes `(11, 0)`; `(11, 1)` remains queued at the front of `p.engine.queue`.
+    p.consume(1);
+    assert!(p.engine.set_preferred_layer(Some("muxed".into())));
+
+    // Must pop queued Primary part `(11, 1)` immediately rather than blocking on `WaitThenReload { role: Audio }`!
+    let act = p.engine.next_action();
+    assert!(
+        matches!(
+            act,
+            HlsAction::FetchPart {
+                role: Primary,
+                msn: 11,
+                part: 1,
+                ..
+            }
+        ),
+        "queued Primary part (11, 1) must not stall behind Audio reload, got {act:?}"
+    );
+    p.media(act);
+
+    // Only AFTER Primary finished its queued parts of MSN 11 does Audio reload to catch up!
+    assert!(matches!(
+        p.engine.next_action(),
+        HlsAction::WaitThenReload { role: Audio, .. }
+    ));
+}

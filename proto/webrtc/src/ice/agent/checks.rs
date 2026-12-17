@@ -93,7 +93,7 @@ impl IceAgent {
         if let Some(ref mut full) = self.full
             && full.next_consent_probe_at.is_none()
         {
-            full.next_consent_probe_at = Some(now + OUTBOUND_CONSENT_INTERVAL);
+            full.next_consent_probe_at = now.checked_add(OUTBOUND_CONSENT_INTERVAL);
         }
     }
 
@@ -113,7 +113,7 @@ impl IceAgent {
             }
             let pid = full.checklist.pop_next_check().map(|p| p.id);
             full.next_ta_at = if pid.is_some() && full.checklist.has_pending_checks() {
-                Some(now + TA_PACING_INTERVAL)
+                now.checked_add(TA_PACING_INTERVAL)
             } else {
                 None
             };

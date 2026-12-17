@@ -1,0 +1,319 @@
+//! Async MPEG-DASH & LL-DASH CTE pull client (`DashClient`) with dual HTTP backends and `WireTap`.
+
+use std::{
+    fmt,
+    marker::PhantomData,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use tokio::sync::mpsc;
+use url::Url;
+
+use client_utils::{
+    http::{
+        DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, redact_url_for_debug,
+    },
+    sink::{ClientControl, FrameSink, SessionOptions},
+    tap::{NoopTap, WireTap},
+};
+use httpfmp4_client::segmented::{
+    ManifestFetchOutcome, SegmentKind, SegmentStreamOutcome, SegmentedConfig, SegmentedDriver,
+};
+use media_core::delivery::DeliveryPolicy;
+use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
+
+use crate::{
+    engine::{DashAction, DashPullEngine, DashPullMode},
+    errors::{DashClientError, DashClientResult},
+};
+
+#[derive(Clone)]
+pub struct DashClientConfig {
+    pub session: SessionOptions,
+    pub http: HttpClientConfig,
+    pub read_idle_timeout: Duration,
+    pub extra_headers: Vec<(String, String)>,
+    pub low_latency: bool,
+    pub preferred_layer: Option<String>,
+    pub max_manifest_bytes: usize,
+    pub max_segment_bytes: usize,
+    pub demux: Fmp4StreamDemuxConfig,
+}
+
+impl fmt::Debug for DashClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DashClientConfig")
+            .field("http", &self.http)
+            .field("read_idle_timeout", &self.read_idle_timeout)
+            .field("low_latency", &self.low_latency)
+            .field("preferred_layer", &self.preferred_layer)
+            .field("max_manifest_bytes", &self.max_manifest_bytes)
+            .field("max_segment_bytes", &self.max_segment_bytes)
+            .field("demux", &self.demux)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DashClientConfig {
+    fn default() -> Self {
+        Self {
+            session: SessionOptions::default(),
+            http: HttpClientConfig::default(),
+            read_idle_timeout: Duration::from_secs(15),
+            extra_headers: Vec::new(),
+            low_latency: true,
+            preferred_layer: None,
+            max_manifest_bytes: 2 * 1024 * 1024,
+            max_segment_bytes: 32 * 1024 * 1024,
+            demux: Fmp4StreamDemuxConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct DashPullReport {
+    pub final_url: Url,
+    pub manifests_fetched: u64,
+    pub segments_fetched: u64,
+    pub segments_skipped: u64,
+    pub chunks_received: u64,
+    pub file_info: Option<Mp4FileInfo>,
+    pub boxes_received: u64,
+    pub frames_emitted: u64,
+    pub bytes_received: u64,
+}
+
+impl fmt::Debug for DashPullReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DashPullReport")
+            .field("final_url", &redact_url_for_debug(&self.final_url))
+            .field("manifests_fetched", &self.manifests_fetched)
+            .field("segments_fetched", &self.segments_fetched)
+            .field("segments_skipped", &self.segments_skipped)
+            .field("chunks_received", &self.chunks_received)
+            .field("boxes_received", &self.boxes_received)
+            .field("frames_emitted", &self.frames_emitted)
+            .field("bytes_received", &self.bytes_received)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct DashClient<B: HttpClientBackend = DefaultHttpBackend, T: WireTap = NoopTap> {
+    config: DashClientConfig,
+    tap: T,
+    _backend: PhantomData<fn() -> B>,
+}
+
+impl<B: HttpClientBackend> Default for DashClient<B, NoopTap> {
+    fn default() -> Self {
+        Self::new(DashClientConfig::default())
+    }
+}
+
+impl<B: HttpClientBackend> DashClient<B, NoopTap> {
+    pub fn new(config: DashClientConfig) -> Self {
+        Self {
+            config,
+            tap: NoopTap,
+            _backend: PhantomData,
+        }
+    }
+}
+
+impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
+    pub fn with_tap<T2: WireTap>(self, tap: T2) -> DashClient<B, T2> {
+        DashClient {
+            config: self.config,
+            tap,
+            _backend: PhantomData,
+        }
+    }
+
+    pub fn config(&self) -> &DashClientConfig {
+        &self.config
+    }
+
+    pub async fn pull_into_sink<S: FrameSink>(
+        self,
+        url: &Url,
+        sink: &mut S,
+    ) -> DashClientResult<DashPullReport> {
+        self.pull(url, sink, None).await
+    }
+
+    pub async fn pull<S: FrameSink>(
+        self,
+        url: &Url,
+        sink: &mut S,
+        control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+    ) -> DashClientResult<DashPullReport> {
+        let http_client = HttpClient::<B>::new(self.config.http.clone(), url)?;
+        let session = &self.config.session;
+        let mode = if self.config.low_latency {
+            DashPullMode::AutoLowLatency
+        } else {
+            DashPullMode::StandardSegments
+        };
+        let require_complete = matches!(session.delivery, DeliveryPolicy::Ordered { .. });
+
+        let mut engine =
+            DashPullEngine::new(mode, self.config.preferred_layer.clone(), self.config.demux)
+                .with_require_complete(require_complete)
+                .with_http_scope(http_client.scope().clone());
+
+        let config = SegmentedConfig {
+            session,
+            extra_headers: &self.config.extra_headers,
+            idle_timeout: self.config.read_idle_timeout,
+            max_segment_bytes: self.config.max_segment_bytes,
+            max_manifest_bytes: self.config.max_manifest_bytes,
+            manifest_accept: "application/dash+xml, */*",
+            segment_accept: "video/mp4, audio/mp4, */*",
+        };
+        let mut driver = SegmentedDriver::new(config, http_client, self.tap, sink, control_rx)?;
+        let (first_url, body) = driver.setup(url).await?;
+        engine.schedule_manifest_at(&first_url, manifest_text(&body)?, now_unix_ms())?;
+        let result: DashClientResult<()> = async {
+            while driver.running()? {
+                if let Some(layer) = driver.take_pending_layer() {
+                    // SelectLayer is a best-effort control with no reply channel.
+                    // Its candidate is isolated; rejection leaves this session playable.
+                    let _ = engine.set_preferred_layer(layer);
+                }
+                let (role, url, number, chunked) = match engine.next_action()? {
+                    DashAction::Finished => {
+                        engine.finish_eof()?;
+                        driver.drain().await?;
+                        break;
+                    }
+                    DashAction::WaitThenReload { delay, url } => {
+                        let Some(remaining) = driver.wait_reload(delay).await? else {
+                            break;
+                        };
+                        let action = if remaining.is_zero() {
+                            DashAction::FetchManifest(url)
+                        } else {
+                            DashAction::WaitThenReload {
+                                delay: remaining,
+                                url,
+                            }
+                        };
+                        engine.enqueue_front(action);
+                        continue;
+                    }
+                    DashAction::FetchManifest(url) => {
+                        match driver.manifest(&url, None).await? {
+                            ManifestFetchOutcome::Ok { final_url, body } => {
+                                engine.schedule_manifest_at(
+                                    &final_url,
+                                    manifest_text(&body)?,
+                                    now_unix_ms(),
+                                )?;
+                            }
+                            ManifestFetchOutcome::BlockingReloadRejected
+                            | ManifestFetchOutcome::LayerSwitchInterrupted => {
+                                engine.enqueue_front(DashAction::FetchManifest(url))
+                            }
+                            ManifestFetchOutcome::Stopped => break,
+                        }
+                        continue;
+                    }
+                    DashAction::FetchInit { role, url } => (role, url, None, false),
+                    DashAction::FetchSegment {
+                        role,
+                        url,
+                        number,
+                        chunked,
+                    } => (role, url, Some(number), chunked),
+                };
+                let kind = if number.is_some() {
+                    SegmentKind::Media
+                } else {
+                    SegmentKind::Initialization
+                };
+                let response = driver
+                    .segment(&url, None, kind, engine.track_input(role, chunked))
+                    .await?;
+                match (number, response) {
+                    (_, SegmentStreamOutcome::Stopped) => break,
+                    (_, SegmentStreamOutcome::ProbeRejected) => {
+                        engine.reject_uncommitted_probe()?;
+                    }
+                    (Some(n), SegmentStreamOutcome::Completed) => {
+                        engine.note_segment_fetched(role, n)?
+                    }
+                    (Some(n), SegmentStreamOutcome::Missing) => {
+                        engine.schedule_missing_segment(role, n)?
+                    }
+                    (None, SegmentStreamOutcome::Completed) => engine.note_init_fetched(role, &url),
+                    (None, SegmentStreamOutcome::Missing) => {
+                        return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            // Preserve the original failure while flushing the accepted ordered prefix.
+            let _ = driver.drain().await;
+            return Err(error);
+        }
+        let final_url = engine
+            .manifest_url()
+            .cloned()
+            .unwrap_or_else(|| url.clone());
+        Ok(DashPullReport {
+            final_url,
+            manifests_fetched: engine.manifests_fetched(),
+            segments_fetched: engine.segments_fetched(),
+            segments_skipped: engine.segments_skipped(),
+            chunks_received: engine.chunks_received(),
+            file_info: engine.combined_file_info(),
+            boxes_received: engine.boxes_received(),
+            frames_emitted: engine.frames_emitted(),
+            bytes_received: engine.bytes_received(),
+        })
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn manifest_text(body: &[u8]) -> DashClientResult<&str> {
+    std::str::from_utf8(body)
+        .map_err(|_| DashClientError::InvalidManifest("MPD response is not valid UTF-8"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dash_pull_report_debug_redacts_signed_and_credentialed_url() {
+        let report = DashPullReport {
+            final_url: Url::parse(
+                "https://user:s3cr3t@cdn.example.com/dash/v1/live/s/manifest.mpd?sig=top_secret_sig&token=abc#frag",
+            )
+            .unwrap(),
+            manifests_fetched: 2,
+            segments_fetched: 4,
+            segments_skipped: 0,
+            chunks_received: 8,
+            file_info: None,
+            boxes_received: 10,
+            frames_emitted: 120,
+            bytes_received: 65_536,
+        };
+        let formatted = format!("{report:?}");
+        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag"] {
+            assert!(!formatted.contains(secret), "leaked {secret}: {formatted}");
+        }
+        assert!(
+            formatted.contains("https://cdn.example.com/dash/v1/live/s/manifest.mpd?[REDACTED]")
+        );
+    }
+}

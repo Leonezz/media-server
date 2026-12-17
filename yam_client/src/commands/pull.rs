@@ -5,22 +5,29 @@ use crate::{
     commands::spawn_ctrl_c_cancel,
     errors::{ClientError, ClientResult},
     pipeline::{
-        PipelineReport, run_fanout_pump,
+        PipelineReport, run_with_tap,
         sinks::{
-            flv::spawn_flv_file_sink,
+            recording::{FileOutput, prepare_outputs},
             stats::{evaluate_assertions, spawn_stats_sink},
         },
         sources::protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
     },
-    tap::ClientTap,
     target::{Direction, detect_protocol},
 };
 
 pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<PipelineReport> {
     let protocol = detect_protocol(&args.source, args.protocol, Direction::Pull)?;
+    let file = args
+        .output
+        .as_deref()
+        .map(|path| FileOutput::plan(path, args.out_format))
+        .transpose()?;
+    let tap = prepare_outputs(
+        None,
+        file.iter().map(FileOutput::path),
+        global.tap_out.as_deref(),
+    )?;
     let cancel = CancellationToken::new();
-    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
-    let tap = ClientTap::from_path(global.tap_out.as_deref())?;
 
     let pull_cfg = ProtocolPullConfig {
         url: args.source.clone(),
@@ -38,37 +45,49 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         ice_restart_rebind: args.ice_restart_rebind,
         moq_underlay: args.moq_underlay,
         moq_fetch: args.moq_fetch,
+        ordered: args.output.is_some(),
     };
 
-    let source = spawn_protocol_pull_source(pull_cfg, tap, cancel.clone())?;
+    let source = spawn_protocol_pull_source(pull_cfg, tap.clone(), cancel.clone())?;
     let mut sinks = vec![spawn_stats_sink(if args.discard {
         "discard"
     } else {
         "stats"
     })];
-    if let Some(path) = &args.output {
-        sinks.push(spawn_flv_file_sink(path.clone(), args.flv_mode));
+    if let Some(file) = file {
+        sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
-
-    let timeout_guard = args.timeout.map(|t| {
-        let c = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(t).await;
-            c.cancel();
-        })
-    });
-
-    let report = run_fanout_pump(source, sinks, args.duration, args.max_frames, cancel).await;
+    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
+    let pipeline = run_with_tap(
+        source,
+        sinks,
+        args.duration,
+        args.max_frames,
+        cancel.clone(),
+        tap,
+    );
+    tokio::pin!(pipeline);
+    let report = match args.timeout {
+        Some(limit) => match tokio::time::timeout(limit, &mut pipeline).await {
+            Ok(result) => result,
+            Err(_) => {
+                // Keep ownership of the running pipeline until every worker has
+                // stopped and staged files have been discarded.
+                cancel.cancel();
+                let _ = pipeline.await;
+                Err(ClientError::Timeout("overall pull"))
+            }
+        },
+        None => pipeline.await,
+    };
     ctrl_c.abort();
-    if let Some(t) = timeout_guard {
-        t.abort();
-    }
     report
 }
 
 pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
     let format = global.format;
     let assertions = args.assertions.clone();
+    let writes_to_stdout = args.output.as_deref() == Some(std::path::Path::new("-"));
     let report = execute(global, args).await?;
     let stats = report.sinks[0].stats.as_ref();
 
@@ -84,11 +103,16 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
                 "assertions_passed": assertion_res.is_ok(),
                 "assertion_failures": assertion_res.as_ref().err(),
             });
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            let json = serde_json::to_string_pretty(&out)?;
+            if writes_to_stdout {
+                eprintln!("{json}");
+            } else {
+                println!("{json}");
+            }
         }
         OutputFormat::Text => {
             if let Some(s) = stats {
-                println!(
+                let summary = format!(
                     "pull complete: source={} ttff_ms={:?} video={:?} ({} frames, {} keyframes) audio={:?} ({} frames) layers={:?} bytes={} elapsed_ms={}",
                     report.source.kind,
                     s.ttff_ms,
@@ -101,17 +125,92 @@ pub async fn run(global: GlobalOpts, args: PullArgs) -> ClientResult<()> {
                     s.bytes_total,
                     report.elapsed_ms,
                 );
+                if writes_to_stdout {
+                    eprintln!("{summary}");
+                } else {
+                    println!("{summary}");
+                }
             }
-            if let Some(flv_sink) = report.sinks.get(1) {
-                println!(
-                    "flv capture: file={} frames={} bytes={}",
-                    flv_sink.target.as_deref().unwrap_or("-"),
-                    flv_sink.frames_consumed,
-                    flv_sink.bytes_sent,
+            if let Some(capture_sink) = report.sinks.get(1) {
+                let capture_line = format!(
+                    "{} capture: target={} frames={} bytes={}",
+                    capture_sink.kind,
+                    capture_sink.target.as_deref().unwrap_or("-"),
+                    capture_sink.frames_consumed,
+                    capture_sink.bytes_sent,
                 );
+                if writes_to_stdout {
+                    eprintln!("{capture_line}");
+                } else {
+                    println!("{capture_line}");
+                }
             }
         }
     }
 
     assertion_res.map_err(ClientError::AssertionFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::cli::{
+        FlvOutputMode, IcePolicyChoice, MoqUnderlayChoice, PullAssertions, RtspTransportMode,
+        WhepModeChoice,
+    };
+
+    #[tokio::test]
+    async fn pull_timeout_stops_a_stalled_handshake_and_preserves_recordings() {
+        // Keep an actual local endpoint open without replying to the handshake.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mp4");
+        std::fs::write(&path, b"previous").unwrap();
+        let global = GlobalOpts {
+            connect_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let args = PullArgs {
+            source: format!("rtmp://{addr}/live/timeout_check"),
+            protocol: None,
+            output: None,
+            out_format: None,
+            flv_mode: FlvOutputMode::Enhanced,
+            discard: true,
+            duration: None,
+            max_frames: None,
+            timeout: Some(Duration::from_millis(50)),
+            rtsp_transport: RtspTransportMode::Tcp,
+            whep_mode: WhepModeChoice::ClientOffer,
+            ice_policy: IcePolicyChoice::TcpOnly,
+            ice_servers: Vec::new(),
+            layer: None,
+            switch_layer_after: Vec::new(),
+            auto_layer_after: None,
+            request_keyframe_after: None,
+            ice_restart_after: None,
+            ice_restart_rebind: false,
+            moq_underlay: MoqUnderlayChoice::Auto,
+            moq_fetch: None,
+            assertions: PullAssertions::default(),
+        };
+        for output in [None, Some("-".into()), Some(path.clone())] {
+            let input = PullArgs {
+                discard: output.is_none(),
+                output,
+                ..args.clone()
+            };
+            let err = execute(global.clone(), input).await.unwrap_err();
+            assert!(
+                matches!(err, ClientError::Timeout("overall pull")),
+                "{err:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

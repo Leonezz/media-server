@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use crate::{
     FrameType,
     errors::{CodecCommonError, CodecCommonResult},
@@ -232,12 +234,27 @@ impl TryFrom<&codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecif
     }
 }
 
+/// The audible part of a sequence of encoded access units, measured
+/// in PCM samples per channel from the start of the first unit. Decoders
+/// still need the leading samples for priming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioPresentation {
+    pub skip_samples: u64,
+    /// An open-ended edit only identifies priming. Play to the end of the stream.
+    pub play_samples: Option<NonZeroU64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AudioFrameInfo {
     pub codec_id: AudioCodecCommon,
     pub frame_type: FrameType,
     pub format: AudioFormat,
     pub timestamp_nano: u64,
+    /// Presentation duration when explicitly known, e.g. a final packet with padding trimmed.
+    /// Otherwise the codec packet duration or the next timestamp determines the end.
+    pub duration_nano: Option<NonZeroU64>,
+    /// Present only on the first packet of a sequence with an explicit trim.
+    pub presentation: Option<AudioPresentation>,
     pub ingested_at: std::time::Instant,
 }
 
@@ -259,6 +276,8 @@ impl AudioFrameInfo {
                 channels,
             },
             timestamp_nano,
+            duration_nano: None,
+            presentation: None,
             ingested_at: std::time::Instant::now(),
         }
     }

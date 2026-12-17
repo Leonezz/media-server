@@ -1,5 +1,5 @@
 //! Serialize HTTP changes to the same resource without suspending media I/O.
-use std::{collections::VecDeque, future::pending, time::Instant};
+use std::{collections::VecDeque, future::pending};
 
 use client_utils::{http::HttpClientBackend, sink::ClientControl, tap::WireTap};
 use tokio::{sync::mpsc, time};
@@ -54,14 +54,18 @@ impl<C: Into<WebRtcControl> + Send> Inbox<C> {
 
     pub(super) async fn during_setup<V>(
         &mut self,
+        deadline: time::Instant,
         operation: impl Future<Output = WebRtcClientResult<V>>,
     ) -> WebRtcClientResult<Option<V>> {
         tokio::pin!(operation);
+        let timeout = time::sleep_until(deadline);
+        tokio::pin!(timeout);
         loop {
             tokio::select! {
                 biased;
                 // Register any Location already available before observing Stop.
                 result = &mut operation => return result.map(Some),
+                _ = &mut timeout => return Err(WebRtcClientError::Timeout("signaling")),
                 command = self.receive() => {
                     if command == WebRtcControl::Client(ClientControl::Stop) {
                         return Ok(None);
@@ -143,7 +147,7 @@ impl ControlQueue {
                     None
                 };
                 let frag = engine.prepare_ice_restart(
-                    Instant::now(),
+                    time::Instant::now().into_std(),
                     rebound.as_ref().map(|(ips, port)| (ips.as_slice(), *port)),
                 );
                 Request::Restart(frag.to_sdpfrag_string())

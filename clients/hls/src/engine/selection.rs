@@ -1,0 +1,144 @@
+//! Master selection and URI resolution. A proposed preference must resolve
+//! completely before the scheduler can replace the active rendition.
+use std::collections::HashSet;
+
+use hls_formats::{
+    playlist::MasterPlaylist,
+    types::{MediaRendition, MediaType, VariantStream},
+};
+use url::Url;
+
+use crate::errors::{HlsClientError, HlsClientResult};
+
+pub(super) fn resolve_master_targets(
+    layer: Option<&str>,
+    master_url: &Url,
+    master: &MasterPlaylist,
+) -> HlsClientResult<(Url, Option<Url>)> {
+    let variant = select_variant(master, layer)?;
+    let primary_url = resolve_hls_url(master_url, &variant.uri)?;
+    let audio_url = if let Some(ref group_id) = variant.audio
+        && let Some(rendition) = select_audio_rendition(master, group_id)
+        && let Some(ref uri) = rendition.uri
+    {
+        let resolved = resolve_hls_url(master_url, uri)?;
+        (resolved != primary_url).then_some(resolved)
+    } else {
+        None
+    };
+    Ok((primary_url, audio_url))
+}
+
+fn select_variant<'a>(
+    master: &'a MasterPlaylist,
+    layer: Option<&str>,
+) -> HlsClientResult<&'a VariantStream> {
+    if master.variants.is_empty() {
+        return Err(HlsClientError::NoVariants);
+    }
+    if let Some(wanted) = layer {
+        let needle = format!("layers/{wanted}/");
+        if let Some(found) = master
+            .variants
+            .iter()
+            .find(|v| v.uri.contains(&needle) || v.uri == wanted)
+        {
+            return Ok(found);
+        }
+    }
+    Ok(master
+        .variants
+        .iter()
+        .max_by_key(|v| v.bandwidth)
+        .unwrap_or(&master.variants[0]))
+}
+
+fn select_audio_rendition<'a>(
+    master: &'a MasterPlaylist,
+    group_id: &str,
+) -> Option<&'a MediaRendition> {
+    let mut candidates = master
+        .media
+        .iter()
+        .filter(|r| r.media_type == MediaType::Audio && r.group_id == group_id);
+    let first = candidates.next()?;
+    if first.default {
+        return Some(first);
+    }
+    let mut auto = first.autoselect.then_some(first);
+    for r in candidates {
+        if r.default {
+            return Some(r);
+        }
+        if auto.is_none() && r.autoselect {
+            auto = Some(r);
+        }
+    }
+    Some(auto.unwrap_or(first))
+}
+
+/// Resolve a relative HLS URI against `base` while preserving non-`_HLS_*` query parameters
+/// (e.g. `?token=...`, `?tracks=...`) on same-origin targets when not already present.
+pub fn resolve_hls_url(base: &Url, uri_ref: &str) -> HlsClientResult<Url> {
+    let mut resolved = base.join(uri_ref)?;
+    if resolved.origin() == base.origin() && base.query().is_some() {
+        let existing: HashSet<String> = resolved
+            .query_pairs()
+            .map(|(k, _)| k.into_owned())
+            .collect();
+        let inherited: Vec<(String, String)> = base
+            .query_pairs()
+            .filter(|(k, _)| !is_hls_directive_param(k) && !existing.contains(k.as_ref()))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if !inherited.is_empty() {
+            let mut pairs = resolved.query_pairs_mut();
+            for (k, v) in inherited {
+                pairs.append_pair(&k, &v);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+#[inline]
+fn is_hls_directive_param(key: &str) -> bool {
+    matches!(key, "_HLS_msn" | "_HLS_part" | "_HLS_skip") || key.starts_with("_HLS_")
+}
+
+#[inline]
+pub fn has_ll_hls_blocking_query(url: &Url) -> bool {
+    url.query_pairs()
+        .any(|(k, _)| matches!(k.as_ref(), "_HLS_msn" | "_HLS_part"))
+}
+
+pub fn strip_hls_query(url: &Url) -> Url {
+    let mut cleaned = url.clone();
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| !is_hls_directive_param(k))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        cleaned.set_query(None);
+    } else {
+        let mut pairs = cleaned.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    cleaned
+}
+
+pub(super) fn with_ll_hls_query(base: &Url, msn: u64, part: Option<u32>) -> Url {
+    let mut url = strip_hls_query(base);
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("_HLS_msn", &msn.to_string());
+        if let Some(p) = part {
+            pairs.append_pair("_HLS_part", &p.to_string());
+        }
+    }
+    url
+}

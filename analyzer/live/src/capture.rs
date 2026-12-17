@@ -14,9 +14,21 @@ use client_utils::{
     },
 };
 use codec_common::video::VideoConfig;
+use dash_client::{
+    client::{DashClient, DashClientConfig},
+    errors::DashClientError,
+};
+use hls_client::{
+    client::{HlsClient, HlsClientConfig},
+    errors::HlsClientError,
+};
 use httpflv_client::{
     client::{HttpFlvClient, HttpFlvClientConfig},
     errors::HttpFlvClientError,
+};
+use httpfmp4_client::{
+    client::{HttpFmp4Client, HttpFmp4ClientConfig},
+    errors::HttpFmp4ClientError,
 };
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_client::errors::MoqClientError;
@@ -38,6 +50,9 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveProtocol {
     HttpFlv,
+    HttpFmp4,
+    Hls,
+    Dash,
     Rtmp,
     Rtsp,
     Moq,
@@ -46,11 +61,33 @@ pub enum LiveProtocol {
 impl LiveProtocol {
     pub fn from_url(raw: &str) -> LiveCaptureResult<(Self, InputFormat)> {
         let parsed = Url::parse(raw).map_err(|e| LiveCaptureError::InvalidUrl(e.to_string()))?;
-        match parsed.scheme().to_ascii_lowercase().as_str() {
-            "http" | "https" => Ok((Self::HttpFlv, InputFormat::Flv)),
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let path = parsed.path().to_ascii_lowercase();
+        match scheme.as_str() {
+            "http" | "https" => {
+                if scheme == "https" && (path == "/moq" || path.starts_with("/moq/")) {
+                    Ok((Self::Moq, InputFormat::Unknown))
+                } else if path.ends_with(".m3u8") || path.contains("/hls/") {
+                    Ok((Self::Hls, InputFormat::Unknown))
+                } else if path.ends_with(".mpd") || path.contains("/dash/") {
+                    Ok((Self::Dash, InputFormat::Unknown))
+                } else if path.contains("/fmp4/")
+                    || path.contains("/cmaf/")
+                    || path.ends_with("/cmaf")
+                    || path.ends_with(".mp4")
+                    || path.ends_with(".m4s")
+                    || path.ends_with(".fmp4")
+                    || path.ends_with(".cmfv")
+                    || path.ends_with(".cmfa")
+                {
+                    Ok((Self::HttpFmp4, InputFormat::Unknown))
+                } else {
+                    Ok((Self::HttpFlv, InputFormat::Flv))
+                }
+            }
             "rtmp" | "rtmps" => Ok((Self::Rtmp, InputFormat::Unknown)),
             "rtsp" | "rtsps" => Ok((Self::Rtsp, InputFormat::Rtsp)),
-            "moq" | "moqt" => Ok((Self::Moq, InputFormat::Unknown)),
+            "moq" | "moqt" | "quic" | "wt" => Ok((Self::Moq, InputFormat::Unknown)),
             other => Err(LiveCaptureError::UnsupportedScheme(other.to_owned())),
         }
     }
@@ -157,6 +194,7 @@ impl Input {
                     TapTransportKind::RtmpChunk { raw_header, .. } => raw_header.len(),
                     TapTransportKind::MoqObject { loc_header, .. } => loc_header.len(),
                     TapTransportKind::FlvTag { .. } => 4, // PreviousTagSize
+                    TapTransportKind::IsobmffBox { .. } => 0,
                     _ => 0,
                 };
                 (payload.len() + extra, 1)
@@ -346,6 +384,119 @@ impl WireTap for FlvTagsOnly {
     }
 }
 
+/// For ISO BMFF HTTP transports (`HttpFmp4`, `Hls`, `Dash`), every binary box (`ftyp`, `moov`,
+/// `moof`, `mdat`, ...) is already captured once via `TapTransportKind::IsobmffBox`. Suppress
+/// duplicate raw `HTTP_BODY` chunks for 2xx binary media responses so `mdat` bytes are not
+/// triple-buffered against `CaptureLimits::max_bytes`, while still retaining text playlists /
+/// manifests (`.m3u8`, `.mpd`) and non-2xx error bodies.
+struct IsobmffHttpTap {
+    inner: CaptureWriter,
+    last_req_is_manifest: bool,
+    retain_response_body: bool,
+}
+
+impl IsobmffHttpTap {
+    fn new(inner: CaptureWriter) -> Self {
+        Self {
+            inner,
+            last_req_is_manifest: false,
+            retain_response_body: false,
+        }
+    }
+}
+
+impl WireTap for IsobmffHttpTap {
+    const ENABLED: bool = true;
+    const HTTP_BODY: bool = true;
+
+    fn on_http_body(&mut self, now: Instant, kind: HttpBodyKind, raw: Bytes) {
+        if self.retain_response_body {
+            self.inner.on_http_body(now, kind, raw);
+        }
+    }
+
+    fn on_event(&mut self, now: Instant, event: TapEvent) {
+        if let TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+            direction,
+            status_code,
+            ref raw_head,
+        }) = event
+        {
+            if direction == client_utils::tap::TapDir::Tx {
+                self.last_req_is_manifest = http_request_targets_manifest(raw_head);
+                self.retain_response_body = false;
+            } else {
+                self.retain_response_body = should_retain_isobmff_http_body(
+                    status_code,
+                    raw_head,
+                    self.last_req_is_manifest,
+                );
+                self.last_req_is_manifest = false;
+            }
+        }
+        self.inner.on_event(now, event);
+    }
+}
+
+fn http_request_targets_manifest(raw_head: &[u8]) -> bool {
+    let Some(first_line) = raw_head.split(|&b| b == b'\n').next() else {
+        return false;
+    };
+    let Some(target) = std::str::from_utf8(first_line)
+        .ok()
+        .and_then(|l| l.split_ascii_whitespace().nth(1))
+    else {
+        return false;
+    };
+    let path = target
+        .split('?')
+        .next()
+        .unwrap_or(target)
+        .to_ascii_lowercase();
+    path.ends_with(".m3u8") || path.ends_with(".mpd")
+}
+
+fn should_retain_isobmff_http_body(
+    status_code: Option<u16>,
+    raw_head: &[u8],
+    req_is_manifest: bool,
+) -> bool {
+    if status_code.is_some_and(|s| !(200..300).contains(&s)) {
+        return true;
+    }
+    for raw_line in raw_head.split(|&b| b == b'\n').skip(1) {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = std::str::from_utf8(line)
+            .ok()
+            .and_then(|l| l.split_once(':'))
+        else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-type") {
+            let ct = val.trim().to_ascii_lowercase();
+            if ct.contains("mpegurl")
+                || ct.contains("dash+xml")
+                || ct.contains("xml")
+                || ct.starts_with("text/")
+                || ct.contains("json")
+            {
+                return true;
+            }
+            if ct.starts_with("video/")
+                || ct.starts_with("audio/")
+                || ct.contains("mp4")
+                || ct.contains("iso.segment")
+            {
+                return false;
+            }
+        }
+    }
+    req_is_manifest
+}
+
 impl futures::Sink<SequencedMediaFrame> for CaptureWriter {
     type Error = ClientUtilsError;
     fn poll_ready(
@@ -481,6 +632,68 @@ impl LiveCaptureHandle {
                                 Err("HTTP-FLV protocol error".to_owned()),
                             other => Err(other.to_string()),
                         }),
+                    LiveProtocol::HttpFmp4 => HttpFmp4Client::<NativeHttp1Backend>::new(
+                        HttpFmp4ClientConfig {
+                            session: SessionOptions::ordered(),
+                            ..Default::default()
+                        },
+                    )
+                    .with_tap(IsobmffHttpTap::new(tap))
+                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
+                    .await
+                    .map(|_| ())
+                    .or_else(|e| match e {
+                        HttpFmp4ClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                        HttpFmp4ClientError::UnexpectedHttpStatus { status, .. }
+                        | HttpFmp4ClientError::ClientUtils(ClientUtilsError::HttpStatus {
+                            status,
+                            ..
+                        }) => Err(format!("HTTP-fMP4 request returned HTTP {status}")),
+                        HttpFmp4ClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
+                            Err("HTTP-fMP4 protocol error".to_owned())
+                        }
+                        other => Err(other.to_string()),
+                    }),
+                    LiveProtocol::Hls => HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                        session: SessionOptions::ordered(),
+                        ..Default::default()
+                    })
+                    .with_tap(IsobmffHttpTap::new(tap))
+                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
+                    .await
+                    .map(|_| ())
+                    .or_else(|e| match e {
+                        HlsClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                        HlsClientError::UnexpectedHttpStatus { status, .. }
+                        | HlsClientError::ClientUtils(ClientUtilsError::HttpStatus {
+                            status,
+                            ..
+                        }) => Err(format!("HLS request returned HTTP {status}")),
+                        HlsClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
+                            Err("HLS protocol error".to_owned())
+                        }
+                        other => Err(other.to_string()),
+                    }),
+                    LiveProtocol::Dash => DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+                        session: SessionOptions::ordered(),
+                        ..Default::default()
+                    })
+                    .with_tap(IsobmffHttpTap::new(tap))
+                    .pull(&parsed_url, &mut sink, Some(&mut control_rx))
+                    .await
+                    .map(|_| ())
+                    .or_else(|e| match e {
+                        DashClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                        DashClientError::UnexpectedHttpStatus { status, .. }
+                        | DashClientError::ClientUtils(ClientUtilsError::HttpStatus {
+                            status,
+                            ..
+                        }) => Err(format!("DASH request returned HTTP {status}")),
+                        DashClientError::ClientUtils(ClientUtilsError::HttpProtocol(_)) => {
+                            Err("DASH protocol error".to_owned())
+                        }
+                        other => Err(other.to_string()),
+                    }),
                     LiveProtocol::Rtmp => RtmpClient::new(RtmpClientConfig{session:SessionOptions::ordered(),..Default::default()})
                         .with_tap(tap)
                         .pull(&url, &mut sink, Some(&mut control_rx))
@@ -738,5 +951,96 @@ mod tests {
             );
             assert!(handle.snapshot_if_changed(revision).is_none());
         }
+    }
+
+    #[test]
+    fn from_url_detects_http_fmp4_hls_dash_and_httpflv() {
+        assert_eq!(
+            LiveProtocol::from_url("http://127.0.0.1:8000/fmp4/v1/live/demo").unwrap(),
+            (LiveProtocol::HttpFmp4, InputFormat::Unknown)
+        );
+        assert_eq!(
+            LiveProtocol::from_url("http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8").unwrap(),
+            (LiveProtocol::Hls, InputFormat::Unknown)
+        );
+        assert_eq!(
+            LiveProtocol::from_url("http://127.0.0.1:8000/dash/v1/live/demo/manifest.mpd").unwrap(),
+            (LiveProtocol::Dash, InputFormat::Unknown)
+        );
+        assert_eq!(
+            LiveProtocol::from_url("http://127.0.0.1:8000/live_stream/v1/live/demo.flv").unwrap(),
+            (LiveProtocol::HttpFlv, InputFormat::Flv)
+        );
+        for ext in [".fmp4", ".cmfv", ".cmfa"] {
+            assert_eq!(
+                LiveProtocol::from_url(&format!("http://127.0.0.1:8000/live/demo{ext}")).unwrap(),
+                (LiveProtocol::HttpFmp4, InputFormat::Unknown)
+            );
+        }
+        assert_eq!(
+            LiveProtocol::from_url("https://127.0.0.1:4443/moq/live/demo").unwrap(),
+            (LiveProtocol::Moq, InputFormat::Unknown)
+        );
+    }
+
+    #[test]
+    fn isobmff_http_tap_retains_manifest_bodies_but_skips_duplicate_binary_segment_bodies() {
+        let feed = Arc::new(Feed::new(false, CaptureLimits::default(), 0));
+        let mut tap = IsobmffHttpTap::new(CaptureWriter(feed.clone()));
+        let now = Instant::now();
+
+        // 1. HLS `.m3u8` response body IS retained.
+        tap.on_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: client_utils::tap::TapDir::Tx,
+                status_code: None,
+                raw_head: Bytes::from_static(b"GET /hls/index.m3u8 HTTP/1.1\r\n\r\n"),
+            }),
+        );
+        tap.on_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: client_utils::tap::TapDir::Rx,
+                status_code: Some(200),
+                raw_head: Bytes::from_static(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n\r\n",
+                ),
+            }),
+        );
+        tap.on_http_body(
+            now,
+            HttpBodyKind::Body,
+            Bytes::from_static(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n"),
+        );
+        let bytes_after_playlist = feed.inbox.lock().unwrap().bytes;
+
+        // 2. Binary `video/mp4` segment `HTTP_BODY` is NOT duplicated into `Feed` (only its `HttpRawHead` + `IsobmffBox` count!).
+        let req_seg = Bytes::from_static(b"GET /hls/seg_1.m4s HTTP/1.1\r\n\r\n");
+        let resp_seg = Bytes::from_static(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n\r\n");
+        tap.on_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: client_utils::tap::TapDir::Tx,
+                status_code: None,
+                raw_head: req_seg.clone(),
+            }),
+        );
+        tap.on_event(
+            now,
+            TapEvent::Signaling(TapSignalingEvent::HttpRawHead {
+                direction: client_utils::tap::TapDir::Rx,
+                status_code: Some(200),
+                raw_head: resp_seg.clone(),
+            }),
+        );
+        tap.on_http_body(now, HttpBodyKind::Body, Bytes::from(vec![0xAB; 4096]));
+
+        let bytes_after_seg_body = feed.inbox.lock().unwrap().bytes;
+        assert_eq!(
+            bytes_after_seg_body,
+            bytes_after_playlist + req_seg.len() + resp_seg.len(),
+            "binary segment HTTP_BODY must not consume duplicate Feed byte budget"
+        );
     }
 }

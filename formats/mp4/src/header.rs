@@ -166,6 +166,13 @@ impl WireEncode for BoxHeader {
     type Error = Mp4FormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        if (self.box_type == FourCC::UUID) != self.user_type.is_some() {
+            return Err(Mp4FormatError::InvalidField {
+                box_type: self.box_type,
+                field: "user_type",
+                reason: "user_type must be present if and only if box_type is 'uuid'".to_owned(),
+            });
+        }
         let uuid_len = if self.user_type.is_some() {
             16u64
         } else {
@@ -256,6 +263,29 @@ impl WireEncode for FullBoxHeader {
 pub struct RawBox {
     pub header: BoxHeader,
     pub payload: Bytes,
+}
+
+impl RawBox {
+    /// Re-encode this raw box preserving its `box_type` and optional `uuid` `user_type`.
+    pub fn encode_to_bytes(&self) -> Mp4FormatResult<Bytes> {
+        let header = BoxHeader {
+            box_type: self.header.box_type,
+            user_type: self.header.user_type,
+            header_size: if self.header.user_type.is_some() {
+                24
+            } else {
+                8
+            },
+            payload_size: Some(self.payload.len() as u64),
+        };
+        let mut out = BytesMut::with_capacity(32 + self.payload.len());
+        {
+            let mut writer = ByteWriter::new(&mut out);
+            header.encode(&mut writer)?;
+            writer.write_slice(&self.payload);
+        }
+        Ok(out.freeze())
+    }
 }
 
 /// Decode sequential child boxes within a container cursor using scoped `sub_bytes`.

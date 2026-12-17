@@ -22,12 +22,16 @@ impl IceAgent {
         };
 
         if self.selected_pair.is_none() {
-            consider(self.establish_deadline);
-        } else if let Some(last_consent) = self.last_consent_at {
-            consider(last_consent + self.consent_timeout);
+            if let Some(deadline) = self.establish_deadline {
+                consider(deadline);
+            }
+        } else if let Some(last_consent) = self.last_consent_at
+            && let Some(deadline) = last_consent.checked_add(self.consent_timeout)
+        {
+            consider(deadline);
         }
 
-        if let Some((_, grace_until)) = self.prev_local_creds {
+        if let Some((_, Some(grace_until))) = self.prev_local_creds {
             consider(grace_until);
         }
 
@@ -56,7 +60,7 @@ impl IceAgent {
             return poll;
         }
 
-        if let Some((_, grace_until)) = self.prev_local_creds
+        if let Some((_, Some(grace_until))) = self.prev_local_creds
             && now >= grace_until
             && let Some((old, _)) = self.prev_local_creds.take()
         {
@@ -64,7 +68,7 @@ impl IceAgent {
         }
 
         if self.selected_pair.is_none() {
-            if now >= self.establish_deadline {
+            if self.establish_deadline.is_some_and(|dl| now >= dl) {
                 self.state = IceState::Failed;
                 poll.events.push(IceEvent::StateChanged(IceState::Failed));
                 poll.events.push(IceEvent::EstablishTimedOut);
@@ -115,7 +119,7 @@ impl IceAgent {
             {
                 if self.selected_pair.is_some() {
                     should_send_consent = true;
-                    full.next_consent_probe_at = Some(now + OUTBOUND_CONSENT_INTERVAL);
+                    full.next_consent_probe_at = now.checked_add(OUTBOUND_CONSENT_INTERVAL);
                 } else {
                     full.next_consent_probe_at = None;
                 }

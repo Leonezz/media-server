@@ -1,10 +1,10 @@
 //! Rules evaluate an exact, borrowed action and never receive credentials.
 use super::{
-    Action, AuthError, ManagementAction, MoqOperation, PlayIntent, RequestMeta, ResourceAction,
-    Subject,
+    Action, AuthError, AuthProtocol, ManagementAction, MoqOperation, PlayIntent, RequestMeta,
+    ResourceAction, Subject,
 };
 use std::{fmt, sync::Arc};
-use stream_types::PublicAttributes;
+use stream_types::{LayerSelection, PublicAttributes};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -46,13 +46,18 @@ pub struct PublicPlayback(pub Vec<PlayIntent>);
 impl PublicPlayback {
     fn permits(
         &self,
+        meta: &RequestMeta,
         stream: &stream_types::StreamIdentifier,
         options: &stream_types::PlaybackOptions,
     ) -> bool {
         self.0.iter().any(|allowed| {
+            let layer_ok = allowed.options.layer() == options.layer()
+                || (matches!(meta.protocol, AuthProtocol::Hls | AuthProtocol::Dash)
+                    && matches!(allowed.options.layer(), LayerSelection::Auto)
+                    && matches!(options.layer(), LayerSelection::Fixed(_)));
             &allowed.stream == stream
                 && allowed.options.replay() == options.replay()
-                && allowed.options.layer() == options.layer()
+                && layer_ok
                 && (!options.tracks().audio() || allowed.options.tracks().audio())
                 && (!options.tracks().video() || allowed.options.tracks().video())
         })
@@ -84,10 +89,10 @@ impl AccessPolicy for PublicPlayback {
             {
                 Decision::NotApplicable
             }
-            Action::Play(play) if self.permits(&play.stream, &play.options) => {
+            Action::Play(play) if self.permits(input.meta, &play.stream, &play.options) => {
                 Decision::Allow(Approval::default())
             }
-            Action::Describe(desc) if self.permits(&desc.stream, &desc.options) => {
+            Action::Describe(desc) if self.permits(input.meta, &desc.stream, &desc.options) => {
                 Decision::Allow(Approval::default())
             }
             _ => Decision::NotApplicable,

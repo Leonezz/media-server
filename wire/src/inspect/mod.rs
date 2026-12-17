@@ -594,6 +594,18 @@ mod tests {
     }
 
     #[test]
+    fn truncated_scope_counts_the_uncommitted_child_bytes() {
+        let report = EnumPacket::inspect_slice(&[2, 0]);
+        assert!(report.parsed.is_err());
+        let inner = report.tree.find_by_path("inner").unwrap().span;
+        assert_eq!(inner.byte_range(), 1..2);
+        for span in [inner, report.tree.root().unwrap().span] {
+            assert_eq!(span.wire_bits(), u64::from(span.effective_bits));
+            assert!(!span.has_emulation_prevention());
+        }
+    }
+
+    #[test]
     fn test_wire_schema_on_enum() {
         assert_eq!(EnumPacket::SCHEMA.name(), "enum_packet");
         assert_eq!(EnumPacket::SCHEMA.doc(), Some("Demo enum schema."));
@@ -605,6 +617,242 @@ mod tests {
         assert_eq!(
             rep.tree.find_by_path("inner.tag").unwrap().value,
             SyntaxValue::UInt(42)
+        );
+    }
+
+    #[test]
+    fn variant_scopes_follow_the_enum_and_allow_wire_names_and_fallbacks() {
+        #[allow(dead_code)]
+        #[derive(WireSchema)]
+        #[wire(name = "record", variant_scopes)]
+        #[wire_transient(unknown_bytes)]
+        enum Record {
+            /// Segment data.
+            MediaData(u64),
+            #[wire(rename = "sync")]
+            SyncPoint {
+                offset: u32,
+            },
+            End,
+            #[wire(skip)]
+            Unknown,
+        }
+
+        let f = Record::F;
+        let scope: ScopeSpec = f.media_data;
+        assert_eq!(scope.descriptor().doc, Some("Segment data."));
+        assert_eq!(scope.descriptor().role, FieldRole::Scope);
+        assert_eq!(f.sync_point.descriptor().name, "sync");
+        assert_eq!(f.end.descriptor().name, "end");
+        assert_eq!(f.unknown_bytes.descriptor().role, FieldRole::Transient);
+        assert_eq!(Record::SCHEMA.items.len(), 4);
+    }
+
+    #[derive(crate::WireSchema)]
+    #[wire_transient(field)]
+    #[wire_scope(outer)]
+    #[wire_scope(sub)]
+    #[wire_scope(bits)]
+    struct SubScopeTest;
+
+    #[test]
+    fn sub_bytes_and_bit_subscopes_keep_effective_bits_synced_on_failure_and_rbsp_escapes() {
+        let f = SubScopeTest::F;
+
+        // 1. Failing mid-slice inside sub_bytes must not create phantom emulation prevention
+        //    on the sub_bytes scope, enclosing scopes, or root.
+        let mut reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0xAA; 16]));
+        let sub_err = reader.scope(f.outer, |outer| {
+            outer.sub_bytes(f.sub, 12, |child| {
+                let _ = child.u32_be(f.field)?;
+                Err::<(), _>(WireCodecError::InvalidData("invalid box body"))
+            })
+        });
+        let sub_rep = reader.finish(sub_err);
+        assert!(sub_rep.parsed.is_err());
+        for node in &sub_rep.tree.nodes {
+            assert_eq!(
+                node.span.wire_bits(),
+                u64::from(node.span.effective_bits),
+                "unexpected effective_bits mismatch on {:?}",
+                node
+            );
+            assert!(!node.span.has_emulation_prevention());
+        }
+
+        // 2. Failing mid-slice inside msb_fields must not create phantom emulation prevention
+        //    on the bit subscope, enclosing scopes, or root.
+        let mut bit_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x55; 10]));
+        let bit_err = bit_reader.scope(f.outer, |outer| {
+            outer.msb_fields::<8, _, (), WireCodecError, _>(f.bits, |bits| {
+                let _ = bits.bits(f.field, 5)?;
+                Err(WireCodecError::InvalidData("invalid bitfield"))
+            })
+        });
+        let bit_rep = bit_reader.finish(bit_err);
+        assert!(bit_rep.parsed.is_err());
+        for node in &bit_rep.tree.nodes {
+            assert_eq!(
+                node.span.wire_bits(),
+                u64::from(node.span.effective_bits),
+                "unexpected effective_bits mismatch on {:?}",
+                node
+            );
+            assert!(!node.span.has_emulation_prevention());
+        }
+
+        // 3. Successful sub_bytes wrapping rbsp_bits (including unread trailing bytes) preserves
+        //    emulation-prevention escape accounting on rbsp_bits, sub_bytes, and root.
+        let mut rbsp_reader = InspectByteReader::new_root(
+            SubScopeTest::SCHEMA.root,
+            Bytes::from_static(&[0xFF, 0x00, 0x00, 0x03, 0x01, 0xEE, 0xDD]),
+        );
+        let rbsp_ok = rbsp_reader.u8(f.field).and_then(|_| {
+            rbsp_reader.sub_bytes(f.sub, 6, |child| {
+                child.rbsp_bits(f.bits, 4, |bits| bits.u32_bits(f.field, 24))
+            })
+        });
+        let rbsp_rep = rbsp_reader.finish_exact(rbsp_ok);
+        assert_eq!(rbsp_rep.parsed.unwrap(), 0x000001);
+        assert_eq!(rbsp_rep.tree.ebsp_escapes, vec![3]);
+        for path in ["", "sub", "sub.bits"] {
+            let node = rbsp_rep.tree.find_by_path(path).unwrap();
+            assert!(
+                node.span.has_emulation_prevention(),
+                "expected emulation prevention on `{path}`: {:?}",
+                node.span
+            );
+            assert_eq!(
+                node.span.wire_bits() - u64::from(node.span.effective_bits),
+                8
+            );
+        }
+    }
+
+    #[test]
+    fn mount_subtree_here_propagates_rbsp_escapes_to_enclosing_byte_scopes() {
+        let f = SubScopeTest::F;
+        // Prefix byte [0xAA], then 6-byte NALU slice: 1-byte header [0x67] + 5-byte EBSP [0x00, 0x00, 0x03, 0x01, 0x80]
+        let wire = Bytes::from_static(&[0xAA, 0x67, 0x00, 0x00, 0x03, 0x01, 0x80]);
+        let mut reader = InspectByteReader::new_root(SubScopeTest::SCHEMA.root, wire);
+        let res = reader.scope(f.outer, |outer| {
+            let _ = outer.u8(f.field)?;
+            outer.sub_bytes(f.sub, 6, |nalu| {
+                let _hdr = nalu.u8(f.field)?;
+                let body_start = nalu.current_byte_offset() as u32;
+                let body = nalu.remaining_bytes(f.field);
+                let sps_rep = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &body, |bits| {
+                    bits.u32_bits(DemoRbspSchema::F.field_b, 24)
+                });
+                nalu.mount_subtree_here(body_start, sps_rep.tree);
+                Ok::<_, WireCodecError>(())
+            })
+        });
+        let rep = reader.finish_exact(res);
+        assert!(rep.is_ok());
+        assert_eq!(rep.tree.ebsp_escapes, vec![4]);
+        for path in ["", "outer", "outer.sub", "outer.sub.demo_rbsp"] {
+            let node = rep.tree.find_by_path(path).unwrap();
+            assert!(
+                node.span.has_emulation_prevention(),
+                "expected emulation prevention on `{path}`: {:?}",
+                node.span
+            );
+            assert_eq!(
+                node.span.wire_bits() - u64::from(node.span.effective_bits),
+                8,
+                "expected 1 skipped 0x03 byte (8 bits) on `{path}`"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_and_bit_subscopes_anchor_diagnostics_to_failing_scope_and_offset() {
+        let f = SubScopeTest::F;
+
+        // 1. TrailingBytes inside sub_bytes anchors diagnostic to `outer.sub` at exact child offset (byte 6),
+        //    not NodeId(0) at the outer pre-sliced end (byte 12).
+        let mut sub_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x11; 14]));
+        let sub_res = sub_reader.scope(f.outer, |outer| {
+            let _ = outer.u16_be(f.field)?; // 0..2
+            outer.sub_bytes(f.sub, 10, |child| {
+                let _ = child.u32_be(f.field)?; // 2..6, leaving 6 trailing bytes inside 2..12
+                Err::<(), _>(WireCodecError::TrailingBytes(child.remaining()))
+            })
+        });
+        let sub_rep = sub_reader.finish(sub_res);
+        assert!(matches!(
+            sub_rep.parsed,
+            Err(WireCodecError::TrailingBytes(6))
+        ));
+        assert_eq!(sub_rep.tree.diagnostics.len(), 1);
+        let sub_node = sub_rep.tree.find_by_path("outer.sub").unwrap();
+        assert_eq!(sub_node.status, NodeStatus::Invalid);
+        assert_eq!(sub_rep.tree.diagnostics[0].node_id, sub_node.id);
+        assert_eq!(
+            sub_rep.tree.diagnostics[0].span,
+            BitSpan::empty(BitPos::from_byte(6), BitOrder::Msb0)
+        );
+
+        // 2. Semantic error inside `InspectByteReader::scope` anchors to `outer.sub` at byte 5.
+        let mut scope_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x22; 8]));
+        let scope_res = scope_reader.scope(f.outer, |outer| {
+            let _ = outer.u8(f.field)?; // 0..1
+            outer.scope(f.sub, |inner| {
+                let _ = inner.u32_be(f.field)?; // 1..5
+                Err::<(), _>(WireCodecError::InvalidData("unsupported version"))
+            })
+        });
+        let scope_rep = scope_reader.finish(scope_res);
+        assert_eq!(scope_rep.tree.diagnostics.len(), 1);
+        let inner_node = scope_rep.tree.find_by_path("outer.sub").unwrap();
+        assert_eq!(scope_rep.tree.diagnostics[0].node_id, inner_node.id);
+        assert_eq!(
+            scope_rep.tree.diagnostics[0].span,
+            BitSpan::empty(BitPos::from_byte(5), BitOrder::Msb0)
+        );
+
+        // 3. Semantic error inside `msb_fields` (`run_bit_subscope`) and nested `InspectBitReader::scope`
+        //    anchors to the innermost failing bit scope at exact bit position.
+        let mut bit_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x55; 6]));
+        let bit_res = bit_reader.u8(f.field).and_then(|_| {
+            bit_reader.msb_fields::<4, _, (), WireCodecError, _>(f.bits, |bits| {
+                let _ = bits.bits(f.field, 3)?; // 1:0..1:3
+                Err(WireCodecError::InvalidData("bad bit header"))
+            })
+        });
+        let bit_rep = bit_reader.finish(bit_res);
+        assert_eq!(bit_rep.tree.diagnostics.len(), 1);
+        let bits_node = bit_rep.tree.find_by_path("bits").unwrap();
+        assert_eq!(bit_rep.tree.diagnostics[0].node_id, bits_node.id);
+        assert_eq!(
+            bit_rep.tree.diagnostics[0].span,
+            BitSpan::empty(BitPos::new(1, 3), BitOrder::Msb0)
+        );
+
+        let mut nested_bit_reader =
+            InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x55; 6]));
+        let nested_bit_res = nested_bit_reader.u8(f.field).and_then(|_| {
+            nested_bit_reader.msb_fields::<4, _, (), WireCodecError, _>(f.bits, |bits| {
+                let _ = bits.bits(f.field, 2)?; // 1:0..1:2
+                bits.scope(f.sub, |sub_bits| {
+                    let _ = sub_bits.bits(f.field, 5)?; // 1:2..1:7
+                    Err(WireCodecError::InvalidData("bad nested bit scope"))
+                })
+            })
+        });
+        let nested_rep = nested_bit_reader.finish(nested_bit_res);
+        assert_eq!(nested_rep.tree.diagnostics.len(), 1);
+        let nested_node = nested_rep.tree.find_by_path("bits.sub").unwrap();
+        assert_eq!(nested_rep.tree.diagnostics[0].node_id, nested_node.id);
+        assert_eq!(
+            nested_rep.tree.diagnostics[0].span,
+            BitSpan::empty(BitPos::new(1, 7), BitOrder::Msb0)
         );
     }
 }

@@ -1,0 +1,18 @@
+[build]
+# Parallel rustc frontend on nightly (balanced across concurrent crate builds on Apple Silicon and 4-vCPU CI runners).
+rustflags = ["-Zthreads=4"]
+
+[alias]
+# Fast media-stack loops: exclude heavyweight desktop GPUI while preserving one unified feature graph.
+mcheck = "check --workspace --all-targets --exclude analyzer-gpui"
+mclippy = "clippy --workspace --all-targets --exclude analyzer-gpui -- -D warnings"
+mtest = "nextest run --workspace --exclude analyzer-gpui"
+
+# Full workspace checks aligned with CI and .githooks/pre-push (--all-targets keeps dev-dependency features warm).
+wcheck = "check --workspace --all-targets"
+wclippy = "clippy --workspace --all-targets -- -D warnings"
+wtest = "nextest run --workspace"
+
+# Isolated target directory for --no-default-features checks so the primary target/ cache is never invalidated.
+mincheck = "check --target-dir target/min-features --no-default-features"
+mintest = "test --target-dir target/min-features --no-default-features"

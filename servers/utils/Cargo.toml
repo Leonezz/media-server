@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [features]
+default = ["tcp-server"]
 tcp-server = ["tokio/net", "tokio/rt", "tokio/macros", "dep:tokio-util", "dep:tracing", "dep:libc"]
 
 [dependencies]

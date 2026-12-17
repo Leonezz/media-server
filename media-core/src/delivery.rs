@@ -62,6 +62,27 @@ pub enum DeliveryPolicy {
     },
 }
 impl DeliveryPolicy {
+    pub const DEFAULT_ORDERED_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Shared playback budgets. Protocol owners choose whether loss is allowed.
+    pub fn live() -> Self {
+        Self::Live {
+            limits: QueueLimits::new(180, 8 * 1024 * 1024, Duration::from_secs(3)).unwrap(),
+            recovery_timeout: Duration::from_secs(8),
+        }
+    }
+
+    pub fn ordered() -> Self {
+        Self::try_ordered(Self::DEFAULT_ORDERED_STALL_TIMEOUT).unwrap()
+    }
+
+    pub fn try_ordered(stall_timeout: Duration) -> Result<Self, InvalidLimits> {
+        Ok(Self::Ordered {
+            limits: QueueLimits::new(512, 16 * 1024 * 1024, stall_timeout)?,
+            stall_timeout,
+        })
+    }
+
     pub fn limits(self) -> QueueLimits {
         match self {
             Self::Live { limits, .. } | Self::Ordered { limits, .. } => limits,
@@ -201,6 +222,16 @@ impl<T: AsRef<MediaFrame> + Clone> LiveBacklog<T> {
         } else {
             self.restrict_tracks(true, false);
         }
+    }
+
+    /// A gap or stream restart invalidates inter-frame dependencies even
+    /// when the next decoder configuration compares equal to the old one.
+    pub fn require_video_keyframe(&mut self, now: Instant) {
+        if self.video && self.decodable {
+            self.generation += 1;
+            self.decodable = false;
+        }
+        self.wait_for_keyframe(now);
     }
 
     pub fn wait_for_keyframe(&mut self, now: Instant) {
@@ -501,6 +532,29 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn ordered_limits_follow_the_validated_stall_timeout() {
+        let timeout = Duration::from_secs(12);
+        let policy = DeliveryPolicy::try_ordered(timeout).unwrap();
+        assert_eq!(policy.limits().max_age(), timeout);
+        assert_eq!(
+            policy.limits().max_bytes(),
+            DeliveryPolicy::ordered().limits().max_bytes()
+        );
+        assert_eq!(
+            policy.limits().max_frames(),
+            DeliveryPolicy::ordered().limits().max_frames()
+        );
+        assert_eq!(
+            DeliveryPolicy::try_ordered(Duration::ZERO),
+            Err(InvalidLimits)
+        );
+        assert_eq!(
+            DeliveryPolicy::try_ordered(Duration::MAX),
+            Err(InvalidLimits)
+        );
+    }
+
+    #[test]
     fn budget_includes_headers_and_non_payload_memory() {
         let now = Instant::now();
         let config = header(320, "low");
@@ -619,6 +673,22 @@ mod tests {
         assert_eq!(q.deadline(), Some(end));
         assert_eq!(q.expire(end), Err(DeliveryError::RecoveryTimeout));
     }
+    #[test]
+    fn decoder_restart_with_unchanged_config_has_one_recovery_deadline() {
+        let now = Instant::now();
+        let mut q = queue(10, true);
+        q.offer(header(320, "low"), now).unwrap();
+        q.offer(video(0, true, "low"), now).unwrap();
+        while q.pop_front().is_some() {}
+        q.require_video_keyframe(now);
+        let end = q.deadline().unwrap();
+        q.require_video_keyframe(now + Duration::from_secs(1));
+        assert_eq!(q.deadline(), Some(end));
+        assert_eq!(q.expire(end), Err(DeliveryError::RecoveryTimeout));
+        q.set_video_track(false, end);
+        assert_eq!(q.deadline(), None);
+    }
+
     #[test]
     fn negotiated_video_wait_survives_audio_and_clears_on_keyframe_or_withdrawal() {
         let now = Instant::now();

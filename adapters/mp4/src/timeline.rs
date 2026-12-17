@@ -1,6 +1,7 @@
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
-use mp4_formats::boxes::{CttsEntries, TrackBox};
+use codec_common::audio::AudioPresentation;
+use mp4_formats::boxes::{CttsEntries, EditListEntry, TrackBox};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -46,6 +47,7 @@ pub fn expand_track_samples(
     }
 
     // 1. Expand stsc + stco + stsz into (file_offset, size, sample_description_index).
+    let stsd_count = u32::try_from(stbl.stsd.entries.len()).unwrap_or(u32::MAX);
     let chunk_offsets = &stbl.stco.offsets;
     let stsc = &stbl.stsc.entries;
     if stsc[0].first_chunk.get() != 1 {
@@ -53,6 +55,14 @@ pub fn expand_track_samples(
             "track {track_id} stsc must start at chunk 1, got {}",
             stsc[0].first_chunk
         )));
+    }
+    for entry in stsc {
+        if entry.sample_description_index.get() > stsd_count {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {track_id} stsc sample_description_index {} exceeds stsd entry count {stsd_count}",
+                entry.sample_description_index
+            )));
+        }
     }
     for win in stsc.windows(2) {
         if win[1].first_chunk <= win[0].first_chunk {
@@ -216,6 +226,89 @@ pub fn compute_edit_shift_ns(track: &TrackBox, movie_timescale: NonZeroU32) -> i
         }
     }
     edit_shift_ns
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PresentationEdit {
+    pub(crate) end_ns: Option<i128>,
+    media_timescale: NonZeroU32,
+    movie_timescale: NonZeroU32,
+    skip_ticks: u64,
+    duration: Option<NonZeroU64>,
+    decoded_ticks: u64,
+}
+
+impl PresentationEdit {
+    /// Only a single unit-rate interval after any leading delay is
+    /// representable by a trim. A series of cuts needs a different playback plan.
+    pub(crate) fn from_track(
+        track: &TrackBox,
+        movie_timescale: NonZeroU32,
+        decoded_ticks: u64,
+    ) -> Option<Self> {
+        let (edit, leading) = track.edts.as_ref()?.elst.entries.split_last()?;
+        if edit.media_time < 0
+            || edit.media_rate_integer != 1
+            || edit.media_rate_fraction != 0
+            || (edit.segment_duration == 0 && edit.media_time == 0)
+            || !leading.iter().all(EditListEntry::is_empty)
+        {
+            return None;
+        }
+        // A fragmented initialization may specify priming before the final
+        // length is known. Do not infer a presentation end from that edit.
+        let duration = NonZeroU64::new(edit.segment_duration);
+        let end_ns = duration.map(|length| {
+            let end = leading.iter().fold(i128::from(length.get()), |n, entry| {
+                n + i128::from(entry.segment_duration)
+            });
+            ticks_to_ns(end, movie_timescale)
+        });
+        Some(Self {
+            end_ns,
+            media_timescale: track.mdia.mdhd.timescale,
+            movie_timescale,
+            skip_ticks: edit.media_time as u64,
+            duration,
+            decoded_ticks,
+        })
+    }
+
+    /// The first tfhd can override the default sample description. Convert
+    /// only after resolving the packet's actual decoder and PCM sample rate.
+    pub(crate) fn audio(self, sample_rate: u32) -> Mp4AdapterResult<Option<AudioPresentation>> {
+        let samples = |ticks: u64, timescale: NonZeroU32| {
+            let scale = u128::from(timescale.get());
+            u64::try_from((u128::from(ticks) * u128::from(sample_rate) + scale / 2) / scale)
+                .map_err(|_| {
+                    Mp4AdapterError::InvalidSampleTable(
+                        "audio edit exceeds the sample clock".into(),
+                    )
+                })
+        };
+        let skip_samples = samples(self.skip_ticks, self.media_timescale)?;
+        let play_samples = if let Some(length) = self.duration {
+            let Some(play) = NonZeroU64::new(samples(length.get(), self.movie_timescale)?) else {
+                return Ok(None);
+            };
+            if skip_samples == 0
+                && self.decoded_ticks != 0
+                && play.get() >= samples(self.decoded_ticks, self.media_timescale)?
+            {
+                return Ok(None);
+            }
+            Some(play)
+        } else {
+            None
+        };
+        if skip_samples == 0 && play_samples.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(AudioPresentation {
+            skip_samples,
+            play_samples,
+        }))
+    }
 }
 
 /// Shift all selected track timelines together by `-min_ts` whenever any DTS or PTS is negative,

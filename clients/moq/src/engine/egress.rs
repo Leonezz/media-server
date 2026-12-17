@@ -1,6 +1,10 @@
+//! Publisher admission, bounded replay and per-track media submission.
+mod drain;
+mod peer;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use client_utils::tap::{
@@ -12,23 +16,34 @@ use moq_adapter::egress::{
 };
 use moq_formats::{
     primitives::{FullTrackName, Location, RequestId, TrackAlias},
-    transport::{
-        data_streams::ObjectStatus,
-        error_codes::RequestErrorCode,
-        messages::{FetchMode, FetchRequest, SubscribeRequest},
-        params::{GroupOrder, SubscriptionFilter},
-    },
+    transport::{data_streams::ObjectStatus, params::GroupOrder},
 };
+use moq_proto::connection_driver::StreamProgress;
 use smallvec::smallvec;
 
 use super::{
-    MoqClientEngine, MoqClientEngineEvent, MoqPublishMode, MoqSessionMode, encode_loc_header_bytes,
+    MAX_PENDING_ACCEPT_BYTES, MAX_PENDING_ACCEPT_EVENTS, MoqClientEngine, MoqClientEngineEvent,
+    MoqPublishMode, MoqSessionMode, encode_loc_header_bytes,
 };
-use crate::errors::MoqClientResult;
+use crate::errors::{MoqClientResult, PublishFailure};
+use drain::Drain;
+pub(crate) use drain::PublishDrain;
+
+const PENDING_ACCEPT_SOFT_EVENTS: usize = 256;
+const PENDING_ACCEPT_SOFT_BYTES: usize = 4 * 1024 * 1024;
+
+fn egress_event_bytes(ev: &MoqEgressEvent) -> usize {
+    match ev {
+        MoqEgressEvent::GroupEnded { .. } => 32,
+        MoqEgressEvent::Object(obj) => obj.payload.len().saturating_add(64),
+    }
+}
 
 #[derive(Debug)]
 enum PublishTrackState {
     PendingAccept {
+        sent_at: Instant,
+        queued_bytes: usize,
         queue: VecDeque<MoqEgressEvent>,
     },
     Accepted {
@@ -47,16 +62,26 @@ struct PeerTrackSubscription {
     group_order: GroupOrder,
 }
 
+enum Namespace {
+    Idle,
+    Pending(Instant),
+    Accepted,
+}
+
 pub(super) struct Publisher {
     packager: MoqEgressEngine,
     queued: VecDeque<MoqEgressEvent>,
+    queued_bytes: usize,
     produced: HashSet<MoqStandardTrackKind>,
     tracks: HashMap<MoqStandardTrackKind, PublishTrackState>,
     next_alias: u64,
-    namespace_accepted: bool,
+    namespace: Namespace,
+    // The transport owns each stream after submission, independently of the
+    // SUBSCRIBE lifetime. TrackAlias is canonical for a track in this session.
+    submitted: HashMap<MoqStandardTrackKind, (TrackAlias, Location)>,
     subscribers: Vec<PeerTrackSubscription>,
-    draining: bool,
-    subgroups_finished: bool,
+    drain: Option<Drain>,
+    failure: Option<PublishFailure>,
 }
 
 impl Publisher {
@@ -64,130 +89,336 @@ impl Publisher {
         Self {
             packager: MoqEgressEngine::new(4),
             queued: VecDeque::new(),
+            queued_bytes: 0,
             produced: HashSet::new(),
             tracks: HashMap::new(),
             next_alias: 1,
-            namespace_accepted: false,
+            namespace: Namespace::Idle,
+            submitted: HashMap::new(),
             subscribers: Vec::new(),
-            draining: false,
-            subgroups_finished: false,
+            drain: None,
+            failure: None,
         }
     }
 
+    pub(super) fn is_submitted_media_alias(&self, alias: TrackAlias) -> bool {
+        self.submitted
+            .iter()
+            .any(|(&kind, &(sent, _))| kind != MoqStandardTrackKind::Catalog && sent == alias)
+    }
+
+    fn submitted_tail(&self, kind: MoqStandardTrackKind) -> bool {
+        self.submitted
+            .get(&kind)
+            .is_some_and(|&(_, last)| Some(last) == self.packager.largest_location(kind))
+    }
+
     pub(super) fn accept_namespace(&mut self) {
-        self.namespace_accepted = true;
+        self.namespace = Namespace::Accepted;
+    }
+
+    pub(super) fn has_failure(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    pub(super) fn is_namespace_accepted(&self) -> bool {
+        matches!(self.namespace, Namespace::Accepted)
+    }
+
+    pub(super) fn has_pending_accept(&self) -> bool {
+        self.earliest_pending_accept().is_some()
+    }
+
+    pub(super) fn has_accepted_any_track(&self) -> bool {
+        self.tracks
+            .values()
+            .any(|state| matches!(state, PublishTrackState::Accepted { .. }))
+    }
+
+    pub(super) fn is_draining_empty(&self) -> bool {
+        self.drain.is_some() && self.tracks.is_empty() && self.queued.is_empty()
     }
 
     pub(super) fn cancel(&mut self, id: RequestId) {
         self.subscribers.retain(|sub| sub.request_id != id);
     }
 
-    fn ready_to_finish(&self, publish_mode: MoqPublishMode) -> bool {
-        if !self.draining || self.subgroups_finished || !self.queued.is_empty() {
-            return false;
-        }
-        match publish_mode {
-            MoqPublishMode::PublishTracks => self.produced.iter().all(|tk| {
-                matches!(
-                    self.tracks.get(tk),
-                    Some(PublishTrackState::Accepted { .. })
-                )
-            }),
-            MoqPublishMode::PublishNamespace => {
-                self.namespace_accepted
-                    && self
-                        .produced
-                        .iter()
-                        .all(|tk| self.subscribers.iter().any(|s| s.track_kind == *tk))
+    fn queued_counts(&self) -> (usize, usize) {
+        let mut events = self.queued.len();
+        let mut bytes = self.queued_bytes;
+        for state in self.tracks.values() {
+            if let PublishTrackState::PendingAccept {
+                queued_bytes,
+                queue,
+                ..
+            } = state
+            {
+                events = events.saturating_add(queue.len());
+                bytes = bytes.saturating_add(*queued_bytes);
             }
         }
+        (events, bytes)
+    }
+
+    fn earliest_pending_accept(&self) -> Option<Instant> {
+        let ns = match self.namespace {
+            Namespace::Pending(sent_at) => Some(sent_at),
+            Namespace::Idle | Namespace::Accepted => None,
+        };
+        self.tracks
+            .values()
+            .filter_map(|state| match state {
+                PublishTrackState::PendingAccept { sent_at, .. } => Some(*sent_at),
+                PublishTrackState::Accepted { .. } => None,
+            })
+            .chain(ns)
+            .min()
     }
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn start_push(&mut self, now: Instant, publish_mode: MoqPublishMode) {
-        let auth_params = self.auth_params();
+    pub(super) fn fail_publish(&mut self, error: PublishFailure) {
+        if self.publisher.failure.is_none() {
+            self.publisher.failure = Some(error);
+            self.pending_events
+                .push(MoqClientEngineEvent::PublishFailed(error));
+        }
+    }
+
+    pub(super) fn start_push(
+        &mut self,
+        now: Instant,
+        publish_mode: MoqPublishMode,
+    ) -> Result<(), PublishFailure> {
+        if self.publisher.drain.is_some()
+            && let Some(moqt) = self.driver.moqt_mut()
+        {
+            moqt.set_evict_stale_video_groups(false);
+        }
         if publish_mode == MoqPublishMode::PublishNamespace {
+            let auth = self.auth_params();
             let ns = self.namespace.clone();
-            if let Some(moqt) = self.driver.moqt_mut() {
-                let _ = moqt.send_publish_namespace(ns, auth_params);
-            }
-        } else {
+            self.driver
+                .moqt_mut()
+                .and_then(|moqt| moqt.send_publish_namespace(ns, auth))
+                .ok_or(PublishFailure::RequestUnavailable)?;
+            self.publisher.namespace = Namespace::Pending(now);
+        }
+        self.publisher.queued_bytes = 0;
+        for ev in std::mem::take(&mut self.publisher.queued) {
+            self.dispatch_egress_event(now, ev)?;
+        }
+        if publish_mode == MoqPublishMode::PublishTracks {
             self.pending_events.push(MoqClientEngineEvent::PublishReady);
         }
-        while let Some(ev) = self.publisher.queued.pop_front() {
-            self.dispatch_egress_event(now, ev);
-        }
+        Ok(())
     }
 
     pub(super) fn accept_publish_track(
         &mut self,
-        now: Instant,
         track: FullTrackName,
         track_alias: TrackAlias,
         forward: bool,
         group_order: GroupOrder,
     ) {
         if let Some(kind) = MoqStandardTrackKind::from_track_name(&track.name) {
-            let queued = match self.publisher.tracks.remove(&kind) {
-                Some(PublishTrackState::PendingAccept { queue }) => queue,
-                _ => VecDeque::new(),
+            let accepted = PublishTrackState::Accepted {
+                alias: track_alias,
+                forward,
+                group_order,
             };
-            self.publisher.tracks.insert(
-                kind,
-                PublishTrackState::Accepted {
-                    alias: track_alias,
-                    forward,
-                    group_order,
-                },
-            );
-            if forward {
-                for item in queued {
-                    self.transmit_egress_event_to_alias(now, track_alias, group_order, &item);
-                }
+            if let Some(PublishTrackState::PendingAccept {
+                queue,
+                queued_bytes,
+                ..
+            }) = self.publisher.tracks.insert(kind, accepted)
+                && forward
+            {
+                self.publisher.queued_bytes += queued_bytes;
+                self.publisher.queued.extend(queue);
             }
         }
     }
 
+    /// Give the transport a turn to open and FIN each queued GOP before
+    /// starting the next. Otherwise a delayed PUBLISH_OK can evict complete
+    /// groups even when QUIC has room for all of them.
+    pub(super) fn replay_accepted(&mut self, now: Instant) -> bool {
+        if !self.setup_completed
+            || self.publisher.queued.is_empty()
+            || self.publisher.failure.is_some()
+            || !self.driver.can_accept_application_send()
+        {
+            return false;
+        }
+        let mut progressed = false;
+        for _ in 0..32 {
+            if let Some(MoqEgressEvent::Object(obj)) = self.publisher.queued.front()
+                && obj.track == MoqStandardTrackKind::Video
+                && obj.object_id.0 == 0
+                && self.driver.is_video_group_window_full()
+            {
+                break;
+            }
+            let Some(event) = self.publisher.queued.pop_front() else {
+                break;
+            };
+            self.publisher.queued_bytes -= egress_event_bytes(&event);
+            progressed = true;
+            let ended = matches!(event, MoqEgressEvent::GroupEnded { .. });
+            if let Err(error) = self.dispatch_egress_event(now, event) {
+                self.fail_publish(error);
+                break;
+            }
+            if ended {
+                break;
+            }
+        }
+        progressed
+    }
+
+    /// Returns `true` when both the unaccepted track queue and the QUIC outbound queue
+    /// are below their soft backpressure watermarks.
+    pub fn can_accept_push_frame(&self) -> bool {
+        let (events, bytes) = self.publisher.queued_counts();
+        self.publisher.failure.is_none()
+            && self.publisher.drain.is_none()
+            && events < PENDING_ACCEPT_SOFT_EVENTS
+            && (!self.setup_completed || self.publisher.queued.is_empty())
+            && bytes < PENDING_ACCEPT_SOFT_BYTES
+            && self.driver.can_accept_application_send()
+            && !self.driver.is_video_group_window_full()
+    }
+
+    pub(crate) fn publish_negotiation_deadline(
+        &self,
+        timeout: Duration,
+    ) -> MoqClientResult<Option<Instant>> {
+        self.publisher
+            .earliest_pending_accept()
+            .map(|sent_at| {
+                sent_at
+                    .checked_add(timeout)
+                    .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("setup").into())
+            })
+            .transpose()
+    }
+
+    pub(crate) fn stream_progress(&self) -> StreamProgress {
+        self.driver.stream_progress()
+    }
+
     /// Push a [`MediaFrame`] for outbound packaging and transmission (in `MoqSessionMode::Push`).
     pub fn push_frame(&mut self, now: Instant, frame: &MediaFrame) -> MoqClientResult<()> {
+        if let Some(error) = self.publisher.failure {
+            return Err(error.into());
+        }
+        if self.publisher.drain.is_some() {
+            return Err(PublishFailure::InputClosed.into());
+        }
         let events = self.publisher.packager.push_frame(frame)?;
+        if !self.setup_completed {
+            let add_bytes: usize = events.iter().map(egress_event_bytes).sum();
+            let (cur_events, cur_bytes) = self.publisher.queued_counts();
+            if cur_events.saturating_add(events.len()) > MAX_PENDING_ACCEPT_EVENTS
+                || cur_bytes.saturating_add(add_bytes) > MAX_PENDING_ACCEPT_BYTES
+            {
+                return Err(PublishFailure::QueueFull.into());
+            }
+            for ev in &events {
+                if let MoqEgressEvent::Object(obj) = ev {
+                    self.publisher.produced.insert(obj.track);
+                }
+            }
+            self.publisher.queued_bytes = self.publisher.queued_bytes.saturating_add(add_bytes);
+            self.publisher.queued.extend(events);
+            return Ok(());
+        }
+
+        let publish_tracks = matches!(
+            self.mode,
+            MoqSessionMode::Push {
+                publish_mode: MoqPublishMode::PublishTracks,
+                ..
+            }
+        );
+        let has_shared_queue = !self.publisher.queued.is_empty();
+        let mut add_events = 0usize;
+        let mut add_bytes = 0usize;
+        for ev in &events {
+            let tk = match ev {
+                MoqEgressEvent::GroupEnded { track, .. } => *track,
+                MoqEgressEvent::Object(obj) => obj.track,
+            };
+            let will_queue = if publish_tracks {
+                match self.publisher.tracks.get(&tk) {
+                    Some(PublishTrackState::Accepted { .. }) => has_shared_queue,
+                    Some(PublishTrackState::PendingAccept { .. }) | None => true,
+                }
+            } else {
+                has_shared_queue
+            };
+            if will_queue {
+                add_events = add_events.saturating_add(1);
+                add_bytes = add_bytes.saturating_add(egress_event_bytes(ev));
+            }
+        }
+        if add_events > 0 {
+            let (cur_events, cur_bytes) = self.publisher.queued_counts();
+            if cur_events.saturating_add(add_events) > MAX_PENDING_ACCEPT_EVENTS
+                || cur_bytes.saturating_add(add_bytes) > MAX_PENDING_ACCEPT_BYTES
+            {
+                return Err(PublishFailure::QueueFull.into());
+            }
+        }
+
         for ev in &events {
             if let MoqEgressEvent::Object(obj) = ev {
                 self.publisher.produced.insert(obj.track);
             }
         }
-        if !self.setup_completed {
-            self.publisher.queued.extend(events);
-            return Ok(());
-        }
         for ev in events {
-            self.dispatch_egress_event(now, ev);
+            let tk = match &ev {
+                MoqEgressEvent::GroupEnded { track, .. } => *track,
+                MoqEgressEvent::Object(obj) => obj.track,
+            };
+            let queue_to_shared = if publish_tracks {
+                matches!(
+                    self.publisher.tracks.get(&tk),
+                    Some(PublishTrackState::Accepted { .. })
+                ) && !self.publisher.queued.is_empty()
+            } else {
+                !self.publisher.queued.is_empty()
+            };
+            if queue_to_shared {
+                let ev_bytes = egress_event_bytes(&ev);
+                self.publisher.queued_bytes = self.publisher.queued_bytes.saturating_add(ev_bytes);
+                self.publisher.queued.push_back(ev);
+            } else {
+                let ended = matches!(ev, MoqEgressEvent::GroupEnded { .. });
+                if let Err(error) = self.dispatch_egress_event(now, ev) {
+                    self.publisher.failure = Some(error);
+                    return Err(error.into());
+                }
+                if ended {
+                    self.drive(now);
+                }
+            }
         }
         self.drive(now);
+        if let Some(error) = self.publisher.failure {
+            return Err(error.into());
+        }
         Ok(())
     }
 
-    /// Request graceful push drain after the caller finishes feeding all [`MediaFrame`]s.
-    pub fn begin_graceful_push_drain(&mut self, now: Instant) {
-        self.publisher.draining = true;
-        self.drive(now);
-    }
-
-    /// Returns `true` once all pushed media tracks have been bound, closed with `FIN`, and ACKed by the server.
-    pub fn is_push_drain_complete(&self) -> bool {
-        if !self.publisher.draining {
-            return false;
-        }
-        if self.publisher.produced.is_empty() {
-            return self.setup_completed && !self.driver.has_pending_outbound_data();
-        }
-        self.publisher.subgroups_finished && !self.driver.has_pending_outbound_data()
-    }
-
-    fn dispatch_egress_event(&mut self, now: Instant, ev: MoqEgressEvent) {
+    fn dispatch_egress_event(
+        &mut self,
+        now: Instant,
+        ev: MoqEgressEvent,
+    ) -> Result<(), PublishFailure> {
         let MoqSessionMode::Push { publish_mode, .. } = self.mode else {
-            return;
+            return Ok(());
         };
 
         match publish_mode {
@@ -196,10 +427,22 @@ impl<T: WireTap> MoqClientEngine<T> {
                     MoqEgressEvent::GroupEnded { track, .. } => *track,
                     MoqEgressEvent::Object(obj) => obj.track,
                 };
+                let ev_bytes = egress_event_bytes(&ev);
+                let (cur_events, cur_bytes) = self.publisher.queued_counts();
 
                 if let Some(state) = self.publisher.tracks.get_mut(&track_kind) {
                     match state {
-                        PublishTrackState::PendingAccept { queue } => {
+                        PublishTrackState::PendingAccept {
+                            queued_bytes,
+                            queue,
+                            ..
+                        } => {
+                            if cur_events.saturating_add(1) > MAX_PENDING_ACCEPT_EVENTS
+                                || cur_bytes.saturating_add(ev_bytes) > MAX_PENDING_ACCEPT_BYTES
+                            {
+                                return Err(PublishFailure::QueueFull);
+                            }
+                            *queued_bytes = queued_bytes.saturating_add(ev_bytes);
                             queue.push_back(ev);
                         }
                         PublishTrackState::Accepted {
@@ -214,7 +457,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                             }
                         }
                     }
-                    return;
+                    return Ok(());
+                }
+
+                if cur_events.saturating_add(1) > MAX_PENDING_ACCEPT_EVENTS
+                    || cur_bytes.saturating_add(ev_bytes) > MAX_PENDING_ACCEPT_BYTES
+                {
+                    return Err(PublishFailure::QueueFull);
                 }
 
                 let alias = TrackAlias(self.publisher.next_alias);
@@ -224,22 +473,30 @@ impl<T: WireTap> MoqClientEngine<T> {
                 let largest = self.publisher.packager.largest_location(track_kind);
                 let auth_params = self.auth_params();
 
-                if let Some(moqt) = self.driver.moqt_mut() {
-                    let _ = moqt.send_publish(
-                        full_track,
-                        alias,
-                        GroupOrder::Ascending,
-                        largest,
-                        true,
-                        auth_params,
-                    );
-                }
+                self.driver
+                    .moqt_mut()
+                    .and_then(|moqt| {
+                        moqt.send_publish(
+                            full_track,
+                            alias,
+                            GroupOrder::Ascending,
+                            largest,
+                            true,
+                            auth_params,
+                        )
+                    })
+                    .ok_or(PublishFailure::RequestUnavailable)?;
 
                 let mut queue = VecDeque::with_capacity(8);
                 queue.push_back(ev);
-                self.publisher
-                    .tracks
-                    .insert(track_kind, PublishTrackState::PendingAccept { queue });
+                self.publisher.tracks.insert(
+                    track_kind,
+                    PublishTrackState::PendingAccept {
+                        sent_at: now,
+                        queued_bytes: ev_bytes,
+                        queue,
+                    },
+                );
             }
             MoqPublishMode::PublishNamespace => match ev {
                 MoqEgressEvent::GroupEnded { track, group_id } => {
@@ -249,149 +506,19 @@ impl<T: WireTap> MoqClientEngine<T> {
                     }
                 }
                 MoqEgressEvent::Object(obj) => {
-                    for index in 0..self.publisher.subscribers.len() {
-                        let sub = self.publisher.subscribers[index];
-                        if obj.track == sub.track_kind && sub.range.includes(&obj) {
-                            self.transmit_packaged_object(
-                                now,
-                                sub.track_alias,
-                                sub.group_order,
-                                &obj,
-                            );
-                        }
+                    // Overlapping requests share a single canonical alias.
+                    if let Some(&sub) = self
+                        .publisher
+                        .subscribers
+                        .iter()
+                        .find(|sub| obj.track == sub.track_kind && sub.range.includes(&obj))
+                    {
+                        self.transmit_packaged_object(now, sub.track_alias, sub.group_order, &obj);
                     }
                 }
             },
         }
-    }
-
-    pub(super) fn on_peer_subscribe_requested(&mut self, now: Instant, req: SubscribeRequest) {
-        let MoqSessionMode::Push {
-            publish_mode: MoqPublishMode::PublishNamespace,
-            ..
-        } = self.mode
-        else {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                moqt.reject_request(
-                    req.request_id,
-                    RequestErrorCode::NotSupported,
-                    "endpoint is not publishing namespace",
-                );
-            }
-            return;
-        };
-
-        if req.track.namespace != self.namespace {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                moqt.reject_request(
-                    req.request_id,
-                    RequestErrorCode::TrackDoesNotExist,
-                    "namespace mismatch",
-                );
-            }
-            return;
-        }
-
-        let Some(track_kind) = MoqStandardTrackKind::from_track_name(&req.track.name) else {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                moqt.reject_request(
-                    req.request_id,
-                    RequestErrorCode::TrackDoesNotExist,
-                    "unknown track",
-                );
-            }
-            return;
-        };
-
-        let group_order = req.group_order();
-        let filter = req.filter();
-        let Some(alias) = self.driver.moqt_mut().map(|moqt| {
-            moqt.accept_subscribe(
-                req.request_id,
-                &req.track,
-                track_kind.default_publisher_priority(),
-            )
-        }) else {
-            return;
-        };
-
-        let range =
-            SubscriptionRange::new(filter, self.publisher.packager.largest_location(track_kind));
-        self.publisher.subscribers.push(PeerTrackSubscription {
-            request_id: req.request_id,
-            range,
-            track_kind,
-            track_alias: alias,
-            group_order,
-        });
-
-        if filter != SubscriptionFilter::NextGroupStart {
-            for obj in self.publisher.packager.latest_cached_group(track_kind) {
-                if range.includes(&obj) {
-                    self.transmit_packaged_object(now, alias, group_order, &obj);
-                }
-            }
-        }
-    }
-
-    pub(super) fn on_peer_fetch_requested(&mut self, req: FetchRequest) {
-        let (track_kind, start, end) = match &req.mode {
-            FetchMode::Standalone { track, start, end } => {
-                let Some(kind) = MoqStandardTrackKind::from_track_name(&track.name)
-                    .filter(|_| track.namespace == self.namespace)
-                else {
-                    if let Some(moqt) = self.driver.moqt_mut() {
-                        moqt.reject_request(
-                            req.request_id,
-                            RequestErrorCode::TrackDoesNotExist,
-                            "unknown track",
-                        );
-                    }
-                    return;
-                };
-                (kind, *start, *end)
-            }
-            mode => {
-                let mut parent = None;
-                let Some(range) = self.publisher.packager.joining_range(mode, |id| {
-                    parent = self
-                        .publisher
-                        .subscribers
-                        .iter()
-                        .find(|sub| sub.request_id == id);
-                    parent.map(|sub| sub.track_kind)
-                }) else {
-                    if let Some(moqt) = self.driver.moqt_mut() {
-                        moqt.reject_request(
-                            req.request_id,
-                            RequestErrorCode::InvalidJoiningRequestId,
-                            "unknown joining_request_id",
-                        );
-                    }
-                    return;
-                };
-                if !parent.is_some_and(|sub| sub.range.permits(range.1, range.2)) {
-                    if let Some(moqt) = self.driver.moqt_mut() {
-                        moqt.reject_request(
-                            req.request_id,
-                            RequestErrorCode::InvalidRange,
-                            "FETCH outside parent range",
-                        );
-                    }
-                    return;
-                }
-                range
-            }
-        };
-
-        let objs = self.publisher.packager.fetch_range(track_kind, start, end);
-        let end_loc = objs.last().map_or(end, |o| Location {
-            group: o.group_id,
-            object: o.object_id,
-        });
-        if let Some(moqt) = self.driver.moqt_mut() {
-            moqt.fulfill_fetch(req.request_id, req.group_order, end_loc, &objs);
-        }
+        Ok(())
     }
 
     fn transmit_egress_event_to_alias(
@@ -428,6 +555,27 @@ impl<T: WireTap> MoqClientEngine<T> {
             }
         ) && obj.track == MoqStandardTrackKind::Audio;
 
+        let accepted = self.driver.moqt_mut().is_some_and(|moqt| {
+            if use_datagram {
+                moqt.send_datagram_object(alias, obj)
+            } else {
+                moqt.send_subgroup_object(alias, obj, group_order)
+            }
+        });
+        if !accepted {
+            self.fail_publish(PublishFailure::ObjectUnavailable);
+            return;
+        }
+        self.publisher.submitted.insert(
+            obj.track,
+            (
+                alias,
+                Location {
+                    group: obj.group_id,
+                    object: obj.object_id,
+                },
+            ),
+        );
         if T::ENABLED {
             if obj.track == MoqStandardTrackKind::Catalog {
                 self.tap.on_event(
@@ -466,35 +614,5 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }),
             );
         }
-
-        if let Some(moqt) = self.driver.moqt_mut() {
-            if use_datagram {
-                moqt.send_datagram_object(alias, obj);
-            } else {
-                moqt.send_subgroup_object(alias, obj, group_order);
-            }
-        }
-        // Reset finished flag if a new object opened a subgroup after drain started
-        self.publisher.subgroups_finished = false;
-    }
-
-    pub(super) fn check_and_advance_push_drain(&mut self) -> bool {
-        if !self.setup_completed {
-            return false;
-        }
-
-        let MoqSessionMode::Push { publish_mode, .. } = self.mode else {
-            return false;
-        };
-
-        if !self.publisher.ready_to_finish(publish_mode) {
-            return false;
-        }
-
-        if let Some(moqt) = self.driver.moqt_mut() {
-            moqt.finish_all_subgroups();
-        }
-        self.publisher.subgroups_finished = true;
-        true
     }
 }

@@ -62,7 +62,7 @@ impl Destination {
 struct PendingWrite {
     destination: Destination,
     bytes: Bytes,
-    deadline: time::Instant,
+    deadline: Option<time::Instant>,
     history: Option<Box<RtpTrivialPacket>>,
 }
 
@@ -70,12 +70,23 @@ struct PendingWrite {
 /// write and poll flush_one alongside network reads, timers and cancellation.
 #[derive(Default)]
 pub struct WriteQueue {
+    timed_tcp_writer: Option<Duration>,
     pending: VecDeque<PendingWrite>,
     selected: Option<TransportId>,
     sent: Option<Box<RtpTrivialPacket>>,
 }
 
 impl WriteQueue {
+    /// The TCP writer enforces the idle timeout at the socket and drops
+    /// its receiver on failure. Waiting for a slot must not impose a
+    /// second, shorter wall-clock limit on an entire queue of packets.
+    pub fn with_timed_tcp_writer(idle: Duration) -> Self {
+        Self {
+            timed_tcp_writer: Some(idle),
+            ..Self::default()
+        }
+    }
+
     pub fn select(&mut self, selected: Option<TransportId>) {
         self.selected = selected;
     }
@@ -213,10 +224,18 @@ impl WriteQueue {
         if self.pending.len() >= MAX_PENDING {
             return Err(WriteError::Full);
         }
+        let deadline = match (&destination, self.timed_tcp_writer) {
+            (Destination::Tcp(..), Some(_)) => None,
+            (_, limit) => Some(
+                time::Instant::now()
+                    .checked_add(limit.unwrap_or(WRITE_TIMEOUT))
+                    .ok_or(WriteError::Timeout)?,
+            ),
+        };
         self.pending.push_back(PendingWrite {
             destination,
             bytes,
-            deadline: time::Instant::now() + WRITE_TIMEOUT,
+            deadline,
             history,
         });
         Ok(())
@@ -240,7 +259,7 @@ impl WriteQueue {
                     continue;
                 }
                 ready.push(async move {
-                    let result = time::timeout_at(write.deadline, async {
+                    let send = async {
                         match &write.destination {
                             Destination::Tcp(_, sender) => {
                                 let permit =
@@ -254,9 +273,13 @@ impl WriteQueue {
                             }
                         }
                         Ok(())
-                    })
-                    .await
-                    .unwrap_or(Err(WriteError::Timeout));
+                    };
+                    let result = match write.deadline {
+                        Some(deadline) => time::timeout_at(deadline, send)
+                            .await
+                            .unwrap_or(Err(WriteError::Timeout)),
+                        None => send.await,
+                    };
                     (index, result)
                 });
             }

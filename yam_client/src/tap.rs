@@ -1,7 +1,6 @@
 use std::{
-    fs::File,
-    io::{BufWriter, Write},
-    path::Path,
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -9,8 +8,12 @@ use std::{
 use bytes::Bytes;
 use client_utils::tap::{HttpBodyKind, NoopTap, TapEvent, WireTap};
 use serde::Serialize;
+use tempfile::NamedTempFile;
 
-use crate::errors::ClientResult;
+use crate::{
+    errors::ClientResult,
+    pipeline::sinks::recording::{PreparedRecording, stage_file},
+};
 
 #[derive(Debug, Serialize)]
 struct TapRecord {
@@ -22,23 +25,13 @@ struct TapRecord {
 #[derive(Clone)]
 pub struct JsonlTap {
     start: Instant,
-    writer: Arc<Mutex<BufWriter<File>>>,
+    writer: Arc<Mutex<Option<Capture>>>,
 }
 
-impl JsonlTap {
-    pub fn open(path: &Path) -> ClientResult<Self> {
-        let file = File::create(path)?;
-        Ok(Self {
-            start: Instant::now(),
-            writer: Arc::new(Mutex::new(BufWriter::new(file))),
-        })
-    }
-
-    pub fn flush(&self) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.flush();
-        }
-    }
+struct Capture {
+    target: PathBuf,
+    file: BufWriter<NamedTempFile>,
+    error: Option<io::Error>,
 }
 
 impl WireTap for JsonlTap {
@@ -54,10 +47,14 @@ impl WireTap for JsonlTap {
             elapsed_ms,
             event: format!("{event:?}"),
         };
-        if let Ok(line) = serde_json::to_string(&rec)
-            && let Ok(mut w) = self.writer.lock()
+        let mut state = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(capture) = state.as_mut()
+            && capture.error.is_none()
         {
-            let _ = writeln!(w, "{line}");
+            capture.error = serde_json::to_writer(&mut capture.file, &rec)
+                .map_err(io::Error::other)
+                .and_then(|()| capture.file.write_all(b"\n"))
+                .err();
         }
     }
 
@@ -77,17 +74,32 @@ impl Default for ClientTap {
 }
 
 impl ClientTap {
-    pub fn from_path(path: Option<&Path>) -> ClientResult<Self> {
-        match path {
-            Some(p) => Ok(Self::Jsonl(JsonlTap::open(p)?)),
-            None => Ok(Self::Noop(NoopTap)),
-        }
+    pub(crate) fn stage(path: Option<&Path>) -> ClientResult<Self> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let capture = Capture {
+            target: path.to_owned(),
+            file: stage_file(path)?,
+            error: None,
+        };
+        Ok(Self::Jsonl(JsonlTap {
+            start: Instant::now(),
+            writer: Arc::new(Mutex::new(Some(capture))),
+        }))
     }
 
-    pub fn flush(&self) {
-        if let Self::Jsonl(t) = self {
-            t.flush();
+    pub(crate) fn finish(self) -> io::Result<Option<PreparedRecording>> {
+        let Self::Jsonl(tap) = self else {
+            return Ok(None);
+        };
+        let Some(capture) = tap.writer.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return Ok(None);
+        };
+        if let Some(error) = capture.error {
+            return Err(error);
         }
+        PreparedRecording::finish(capture.target, capture.file).map(Some)
     }
 }
 

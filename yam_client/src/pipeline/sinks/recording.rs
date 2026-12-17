@@ -1,0 +1,324 @@
+//! Local recording ownership. Only the pump can publish a finished recording.
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, BufWriter},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use media_core::MediaFrame;
+use same_file::Handle;
+use tempfile::{NamedTempFile, TempDir, TempPath};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    cli::{FileOutputFormat, FlvOutputMode},
+    errors::{ClientError, ClientResult},
+    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
+    tap::ClientTap,
+};
+
+use super::{
+    flv::spawn_flv_file_sink,
+    mp4::{detect_output_format, spawn_fmp4_sink, spawn_mp4_file_sink},
+};
+
+pub(crate) struct FileOutput {
+    path: PathBuf,
+    format: FileOutputFormat,
+}
+
+impl FileOutput {
+    pub(crate) fn plan(path: &Path, format: Option<FileOutputFormat>) -> ClientResult<Self> {
+        let format = detect_output_format(&path.to_string_lossy(), format)?;
+        Ok(Self {
+            path: path.to_owned(),
+            format,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn spawn(self, mode: FlvOutputMode, cancel: CancellationToken) -> MediaSinkHandle {
+        match self.format {
+            FileOutputFormat::Flv => spawn_flv_file_sink(self.path, mode, cancel),
+            FileOutputFormat::Mp4 => spawn_mp4_file_sink(self.path, cancel),
+            FileOutputFormat::Fmp4 => spawn_fmp4_sink(self.path, cancel),
+        }
+    }
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Check every file identity before starting a producer. The named
+/// destination stays untouched until all workers have completed.
+pub(crate) fn prepare_outputs<'a>(
+    input: Option<&Path>,
+    outputs: impl IntoIterator<Item = &'a Path>,
+    path: Option<&'a Path>,
+) -> ClientResult<ClientTap> {
+    // Only media outputs interpret "-" as stdout.
+    let path = path.map(|p| {
+        if p == Path::new("-") {
+            Path::new("./-")
+        } else {
+            p
+        }
+    });
+    validate_targets(input, outputs.into_iter().chain(path))?;
+    ClientTap::stage(path)
+}
+
+/// Check the entire output set before starting a source, and again after a long recording.
+/// Resolve directory aliases without creating any destination or changing what gets renamed.
+fn validate_targets<'a>(
+    input: Option<&Path>,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> ClientResult<()> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum Target {
+        Stdout,
+        Existing(Handle),
+        New(PathBuf),
+    }
+
+    let mut seen = HashSet::new();
+    for path in paths {
+        let invalid =
+            |why: &str| ClientError::InvalidArgument(format!("output '{}': {why}", path.display()));
+        let key = if path == Path::new("-") {
+            Target::Stdout
+        } else {
+            let name = path
+                .file_name()
+                .ok_or_else(|| invalid("expected a file name"))?;
+            let dir = parent(path)
+                .canonicalize()
+                .map_err(|e| invalid(&e.to_string()))?;
+            if !dir.is_dir() {
+                return Err(invalid("parent is not a directory"));
+            }
+            match path.symlink_metadata() {
+                Ok(meta) if !meta.is_file() => return Err(invalid("expected a regular file")),
+                Ok(_) => Target::Existing(Handle::from_path(path)?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Target::New(dir.join(name)),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if !seen.insert(key) {
+            return Err(invalid("duplicate output destination"));
+        }
+    }
+    // Inputs may be symlinks. Follow them for identity checks, but never
+    // follow a symlink at an output name when installing a replacement.
+    if let Some(src) = input.filter(|p| *p != Path::new("-"))
+        && !seen.is_empty()
+        && src.metadata()?.is_file()
+        && seen.contains(&Target::Existing(Handle::from_path(src)?))
+    {
+        return Err(ClientError::InvalidArgument(
+            "a file destination refers to the input file".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct PreparedRecording {
+    target: PathBuf,
+    temporary: TempPath,
+}
+
+pub(crate) fn stage_file(target: &Path) -> io::Result<BufWriter<NamedTempFile>> {
+    NamedTempFile::with_prefix_in(".yams-tmp-", parent(target)).map(BufWriter::new)
+}
+
+impl PreparedRecording {
+    pub(crate) fn finish(target: PathBuf, writer: BufWriter<NamedTempFile>) -> io::Result<Self> {
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.as_file().sync_all()?;
+        Ok(Self {
+            target,
+            temporary: file.into_temp_path(),
+        })
+    }
+}
+
+/// Rollback is needed only for batches. A hard link preserves a previous recording
+/// without copying its media or taking the old name offline during preparation.
+struct Replacement {
+    target: PathBuf,
+    new_file: Handle,
+    original: Option<TempDir>,
+}
+
+impl Replacement {
+    fn prepare(file: &PreparedRecording) -> io::Result<Self> {
+        let original = if file.target.try_exists()? {
+            let dir = tempfile::Builder::new()
+                .prefix(".yams-tmp-")
+                .tempdir_in(parent(&file.target))?;
+            fs::hard_link(&file.target, dir.path().join("original"))?;
+            Some(dir)
+        } else {
+            None
+        };
+        Ok(Self {
+            target: file.target.clone(),
+            new_file: Handle::from_path(&file.temporary)?,
+            original,
+        })
+    }
+
+    fn restore(self) -> io::Result<()> {
+        // Never undo a replacement made by a different writer.
+        let ours = Handle::from_path(&self.target).is_ok_and(|current| current == self.new_file);
+        match self.original {
+            Some(dir) => {
+                if ours && fs::rename(dir.path().join("original"), &self.target).is_ok() {
+                    return Ok(());
+                }
+                Err(io::Error::other(format!(
+                    "prior recording retained at {}",
+                    dir.keep().join("original").display()
+                )))
+            }
+            None if ours => fs::remove_file(&self.target),
+            None => Err(io::Error::other(format!(
+                "output changed during rollback: {}",
+                self.target.display()
+            ))),
+        }
+    }
+}
+
+/// Each rename is atomic. A later failure rolls back earlier names in reverse
+/// order, but a batch across directories cannot be made crash-atomic.
+pub(crate) fn publish_recordings(
+    files: Vec<PreparedRecording>,
+    cancel: &CancellationToken,
+) -> ClientResult<()> {
+    validate_targets(None, files.iter().map(|f| f.target.as_path()))?;
+    let undo = if files.len() > 1 {
+        files
+            .iter()
+            .map(Replacement::prepare)
+            .collect::<io::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    if cancel.is_cancelled() {
+        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+    }
+    install(files, undo)
+}
+
+fn install(files: Vec<PreparedRecording>, mut undo: Vec<Replacement>) -> ClientResult<()> {
+    for (index, file) in files.into_iter().enumerate() {
+        // Two different spellings may alias on this filesystem even if neither
+        // destination existed during preflight. Only replace a known predecessor.
+        let result = if undo.get(index).is_some_and(|r| r.original.is_none()) {
+            file.temporary.persist_noclobber(&file.target)
+        } else {
+            file.temporary.persist(&file.target)
+        };
+        if let Err(err) = result {
+            undo.truncate(index);
+            let failures = undo
+                .into_iter()
+                .rev()
+                .filter_map(|r| r.restore().err())
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>();
+            if failures.is_empty() {
+                return Err(err.error.into());
+            }
+            return Err(ClientError::RecordingRollback {
+                source: err.error,
+                failures,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// All containers use the same staging and cleanup path. The blocking worker returns as soon
+/// as its file is ready, even while a sibling is still waiting for a network acknowledgement.
+pub(super) fn spawn_recording(
+    target: PathBuf,
+    cancel: CancellationToken,
+    write: impl FnOnce(
+        &mut BufWriter<NamedTempFile>,
+        mpsc::Receiver<MediaFrame>,
+        CancellationToken,
+    ) -> ClientResult<SinkReport>
+    + Send
+    + 'static,
+) -> MediaSinkHandle {
+    let (tx, rx) = mpsc::channel(128);
+    let stop = cancel.child_token();
+    let worker_stop = stop.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let mut writer = stage_file(&target)?;
+        let mut report = write(&mut writer, rx, worker_stop)?;
+        report.target = Some(target.display().to_string());
+        if report.bytes_sent == 0 {
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            return Ok(SinkCompletion::Complete(report));
+        }
+        let file = PreparedRecording::finish(target, writer)?;
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(SinkCompletion::Prepared(file, report))
+    });
+    MediaSinkHandle {
+        tx,
+        task,
+        kind: SinkKind::Recording { stop },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_rename_failure_restores_prior_files_and_removes_fresh_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.mp4");
+        let fresh = dir.path().join("fresh.flv");
+        let last = dir.path().join("last.m4s");
+        fs::write(&old, b"original").unwrap();
+        let files = [&old, &fresh, &last]
+            .into_iter()
+            .map(|target| {
+                let temporary = NamedTempFile::new_in(dir.path()).unwrap().into_temp_path();
+                fs::write(&temporary, b"replacement").unwrap();
+                PreparedRecording {
+                    target: target.clone(),
+                    temporary,
+                }
+            })
+            .collect::<Vec<_>>();
+        let undo = files
+            .iter()
+            .map(Replacement::prepare)
+            .collect::<io::Result<_>>()
+            .unwrap();
+
+        // A filesystem change after preflight forces the third rename to fail.
+        fs::write(&last, b"another writer").unwrap();
+        assert!(install(files, undo).is_err());
+        assert_eq!(fs::read(old).unwrap(), b"original");
+        assert!(!fresh.exists());
+        assert_eq!(fs::read(last).unwrap(), b"another writer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}

@@ -40,6 +40,7 @@ webrtc-proto = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 media-core = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }

@@ -1,14 +1,24 @@
+mod driver;
+pub(crate) use driver::run_with_tap;
+
 pub mod sinks;
 pub mod sources;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use media_core::MediaFrame;
 use serde::Serialize;
 use tokio::{sync::mpsc, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
-use crate::{errors::ClientResult, pipeline::sinks::stats::StatsSnapshot};
+use crate::{
+    errors::{ClientError, ClientResult},
+    tap::ClientTap,
+};
+use sinks::{
+    recording::{PreparedRecording, publish_recordings},
+    stats::StatsSnapshot,
+};
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SourceReport {
@@ -43,108 +53,145 @@ pub struct PipelineReport {
 }
 
 pub struct MediaSourceHandle {
+    // Duration and frame limits stop workers through child tokens. External cancellation
+    // must remain observable until all sinks have finished and files commit.
+    stop: CancellationToken,
     pub rx: mpsc::Receiver<MediaFrame>,
     pub task: JoinHandle<ClientResult<SourceReport>>,
     pub keyframe_tx: Option<mpsc::UnboundedSender<Option<String>>>,
 }
 
+pub(crate) enum SinkCompletion {
+    Complete(SinkReport),
+    Prepared(PreparedRecording, SinkReport),
+}
+
+enum SinkKind {
+    Local,
+    Streamed { stop: CancellationToken },
+    Recording { stop: CancellationToken },
+    Network { abort: CancellationToken },
+}
+
 pub struct MediaSinkHandle {
     pub tx: mpsc::Sender<MediaFrame>,
-    pub task: JoinHandle<ClientResult<SinkReport>>,
+    task: JoinHandle<ClientResult<SinkCompletion>>,
+    kind: SinkKind,
+}
+
+impl MediaSinkHandle {
+    // The supervisor keeps the sole sender until it has decided how to
+    // terminate delivery. Monitoring the task must not signal EOF.
+    fn split(
+        self,
+        cancel: &CancellationToken,
+    ) -> (
+        mpsc::Sender<MediaFrame>,
+        impl Future<Output = ClientResult<SinkCompletion>>,
+    ) {
+        let join = async move {
+            match self.kind {
+                SinkKind::Network { .. } => {
+                    join_stoppable(self.task, cancel, "stopping network output").await
+                }
+                SinkKind::Local | SinkKind::Streamed { .. } | SinkKind::Recording { .. } => {
+                    join_result(self.task.await)
+                }
+            }
+        };
+        (self.tx, join)
+    }
+}
+
+async fn join_stoppable<T>(
+    mut task: JoinHandle<ClientResult<T>>,
+    stop: &CancellationToken,
+    phase: &'static str,
+) -> ClientResult<T> {
+    tokio::select! {
+        biased;
+        result = &mut task => return join_result(result),
+        () = stop.cancelled() => {}
+    }
+    // Leave the bridge time to send Stop and escalate to hard cancellation.
+    // Natural EOF is governed by the protocol's own progress deadlines.
+    match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+        Ok(result) => join_result(result),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            Err(ClientError::Timeout(phase))
+        }
+    }
+}
+
+fn spawn_cancel_bridge<C: Send + 'static>(
+    cancel: CancellationToken,
+    hard_cancel: CancellationToken,
+    tx: mpsc::Sender<C>,
+    stop_cmd: C,
+) -> AbortOnDropHandle<()> {
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        cancel.cancelled().await;
+        // A full control channel must not prevent escalation.
+        let _ = tx.try_send(stop_cmd);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        hard_cancel.cancel();
+    }))
+}
+
+fn join_result<T>(res: Result<ClientResult<T>, tokio::task::JoinError>) -> ClientResult<T> {
+    res.map_err(|e| ClientError::Encoder(format!("pipeline task failed: {e}")))?
+}
+
+async fn finish_sinks(
+    completed: Vec<SinkCompletion>,
+    has_recording: bool,
+    cancel: CancellationToken,
+    tap: ClientTap,
+) -> ClientResult<Vec<SinkReport>> {
+    let mut files = Vec::new();
+    let reports = completed
+        .into_iter()
+        .map(|output| match output {
+            SinkCompletion::Complete(report) => report,
+            SinkCompletion::Prepared(file, report) => {
+                files.push(file);
+                report
+            }
+        })
+        .collect();
+    if !files.is_empty() || matches!(tap, ClientTap::Jsonl(_)) {
+        join_result(
+            tokio::task::spawn_blocking(move || {
+                files.extend(tap.finish()?);
+                publish_recordings(files, &cancel)
+            })
+            .await,
+        )?;
+    } else if has_recording && cancel.is_cancelled() {
+        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+    }
+    Ok(reports)
 }
 
 pub async fn run_fanout_pump(
-    mut source: MediaSourceHandle,
-    mut sinks: Vec<MediaSinkHandle>,
+    source: MediaSourceHandle,
+    sinks: Vec<MediaSinkHandle>,
     duration: Option<Duration>,
     max_frames: Option<u64>,
     cancel: CancellationToken,
 ) -> ClientResult<PipelineReport> {
-    let started = Instant::now();
-    let deadline = duration.map(|d| tokio::time::Instant::now() + d);
-    let mut frames_forwarded = 0u64;
-
-    loop {
-        if let Some(limit) = max_frames
-            && frames_forwarded >= limit
-        {
-            cancel.cancel();
-            break;
-        }
-        if sinks.is_empty() {
-            cancel.cancel();
-            break;
-        }
-
-        let sleep_deadline = async {
-            match deadline {
-                Some(dl) => tokio::time::sleep_until(dl).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-
-        let frame = tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = sleep_deadline => {
-                cancel.cancel();
-                break;
-            }
-            maybe = source.rx.recv() => match maybe {
-                Some(frame) => frame,
-                None => break,
-            }
-        };
-
-        let is_media_frame = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
-        let mut active_sinks = Vec::with_capacity(sinks.len());
-        let last_idx = sinks.len().saturating_sub(1);
-        let mut opt_frame = Some(frame);
-        for (idx, sink) in sinks.into_iter().enumerate() {
-            let to_send = if idx == last_idx {
-                opt_frame.take().unwrap()
-            } else {
-                opt_frame.as_ref().unwrap().clone()
-            };
-            if sink.tx.send(to_send).await.is_ok() {
-                active_sinks.push(sink);
-            } else {
-                // Keep finished sink handle? Wait on it at the end by draining failed sinks too.
-                active_sinks.push(sink);
-                cancel.cancel();
-                break;
-            }
-        }
-        sinks = active_sinks;
-        if is_media_frame {
-            frames_forwarded += 1;
-        }
-    }
-
-    // Signal EOF to all sinks by dropping senders, and close source receiver.
-    source.rx.close();
-    let mut sink_tasks = Vec::with_capacity(sinks.len());
-    for sink in sinks {
-        drop(sink.tx);
-        sink_tasks.push(sink.task);
-    }
-
-    let source_res = source
-        .task
-        .await
-        .map_err(|e| crate::errors::ClientError::Encoder(format!("source task panicked: {e}")))?;
-    let mut sink_reports = Vec::with_capacity(sink_tasks.len());
-    for task in sink_tasks {
-        let rep = task.await.map_err(|e| {
-            crate::errors::ClientError::Encoder(format!("sink task panicked: {e}"))
-        })??;
-        sink_reports.push(rep);
-    }
-    let source_report = source_res?;
-
-    Ok(PipelineReport {
-        source: source_report,
-        sinks: sink_reports,
-        frames_forwarded,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+    run_with_tap(
+        source,
+        sinks,
+        duration,
+        max_frames,
+        cancel,
+        ClientTap::default(),
+    )
+    .await
 }
+
+#[cfg(test)]
+mod tests;

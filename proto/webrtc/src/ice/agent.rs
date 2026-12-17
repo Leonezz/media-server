@@ -200,14 +200,14 @@ pub struct IceAgent {
     tie_breaker: u64,
     session_tag: u32,
     local_creds: IceCredentials,
-    prev_local_creds: Option<(IceCredentials, Instant)>,
+    prev_local_creds: Option<(IceCredentials, Option<Instant>)>,
     remote_creds: Option<IceCredentials>,
     local_candidates: Vec<LocalIceCandidate>,
     udp_gather_bases: Vec<(TransportId, SocketAddr)>,
     relay_only: bool,
     selected_pair: Option<SelectedPair>,
     establish_timeout: Duration,
-    establish_deadline: Instant,
+    establish_deadline: Option<Instant>,
     consent_timeout: Duration,
     last_consent_at: Option<Instant>,
     restart_count: u64,
@@ -241,7 +241,7 @@ impl IceAgent {
             relay_only: false,
             selected_pair: None,
             establish_timeout: config.establish_timeout,
-            establish_deadline: now + config.establish_timeout,
+            establish_deadline: now.checked_add(config.establish_timeout),
             consent_timeout: config.consent_timeout,
             last_consent_at: None,
             restart_count: 0,
@@ -365,10 +365,10 @@ impl IceAgent {
     /// awaiting [`Self::complete_ice_restart`] once the server's `200 OK` `sdpfrag` arrives.
     pub fn begin_ice_restart(&mut self, now: Instant) -> IceCredentials {
         let old_creds = std::mem::replace(&mut self.local_creds, IceCredentials::generate());
-        self.prev_local_creds = Some((old_creds, now + ICE_RESTART_GRACE_WINDOW));
+        self.prev_local_creds = Some((old_creds, now.checked_add(ICE_RESTART_GRACE_WINDOW)));
         self.remote_creds = None;
         self.restart_count += 1;
-        self.establish_deadline = now + self.establish_timeout;
+        self.establish_deadline = now.checked_add(self.establish_timeout);
 
         if let Some(ref mut sel) = self.selected_pair {
             sel.nominated = false;

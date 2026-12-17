@@ -10,7 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [features]
-default = ["enabled", "prometheus"]
+default = ["enabled", "prometheus", "otlp-config"]
 
 # Master switch: when disabled (--no-default-features), all primitives and macros
 # compile down to zero-sized no-ops so business crates need zero #[cfg] attributes.

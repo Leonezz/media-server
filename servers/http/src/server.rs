@@ -1,22 +1,30 @@
+mod egress;
+
+use std::sync::Arc;
+
 use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     routing::{delete, get, patch, post},
 };
 use futures::StreamExt;
+use tokio::sync::{Semaphore, watch};
+use tokio_util::sync::CancellationToken;
+
 use ice_formats::IceServerConfig;
 use observability::ObservabilityHub;
 use server_utils::auth::AdmissionService;
-use std::sync::Arc;
 use stream_center::stream_center::StreamCenterHandle;
-use tokio::sync::Semaphore;
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{DynamicCertHashesGetter, ServerProtocolsInfo},
     errors::{HttpServerError, HttpServerResult},
     routes,
-    sessions::httpflv::obs::HttpFlvSessionObs,
+    sessions::{
+        cmaf::obs::CmafIngestSessionObs,
+        cmaf_packager::{CmafPackagerConfig, CmafPackagerManager, obs::CmafPackagerObs},
+        httpflv::obs::HttpFlvSessionObs,
+        httpfmp4::{obs::HttpFmp4SessionObs, session::HttpFmp4SessionConfig},
+    },
 };
 
 #[derive(Clone)]
@@ -28,6 +36,8 @@ pub struct HttpServerContext {
     pub observability: ObservabilityHub,
     pub auth: AdmissionService,
     pub client_ice_servers: Vec<IceServerConfig>,
+    pub cmaf_packager: CmafPackagerManager,
+    pub httpfmp4_config: HttpFmp4SessionConfig,
 }
 
 /// Per-listener limits are shared by all clones of the router. Requests
@@ -38,6 +48,7 @@ struct Capacity {
     control: Arc<Semaphore>,
     delete: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    ingest: Arc<Semaphore>,
     queries: Arc<Semaphore>,
     profile: Arc<Semaphore>,
 }
@@ -46,6 +57,7 @@ impl Capacity {
         Self {
             opens: Arc::new(Semaphore::new(opens)),
             streams: Arc::new(Semaphore::new(streams)),
+            ingest: Arc::new(Semaphore::new(64)),
             control: Arc::new(Semaphore::new(32)),
             delete: Arc::new(Semaphore::new(16)),
             queries: Arc::new(Semaphore::new(64)),
@@ -68,10 +80,30 @@ async fn limit_request(
         .map_or("", |p| p.as_str());
     let streaming = matches!(
         route,
-        "/live_stream/v1/{app}/{stream}" | "/rest/v1/events/stream"
+        "/live_stream/v1/{app}/{stream}"
+            | "/fmp4/v1/{app}/{stream}"
+            | "/dash/v1/{app}/{stream}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/dash/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
+            | "/rest/v1/events/stream"
     );
+    let packaged_playlist_or_seg = matches!(
+        route,
+        "/hls/v1/{app}/{stream}/{file}"
+            | "/hls/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/hls/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/hls/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
+            | "/dash/v1/{app}/{stream}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/dash/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
+    );
+    let ingest = route == "/cmaf/v1/{app}/{stream}";
     // Axum GET handlers otherwise run the full subscription/profile for HEAD.
-    if req.method() == Method::HEAD && (streaming || route == "/debug/pprof/profile") {
+    if req.method() == Method::HEAD
+        && (streaming || packaged_playlist_or_seg || ingest || route == "/debug/pprof/profile")
+    {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
     let lane = match (req.method(), route) {
@@ -81,10 +113,22 @@ async fn limit_request(
         (&Method::POST, "/webrtc/v1/whep/{app}/{stream}" | "/webrtc/v1/whip/{app}/{stream}") => {
             capacity.opens
         }
+        (&Method::POST | &Method::PUT, "/cmaf/v1/{app}/{stream}") => capacity.ingest,
         (&Method::PATCH, _) => capacity.control,
-        (&Method::GET, "/live_stream/v1/{app}/{stream}" | "/rest/v1/events/stream") => {
-            capacity.streams
-        }
+        (
+            &Method::GET,
+            "/live_stream/v1/{app}/{stream}"
+            | "/fmp4/v1/{app}/{stream}"
+            | "/hls/v1/{app}/{stream}/{file}"
+            | "/hls/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/hls/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/hls/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
+            | "/dash/v1/{app}/{stream}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/{file}"
+            | "/dash/v1/{app}/{stream}/instances/{instance}/{file}"
+            | "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}"
+            | "/rest/v1/events/stream",
+        ) => capacity.streams,
         _ => capacity.queries,
     };
     let lease = lane
@@ -93,7 +137,7 @@ async fn limit_request(
     let response = next.run(req).await;
     if !streaming
         || !response.status().is_success()
-        || response.body().size_hint().exact() == Some(0)
+        || response.body().size_hint().exact().is_some()
     {
         return Ok(response);
     }
@@ -151,8 +195,20 @@ impl HttpServer {
                 observability: ObservabilityHub::noop(),
                 auth,
                 client_ice_servers: Vec::new(),
+                cmaf_packager: CmafPackagerManager::default(),
+                httpfmp4_config: HttpFmp4SessionConfig::default(),
             },
         })
+    }
+
+    pub fn with_cmaf_packager_config(mut self, config: CmafPackagerConfig) -> Self {
+        self.context.cmaf_packager = CmafPackagerManager::new(config);
+        self
+    }
+
+    pub fn with_httpfmp4_config(mut self, config: HttpFmp4SessionConfig) -> Self {
+        self.context.httpfmp4_config = config;
+        self
     }
 
     pub fn with_observability(mut self, observability: ObservabilityHub) -> Self {
@@ -255,6 +311,48 @@ impl HttpServer {
             .route(
                 "/live_stream/v1/{app}/{stream}",
                 get(routes::httpflv::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/fmp4/v1/{app}/{stream}",
+                get(routes::httpfmp4::serve_pull).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/cmaf/v1/{app}/{stream}",
+                post(routes::cmaf::serve_ingest)
+                    .put(routes::cmaf::serve_ingest)
+                    .options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/hls/v1/{app}/{stream}/{file}",
+                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/hls/v1/{app}/{stream}/layers/{layer}/{file}",
+                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/hls/v1/{app}/{stream}/instances/{instance}/{file}",
+                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/hls/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}",
+                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/dash/v1/{app}/{stream}/{file}",
+                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/dash/v1/{app}/{stream}/layers/{layer}/{file}",
+                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/dash/v1/{app}/{stream}/instances/{instance}/{file}",
+                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}",
+                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
             );
         let router = if context.signaling.is_some() {
             router
@@ -281,12 +379,16 @@ impl HttpServer {
         } else {
             router
         };
+        let media_ctx = context.clone();
         router
             .route_layer(axum::middleware::from_fn_with_state(
                 capacity,
                 limit_request,
             ))
-            .layer(axum::middleware::from_fn(media_response))
+            .layer(axum::middleware::from_fn_with_state(
+                media_ctx,
+                media_response,
+            ))
             .with_state(context)
     }
 
@@ -296,57 +398,88 @@ impl HttpServer {
         use hyper_util::rt::{TokioIo, TokioTimer};
         use tower::ServiceExt;
 
-        let app = Self::build_router(self.context);
-        server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
-            let app = app.clone();
-            async move {
-                let shutdown = stop.clone();
-                let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                    let app = app.clone();
-                    let stop = stop.clone();
-                    async move {
-                        let mut req = req.map(Body::new);
-                        req.extensions_mut().insert(ConnectInfo(peer));
-                        let response = tokio::select! {
-                            biased;
-                            _=stop.cancelled()=>StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                            response=app.oneshot(req)=>response?,
-                        };
-                        Ok::<_, std::convert::Infallible>(response.map(|body| {
-                            use http_body::Body as _;
-                            if body.size_hint().exact().is_some() {
-                                return body;
-                            }
-                            Body::from_stream(
-                                body.into_data_stream().take_until(stop.cancelled_owned()),
-                            )
-                        }))
-                    }
-                });
-                let conn = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(std::time::Duration::from_secs(10))
-                    .max_buf_size(64 * 1024)
-                    .serve_connection(TokioIo::new(socket), service);
-                tokio::pin!(conn);
-                let result = tokio::select! {
-                    result=&mut conn=>result,
-                    _=shutdown.cancelled()=>{
-                        conn.as_mut().graceful_shutdown();
-                        conn.await
-                    }
-                };
-                if let Err(error) = result {
-                    tracing::debug!(%peer,closed=error.is_closed(),"HTTP connection ended");
-                }
+        struct PackagerShutdownGuard {
+            packager: CmafPackagerManager,
+            bridge_abort: tokio::task::AbortHandle,
+        }
+        impl Drop for PackagerShutdownGuard {
+            fn drop(&mut self) {
+                self.bridge_abort.abort();
+                self.packager.shutdown();
             }
-        })
-        .await
-        .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")))
+        }
+
+        let packager = self.context.cmaf_packager.clone();
+        let shutdown_bridge = tokio::spawn({
+            let shutdown = shutdown.clone();
+            let packager = packager.clone();
+            async move {
+                shutdown.cancelled().await;
+                packager.shutdown();
+            }
+        });
+        let _packager_guard = PackagerShutdownGuard {
+            packager: packager.clone(),
+            bridge_abort: shutdown_bridge.abort_handle(),
+        };
+        let observe_writes = self.context.observability.is_active();
+        let app = Self::build_router(self.context);
+        let serve_result =
+            server_utils::tcp::serve_tcp(self.listener, shutdown, move |socket, peer, stop| {
+                let app = app.clone();
+                async move {
+                    let shutdown = stop.clone();
+                    let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let app = app.clone();
+                        let stop = stop.clone();
+                        async move {
+                            let mut req = req.map(Body::new);
+                            req.extensions_mut().insert(ConnectInfo(peer));
+                            let response = tokio::select! {
+                                biased;
+                                _=stop.cancelled()=>StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                                response=app.oneshot(req)=>response?,
+                            };
+                            Ok::<_, std::convert::Infallible>(response.map(|body| {
+                                use http_body::Body as _;
+                                if body.size_hint().exact().is_some() {
+                                    return body;
+                                }
+                                Body::from_stream(
+                                    body.into_data_stream().take_until(stop.cancelled_owned()),
+                                )
+                            }))
+                        }
+                    });
+                    let socket = egress::observe_socket(socket, observe_writes);
+                    let conn = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(std::time::Duration::from_secs(10))
+                        .max_buf_size(64 * 1024)
+                        .serve_connection(TokioIo::new(socket), service);
+                    tokio::pin!(conn);
+                    let result = tokio::select! {
+                        result=&mut conn=>result,
+                        _=shutdown.cancelled()=>{
+                            conn.as_mut().graceful_shutdown();
+                            conn.await
+                        }
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(%peer,closed=error.is_closed(),"HTTP connection ended");
+                    }
+                }
+            })
+            .await
+            .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")));
+        shutdown_bridge.abort();
+        packager.shutdown_and_wait().await;
+        serve_result
     }
 }
 
 async fn media_response(
+    axum::extract::State(ctx): axum::extract::State<HttpServerContext>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -357,7 +490,11 @@ async fn media_response(
     };
     let route = route.as_str();
     let flv = route.starts_with("/live_stream/");
-    let media = flv || route.starts_with("/webrtc/");
+    let fmp4 = route.starts_with("/fmp4/");
+    let cmaf = route.starts_with("/cmaf/");
+    let hls = route.starts_with("/hls/");
+    let dash = route.starts_with("/dash/");
+    let media = flv || fmp4 || cmaf || hls || dash || route.starts_with("/webrtc/");
     if !media && !route.starts_with("/debug/") {
         let mut response = next.run(req).await;
         routes::observability::apply_obs_cors(response.headers_mut());
@@ -375,8 +512,30 @@ async fn media_response(
     );
     let mut resp = next.run(req).instrument(span.clone()).await;
     span.record("http.status_code", resp.status().as_u16() as i64);
-    if flv && !preflight {
-        HttpFlvSessionObs::on_request_status(resp.status());
+    if !preflight && ctx.observability.is_active() {
+        let protocol = if flv {
+            HttpFlvSessionObs::on_request_status(&ctx.observability, resp.status());
+            Some("httpflv")
+        } else if fmp4 {
+            HttpFmp4SessionObs::on_request_status(&ctx.observability, resp.status());
+            Some("httpfmp4")
+        } else if cmaf {
+            CmafIngestSessionObs::on_request_status(&ctx.observability, resp.status());
+            None
+        } else if hls {
+            CmafPackagerObs::on_hls_request_status(&ctx.observability, resp.status());
+            Some("hls")
+        } else if dash {
+            CmafPackagerObs::on_dash_request_status(&ctx.observability, resp.status());
+            Some("dash")
+        } else {
+            None
+        };
+        if resp.status().is_success()
+            && let Some(protocol) = protocol
+        {
+            resp = resp.map(|body| egress::observe_body(body, protocol));
+        }
     }
     if media {
         let headers = resp.headers_mut();
@@ -386,8 +545,10 @@ async fn media_response(
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static(if flv {
+            HeaderValue::from_static(if flv || fmp4 || hls || dash {
                 "GET, OPTIONS"
+            } else if cmaf {
+                "POST, PUT, OPTIONS"
             } else {
                 "POST, DELETE, PATCH, OPTIONS"
             }),
@@ -590,5 +751,209 @@ mod tests {
             .await
             .expect("SSE connection survived HTTP task cancellation")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dash_finite_responses_release_stream_permits_while_chunked_cte_holds_lease() {
+        use axum::{body::Body, http::Request};
+        use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            audio::{
+                AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat,
+                SampleRate,
+            },
+            video::{
+                VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig,
+            },
+        };
+        use mp4_adapter::cmaf::CmafSegmenterConfig;
+        use stream_center::{
+            events::PublishRequest, gop::MediaFrame, stream_source::PublishProtocol,
+        };
+        use stream_types::StreamIdentifier;
+        use tokio_util::bytes::Bytes;
+        use tower::ServiceExt;
+
+        let mut center = stream_center::stream_center::StreamCenter::new();
+        let handle = center.handle();
+        let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+
+        let packager = CmafPackagerManager::new(
+            CmafPackagerConfig::builder()
+                .segmenter(CmafSegmenterConfig {
+                    min_segment_duration_ns: 300_000_000,
+                    target_segment_duration_ns: 1_000_000_000,
+                    part_target_duration_ns: 150_000_000,
+                    ..Default::default()
+                })
+                .build()
+                .unwrap(),
+        );
+        let ctx = HttpServerContext {
+            protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+            moq_cert_hashes_getter: None,
+            stream_center: handle.clone(),
+            signaling: None,
+            observability: ObservabilityHub::noop(),
+            auth: AdmissionService::local_development(),
+            client_ice_servers: Vec::new(),
+            cmaf_packager: packager.clone(),
+            httpfmp4_config: HttpFmp4SessionConfig::default(),
+        };
+        let limits = Capacity::new(1, 1);
+        let router = HttpServer::router_with_capacity(ctx, limits.clone()).layer(axum::Extension(
+            axum::extract::ConnectInfo("127.0.0.1:4242".parse::<std::net::SocketAddr>().unwrap()),
+        ));
+
+        let sid = StreamIdentifier::new("live".into(), "lease_dash".into()).unwrap();
+        let mut pub_handle = handle
+            .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+            .await
+            .unwrap();
+        pub_handle.ignore_control();
+
+        let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+        let afmt = acfg.audio_format().unwrap();
+        pub_handle
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                    width: Some(320),
+                    height: Some(180),
+                    ..Default::default()
+                })),
+                layer_id: None,
+            })
+            .await
+            .unwrap();
+        pub_handle
+            .send(MediaFrame::AudioConfig {
+                timestamp_nano: 0,
+                audio_format: afmt,
+                config: Box::new(acfg),
+            })
+            .await
+            .unwrap();
+
+        async fn send_pair(pub_handle: &stream_center::events::Publication, ts: u64, key: bool) {
+            let vf = MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    if key {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(ts),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: Bytes::from_static(&[
+                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                    ]),
+                },
+            };
+            let af = MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ts,
+                ),
+                payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+            };
+            pub_handle.send(vf).await.unwrap();
+            pub_handle.send(af).await.unwrap();
+        }
+
+        // Initial GOP starts `seg_0` with one part when `manifest.mpd` spawns the packager.
+        send_pair(&pub_handle, 0, true).await;
+        send_pair(&pub_handle, 200_000_000, false).await;
+
+        let mpd_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/dash/v1/live/lease_dash/manifest.mpd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mpd_resp.status(), StatusCode::OK);
+        assert_eq!(limits.streams.available_permits(), 1);
+        let mpd_bytes = axum::body::to_bytes(mpd_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let mpd =
+            dash_formats::parser::parse_mpd(std::str::from_utf8(&mpd_bytes).unwrap()).unwrap();
+        let base_url = mpd.periods[0].adaptation_sets[0].representations[0]
+            .base_url
+            .clone()
+            .expect("expected instance BaseURL in manifest.mpd");
+        assert!(base_url.starts_with("instances/") && base_url.ends_with('/'));
+
+        // Next keyframe after `manifest.mpd` finalizes `seg_0` (`Complete`) and opens `seg_1` (`Chunked`).
+        send_pair(&pub_handle, 500_000_000, true).await;
+        send_pair(&pub_handle, 700_000_000, false).await;
+        send_pair(&pub_handle, 850_000_000, false).await;
+
+        let seg0_uri = format!("/dash/v1/live/lease_dash/{base_url}seg_0.m4s");
+        let init_uri = format!("/dash/v1/live/lease_dash/{base_url}init.mp4");
+        let seg1_uri = format!("/dash/v1/live/lease_dash/{base_url}seg_1.m4s");
+
+        for _ in 0..50 {
+            let check = router
+                .clone()
+                .oneshot(Request::get(&seg0_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            if check.status() == StatusCode::OK && limits.streams.available_permits() == 1 {
+                break;
+            }
+            drop(check);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let init_resp = router
+            .clone()
+            .oneshot(Request::get(&init_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        assert_eq!(limits.streams.available_permits(), 1);
+
+        let complete_seg_resp = router
+            .clone()
+            .oneshot(Request::get(&seg0_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(complete_seg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            limits.streams.available_permits(),
+            1,
+            "completed DASH segment must not hold stream slot"
+        );
+        drop((init_resp, complete_seg_resp));
+
+        // Active chunked CTE segment (`seg_1.m4s`) holds the single stream slot until dropped.
+        let cte_resp = router
+            .clone()
+            .oneshot(Request::get(&seg1_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cte_resp.status(), StatusCode::OK);
+        assert_eq!(
+            limits.streams.available_permits(),
+            0,
+            "chunked LL-DASH CTE response must hold stream slot"
+        );
+        drop(cte_resp);
+        assert_eq!(limits.streams.available_permits(), 1);
+
+        pub_handle.close().await.unwrap();
+        packager.shutdown_and_wait().await;
+        center_task.abort();
     }
 }

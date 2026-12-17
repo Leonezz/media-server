@@ -206,6 +206,7 @@ pub struct TransportEngine {
     awaiting_answer: bool,
     srtp: Option<SrtpContextPair>,
     closed: bool,
+    close_reason: Option<CloseReason>,
     regather: bool,
     transmits: VecDeque<Transmit>,
     received: VecDeque<ReceivedMedia>,
@@ -220,6 +221,7 @@ impl TransportEngine {
             awaiting_answer: false,
             srtp: None,
             closed: false,
+            close_reason: None,
             regather: false,
             transmits: VecDeque::new(),
             received: VecDeque::new(),
@@ -246,6 +248,10 @@ impl TransportEngine {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        self.close_reason
     }
 
     pub fn close(&mut self) {
@@ -560,6 +566,7 @@ impl TransportEngine {
 
     fn terminate(&mut self, reason: CloseReason, observe: &mut impl FnMut(TransportEvent<'_>)) {
         if !self.closed {
+            self.close_reason = Some(reason);
             self.close();
             observe(TransportEvent::Closed(reason));
         }

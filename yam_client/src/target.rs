@@ -2,7 +2,10 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 
 use client_utils::{
     auth::ClientAuth,
-    http::{DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod},
+    http::{
+        DefaultHttpBackend, HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod,
+        redact_url_for_debug,
+    },
     tap::NoopTap,
     tls::ClientTlsConfig,
 };
@@ -28,6 +31,10 @@ pub enum ProtocolKind {
     Rtmp,
     Rtsp,
     HttpFlv,
+    Httpfmp4,
+    Hls,
+    Dash,
+    Cmaf,
     Whip,
     Whep,
     MoqRawQuic,
@@ -40,6 +47,10 @@ impl From<ProtocolChoice> for ProtocolKind {
             ProtocolChoice::Rtmp => Self::Rtmp,
             ProtocolChoice::Rtsp => Self::Rtsp,
             ProtocolChoice::Httpflv => Self::HttpFlv,
+            ProtocolChoice::Httpfmp4 => Self::Httpfmp4,
+            ProtocolChoice::Hls => Self::Hls,
+            ProtocolChoice::Dash => Self::Dash,
+            ProtocolChoice::Cmaf => Self::Cmaf,
             ProtocolChoice::Whip => Self::Whip,
             ProtocolChoice::Whep => Self::Whep,
             ProtocolChoice::MoqQuic => Self::MoqRawQuic,
@@ -54,48 +65,123 @@ pub enum Direction {
     Pull,
 }
 
+/// Redact userinfo (`user:pass@`), query string (`?...`), and fragment (`#...`) from a URL string
+/// for safe inclusion in CLI JSON/text reports and diagnostic error messages.
+pub fn redact_url_str(raw: &str) -> String {
+    if let Ok(parsed) = Url::parse(raw) {
+        return redact_url_for_debug(&parsed);
+    }
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let (base, had_query) = match without_frag.split_once('?') {
+        Some((b, _)) => (b, true),
+        None => (without_frag, false),
+    };
+    let stripped = if let Some((scheme, rest)) = base.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let tail = &rest[authority_end..];
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        format!("{scheme}://{host_port}{tail}")
+    } else {
+        base.to_owned()
+    };
+    if had_query {
+        format!("{stripped}?[REDACTED]")
+    } else {
+        stripped
+    }
+}
+
+pub fn validate_protocol_direction(
+    kind: ProtocolKind,
+    direction: Direction,
+    raw_url: &str,
+) -> ClientResult<ProtocolKind> {
+    let safe_url = redact_url_str(raw_url);
+    match (direction, kind) {
+        (
+            Direction::Push,
+            ProtocolKind::HttpFlv
+            | ProtocolKind::Httpfmp4
+            | ProtocolKind::Hls
+            | ProtocolKind::Dash
+            | ProtocolKind::Whep,
+        ) => Err(ClientError::InvalidArgument(format!(
+            "protocol {kind:?} is playback/egress-only and cannot be used for push target '{safe_url}'"
+        ))),
+        (Direction::Pull, ProtocolKind::Cmaf | ProtocolKind::Whip) => {
+            Err(ClientError::InvalidArgument(format!(
+                "protocol {kind:?} is ingest-only and cannot be used as pull source '{safe_url}'"
+            )))
+        }
+        _ => Ok(kind),
+    }
+}
+
 pub fn detect_protocol(
     raw_url: &str,
     override_kind: Option<ProtocolChoice>,
     direction: Direction,
 ) -> ClientResult<ProtocolKind> {
     if let Some(kind) = override_kind {
-        return Ok(kind.into());
+        return validate_protocol_direction(kind.into(), direction, raw_url);
     }
     let url = Url::parse(raw_url)?;
     let scheme = url.scheme().to_ascii_lowercase();
     let path = url.path().to_ascii_lowercase();
-    match scheme.as_str() {
-        "rtmp" | "rtmps" => Ok(ProtocolKind::Rtmp),
-        "rtsp" | "rtsps" => Ok(ProtocolKind::Rtsp),
-        "moqt" | "moq" | "quic" => Ok(ProtocolKind::MoqRawQuic),
-        "wt" => Ok(ProtocolKind::MoqWebTransport),
+    let detected = match scheme.as_str() {
+        "rtmp" | "rtmps" => ProtocolKind::Rtmp,
+        "rtsp" | "rtsps" => ProtocolKind::Rtsp,
+        "moqt" | "moq" | "quic" => ProtocolKind::MoqRawQuic,
+        "wt" => ProtocolKind::MoqWebTransport,
         "http" | "https" => {
             if path.ends_with(".flv") || path.contains("/live_stream/") {
-                return Ok(ProtocolKind::HttpFlv);
-            }
-            if path.contains("/whip/") || path.ends_with("/whip") {
-                return Ok(ProtocolKind::Whip);
-            }
-            if path.contains("/whep/") || path.ends_with("/whep") {
-                return Ok(ProtocolKind::Whep);
-            }
-            if scheme == "https" && (path == "/moq" || path.starts_with("/moq/")) {
-                return Ok(ProtocolKind::MoqWebTransport);
-            }
-            match direction {
-                Direction::Push => Err(ClientError::InvalidArgument(format!(
-                    "cannot infer push protocol from '{raw_url}'; pass --protocol whip or --protocol moq-wt"
-                ))),
-                Direction::Pull => Err(ClientError::InvalidArgument(format!(
-                    "cannot infer pull protocol from '{raw_url}'; pass --protocol httpflv, whep, or moq-wt"
-                ))),
+                ProtocolKind::HttpFlv
+            } else if path.ends_with(".m3u8") || path.contains("/hls/") {
+                ProtocolKind::Hls
+            } else if path.ends_with(".mpd") || path.contains("/dash/") {
+                ProtocolKind::Dash
+            } else if path.contains("/fmp4/") {
+                ProtocolKind::Httpfmp4
+            } else if path.contains("/cmaf/")
+                || path.ends_with("/cmaf")
+                || path.ends_with(".mp4")
+                || path.ends_with(".m4s")
+                || path.ends_with(".fmp4")
+                || path.ends_with(".cmfv")
+                || path.ends_with(".cmfa")
+            {
+                match direction {
+                    Direction::Push => ProtocolKind::Cmaf,
+                    Direction::Pull => ProtocolKind::Httpfmp4,
+                }
+            } else if path.contains("/whip/") || path.ends_with("/whip") {
+                ProtocolKind::Whip
+            } else if path.contains("/whep/") || path.ends_with("/whep") {
+                ProtocolKind::Whep
+            } else if scheme == "https" && (path == "/moq" || path.starts_with("/moq/")) {
+                ProtocolKind::MoqWebTransport
+            } else {
+                return match direction {
+                    Direction::Push => Err(ClientError::InvalidArgument(format!(
+                        "cannot infer push protocol from '{}'; pass --protocol whip, --protocol cmaf, or --protocol moq-wt",
+                        redact_url_str(raw_url)
+                    ))),
+                    Direction::Pull => Err(ClientError::InvalidArgument(format!(
+                        "cannot infer pull protocol from '{}'; pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol dash, --protocol whep, or --protocol moq-wt",
+                        redact_url_str(raw_url)
+                    ))),
+                };
             }
         }
-        other => Err(ClientError::InvalidArgument(format!(
-            "unsupported URL scheme '{other}' in '{raw_url}'"
-        ))),
-    }
+        other => {
+            return Err(ClientError::InvalidArgument(format!(
+                "unsupported URL scheme '{other}' in '{}'",
+                redact_url_str(raw_url)
+            )));
+        }
+    };
+    validate_protocol_direction(detected, direction, raw_url)
 }
 
 pub fn build_client_auth(global: &GlobalOpts) -> ClientResult<Option<ClientAuth>> {
@@ -133,11 +219,28 @@ pub fn parse_headers(raw_headers: &[String]) -> ClientResult<Vec<(String, String
     Ok(out)
 }
 
+fn native_root_certs() -> &'static [CertificateDer<'static>] {
+    static NATIVE_CERTS: std::sync::OnceLock<Vec<CertificateDer<'static>>> =
+        std::sync::OnceLock::new();
+    NATIVE_CERTS.get_or_init(|| rustls_native_certs::load_native_certs().certs)
+}
+
 pub fn load_root_cert_store(ca_cert: Option<&Path>) -> ClientResult<Arc<RootCertStore>> {
+    static DEFAULT_ROOT_STORE: std::sync::OnceLock<Arc<RootCertStore>> = std::sync::OnceLock::new();
+    if ca_cert.is_none() {
+        return Ok(DEFAULT_ROOT_STORE
+            .get_or_init(|| {
+                let mut roots = RootCertStore::empty();
+                for cert in native_root_certs() {
+                    let _ = roots.add(cert.clone());
+                }
+                Arc::new(roots)
+            })
+            .clone());
+    }
     let mut roots = RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
+    for cert in native_root_certs() {
+        let _ = roots.add(cert.clone());
     }
     if let Some(path) = ca_cert {
         let iter = CertificateDer::pem_file_iter(path).map_err(|e| {
@@ -367,6 +470,69 @@ mod tests {
         );
         assert_eq!(
             detect_protocol(
+                "http://127.0.0.1:8000/fmp4/v1/live/s.mp4",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Httpfmp4
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/hls/v1/live/s/master.m3u8",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Hls
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Dash
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/cmaf/v1/live/s",
+                None,
+                Direction::Push
+            )
+            .unwrap(),
+            ProtocolKind::Cmaf
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/cmaf/live/index.m3u8",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Hls
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/cmaf/live/manifest.mpd",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Dash
+        );
+        assert_eq!(
+            detect_protocol(
+                "http://127.0.0.1:8000/cmaf/v1/live/s",
+                None,
+                Direction::Pull
+            )
+            .unwrap(),
+            ProtocolKind::Httpfmp4
+        );
+        assert_eq!(
+            detect_protocol(
                 "http://127.0.0.1:8000/webrtc/v1/whip/live/s",
                 None,
                 Direction::Push
@@ -399,6 +565,75 @@ mod tests {
             )
             .unwrap(),
             ProtocolKind::Whip
+        );
+        for ext in [".fmp4", ".cmfv", ".cmfa"] {
+            let u = format!("http://127.0.0.1:8000/stream{ext}");
+            assert_eq!(
+                detect_protocol(&u, None, Direction::Pull).unwrap(),
+                ProtocolKind::Httpfmp4
+            );
+            assert_eq!(
+                detect_protocol(&u, None, Direction::Push).unwrap(),
+                ProtocolKind::Cmaf
+            );
+        }
+
+        // Direction mismatches are rejected upfront!
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/hls/v1/live/s/master.m3u8",
+                None,
+                Direction::Push
+            )
+            .is_err()
+        );
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd",
+                None,
+                Direction::Push
+            )
+            .is_err()
+        );
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/fmp4/v1/live/s.mp4",
+                None,
+                Direction::Push
+            )
+            .is_err()
+        );
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/live_stream/v1/live/s.flv",
+                None,
+                Direction::Push
+            )
+            .is_err()
+        );
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/webrtc/v1/whep/live/s",
+                None,
+                Direction::Push
+            )
+            .is_err()
+        );
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/webrtc/v1/whip/live/s",
+                None,
+                Direction::Pull
+            )
+            .is_err()
+        );
+        assert!(
+            detect_protocol(
+                "http://127.0.0.1:8000/cmaf/v1/live/s",
+                Some(ProtocolChoice::Cmaf),
+                Direction::Pull
+            )
+            .is_err()
         );
     }
 }

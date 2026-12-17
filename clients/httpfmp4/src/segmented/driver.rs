@@ -1,0 +1,725 @@
+//! One serial HTTP and delivery owner per segmented pull session.
+
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::{sync::mpsc, time::timeout};
+use tokio_util::bytes::{Bytes, BytesMut};
+use url::Url;
+
+use client_utils::{
+    errors::{ClientUtilsError, ClientUtilsResult},
+    http::{HttpClient, HttpClientBackend, HttpClientConnection, HttpMethod},
+    sink::{
+        ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
+        SessionOptions,
+    },
+    tap::WireTap,
+};
+use mp4_adapter::errors::Mp4AdapterError;
+
+use super::{
+    ByteSliceRange, DEMUX_CHUNK_STEP_BYTES, SegmentContinuation, SegmentedControlState, TrackInput,
+    drain_delivery_interruptible, drain_ready_controls, offer_decoded_prefix, recv_control,
+};
+use crate::errors::{HttpFmp4ClientError, HttpFmp4ClientResult};
+
+pub struct SegmentedConfig<'a> {
+    pub session: &'a SessionOptions,
+    pub extra_headers: &'a [(String, String)],
+    pub manifest_accept: &'static str,
+    pub segment_accept: &'static str,
+    pub idle_timeout: Duration,
+    pub max_manifest_bytes: usize,
+    pub max_segment_bytes: usize,
+}
+
+pub enum ManifestFetchOutcome {
+    Ok { final_url: Url, body: Bytes },
+    BlockingReloadRejected,
+    LayerSwitchInterrupted,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentKind {
+    Initialization,
+    Media,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentStreamOutcome {
+    Completed,
+    Missing,
+    /// A speculative response was superseded or has no usable access point.
+    ProbeRejected,
+    Stopped,
+}
+
+pub struct SegmentedDriver<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink> {
+    config: SegmentedConfig<'a>,
+    http: HttpClient<B>,
+    tap: Arc<Mutex<T>>,
+    batch: Vec<SequencedMediaFrame>,
+    delivery: DeliveryDriver<&'a mut S>,
+    controls: Option<&'ctrl mut mpsc::Receiver<ClientControl>>,
+    state: SegmentedControlState,
+}
+
+impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
+    SegmentedDriver<'a, 'ctrl, B, T, S>
+{
+    pub fn new(
+        config: SegmentedConfig<'a>,
+        http: HttpClient<B>,
+        tap: T,
+        sink: &'a mut S,
+        controls: Option<&'ctrl mut mpsc::Receiver<ClientControl>>,
+    ) -> ClientUtilsResult<Self> {
+        Ok(Self {
+            delivery: DeliveryDriver::new(sink, config.session.delivery, false)?,
+            config,
+            http,
+            tap: Arc::new(Mutex::new(tap)),
+            batch: Vec::with_capacity(16),
+            controls,
+            state: SegmentedControlState::default(),
+        })
+    }
+
+    /// Active requests run to a boundary. Only uncommitted probes can be interrupted.
+    pub fn running(&mut self) -> ClientUtilsResult<bool> {
+        if self.config.session.cancellation.is_cancelled() {
+            return Err(ClientUtilsError::Cancelled);
+        }
+        Ok(drain_ready_controls(&mut self.controls, &mut self.state))
+    }
+
+    pub fn take_pending_layer(&mut self) -> Option<Option<String>> {
+        self.state.take_pending_layer()
+    }
+
+    pub async fn drain(&mut self) -> ClientUtilsResult<()> {
+        drain_delivery_interruptible(
+            &mut self.delivery,
+            self.config.session,
+            &mut self.controls,
+            &mut self.state,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Return any unexpired delay when a layer control interrupts a pending reload.
+    pub async fn wait_reload(&mut self, delay: Duration) -> ClientUtilsResult<Option<Duration>> {
+        let start = tokio::time::Instant::now();
+        let deadline = start.checked_add(delay).ok_or_else(|| {
+            ClientUtilsError::HttpProtocol("manifest reload exceeds the timer range".into())
+        })?;
+        match wait_with_delivery(
+            tokio::time::sleep_until(deadline),
+            true,
+            &mut self.delivery,
+            self.config.session,
+            &mut self.controls,
+            &mut self.state,
+        )
+        .await?
+        {
+            Wait::Done(()) => Ok(Some(Duration::ZERO)),
+            Wait::LayerSwitch => Ok(Some(delay.saturating_sub(start.elapsed()))),
+            Wait::Stopped => Ok(None),
+        }
+    }
+
+    fn headers(&self, accept: &str) -> Vec<(String, String)> {
+        let mut headers = Vec::with_capacity(self.config.extra_headers.len() + 2);
+        headers.push(("Accept".to_owned(), accept.to_owned()));
+        headers.extend(self.config.extra_headers.iter().cloned());
+        headers
+    }
+
+    /// Setup treats a stop as cancellation. Once a stream is active, stopping is a clean exit.
+    pub async fn setup(&mut self, url: &Url) -> HttpFmp4ClientResult<(Url, Bytes)> {
+        let headers = self.headers(self.config.manifest_accept);
+        let idle = self.config.idle_timeout;
+        let request = self.http.execute_with_tap(
+            url,
+            HttpMethod::Get,
+            headers,
+            Bytes::new(),
+            self.tap.clone(),
+        );
+        self.config
+            .session
+            .setup(&mut self.controls, async {
+                let (final_url, head, mut conn) = timeout(idle, request)
+                    .await
+                    .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??;
+                if head.status != 200 {
+                    return Err(HttpFmp4ClientError::UnexpectedHttpStatus {
+                        status: head.status,
+                    });
+                }
+                let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
+                Ok((final_url, body))
+            })
+            .await
+    }
+
+    /// Blocking LL-HLS requests can be interrupted by a layer change. The protocol
+    /// engine decides whether to retry the old target or select another playlist.
+    pub async fn manifest(
+        &mut self,
+        url: &Url,
+        blocking_timeout: Option<Duration>,
+    ) -> HttpFmp4ClientResult<ManifestFetchOutcome> {
+        self.manifest_with_interrupt(url, blocking_timeout, blocking_timeout.is_some())
+            .await
+    }
+
+    /// Fetch a manifest or candidate rendition probe, optionally allowing a queued
+    /// [`ClientControl::SelectLayer`] command to abort the in-flight HTTP request.
+    pub async fn manifest_with_interrupt(
+        &mut self,
+        url: &Url,
+        blocking_timeout: Option<Duration>,
+        interruptible: bool,
+    ) -> HttpFmp4ClientResult<ManifestFetchOutcome> {
+        let headers = self.headers(self.config.manifest_accept);
+        let idle = self.config.idle_timeout;
+        let head_timeout = blocking_timeout.unwrap_or(idle).max(idle);
+        let http = &self.http;
+        let request = http.execute_with_tap(
+            url,
+            HttpMethod::Get,
+            headers,
+            Bytes::new(),
+            self.tap.clone(),
+        );
+        let operation = async {
+            let (final_url, head, mut conn) = timeout(head_timeout, request)
+                .await
+                .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(head_timeout))??;
+            if blocking_timeout.is_some() && matches!(head.status, 400 | 501) {
+                return Ok(ManifestFetchOutcome::BlockingReloadRejected);
+            }
+            if head.status != 200 {
+                return Err(HttpFmp4ClientError::UnexpectedHttpStatus {
+                    status: head.status,
+                });
+            }
+            let body = read_manifest(&mut conn, self.config.max_manifest_bytes, idle).await?;
+            Ok(ManifestFetchOutcome::Ok { final_url, body })
+        };
+        match wait_with_delivery(
+            operation,
+            interruptible,
+            &mut self.delivery,
+            self.config.session,
+            &mut self.controls,
+            &mut self.state,
+        )
+        .await?
+        {
+            Wait::Done(result) => result,
+            Wait::Stopped => Ok(ManifestFetchOutcome::Stopped),
+            Wait::LayerSwitch => Ok(ManifestFetchOutcome::LayerSwitchInterrupted),
+        }
+    }
+
+    /// A successful HTTP response commits progress only after the expected
+    /// initialization or media evidence and a complete box boundary.
+    pub async fn segment(
+        &mut self,
+        url: &Url,
+        byte_range: Option<ByteSliceRange>,
+        kind: SegmentKind,
+        mut input: TrackInput<'_>,
+    ) -> HttpFmp4ClientResult<SegmentStreamOutcome> {
+        input.continuation.start_probe(
+            tokio::time::Instant::now().into_std(),
+            self.config.session.delivery.limits(),
+        );
+        match self.read_segment(url, byte_range, kind, &mut input).await {
+            // The active decoder is still usable until the candidate has
+            // emitted its first access point. Never absorb a Sink failure.
+            Err(SegmentFailure::Response(_)) | Ok(SegmentStreamOutcome::Missing)
+                if !input.continuation.active() =>
+            {
+                Ok(SegmentStreamOutcome::ProbeRejected)
+            }
+            Err(SegmentFailure::Response(err) | SegmentFailure::Session(err)) => Err(err),
+            Ok(outcome) => Ok(outcome),
+        }
+    }
+
+    async fn read_segment(
+        &mut self,
+        url: &Url,
+        byte_range: Option<ByteSliceRange>,
+        kind: SegmentKind,
+        input: &mut TrackInput<'_>,
+    ) -> Result<SegmentStreamOutcome, SegmentFailure> {
+        let init_before = input.demux.init_boxes_received();
+        let fragments_before = input.demux.fragments_received();
+        let samples_before = input.demux.media_samples_received();
+        let max_bytes = self.config.max_segment_bytes;
+        let expected_range = if let Some(br) = byte_range {
+            let len = usize::try_from(br.length).map_err(|_| {
+                ClientUtilsError::HttpProtocol("BYTERANGE length exceeds addressable memory".into())
+            })?;
+            let start = usize::try_from(br.offset).map_err(|_| {
+                ClientUtilsError::HttpProtocol("BYTERANGE offset exceeds addressable memory".into())
+            })?;
+            let end = start.checked_add(len).ok_or_else(|| {
+                ClientUtilsError::HttpProtocol("BYTERANGE start+length overflow".into())
+            })?;
+            Some((start, end, len))
+        } else {
+            None
+        };
+
+        let mut headers = self.headers(self.config.segment_accept);
+        if let Some(br) = byte_range {
+            let end = br.offset.saturating_add(br.length.saturating_sub(1));
+            headers.push(("Range".to_owned(), format!("bytes={}-{end}", br.offset)));
+        }
+        let request = self.http.execute_with_tap(
+            url,
+            HttpMethod::Get,
+            headers,
+            Bytes::new(),
+            self.tap.clone(),
+        );
+        let (_, head, mut conn) = match wait_segment_io(
+            request,
+            &input.continuation,
+            &self.config,
+            &mut self.delivery,
+            &mut self.controls,
+            &mut self.state,
+        )
+        .await?
+        {
+            Wait::Done(response) => response,
+            Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected),
+            Wait::Stopped => return Ok(SegmentStreamOutcome::Stopped),
+        };
+        if head.status == 404 && kind == SegmentKind::Media {
+            return Ok(SegmentStreamOutcome::Missing);
+        }
+        if !(head.status == 200 || (byte_range.is_some() && head.status == 206)) {
+            return Err(HttpFmp4ClientError::UnexpectedHttpStatus {
+                status: head.status,
+            }
+            .into());
+        }
+        let mut raw_body_bytes = 0usize;
+        if input.primary
+            && input.continuation.active()
+            && *input.awaiting_video_keyframe
+            && kind == SegmentKind::Media
+        {
+            self.delivery.require_video_keyframe();
+        }
+        loop {
+            let chunk = match wait_segment_io(
+                conn.next_body_chunk(),
+                &input.continuation,
+                &self.config,
+                &mut self.delivery,
+                &mut self.controls,
+                &mut self.state,
+            )
+            .await?
+            {
+                Wait::Done(Some(chunk)) => chunk,
+                Wait::Done(None) => break,
+                Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected),
+                Wait::Stopped => return Ok(SegmentStreamOutcome::Stopped),
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            if let Some(counter) = input.chunk_counter.as_deref_mut() {
+                *counter = counter.saturating_add(1);
+            }
+            let prev_raw = raw_body_bytes;
+            raw_body_bytes = raw_body_bytes.saturating_add(chunk.len());
+            let max_allowed = match (head.status, expected_range) {
+                (200, Some((_, end, _))) => max_bytes.max(end),
+                _ => max_bytes,
+            };
+            if raw_body_bytes > max_allowed {
+                return Err(ClientUtilsError::HttpProtocol(format!(
+                    "HTTP segment response body exceeded max_bytes ({max_allowed})"
+                ))
+                .into());
+            }
+
+            let effective_slice: &[u8] = match (head.status, expected_range) {
+                (200, Some((start, end, _))) => {
+                    let chunk_start = prev_raw;
+                    let chunk_end = raw_body_bytes;
+                    if chunk_end <= start || chunk_start >= end {
+                        continue;
+                    }
+                    let rel_start = start.saturating_sub(chunk_start);
+                    let rel_end = end.min(chunk_end) - chunk_start;
+                    &chunk[rel_start..rel_end]
+                }
+                _ => &chunk,
+            };
+
+            for piece in effective_slice.chunks(DEMUX_CHUNK_STEP_BYTES) {
+                self.batch.clear();
+                let previous_init = input.demux.init_boxes_received();
+                let was_active = input.continuation.active();
+                // A body and a newer control may become ready in the same poll.
+                if !was_active {
+                    if !self
+                        .running()
+                        .map_err(|err| SegmentFailure::Session(err.into()))?
+                    {
+                        return Ok(SegmentStreamOutcome::Stopped);
+                    }
+                    if self.state.has_pending_layer() {
+                        return Ok(SegmentStreamOutcome::ProbeRejected);
+                    }
+                }
+                let decoded = input.push(
+                    piece,
+                    tokio::time::Instant::now().into_std(),
+                    &mut self.tap,
+                    &mut self.batch,
+                );
+                if !input.continuation.active() {
+                    if input.continuation.rejected() || decoded.is_err() {
+                        return Ok(SegmentStreamOutcome::ProbeRejected);
+                    }
+                    continue;
+                }
+                if input.primary
+                    && (!was_active || input.demux.init_boxes_received() > previous_init)
+                    && let Some(info) = input.demux.file_info()
+                {
+                    self.delivery.set_video_track(info.video_codec.is_some());
+                    if *input.awaiting_video_keyframe {
+                        self.delivery.require_video_keyframe();
+                    }
+                }
+                if !offer_decoded_prefix(
+                    decoded,
+                    &mut self.delivery,
+                    &mut self.batch,
+                    self.config.session,
+                    &mut self.controls,
+                    &mut self.state,
+                )
+                .await
+                .map_err(SegmentFailure::Session)?
+                {
+                    return Ok(SegmentStreamOutcome::Stopped);
+                }
+            }
+        }
+        if let Some((start, end, expected_len)) = expected_range {
+            if head.status == 206 && raw_body_bytes != expected_len {
+                return Err(ClientUtilsError::HttpProtocol(format!(
+                    "HTTP 206 Partial Content length {} did not match requested BYTERANGE {}",
+                    raw_body_bytes, expected_len
+                ))
+                .into());
+            }
+            if head.status == 200 && raw_body_bytes < end {
+                return Err(ClientUtilsError::HttpProtocol(format!(
+                    "HTTP 200 body ({} B) shorter than requested BYTERANGE ({}..{})",
+                    raw_body_bytes, start, end
+                ))
+                .into());
+            }
+        }
+
+        if !input.demux.is_at_box_boundary() {
+            return Err(
+                HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::InvalidFragment(
+                    "truncated ISO BMFF box at end of segment response".into(),
+                ))
+                .into(),
+            );
+        }
+
+        match kind {
+            SegmentKind::Initialization if input.demux.init_boxes_received() <= init_before => Err(
+                HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::InvalidFragment(
+                    "empty or missing moov in initialization segment".into(),
+                ))
+                .into(),
+            ),
+            SegmentKind::Media
+                if input.demux.fragments_received() <= fragments_before
+                    || input.demux.media_samples_received() <= samples_before =>
+            {
+                Ok(SegmentStreamOutcome::Missing)
+            }
+            _ => Ok(SegmentStreamOutcome::Completed),
+        }
+    }
+}
+
+// Distinguish where an error came from. Network reads and a user-provided
+// Sink can both return ClientUtilsError::Io.
+enum SegmentFailure {
+    Response(HttpFmp4ClientError),
+    Session(HttpFmp4ClientError),
+}
+
+impl From<HttpFmp4ClientError> for SegmentFailure {
+    fn from(error: HttpFmp4ClientError) -> Self {
+        Self::Response(error)
+    }
+}
+
+impl From<ClientUtilsError> for SegmentFailure {
+    fn from(error: ClientUtilsError) -> Self {
+        Self::Response(error.into())
+    }
+}
+
+async fn wait_segment_io<O, S: FrameSink>(
+    operation: impl Future<Output = ClientUtilsResult<O>>,
+    continuation: &SegmentContinuation<'_>,
+    config: &SegmentedConfig<'_>,
+    delivery: &mut DeliveryDriver<&mut S>,
+    controls: &mut Option<&mut mpsc::Receiver<ClientControl>>,
+    state: &mut SegmentedControlState,
+) -> Result<Wait<O>, SegmentFailure> {
+    let limit =
+        continuation.read_timeout(tokio::time::Instant::now().into_std(), config.idle_timeout);
+    if limit.is_zero() {
+        return Err(HttpFmp4ClientError::ReadIdleTimeout(limit).into());
+    }
+    let result = wait_with_delivery(
+        timeout(limit, operation),
+        !continuation.active(),
+        delivery,
+        config.session,
+        controls,
+        state,
+    )
+    .await
+    .map_err(|err| SegmentFailure::Session(err.into()))?;
+    match result {
+        Wait::Done(value) => {
+            Ok(Wait::Done(value.map_err(|_| {
+                HttpFmp4ClientError::ReadIdleTimeout(limit)
+            })??))
+        }
+        Wait::LayerSwitch => Ok(Wait::LayerSwitch),
+        Wait::Stopped => Ok(Wait::Stopped),
+    }
+}
+
+enum Wait<O> {
+    Done(O),
+    LayerSwitch,
+    Stopped,
+}
+
+async fn wait_with_delivery<O, S: FrameSink>(
+    operation: impl Future<Output = O>,
+    interruptible: bool,
+    delivery: &mut DeliveryDriver<&mut S>,
+    session: &SessionOptions,
+    controls: &mut Option<&mut mpsc::Receiver<ClientControl>>,
+    state: &mut SegmentedControlState,
+) -> ClientUtilsResult<Wait<O>> {
+    tokio::pin!(operation);
+    let mut completed = None;
+    loop {
+        if session.cancellation.is_cancelled() {
+            return Err(ClientUtilsError::Cancelled);
+        }
+        if !drain_ready_controls(controls, state) {
+            return Ok(Wait::Stopped);
+        }
+        if interruptible && state.has_pending_layer() {
+            return Ok(Wait::LayerSwitch);
+        }
+        // Polling the HTTP operation can itself make cancellation or a
+        // replacement ready. Apply the same guard before returning its
+        // result, including an error, without polling a completed future.
+        if let Some(output) = completed {
+            return Ok(Wait::Done(output));
+        }
+        tokio::select! {
+            _ = session.cancellation.cancelled() => return Err(ClientUtilsError::Cancelled),
+            command = recv_control(controls) => {
+                if let Some(command) = command { state.record_control(command); }
+            }
+            result = delivery.progress() => {
+                if result? == DeliveryProgress::ConsumerClosed { return Ok(Wait::Stopped); }
+            }
+            output = &mut operation => completed = Some(output),
+        }
+    }
+}
+
+async fn read_manifest<C: HttpClientConnection>(
+    conn: &mut C,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> HttpFmp4ClientResult<Bytes> {
+    let mut acc = BytesMut::new();
+    loop {
+        let next = timeout(idle_timeout, conn.next_body_chunk())
+            .await
+            .map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle_timeout))??;
+        let Some(chunk) = next else {
+            return Ok(acc.freeze());
+        };
+        if acc.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ClientUtilsError::HttpProtocol(format!(
+                "HTTP response body exceeded max_bytes ({max_bytes})"
+            ))
+            .into());
+        }
+        acc.extend_from_slice(&chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::segmented::{AccessPointProbe, tests::build_240_frame_4s_60fps_batch};
+
+    #[tokio::test]
+    async fn an_interrupt_queued_by_the_final_poll_precedes_the_candidate_response() {
+        let session = SessionOptions::ordered();
+        let (mut sink, _rx) = client_utils::sink::frame_channel(1);
+        let mut delivery = DeliveryDriver::new(&mut sink, session.delivery, false).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut state = SegmentedControlState::default();
+        for status in [200, 404, 500] {
+            let response = async {
+                tx.try_send(ClientControl::SelectLayer("replacement".into()))
+                    .unwrap();
+                status
+            };
+            let result = wait_with_delivery(
+                response,
+                true,
+                &mut delivery,
+                &session,
+                &mut Some(&mut rx),
+                &mut state,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Wait::LayerSwitch));
+            assert_eq!(state.take_pending_layer(), Some(Some("replacement".into())));
+        }
+        let cancelled = wait_with_delivery(
+            async {
+                session.cancellation.cancel();
+            },
+            true,
+            &mut delivery,
+            &session,
+            &mut Some(&mut rx),
+            &mut state,
+        )
+        .await;
+        assert!(matches!(cancelled, Err(ClientUtilsError::Cancelled)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speculative_reads_share_one_deadline_and_only_response_errors_can_fall_back() {
+        let session = SessionOptions::ordered();
+        let config = SegmentedConfig {
+            session: &session,
+            extra_headers: &[],
+            manifest_accept: "",
+            segment_accept: "",
+            idle_timeout: Duration::from_secs(30),
+            max_manifest_bytes: 1024,
+            max_segment_bytes: 1024,
+        };
+        let mut sink = Box::pin(futures::sink::unfold(
+            (),
+            |(), _: SequencedMediaFrame| async {
+                Err::<(), _>(ClientUtilsError::Io(std::io::Error::other("sink")))
+            },
+        ));
+        let mut delivery = DeliveryDriver::new(&mut sink, session.delivery, false).unwrap();
+        let mut probe = AccessPointProbe::default();
+        let mut input = SegmentContinuation::default().with_access_point_probe(&mut probe);
+        let start = tokio::time::Instant::now();
+        let limits = session.delivery.limits();
+        input.start_probe(start.into_std(), limits);
+        let mut state = SegmentedControlState::default();
+        let mut control = None;
+        let disconnect =
+            async { Err::<(), _>(ClientUtilsError::Io(std::io::Error::other("body"))) };
+        let network = wait_segment_io(
+            disconnect,
+            &input,
+            &config,
+            &mut delivery,
+            &mut control,
+            &mut state,
+        )
+        .await;
+        assert!(matches!(
+            network,
+            Err(SegmentFailure::Response(HttpFmp4ClientError::ClientUtils(
+                ClientUtilsError::Io(_)
+            )))
+        ));
+
+        // The same error while draining the old layer is terminal for the session.
+        delivery
+            .offer(build_240_frame_4s_60fps_batch().remove(0))
+            .unwrap();
+        let sink_failure = wait_segment_io::<(), _>(
+            std::future::pending(),
+            &input,
+            &config,
+            &mut delivery,
+            &mut control,
+            &mut state,
+        )
+        .await;
+        assert!(matches!(
+            sink_failure,
+            Err(SegmentFailure::Session(HttpFmp4ClientError::ClientUtils(
+                ClientUtilsError::Io(_)
+            )))
+        ));
+
+        let (mut sink, _rx) = client_utils::sink::frame_channel(1);
+        let mut delivery = DeliveryDriver::new(&mut sink, session.delivery, false).unwrap();
+        tokio::time::advance(limits.max_age() / 2).await;
+        input.start_probe(tokio::time::Instant::now().into_std(), limits);
+        let stale = wait_segment_io::<(), _>(
+            std::future::pending(),
+            &input,
+            &config,
+            &mut delivery,
+            &mut control,
+            &mut state,
+        )
+        .await;
+        assert!(matches!(
+            stale,
+            Err(SegmentFailure::Response(
+                HttpFmp4ClientError::ReadIdleTimeout(_)
+            ))
+        ));
+        assert_eq!(start.elapsed(), limits.max_age());
+    }
+}

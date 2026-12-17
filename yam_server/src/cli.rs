@@ -25,6 +25,22 @@ pub struct AppCli {
     #[arg(long, value_name = "HTTP_PORT")]
     pub http_port: Option<u16>,
 
+    /// Override HTTP-fMP4 fragment mode (`low-latency` or `every-keyframe`)
+    #[arg(long, value_name = "MODE")]
+    pub fmp4_fragment_mode: Option<String>,
+
+    /// Override CMAF packager sliding window length in segments (HLS/DASH)
+    #[arg(long, value_name = "SEGMENTS")]
+    pub cmaf_window_segments: Option<usize>,
+
+    /// Override CMAF packager target segment duration in milliseconds
+    #[arg(long, value_name = "MS")]
+    pub cmaf_target_segment_duration_ms: Option<u64>,
+
+    /// Override CMAF packager target partial segment duration in milliseconds
+    #[arg(long, value_name = "MS")]
+    pub cmaf_part_target_duration_ms: Option<u64>,
+
     /// Override RTSP server listen port
     #[arg(long, value_name = "RTSP_PORT")]
     pub rtsp_port: Option<u16>,

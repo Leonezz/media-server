@@ -44,6 +44,47 @@ fn encode_server_msg(msg: RtspMessage) -> BytesMut {
 }
 
 #[test]
+fn pausing_input_preserves_write_stall_and_restarts_only_the_read_watchdog() {
+    let now = Instant::now();
+    let read = Duration::from_secs(1);
+    let write = Duration::from_secs(3);
+    let mut engine = RtspClientEngine::new_play(
+        RtspTargetUrl::parse("rtsp://127.0.0.1/live/sample").unwrap(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        RtspClientEngineConfig {
+            read_timeout: read,
+            write_timeout: write,
+            ..Default::default()
+        },
+        ClockAnchor::new(now, UNIX_EPOCH),
+        now,
+    );
+    let mut tap = MemoryTap::new();
+    engine.step(now, &mut tap).unwrap();
+    assert_eq!(engine.poll_timeout(), Some(now + read));
+    engine.pause_read_idle();
+    assert_eq!(engine.poll_timeout(), Some(now + write));
+    assert_eq!(
+        engine.handle_timeout(now + read, 1.0, &mut tap).unwrap(),
+        None
+    );
+    assert_eq!(
+        engine.handle_timeout(now + write, 1.0, &mut tap).unwrap(),
+        Some(RtspClientTimeout::WriteStall)
+    );
+    drain_client_messages(&mut engine, now + write);
+    assert_eq!(engine.poll_timeout(), None);
+    engine.resume_read_idle(now + write);
+    assert_eq!(engine.poll_timeout(), Some(now + write + read));
+    assert_eq!(
+        engine
+            .handle_timeout(now + write + read, 1.0, &mut tap)
+            .unwrap(),
+        Some(RtspClientTimeout::ReadIdle)
+    );
+}
+
+#[test]
 fn only_matching_final_responses_advance_the_dialog() {
     let now = Instant::now();
     let mut engine = RtspClientEngine::new_play(

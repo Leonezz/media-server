@@ -50,6 +50,7 @@ pub(super) struct Egress {
     pub(super) subscription: Subscription,
     packager: MoqEgressEngine,
     tracks: Vec<SubscriberTrack>,
+    ended: bool,
 }
 
 impl Egress {
@@ -63,11 +64,39 @@ impl Egress {
             subscription,
             packager: MoqEgressEngine::default(),
             tracks: Vec::new(),
+            ended: false,
         };
         out.dispatch_pending(moqt, None)?;
         // An empty snapshot is valid. The session loop will receive the first
         // frame without delaying QUIC timers or unrelated request streams.
         Ok(out)
+    }
+
+    pub(super) const fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    pub(super) fn mark_ended(&mut self, moqt: &mut MoqtSessionEngine) {
+        self.ended = true;
+        moqt.set_evict_stale_video_groups(false);
+        for track in self.tracks.iter_mut().filter(|track| track.objects == 0) {
+            for object in self.packager.final_cached_group(track.kind) {
+                track.send(moqt, &object);
+            }
+        }
+        moqt.finish_all_subgroups();
+    }
+
+    pub(super) fn has_unclaimed_media(&self) -> bool {
+        [MoqStandardTrackKind::Video, MoqStandardTrackKind::Audio]
+            .into_iter()
+            .any(|kind| {
+                self.packager.largest_location(kind).is_some()
+                    && !self
+                        .tracks
+                        .iter()
+                        .any(|track| track.kind == kind && track.objects > 0)
+            })
     }
 
     pub(super) fn subscribe(
@@ -92,11 +121,19 @@ impl Egress {
             bytes: 0,
         };
         if request.filter() != SubscriptionFilter::NextGroupStart {
-            for object in self.packager.latest_cached_group(kind) {
+            let objects = if self.ended {
+                self.packager.final_cached_group(kind)
+            } else {
+                self.packager.latest_cached_group(kind)
+            };
+            for object in objects {
                 track.send(moqt, &object);
             }
         }
         self.tracks.push(track);
+        if self.ended {
+            moqt.finish_all_subgroups();
+        }
     }
 
     pub(super) fn is_subscribed(&self, request_id: RequestId) -> bool {

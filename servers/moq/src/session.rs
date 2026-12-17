@@ -27,6 +27,10 @@ use crate::{
     obs::MoqSessionObs,
 };
 
+// Bound the final QUIC acknowledgement wait even if unrelated control
+// traffic keeps the connection alive after the publication has ended.
+const SUBSCRIPTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub enum SessionInput {
     ConnectionEvent(Box<ConnectionEvent>),
 }
@@ -48,11 +52,13 @@ pub struct MoqSessionTask {
     obs_hub: ObservabilityHub,
     bindings: SessionBindings,
     admissions: binding::Admissions,
+    drain_until: Option<time::Instant>,
 }
 
 impl MoqSessionTask {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        now: Instant,
         handle: ConnectionHandle,
         peer_addr: SocketAddr,
         conn: Connection,
@@ -71,13 +77,14 @@ impl MoqSessionTask {
             handle,
             udp_v4,
             udp_v6,
-            driver: QuicMoqConnectionDriver::new(conn, wt_path_prefix, moqt_cfg),
+            driver: QuicMoqConnectionDriver::new(now, conn, wt_path_prefix, moqt_cfg),
             rx,
             control,
             ep_tx,
             obs_hub,
             bindings: SessionBindings::new(peer_addr, center, auth),
             admissions: binding::Admissions::default(),
+            drain_until: None,
         }
     }
 
@@ -87,6 +94,7 @@ impl MoqSessionTask {
         stats_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
         let mut close_reason = "closed";
+        let mut handoff_until = None;
 
         // Initial drive for server handshake flight
         let (terminated, mut next_deadline) = self.step_and_flush(&mut tx_buf).await;
@@ -100,6 +108,34 @@ impl MoqSessionTask {
             if expiry.is_some_and(|deadline| time::Instant::now() >= deadline) {
                 close_reason = "grant_expired";
                 break;
+            }
+            if let Some(deadline) = self.drain_until {
+                let now = time::Instant::now();
+                if !self.driver.has_pending_subgroups() && self.admissions.is_idle() {
+                    // A catalog ACK can precede the track requests it enabled.
+                    // Give the peer one bounded opportunity to claim the
+                    // remaining tracks. Repeated requests cannot restart it.
+                    let until = *handoff_until.get_or_insert_with(|| {
+                        now.checked_add(self.driver.subscription_handoff_window())
+                            .unwrap_or(deadline)
+                            .min(deadline)
+                    });
+                    if now >= until
+                        || !self
+                            .bindings
+                            .egress()
+                            .is_some_and(Egress::has_unclaimed_media)
+                    {
+                        close_reason = "upstream_ended";
+                        break;
+                    }
+                    next_deadline =
+                        Some(next_deadline.map_or(until.into_std(), |dl| dl.min(until.into_std())));
+                }
+                if now >= deadline {
+                    close_reason = "upstream_failed";
+                    break;
+                }
             }
             let sleep_fut = async {
                 match next_deadline {
@@ -119,7 +155,7 @@ impl MoqSessionTask {
                         close_reason = "server_shutdown";
                         break;
                     };
-                    self.driver.handle_connection_event(event);
+                    self.driver.handle_connection_event(Instant::now(), event);
                 }
                 result = self.admissions.next() => {
                     if let Some(moqt)=self.driver.moqt_mut(){
@@ -129,7 +165,14 @@ impl MoqSessionTask {
                 maybe_in = self.rx.recv() => {
                     match maybe_in {
                         Some(SessionInput::ConnectionEvent(ev)) => {
-                            self.driver.handle_connection_event(*ev);
+                            self.driver.handle_connection_event(Instant::now(), *ev);
+                            for _ in 0..32 {
+                                let Ok(SessionInput::ConnectionEvent(next_ev)) = self.rx.try_recv()
+                                else {
+                                    break;
+                                };
+                                self.driver.handle_connection_event(Instant::now(), *next_ev);
+                            }
                         }
                         None => {
                             close_reason = "server_shutdown";
@@ -137,25 +180,30 @@ impl MoqSessionTask {
                         }
                     }
                 }
-                maybe_frame = recv_egress_frame(egress) => {
-                    let frame = match maybe_frame {
-                        Ok(Some(frame)) => frame,
+                maybe_frame = recv_egress_frame(egress), if self.drain_until.is_none() => {
+                    match maybe_frame {
+                        Ok(Some(frame)) => {
+                            if let Some(moqt) = self.driver.moqt_mut()
+                                && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
+                            {
+                                tracing::warn!(%error, "MoQ subscription failed");
+                                close_reason = "upstream_failed";
+                                break;
+                            }
+                        }
                         Ok(None) => {
-                            close_reason = "upstream_ended";
-                            break;
+                            // CONNECTION_CLOSE is not ordered after stream data.
+                            // Only signal clean EOF after the peer ACKs the tail.
+                            if let Some(moqt) = self.driver.moqt_mut() {
+                                self.bindings.mark_egress_ended(moqt);
+                            }
+                            self.drain_until = Some(time::Instant::now() + SUBSCRIPTION_DRAIN_TIMEOUT);
                         }
                         Err(error) => {
                             tracing::warn!(%error, "MoQ subscription failed");
                             close_reason = "upstream_failed";
                             break;
                         }
-                    };
-                    if let Some(moqt) = self.driver.moqt_mut()
-                        && let Err(error) = self.bindings.dispatch_batch(moqt, frame)
-                    {
-                        tracing::warn!(%error, "MoQ subscription failed");
-                        close_reason = "upstream_failed";
-                        break;
                     }
                 }
                 maybe_ctrl = recv_ingest_control(ingest) => {
@@ -177,7 +225,10 @@ impl MoqSessionTask {
             }
 
             let (done, dl) = self.step_and_flush(&mut tx_buf).await;
-            next_deadline = dl;
+            next_deadline = dl
+                .into_iter()
+                .chain(self.drain_until.map(time::Instant::into_std))
+                .min();
             if done {
                 break;
             }
@@ -232,7 +283,7 @@ impl MoqSessionTask {
             }
 
             let had_moqt_events = !poll.moqt_events.is_empty();
-            if let Some(moqt) = self.driver.moqt_mut() {
+            if had_moqt_events && let Some(moqt) = self.driver.moqt_mut() {
                 for event in poll.moqt_events {
                     self.admissions
                         .dispatch(&mut self.bindings, moqt, now, event);
@@ -244,7 +295,7 @@ impl MoqSessionTask {
 
             let budget_exhausted = self.flush_udp_transmits(Instant::now(), tx_buf).await;
 
-            if poll.is_closed {
+            if poll.close_reason.is_some() {
                 return (true, None);
             }
 

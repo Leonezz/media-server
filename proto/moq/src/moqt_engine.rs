@@ -166,7 +166,14 @@ pub enum MoqtSessionEvent {
         error_code: RequestErrorCode,
         reason: String,
     },
+    /// QUIC can discard all stream bytes on reset, including the header.
+    /// A known FETCH reset is reported as RequestRejected instead.
+    InboundDataReset {
+        subgroup: Option<(FullTrackName, TrackAlias, GroupId, RequestId)>,
+        code: StreamResetErrorCode,
+    },
     InboundObject {
+        request_id: RequestId,
         track: FullTrackName,
         track_alias: TrackAlias,
         group_id: GroupId,
@@ -211,7 +218,24 @@ pub struct MoqtEnginePoll {
 }
 
 #[derive(Debug)]
+struct InboundTrack {
+    track: FullTrackName,
+    // The alias names a track for the whole connection. Its current grant
+    // lasts only until the owning SUBSCRIBE or PUBLISH is withdrawn.
+    request_id: Option<RequestId>,
+}
+
+impl InboundTrack {
+    fn active(&self) -> Option<(RequestId, &FullTrackName)> {
+        self.request_id.map(|id| (id, &self.track))
+    }
+}
+
+#[derive(Debug)]
 struct InboundUniState {
+    // A split stream header must not attach to a request issued after its
+    // first bytes were received. Local request IDs increase monotonically.
+    local_request_end: RequestId,
     buf: BytesMut,
     header: Option<UniStreamHeader>,
     next_expected_obj_id: ObjectId,
@@ -231,6 +255,9 @@ struct ActiveOutboundSubgroup {
 
 pub(crate) const MAX_QUEUED_STREAM_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_PENDING_STREAMS: usize = 1024;
+pub(crate) const MAX_UNRESOLVED_ALIAS_STREAMS: usize = 16;
+pub(crate) const MAX_UNRESOLVED_ALIAS_STREAM_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_UNRESOLVED_ALIAS_TOTAL_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_PENDING_VIDEO_GROUPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 #[derive(Debug, Clone)]
@@ -281,14 +308,16 @@ pub struct MoqtSessionEngine {
     // Track alias registries
     next_egress_alias: u64,
     egress_track_aliases: HashMap<FullTrackName, TrackAlias>,
-    inbound_alias_to_track: HashMap<TrackAlias, FullTrackName>,
+    inbound_alias_to_track: HashMap<TrackAlias, InboundTrack>,
 
     // Data plane streams
     inbound_uni: HashMap<StreamId, InboundUniState>,
+    ignored_inbound_uni: HashSet<StreamId>,
     outbound_subgroups: HashMap<OutboundSubgroupKey, ActiveOutboundSubgroup>,
     stopped_subgroups: HashSet<OutboundSubgroupKey>,
     uni_stream_to_subgroup: HashMap<StreamId, OutboundSubgroupKey>,
     active_video_group_order: VecDeque<OutboundSubgroupKey>,
+    evict_stale_video_groups: bool,
 
     // Telemetry & optional zero-cost WireTap raw control recording
     groups_reset_dropped: u64,
@@ -383,10 +412,12 @@ impl MoqtSessionEngine {
             egress_track_aliases: HashMap::new(),
             inbound_alias_to_track: HashMap::new(),
             inbound_uni: HashMap::new(),
+            ignored_inbound_uni: HashSet::new(),
             outbound_subgroups: HashMap::new(),
             stopped_subgroups: HashSet::new(),
             uni_stream_to_subgroup: HashMap::new(),
             active_video_group_order: VecDeque::new(),
+            evict_stale_video_groups: true,
             groups_reset_dropped: 0,
             requests_rx: 0,
             requests_tx: 0,
@@ -440,8 +471,44 @@ impl MoqtSessionEngine {
         self.setup_completed
     }
 
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub const fn groups_reset_dropped(&self) -> u64 {
         self.groups_reset_dropped
+    }
+
+    pub fn set_evict_stale_video_groups(&mut self, enabled: bool) {
+        self.evict_stale_video_groups = enabled;
+    }
+
+    pub fn has_unfinished_subgroups(&self) -> bool {
+        self.outbound_subgroups.values().any(|s| !s.finished)
+    }
+
+    pub fn is_video_group_window_full(&self) -> bool {
+        self.active_video_group_order.len() >= self.cfg.max_pending_video_groups.get()
+            && self.active_video_group_order.iter().any(|k| {
+                self.outbound_subgroups
+                    .get(k)
+                    .is_some_and(|s| s.finished || s.pending_fin)
+            })
+    }
+
+    pub(crate) fn has_queued_subgroup_actions(&self) -> bool {
+        self.pending_actions.iter().any(|a| {
+            matches!(
+                a,
+                MoqtTransportAction::OpenUniDataStream {
+                    context: OutboundUniContext::Subgroup { .. },
+                    ..
+                }
+            )
+        }) || self
+            .outbound_subgroups
+            .values()
+            .any(|s| s.finished || s.pending_fin)
     }
 
     pub const fn requests_rx(&self) -> u64 {
@@ -711,6 +778,8 @@ impl MoqtSessionEngine {
         self.closed = true;
         self.local.clear();
         self.inbound_fetches.clear();
+        self.inbound_uni.clear();
+        self.ignored_inbound_uni.clear();
         self.pending_actions
             .retain(|action| !matches!(action, MoqtTransportAction::OpenBiRequestStream { .. }));
         self.pending_actions

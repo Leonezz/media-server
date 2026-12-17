@@ -588,6 +588,21 @@ async fn subscription_close_transfers_cleanup_once_even_when_cancelled() {
 }
 
 #[tokio::test]
+async fn invalid_simulcast_layers_never_become_discoverable() {
+    let mut center = StreamCenter::new();
+    let id = source_id("invalid-rid");
+    for rid in [".", ".."] {
+        let mut request = PublishRequest::new(PublishProtocol::WebRTC, id.clone());
+        request.track_ids.simulcast_rids = vec!["low".into(), rid.into()];
+        let (tx, rx) = oneshot::channel();
+        center.process_publish_event(request, Default::default(), tx);
+        assert!(matches!(rx.await.unwrap(), Err(StreamCenterError::InvalidLayer(bad)) if bad==rid));
+        assert!(!center.streams.contains_key(&id));
+    }
+    center.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cancelled_registration_does_not_request_a_keyframe_or_register() {
     let mut center = StreamCenter::new();
     let id = source_id("cancel-before-registration");

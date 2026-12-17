@@ -1,15 +1,19 @@
 //! One admission order for protocol adapters and established connections.
+use std::{sync::Arc, time::Duration};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
+use tokio::{sync::Semaphore, time::Instant};
+use uuid::Uuid;
+
+use stream_types::{LayerSelection, PlaybackOptions};
+
 use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
     AuthRequest, Authenticator, AuthorizedRequest, Decision, Grant, Identity, Intent,
     ManagementAction, MoqOperation, MoqTarget, PlayIntent, PolicyInput, PublicPlayback,
     RequestMeta, ResourceAction, ResourceIntent, RtspRequestLine, Subject, policy::earliest,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
-use tokio::{sync::Semaphore, time::Instant};
-use uuid::Uuid;
 
 #[derive(Debug)]
 struct PublicViewer;
@@ -241,6 +245,47 @@ impl AuthorizedRequest<ResourceIntent> {
     }
 }
 
+impl AuthorizedRequest<PlayIntent> {
+    /// Re-evaluate admission policy when an authorized master/manifest request fans out to a
+    /// fixed simulcast layer (preserving the verified subject, request metadata, and earliest
+    /// grant expiry).
+    pub fn authorize_sub_play(
+        &self,
+        layer: LayerSelection,
+    ) -> Result<AuthorizedRequest<PlayIntent>, AuthError> {
+        if !matches!(self.meta.protocol, AuthProtocol::Hls | AuthProtocol::Dash) {
+            return Err(AuthError::forbidden(
+                "sub-play layer expansion requires HLS or DASH",
+            ));
+        }
+        let options = PlaybackOptions::new(
+            self.payload.options.tracks(),
+            self.payload.options.replay(),
+            layer,
+        )
+        .map_err(|_| AuthError::forbidden("invalid layer"))?;
+        let payload = PlayIntent {
+            stream: self.payload.stream.clone(),
+            options,
+        };
+        let grant = AdmissionService::evaluate(
+            self.policy.as_ref(),
+            &self.meta,
+            payload.action(),
+            Identity {
+                subject: self.grant.subject.clone(),
+                expires_at: self.grant.expires_at,
+            },
+        )?;
+        Ok(AuthorizedRequest {
+            meta: self.meta.clone(),
+            payload,
+            grant,
+            policy: self.policy.clone(),
+        })
+    }
+}
+
 /// The connection owns a verified identity, never the original credential.
 /// Every target (including a repeat) still gets a separate policy decision.
 #[derive(Clone)]
@@ -376,12 +421,19 @@ async fn authorize_request<T: Intent>(
     let allowed = match action {
         Action::Publish(_) => matches!(
             meta.protocol,
-            AuthProtocol::Whip | AuthProtocol::Rtsp | AuthProtocol::Rtmp | AuthProtocol::Moq
+            AuthProtocol::Whip
+                | AuthProtocol::Rtsp
+                | AuthProtocol::Rtmp
+                | AuthProtocol::Moq
+                | AuthProtocol::CmafIngest
         ),
         Action::Play(_) => matches!(
             meta.protocol,
             AuthProtocol::Whep
                 | AuthProtocol::HttpFlv
+                | AuthProtocol::HttpFmp4
+                | AuthProtocol::Hls
+                | AuthProtocol::Dash
                 | AuthProtocol::Rtsp
                 | AuthProtocol::Rtmp
                 | AuthProtocol::Moq

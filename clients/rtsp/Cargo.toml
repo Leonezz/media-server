@@ -30,7 +30,8 @@ media-core = { workspace = true }
 wire-codec = { workspace = true }
 
 [dev-dependencies]
-client-utils = { workspace = true, default-features = false, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+client-utils = { workspace = true, features = ["test-support"] }
 stream-types = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }

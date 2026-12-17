@@ -1,3 +1,5 @@
+use stream_types::{LayerId, LayerSelection};
+
 use super::*;
 #[derive(Debug)]
 struct Policy;
@@ -363,11 +365,259 @@ async fn public_whep_proof_never_grants_publish_management_or_restart() {
             &auth,
             RequestMeta::new(AuthProtocol::Whip, None, None),
             PublishIntent {
-                stream: play.stream
+                stream: play.stream.clone()
             },
             &bearer
         )
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn public_playback_allows_http_fmp4_play_and_denies_cmaf_ingest_publish() {
+    let stream = StreamIdentifier::new("live".into(), "fmp4".into()).unwrap();
+    let allow_public = AdmissionService::public_playback(vec![PlayIntent {
+        stream: stream.clone(),
+        options: Default::default(),
+    }])
+    .unwrap();
+
+    let play_ok = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::HttpFmp4, None, None),
+        PlayIntent {
+            stream: stream.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await;
+    assert!(play_ok.is_ok());
+
+    let hls_play_ok = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::Hls, None, None),
+        PlayIntent {
+            stream: stream.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await;
+    assert!(hls_play_ok.is_ok());
+
+    let dash_play_ok = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::Dash, None, None),
+        PlayIntent {
+            stream: stream.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await;
+    assert!(dash_play_ok.is_ok());
+
+    let publish_denied = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::CmafIngest, None, None),
+        PublishIntent {
+            stream: stream.clone(),
+        },
+        &AuthCredential::None,
+    )
+    .await;
+    assert!(matches!(publish_denied, Err(AuthError::Forbidden { .. })));
+
+    // Auto -> Fixed sub-layer is permitted for HLS/DASH public playback, denied for WHEP.
+    let hls_auto = hls_play_ok.unwrap();
+    assert!(
+        hls_auto
+            .authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap()))
+            .is_ok()
+    );
+    let dash_auto = dash_play_ok.unwrap();
+    assert!(
+        dash_auto
+            .authorize_sub_play(LayerSelection::Fixed(LayerId::new("l".to_owned()).unwrap()))
+            .is_ok()
+    );
+
+    let whep_auto = authorize(
+        &allow_public,
+        RequestMeta::new(AuthProtocol::Whep, None, None),
+        PlayIntent {
+            stream: stream.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        whep_auto.authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap())),
+        Err(AuthError::Forbidden { .. })
+    ));
+
+    // Custom policy restricting layer `h` still rejects unauthorized sub-layers and
+    // returns a bound `AuthorizedRequest<PlayIntent>` inheriting subject + earliest expiry.
+    #[derive(Debug)]
+    struct OnlyLowLayer {
+        parent_ttl: std::time::Duration,
+        sub_ttl: std::time::Duration,
+    }
+    impl Authenticator for OnlyLowLayer {
+        fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            let ttl = self.parent_ttl;
+            Box::pin(async move {
+                Ok(Identity {
+                    subject: Identity::authenticated("iss", "u").subject,
+                    expires_at: Some(Instant::now() + ttl),
+                })
+            })
+        }
+    }
+    impl AccessPolicy for OnlyLowLayer {
+        fn evaluate(&self, input: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            let Action::Play(play) = input.action else {
+                return Ok(Decision::Deny);
+            };
+            match play.options.preferred_layer() {
+                None => Ok(Decision::Allow(Approval::default())),
+                Some("l") => Ok(Decision::Allow(Approval {
+                    expires_at: Some(Instant::now() + self.sub_ttl),
+                    attributes: PublicAttributes::new("low-tier".into()).unwrap(),
+                    ..Default::default()
+                })),
+                Some(_) => Ok(Decision::Deny),
+            }
+        }
+    }
+    let policy = Arc::new(OnlyLowLayer {
+        parent_ttl: std::time::Duration::from_secs(30),
+        sub_ttl: std::time::Duration::from_secs(90),
+    });
+    let layer_auth = AdmissionService::new(policy.clone(), policy);
+    let peer: SocketAddr = "127.0.0.1:8123".parse().unwrap();
+    let master_opts = PlaybackOptions::new(
+        stream_types::TrackSelection::VideoOnly,
+        stream_types::ReplayPolicy::from(2),
+        LayerSelection::Auto,
+    )
+    .unwrap();
+    let master_req = authorize(
+        &layer_auth,
+        RequestMeta::new(AuthProtocol::Hls, Some(peer), Some("sess-1".into())),
+        PlayIntent {
+            stream: stream.clone(),
+            options: master_opts,
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let parent_expiry = master_req.grant().expires_at.unwrap();
+    let sub_req = master_req
+        .authorize_sub_play(LayerSelection::Fixed(LayerId::new("l".to_owned()).unwrap()))
+        .unwrap();
+    assert_eq!(sub_req.meta().request_id, master_req.meta().request_id);
+    assert_eq!(sub_req.meta().protocol, AuthProtocol::Hls);
+    assert_eq!(sub_req.meta().peer_addr, Some(peer));
+    assert_eq!(sub_req.meta().session_id.as_deref(), Some("sess-1"));
+    assert_eq!(sub_req.payload().stream, stream);
+    assert_eq!(
+        sub_req.payload().options.tracks(),
+        stream_types::TrackSelection::VideoOnly
+    );
+    assert_eq!(
+        sub_req.payload().options.replay(),
+        stream_types::ReplayPolicy::from(2)
+    );
+    assert_eq!(sub_req.payload().options.preferred_layer(), Some("l"));
+    assert_eq!(sub_req.grant().subject, master_req.grant().subject);
+    assert_eq!(
+        sub_req.grant().expires_at,
+        Some(parent_expiry),
+        "sub-play grant must inherit earliest expires_at from parent grant"
+    );
+    assert_eq!(sub_req.grant().attributes.label(), Some("low-tier"));
+    assert!(matches!(
+        master_req.authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap())),
+        Err(AuthError::Forbidden { .. })
+    ));
+
+    // Also verify tighter sub-layer policy expiry wins when sub_ttl < parent_ttl.
+    let tighter_sub = Arc::new(OnlyLowLayer {
+        parent_ttl: std::time::Duration::from_secs(90),
+        sub_ttl: std::time::Duration::from_secs(10),
+    });
+    let tighter_auth = AdmissionService::new(tighter_sub.clone(), tighter_sub);
+    let wider_master = authorize(
+        &tighter_auth,
+        RequestMeta::new(AuthProtocol::Dash, Some(peer), None),
+        PlayIntent {
+            stream,
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let tighter_req = wider_master
+        .authorize_sub_play(LayerSelection::Fixed(LayerId::new("l".to_owned()).unwrap()))
+        .unwrap();
+    assert!(
+        tighter_req.grant().expires_at.unwrap() < wider_master.grant().expires_at.unwrap(),
+        "tighter sub-layer approval deadline must narrow grant expiry"
+    );
+
+    // Non-HLS/DASH protocols cannot expand sub-play grants even under permissive policies.
+    let local_dev = AdmissionService::local_development();
+    let loopback = Some("127.0.0.1:9000".parse().unwrap());
+    for proto in [
+        AuthProtocol::Whep,
+        AuthProtocol::HttpFlv,
+        AuthProtocol::HttpFmp4,
+        AuthProtocol::Rtmp,
+    ] {
+        let req = authorize(
+            &local_dev,
+            RequestMeta::new(proto, loopback, None),
+            PlayIntent {
+                stream: StreamIdentifier::new("live".into(), "sim".into()).unwrap(),
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                req.authorize_sub_play(LayerSelection::Fixed(
+                    LayerId::new("h".to_owned()).unwrap()
+                )),
+                Err(AuthError::Forbidden { .. })
+            ),
+            "expected authorize_sub_play to reject {proto:?}"
+        );
+    }
+    for proto in [AuthProtocol::Hls, AuthProtocol::Dash] {
+        let req = authorize(
+            &local_dev,
+            RequestMeta::new(proto, loopback, None),
+            PlayIntent {
+                stream: StreamIdentifier::new("live".into(), "sim".into()).unwrap(),
+                options: Default::default(),
+            },
+            &AuthCredential::None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            req.authorize_sub_play(LayerSelection::Fixed(LayerId::new("h".to_owned()).unwrap()))
+                .is_ok(),
+            "expected authorize_sub_play to permit {proto:?}"
+        );
+    }
 }

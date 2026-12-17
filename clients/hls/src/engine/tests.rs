@@ -1,0 +1,459 @@
+use super::*;
+
+fn init_at(url: &Url, discontinuity_sequence: u64) -> HlsInit {
+    HlsInit {
+        url: url.clone(),
+        byte_range: None,
+        discontinuity_sequence,
+    }
+}
+
+#[test]
+fn hls_engine_selects_layer_preserves_query_tokens_and_prunes_consumed_window() {
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::AutoLowLatency,
+        Some("l".to_owned()),
+        Fmp4StreamDemuxConfig::default(),
+    );
+    let master_url =
+        Url::parse("http://127.0.0.1:8000/hls/v1/live/s/master.m3u8?token=sec123").unwrap();
+    let master_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS=\"vp08\"\n\
+layers/h/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"vp08\"\n\
+layers/l/index.m3u8\n";
+    assert_eq!(
+        {
+            engine
+                .schedule_playlist_for(HlsTrackRole::Primary, &master_url, master_m3u8)
+                .unwrap();
+            engine.next_action()
+        },
+        HlsAction::FetchPlaylist {
+            role: HlsTrackRole::Primary,
+            url: Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/l/index.m3u8?token=sec123")
+                .unwrap(),
+        }
+    );
+
+    let media_url =
+        Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/l/index.m3u8?token=sec123").unwrap();
+    engine.note_segment_fetched(HlsTrackRole::Primary, 1);
+    engine.note_part_fetched(HlsTrackRole::Primary, 2, 0);
+    engine.note_segment_fetched(HlsTrackRole::Primary, 10);
+    let media_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-TARGETDURATION:6\n\
+#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXTINF:6.0,\n\
+seg_10.m4s\n\
+#EXTINF:6.0,\n\
+seg_11.m4s\n";
+    let first = {
+        engine
+            .schedule_playlist_for(HlsTrackRole::Primary, &media_url, media_m3u8)
+            .unwrap();
+        engine.next_action()
+    };
+    let expected_init =
+        Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/l/init.mp4?token=sec123").unwrap();
+    assert_eq!(
+        first,
+        HlsAction::FetchInit {
+            role: HlsTrackRole::Primary,
+            init: HlsInit {
+                url: expected_init.clone(),
+                byte_range: None,
+                discontinuity_sequence: 0,
+            },
+        }
+    );
+    engine.note_init_fetched(HlsTrackRole::Primary, init_at(&expected_init, 0));
+    assert_eq!(
+        engine.next_action(),
+        HlsAction::FetchSegment {
+            role: HlsTrackRole::Primary,
+            url: Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/l/seg_11.m4s?token=sec123")
+                .unwrap(),
+            msn: 11,
+            byte_range: None,
+        }
+    );
+    engine.note_segment_fetched(HlsTrackRole::Primary, 11);
+    // RFC 8216 §6.3.4: advanced standard playlist waits full target_duration (6s, NOT clamped to 2s!),
+    // while unchanged reload waits target_duration / 2 (3s).
+    assert_eq!(
+        engine.next_action(),
+        HlsAction::WaitThenReload {
+            role: HlsTrackRole::Primary,
+            delay: Duration::from_secs(6),
+            url: media_url.clone(),
+        }
+    );
+    assert_eq!(
+        {
+            engine
+                .schedule_playlist_for(HlsTrackRole::Primary, &media_url, media_m3u8)
+                .unwrap();
+            engine.next_action()
+        },
+        HlsAction::WaitThenReload {
+            role: HlsTrackRole::Primary,
+            delay: Duration::from_secs(3),
+            url: media_url.clone(),
+        }
+    );
+    assert!(!engine.primary.consumed_segments.contains(&1));
+    assert!(!engine.primary.consumed_parts.contains(&(2, 0)));
+    assert!(engine.primary.consumed_segments.contains(&10));
+
+    // SelectLayer switches variant immediately to `h` and re-fetches `layers/h/init.mp4`.
+    assert!(engine.set_preferred_layer(Some("h".to_owned())));
+    assert_eq!(
+        engine.next_action(),
+        HlsAction::FetchPlaylist {
+            role: HlsTrackRole::Primary,
+            url: Url::parse("http://127.0.0.1:8000/hls/v1/live/s/layers/h/index.m3u8?token=sec123")
+                .unwrap(),
+        }
+    );
+}
+
+#[test]
+fn ll_hls_schedules_older_full_segments_before_tail_parts_and_handles_byterange_map_and_audio() {
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::AutoLowLatency,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    let master_url = Url::parse("http://127.0.0.1:8000/hls/master.m3u8").unwrap();
+    let master = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"audio/index.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS=\"avc1.42c01e,mp4a.40.2\",AUDIO=\"aud\"\n\
+video/index.m3u8\n";
+    assert_eq!(
+        {
+            engine
+                .schedule_playlist_for(HlsTrackRole::Primary, &master_url, master)
+                .unwrap();
+            engine.next_action()
+        },
+        HlsAction::FetchPlaylist {
+            role: HlsTrackRole::Primary,
+            url: Url::parse("http://127.0.0.1:8000/hls/video/index.m3u8").unwrap(),
+        }
+    );
+
+    // Video playlist: VOD/catch-up with full segment 10 (no parts, byte-range), mid-stream
+    // EXT-X-MAP change before segment 11 (which has parts with arbitrary names), plus trailing part 12.0!
+    let video_url = Url::parse("http://127.0.0.1:8000/hls/video/index.m3u8").unwrap();
+    let video_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:9\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-PART-INF:PART-TARGET=0.5\n\
+#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init1.mp4\",BYTERANGE=\"500@0\"\n\
+#EXT-X-BYTERANGE:1000@500\n\
+#EXTINF:2.0,\n\
+archive.cmfv\n\
+#EXT-X-MAP:URI=\"init2.mp4\"\n\
+#EXT-X-PART:DURATION=1.0,URI=\"seg11.cmfv\",INDEPENDENT=YES,BYTERANGE=\"400@0\"\n\
+#EXT-X-PART:DURATION=1.0,URI=\"seg11.cmfv\",BYTERANGE=\"600\"\n\
+#EXTINF:2.0,\n\
+seg11.cmfv\n\
+#EXT-X-PART:DURATION=0.5,URI=\"tail_0.cmfv\",INDEPENDENT=YES\n\
+#EXT-X-ENDLIST\n";
+
+    // Next action right after ingesting Primary is Audio's initial FetchPlaylist!
+    let next = {
+        engine
+            .schedule_playlist_for(HlsTrackRole::Primary, &video_url, video_m3u8)
+            .unwrap();
+        engine.next_action()
+    };
+    assert_eq!(
+        next,
+        HlsAction::FetchPlaylist {
+            role: HlsTrackRole::Audio,
+            url: Url::parse("http://127.0.0.1:8000/hls/audio/index.m3u8").unwrap(),
+        }
+    );
+
+    let audio_url = Url::parse("http://127.0.0.1:8000/hls/audio/index.m3u8").unwrap();
+    let audio_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"ainit.mp4\"\n\
+#EXTINF:2.0,\n\
+aseg10.cmfa\n\
+#EXT-X-ENDLIST\n";
+
+    let mut actions = Vec::new();
+    let mut cur = {
+        engine
+            .schedule_playlist_for(HlsTrackRole::Audio, &audio_url, audio_m3u8)
+            .unwrap();
+        engine.next_action()
+    };
+    while cur != HlsAction::Finished {
+        actions.push(cur);
+        cur = engine.next_action();
+    }
+
+    assert_eq!(
+        actions,
+        vec![
+            HlsAction::FetchInit {
+                role: HlsTrackRole::Primary,
+                init: HlsInit {
+                    url: Url::parse("http://127.0.0.1:8000/hls/video/init1.mp4").unwrap(),
+                    byte_range: Some(ByteRange {
+                        length: 500,
+                        offset: Some(0),
+                    }),
+                    discontinuity_sequence: 0,
+                },
+            },
+            // Both edit lists must be available before the first media sample.
+            HlsAction::FetchInit {
+                role: HlsTrackRole::Audio,
+                init: HlsInit {
+                    url: Url::parse("http://127.0.0.1:8000/hls/audio/ainit.mp4").unwrap(),
+                    byte_range: None,
+                    discontinuity_sequence: 0,
+                },
+            },
+            HlsAction::FetchSegment {
+                role: HlsTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/hls/video/archive.cmfv").unwrap(),
+                msn: 10,
+                byte_range: Some(ByteRange {
+                    length: 1000,
+                    offset: Some(500),
+                }),
+            },
+            HlsAction::FetchSegment {
+                role: HlsTrackRole::Audio,
+                url: Url::parse("http://127.0.0.1:8000/hls/audio/aseg10.cmfa").unwrap(),
+                msn: 10,
+                byte_range: None,
+            },
+            HlsAction::FetchInit {
+                role: HlsTrackRole::Primary,
+                init: HlsInit {
+                    url: Url::parse("http://127.0.0.1:8000/hls/video/init2.mp4").unwrap(),
+                    byte_range: None,
+                    discontinuity_sequence: 0,
+                },
+            },
+            HlsAction::FetchPart {
+                role: HlsTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/hls/video/seg11.cmfv").unwrap(),
+                msn: 11,
+                part: 0,
+                byte_range: Some(ByteRange {
+                    length: 400,
+                    offset: Some(0),
+                }),
+            },
+            HlsAction::FetchPart {
+                role: HlsTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/hls/video/seg11.cmfv").unwrap(),
+                msn: 11,
+                part: 1,
+                byte_range: Some(ByteRange {
+                    length: 600,
+                    offset: Some(400),
+                }),
+            },
+            HlsAction::FetchPart {
+                role: HlsTrackRole::Primary,
+                url: Url::parse("http://127.0.0.1:8000/hls/video/tail_0.cmfv").unwrap(),
+                msn: 12,
+                part: 0,
+                byte_range: None,
+            },
+        ]
+    );
+}
+
+/// Follow the actual media requests across a switch, including any probes of
+/// the candidate and reloads of the current rendition before it is safe.
+fn ordered_switch_paths(low: &str, high: &str, switch_after: usize) -> Vec<String> {
+    let master = Url::parse("https://example.org/master.m3u8").unwrap();
+    let role = HlsTrackRole::Primary;
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::AutoLowLatency,
+        Some("low".into()),
+        Default::default(),
+    )
+    .with_require_complete(true);
+    engine
+        .schedule_playlist_for(
+            role,
+            &master,
+            "#EXTM3U\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000\nlayers/high/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=500\nlayers/low/index.m3u8\n",
+        )
+        .unwrap();
+    let mut paths = Vec::new();
+    for _ in 0..32 {
+        let url = match engine.next_action() {
+            HlsAction::FetchPlaylist { url, .. } => {
+                let playlist = if url.path().contains("/low/") {
+                    low
+                } else {
+                    high
+                };
+                engine.schedule_playlist_for(role, &url, playlist).unwrap();
+                continue;
+            }
+            HlsAction::FetchInit { init, .. } => {
+                engine.note_init_fetched(role, init);
+                continue;
+            }
+            HlsAction::FetchSegment { url, msn, .. } => {
+                engine.note_segment_fetched(role, msn);
+                url
+            }
+            HlsAction::FetchPart { url, msn, part, .. } => {
+                engine.note_part_fetched(role, msn, part);
+                url
+            }
+            HlsAction::Finished => {
+                assert_eq!(engine.parts_skipped(), 0);
+                return paths;
+            }
+            action => panic!("unexpected action {action:?} after {paths:?}"),
+        };
+        paths.push(url.path().strip_prefix("/layers/").unwrap().to_owned());
+        if paths.len() == switch_after {
+            assert!(engine.set_preferred_layer(Some("high".into())));
+        }
+    }
+    panic!("switch did not converge after {paths:?}")
+}
+
+#[test]
+fn ordered_switch_uses_the_next_segment_before_a_later_queued_part() {
+    let head = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n\
+#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\n10.m4s\n";
+    let tail = "#EXTINF:1,\n11.m4s\n\
+#EXT-X-PART:DURATION=0.5,URI=\"12.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"12.1.m4s\"\n#EXTINF:1,\n12.m4s\n#EXT-X-ENDLIST\n";
+    let low = format!("{head}{tail}");
+    let high = format!(
+        "{head}#EXT-X-PART:DURATION=0.5,URI=\"11.0.m4s\",GAP=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"11.1.m4s\"\n{tail}"
+    );
+    assert_eq!(
+        ordered_switch_paths(&low, &high, 1),
+        ["low/10.m4s", "low/11.m4s", "high/12.0.m4s", "high/12.1.m4s"]
+    );
+}
+
+#[test]
+fn ordered_switch_must_not_close_a_segment_from_the_candidate_part_count() {
+    let head = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n\
+#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n";
+    let tail = "#EXTINF:1,\n10.m4s\n\
+#EXT-X-PART:DURATION=0.5,URI=\"11.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"11.1.m4s\"\n#EXTINF:1,\n11.m4s\n#EXT-X-ENDLIST\n";
+    let low = format!(
+        "{head}#EXT-X-PART:DURATION=0.44,URI=\"10.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.44,URI=\"10.1.m4s\"\n\
+#EXT-X-PART:DURATION=0.12,URI=\"10.2.m4s\"\n{tail}"
+    );
+    let high = format!(
+        "{head}#EXT-X-PART:DURATION=0.5,URI=\"10.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.5,URI=\"10.1.m4s\",INDEPENDENT=YES\n{tail}"
+    );
+    // The first and second candidate boundaries are both later than our cursor.
+    for switch_after in [2, 1] {
+        assert_eq!(
+            ordered_switch_paths(&low, &high, switch_after),
+            [
+                "low/10.0.m4s",
+                "low/10.1.m4s",
+                "low/10.2.m4s",
+                "high/11.0.m4s",
+                "high/11.1.m4s"
+            ]
+        );
+    }
+}
+
+#[test]
+fn ordered_switch_can_finish_an_open_tail_at_a_rounded_extinf_boundary() {
+    let low = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n\
+#EXT-X-PART-INF:PART-TARGET=0.333333\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXT-X-PART:DURATION=0.333333,URI=\"10.0.m4s\",INDEPENDENT=YES\n\
+#EXT-X-PART:DURATION=0.333333,URI=\"10.1.m4s\"\n\
+#EXT-X-PART:DURATION=0.333333,URI=\"10.2.m4s\"\n";
+    let high = format!(
+        "{low}#EXTINF:1.0,\n10.m4s\n\
+#EXT-X-PART:DURATION=0.333333,URI=\"11.0.m4s\",INDEPENDENT=YES\n#EXT-X-ENDLIST\n"
+    );
+    assert_eq!(
+        ordered_switch_paths(low, &high, 3),
+        [
+            "low/10.0.m4s",
+            "low/10.1.m4s",
+            "low/10.2.m4s",
+            "high/11.0.m4s"
+        ]
+    );
+}
+
+mod fixtures;
+mod recovery;
+mod variant_handoff;
+
+#[test]
+fn discontinuity_reopens_same_init_for_full_and_partial_segments() {
+    let url = Url::parse("http://example.test/index.m3u8").unwrap();
+    let role = HlsTrackRole::Primary;
+    for tail in [
+        "#EXTINF:1,\ns1.m4s\n",
+        "#EXT-X-PART:DURATION=0.5,URI=\"s1.0.m4s\",INDEPENDENT=YES\n",
+    ] {
+        let body = format!(
+            "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:1\n#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\ns0.m4s\n#EXT-X-DISCONTINUITY\n{tail}#EXT-X-ENDLIST\n"
+        );
+        let mut engine = HlsPullEngine::new(
+            HlsPullMode::AutoLowLatency,
+            None,
+            Fmp4StreamDemuxConfig::default(),
+        );
+        engine.schedule_playlist_for(role, &url, &body).unwrap();
+        let first = engine.next_action();
+        assert!(matches!(first, HlsAction::FetchInit { .. }));
+        assert!(matches!(
+            engine.next_action(),
+            HlsAction::FetchSegment { msn: 0, .. }
+        ));
+        let HlsAction::FetchInit { mut init, .. } = first else {
+            unreachable!()
+        };
+        assert_eq!(init.discontinuity_sequence, 0);
+        init.discontinuity_sequence = 1;
+        assert_eq!(engine.next_action(), HlsAction::FetchInit { role, init });
+        assert!(matches!(
+            engine.next_action(),
+            HlsAction::FetchSegment { msn: 1, .. }
+                | HlsAction::FetchPart {
+                    msn: 1,
+                    part: 0,
+                    ..
+                }
+        ));
+    }
+}

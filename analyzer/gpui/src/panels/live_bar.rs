@@ -19,14 +19,20 @@ use crate::{components::StatusBadge, stores::AppServices, theme::colors};
 // As the user types, a partial username can parse as the hostname until the
 // "@" arrives. Only show the protocol while editing, even for a valid URL.
 fn stream_protocol(raw: &str) -> Option<LiveProtocol> {
-    let origin = redact_url(raw.trim());
-    let (protocol, _) = LiveProtocol::from_url(&origin).ok()?;
+    let trimmed = raw.trim();
+    if redact_url(trimmed) == "[invalid stream URL]" {
+        return None;
+    }
+    let (protocol, _) = LiveProtocol::from_url(trimmed).ok()?;
     Some(protocol)
 }
 
 fn protocol_label(protocol: LiveProtocol) -> &'static str {
     match protocol {
         LiveProtocol::HttpFlv => "HTTP-FLV",
+        LiveProtocol::HttpFmp4 => "HTTP-fMP4",
+        LiveProtocol::Hls => "HLS",
+        LiveProtocol::Dash => "DASH",
         LiveProtocol::Rtmp => "RTMP",
         LiveProtocol::Rtsp => "RTSP",
         LiveProtocol::Moq => "MoQ",
@@ -67,12 +73,20 @@ fn counts(frames: usize, packets: usize, bytes: usize) -> String {
 // Never put free-form protocol errors (which may quote a signed URL or server
 // response) in a label or tooltip.
 fn failure_reason(error: &str) -> String {
-    if let Some(code) = error
-        .strip_prefix("HTTP-FLV request returned HTTP ")
-        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
-        .filter(|code| (100..600).contains(code))
-    {
-        return format!("HTTP {code} from stream server");
+    for prefix in [
+        "HTTP-FLV request returned HTTP ",
+        "HTTP-fMP4 request returned HTTP ",
+        "HLS request returned HTTP ",
+        "DASH request returned HTTP ",
+        "CMAF request returned HTTP ",
+    ] {
+        if let Some(code) = error
+            .strip_prefix(prefix)
+            .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
+            .filter(|code| (100..600).contains(code))
+        {
+            return format!("HTTP {code} from stream server");
+        }
     }
     let lower = error.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
@@ -187,7 +201,7 @@ impl LiveBar {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Paste an HTTP-FLV, RTMP, RTSP or MoQ URL")
+                .placeholder("Paste an HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP or MoQ URL")
                 .masked(true)
         });
 
@@ -536,6 +550,35 @@ mod tests {
             }
         }
         assert_eq!(connect_command("invalid", true), None);
+
+        for (url, expected) in [
+            (
+                "http://example.org/fmp4/v1/live/cam.mp4",
+                LiveProtocol::HttpFmp4,
+            ),
+            (
+                "https://example.org/live/cam.fmp4?token=secret",
+                LiveProtocol::HttpFmp4,
+            ),
+            (
+                "http://example.org/hls/v1/live/cam/master.m3u8?token=secret",
+                LiveProtocol::Hls,
+            ),
+            (
+                "http://example.org/dash/v1/live/cam/manifest.mpd?token=secret",
+                LiveProtocol::Dash,
+            ),
+            ("https://example.org:4443/moq/live/cam", LiveProtocol::Moq),
+        ] {
+            assert_eq!(stream_protocol(url), Some(expected));
+            assert_eq!(
+                connect_command(url, true),
+                Some(AppCommand::StartLiveCapture {
+                    url: url.to_owned(),
+                    strip_transport: false,
+                })
+            );
+        }
     }
 
     #[test]
@@ -571,6 +614,18 @@ mod tests {
         assert_eq!(
             failure_reason("HTTP-FLV request returned HTTP 403 Forbidden"),
             "HTTP 403 from stream server"
+        );
+        assert_eq!(
+            failure_reason("HTTP-fMP4 request returned HTTP 404 Not Found"),
+            "HTTP 404 from stream server"
+        );
+        assert_eq!(
+            failure_reason("HLS request returned HTTP 401 Unauthorized"),
+            "HTTP 401 from stream server"
+        );
+        assert_eq!(
+            failure_reason("DASH request returned HTTP 503 Service Unavailable"),
+            "HTTP 503 from stream server"
         );
     }
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use client_utils::{
     auth::ClientAuth,
     sink::{ClientControl, frame_channel},
-    tap::{MemoryTap, TapDir, TapEvent, TapQosEvent, TapSignalingEvent},
+    tap::{MemoryTap, TapDir, TapEvent, TapQosEvent, TapSignalingEvent, WireTap},
 };
 use codec_common::video::VideoCodecCommon;
 use rtsp_client::{
@@ -15,7 +15,29 @@ use server_utils::auth::{
     AdmissionService, AuthCredential, AuthError, AuthFuture, AuthRequest, Authenticator,
 };
 
+use tokio::sync::watch;
+
 use super::TestRtspEnv;
+
+/// A player Tx event only means queued. Wait for feedback at the publisher.
+struct PublisherFeedback(watch::Sender<()>);
+
+impl WireTap for PublisherFeedback {
+    const ENABLED: bool = true;
+
+    fn on_event(&mut self, _: std::time::Instant, event: TapEvent) {
+        if matches!(
+            event,
+            TapEvent::Qos(TapQosEvent::Feedback {
+                kind: "PLI",
+                direction: TapDir::Rx,
+                ..
+            })
+        ) {
+            self.0.send_replace(());
+        }
+    }
+}
 
 #[derive(Debug)]
 struct DigestChallengeAuthenticator;
@@ -85,13 +107,21 @@ async fn test_rtsp_digest_auth_401_challenge_pli_and_teardown_e2e() {
 
     let authed_url = format!("rtsp://alice:s3cr3t@{}/live/protected_vp8", env.addr);
     let play_tap = MemoryTap::new();
+    let (pli_tx, mut pli_rx) = watch::channel(());
     env.controlled_playback(
         &authed_url,
         "protected_vp8",
         VideoCodecCommon::VP8,
-        RtspClient::default(),
+        RtspClient::default().with_tap(PublisherFeedback(pli_tx)),
         RtspClient::default().with_tap(play_tap.clone()),
-        [ClientControl::RequestKeyFrame],
+        async |controls| {
+            pli_rx.borrow_and_update();
+            controls.send(ClientControl::RequestKeyFrame).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), pli_rx.changed())
+                .await
+                .expect("PLI did not reach the publisher")
+                .expect("publisher closed before PLI");
+        },
     )
     .await;
 

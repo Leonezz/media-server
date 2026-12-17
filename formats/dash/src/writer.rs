@@ -1,0 +1,424 @@
+//! Deterministic ISO/IEC 23009-1 MPEG-DASH / LL-DASH MPD XML serializer.
+
+use std::fmt::Write;
+
+use wire_codec::xml::{is_valid_xml_char, write_escaped};
+
+use crate::{
+    errors::{DashFormatError, DashFormatResult},
+    mpd::Mpd,
+    types::{
+        AdaptationSet, Period, Representation, SegmentTemplate, ServiceDescription, UtcTiming,
+        format_decimal,
+    },
+};
+
+fn check_xml_str(context: &'static str, s: &str) -> DashFormatResult<()> {
+    if !s.chars().all(is_valid_xml_char) {
+        return Err(DashFormatError::InvalidXml(format!(
+            "illegal XML 1.0 control character in `{context}`"
+        )));
+    }
+    Ok(())
+}
+
+fn check_non_empty_xml_str(
+    element: &'static str,
+    attr: &'static str,
+    s: &str,
+) -> DashFormatResult<()> {
+    check_xml_str(attr, s)?;
+    if s.trim().is_empty() {
+        return Err(DashFormatError::InvalidAttribute {
+            name: format!("{element}@{attr}"),
+            detail: "attribute must not be empty".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_segment_template(tpl: &SegmentTemplate) -> DashFormatResult<()> {
+    if tpl.timescale == 0 {
+        return Err(DashFormatError::InvalidNumber {
+            context: "SegmentTemplate@timescale",
+            detail: "SegmentTemplate timescale must be > 0".to_owned(),
+        });
+    }
+    if let Some(ato) = tpl.availability_time_offset
+        && (!ato.is_finite() || ato < 0.0)
+    {
+        return Err(DashFormatError::InvalidNumber {
+            context: "SegmentTemplate@availabilityTimeOffset",
+            detail: format!("expected finite float >= 0.0, got `{ato}`"),
+        });
+    }
+    if let Some(ref init) = tpl.initialization {
+        check_xml_str("SegmentTemplate@initialization", init)?;
+    }
+    if let Some(ref media) = tpl.media {
+        check_xml_str("SegmentTemplate@media", media)?;
+    }
+    Ok(())
+}
+
+fn validate_rates(frame_rate: Option<&str>, sampling_rate: Option<u32>) -> DashFormatResult<()> {
+    if sampling_rate == Some(0) {
+        return Err(DashFormatError::InvalidNumber {
+            context: "audioSamplingRate",
+            detail: "audioSamplingRate must be > 0".to_owned(),
+        });
+    }
+    if let Some(fps) = frame_rate {
+        check_xml_str("frameRate", fps)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
+    check_non_empty_xml_str("MPD", "profiles", &mpd.profiles)?;
+    if let Some(ref ast) = mpd.availability_start_time {
+        check_xml_str("MPD@availabilityStartTime", ast)?;
+    }
+    if let Some(ref pt) = mpd.publish_time {
+        check_xml_str("MPD@publishTime", pt)?;
+    }
+    if let Some(ref base) = mpd.base_url {
+        check_xml_str("MPD/BaseURL", base)?;
+    }
+    for sd in &mpd.service_descriptions {
+        if let Some(ref id) = sd.id {
+            check_xml_str("ServiceDescription@id", id)?;
+        }
+    }
+    for utc in &mpd.utc_timings {
+        check_non_empty_xml_str("UTCTiming", "schemeIdUri", &utc.scheme_id_uri)?;
+        if let Some(ref v) = utc.value {
+            check_xml_str("UTCTiming@value", v)?;
+        }
+    }
+    for period in &mpd.periods {
+        if let Some(ref id) = period.id {
+            check_xml_str("Period@id", id)?;
+        }
+        if let Some(ref base) = period.base_url {
+            check_xml_str("Period/BaseURL", base)?;
+        }
+        if let Some(ref tpl) = period.segment_template {
+            validate_segment_template(tpl)?;
+        }
+        for aset in &period.adaptation_sets {
+            validate_rates(aset.frame_rate.as_deref(), aset.audio_sampling_rate)?;
+            if let Some(ref ct) = aset.content_type {
+                check_xml_str("AdaptationSet@contentType", ct.as_str())?;
+            }
+            if let Some(ref mime) = aset.mime_type {
+                check_xml_str("AdaptationSet@mimeType", mime)?;
+            }
+            if let Some(ref codecs) = aset.codecs {
+                check_xml_str("AdaptationSet@codecs", codecs)?;
+            }
+            if let Some(ref lang) = aset.lang {
+                check_xml_str("AdaptationSet@lang", lang)?;
+            }
+            if let Some(ref base) = aset.base_url {
+                check_xml_str("AdaptationSet/BaseURL", base)?;
+            }
+            if let Some(ref tpl) = aset.segment_template {
+                validate_segment_template(tpl)?;
+            }
+            for rep in &aset.representations {
+                check_non_empty_xml_str("Representation", "id", &rep.id)?;
+                validate_rates(rep.frame_rate.as_deref(), rep.audio_sampling_rate)?;
+                if let Some(ref codecs) = rep.codecs {
+                    check_xml_str("Representation@codecs", codecs)?;
+                }
+                if let Some(ref mime) = rep.mime_type {
+                    check_xml_str("Representation@mimeType", mime)?;
+                }
+                if let Some(ref base) = rep.base_url {
+                    check_xml_str("Representation/BaseURL", base)?;
+                }
+                if let Some(ref tpl) = rep.segment_template {
+                    validate_segment_template(tpl)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn render_mpd(mpd: &Mpd) -> DashFormatResult<String> {
+    validate_mpd(mpd)?;
+    let mut out = String::new();
+    write_mpd(&mut out, mpd)?;
+    Ok(out)
+}
+
+pub(crate) fn write_mpd<W: Write>(out: &mut W, mpd: &Mpd) -> std::fmt::Result {
+    out.write_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
+    write!(
+        out,
+        "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"{}\" profiles=\"",
+        mpd.mpd_type.as_str()
+    )?;
+    write_escaped(out, &mpd.profiles)?;
+    write!(out, "\" minBufferTime=\"{}\"", mpd.min_buffer_time)?;
+
+    if let Some(dur) = mpd.media_presentation_duration {
+        write!(out, " mediaPresentationDuration=\"{dur}\"")?;
+    }
+    if let Some(ref ast) = mpd.availability_start_time {
+        out.write_str(" availabilityStartTime=\"")?;
+        write_escaped(out, ast)?;
+        out.write_char('"')?;
+    }
+    if let Some(ref pt) = mpd.publish_time {
+        out.write_str(" publishTime=\"")?;
+        write_escaped(out, pt)?;
+        out.write_char('"')?;
+    }
+    if let Some(mup) = mpd.minimum_update_period {
+        write!(out, " minimumUpdatePeriod=\"{mup}\"")?;
+    }
+    if let Some(tsb) = mpd.time_shift_buffer_depth {
+        write!(out, " timeShiftBufferDepth=\"{tsb}\"")?;
+    }
+    if let Some(spd) = mpd.suggested_presentation_delay {
+        write!(out, " suggestedPresentationDelay=\"{spd}\"")?;
+    }
+    out.write_str(">\n")?;
+
+    if let Some(ref base) = mpd.base_url {
+        write_text_elem(out, "  ", "BaseURL", base)?;
+    }
+    for sd in &mpd.service_descriptions {
+        write_service_description(out, sd)?;
+    }
+    for utc in &mpd.utc_timings {
+        write_utc_timing(out, utc)?;
+    }
+    for period in &mpd.periods {
+        write_period(out, period)?;
+    }
+
+    out.write_str("</MPD>\n")
+}
+
+fn write_service_description<W: Write>(out: &mut W, sd: &ServiceDescription) -> std::fmt::Result {
+    out.write_str("  <ServiceDescription")?;
+    if let Some(ref id) = sd.id {
+        out.write_str(" id=\"")?;
+        write_escaped(out, id)?;
+        out.write_char('"')?;
+    }
+    if let Some(lat) = sd.latency {
+        out.write_str(">\n    <Latency")?;
+        if let Some(t) = lat.target_ms {
+            write!(out, " target=\"{t}\"")?;
+        }
+        if let Some(min) = lat.min_ms {
+            write!(out, " min=\"{min}\"")?;
+        }
+        if let Some(max) = lat.max_ms {
+            write!(out, " max=\"{max}\"")?;
+        }
+        out.write_str("/>\n  </ServiceDescription>\n")
+    } else {
+        out.write_str("/>\n")
+    }
+}
+
+fn write_utc_timing<W: Write>(out: &mut W, utc: &UtcTiming) -> std::fmt::Result {
+    out.write_str("  <UTCTiming schemeIdUri=\"")?;
+    write_escaped(out, &utc.scheme_id_uri)?;
+    out.write_char('"')?;
+    if let Some(ref v) = utc.value {
+        out.write_str(" value=\"")?;
+        write_escaped(out, v)?;
+        out.write_char('"')?;
+    }
+    out.write_str("/>\n")
+}
+
+fn write_period<W: Write>(out: &mut W, period: &Period) -> std::fmt::Result {
+    out.write_str("  <Period")?;
+    if let Some(ref id) = period.id {
+        out.write_str(" id=\"")?;
+        write_escaped(out, id)?;
+        out.write_char('"')?;
+    }
+    if let Some(start) = period.start {
+        write!(out, " start=\"{start}\"")?;
+    }
+    if let Some(dur) = period.duration {
+        write!(out, " duration=\"{dur}\"")?;
+    }
+    out.write_str(">\n")?;
+    if let Some(ref base) = period.base_url {
+        write_text_elem(out, "    ", "BaseURL", base)?;
+    }
+    if let Some(ref tpl) = period.segment_template {
+        write_segment_template(out, "    ", tpl)?;
+    }
+    for aset in &period.adaptation_sets {
+        write_adaptation_set(out, aset)?;
+    }
+    out.write_str("  </Period>\n")
+}
+
+fn write_rates<W: Write>(
+    out: &mut W,
+    frame_rate: Option<&str>,
+    sampling_rate: Option<u32>,
+) -> std::fmt::Result {
+    if let Some(fps) = frame_rate {
+        out.write_str(" frameRate=\"")?;
+        write_escaped(out, fps)?;
+        out.write_char('"')?;
+    }
+    if let Some(sr) = sampling_rate {
+        write!(out, " audioSamplingRate=\"{sr}\"")?;
+    }
+    Ok(())
+}
+
+fn write_adaptation_set<W: Write>(out: &mut W, aset: &AdaptationSet) -> std::fmt::Result {
+    out.write_str("    <AdaptationSet")?;
+    if let Some(id) = aset.id {
+        write!(out, " id=\"{id}\"")?;
+    }
+    if let Some(ref ct) = aset.content_type {
+        out.write_str(" contentType=\"")?;
+        write_escaped(out, ct.as_str())?;
+        out.write_char('"')?;
+    }
+    if let Some(ref mime) = aset.mime_type {
+        out.write_str(" mimeType=\"")?;
+        write_escaped(out, mime)?;
+        out.write_char('"')?;
+    }
+    if let Some(ref codecs) = aset.codecs {
+        out.write_str(" codecs=\"")?;
+        write_escaped(out, codecs)?;
+        out.write_char('"')?;
+    }
+    write_rates(out, aset.frame_rate.as_deref(), aset.audio_sampling_rate)?;
+    if let Some(align) = aset.segment_alignment {
+        write!(out, " segmentAlignment=\"{align}\"")?;
+    }
+    if let Some(sap) = aset.start_with_sap {
+        write!(out, " startWithSAP=\"{sap}\"")?;
+    }
+    if let Some(ref lang) = aset.lang {
+        out.write_str(" lang=\"")?;
+        write_escaped(out, lang)?;
+        out.write_char('"')?;
+    }
+    out.write_str(">\n")?;
+    if let Some(ref base) = aset.base_url {
+        write_text_elem(out, "      ", "BaseURL", base)?;
+    }
+    if let Some(ref tpl) = aset.segment_template {
+        write_segment_template(out, "      ", tpl)?;
+    }
+    for rep in &aset.representations {
+        write_representation(out, rep)?;
+    }
+    out.write_str("    </AdaptationSet>\n")
+}
+
+fn write_representation<W: Write>(out: &mut W, rep: &Representation) -> std::fmt::Result {
+    out.write_str("      <Representation id=\"")?;
+    write_escaped(out, &rep.id)?;
+    write!(out, "\" bandwidth=\"{}\"", rep.bandwidth)?;
+    if let Some(ref codecs) = rep.codecs {
+        out.write_str(" codecs=\"")?;
+        write_escaped(out, codecs)?;
+        out.write_char('"')?;
+    }
+    if let Some(ref mime) = rep.mime_type {
+        out.write_str(" mimeType=\"")?;
+        write_escaped(out, mime)?;
+        out.write_char('"')?;
+    }
+    if let Some(w) = rep.width {
+        write!(out, " width=\"{w}\"")?;
+    }
+    if let Some(h) = rep.height {
+        write!(out, " height=\"{h}\"")?;
+    }
+    write_rates(out, rep.frame_rate.as_deref(), rep.audio_sampling_rate)?;
+
+    let has_children = rep.base_url.is_some() || rep.segment_template.is_some();
+    if !has_children {
+        return out.write_str("/>\n");
+    }
+    out.write_str(">\n")?;
+    if let Some(ref base) = rep.base_url {
+        write_text_elem(out, "        ", "BaseURL", base)?;
+    }
+    if let Some(ref tpl) = rep.segment_template {
+        write_segment_template(out, "        ", tpl)?;
+    }
+    out.write_str("      </Representation>\n")
+}
+
+fn write_segment_template<W: Write>(
+    out: &mut W,
+    indent: &str,
+    tpl: &SegmentTemplate,
+) -> std::fmt::Result {
+    write!(out, "{indent}<SegmentTemplate")?;
+    if tpl.explicit_timescale().is_some() {
+        write!(out, " timescale=\"{}\"", tpl.timescale)?;
+    }
+    if tpl.explicit_start_number().is_some() {
+        write!(out, " startNumber=\"{}\"", tpl.start_number)?;
+    }
+    if let Some(dur) = tpl.duration {
+        write!(out, " duration=\"{dur}\"")?;
+    }
+    if let Some(ref init) = tpl.initialization {
+        out.write_str(" initialization=\"")?;
+        write_escaped(out, init)?;
+        out.write_char('"')?;
+    }
+    if let Some(ref media) = tpl.media {
+        out.write_str(" media=\"")?;
+        write_escaped(out, media)?;
+        out.write_char('"')?;
+    }
+    if let Some(pto) = tpl.presentation_time_offset {
+        write!(out, " presentationTimeOffset=\"{pto}\"")?;
+    }
+    if let Some(ato) = tpl.availability_time_offset {
+        write!(out, " availabilityTimeOffset=\"{}\"", format_decimal(ato))?;
+    }
+    if let Some(atc) = tpl.availability_time_complete {
+        write!(out, " availabilityTimeComplete=\"{atc}\"")?;
+    }
+    if tpl.timeline.is_empty() {
+        return out.write_str("/>\n");
+    }
+    writeln!(out, ">")?;
+    writeln!(out, "{indent}  <SegmentTimeline>")?;
+    for entry in &tpl.timeline {
+        write!(out, "{indent}    <S")?;
+        if let Some(t) = entry.t {
+            write!(out, " t=\"{t}\"")?;
+        }
+        write!(out, " d=\"{}\"", entry.d)?;
+        if let Some(r) = entry.r {
+            write!(out, " r=\"{r}\"")?;
+        }
+        out.write_str("/>\n")?;
+    }
+    writeln!(out, "{indent}  </SegmentTimeline>")?;
+    writeln!(out, "{indent}</SegmentTemplate>")
+}
+
+fn write_text_elem<W: Write>(out: &mut W, indent: &str, tag: &str, text: &str) -> std::fmt::Result {
+    write!(out, "{indent}<{tag}>")?;
+    write_escaped(out, text)?;
+    writeln!(out, "</{tag}>")
+}

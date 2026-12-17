@@ -1,0 +1,998 @@
+use dash_formats::{
+    errors::DashFormatError,
+    mpd::Mpd,
+    parser::parse_mpd,
+    types::{
+        AdaptationSet, ContentType, IsoDuration, Latency, MpdType, Period, Representation,
+        SegmentTemplate, SegmentTimelineEntry, ServiceDescription, UtcTiming,
+        expand_segment_template,
+    },
+};
+use wire_codec::{ByteWriter, NodeStatus, TextInspect, WireDecode, WireEncode};
+
+#[test]
+fn adaptation_set_rates_roundtrip_with_typed_inspection_and_validation() {
+    let xml = r#"<MPD profiles="p" type="dynamic" minBufferTime="PT1S">
+      <Period><AdaptationSet frameRate="30000/1001" audioSamplingRate="48000">
+        <Representation id="x" bandwidth="100" frameRate="24" audioSamplingRate="44100"/>
+      </AdaptationSet></Period>
+    </MPD>"#;
+    let parsed = parse_mpd(xml).unwrap();
+    let report = Mpd::inspect_text(xml);
+    assert_eq!(report.parsed.unwrap(), parsed);
+    for (field, value) in [
+        ("frame_rate", "30000/1001"),
+        ("audio_sampling_rate", "48000"),
+    ] {
+        let path = format!("period[0].adaptation_sets[0].{field}");
+        let node = report.tree.find_by_path(&path).expect("typed rate field");
+        assert_eq!(&xml[node.span.byte_range()], value);
+    }
+    let rendered = parsed.try_to_xml().unwrap();
+    assert_eq!(parse_mpd(&rendered).unwrap(), parsed);
+    assert!(rendered.contains(r#"frameRate="30000/1001""#));
+    assert!(rendered.contains(r#"audioSamplingRate="48000""#));
+    let invalid = xml.replace("48000", "0");
+    assert!(parse_mpd(&invalid).is_err());
+    assert!(Mpd::inspect_text(&invalid).parsed.is_err());
+}
+
+#[test]
+fn static_vod_mpd_roundtrip() {
+    let mpd = Mpd {
+        mpd_type: MpdType::Static,
+        profiles: "urn:mpeg:dash:profile:isoff-on-demand:2011".to_owned(),
+        min_buffer_time: IsoDuration::try_from_secs_f64(2.0).unwrap(),
+        media_presentation_duration: Some(IsoDuration::try_from_secs_f64(12.5).unwrap()),
+        availability_start_time: None,
+        publish_time: None,
+        minimum_update_period: None,
+        time_shift_buffer_depth: None,
+        suggested_presentation_delay: None,
+        base_url: Some("https://cdn.example.com/vod/".to_owned()),
+        service_descriptions: Vec::new(),
+        utc_timings: Vec::new(),
+        periods: vec![Period {
+            id: Some("p0".to_owned()),
+            start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
+            duration: Some(IsoDuration::try_from_secs_f64(12.5).unwrap()),
+            base_url: None,
+            segment_template: None,
+            adaptation_sets: vec![AdaptationSet {
+                id: Some(0),
+                content_type: Some(ContentType::Video),
+                mime_type: Some("video/mp4".to_owned()),
+                codecs: Some("avc1.64001f".to_owned()),
+                frame_rate: None,
+                audio_sampling_rate: None,
+                segment_alignment: Some(true),
+                start_with_sap: Some(1),
+                lang: Some("und".to_owned()),
+                base_url: None,
+                segment_template: Some(SegmentTemplate {
+                    timescale: 1000,
+                    has_timescale: true,
+                    duration: Some(4000),
+                    start_number: 1,
+                    has_start_number: true,
+                    initialization: Some("$RepresentationID$/init.mp4".to_owned()),
+                    media: Some("$RepresentationID$/seg_$Number%05d$.m4s".to_owned()),
+                    presentation_time_offset: None,
+                    availability_time_offset: None,
+                    availability_time_complete: None,
+                    timeline: Vec::new(),
+                }),
+                representations: vec![
+                    Representation {
+                        id: "720p".to_owned(),
+                        bandwidth: 2_500_000,
+                        codecs: Some("avc1.64001f".to_owned()),
+                        mime_type: Some("video/mp4".to_owned()),
+                        width: Some(1280),
+                        height: Some(720),
+                        frame_rate: Some("30/1".to_owned()),
+                        audio_sampling_rate: None,
+                        base_url: None,
+                        segment_template: None,
+                    },
+                    Representation {
+                        id: "audio".to_owned(),
+                        bandwidth: 128_000,
+                        codecs: Some("mp4a.40.2".to_owned()),
+                        mime_type: Some("audio/mp4".to_owned()),
+                        width: None,
+                        height: None,
+                        frame_rate: None,
+                        audio_sampling_rate: Some(48_000),
+                        base_url: None,
+                        segment_template: None,
+                    },
+                ],
+            }],
+        }],
+    };
+
+    let xml = mpd.try_to_xml().unwrap();
+    let parsed = parse_mpd(&xml).unwrap();
+    assert_eq!(parsed, mpd);
+}
+
+#[test]
+fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
+    let mpd = Mpd {
+        mpd_type: MpdType::Dynamic,
+        profiles: "urn:mpeg:dash:profile:cmaf:2019,urn:mpeg:dash:profile:isoff-live:2011"
+            .to_owned(),
+        min_buffer_time: IsoDuration::try_from_secs_f64(0.5).unwrap(),
+        media_presentation_duration: None,
+        availability_start_time: Some("2026-12-14T16:00:00Z".to_owned()),
+        publish_time: Some("2026-12-14T16:00:02Z".to_owned()),
+        minimum_update_period: Some(IsoDuration::try_from_secs_f64(0.25).unwrap()),
+        time_shift_buffer_depth: Some(IsoDuration::try_from_secs_f64(12.0).unwrap()),
+        suggested_presentation_delay: Some(IsoDuration::try_from_secs_f64(0.75).unwrap()),
+        base_url: None,
+        service_descriptions: vec![ServiceDescription {
+            id: Some("ll".to_owned()),
+            latency: Some(Latency {
+                target_ms: Some(750),
+                min_ms: Some(250),
+                max_ms: Some(2000),
+            }),
+        }],
+        utc_timings: vec![UtcTiming {
+            scheme_id_uri: "urn:mpeg:dash:utc:direct:2014".to_owned(),
+            value: Some("2026-12-14T16:00:02Z".to_owned()),
+        }],
+        periods: vec![Period {
+            id: Some("p0".to_owned()),
+            start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
+            duration: None,
+            base_url: None,
+            segment_template: None,
+            adaptation_sets: vec![AdaptationSet {
+                id: Some(0),
+                content_type: Some(ContentType::Video),
+                mime_type: Some("video/mp4".to_owned()),
+                codecs: None,
+                frame_rate: None,
+                audio_sampling_rate: None,
+                segment_alignment: Some(true),
+                start_with_sap: Some(1),
+                lang: None,
+                base_url: None,
+                segment_template: None,
+                representations: vec![
+                    Representation {
+                        id: "high".to_owned(),
+                        bandwidth: 2_000_000,
+                        codecs: Some("avc1.64001f,Opus".to_owned()),
+                        mime_type: Some("video/mp4".to_owned()),
+                        width: Some(1280),
+                        height: Some(720),
+                        frame_rate: None,
+                        audio_sampling_rate: None,
+                        base_url: Some("layers/high/".to_owned()),
+                        segment_template: Some(SegmentTemplate {
+                            timescale: 1000,
+                            has_timescale: true,
+                            duration: None,
+                            start_number: 10,
+                            has_start_number: true,
+                            initialization: Some("init.mp4".to_owned()),
+                            media: Some("seg_$Number$.m4s".to_owned()),
+                            presentation_time_offset: Some(20_000),
+                            availability_time_offset: Some(1.75),
+                            availability_time_complete: Some(false),
+                            timeline: vec![
+                                SegmentTimelineEntry {
+                                    t: Some(20_000),
+                                    d: 2000,
+                                    r: None,
+                                },
+                                SegmentTimelineEntry {
+                                    t: Some(22_000),
+                                    d: 2000,
+                                    r: Some(1),
+                                },
+                            ],
+                        }),
+                    },
+                    Representation {
+                        id: "low".to_owned(),
+                        bandwidth: 600_000,
+                        codecs: Some("avc1.42e01e,Opus".to_owned()),
+                        mime_type: Some("video/mp4".to_owned()),
+                        width: Some(640),
+                        height: Some(360),
+                        frame_rate: None,
+                        audio_sampling_rate: None,
+                        base_url: Some("layers/low/".to_owned()),
+                        segment_template: Some(SegmentTemplate {
+                            timescale: 1000,
+                            has_timescale: true,
+                            duration: None,
+                            start_number: 10,
+                            has_start_number: true,
+                            initialization: Some("init.mp4".to_owned()),
+                            media: Some("seg_$Number$.m4s".to_owned()),
+                            presentation_time_offset: None,
+                            availability_time_offset: Some(1.75),
+                            availability_time_complete: Some(false),
+                            timeline: vec![SegmentTimelineEntry {
+                                t: Some(20_000),
+                                d: 2000,
+                                r: None,
+                            }],
+                        }),
+                    },
+                ],
+            }],
+        }],
+    };
+
+    let xml = mpd.try_to_xml().unwrap();
+    let parsed = parse_mpd(&xml).unwrap();
+    assert_eq!(parsed, mpd);
+}
+
+#[test]
+fn segment_template_expansion_handles_all_standard_identifiers() {
+    assert_eq!(
+        expand_segment_template("init-$RepresentationID$.mp4", "v0", None, None, None).unwrap(),
+        "init-v0.mp4"
+    );
+    assert_eq!(
+        expand_segment_template(
+            "chunk-$RepresentationID$-$Bandwidth%08d$-$Number%05d$-$Time%04x$.m4s",
+            "720p",
+            Some(2_500_000),
+            Some(42),
+            Some(0x1f4)
+        )
+        .unwrap(),
+        "chunk-720p-02500000-00042-01f4.m4s"
+    );
+    assert_eq!(
+        expand_segment_template("$$literal/$Number$.m4s", "a", None, Some(7), None).unwrap(),
+        "$literal/7.m4s"
+    );
+    assert!(matches!(
+        expand_segment_template("seg_$Number$.m4s", "a", None, None, None),
+        Err(DashFormatError::InvalidTemplate(_))
+    ));
+}
+
+#[test]
+fn duration_and_availability_offset_preserve_small_decimals_and_normalize_zero() {
+    let mut mpd=parse_mpd(r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><SegmentTemplate timescale="1" duration="1" media="seg.m4s" availabilityTimeOffset="0"/></AdaptationSet></Period></MPD>"#).unwrap();
+    for seconds in [-0.0, 0.000000123456789, 1.00000007] {
+        mpd.min_buffer_time = IsoDuration::try_from_secs_f64(seconds).unwrap();
+        mpd.periods[0].adaptation_sets[0]
+            .segment_template
+            .as_mut()
+            .unwrap()
+            .availability_time_offset = Some(seconds);
+        let xml = mpd.try_to_xml().unwrap();
+        assert!(
+            !xml.contains("PT-0S") && !xml.contains("availabilityTimeOffset=\"-0\""),
+            "{xml}"
+        );
+        assert_eq!(parse_mpd(&xml).unwrap(), mpd);
+    }
+}
+
+#[test]
+fn iso_duration_parses_standard_forms_and_rejects_invalid() {
+    for input in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.25] {
+        assert!(matches!(
+            IsoDuration::try_from_secs_f64(input),
+            Err(DashFormatError::InvalidDuration(_))
+        ));
+    }
+    assert_eq!(IsoDuration::parse("PT0S").unwrap().as_secs_f64(), 0.0);
+    assert_eq!(IsoDuration::parse("PT2.5S").unwrap().as_secs_f64(), 2.5);
+    assert_eq!(IsoDuration::parse("PT1M30.5S").unwrap().as_secs_f64(), 90.5);
+    assert_eq!(
+        IsoDuration::parse("P1DT1H1M1S").unwrap().as_secs_f64(),
+        90_061.0
+    );
+    assert!(IsoDuration::parse("2S").is_err());
+    assert!(IsoDuration::parse("PT").is_err());
+    assert!(IsoDuration::parse("").is_err());
+}
+
+#[test]
+fn text_inspect_records_exact_xml_spans_and_invalid_diagnostics() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="dynamic" profiles="urn:mpeg:dash:profile:cmaf:2019" minBufferTime="PT0.5S">
+  <ServiceDescription id="ll">
+    <Latency target="750" min="250" max="2000"/>
+  </ServiceDescription>
+  <Period id="p0" start="PT0S">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <Representation id="main" bandwidth="1500000" width="1280" height="720">
+        <SegmentTemplate timescale="1000" startNumber="0" initialization="init.mp4" media="seg_$Number$.m4s" availabilityTimeOffset="1.75" availabilityTimeComplete="false">
+          <SegmentTimeline>
+            <S t="0" d="2000"/>
+          </SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#;
+
+    let report = Mpd::inspect_text(xml);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    assert_eq!(report.parsed.unwrap(), parse_mpd(xml).unwrap());
+
+    let slice = |path: &str| -> &str {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing syntax path `{path}` in:\n{}", report.tree));
+        &xml[node.span.byte_range()]
+    };
+
+    assert_eq!(slice("mpd_type"), "dynamic");
+    assert_eq!(slice("min_buffer_time.seconds"), "PT0.5S");
+    assert_eq!(slice("service_description[0].latency.target_ms"), "750");
+    assert_eq!(
+        slice("period[0].adaptation_sets[0].representations[0].bandwidth"),
+        "1500000"
+    );
+    assert_eq!(
+        slice("period[0].adaptation_sets[0].representations[0].width"),
+        "1280"
+    );
+    assert_eq!(
+        slice("period[0].adaptation_sets[0].representations[0].segment_template.timescale"),
+        "1000"
+    );
+    assert_eq!(
+        slice(
+            "period[0].adaptation_sets[0].representations[0].segment_template.timeline_entry[0].d"
+        ),
+        "2000"
+    );
+
+    let bad_bw = r#"<MPD type="dynamic" profiles="urn:mpeg:dash:profile:cmaf:2019" minBufferTime="PT0.5S"><Period><AdaptationSet><Representation id="r0" bandwidth="oops"/></AdaptationSet></Period></MPD>"#;
+    let bad_report = Mpd::inspect_text(bad_bw);
+    assert!(matches!(
+        bad_report.parsed,
+        Err(DashFormatError::InvalidNumber {
+            context: "bandwidth",
+            ..
+        })
+    ));
+    assert!(!bad_report.tree.diagnostics.is_empty());
+    let bw_node = bad_report
+        .tree
+        .find_by_path("period[0].adaptation_sets[0].representations[0].bandwidth")
+        .unwrap();
+    assert_eq!(bw_node.status, NodeStatus::Invalid);
+    assert_eq!(&bad_bw[bw_node.span.byte_range()], "oops");
+
+    let missing_d = r#"<MPD type="static" profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="r0" bandwidth="100"><SegmentTemplate><SegmentTimeline><S t="0"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+    let missing_d_rep = Mpd::inspect_text(missing_d);
+    assert!(matches!(
+        missing_d_rep.parsed,
+        Err(DashFormatError::MissingAttribute {
+            element: "S",
+            name: "d"
+        })
+    ));
+    assert!(!missing_d_rep.tree.diagnostics.is_empty());
+
+    let wrong_close = r#"<MPD profiles="p" minBufferTime="PT1S"><Period></Wrong></MPD>"#;
+    assert!(matches!(
+        parse_mpd(wrong_close),
+        Err(DashFormatError::MismatchedClosingTag { .. })
+    ));
+}
+
+#[test]
+fn wire_encode_and_decode_exact_roundtrip() {
+    let mpd = Mpd {
+        mpd_type: MpdType::Static,
+        profiles: "urn:mpeg:dash:profile:cmaf:2019".to_owned(),
+        min_buffer_time: IsoDuration::try_from_secs_f64(1.0).unwrap(),
+        media_presentation_duration: Some(IsoDuration::try_from_secs_f64(4.0).unwrap()),
+        availability_start_time: None,
+        publish_time: None,
+        minimum_update_period: None,
+        time_shift_buffer_depth: None,
+        suggested_presentation_delay: None,
+        base_url: None,
+        service_descriptions: Vec::new(),
+        utc_timings: Vec::new(),
+        periods: Vec::new(),
+    };
+
+    let mut buf = bytes::BytesMut::new();
+    let mut writer = ByteWriter::new(&mut buf);
+    mpd.encode(&mut writer).unwrap();
+    let decoded = Mpd::decode_exact(buf.freeze()).unwrap();
+    assert_eq!(decoded, mpd);
+}
+
+#[test]
+fn dash_review_regressions_safe_xml_cdata_entities_templates_and_validation() {
+    // 1. Unknown elements with plain text, nested elements, comments, CDATA, and dual audioSamplingRate
+    let rich_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" type="dynamic" profiles="urn:mpeg:dash:profile:cmaf:2019" minBufferTime="PT1.5S">
+  <ProgramInformation>
+    <Title>Live &amp; Direct</Title>
+    <Source><![CDATA[Studio <A&B>]]></Source>
+  </ProgramInformation>
+  <Location>https://cdn.example.com/live/manifest.mpd</Location>
+  <BaseURL><!-- mid comment --><![CDATA[https://cdn.example.com/live/?a=1&b=2]]></BaseURL>
+  <Period id="p0">
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4">
+      <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed">
+        <cenc:pssh>AAAAOHBzc2gAAAAA7e+LqXnWSs6jyCfc1R0h7QAAABgIARIQ</cenc:pssh>
+      </ContentProtection>
+      <Representation id="heaac" bandwidth="64000" codecs="mp4a.40.5" audioSamplingRate="24000 48000">
+        <SegmentTemplate initialization="init_$RepresentationID$_$Bandwidth$.mp4" media="seg_$Number%04X$_$Time%06o$.m4s"/>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#;
+    let report = Mpd::inspect_text(rich_xml);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    let mpd = report.parsed.unwrap();
+    assert_eq!(mpd, parse_mpd(rich_xml).unwrap());
+    assert_eq!(
+        mpd.base_url.as_deref(),
+        Some("https://cdn.example.com/live/?a=1&b=2")
+    );
+    let rep = &mpd.periods[0].adaptation_sets[0].representations[0];
+    assert_eq!(rep.audio_sampling_rate, Some(48_000));
+    let tpl = rep.segment_template.as_ref().unwrap();
+    assert_eq!(tpl.timescale, 1);
+    assert_eq!(tpl.start_number, 1);
+    assert_eq!(
+        tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))
+            .unwrap()
+            .as_deref(),
+        Some("init_heaac_64000.mp4")
+    );
+    assert_eq!(
+        tpl.resolve_media(&rep.id, Some(rep.bandwidth), 0x2a, Some(0o755))
+            .unwrap()
+            .as_deref(),
+        Some("seg_002A_000755.m4s")
+    );
+
+    // Confirm traced `period[0]` span covers the entire <Period>...</Period> block in safe Rust!
+    let period_node = report.tree.find_by_path("period[0]").unwrap();
+    let period_slice = &rich_xml[period_node.span.byte_range()];
+    assert!(period_slice.starts_with("<Period id=\"p0\">"));
+    assert!(period_slice.ends_with("</Period>"));
+
+    // 2. SegmentTemplate::default() uses timescale=1, start_number=1, and @initialization rejects $Number$/$Time$
+    let def_tpl = SegmentTemplate {
+        initialization: Some("init_$Number$.mp4".to_owned()),
+        ..SegmentTemplate::default()
+    };
+    assert_eq!(def_tpl.timescale, 1);
+    assert_eq!(def_tpl.start_number, 1);
+    assert!(def_tpl.resolve_initialization("v0", Some(1000)).is_err());
+
+    // 3. format_template_u64 width <= 64 DoS cap & format specifiers %0[width][diuxXo]
+    assert!(
+        expand_segment_template("seg_$Number%09999999999d$.m4s", "v", None, Some(1), None).is_err()
+    );
+    assert!(expand_segment_template("seg_$Number%065d$.m4s", "v", None, Some(1), None).is_err());
+    assert_eq!(
+        expand_segment_template(
+            "seg_$Number%04i$_$Number%04u$.m4s",
+            "v",
+            None,
+            Some(7),
+            None
+        )
+        .unwrap(),
+        "seg_0007_0007.m4s"
+    );
+
+    // 4. Strict XML attributes, entities, timescale="0", and root-level inspect_text diagnostics
+    for bad_xml in [
+        "",
+        "not xml",
+        r#"<MPD type="static"profiles="p" minBufferTime="PT1S"/>"#, // missing whitespace between attrs
+        r#"<MPD type="static" type="dynamic" profiles="p" minBufferTime="PT1S"/>"#, // duplicate attr
+        r#"<MPD 1bad="x" profiles="p" minBufferTime="PT1S"/>"#, // invalid XML Name
+        r#"<MPD profiles="p&unknown;" minBufferTime="PT1S"/>"#, // unknown entity
+        r#"<MPD profiles="p&amp" minBufferTime="PT1S"/>"#,      // unclosed entity
+        r#"<MPD profiles="p&#0;" minBufferTime="PT1S"/>"#,      // illegal XML 1.0 NUL entity
+        r#"<MPD profiles="p&#x0;" minBufferTime="PT1S"/>"#,     // illegal XML 1.0 hex NUL entity
+        r#"<MPD type="static"/>"#,                              // missing profiles & minBufferTime
+        r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><SegmentTemplate timescale="0"/></AdaptationSet></Period></MPD>"#,
+        r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="a" bandwidth="1" audioSamplingRate="0"/></AdaptationSet></Period></MPD>"#,
+    ] {
+        assert!(
+            parse_mpd(bad_xml).is_err(),
+            "expected failure for: {bad_xml}"
+        );
+        let rep = Mpd::inspect_text(bad_xml);
+        assert!(rep.parsed.is_err());
+        assert!(
+            !rep.tree.diagnostics.is_empty(),
+            "expected non-empty diagnostics for: {bad_xml}"
+        );
+    }
+
+    // 5. Strict ISO 8601 duration ordering & digits
+    for bad_dur in [
+        "P1D2Y", "P1Y1Y", "PT1S2M", "PT1M1M", "PT.5S", "PT5.S", "P1.5D", "PT1.5H",
+    ] {
+        assert!(
+            IsoDuration::parse(bad_dur).is_err(),
+            "expected duration failure for `{bad_dur}`"
+        );
+    }
+    assert_eq!(
+        IsoDuration::parse("P1Y2M3DT4H5M6.25S")
+            .unwrap()
+            .as_secs_f64(),
+        365.0 * 86_400.0 + 60.0 * 86_400.0 + 3.0 * 86_400.0 + 4.0 * 3_600.0 + 300.0 + 6.25
+    );
+
+    // 6. Mpd::validate(), try_to_xml(), and WireEncode validation
+    let mut bad_mpd = mpd.clone();
+    bad_mpd.periods[0].adaptation_sets[0].representations[0]
+        .segment_template
+        .as_mut()
+        .unwrap()
+        .timescale = 0;
+    assert!(bad_mpd.validate().is_err());
+    assert!(bad_mpd.try_to_xml().is_err());
+    let mut enc_buf = bytes::BytesMut::new();
+    assert!(bad_mpd.encode(&mut ByteWriter::new(&mut enc_buf)).is_err());
+
+    let mut bad_ctrl_mpd = mpd.clone();
+    bad_ctrl_mpd.profiles = "urn:bad\0profile".to_owned();
+    assert!(bad_ctrl_mpd.validate().is_err());
+    assert!(bad_ctrl_mpd.try_to_xml().is_err());
+    assert!(dash_formats::writer::render_mpd(&bad_ctrl_mpd).is_err());
+    let mut prefix = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(
+        bad_ctrl_mpd
+            .encode(&mut ByteWriter::new(&mut prefix))
+            .is_err()
+    );
+    assert_eq!(prefix.as_ref(), b"prefix");
+
+    let mut bad_ato_mpd = mpd;
+    bad_ato_mpd.periods[0].adaptation_sets[0].representations[0]
+        .segment_template
+        .as_mut()
+        .unwrap()
+        .availability_time_offset = Some(-1.0);
+    assert!(bad_ato_mpd.validate().is_err());
+}
+
+#[test]
+fn xml_element_nesting_depth_enforces_max_across_parse_and_inspect() {
+    use dash_formats::parser::MAX_XML_DEPTH;
+    use wire_codec::{InspectTextReader, PlainTextReader, TextCursor};
+
+    // Build an MPD with total XML element nesting depth `total_depth`:
+    // <MPD> (depth 1) -> <Period> (depth 2) -> (total_depth - 2) nested unknown <ext> elements.
+    let build_nested_mpd = |total_depth: usize| -> String {
+        assert!(total_depth >= 2);
+        let unknown_layers = total_depth - 2;
+        let mut s = String::from(
+            r#"<MPD type="static" profiles="urn:mpeg:dash:profile:cmaf:2019" minBufferTime="PT1S"><Period id="p0">"#,
+        );
+        for _ in 0..unknown_layers {
+            s.push_str("<ext>");
+        }
+        for _ in 0..unknown_layers {
+            s.push_str("</ext>");
+        }
+        s.push_str("</Period></MPD>");
+        s
+    };
+
+    // 1. Exactly MAX_XML_DEPTH succeeds in parse, decode_exact, and inspect_text with identical consumption.
+    let ok_xml = build_nested_mpd(MAX_XML_DEPTH);
+    let parsed_ok = Mpd::parse(&ok_xml).expect("exact MAX_XML_DEPTH must succeed");
+    let decoded_ok =
+        Mpd::decode_exact(bytes::Bytes::copy_from_slice(ok_xml.as_bytes())).expect("decode_exact");
+    assert_eq!(parsed_ok, decoded_ok);
+
+    let mut plain_ok = PlainTextReader::new(&ok_xml);
+    let plain_mpd = Mpd::decode_text(&mut plain_ok).unwrap();
+    let mut inspect_ok = InspectTextReader::new_root(Mpd::SCHEMA.root, &ok_xml);
+    let inspect_res = Mpd::decode_text(&mut inspect_ok);
+    let ok_offset_plain = plain_ok.current_offset();
+    let ok_offset_inspect = inspect_ok.current_offset();
+    let report_ok = inspect_ok.finish(inspect_res);
+    assert!(report_ok.is_ok(), "tree:\n{}", report_ok.tree);
+    assert_eq!(plain_mpd, report_ok.parsed.unwrap());
+    assert_eq!(ok_offset_plain, ok_xml.len());
+    assert_eq!(ok_offset_inspect, ok_offset_plain);
+
+    // 2. MAX_XML_DEPTH + 1 fails before recursing further, with identical error, offset, and span!
+    let too_deep_xml = build_nested_mpd(MAX_XML_DEPTH + 1);
+    let parse_err = Mpd::parse(&too_deep_xml).expect_err("MAX_XML_DEPTH + 1 must be rejected");
+    assert!(matches!(
+        parse_err,
+        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+    ));
+    let decode_err = Mpd::decode_exact(bytes::Bytes::copy_from_slice(too_deep_xml.as_bytes()))
+        .expect_err("decode_exact must reject MAX_XML_DEPTH + 1");
+    assert!(matches!(
+        decode_err,
+        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+    ));
+    assert_eq!(parse_err.to_string(), decode_err.to_string());
+
+    let mut plain_fail = PlainTextReader::new(&too_deep_xml);
+    let plain_err = Mpd::decode_text(&mut plain_fail).unwrap_err();
+    let fail_offset_plain = plain_fail.current_offset();
+
+    let mut inspect_fail = InspectTextReader::new_root(Mpd::SCHEMA.root, &too_deep_xml);
+    let inspect_fail_res = Mpd::decode_text(&mut inspect_fail);
+    let fail_offset_inspect = inspect_fail.current_offset();
+    let report_fail = Mpd::inspect_text(&too_deep_xml);
+    let inspect_err = report_fail.parsed.unwrap_err();
+
+    assert!(matches!(
+        plain_err,
+        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+    ));
+    assert!(matches!(
+        inspect_err,
+        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+    ));
+    assert_eq!(plain_err.to_string(), inspect_err.to_string());
+    assert_eq!(
+        fail_offset_plain, fail_offset_inspect,
+        "plain and inspect cursor consumption must match on depth failure"
+    );
+    assert!(inspect_fail_res.is_err());
+    assert!(!report_fail.tree.diagnostics.is_empty());
+    let diag = &report_fail.tree.diagnostics[0];
+    assert_eq!(diag.span.byte_range().start, fail_offset_plain);
+    assert_eq!(&too_deep_xml[diag.span.byte_range()], "<ext>");
+}
+
+#[test]
+fn xml_rejection_stops_all_cursors_at_the_offending_token_and_covers_it_in_ancestors() {
+    use wire_codec::{ByteReader, InspectTextReader, PlainTextReader, TextCursor};
+
+    let root = "<MPD profiles='p' minBufferTime='PT1S'>";
+    for (before, bad, after) in [
+        (
+            "\u{feff}".to_owned(),
+            "\u{feff}",
+            "<MPD profiles='p' minBufferTime='PT1S'/>   ",
+        ),
+        (
+            String::new(),
+            "\u{a0}",
+            "<MPD profiles='p' minBufferTime='PT1S'/>",
+        ),
+        (
+            String::new(),
+            "text",
+            "<MPD profiles='p' minBufferTime='PT1S'/>",
+        ),
+        (root.to_owned(), "杂散", "</MPD>"),
+        (format!("{root}<Period>"), "</Wrong>", "</MPD>"),
+        (
+            format!("{root}<Period><BaseURL>"),
+            "<bad/>",
+            "</BaseURL></Period></MPD>",
+        ),
+        (format!("{root}</MPD>"), "<Extra/>", "\n"),
+        (format!("{root}</MPD>"), "\u{3000}", ""),
+    ] {
+        let xml = format!("{before}{bad}{after}");
+        let mut plain = PlainTextReader::new(&xml);
+        let mut inspect = InspectTextReader::new_root(Mpd::SCHEMA.root, &xml);
+        let mut bytes = ByteReader::from_slice(xml.as_bytes());
+        let err = Mpd::decode_text(&mut plain).unwrap_err().to_string();
+        let result = Mpd::decode_text(&mut inspect);
+        assert_eq!(result.as_ref().unwrap_err().to_string(), err, "{xml}");
+        assert_eq!(
+            Mpd::decode(&mut bytes).unwrap_err().to_string(),
+            err,
+            "{xml}"
+        );
+        assert_eq!(plain.current_offset(), before.len(), "{xml}");
+        assert_eq!(inspect.current_offset(), before.len(), "{xml}");
+        assert_eq!(bytes.remaining(), bad.len() + after.len(), "{xml}");
+        let report = inspect.finish(result);
+        let diag = &report.tree.diagnostics[0];
+        assert_eq!(
+            diag.span.byte_range(),
+            before.len()..before.len() + bad.len(),
+            "{xml}"
+        );
+        for node in &report.tree.nodes {
+            assert_eq!(
+                node.span.wire_bits(),
+                u64::from(node.span.effective_bits),
+                "{xml}: {node:?}"
+            );
+            assert!(!node.span.has_emulation_prevention());
+            if let Some(parent) = node.parent {
+                let scope = report.tree.nodes[parent.index()].span;
+                assert!(
+                    scope.start <= node.span.start && node.span.end <= scope.end,
+                    "{xml}: {node:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn xml_attribute_references_decode_typed_values_and_keep_their_source_ranges() {
+    let xml = r#"<MPD profiles="p" type="st&#97;tic" minBufferTime="PT&#49;S">
+      <Period start="PT&#48;S">
+        <AdaptationSet id="&#55;" segmentAlignment="tr&#117;e" startWithSAP="&#49;">
+          <Representation id="X" bandwidth="&#49;000000" width="&#54;40">
+            <SegmentTemplate timescale="&#49;000" startNumber="&#50;" media="$Number$.m4s"
+                availabilityTimeComplete="&#49;" availabilityTimeOffset="&#48;.25">
+              <SegmentTimeline><S t="&#48;" d="&#49;000" r="&#45;1"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let plain = parse_mpd(xml).unwrap();
+    let report = Mpd::inspect_text(xml);
+    assert_eq!(report.parsed.unwrap(), plain);
+    assert_eq!(plain.mpd_type, MpdType::Static);
+    assert_eq!(plain.min_buffer_time.as_secs_f64(), 1.0);
+    let aset = &plain.periods[0].adaptation_sets[0];
+    assert_eq!(aset.id, Some(7));
+    assert_eq!(aset.segment_alignment, Some(true));
+    assert_eq!(aset.start_with_sap, Some(1));
+    let rep = &aset.representations[0];
+    assert_eq!(rep.bandwidth, 1_000_000);
+    assert_eq!(rep.width, Some(640));
+    let template = rep.segment_template.as_ref().unwrap();
+    assert_eq!(template.start_number, 2);
+    assert_eq!(template.timescale, 1000);
+    assert_eq!(template.availability_time_complete, Some(true));
+    assert_eq!(template.availability_time_offset, Some(0.25));
+    assert_eq!(template.timeline[0].r, Some(-1));
+    for (path, raw) in [
+        ("mpd_type", "st&#97;tic"),
+        ("min_buffer_time.seconds", "PT&#49;S"),
+        (
+            "period[0].adaptation_sets[0].representations[0].bandwidth",
+            "&#49;000000",
+        ),
+    ] {
+        let field = report.tree.find_by_path(path).unwrap();
+        assert_eq!(&xml[field.span.byte_range()], raw);
+    }
+    let invalid = xml.replace("&#49;000000", "&#120;000000");
+    let report = Mpd::inspect_text(&invalid);
+    assert!(matches!(
+        report.parsed,
+        Err(DashFormatError::InvalidNumber { .. })
+    ));
+    assert_eq!(
+        &invalid[report.tree.diagnostics[0].span.byte_range()],
+        "&#120;000000"
+    );
+}
+
+#[test]
+fn xml_cursor_keeps_raw_utf8_ranges_while_decoding_escaped_values() {
+    let xml = "\u{feff}<?xml version='1.0'?><!--开头--><d:MPD xmlns:d='urn:mpeg:dash:schema:mpd:2011' profiles='x&amp;y' minBufferTime='PT1S'><d:Period id='甲&amp;乙'><BaseURL>前<![CDATA[<a>]]>&amp;&#x4E2D;</BaseURL><Extra value='a>b'><Extra/>text</Extra></d:Period></d:MPD>";
+    let report = Mpd::inspect_text(xml);
+    let parsed = parse_mpd(xml).unwrap();
+    assert_eq!(report.parsed.unwrap(), parsed);
+    assert_eq!(
+        Mpd::decode_exact(bytes::Bytes::from_static(xml.as_bytes())).unwrap(),
+        parsed
+    );
+    assert_eq!(parsed.profiles, "x&y");
+    assert_eq!(parsed.periods[0].base_url.as_deref(), Some("前<a>&中"));
+    for (path, expected) in [
+        ("profiles", "x&amp;y"),
+        ("period[0].id", "甲&amp;乙"),
+        (
+            "period[0]",
+            &xml[xml.find("<d:Period").unwrap()..xml.find("</d:MPD>").unwrap()],
+        ),
+    ] {
+        let node = report
+            .tree
+            .find_by_path(path)
+            .unwrap_or_else(|| panic!("missing {path}"));
+        assert_eq!(&xml[node.span.byte_range()], expected);
+    }
+}
+
+#[test]
+fn xml_token_errors_in_skipped_subtrees_keep_the_same_failure_offset() {
+    use wire_codec::{InspectTextReader, PlainTextReader, TextCursor};
+    for bad in [
+        "<a:x></b:x>",
+        "<x a='1'a2='2'/>",
+        "<x>&unknown;</x>",
+        "<x>&#1;</x>",
+        "<x><!--a--b--></x>",
+        "<x><![CDATA[bad</x>",
+        "<!DOCTYPE x>",
+    ] {
+        let xml = format!(
+            "<MPD profiles='p' minBufferTime='PT1S'><Period><ext>{bad}</ext></Period></MPD>"
+        );
+        let mut plain = PlainTextReader::new(&xml);
+        let mut inspect = InspectTextReader::new_root(Mpd::SCHEMA.root, &xml);
+        let plain_err = Mpd::decode_text(&mut plain).expect_err(bad);
+        let result = Mpd::decode_text(&mut inspect);
+        assert_eq!(plain.current_offset(), inspect.current_offset(), "{bad}");
+        let report = inspect.finish(result);
+        assert_eq!(
+            report.parsed.unwrap_err().to_string(),
+            plain_err.to_string(),
+            "{bad}"
+        );
+        let diag = report.tree.diagnostics.first().expect("XML error location");
+        assert_eq!(
+            diag.span.byte_range().start,
+            plain.current_offset(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn iso_duration_normalizes_negative_zero_to_positive_zero() {
+    let dur = IsoDuration::try_from_secs_f64(-0.0).unwrap();
+    assert!(dur.as_secs_f64().is_sign_positive());
+    assert_eq!(dur.to_string(), "PT0S");
+}
+
+#[test]
+fn period_segment_template_hierarchy_inheritance_and_inspect_roundtrip() {
+    use wire_codec::{InspectTextReader, PlainTextReader, TextCursor};
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT4S">
+  <Period id="p0" duration="PT4S">
+    <SegmentTemplate timescale="90000" duration="180000" startNumber="10" initialization="$RepresentationID$/init.mp4" presentationTimeOffset="90000" availabilityTimeOffset="1.5" availabilityTimeComplete="false">
+      <SegmentTimeline>
+        <S t="90000" d="180000" r="1"/>
+      </SegmentTimeline>
+    </SegmentTemplate>
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate media="$RepresentationID$/seg_$Number$.m4s"/>
+      <Representation id="inherit_all" bandwidth="1000000"/>
+      <Representation id="override_one" bandwidth="2000000">
+        <SegmentTemplate timescale="1" startNumber="1" duration="2">
+          <SegmentTimeline>
+            <S t="1" d="2" r="1"/>
+          </SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#;
+
+    let mut plain = PlainTextReader::new(xml);
+    let parsed_plain = Mpd::decode_text(&mut plain).unwrap();
+    let mut inspect = InspectTextReader::new_root(Mpd::SCHEMA.root, xml);
+    let res_inspect = Mpd::decode_text(&mut inspect);
+    assert_eq!(plain.current_offset(), inspect.current_offset());
+    let report = inspect.finish(res_inspect);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(parsed, parsed_plain);
+
+    let p_ts_node = report
+        .tree
+        .find_by_path("period[0].segment_template.timescale")
+        .expect("period[0].segment_template.timescale");
+    assert_eq!(&xml[p_ts_node.span.byte_range()], "90000");
+
+    // Roundtrip XML serialization preserves omitted @timescale/@startNumber on AdaptationSet
+    // vs explicit @timescale="1" / @startNumber="1" on Representation!
+    let rendered = parsed.try_to_xml().unwrap();
+    let reparsed = parse_mpd(&rendered).unwrap();
+    assert_eq!(reparsed, parsed);
+
+    let period = &reparsed.periods[0];
+    let aset = &period.adaptation_sets[0];
+    let inherited = SegmentTemplate::resolve_hierarchy(
+        period.segment_template.as_ref(),
+        aset.segment_template.as_ref(),
+        aset.representations[0].segment_template.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(inherited.timescale, 90_000);
+    assert_eq!(inherited.start_number, 10);
+    assert_eq!(inherited.duration, Some(180_000));
+    assert_eq!(
+        inherited.initialization.as_deref(),
+        Some("$RepresentationID$/init.mp4")
+    );
+    assert_eq!(
+        inherited.media.as_deref(),
+        Some("$RepresentationID$/seg_$Number$.m4s")
+    );
+    assert_eq!(inherited.presentation_time_offset, Some(90_000));
+    assert_eq!(inherited.availability_time_offset, Some(1.5));
+    assert_eq!(inherited.availability_time_complete, Some(false));
+    assert_eq!(inherited.timeline.len(), 1);
+    assert_eq!(inherited.timeline[0].d, 180_000);
+
+    let overridden = SegmentTemplate::resolve_hierarchy(
+        period.segment_template.as_ref(),
+        aset.segment_template.as_ref(),
+        aset.representations[1].segment_template.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(overridden.timescale, 1);
+    assert_eq!(overridden.start_number, 1);
+    assert_eq!(overridden.duration, Some(2));
+    assert_eq!(
+        overridden.initialization.as_deref(),
+        Some("$RepresentationID$/init.mp4")
+    );
+    assert_eq!(
+        overridden.media.as_deref(),
+        Some("$RepresentationID$/seg_$Number$.m4s")
+    );
+    assert_eq!(overridden.timeline[0].d, 2);
+}
+
+#[test]
+fn empty_or_whitespace_required_attributes_rejected_symmetrically_across_plain_and_inspect() {
+    use wire_codec::{InspectTextReader, PlainTextReader, TextCursor};
+
+    for (xml, expected_attr) in [
+        (r#"<MPD profiles="" minBufferTime="PT1S"/>"#, "MPD@profiles"),
+        (
+            r#"<MPD profiles="   &#9; " minBufferTime="PT1S"/>"#,
+            "MPD@profiles",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><UTCTiming schemeIdUri=""/></MPD>"#,
+            "UTCTiming@schemeIdUri",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><UTCTiming schemeIdUri="  "/></MPD>"#,
+            "UTCTiming@schemeIdUri",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="" bandwidth="100"/></AdaptationSet></Period></MPD>"#,
+            "Representation@id",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="   " bandwidth="100"/></AdaptationSet></Period></MPD>"#,
+            "Representation@id",
+        ),
+    ] {
+        let mut plain = PlainTextReader::new(xml);
+        let plain_err = Mpd::decode_text(&mut plain).unwrap_err();
+        let mut inspect = InspectTextReader::new_root(Mpd::SCHEMA.root, xml);
+        let inspect_res = Mpd::decode_text(&mut inspect);
+        assert_eq!(plain.current_offset(), inspect.current_offset(), "{xml}");
+        let report = inspect.finish(inspect_res);
+        let inspect_err = report.parsed.unwrap_err();
+        assert_eq!(plain_err.to_string(), inspect_err.to_string(), "{xml}");
+        assert!(
+            matches!(
+                plain_err,
+                DashFormatError::InvalidAttribute { ref name, .. } if name == expected_attr
+            ),
+            "expected InvalidAttribute({expected_attr}), got {plain_err:?}"
+        );
+        assert!(!report.tree.diagnostics.is_empty(), "{xml}");
+    }
+}

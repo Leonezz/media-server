@@ -29,8 +29,13 @@ fi
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
-echo "[pre-push] Running cargo clippy --workspace -- -D warnings..."
-if ! cargo clippy --workspace -- -D warnings; then
+if [ "${YAMS_SKIP_PRE_PUSH_CLIPPY:-0}" = "1" ]; then
+    echo "[pre-push] Skipping clippy (YAMS_SKIP_PRE_PUSH_CLIPPY=1)."
+    exit 0
+fi
+
+echo "[pre-push] Running cargo clippy --workspace --all-targets -- -D warnings..."
+if ! cargo clippy --workspace --all-targets -- -D warnings; then
     echo "[pre-push] Clippy check failed. Fix the issues above, or bypass temporarily with 'git push --no-verify'." >&2
     exit 1
 fi

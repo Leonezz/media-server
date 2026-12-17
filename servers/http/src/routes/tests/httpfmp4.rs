@@ -1,0 +1,568 @@
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    body::{Body, Bytes, to_bytes},
+    http::{Method, StatusCode, header},
+};
+use futures::StreamExt;
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+};
+use mp4_adapter::{
+    cmaf::{CmafInitSegment, CmafSegment, CmafSegmenterConfig},
+    live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine, FragmentMode},
+};
+use observability::ObservabilityHub;
+use server_utils::auth::{
+    AccessPolicy, AdmissionService, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
+    AuthRequest, Authenticator, Decision, Identity, PlayIntent, PolicyInput, RequestMeta, Subject,
+    authorize,
+};
+use stream_center::{
+    events::{PublishRequest, StreamTrackIds},
+    gop::MediaFrame,
+    stream_center::StreamCenter,
+    stream_source::PublishProtocol,
+};
+use stream_types::StreamIdentifier;
+
+use crate::{
+    config::ServerProtocolsInfo,
+    server::{HttpServer, HttpServerContext},
+    sessions::{
+        cmaf_packager::{
+            CmafPackagerConfig, CmafPackagerConfigError, CmafPackagerManager, CmafWindow,
+            MAX_CMAF_BLOCK_TIMEOUT, MAX_CMAF_INIT_TIMEOUT,
+        },
+        httpflv::{
+            errors::HttpFlvSessionError,
+            session::{HttpFlvSession, HttpFlvSessionConfig},
+        },
+        httpfmp4::{
+            errors::HttpFmp4SessionError,
+            session::{HttpFmp4Session, HttpFmp4SessionConfig, HttpFmp4SessionConfigError},
+        },
+    },
+};
+
+use super::{build_cmaf_vp8_aac_wire, inspect_fmp4_fragments, request};
+
+#[tokio::test]
+async fn cmaf_ingest_post_and_httpfmp4_pull_roundtrip_with_observability() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let hub = ObservabilityHub::with_defaults();
+    let app = HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability: hub.clone(),
+        auth: AdmissionService::local_development(),
+        client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
+    });
+
+    let wire = build_cmaf_vp8_aac_wire();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let body = Body::from_stream(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    let ingest_task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(request(Method::POST, "/cmaf/v1/live/cmaf_rt", body))
+                .await
+        }
+    });
+
+    // Send fMP4 stream in chunks so publish commits while stream remains active.
+    tx.send(Ok(Bytes::copy_from_slice(&wire))).await.unwrap();
+
+    // Wait for stream registration in StreamCenter.
+    let stream_id = StreamIdentifier::new("live".into(), "cmaf_rt".into()).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if handle.describe(&stream_id).await.is_ok() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for CMAF stream"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let pull_resp = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/fmp4/v1/live/cmaf_rt.mp4",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pull_resp.status(), StatusCode::OK);
+    assert_eq!(pull_resp.headers()[header::CONTENT_TYPE], "video/mp4");
+
+    // Close CMAF ingest cleanly so pull stream also reaches EOF cleanly.
+    drop(tx);
+    let ingest_res = ingest_task.await.unwrap().unwrap();
+    assert_eq!(ingest_res.status(), StatusCode::OK);
+
+    let pulled_bytes = to_bytes(pull_resp.into_body(), 1024 * 1024).await.unwrap();
+    let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&pulled_bytes, &mut frames).unwrap();
+    demux.finish_eof().unwrap();
+    assert!(frames.iter().any(|f| matches!(f, MediaFrame::Video { .. })));
+    assert!(frames.iter().any(|f| matches!(f, MediaFrame::Audio { .. })));
+
+    let active_sessions = hub.list_nodes(None, false);
+    assert!(
+        !active_sessions
+            .iter()
+            .any(|s| s.meta.kind == "cmaf_ingest_session" || s.meta.kind == "httpfmp4_session"),
+        "expected closed sessions only after roundtrip completion"
+    );
+    let all_sessions = hub.list_nodes(None, true);
+    assert!(
+        all_sessions
+            .iter()
+            .any(|s| s.meta.kind == "cmaf_ingest_session"),
+        "expected cmaf_ingest_session archive"
+    );
+    assert!(
+        all_sessions
+            .iter()
+            .any(|s| s.meta.kind == "httpfmp4_session"),
+        "expected httpfmp4_session archive"
+    );
+    center_task.abort();
+}
+
+#[tokio::test]
+async fn grant_expiry_during_lookahead_aborts_fmp4_and_flv_and_ended_non_part_hls_omits_server_control()
+ {
+    // 1. Ended non-part `CmafWindow` omits `#EXT-X-SERVER-CONTROL`, while live pre-part window includes `PART-HOLD-BACK`.
+    let mut win = CmafWindow::new(4);
+    win.set_init(CmafInitSegment {
+        bytes: Bytes::from_static(b"init"),
+        video_codec_rfc6381: Some("vp08".into()),
+        audio_codec_rfc6381: None,
+        video_dimensions: Some((320, 180)),
+        has_video: true,
+        has_audio: false,
+    });
+    let live_pre_part =
+        win.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "");
+    assert!(live_pre_part.part_inf.is_some());
+    assert!(
+        live_pre_part
+            .server_control
+            .is_some_and(|sc| sc.part_hold_back.is_some() && sc.hold_back.is_some()),
+        "live playlist with #EXT-X-PART-INF must emit PART-HOLD-BACK and HOLD-BACK"
+    );
+    win.push_segment(CmafSegment {
+        msn: 0,
+        discontinuity: false,
+        start_ns: 0,
+        duration_ns: 2_000_000_000,
+        independent: true,
+        parts: Vec::new(),
+        bytes: Bytes::from_static(b"seg0"),
+    });
+    win.mark_ended();
+    let ended_no_parts =
+        win.render_hls_media_playlist(250_000_000, 2_000_000_000, 10_000_000_000, "", "");
+    assert!(ended_no_parts.part_inf.is_none());
+    assert!(ended_no_parts.server_control.is_none());
+    assert!(ended_no_parts.end_list);
+
+    // 2. Expiring grant mid-lookahead aborts `HttpFmp4Session` and `HttpFlvSession` (Standard) with `Forbidden`.
+    #[derive(Debug)]
+    struct ShortGrant;
+    impl Authenticator for ShortGrant {
+        fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+            Box::pin(async {
+                Ok(Identity {
+                    subject: Subject::Authenticated {
+                        issuer: "test".into(),
+                        id: "u".into(),
+                    },
+                    expires_at: Some(tokio::time::Instant::now() + Duration::from_millis(35)),
+                })
+            })
+        }
+    }
+    impl AccessPolicy for ShortGrant {
+        fn evaluate(&self, _: PolicyInput<'_>) -> Result<Decision, AuthError> {
+            Ok(Decision::Allow(Approval::default()))
+        }
+    }
+
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let quiet_sid = StreamIdentifier::new("live".into(), "quiet_exp".into()).unwrap();
+    let mut quiet_pub = handle
+        .publish(PublishRequest::new(
+            PublishProtocol::RTMP,
+            quiet_sid.clone(),
+        ))
+        .await
+        .unwrap();
+    quiet_pub.ignore_control();
+
+    let short_auth = AdmissionService::new(Arc::new(ShortGrant), Arc::new(ShortGrant));
+
+    let fmp4_req = authorize(
+        &short_auth,
+        RequestMeta::new(AuthProtocol::HttpFmp4, None, None),
+        PlayIntent {
+            stream: quiet_sid.clone(),
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let fmp4_res = HttpFmp4Session::new(HttpFmp4SessionConfig::default(), handle.clone(), fmp4_req)
+        .into_body_stream()
+        .await;
+    assert!(matches!(fmp4_res, Err(HttpFmp4SessionError::Forbidden)));
+
+    let flv_req = authorize(
+        &short_auth,
+        RequestMeta::new(AuthProtocol::HttpFlv, None, None),
+        PlayIntent {
+            stream: quiet_sid,
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let flv_res = HttpFlvSession::new(
+        HttpFlvSessionConfig {
+            chunk_size: 4096,
+            mode: server_utils::params::FlvMode::Standard,
+        },
+        handle,
+        flv_req,
+    )
+    .into_body_stream()
+    .await;
+    assert!(matches!(flv_res, Err(HttpFlvSessionError::Forbidden)));
+
+    quiet_pub.close().await.unwrap();
+    center_task.abort();
+}
+
+/// Regression test for Comment #13: library constructors reject invalid bounds instead of silently clamping.
+#[test]
+fn http_server_and_library_configs_reject_invalid_bounds_without_clamping() {
+    assert_eq!(
+        CmafPackagerConfig::builder().window_segments(1).build(),
+        Err(CmafPackagerConfigError::InvalidWindowSegments)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder().window_segments(129).build(),
+        Err(CmafPackagerConfigError::InvalidWindowSegments)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder().max_packagers(0).build(),
+        Err(CmafPackagerConfigError::InvalidMaxPackagers)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .segmenter(CmafSegmenterConfig {
+                target_segment_duration_ns: 2_000_000_000,
+                part_target_duration_ns: 2_000_000_000,
+                ..Default::default()
+            })
+            .build(),
+        Err(CmafPackagerConfigError::InvalidPartTargetDuration)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .idle_timeout(Duration::from_millis(3999))
+            .segmenter(CmafSegmenterConfig {
+                target_segment_duration_ns: 2_000_000_000,
+                ..Default::default()
+            })
+            .build(),
+        Err(CmafPackagerConfigError::InvalidIdleTimeout)
+    );
+    assert_eq!(
+        HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
+            max_fragment_duration_ns: 0,
+            flush_on_video_frame: true,
+        }),
+        Err(HttpFmp4SessionConfigError::InvalidMaxFragmentDuration)
+    );
+    assert_eq!(
+        HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
+            max_fragment_duration_ns: 60_000_000_001,
+            flush_on_video_frame: true,
+        }),
+        Err(HttpFmp4SessionConfigError::InvalidMaxFragmentDuration)
+    );
+
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .init_timeout(Duration::ZERO)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidInitTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .init_timeout(Duration::MAX)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidInitTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .init_timeout(MAX_CMAF_INIT_TIMEOUT + Duration::from_nanos(1))
+            .build(),
+        Err(CmafPackagerConfigError::InvalidInitTimeout)
+    );
+    assert!(
+        CmafPackagerConfig::builder()
+            .init_timeout(MAX_CMAF_INIT_TIMEOUT)
+            .build()
+            .is_ok()
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .block_timeout(Duration::ZERO)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidBlockTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .block_timeout(Duration::MAX)
+            .build(),
+        Err(CmafPackagerConfigError::InvalidBlockTimeout)
+    );
+    assert_eq!(
+        CmafPackagerConfig::builder()
+            .block_timeout(MAX_CMAF_BLOCK_TIMEOUT + Duration::from_nanos(1))
+            .build(),
+        Err(CmafPackagerConfigError::InvalidBlockTimeout)
+    );
+    assert!(
+        CmafPackagerConfig::builder()
+            .block_timeout(MAX_CMAF_BLOCK_TIMEOUT)
+            .build()
+            .is_ok()
+    );
+
+    let valid = CmafPackagerConfig::builder()
+        .window_segments(2)
+        .max_packagers(3)
+        .build()
+        .unwrap();
+    let mgr = CmafPackagerManager::new(valid);
+    assert_eq!(mgr.config().window_segments(), 2);
+    assert_eq!(mgr.config().max_packagers(), 3);
+}
+
+/// Regression test for Comment #8: `HttpFmp4BodyStream` uses engine-driven flush deadlines
+/// (`poll_flush_delay` / `poll_timeout` / `finish_eof`) instead of a hardcoded 50 ms sleep.
+#[tokio::test(start_paused = true)]
+async fn httpfmp4_every_keyframe_and_low_latency_follow_engine_deadlines() {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let center_task = tokio::spawn(async move { center.run().await.unwrap() });
+    let loopback = Some("127.0.0.1:4321".parse().unwrap());
+    let local_auth = AdmissionService::local_development();
+
+    // 1. `FragmentMode::EveryKeyframe`: 25 fps (40 ms/frame), GOP = 50 frames (2.0 s),
+    //    113 frames total (3 keyframes at indices 0, 50, 100). Advancing paused clock 40 ms
+    //    per frame must NOT trigger any premature 50 ms flush: exactly 3 `moof` fragments
+    //    (50 + 50 + 13 samples) must be produced, and EVERY `moof`'s first sample must be sync!
+    let sid_kf = StreamIdentifier::new("live".into(), "fmp4_kf".into()).unwrap();
+    let mut pub_kf_req = PublishRequest::new(PublishProtocol::WebRTC, sid_kf.clone());
+    pub_kf_req.track_ids = StreamTrackIds {
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        complete: true,
+        ..Default::default()
+    };
+    let mut pub_kf = handle.publish(pub_kf_req).await.unwrap();
+    pub_kf.ignore_control();
+    pub_kf
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                width: Some(640),
+                height: Some(360),
+                ..Default::default()
+            })),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+
+    let auth_kf = authorize(
+        &local_auth,
+        RequestMeta::new(AuthProtocol::HttpFmp4, loopback, None),
+        PlayIntent {
+            stream: sid_kf,
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let kf_cfg = HttpFmp4SessionConfig::try_new(FragmentMode::EveryKeyframe).unwrap();
+    let mut kf_stream = HttpFmp4Session::new(kf_cfg, handle.clone(), auth_kf)
+        .into_body_stream()
+        .await
+        .unwrap();
+
+    let collect_kf = tokio::spawn(async move {
+        let mut wire = Vec::new();
+        while let Some(item) = kf_stream.next().await {
+            wire.extend_from_slice(&item.unwrap());
+        }
+        wire
+    });
+    tokio::task::yield_now().await;
+
+    for idx in 0..113u64 {
+        let is_key = idx % 50 == 0;
+        let ts_ns = idx * 40_000_000;
+        pub_kf
+            .send(MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    if is_key {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: Bytes::from_static(&[
+                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x80, 0x02, 0x68, 0x01,
+                    ]),
+                },
+            })
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(40)).await;
+        tokio::task::yield_now().await;
+    }
+    pub_kf.close().await.unwrap();
+
+    let kf_wire = collect_kf.await.unwrap();
+    let (dims, kf_fragments) = inspect_fmp4_fragments(&kf_wire);
+    assert_eq!(dims, Some((640, 360)));
+    assert_eq!(
+        kf_fragments,
+        vec![(50, true), (50, true), (13, true)],
+        "EveryKeyframe mode must emit exactly 3 GOP-aligned moof fragments all starting on sync keyframes"
+    );
+
+    // 2. `FragmentMode::LowLatency { max_fragment_duration_ns: 200ms, flush_on_video_frame: false }`:
+    //    Send 2 frames (0ms and 40ms) then go quiet: must NOT flush at 50ms, and MUST flush via
+    //    `poll_timeout()` once the 200ms engine deadline expires!
+    let sid_ll = StreamIdentifier::new("live".into(), "fmp4_ll_timer".into()).unwrap();
+    let mut pub_ll_req = PublishRequest::new(PublishProtocol::WebRTC, sid_ll.clone());
+    pub_ll_req.track_ids = StreamTrackIds {
+        announced_video_codec: Some(VideoCodecCommon::VP8),
+        complete: true,
+        ..Default::default()
+    };
+    let mut pub_ll = handle.publish(pub_ll_req).await.unwrap();
+    pub_ll.ignore_control();
+    pub_ll
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(Vp8VideoConfig {
+                width: Some(320),
+                height: Some(180),
+                ..Default::default()
+            })),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+
+    let auth_ll = authorize(
+        &local_auth,
+        RequestMeta::new(AuthProtocol::HttpFmp4, loopback, None),
+        PlayIntent {
+            stream: sid_ll,
+            options: Default::default(),
+        },
+        &AuthCredential::None,
+    )
+    .await
+    .unwrap();
+    let ll_cfg = HttpFmp4SessionConfig::try_new(FragmentMode::LowLatency {
+        max_fragment_duration_ns: 200_000_000,
+        flush_on_video_frame: false,
+    })
+    .unwrap();
+    let mut ll_stream = HttpFmp4Session::new(ll_cfg, handle, auth_ll)
+        .into_body_stream()
+        .await
+        .unwrap();
+
+    let next_chunk = tokio::spawn(async move {
+        let first = ll_stream.next().await.unwrap().unwrap();
+        (first, ll_stream)
+    });
+    tokio::task::yield_now().await;
+
+    for (idx, is_key) in [(0u64, true), (1u64, false)] {
+        pub_ll
+            .send(MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::VP8,
+                    if is_key {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(idx * 40_000_000),
+                ),
+                payload: VideoFrameUnit::Vp8 {
+                    frame: Bytes::from_static(&[
+                        0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                    ]),
+                },
+            })
+            .await
+            .unwrap();
+    }
+    tokio::task::yield_now().await;
+
+    // At +80ms (< 200ms engine deadline), must NOT have flushed yet!
+    tokio::time::advance(Duration::from_millis(80)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !next_chunk.is_finished(),
+        "LowLatency stream flushed prematurely before its 200ms engine deadline"
+    );
+
+    // Advance past 200ms -> `poll_timeout()` fires and emits `[ftyp][moov][moof][mdat]`!
+    tokio::time::advance(Duration::from_millis(130)).await;
+    let (chunk, remaining_stream) = next_chunk.await.unwrap();
+    let (ll_dims, ll_frags) = inspect_fmp4_fragments(&chunk);
+    assert_eq!(ll_dims, Some((320, 180)));
+    assert_eq!(ll_frags, vec![(2, true)]);
+
+    drop(remaining_stream);
+    pub_ll.close().await.unwrap();
+    center_task.abort();
+}

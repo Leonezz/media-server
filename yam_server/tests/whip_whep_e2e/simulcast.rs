@@ -60,9 +60,9 @@ pub(super) async fn switch_layers() {
          a=rtcp-fb:102 nack\r\n\
          a=rtcp-fb:102 nack pli\r\n\
          a=rtcp-fb:102 transport-cc\r\n\
-         a=rid:h send max-width=1280;max-height=720\r\n\
+         a=rid:h send\r\n\
          a=rid:m send max-width=640;max-height=368\r\n\
-         a=rid:l send max-width=320;max-height=192\r\n\
+         a=rid:l send\r\n\
          a=simulcast:send h;m;~l\r\n\
          m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
          c=IN IP4 0.0.0.0\r\n\
@@ -287,17 +287,25 @@ pub(super) async fn switch_layers() {
             .unwrap();
     }
 
-    // The subscriber needs both decoded resolutions before ranking the layers.
+    // SDP limits are not evidence that a layer has sent a packet. Wait for
+    // both primary streams, the repaired RID and the actual SPS dimensions
+    // in the same sampled snapshot before starting the subscriber.
     wait_for_session(http_port, &whip_id, |report| {
         report["snapshot"]["media"]["simulcast_layers"]
             .as_array()
             .is_some_and(|layers| {
-                layers
-                    .iter()
-                    .any(|layer| layer["rid"] == "h" && layer["width"] == 1280)
-                    && layers
-                        .iter()
-                        .any(|layer| layer["rid"] == "l" && layer["width"] == 320)
+                layers.iter().any(|layer| {
+                    layer["rid"] == "h"
+                        && layer["ssrc"] == ssrc_h
+                        && layer["width"] == 1280
+                        && layer["height"] == 720
+                }) && layers.iter().any(|layer| {
+                    layer["rid"] == "l"
+                        && layer["ssrc"] == ssrc_l
+                        && layer["rtx_ssrc"] == rtx_ssrc_l
+                        && layer["width"] == 320
+                        && layer["height"] == 192
+                })
             })
     })
     .await;

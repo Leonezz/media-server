@@ -482,6 +482,42 @@ async fn cancelling_after_location_before_body_collection_still_deletes() {
 }
 
 #[tokio::test]
+async fn whip_signaling_deadline_cleans_up_a_resource_with_an_unfinished_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
+    let mut config = WebRtcClientConfig::default();
+    config.http.connect_timeout = Duration::from_secs(1);
+    let client = WebRtcClient::<NativeHttp1Backend>::with_backend(config);
+    let (_tx, rx) = mpsc::channel(1);
+    let spec = WhipPublishSpec {
+        video_codec: Some(RtpVideoCodec::Vp8),
+        ..Default::default()
+    };
+    let server = async {
+        let (mut post, request_head) = read_request(&listener).await;
+        assert!(request_head.starts_with("POST /live/stream "));
+        post.write_all(
+            b"HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nContent-Length: 100\r\n\r\nv=0\r\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            request(&listener, NO_CONTENT).await,
+            "DELETE /live/session/1 HTTP/1.1"
+        );
+    };
+    let (result, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client.push_with_spec(&url, spec, rx, None), server)
+    })
+    .await
+    .expect("an incomplete answer leaked the resource");
+    assert!(
+        matches!(result, Err(WebRtcClientError::Timeout("signaling"))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn stop_cancels_a_stalled_sdp_body_and_deletes_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/live/stream", listener.local_addr().unwrap());
@@ -715,4 +751,110 @@ async fn whep_uses_the_resource_proof_for_controls_and_cleanup_only() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn whip_passive_dtls_stalled_after_stun_establishment_times_out_and_deletes_resource() {
+    use tokio::net::UdpSocket;
+    use webrtc_proto::transport::TransportId;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srv_udp_addr = srv_udp.local_addr().unwrap();
+    let url = format!(
+        "http://{}/whip/live/passive-dtls",
+        listener.local_addr().unwrap()
+    );
+
+    let client = WebRtcClient::new(WebRtcClientConfig {
+        transport_policy: IceTransportPolicy::UdpOnly,
+        trickle_ice: false,
+        ice_timeout: Duration::from_millis(750),
+        ..Default::default()
+    })
+    .with_tap(RequestLog::default());
+
+    let server = async {
+        let (mut post, raw) = read_request(&listener).await;
+        let (_, offer_sdp) = raw.split_once("\r\n\r\n").unwrap();
+        let cli_ufrag = offer_sdp
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("a=ice-ufrag:"))
+            .unwrap()
+            .to_owned();
+        let cli_pwd = offer_sdp
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("a=ice-pwd:"))
+            .unwrap()
+            .to_owned();
+
+        let now = Instant::now();
+        let mut srv_ice = IceAgent::new(
+            now,
+            IceAgentConfig {
+                mode: IceMode::Lite,
+                ..Default::default()
+            },
+        );
+        srv_ice.set_remote_credentials(cli_ufrag, cli_pwd);
+        srv_ice.add_local_host_candidates(&[srv_udp_addr.ip()], srv_udp_addr.port(), None);
+
+        let pt = RtpVideoCodec::Vp8.default_payload_type();
+        let answer = format!(
+            "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+             a=group:BUNDLE 0\r\na=ice-lite\r\n\
+             a=ice-ufrag:{}\r\na=ice-pwd:{}\r\n\
+             a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n\
+             a=setup:active\r\nm=video {} UDP/TLS/RTP/SAVPF {pt}\r\nc=IN IP4 127.0.0.1\r\n\
+             a=mid:0\r\na=recvonly\r\na=rtpmap:{pt} VP8/90000\r\n\
+             a=candidate:1 1 udp 2130706431 127.0.0.1 {} typ host\r\n",
+            srv_ice.local_ufrag(),
+            srv_ice.local_pwd(),
+            srv_udp_addr.port(),
+            srv_udp_addr.port(),
+        );
+        let reply = format!(
+            "HTTP/1.1 201 Created\r\nLocation: ./session/1\r\nContent-Type: application/sdp\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+            answer.len()
+        );
+        post.write_all(reply.as_bytes()).await.unwrap();
+        drop(post);
+
+        // Answer STUN Binding checks so ICE nominates the UDP pair, but never send DTLS ClientHello.
+        let mut buf = [0u8; 2048];
+        tokio::select! {
+            _ = async {
+                loop {
+                    if let Ok((n, peer)) = srv_udp.recv_from(&mut buf).await {
+                        let out = srv_ice.handle_packet(Instant::now(), TransportId::UdpV4, peer, &buf[..n]);
+                        for tx in out.poll.transmits {
+                            let _ = srv_udp.send_to(&tx.bytes, tx.dst).await;
+                        }
+                    }
+                }
+            } => unreachable!(),
+            del = request(&listener, NO_CONTENT) => {
+                assert_eq!(del, "DELETE /whip/live/session/1 HTTP/1.1");
+            }
+        }
+    };
+
+    let (_tx, rx) = mpsc::channel(1);
+    let spec = WhipPublishSpec {
+        video_codec: Some(RtpVideoCodec::Vp8),
+        ..Default::default()
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(client.push_with_spec(&url, spec, rx, None), server)
+    })
+    .await
+    .expect("passive DTLS stall hung the WHIP client");
+    assert!(
+        matches!(result, Err(WebRtcClientError::Timeout("DTLS handshake"))),
+        "expected DTLS handshake timeout, got {result:?}"
+    );
+    assert_eq!(
+        client.shared_tap().lock().unwrap().methods,
+        ["POST", "DELETE"]
+    );
 }

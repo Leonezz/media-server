@@ -159,12 +159,17 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                             .unwrap();
                         srv_conn_slot = Some((
                             ch,
-                            QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                            QuicMoqConnectionDriver::new(
+                                now,
+                                conn,
+                                "/moq",
+                                MoqtEngineConfig::default(),
+                            ),
                         ));
                     }
                     Some(DatagramEvent::ConnectionEvent(_, cev)) => {
                         if let Some((_, drv)) = &mut srv_conn_slot {
-                            drv.handle_connection_event(cev);
+                            drv.handle_connection_event(now, cev);
                         }
                     }
                     _ => {}
@@ -175,7 +180,7 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                 let poll = srv_drv.drive(now);
                 for ep_ev in poll.endpoint_events {
                     if let Some(rev) = srv_ep.handle_event(*srv_ch, ep_ev) {
-                        srv_drv.handle_connection_event(rev);
+                        srv_drv.handle_connection_event(now, rev);
                     }
                 }
                 for ev in poll.moqt_events {
@@ -482,12 +487,17 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                             .unwrap();
                         *srv_conn_slot = Some((
                             ch,
-                            QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                            QuicMoqConnectionDriver::new(
+                                now,
+                                conn,
+                                "/moq",
+                                MoqtEngineConfig::default(),
+                            ),
                         ));
                     }
                     Some(DatagramEvent::ConnectionEvent(_, cev)) => {
                         if let Some((_, drv)) = srv_conn_slot {
-                            drv.handle_connection_event(cev);
+                            drv.handle_connection_event(now, cev);
                         }
                     }
                     _ => {}
@@ -497,7 +507,7 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                 let poll = srv_drv.drive(now);
                 for ep_ev in poll.endpoint_events {
                     if let Some(rev) = srv_ep.handle_event(*srv_ch, ep_ev) {
-                        srv_drv.handle_connection_event(rev);
+                        srv_drv.handle_connection_event(now, rev);
                     }
                 }
                 for ev in poll.moqt_events {
@@ -609,3 +619,63 @@ fn invalid_quic_keep_alive_is_rejected_before_connect() {
         ))
     ));
 }
+
+mod publish_transport;
+mod pull_transport;
+mod transport;
+
+async fn publisher_and_server<T: WireTap>(
+    publish_mode: MoqPublishMode,
+    keep_alive: Option<Duration>,
+    tap: T,
+) -> (
+    Instant,
+    SocketAddr,
+    SocketAddr,
+    MoqClientEngine<T>,
+    Endpoint,
+) {
+    let srv_cfg_raw = MoqServerConfig::default();
+    let (quic_server_cfg, cert_resolver) = build_quic_server_config(&srv_cfg_raw).await.unwrap();
+    let pinned_hashes = cert_resolver.hashes_handle().current_sha256_hashes();
+    let quic_client_cfg = build_quic_client_config(
+        &[ALPN_MOQT.to_vec()],
+        MoqCertVerification::PinnedSha256Hex(pinned_hashes),
+        Duration::from_secs(30),
+        keep_alive,
+    )
+    .unwrap();
+    let srv_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(quic_server_cfg)),
+        true,
+        None,
+    );
+    let cli_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51020);
+    let srv_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
+    let t0 = Instant::now();
+    let cli = MoqClientEngine::connect(
+        t0,
+        quic_client_cfg,
+        MoqClientEngineParams {
+            local_addr: cli_addr,
+            remote_addr: srv_addr,
+            server_name: "localhost".to_owned(),
+            authority: "localhost:4443".to_owned(),
+            transport_path: "/moq".to_owned(),
+            namespace: TrackNamespace::from_yams_stream("live", "drain_test"),
+            mode: MoqSessionMode::Push {
+                publish_mode,
+                audio_over_datagram: false,
+            },
+            auth: None,
+            moqt_cfg: MoqtEngineConfig::default(),
+        },
+        tap,
+    )
+    .unwrap();
+    (t0, cli_addr, srv_addr, cli, srv_ep)
+}
+
+mod announce;
+mod publish_drain;

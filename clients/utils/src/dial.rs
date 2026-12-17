@@ -25,12 +25,15 @@ pub enum DialStage {
     Connect,
     Configure,
     Tls,
+    Protocol,
 }
 
 pub struct ConnectedStream {
     pub stream: TransportStream,
     pub local_addr: SocketAddr,
     pub peer_addr: SocketAddr,
+    /// Original dial deadline, including DNS, TCP and TLS time already spent.
+    pub setup_deadline: Instant,
 }
 pub enum TransportStream {
     Plain(TcpStream),
@@ -94,6 +97,7 @@ impl<'a> Dialer<'a> {
             stream,
             local_addr,
             peer_addr,
+            setup_deadline: deadline.into_std(),
         })
     }
 }
@@ -154,6 +158,52 @@ impl AsyncWrite for TransportStream {
     }
 }
 
+/// Wait for a driver action, remaining pending when there is no scheduled work.
+pub async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Arm only the earliest timer. The setup budget includes the entire handshake
+/// and wins ties even when the driver wakes after both timers have expired.
+pub async fn wait_protocol_timer(
+    engine: Option<Instant>,
+    setup: Option<Instant>,
+) -> ClientUtilsResult<()> {
+    if let Some(limit) = setup
+        && engine.is_none_or(|next| limit <= next)
+    {
+        tokio::time::sleep_until(limit.into()).await;
+        return Err(ClientUtilsError::DialTimeout(DialStage::Protocol));
+    }
+    wait_deadline(engine).await;
+    Ok(())
+}
+
+/// Deadline for an outstanding transport operation outside the engine
+/// (e.g. a TLS flush or UDP send). Polling it again never renews the budget.
+#[derive(Default)]
+pub struct PendingWrite(Option<tokio::time::Instant>);
+impl PendingWrite {
+    pub fn start(&mut self) {
+        self.0.get_or_insert_with(tokio::time::Instant::now);
+    }
+    pub fn complete(&mut self) {
+        self.0 = None;
+    }
+    pub fn is_pending(&self) -> bool {
+        self.0.is_some()
+    }
+    pub async fn stalled(&self, limit: Duration) {
+        match self.0.and_then(|since| since.checked_add(limit)) {
+            Some(deadline) if !limit.is_zero() => tokio::time::sleep_until(deadline).await,
+            _ => std::future::pending().await,
+        };
+    }
+}
+
 /// One cancellation-safe TCP/TLS write or flush. The owner advances its
 /// protocol cursor only after a positive acknowledgment.
 pub async fn write_step(
@@ -177,6 +227,23 @@ mod tests {
     use super::*;
     use crate::tap::{MemoryTap, NoopTap};
     use tokio::net::TcpListener;
+
+    #[tokio::test(start_paused = true)]
+    async fn setup_and_engine_timers_are_ordered_by_deadline_even_after_a_late_wakeup() {
+        let start = tokio::time::Instant::now().into_std();
+        let early = start + Duration::from_millis(50);
+        let late = start + Duration::from_millis(100);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for engine in [None, Some(early), Some(late)] {
+            assert!(matches!(
+                wait_protocol_timer(engine, Some(early)).await,
+                Err(ClientUtilsError::DialTimeout(DialStage::Protocol))
+            ));
+        }
+        wait_protocol_timer(Some(early), Some(late)).await.unwrap();
+        wait_protocol_timer(Some(late), None).await.unwrap();
+    }
+
     #[tokio::test]
     async fn deadline_includes_the_handshake_and_tap_follows_connect() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

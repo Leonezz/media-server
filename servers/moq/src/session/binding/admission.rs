@@ -151,9 +151,11 @@ pub(in crate::session) struct Admissions {
 }
 
 impl Admissions {
-    #[cfg(test)]
     pub(in crate::session) fn is_idle(&self) -> bool {
-        self.tasks.is_empty() && self.waiting.is_empty() && self.order.is_empty()
+        self.tasks.is_empty()
+            && self.live.is_empty()
+            && self.waiting.is_empty()
+            && self.order.is_empty()
     }
 
     // All aliases draw on the same byte budget. Authentication may run
@@ -482,6 +484,12 @@ impl SessionBindings {
             TokenScope::Publish(ns) => (ns, RequestErrorCode::NotSupported),
         };
         let stream = self.resolve_stream(namespace, code)?;
+        if self.is_egress_draining() && matches!(scope, TokenScope::Publish(_)) {
+            return Err((
+                RequestErrorCode::GoingAway,
+                "session is draining".to_owned(),
+            ));
+        }
         let (_, params) = request(&event).unwrap();
         let credential = credential(
             moqt.preview_authorization(scope.clone(), params)
@@ -532,6 +540,14 @@ impl SessionBindings {
             TokenScope::Play(ns) => (ns, self.egress().map(|e| &e.grant)),
         };
         self.resolve_stream(namespace, RequestErrorCode::NotSupported)?;
+        if self.is_egress_draining()
+            && (matches!(scope, TokenScope::Publish(_)) || self.needs_binding(work))
+        {
+            return Err((
+                RequestErrorCode::GoingAway,
+                "session is draining".to_owned(),
+            ));
+        }
         let denied = || (RequestErrorCode::Unauthorized, "unauthorized".to_owned());
         if first
             && &credential(

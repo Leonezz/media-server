@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::sync::Semaphore;
 
@@ -24,18 +24,9 @@ pub(crate) fn default_policy(protocol: &crate::stream_source::PlayProtocol) -> D
     // MoQ packages a single stream for independent audio, video and FETCH.
     // Trimming at a video boundary would silently truncate another alias.
     if *protocol == crate::stream_source::PlayProtocol::MoQ {
-        DeliveryPolicy::Ordered {
-            limits: QueueLimits::new(512, 16 * 1024 * 1024, Duration::from_secs(5)).unwrap(),
-            stall_timeout: Duration::from_secs(5),
-        }
+        DeliveryPolicy::ordered()
     } else {
-        live_policy()
-    }
-}
-fn live_policy() -> DeliveryPolicy {
-    DeliveryPolicy::Live {
-        limits: QueueLimits::new(180, 8 * 1024 * 1024, Duration::from_secs(3)).unwrap(),
-        recovery_timeout: Duration::from_secs(8),
+        DeliveryPolicy::live()
     }
 }
 
@@ -251,7 +242,7 @@ impl State {
                 self.replay = ReplayCursor::default();
                 // A failed live batch may be partially staged, never expose it.
                 self.backlog = Backlog::Ordered(Ordered {
-                    limits: live_policy().limits(),
+                    limits: DeliveryPolicy::live().limits(),
                     queue: VecDeque::new(),
                     bytes: 0,
                 });

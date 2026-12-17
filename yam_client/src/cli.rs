@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "yam_client",
     version,
-    about = "Unified multi-protocol media testing CLI for YAMS (RTMP, RTSP, HTTP-FLV, WebRTC WHIP/WHEP, MoQ, TURN)"
+    about = "Unified multi-protocol media testing CLI for YAMS (RTMP, RTSP, HTTP-FLV, HTTP-fMP4, CMAF, HLS, DASH, WebRTC WHIP/WHEP, MoQ, TURN)"
 )]
 pub struct ClientCli {
     #[command(flatten)]
@@ -26,7 +26,7 @@ pub struct GlobalOpts {
     #[arg(long, global = true, default_value = "warn")]
     pub log_level: String,
 
-    /// Write WireTap protocol events as JSONL to this path
+    /// Write WireTap protocol events as JSONL (push, pull and pipe only)
     #[arg(long, global = true, value_name = "PATH")]
     pub tap_out: Option<PathBuf>,
 
@@ -65,6 +65,10 @@ pub struct GlobalOpts {
     /// Idle / read timeout (e.g. `15s`)
     #[arg(long, global = true, value_parser = parse_duration, default_value = "15s")]
     pub idle_timeout: Duration,
+
+    /// Disable Low-Latency HLS (LL-HLS parts/blocking reload) and LL-DASH CTE mode, pulling standard full segments
+    #[arg(long, global = true)]
+    pub no_low_latency: bool,
 }
 
 impl Default for GlobalOpts {
@@ -82,6 +86,7 @@ impl Default for GlobalOpts {
             insecure: false,
             connect_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(15),
+            no_low_latency: false,
         }
     }
 }
@@ -94,11 +99,11 @@ pub enum OutputFormat {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Push a synthetic or FLV media source to RTMP, RTSP, WHIP, or MoQ
+    /// Push a synthetic, FLV, or MP4/fMP4 media source to RTMP, RTSP, CMAF, WHIP, or MoQ
     Push(PushArgs),
-    /// Pull media from HTTP-FLV, RTMP, RTSP, WHEP, or MoQ with assertions and optional FLV capture
+    /// Pull media from HTTP-FLV, HTTP-fMP4, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
     Pull(PullArgs),
-    /// Connect any input source (synthetic, FLV/stdin, or live pull URL) to one or more output sinks
+    /// Connect any input source (synthetic, FLV/MP4/stdin, or live pull URL) to one or more output sinks
     Pipe(PipeArgs),
     /// Run a cross-protocol ingest x egress verification matrix against a YAMS server
     Matrix(MatrixArgs),
@@ -111,6 +116,10 @@ pub enum ProtocolChoice {
     Rtmp,
     Rtsp,
     Httpflv,
+    Httpfmp4,
+    Hls,
+    Dash,
+    Cmaf,
     Whip,
     Whep,
     MoqQuic,
@@ -128,6 +137,13 @@ pub enum PushSourceKind {
 pub enum FileInputFormat {
     Flv,
     Mp4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FileOutputFormat {
+    Flv,
+    Mp4,
+    Fmp4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -276,7 +292,7 @@ impl Default for SyntheticArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct PushArgs {
-    /// Target ingest URL (`rtmp://`, `rtsp://`, `http(s)://.../whip/...`, `moqt://`, `https://.../moq`)
+    /// Target ingest URL (`rtmp://`, `rtsp://`, `http(s)://.../cmaf/...`, `http(s)://.../whip/...`, `moqt://`, `https://.../moq`)
     pub target: String,
 
     /// Override target protocol detection
@@ -372,18 +388,22 @@ pub struct PullAssertions {
 
 #[derive(Debug, Clone, Args)]
 pub struct PullArgs {
-    /// Source playback URL (`http(s)://.../*.flv`, `rtmp://`, `rtsp://`, `http(s)://.../whep/...`, `moqt://`, `https://.../moq`)
+    /// Source playback URL (`http(s)://.../*.{flv,mp4,fmp4,m3u8,mpd}`, `rtmp://`, `rtsp://`, `http(s)://.../whep/...`, `moqt://`, `https://.../moq`)
     pub source: String,
 
     /// Override source protocol detection
     #[arg(long, value_enum)]
     pub protocol: Option<ProtocolChoice>,
 
-    /// Optional FLV output file path
-    #[arg(short, long, value_name = "FILE.FLV")]
+    /// Optional output file path (`.flv`, `.mp4`, `.m4s`, or `-` for stdout fMP4)
+    #[arg(short, long, value_name = "OUTPUT")]
     pub output: Option<PathBuf>,
 
-    /// FLV muxing mode when writing `-o/--output`
+    /// Override output container format when writing `-o/--output` (default: auto-detect, `-`=fmp4)
+    #[arg(long, value_enum)]
+    pub out_format: Option<FileOutputFormat>,
+
+    /// FLV muxing mode when writing FLV `-o/--output`
     #[arg(long, value_enum, default_value_t = FlvOutputMode::Enhanced)]
     pub flv_mode: FlvOutputMode,
 
@@ -461,13 +481,17 @@ pub struct PipeArgs {
     #[arg(short, long, value_name = "INPUT")]
     pub input: String,
 
-    /// Output destination (`file.flv`, `stats`, `discard`, or live push URL; repeatable)
+    /// Output destination (`file.flv`, `file.mp4`, `file.m4s`, `-` for stdout fMP4, `stats`, `discard`, or live push URL; repeatable)
     #[arg(short, long = "output", required = true, value_name = "OUTPUT")]
     pub outputs: Vec<String>,
 
     /// Override container format for local file or stdin (`-`) input (default: auto-detect, stdin=flv)
     #[arg(long, value_enum)]
     pub in_format: Option<FileInputFormat>,
+
+    /// Override container format for local file or stdout (`-`) outputs (default: auto-detect, `-`=fmp4)
+    #[arg(long, value_enum)]
+    pub out_format: Option<FileOutputFormat>,
 
     /// Override input URL protocol detection
     #[arg(long, value_enum)]
@@ -538,6 +562,7 @@ pub enum MatrixIngest {
     Rtmp,
     Rtsp,
     Whip,
+    Cmaf,
     MoqQuic,
     MoqWt,
 }
@@ -546,6 +571,9 @@ pub enum MatrixIngest {
 pub enum MatrixEgress {
     Httpflv,
     HttpflvStd,
+    Httpfmp4,
+    Hls,
+    Dash,
     Rtmp,
     Rtsp,
     Whep,
@@ -581,6 +609,7 @@ pub struct MatrixArgs {
             MatrixIngest::Rtmp,
             MatrixIngest::Rtsp,
             MatrixIngest::Whip,
+            MatrixIngest::Cmaf,
             MatrixIngest::MoqQuic,
             MatrixIngest::MoqWt,
         ]
@@ -595,6 +624,9 @@ pub struct MatrixArgs {
         default_values_t = [
             MatrixEgress::Httpflv,
             MatrixEgress::HttpflvStd,
+            MatrixEgress::Httpfmp4,
+            MatrixEgress::Hls,
+            MatrixEgress::Dash,
             MatrixEgress::Rtmp,
             MatrixEgress::Rtsp,
             MatrixEgress::Whep,
@@ -657,14 +689,13 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     if trimmed.is_empty() {
         return Err("duration cannot be empty".into());
     }
-    if let Some(ms) = trimmed.strip_suffix("ms") {
+    let dur = if let Some(ms) = trimmed.strip_suffix("ms") {
         let v: u64 = ms
             .trim()
             .parse()
             .map_err(|e| format!("invalid milliseconds '{trimmed}': {e}"))?;
-        return Ok(Duration::from_millis(v));
-    }
-    if let Some(sec) = trimmed.strip_suffix('s') {
+        Duration::from_millis(v)
+    } else if let Some(sec) = trimmed.strip_suffix('s') {
         let v: f64 = sec
             .trim()
             .parse()
@@ -672,9 +703,8 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         if !v.is_finite() || v < 0.0 {
             return Err(format!("invalid duration '{trimmed}'"));
         }
-        return Ok(Duration::from_secs_f64(v));
-    }
-    if let Some(min) = trimmed.strip_suffix('m') {
+        Duration::try_from_secs_f64(v).map_err(|_| format!("invalid duration '{trimmed}'"))?
+    } else if let Some(min) = trimmed.strip_suffix('m') {
         let v: f64 = min
             .trim()
             .parse()
@@ -682,15 +712,21 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         if !v.is_finite() || v < 0.0 {
             return Err(format!("invalid duration '{trimmed}'"));
         }
-        return Ok(Duration::from_secs_f64(v * 60.0));
+        Duration::try_from_secs_f64(v * 60.0)
+            .map_err(|_| format!("invalid duration '{trimmed}'"))?
+    } else {
+        let v: f64 = trimmed
+            .parse()
+            .map_err(|e| format!("invalid duration '{trimmed}': {e}"))?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!("invalid duration '{trimmed}'"));
+        }
+        Duration::try_from_secs_f64(v).map_err(|_| format!("invalid duration '{trimmed}'"))?
+    };
+    if dur.is_zero() {
+        return Err("duration must be greater than 0".into());
     }
-    let v: f64 = trimmed
-        .parse()
-        .map_err(|e| format!("invalid duration '{trimmed}': {e}"))?;
-    if !v.is_finite() || v < 0.0 {
-        return Err(format!("invalid duration '{trimmed}'"));
-    }
-    Ok(Duration::from_secs_f64(v))
+    Ok(dur)
 }
 
 pub fn parse_bitrate(s: &str) -> Result<u64, String> {
@@ -810,6 +846,10 @@ mod tests {
             "h264",
             "--min-video-frames",
             "30",
+            "-o",
+            "/tmp/out.mp4",
+            "--out-format",
+            "mp4",
         ])
         .unwrap();
         let Command::Pull(q) = pull.command else {
@@ -819,6 +859,7 @@ mod tests {
         assert_eq!(q.switch_layer_after[0].rid, "h");
         assert_eq!(q.switch_layer_after[0].after, Duration::from_millis(1500));
         assert_eq!(q.assertions.min_video_frames, Some(30));
+        assert_eq!(q.out_format, Some(FileOutputFormat::Mp4));
 
         let pipe = ClientCli::try_parse_from([
             "yam_client",
@@ -828,13 +869,16 @@ mod tests {
             "-o",
             "rtmp://127.0.0.1:1935/live/cam",
             "-o",
-            "/tmp/out.flv",
+            "-",
+            "--out-format",
+            "fmp4",
         ])
         .unwrap();
         let Command::Pipe(pi) = pipe.command else {
             panic!();
         };
         assert_eq!(pi.outputs.len(), 2);
+        assert_eq!(pi.out_format, Some(FileOutputFormat::Fmp4));
 
         let matrix = ClientCli::try_parse_from([
             "yam_client",
@@ -923,5 +967,41 @@ mod tests {
         };
         assert_eq!(fpi.input, "-");
         assert_eq!(fpi.in_format, Some(FileInputFormat::Mp4));
+
+        let hls_std = ClientCli::try_parse_from([
+            "yam_client",
+            "pull",
+            "http://127.0.0.1:8000/hls/v1/live/demo/master.m3u8",
+            "--no-low-latency",
+        ])
+        .unwrap();
+        assert!(hls_std.global.no_low_latency);
+    }
+
+    #[test]
+    fn parse_duration_rejects_zero_negative_and_overflow_values() {
+        for zero in ["0", "0s", "0.0s", "0ms", "0m"] {
+            let err = parse_duration(zero).unwrap_err();
+            assert_eq!(err, "duration must be greater than 0", "input={zero}");
+        }
+        for flag in ["--connect-timeout", "--idle-timeout", "--duration"] {
+            assert!(
+                ClientCli::try_parse_from([
+                    "yam_client",
+                    "push",
+                    "rtmp://127.0.0.1:1935/live/demo",
+                    flag,
+                    "0s",
+                ])
+                .is_err(),
+                "CLI must reject {flag} 0s"
+            );
+        }
+        for invalid in ["", "-1s", "NaNs", "infs", "1e100s"] {
+            assert!(parse_duration(invalid).is_err(), "input={invalid}");
+        }
+        assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
+        assert_eq!(parse_duration("1.5s").unwrap(), Duration::from_millis(1500));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
     }
 }

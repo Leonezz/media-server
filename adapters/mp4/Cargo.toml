@@ -1,6 +1,6 @@
 [package]
 name = "mp4-adapter"
-description = "MP4 / ISO BMFF demuxer adapter producing MediaFrame streams"
+description = "MP4 / ISO BMFF and fMP4 muxing, demuxing, live streaming engines, and CMAF segmentation adapter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

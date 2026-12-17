@@ -7,7 +7,10 @@ use std::{
 };
 
 use client_utils::{
-    dial::{ConnectedStream, Dialer, TransportStream, write_step},
+    dial::{
+        ConnectedStream, Dialer, PendingWrite, TransportStream, wait_deadline, wait_protocol_timer,
+        write_step,
+    },
     sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame},
     tap::WireTap,
 };
@@ -15,9 +18,9 @@ use media_core::MediaFrame;
 use rand::Rng;
 use rtp_session::clock::ClockAnchor;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
-    time::{sleep_until, timeout},
+    time::timeout,
 };
 
 use super::{
@@ -85,10 +88,17 @@ enum Exit {
     RetryOverTcp,
 }
 
-struct Session {
+enum DriveBreak {
+    Cancelled,
+    Stopped,
+    MediaEnd,
+    RetryOverTcp,
+}
+
+struct Session<S = TransportStream> {
     engine: RtspClientEngine,
-    reader: tokio::io::ReadHalf<TransportStream>,
-    tcp: tokio::io::WriteHalf<TransportStream>,
+    reader: tokio::io::ReadHalf<S>,
+    tcp: tokio::io::WriteHalf<S>,
     udp: UdpTracks,
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
@@ -97,6 +107,8 @@ struct Session {
     fell_back: bool,
     pending: Option<SequencedMediaFrame>,
     play_started: Option<Instant>,
+    setup_deadline: Instant,
+    tcp_unclean: bool,
 }
 
 impl<T: WireTap> RtspClient<T> {
@@ -130,11 +142,11 @@ impl<T: WireTap> RtspClient<T> {
             let exit = match exit {
                 Ok(exit) => exit,
                 Err(error) => {
-                    let mut scratch = [0; 8192];
-                    tokio::select! {
-                        biased;
-                        _ = self.config.session.cancellation.cancelled() => {},
-                        _ = session.teardown(&mut scratch, &mut self.tap) => {},
+                    if session.can_teardown_on_error(&error) {
+                        let mut scratch = [0; 8192];
+                        session
+                            .teardown(&self.config, &mut scratch, &mut self.tap, &mut controls)
+                            .await;
                     }
                     return Err(error);
                 }
@@ -155,7 +167,7 @@ impl<T: WireTap> RtspClient<T> {
     }
 }
 
-impl Session {
+impl Session<TransportStream> {
     async fn connect<T: WireTap>(
         target: &RtspTargetUrl,
         config: &RtspClientConfig,
@@ -166,9 +178,11 @@ impl Session {
             stream: tcp,
             local_addr,
             peer_addr,
+            setup_deadline,
         } = Dialer::new(config.connect_timeout, target.is_tls.then_some(&config.tls))
             .connect(&target.host, target.port, tap)
             .await?;
+        let now = now_std();
         let anchor = ClockAnchor::now();
         let engine = match tracks {
             Some(tracks) => RtspClientEngine::new_publish(
@@ -177,14 +191,14 @@ impl Session {
                 tracks,
                 config.engine.clone(),
                 anchor,
-                Instant::now(),
+                now,
             )?,
             None => RtspClientEngine::new_play(
                 target.clone(),
                 peer_addr.ip(),
                 config.engine.clone(),
                 anchor,
-                Instant::now(),
+                now,
             ),
         };
         let (reader, tcp) = tokio::io::split(tcp);
@@ -200,9 +214,13 @@ impl Session {
             fell_back: false,
             pending: None,
             play_started: None,
+            setup_deadline,
+            tcp_unclean: false,
         })
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn report(self, mut target: RtspTargetUrl, forced_tcp: bool) -> RtspSessionReport {
         target.url_credentials = None;
         target.request_uri.set_query(None);
@@ -248,11 +266,13 @@ impl Session {
         let mut tcp_scratch = vec![0u8; if publishing { 8192 } else { 16384 }];
         let mut udp_scratch = vec![0u8; 2048];
 
-        let mut flush_pending = false;
+        let mut flush = PendingWrite::default();
+        let mut datagram = PendingWrite::default();
+        let write_timeout = config.engine.write_timeout;
         let mut tcp_eof = false;
-        let exit = loop {
+        let reason = loop {
             if config.session.cancellation.is_cancelled() {
-                break Exit::Complete;
+                break DriveBreak::Cancelled;
             }
             self.drain_events(media, tap).await?;
             let reading = self.pending.is_none();
@@ -261,7 +281,7 @@ impl Session {
                 && let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)
             {
                 self.engine.handle_udp_datagram(
-                    Instant::now(),
+                    now_std(),
                     index,
                     is_rtcp,
                     &udp_scratch[..n],
@@ -270,49 +290,114 @@ impl Session {
                 continue;
             }
             if reading && (tcp_eof || self.engine.phase() == RtspClientPhase::Closed) {
-                config.session.until_cancelled(media.finish()).await?;
-                return Ok(Exit::Complete);
+                let finish = media.finish();
+                tokio::pin!(finish);
+                loop {
+                    if config.session.cancellation.is_cancelled() {
+                        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    }
+                    tokio::select! {
+                        _ = config.session.cancellation.cancelled() => {
+                            return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                        }
+                        res = &mut finish => {
+                            res?;
+                            return Ok(Exit::Complete);
+                        }
+                        ctrl = recv_control(controls) => {
+                            if ctrl == ClientControl::Stop {
+                                return Ok(Exit::Complete);
+                            }
+                        }
+                    }
+                }
             }
 
-            let deadline = self.engine.poll_timeout();
-            let fallback = self.fallback_deadline(config);
-            let can_publish = self.engine.is_recording()
+            if self.engine.has_pending_udp() {
+                datagram.start();
+            }
+            let effective_deadline = if tcp_eof {
+                None
+            } else {
+                self.engine.poll_timeout()
+            };
+            let is_ready = if publishing {
+                self.engine.is_recording()
+            } else {
+                self.engine.is_playing()
+            };
+            let setup = (!is_ready && !tcp_eof).then_some(self.setup_deadline);
+            let fallback = if tcp_eof {
+                None
+            } else {
+                self.fallback_deadline(config)
+            };
+            // A queued Stop takes precedence over accepting or resuming a
+            // sample. Keep socket reads, partial writes and timers fair.
+            let control_pending = controls.as_deref().is_some_and(|rx| !rx.is_empty());
+            let can_publish = !control_pending
+                && self.engine.is_recording()
+                && !flush.is_pending()
                 && !self.engine.has_pending_sample()
                 && !self.engine.has_pending_outbound()
                 && !self.engine.has_pending_udp();
             tokio::select! {
-                _ = config.session.cancellation.cancelled() => break Exit::Complete,
-                result = write_step(&mut self.tcp, self.engine.out_buf()), if self.engine.has_pending_outbound() || flush_pending => {
-                    let written = result?;
-                    flush_pending = written.is_some();
+                _ = config.session.cancellation.cancelled() => break DriveBreak::Cancelled,
+                _ = datagram.stalled(write_timeout), if datagram.is_pending() => {
+                    self.tcp_unclean = true;
+                    return Err(RtspClientError::WriteStallTimeout(write_timeout));
+                }
+                _ = flush.stalled(write_timeout), if flush.is_pending() && !self.engine.has_pending_outbound() => {
+                    self.tcp_unclean = true;
+                    return Err(RtspClientError::WriteStallTimeout(write_timeout));
+                }
+                result = write_step(&mut self.tcp, self.engine.out_buf()), if self.engine.has_pending_outbound() || flush.is_pending() => {
+                    let written = match result {
+                        Ok(w) => w,
+                        Err(err) => {
+                            self.tcp_unclean = true;
+                            return Err(err.into());
+                        }
+                    };
+                    flush.complete();
                     if let Some(n) = written {
-                        self.engine.on_outbound_written(Instant::now(), n);
+                        self.engine.on_outbound_written(now_std(), n);
+                        flush.start();
                     }
                 }
                 sent = self.udp.send(self.engine.pending_udp()), if self.engine.has_pending_udp() => {
                     sent?;
                     self.engine.pop_outbound_udp();
+                    datagram.complete();
                 }
                 ctrl = recv_control(controls) => match ctrl {
-                    ClientControl::Stop => break Exit::Complete,
+                    ClientControl::Stop => break DriveBreak::Stopped,
                     ClientControl::RequestKeyFrame if !publishing => {
-                        self.engine.request_keyframe(Instant::now(), random_rtcp_jitter(), tap)?;
+                        self.engine.request_keyframe(now_std(), random_rtcp_jitter(), tap)?;
                     }
                     _ => continue,
                 },
-                _ = wait_deadline(fallback) => break Exit::RetryOverTcp,
-                _ = wait_deadline(deadline) => {
-                    if let Some(kind) = self.engine.handle_timeout(Instant::now(), random_rtcp_jitter(), tap)? {
+                _ = wait_deadline(fallback) => break DriveBreak::RetryOverTcp,
+                timer = wait_protocol_timer(effective_deadline, setup) => {
+                    timer?;
+                    if let Some(kind) = self.engine.handle_timeout(now_std(), random_rtcp_jitter(), tap)? {
                         return Err(timeout_to_err(kind, &config.engine));
                     }
                 }
                 result = self.udp.receive(&mut udp_scratch), if reading => {
                     let (index, is_rtcp, n) = result?;
-                    self.engine.handle_udp_datagram(Instant::now(), index, is_rtcp, &udp_scratch[..n], tap)?;
+                    self.engine.handle_udp_datagram(now_std(), index, is_rtcp, &udp_scratch[..n], tap)?;
                 }
-                result = self.reader.read(&mut tcp_scratch), if reading => {
-                    let n = result?;
+                result = self.reader.read(&mut tcp_scratch), if reading && !tcp_eof => {
+                    let n = match result {
+                        Ok(n) => n,
+                        Err(err) => {
+                            self.tcp_unclean = true;
+                            return Err(err.into());
+                        }
+                    };
                     if n == 0 {
+                        self.tcp_unclean = true;
                         if publishing {
                             return Err(RtspClientError::UnexpectedEof(if self.engine.is_recording() {
                                 "active rtsp publish stream"
@@ -322,28 +407,42 @@ impl Session {
                         tcp_eof = true;
                         continue;
                     }
-                    self.engine.feed_inbound(Instant::now(), &tcp_scratch[..n]);
+                    self.engine.feed_inbound(now_std(), &tcp_scratch[..n]);
                 }
                 // The next source frame (including EOF) cannot overtake a
                 // partially submitted sample. Re-enter select after each batch.
-                _ = ready(()), if self.engine.can_resume_egress() => {
-                    self.engine.resume_egress(Instant::now(), tap)?;
+                _ = ready(()), if !control_pending && self.engine.can_resume_egress() => {
+                    self.engine.resume_egress(now_std(), tap)?;
                     tokio::task::yield_now().await;
                 }
                 result = media.progress(), if !publishing || can_publish => {
                     match result? {
-                        MediaProgress::End => break Exit::Complete,
-                        MediaProgress::Frame(frame) => self.engine.push_media_frame(Instant::now(), *frame, tap)?,
-                        MediaProgress::Keyframe => self.engine.request_keyframe(Instant::now(), random_rtcp_jitter(), tap)?,
+                        MediaProgress::End => break DriveBreak::MediaEnd,
+                        MediaProgress::Frame(frame) => self.engine.push_media_frame(now_std(), *frame, tap)?,
+                        MediaProgress::Keyframe => self.engine.request_keyframe(now_std(), random_rtcp_jitter(), tap)?,
                         MediaProgress::Advanced => {}
                     }
                 }
             }
         };
-        tokio::select! {
-            biased;
-            _ = config.session.cancellation.cancelled() => {},
-            _ = self.teardown(&mut tcp_scratch, tap) => {},
+        let exit = match reason {
+            DriveBreak::Cancelled => {
+                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+            }
+            DriveBreak::Stopped => Exit::Complete,
+            DriveBreak::MediaEnd => {
+                if publishing {
+                    self.flush_media_outbound(config, controls).await?;
+                }
+                Exit::Complete
+            }
+            DriveBreak::RetryOverTcp => Exit::RetryOverTcp,
+        };
+        if self.can_teardown_cleanly() {
+            self.teardown(config, &mut tcp_scratch, tap, controls).await;
+        }
+        if config.session.cancellation.is_cancelled() {
+            return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
         }
         Ok(exit)
     }
@@ -359,13 +458,14 @@ impl Session {
                 return Ok(());
             }
             media.deliver(item)?;
+            self.engine.resume_read_idle(now_std());
         }
-        while let Some(event) = self.engine.step(Instant::now(), tap)? {
+        while let Some(event) = self.engine.step(now_std(), tap)? {
             match event {
                 RtspClientEvent::NeedUdpPorts { track_index } => {
                     let ports = self.udp.bind(track_index, self.local_addr.ip()).await?;
                     self.engine
-                        .provide_udp_ports(Instant::now(), track_index, ports, tap)?;
+                        .provide_udp_ports(now_std(), track_index, ports, tap)?;
                 }
                 RtspClientEvent::UdpFallbackToTcp { track_index } => {
                     self.fell_back = true;
@@ -383,12 +483,13 @@ impl Session {
                     self.negotiated.push(transport);
                 }
                 RtspClientEvent::PlayStarted { .. } => {
-                    self.play_started = Some(Instant::now());
+                    self.play_started = Some(now_std());
                     media.set_video_track(self.video_setup);
                 }
                 RtspClientEvent::PublishStarted { .. } => {}
                 RtspClientEvent::MediaFrame(item) => {
                     if !media.can_accept(&item) {
+                        self.engine.pause_read_idle();
                         self.pending = Some(item);
                         break;
                     }
@@ -400,24 +501,166 @@ impl Session {
         Ok(())
     }
 
-    async fn teardown<T: WireTap>(&mut self, scratch: &mut [u8], tap: &mut T) {
-        let _ = timeout(Duration::from_secs(2), async {
-            if self.engine.initiate_teardown(Instant::now(), tap).is_ok() {
-                let _ = flush_all_outbound(&mut self.engine, &mut self.tcp, &self.udp).await;
-                while self.engine.phase() == RtspClientPhase::WaitingTeardown {
+    fn can_teardown_cleanly(&self) -> bool {
+        !self.tcp_unclean
+            && !self.engine.has_pending_outbound()
+            && self.engine.session_id().is_some()
+    }
+
+    fn can_teardown_on_error(&self, error: &RtspClientError) -> bool {
+        self.can_teardown_cleanly()
+            && !matches!(
+                error,
+                RtspClientError::Io(_)
+                    | RtspClientError::WriteStallTimeout(_)
+                    | RtspClientError::ReadIdleTimeout(_)
+                    | RtspClientError::UnexpectedEof(_)
+                    | RtspClientError::RtspMessage(_)
+                    | RtspClientError::Protocol(_)
+                    | RtspClientError::ClientUtils(
+                        client_utils::errors::ClientUtilsError::DialTimeout(_)
+                            | client_utils::errors::ClientUtilsError::Dial { .. }
+                            | client_utils::errors::ClientUtilsError::Cancelled
+                    )
+            )
+    }
+
+    async fn flush_media_outbound(
+        &mut self,
+        config: &RtspClientConfig,
+        controls: &mut Option<&mut mpsc::Receiver<ClientControl>>,
+    ) -> RtspClientResult<()> {
+        let write_timeout = config.engine.write_timeout;
+        let drain = async {
+            while self.engine.has_pending_udp() {
+                if write_timeout.is_zero() {
+                    self.udp.send(self.engine.pending_udp()).await?;
+                } else {
+                    timeout(write_timeout, self.udp.send(self.engine.pending_udp()))
+                        .await
+                        .map_err(|_| RtspClientError::WriteStallTimeout(write_timeout))??;
+                }
+                self.engine.pop_outbound_udp();
+            }
+            loop {
+                let step = write_step(&mut self.tcp, self.engine.out_buf());
+                let res = if write_timeout.is_zero() {
+                    step.await.map_err(RtspClientError::Io)
+                } else {
+                    match timeout(write_timeout, step).await {
+                        Ok(Ok(w)) => Ok(w),
+                        Ok(Err(e)) => Err(RtspClientError::Io(e)),
+                        Err(_) => Err(RtspClientError::WriteStallTimeout(write_timeout)),
+                    }
+                };
+                match res {
+                    Ok(Some(n)) => {
+                        self.engine.on_outbound_written(now_std(), n);
+                        self.tcp_unclean = true;
+                    }
+                    Ok(None) => {
+                        self.tcp_unclean = false;
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        self.tcp_unclean = true;
+                        return Err(err);
+                    }
+                }
+            }
+        };
+        let outcome = {
+            tokio::pin!(drain);
+            loop {
+                if config.session.cancellation.is_cancelled() {
+                    break Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                }
+                tokio::select! {
+                    _ = config.session.cancellation.cancelled() => {
+                        break Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    }
+                    res = &mut drain => break res,
+                    ctrl = recv_control(controls) => {
+                        if ctrl == ClientControl::Stop {
+                            break Ok(());
+                        }
+                    }
+                }
+            }
+        };
+        if outcome.is_err() {
+            self.tcp_unclean = true;
+        }
+        outcome
+    }
+
+    fn teardown_timeout(config: &RtspClientConfig) -> Duration {
+        config
+            .connect_timeout
+            .min(config.engine.write_timeout)
+            .min(Duration::from_secs(2))
+    }
+
+    async fn teardown<T: WireTap>(
+        &mut self,
+        config: &RtspClientConfig,
+        scratch: &mut [u8],
+        tap: &mut T,
+        controls: &mut Option<&mut mpsc::Receiver<ClientControl>>,
+    ) {
+        let limit = Self::teardown_timeout(config);
+        if limit.is_zero() {
+            return;
+        }
+        let exchange = async {
+            if self.engine.initiate_teardown(now_std(), tap).is_ok()
+                && flush_all_outbound(&mut self.engine, &mut self.tcp, &self.udp)
+                    .await
+                    .is_ok()
+            {
+                'waiting: while self.engine.phase() == RtspClientPhase::WaitingTeardown {
                     match self.reader.read(scratch).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            self.engine.feed_inbound(Instant::now(), &scratch[..n]);
-                            while let Ok(Some(_)) = self.engine.step(Instant::now(), tap) {}
+                            self.engine.feed_inbound(now_std(), &scratch[..n]);
+                            loop {
+                                match self.engine.step(now_std(), tap) {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => break,
+                                    Err(_) => break 'waiting,
+                                }
+                            }
                         }
                     }
                 }
             }
             let _ = self.tcp.shutdown().await;
-        })
-        .await;
+        };
+        tokio::pin!(exchange);
+        let deadline = tokio::time::Instant::now() + limit;
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        loop {
+            if config.session.cancellation.is_cancelled() || tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            tokio::select! {
+                _ = config.session.cancellation.cancelled() => break,
+                _ = &mut sleep => break,
+                () = &mut exchange => break,
+                ctrl = recv_control(controls) => {
+                    if ctrl == ClientControl::Stop {
+                        break;
+                    }
+                }
+            }
+        }
     }
+}
+
+fn now_std() -> Instant {
+    tokio::time::Instant::now().into_std()
 }
 
 fn timeout_to_err(kind: RtspClientTimeout, cfg: &RtspClientEngineConfig) -> RtspClientError {
@@ -429,13 +672,6 @@ fn timeout_to_err(kind: RtspClientTimeout, cfg: &RtspClientEngineConfig) -> Rtsp
 
 fn random_rtcp_jitter() -> f64 {
     rand::rng().random_range(0.5f64..1.5f64)
-}
-
-async fn wait_deadline(deadline: Option<Instant>) {
-    match deadline {
-        Some(d) => sleep_until(d.into()).await,
-        None => std::future::pending().await,
-    }
 }
 
 async fn recv_control(
@@ -452,3 +688,6 @@ async fn recv_control(
         None => std::future::pending().await,
     }
 }
+
+#[cfg(test)]
+mod tests;

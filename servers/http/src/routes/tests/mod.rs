@@ -2,10 +2,6 @@ use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
-use webrtc_signaling::{
-    WebRtcSignaling, WebRtcSignalingError, WhepPlayResponse,
-    server::{Command, channel},
-};
 
 use axum::{
     Router,
@@ -13,7 +9,10 @@ use axum::{
     extract::{ConnectInfo, Request},
     http::{Method, StatusCode, header},
 };
-use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+use codec_common::{FrameType, audio::AudioCodecCommon, video::VideoCodecCommon};
 use observability::ObservabilityHub;
 use server_utils::auth::{
     AccessPolicy, Action, AdmissionService, Approval, AuthCredential, AuthError, AuthFuture,
@@ -21,20 +20,70 @@ use server_utils::auth::{
     ResourceAction,
 };
 use stream_center::{
-    events::PublishRequest, stream_center::StreamCenter, stream_source::PublishProtocol,
+    events::PublishRequest,
+    gop::MediaFrame,
+    stream_center::{StreamCenter, StreamCenterHandle},
+    stream_source::PublishProtocol,
 };
 use stream_types::{
     LayerId, LayerSelection, PublicAttributes, ReplayPolicy, StreamIdentifier, TrackSelection,
 };
-use tokio::sync::watch;
-use tower::ServiceExt;
+use webrtc_signaling::{
+    WebRtcSignaling, WebRtcSignalingError, WhepPlayResponse,
+    server::{Command, channel},
+};
 
 use crate::{
     config::ServerProtocolsInfo,
     server::{HttpServer, HttpServerContext},
+    sessions::cmaf_packager::CmafPackagerManager,
 };
 
-fn router(auth: AdmissionService, bus: WebRtcSignaling, center: &StreamCenter) -> Router {
+mod cmaf_ingest;
+mod dash;
+mod hls;
+mod httpfmp4;
+
+fn spawn_center() -> (StreamCenterHandle, tokio::task::JoinHandle<()>) {
+    let mut center = StreamCenter::new();
+    let handle = center.handle();
+    let task = tokio::spawn(async move { center.run().await.unwrap() });
+    (handle, task)
+}
+
+fn cmaf_app(handle: &StreamCenterHandle, packager: &CmafPackagerManager) -> Router {
+    cmaf_router(
+        handle,
+        packager.clone(),
+        AdmissionService::local_development(),
+        ObservabilityHub::noop(),
+    )
+}
+
+fn cmaf_router(
+    handle: &StreamCenterHandle,
+    cmaf_packager: CmafPackagerManager,
+    auth: AdmissionService,
+    observability: ObservabilityHub,
+) -> Router {
+    HttpServer::build_router(HttpServerContext {
+        protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
+        moq_cert_hashes_getter: None,
+        stream_center: handle.clone(),
+        signaling: None,
+        observability,
+        auth,
+        client_ice_servers: Vec::new(),
+        cmaf_packager,
+        httpfmp4_config: Default::default(),
+    })
+}
+
+pub(super) fn router(
+    auth: AdmissionService,
+    bus: WebRtcSignaling,
+    center: &StreamCenter,
+) -> Router {
     HttpServer::build_router(HttpServerContext {
         protocols_info: watch::channel(ServerProtocolsInfo::from_http_port(0)).1,
         moq_cert_hashes_getter: None,
@@ -43,10 +92,12 @@ fn router(auth: AdmissionService, bus: WebRtcSignaling, center: &StreamCenter) -
         observability: ObservabilityHub::noop(),
         auth,
         client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     })
 }
 
-fn request(method: Method, uri: &str, body: Body) -> Request {
+pub(super) fn request(method: Method, uri: &str, body: Body) -> Request {
     Request::builder()
         .method(method)
         .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()))
@@ -56,9 +107,9 @@ fn request(method: Method, uri: &str, body: Body) -> Request {
 }
 
 #[derive(Debug, Default)]
-struct Policy {
-    plays: Mutex<Vec<(AuthProtocol, PlayIntent)>>,
-    controls: Mutex<Vec<ResourceAction>>,
+pub(super) struct Policy {
+    pub(super) plays: Mutex<Vec<(AuthProtocol, PlayIntent)>>,
+    pub(super) controls: Mutex<Vec<ResourceAction>>,
 }
 
 impl Authenticator for Policy {
@@ -73,6 +124,170 @@ impl Authenticator for Policy {
             }
         })
     }
+}
+
+impl AccessPolicy for Policy {
+    fn evaluate(&self, req: PolicyInput<'_>) -> Result<Decision, AuthError> {
+        match req.action {
+            Action::Play(play) => self
+                .plays
+                .lock()
+                .unwrap()
+                .push((req.meta.protocol, play.clone())),
+            Action::Resource(resource) => self.controls.lock().unwrap().push(resource.action),
+            _ => {}
+        }
+        Ok(Decision::Allow(Approval {
+            attributes: PublicAttributes::new("retained".into()).unwrap(),
+            ..Default::default()
+        }))
+    }
+}
+
+pub(super) fn build_cmaf_vp8_aac_wire() -> Vec<u8> {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use codec_common::{
+        MediaFrameTimestamp,
+        audio::{AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate},
+        video::{VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
+    };
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+
+    let vcfg = VideoConfig::from(Vp8VideoConfig {
+        width: Some(320),
+        height: Some(180),
+        ..Vp8VideoConfig::default()
+    });
+    let acfg = AudioConfig::from(AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap());
+    let afmt = acfg.audio_format().unwrap();
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig::default()).unwrap();
+    let mut out = Vec::new();
+    let frames = [
+        MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        },
+        MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(acfg),
+        },
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[
+                    0x30, 0x01, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xB4, 0x00,
+                ]),
+            },
+        },
+        MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::AAC,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                0,
+            ),
+            payload: Bytes::from_static(&[0x21, 0x00, 0x49, 0x90]),
+        },
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VP8,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::with_timestamp_nano(33_333_333),
+            ),
+            payload: VideoFrameUnit::Vp8 {
+                frame: Bytes::from_static(&[0x31, 0x02, 0x00, 0x01, 0x02]),
+            },
+        },
+    ];
+    for frame in &frames {
+        if let Some(chunk) = mux.push_frame(frame).unwrap() {
+            out.extend_from_slice(&chunk);
+        }
+    }
+    if let Some(tail) = mux.finish_eof().unwrap() {
+        out.extend_from_slice(&tail);
+    }
+    let mut check_demux = mp4_adapter::live::Fmp4StreamDemuxEngine::new(
+        mp4_adapter::live::Fmp4StreamDemuxConfig::default(),
+    );
+    let mut check_frames = Vec::new();
+    check_demux.push_bytes(&out, &mut check_frames).unwrap();
+    check_demux.finish_eof().unwrap();
+    out
+}
+
+pub(super) type InspectedFragments = (Option<(u32, u32)>, Vec<(usize, bool)>);
+
+/// Inspects an fMP4 / CMAF byte stream (`[ftyp][moov]` + `[styp]?[moof][mdat]...`), returning
+/// `(video_sample_count, first_video_is_sync_keyframe)` for every `moof`/`mdat` fragment in order.
+pub(super) fn inspect_fmp4_fragments(init_and_fragments: &[u8]) -> InspectedFragments {
+    let mut demux = mp4_adapter::live::Fmp4StreamDemuxEngine::new(
+        mp4_adapter::live::Fmp4StreamDemuxConfig::default(),
+    );
+    let mut all_frames = Vec::new();
+    let mut moof_count = 0usize;
+    let mut fragments = Vec::new();
+    demux
+        .push_bytes_traced(
+            init_and_fragments,
+            &mut all_frames,
+            |box_type, _raw, emitted| {
+                if box_type.as_bytes() == b"moof" {
+                    moof_count += 1;
+                } else if box_type.as_bytes() == b"mdat" {
+                    let mut video_count = 0usize;
+                    let mut first_video_sync = None;
+                    for f in emitted {
+                        if let MediaFrame::Video { frame_info, .. } = f {
+                            video_count += 1;
+                            if first_video_sync.is_none() {
+                                first_video_sync =
+                                    Some(frame_info.frame_type == FrameType::KeyFrame);
+                            }
+                        }
+                    }
+                    fragments.push((video_count, first_video_sync.unwrap_or(false)));
+                }
+            },
+        )
+        .unwrap();
+    demux.finish_eof().unwrap();
+    assert_eq!(
+        moof_count,
+        fragments.len(),
+        "every moof must pair 1:1 with an mdat fragment"
+    );
+    let dims = demux
+        .file_info()
+        .and_then(|info| info.width.zip(info.height));
+    (dims, fragments)
+}
+
+/// Extract `"instances/{id}/"` from an entry-point HLS media playlist's `#EXT-X-MAP:URI="..."`.
+pub(super) fn extract_hls_instance_prefix(media: &hls_formats::playlist::MediaPlaylist) -> String {
+    let map_uri = media
+        .init_map
+        .as_ref()
+        .or_else(|| media.segments.first().and_then(|s| s.init_map.as_ref()))
+        .map(|m| m.uri.as_str())
+        .expect("expected #EXT-X-MAP in HLS media playlist");
+    let path_only = map_uri.split('?').next().unwrap_or(map_uri);
+    let prefix = path_only
+        .strip_suffix("init.mp4")
+        .expect("expected init.mp4 suffix in #EXT-X-MAP");
+    assert!(
+        prefix.starts_with("instances/") && prefix.ends_with('/'),
+        "expected instances/{{id}}/ prefix on entry-point HLS media playlist, got `{map_uri}`"
+    );
+    prefix.to_owned()
 }
 
 #[tokio::test]
@@ -386,24 +601,6 @@ async fn flv_rejects_incompatible_output_before_response_headers() {
     task.abort();
 }
 
-impl AccessPolicy for Policy {
-    fn evaluate(&self, req: PolicyInput<'_>) -> Result<Decision, AuthError> {
-        match req.action {
-            Action::Play(play) => self
-                .plays
-                .lock()
-                .unwrap()
-                .push((req.meta.protocol, play.clone())),
-            Action::Resource(resource) => self.controls.lock().unwrap().push(resource.action),
-            _ => {}
-        }
-        Ok(Decision::Allow(Approval {
-            attributes: PublicAttributes::new("retained".into()).unwrap(),
-            ..Default::default()
-        }))
-    }
-}
-
 #[tokio::test]
 async fn management_errors_and_stream_preflight_share_cors_and_head_has_no_side_effects() {
     let policy = Arc::new(Policy::default());
@@ -477,6 +674,8 @@ async fn public_discovery_exposes_only_the_active_moq_endpoint() {
         observability: ObservabilityHub::noop(),
         auth,
         client_ice_servers: Vec::new(),
+        cmaf_packager: Default::default(),
+        httpfmp4_config: Default::default(),
     });
     let fetch = |path| {
         app.clone()

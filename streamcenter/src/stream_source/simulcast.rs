@@ -91,7 +91,9 @@ impl Layers {
         frame: &MediaFrame,
         now: Instant,
     ) -> Option<CacheUpdate> {
-        if rid.is_empty() || rid.len() > 256 || (self.0.len() >= 32 && !self.0.contains_key(rid)) {
+        if !self.0.contains_key(rid)
+            && (self.0.len() >= 32 || stream_types::LayerId::validate(rid).is_err())
+        {
             return None;
         }
         let layer = self.get_or_insert(rid);

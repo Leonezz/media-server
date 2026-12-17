@@ -1,0 +1,262 @@
+//! One supervisor owns input completion, premature output closure and shutdown.
+//! The forwarding future only reserves and commits whole frames.
+use std::time::{Duration, Instant};
+
+use futures::{StreamExt, stream::FuturesUnordered};
+use media_core::MediaFrame;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    errors::{ClientError, ClientResult},
+    tap::ClientTap,
+};
+
+use super::{
+    MediaSinkHandle, MediaSourceHandle, PipelineReport, SinkCompletion, SinkKind, SourceReport,
+    finish_sinks, join_stoppable,
+};
+
+type Output = mpsc::Sender<MediaFrame>;
+
+enum ForwardEnd {
+    Eof,
+    Limit,
+    OutputClosed,
+}
+
+async fn forward(
+    input: &mut mpsc::Receiver<MediaFrame>,
+    outputs: &[Output],
+    max_frames: Option<u64>,
+    frames: &mut u64,
+) -> ForwardEnd {
+    let mut permits = Vec::with_capacity(outputs.len());
+    while max_frames.is_none_or(|max| *frames < max) {
+        let Some(frame) = input.recv().await else {
+            return ForwardEnd::Eof;
+        };
+        // No await after the final reservation. A deadline cannot split a
+        // single frame across outputs, even if a preceding output was full.
+        for tx in outputs {
+            let Ok(permit) = tx.reserve().await else {
+                return ForwardEnd::OutputClosed;
+            };
+            permits.push(permit);
+        }
+        let last = permits.pop().expect("nonempty output set");
+        for permit in permits.drain(..) {
+            permit.send(frame.clone());
+        }
+        *frames += u64::from(matches!(
+            frame,
+            MediaFrame::Video { .. } | MediaFrame::Audio { .. }
+        ));
+        last.send(frame);
+    }
+    ForwardEnd::Limit
+}
+
+enum Completion {
+    Source(ClientResult<SourceReport>),
+    Sink(usize, ClientResult<Box<SinkCompletion>>),
+}
+
+#[derive(Default)]
+struct Outcomes {
+    source: Option<SourceReport>,
+    sinks: Vec<Option<SinkCompletion>>,
+    error: Option<ClientError>,
+    cancelled: Option<ClientError>,
+    premature_close: bool,
+}
+
+impl Outcomes {
+    // Success reports keep CLI order. Failure precedence follows observation
+    // order, with cancellation and an unexplained early close as fallbacks.
+    fn record(
+        &mut self,
+        completion: Completion,
+        allow_stopped_source: bool,
+        started: Instant,
+    ) -> bool {
+        let error = match completion {
+            Completion::Source(Ok(report)) => {
+                self.source = Some(report);
+                return false;
+            }
+            Completion::Source(Err(err)) if allow_stopped_source && err.is_cancelled() => {
+                self.source = Some(SourceReport {
+                    kind: "stopped".into(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
+                return false;
+            }
+            Completion::Sink(index, Ok(report)) => {
+                self.sinks[index] = Some(*report);
+                return false;
+            }
+            Completion::Source(Err(err)) | Completion::Sink(_, Err(err)) => err,
+        };
+        if error.is_cancelled() {
+            self.cancelled.get_or_insert(error);
+        } else {
+            self.error.get_or_insert(error);
+        }
+        true
+    }
+
+    fn finish(self) -> ClientResult<(SourceReport, Vec<SinkCompletion>)> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        if self.premature_close {
+            return Err(ClientError::Encoder("sink closed during delivery".into()));
+        }
+        if let Some(err) = self.cancelled {
+            return Err(err);
+        }
+        Ok((
+            self.source.expect("source joined"),
+            self.sinks
+                .into_iter()
+                .map(|s| s.expect("sink joined"))
+                .collect(),
+        ))
+    }
+}
+
+pub(crate) async fn run_with_tap(
+    mut source: MediaSourceHandle,
+    sinks: Vec<MediaSinkHandle>,
+    duration: Option<Duration>,
+    max_frames: Option<u64>,
+    cancel: CancellationToken,
+    tap: ClientTap,
+) -> ClientResult<PipelineReport> {
+    let started = Instant::now();
+    let has_recording = sinks
+        .iter()
+        .any(|s| matches!(s.kind, SinkKind::Recording { .. }));
+    let limit_stop_tokens: Vec<_> = sinks
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SinkKind::Recording { stop } | SinkKind::Streamed { stop } => Some(stop.clone()),
+            _ => None,
+        })
+        .collect();
+    let abort_tokens: Vec<_> = sinks
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SinkKind::Network { abort } => Some(abort.clone()),
+            _ => None,
+        })
+        .collect();
+    let abort = || {
+        for token in &abort_tokens {
+            token.cancel();
+        }
+        source.stop.cancel();
+        cancel.cancel();
+    };
+    let mut outcomes = Outcomes {
+        sinks: (0..sinks.len()).map(|_| None).collect(),
+        ..Default::default()
+    };
+    let mut outputs = Vec::with_capacity(sinks.len());
+    let mut workers = FuturesUnordered::new();
+    for (idx, sink) in sinks.into_iter().enumerate() {
+        let (tx, join) = sink.split(&cancel);
+        outputs.push(tx);
+        workers.push(futures::future::Either::Left(async move {
+            Completion::Sink(idx, join.await.map(Box::new))
+        }));
+    }
+    let stop = &source.stop;
+    workers.push(futures::future::Either::Right(async move {
+        Completion::Source(join_stoppable(source.task, stop, "stopping source").await)
+    }));
+
+    let mut frames_forwarded = 0;
+    let mut limit_stopped = false;
+    if outputs.is_empty() {
+        limit_stopped = true;
+        source.stop.cancel();
+    } else {
+        // Watch every receiver throughout recv, reserve AND the interval
+        // between channel EOF and the producer's actual completion.
+        let closed = futures::future::select_all(outputs.iter().map(|tx| Box::pin(tx.closed())));
+        let limit = async {
+            match duration {
+                Some(t) => tokio::time::sleep(t).await,
+                None => std::future::pending().await,
+            }
+        };
+        let pump = forward(&mut source.rx, &outputs, max_frames, &mut frames_forwarded);
+        tokio::pin!(closed, limit, pump);
+        let mut eof = false;
+        while !eof || outcomes.source.is_none() {
+            let end = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = &mut limit => ForwardEnd::Limit,
+                Some(done) = workers.next() => {
+                    let output = matches!(done, Completion::Sink(..));
+                    if outcomes.record(done, limit_stopped && !cancel.is_cancelled(), started) {
+                        abort();
+                        break;
+                    }
+                    if !output {
+                        continue;
+                    }
+                    ForwardEnd::OutputClosed
+                }
+                _ = &mut closed => ForwardEnd::OutputClosed,
+                end = &mut pump, if !eof => end,
+            };
+            match end {
+                ForwardEnd::Eof => eof = true,
+                ForwardEnd::Limit => {
+                    limit_stopped = true;
+                    source.stop.cancel();
+                    break;
+                }
+                ForwardEnd::OutputClosed => {
+                    outcomes.premature_close = !cancel.is_cancelled();
+                    if outcomes.premature_close {
+                        abort();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if limit_stopped && frames_forwarded == 0 && !cancel.is_cancelled() {
+        for token in &limit_stop_tokens {
+            token.cancel();
+        }
+    }
+
+    // Release senders only after successful input EOF, requested stop, or
+    // signalling a hard abort. Always reap every worker before publishing.
+    source.rx.close();
+    drop(outputs);
+    while let Some(done) = workers.next().await {
+        if outcomes.record(done, limit_stopped && !cancel.is_cancelled(), started)
+            && (!cancel.is_cancelled() || outcomes.error.is_some())
+        {
+            abort();
+        }
+    }
+    drop(workers);
+    let (source, completed) = outcomes.finish()?;
+    let sinks = finish_sinks(completed, has_recording, cancel, tap).await?;
+    Ok(PipelineReport {
+        source,
+        sinks,
+        frames_forwarded,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}

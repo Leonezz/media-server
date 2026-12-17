@@ -1,0 +1,15 @@
+[package]
+name = "hls-formats"
+description = "Strongly-typed RFC 8216bis HLS and Low-Latency HLS playlist parser and serializer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+wire-codec = { workspace = true }

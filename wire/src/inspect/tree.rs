@@ -350,9 +350,23 @@ impl SyntaxTree {
         base_byte_offset: u32,
         subtree: SyntaxTree,
     ) -> Option<NodeId> {
-        let parent_depth = self.get(parent)?.depth;
+        self.mount_subtree_counting_escapes_before(parent, base_byte_offset, subtree, 0)
+            .0
+    }
+
+    pub(crate) fn mount_subtree_counting_escapes_before(
+        &mut self,
+        parent: NodeId,
+        base_byte_offset: u32,
+        subtree: SyntaxTree,
+        before_byte: u32,
+    ) -> (Option<NodeId>, u32) {
+        let Some(parent_node) = self.get(parent) else {
+            return (None, 0);
+        };
+        let parent_depth = parent_node.depth;
         if subtree.nodes.is_empty() {
-            return None;
+            return (None, 0);
         }
         let id_shift = self.nodes.len() as u32;
         for mut node in subtree.nodes {
@@ -371,8 +385,12 @@ impl SyntaxTree {
             }
             self.nodes.push(node);
         }
+        let mut newly_inserted_before = 0u32;
         for esc in subtree.ebsp_escapes {
-            record_escape_sorted(&mut self.ebsp_escapes, esc + base_byte_offset);
+            let shifted = esc + base_byte_offset;
+            if record_escape_sorted(&mut self.ebsp_escapes, shifted) && shifted < before_byte {
+                newly_inserted_before += 1;
+            }
         }
         for mut diag in subtree.diagnostics {
             diag.node_id = NodeId(diag.node_id.0 + id_shift);
@@ -383,7 +401,7 @@ impl SyntaxTree {
             att.parent_node = NodeId(att.parent_node.0 + id_shift);
             self.attachments.push(att);
         }
-        Some(NodeId(id_shift))
+        (Some(NodeId(id_shift)), newly_inserted_before)
     }
 
     /// Attach a decoded child [`SyntaxTree`] living in its own transformed [`Bytes`] coordinate space to `parent_node`.
@@ -465,10 +483,12 @@ impl<T, E> InspectReport<T, E> {
     }
 }
 
-pub(crate) fn record_escape_sorted(escapes: &mut Vec<u32>, wire_byte: u32) {
+pub(crate) fn record_escape_sorted(escapes: &mut Vec<u32>, wire_byte: u32) -> bool {
     if escapes.last().copied() != Some(wire_byte)
         && let Err(idx) = escapes.binary_search(&wire_byte)
     {
         escapes.insert(idx, wire_byte);
+        return true;
     }
+    false
 }

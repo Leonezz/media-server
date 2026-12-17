@@ -3,9 +3,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
-use stream_types::StreamIdentifier;
 
 use tokio::sync::{Semaphore, mpsc};
+
+use stream_types::StreamIdentifier;
 
 use crate::{
     control::StreamControl,
@@ -40,6 +41,7 @@ pub enum PublishProtocol {
     RTSP,
     WebRTC,
     MoQ,
+    CmafIngest,
     Custom(String),
 }
 
@@ -47,6 +49,9 @@ pub enum PublishProtocol {
 pub enum PlayProtocol {
     RTMP,
     HTTPFLV,
+    HTTPFMP4,
+    HLS,
+    DASH,
     RTSP,
     WebRTC,
     MoQ,

@@ -275,6 +275,18 @@ impl MoqEgressEngine {
 
     /// Bootstrap a subscriber from the current group. Closed groups remain available to FETCH.
     pub fn latest_cached_group(&self, track: MoqStandardTrackKind) -> Vec<PackagedMoqObject> {
+        if track == MoqStandardTrackKind::Audio
+            && self.audio_cache.back().map(|g| g.group_id) != self.audio_group
+        {
+            return Vec::new();
+        }
+        self.final_cached_group(track)
+    }
+
+    /// At EOF there will be no next audio object. A video keyframe may have
+    /// closed the last populated audio group, leaving its successor empty.
+    /// Use this only for the initial delivery of an already ended track.
+    pub fn final_cached_group(&self, track: MoqStandardTrackKind) -> Vec<PackagedMoqObject> {
         match track {
             MoqStandardTrackKind::Catalog => self.latest_catalog_object.iter().cloned().collect(),
             MoqStandardTrackKind::Video => self
@@ -284,8 +296,6 @@ impl MoqEgressEngine {
             MoqStandardTrackKind::Audio => self
                 .audio_cache
                 .back()
-                // A video keyframe can end an audio group before the next audio frame arrives.
-                .filter(|g| Some(g.group_id) == self.audio_group)
                 .map_or_else(Vec::new, |g| g.objects.clone()),
         }
     }
@@ -685,6 +695,7 @@ mod tests {
             group_id: GroupId(0)
         }));
         assert!(egress.latest_cached_group(kind).is_empty());
+        assert_eq!(egress.final_cached_group(kind), first);
         assert_eq!(
             egress.fetch_range(kind, Location::ZERO, Location::ZERO),
             first

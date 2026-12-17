@@ -126,6 +126,7 @@ pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {
 }
 
 pub async fn run(global: GlobalOpts, args: TurnArgs) -> ClientResult<()> {
+    super::reject_tap_out(&global, "turn")?;
     let format = global.format;
     let report = execute(args).await?;
     match format {

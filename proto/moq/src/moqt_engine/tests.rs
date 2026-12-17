@@ -132,6 +132,50 @@ fn split_fin_before_event_delivery_preserves_other_subscriptions() {
 }
 
 #[test]
+fn response_fin_without_acceptance_fails_every_local_request_kind() {
+    for kind in ["SUBSCRIBE", "FETCH", "PUBLISH", "PUBLISH_NAMESPACE"] {
+        let (mut client, mut server) = pair();
+        let id = match kind {
+            "SUBSCRIBE" => client.send_server_subscribe(track(), Default::default()),
+            "FETCH" => client.send_fetch(
+                FetchMode::Standalone {
+                    track: track(),
+                    start: Location::ZERO,
+                    end: Location::ZERO,
+                },
+                Default::default(),
+                GroupOrder::Ascending,
+                vec![],
+            ),
+            "PUBLISH" => client.send_publish(
+                track(),
+                TrackAlias(1),
+                GroupOrder::Ascending,
+                None,
+                true,
+                vec![],
+            ),
+            _ => client.send_publish_namespace(track().namespace, vec![]),
+        }
+        .unwrap();
+        let stream = open(&mut client, &mut server, id);
+        client.handle_bi_stream_data(stream, &[], true);
+        let poll = client.poll();
+        assert!(
+            matches!(
+                poll.actions.as_slice(),
+                [MoqtTransportAction::CloseSession {
+                    code: SessionErrorCode::ProtocolViolation,
+                    ..
+                }]
+            ),
+            "{kind}: {poll:?}"
+        );
+        assert!(poll.events.is_empty());
+    }
+}
+
+#[test]
 fn rejected_request_cannot_be_updated_or_revived_by_a_late_fin() {
     for split_fin in [false, true] {
         let (mut client, mut server) = pair();
@@ -465,8 +509,8 @@ fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
         .send_publish_namespace(track().namespace, vec![])
         .unwrap();
     let sid = open(&mut client, &mut server, id);
-    server.handle_stream_reset(sid);
-    server.handle_stream_reset(sid);
+    server.handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
+    server.handle_stream_reset(sid, StreamResetErrorCode::Cancelled);
     assert!(!server.peer_request_active(id));
     assert!(
         matches!(server.poll().events.as_slice(), [MoqtSessionEvent::RequestCancelled { request_id }] if *request_id == id)
@@ -474,7 +518,7 @@ fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
     let uni = StreamId::new(Side::Client, Dir::Uni, 0);
     server.handle_uni_stream_data(uni, &[0x40], false);
     assert!(server.inbound_uni.contains_key(&uni));
-    server.handle_stream_reset(uni);
+    server.handle_stream_reset(uni, StreamResetErrorCode::Cancelled);
     assert!(!server.inbound_uni.contains_key(&uni));
     assert!(server.poll().events.is_empty());
 }
@@ -587,4 +631,313 @@ fn stop_on_control_stream_is_a_protocol_violation() {
             ..
         }]
     ));
+}
+
+#[test]
+fn truncated_inbound_subgroup_or_fetch_fin_is_a_protocol_violation() {
+    // 1. Empty uni stream closed with FIN (unfinished header)
+    {
+        let (mut client, _) = pair();
+        let uni = StreamId::new(Side::Server, Dir::Uni, 0);
+        client.handle_uni_stream_data(uni, &[], true);
+        let poll = client.poll();
+        assert!(poll.events.is_empty());
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+    }
+
+    // 2. Active FETCH uni stream truncated mid-object at FIN must NOT emit FetchStreamFinished
+    {
+        let (mut client, mut server) = pair();
+        let mode = FetchMode::Standalone {
+            track: track(),
+            start: Location::ZERO,
+            end: Location::ZERO,
+        };
+        let id = client
+            .send_fetch(mode, Default::default(), GroupOrder::Ascending, vec![])
+            .unwrap();
+        let _sid = open(&mut client, &mut server, id);
+        let object = PackagedMoqObject {
+            track: MoqStandardTrackKind::Video,
+            group_id: GroupId(0),
+            object_id: ObjectId(0),
+            publisher_priority: Default::default(),
+            properties: vec![],
+            payload: Bytes::from_static(b"complete-payload"),
+            is_keyframe: true,
+        };
+        server.fulfill_fetch(id, GroupOrder::Ascending, Location::ZERO, &[object]);
+        let uni_bytes = server
+            .poll()
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                MoqtTransportAction::OpenUniDataStream { initial_bytes, .. } => Some(initial_bytes),
+                _ => None,
+            })
+            .unwrap();
+        // Truncate the last 3 bytes of the object payload and signal FIN
+        let uni = StreamId::new(Side::Server, Dir::Uni, 0);
+        client.handle_uni_stream_data(uni, &uni_bytes[..uni_bytes.len() - 3], true);
+        let poll = client.poll();
+        assert!(
+            !poll
+                .events
+                .iter()
+                .any(|e| matches!(e, MoqtSessionEvent::FetchStreamFinished { .. })),
+            "truncated FETCH stream must never emit FetchStreamFinished: {poll:?}"
+        );
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+    }
+
+    // 3. Out-of-order SUBGROUP uni stream arriving with truncated tail + FIN before SUBSCRIBE_OK
+    {
+        let (mut client, mut server) = pair();
+        let id = client
+            .send_server_subscribe(track(), Default::default())
+            .unwrap();
+        let sid = open(&mut client, &mut server, id);
+        let alias = server.accept_subscribe(id, &track(), Default::default());
+        let sub_ok_bytes = server
+            .poll()
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                MoqtTransportAction::WriteStream { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        let object = PackagedMoqObject {
+            track: MoqStandardTrackKind::Video,
+            group_id: GroupId(0),
+            object_id: ObjectId(0),
+            publisher_priority: Default::default(),
+            properties: vec![],
+            payload: Bytes::from_static(b"subgroup-payload"),
+            is_keyframe: true,
+        };
+        assert!(server.send_subgroup_object(alias, &object, GroupOrder::Ascending));
+        let uni_bytes = server
+            .poll()
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                MoqtTransportAction::OpenUniDataStream { initial_bytes, .. } => Some(initial_bytes),
+                _ => None,
+            })
+            .unwrap();
+
+        let uni = StreamId::new(Side::Server, Dir::Uni, 0);
+        // Deliver truncated uni stream + FIN before SUBSCRIBE_OK
+        client.handle_uni_stream_data(uni, &uni_bytes[..uni_bytes.len() - 4], true);
+        assert!(client.poll().actions.is_empty());
+        // Now deliver SUBSCRIBE_OK -> replay detects trailing truncated bytes at FIN
+        client.handle_bi_stream_data(sid, &sub_ok_bytes, false);
+        let poll = client.poll();
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+    }
+}
+
+fn encode_subgroup_wire(alias: TrackAlias, payload_len: usize) -> Bytes {
+    use moq_formats::transport::data_streams::{
+        SubgroupHeader, SubgroupIdMode, SubgroupObjectRecord,
+    };
+    use wire_codec::{ByteWriter, WireEncode, WireEncodeWith};
+
+    let mut buf = BytesMut::with_capacity(32 + payload_len);
+    let mut writer = ByteWriter::new(&mut buf);
+    SubgroupHeader {
+        track_alias: alias,
+        group_id: GroupId(0),
+        subgroup_id_mode: SubgroupIdMode::Zero,
+        publisher_priority: Some(PublisherPriority(64)),
+        has_properties: false,
+        end_of_group_on_fin: true,
+    }
+    .encode(&mut writer)
+    .unwrap();
+    SubgroupObjectRecord {
+        object_id_delta: 0,
+        properties: Vec::new(),
+        status: ObjectStatus::Normal,
+        payload: Bytes::from(vec![0xAB; payload_len]),
+    }
+    .encode_with(&mut writer, false)
+    .unwrap();
+    buf.freeze()
+}
+
+#[test]
+fn split_header_cannot_migrate_to_a_new_subscription_reusing_the_alias() {
+    let (mut client, mut server) = pair();
+    let mut subscribe = |client: &mut MoqtSessionEngine| {
+        let id = client
+            .send_server_subscribe(track(), Default::default())
+            .unwrap();
+        let sid = open(client, &mut server, id);
+        let alias = server.accept_subscribe(id, &track(), Default::default());
+        let MoqtTransportAction::WriteStream { bytes, .. } = server.poll().actions.pop().unwrap()
+        else {
+            panic!("missing SUBSCRIBE_OK")
+        };
+        (id, sid, alias, bytes)
+    };
+    let (first, sid, alias, ok) = subscribe(&mut client);
+    // The accepted request's response FIN need not coincide with the data FIN.
+    client.handle_bi_stream_data(sid, &ok, true);
+    client.poll();
+    let old = StreamId::new(Side::Server, Dir::Uni, 0);
+    let wire = encode_subgroup_wire(alias, 4);
+    client.handle_uni_stream_data(old, &wire[..1], false);
+    client.cancel_request(first);
+    let (second, sid, same_alias, ok) = subscribe(&mut client);
+    assert_eq!(same_alias, alias);
+    // A new stream racing ahead of the new SUBSCRIBE_OK remains deliverable.
+    let new = StreamId::new(Side::Server, Dir::Uni, 1);
+    client.handle_uni_stream_data(new, &wire, true);
+    assert!(client.poll().events.is_empty());
+    client.handle_bi_stream_data(sid, &ok, false);
+    client.handle_uni_stream_data(old, &wire[1..], true);
+    assert!(matches!(client.poll().events.as_slice(), [
+        MoqtSessionEvent::ServerSubscribeAccepted { request_id: id, .. },
+        MoqtSessionEvent::InboundObject { request_id: owner, .. },
+    ] if *id == second && *owner == second));
+    assert!(!client.has_unsettled_pull_streams());
+}
+
+#[test]
+fn unresolved_alias_subgroups_enforce_stream_count_and_total_byte_caps() {
+    // 1. Stream count cap (> MAX_UNRESOLVED_ALIAS_STREAMS)
+    {
+        let (_, mut server) = pair();
+        let small = encode_subgroup_wire(TrackAlias(99), 64);
+        for idx in 0..MAX_UNRESOLVED_ALIAS_STREAMS as u64 {
+            let uni = StreamId::new(Side::Client, Dir::Uni, idx);
+            server.handle_uni_stream_data(uni, &small, true);
+            assert!(server.poll().actions.is_empty());
+        }
+        assert_eq!(server.inbound_uni.len(), MAX_UNRESOLVED_ALIAS_STREAMS);
+
+        let over = StreamId::new(Side::Client, Dir::Uni, MAX_UNRESOLVED_ALIAS_STREAMS as u64);
+        server.handle_uni_stream_data(over, &small, true);
+        let poll = server.poll();
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+        assert!(server.inbound_uni.is_empty());
+    }
+
+    // 2. Total byte cap (> MAX_UNRESOLVED_ALIAS_TOTAL_BYTES across <= MAX_UNRESOLVED_ALIAS_STREAMS, each <= 256 KiB)
+    {
+        let (_, mut server) = pair();
+        let chunk = encode_subgroup_wire(TrackAlias(77), 200 * 1024);
+        assert!(chunk.len() <= MAX_UNRESOLVED_ALIAS_STREAM_BYTES);
+        // 5 * ~200 KiB <= 1 MiB fits; 6th exceeds 1 MiB.
+        for idx in 0..5u64 {
+            let uni = StreamId::new(Side::Client, Dir::Uni, idx);
+            server.handle_uni_stream_data(uni, &chunk, true);
+            assert!(server.poll().actions.is_empty());
+        }
+        let sixth = StreamId::new(Side::Client, Dir::Uni, 5);
+        server.handle_uni_stream_data(sixth, &chunk, true);
+        let poll = server.poll();
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+        assert!(server.inbound_uni.is_empty());
+    }
+}
+
+#[test]
+fn client_cancelled_or_absent_subscribe_evicts_unresolved_alias_subgroups_for_clean_eof() {
+    let (mut client, mut server) = pair();
+
+    // 1. Unknown alias arriving when no local SUBSCRIBE is awaiting SUBSCRIBE_OK is dropped immediately.
+    let stray_fin = StreamId::new(Side::Server, Dir::Uni, 0);
+    let wire = encode_subgroup_wire(TrackAlias(42), 128);
+    client.handle_uni_stream_data(stray_fin, &wire, true);
+    assert!(client.inbound_uni.is_empty());
+    assert!(!client.has_unsettled_pull_streams());
+    assert!(client.poll().actions.is_empty());
+
+    // Multi-chunk unknown-alias stream without FIN emits StopSending and ignores trailing chunks/reset.
+    let stray_open = StreamId::new(Side::Server, Dir::Uni, 1);
+    client.handle_uni_stream_data(stray_open, &wire[..12], false);
+    assert!(client.inbound_uni.is_empty());
+    assert!(!client.has_unsettled_pull_streams());
+    assert!(matches!(
+        client.poll().actions.as_slice(),
+        [MoqtTransportAction::StopSending {
+            stream_id,
+            code: StreamResetErrorCode::Cancelled,
+        }] if *stream_id == stray_open
+    ));
+    client.handle_uni_stream_data(stray_open, &wire[12..], false);
+    client.handle_stream_reset(stray_open, StreamResetErrorCode::Cancelled);
+    let after_reset = client.poll();
+    assert!(after_reset.actions.is_empty() && after_reset.events.is_empty());
+
+    // 2. Out-of-order FIN subgroup buffered while SUBSCRIBE is pending is swept when SUBSCRIBE is cancelled,
+    // including when a sibling SUBSCRIBE finishes later.
+    let video_req = client
+        .send_server_subscribe(track(), Default::default())
+        .unwrap();
+    let _video_sid = open(&mut client, &mut server, video_req);
+    let audio_track = FullTrackName::new(track().namespace, "audio");
+    let audio_req = client
+        .send_server_subscribe(audio_track.clone(), Default::default())
+        .unwrap();
+    let audio_sid = open(&mut client, &mut server, audio_req);
+
+    // Out-of-order closed subgroup for `video_req` (alias 50) arrives before SUBSCRIBE_OK:
+    let early_video_uni = StreamId::new(Side::Server, Dir::Uni, 2);
+    client.handle_uni_stream_data(
+        early_video_uni,
+        &encode_subgroup_wire(TrackAlias(50), 64),
+        true,
+    );
+    assert_eq!(client.inbound_uni.len(), 1);
+    assert!(client.has_unsettled_pull_streams());
+
+    // Cancel `video_req` while `audio_req` is still pending, then deliver `SUBSCRIBE_OK` for `audio_req`:
+    client.cancel_request(video_req);
+    let _ = client.poll();
+    let audio_alias = server.accept_subscribe(audio_req, &audio_track, Default::default());
+    let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
+    else {
+        panic!("missing audio SUBSCRIBE_OK")
+    };
+    assert_ne!(audio_alias, TrackAlias(50));
+    client.handle_bi_stream_data(audio_sid, &bytes, fin);
+    let _ = client.poll();
+
+    // Now no pending SUBSCRIBE remains -> orphaned alias-50 subgroup stream is evicted!
+    assert!(client.inbound_uni.is_empty());
+    assert!(!client.has_unsettled_pull_streams());
 }

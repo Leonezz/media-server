@@ -15,7 +15,7 @@ pub struct MixQueue {
     seq_counter: u64,
     arrivals: BTreeMap<u64, Instant>,
     drain_timeout: Option<Duration>,
-    av_sync_tolerance_ns: u64, // Threshold for observing early releases
+    av_sync_tolerance: Duration,
     sync_adjustments_video: u64,
     sync_adjustments_audio: u64,
     last_video_dts_ns: Option<u64>,
@@ -36,7 +36,7 @@ impl MixQueue {
             seq_counter: 0,
             arrivals: BTreeMap::new(),
             drain_timeout: None,
-            av_sync_tolerance_ns: 50_000_000, // 50ms by default
+            av_sync_tolerance: Duration::from_millis(50),
             sync_adjustments_video: 0,
             sync_adjustments_audio: 0,
             last_video_dts_ns: None,
@@ -50,7 +50,7 @@ impl MixQueue {
     }
 
     pub fn with_av_sync_tolerance(mut self, tolerance: Duration) -> Self {
-        self.av_sync_tolerance_ns = tolerance.as_nanos() as u64;
+        self.av_sync_tolerance = tolerance;
         self
     }
 
@@ -94,10 +94,18 @@ impl MixQueue {
 
     /// Arrival order determines latency. DTS and the sequence number determine delivery order.
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.arrivals
-            .first_key_value()?
-            .1
-            .checked_add(self.drain_timeout?)
+        let (_, oldest) = self.arrivals.first_key_value()?;
+        let mut delay = self.drain_timeout?;
+        if self.audio_cnt == 0 || self.video_cnt == 0 {
+            // Give a companion track one sync window to catch up. Release only
+            // the prefix outside that window, retaining the tail for reordering.
+            let (&(first, _), _) = self.media_frames.first_key_value()?;
+            let (&(last, _), _) = self.media_frames.last_key_value()?;
+            if Duration::from_nanos(last - first) > self.av_sync_tolerance {
+                delay = delay.min(self.av_sync_tolerance);
+            }
+        }
+        oldest.checked_add(delay)
     }
 
     pub fn push(&mut self, frame: MediaFrame, now: Instant) -> Result<(), StreamCenterError> {
@@ -148,7 +156,7 @@ impl MixQueue {
                     break;
                 }
             } else if let Some(skew) = self.current_av_skew()
-                && skew.abs() > i128::from(self.av_sync_tolerance_ns)
+                && skew.unsigned_abs() > self.av_sync_tolerance.as_nanos()
             {
                 if skew > 0 {
                     self.sync_adjustments_video += 1;

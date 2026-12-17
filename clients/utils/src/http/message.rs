@@ -222,6 +222,26 @@ impl HttpResponseHead {
     }
 }
 
+/// Format a [`Url`] safely for `Debug` / diagnostic output by stripping userinfo (`user:pass@`),
+/// query parameters (replacing non-empty queries with `?[REDACTED]`), and fragments (`#...`).
+pub fn redact_url_for_debug(url: &Url) -> String {
+    let had_query = url.query().is_some();
+    let mut sanitized = url.clone();
+    if !sanitized.username().is_empty() {
+        let _ = sanitized.set_username("");
+    }
+    if sanitized.password().is_some() {
+        let _ = sanitized.set_password(None);
+    }
+    sanitized.set_fragment(None);
+    sanitized.set_query(None);
+    if had_query {
+        format!("{sanitized}?[REDACTED]")
+    } else {
+        sanitized.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +260,28 @@ mod tests {
             headers: vec![("Location".into(), url.to_string())],
         };
         assert!(!format!("{endpoint:?} {request:?} {response:?}").contains("marker"));
+    }
+
+    #[test]
+    fn redact_url_for_debug_strips_userinfo_query_and_fragment() {
+        let signed = Url::parse(
+            "https://user:s3cr3t@cdn.example.com:8443/hls/v1/live/s/index.m3u8?sig=top_secret_sig&token=abc#frag",
+        )
+        .unwrap();
+        let redacted = redact_url_for_debug(&signed);
+        assert_eq!(
+            redacted,
+            "https://cdn.example.com:8443/hls/v1/live/s/index.m3u8?[REDACTED]"
+        );
+        for secret in ["user", "s3cr3t", "top_secret_sig", "abc", "frag"] {
+            assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+        }
+
+        let plain = Url::parse("http://127.0.0.1:8000/live/index.m3u8").unwrap();
+        assert_eq!(
+            redact_url_for_debug(&plain),
+            "http://127.0.0.1:8000/live/index.m3u8"
+        );
     }
 
     #[test]

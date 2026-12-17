@@ -430,14 +430,14 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
     if let Err(error) = pump_task.await {
         assert!(error.is_cancelled());
     }
-    let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
-    let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
-    drop(pub_tx);
+    sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
     timeout(Duration::from_secs(3), pull_task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+    drop(pub_tx);
     timeout(Duration::from_secs(3), push_task)
         .await
         .unwrap()
@@ -448,6 +448,20 @@ async fn test_moq_native_quic_and_webtransport_e2e_with_fetch_and_observability(
 
 #[tokio::test]
 async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
+    run_rtmp_to_moq_bridge(BridgeExit::SubscriberStop).await;
+}
+
+#[tokio::test]
+async fn moq_subscriber_drains_clean_upstream_eof_without_a_local_stop() {
+    run_rtmp_to_moq_bridge(BridgeExit::UpstreamClose).await;
+}
+
+enum BridgeExit {
+    SubscriberStop,
+    UpstreamClose,
+}
+
+async fn run_rtmp_to_moq_bridge(exit: BridgeExit) {
     let stream_center = StreamCenter::new();
     let sc_tx = stream_center.handle();
     let mut tasks = ServiceTasks::new(stream_center);
@@ -531,7 +545,17 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let desc = sc_tx.describe(&pub_resp.key().stream_id).await.unwrap();
+            if desc.video_config.is_some() && desc.audio_config.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bridge must advertise both tracks before we subscribe");
 
     // 2. Connect MoQ subscriber via `MoqClient` and verify GOP fast-start + synthesized MSF catalog + live A/V delivery
     let url = format!("moqt://127.0.0.1:{moq_port}/moq/live/rtmp_src");
@@ -593,12 +617,201 @@ async fn test_rtmp_ingest_to_moq_egress_cross_protocol_bridge() {
     }
 
     assert!(got_vcfg && got_acfg && got_video && got_audio);
-    pub_resp.close().await.unwrap();
-    let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
-    timeout(Duration::from_secs(3), pull_task)
+    let pull_result = async {
+        timeout(Duration::from_secs(3), pull_task)
+            .await
+            .expect("subscriber did not exit")
+            .expect("subscriber panicked")
+    };
+    // Closing the upstream also closes QUIC. Observe one cause of exit at a time.
+    match exit {
+        BridgeExit::SubscriberStop => {
+            sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+            pull_result.await.unwrap();
+            pub_resp.close().await.unwrap();
+        }
+        BridgeExit::UpstreamClose => {
+            // Leave more than one congestion window outstanding at EOF. A
+            // CONNECTION_CLOSE must not overtake the final media objects.
+            for index in 0..24 {
+                let mut packet = vec![0xf8; 960];
+                packet[1] = index;
+                pub_resp
+                    .send(MediaFrame::Audio {
+                        frame_info: AudioFrameInfo::new(
+                            AudioCodecCommon::OPUS,
+                            FrameType::CodedFrames,
+                            SampleRate::Hz48000,
+                            SampleFormat::S16,
+                            ChannelLayout::Stereo,
+                            (ts_ms + u64::from(index) * 20) * 1_000_000,
+                        ),
+                        payload: packet.into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            pub_resp.close().await.unwrap();
+            pull_result
+                .await
+                .expect("clean upstream EOF must drain successfully");
+            let mut tail = Vec::new();
+            while let Some(item) = sub_rx.next().await {
+                if let MediaFrame::Audio { payload, .. } = item.frame
+                    && payload.len() == 960
+                {
+                    tail.push(payload[1]);
+                }
+            }
+            assert_eq!(tail, (0..24).collect::<Vec<_>>());
+        }
+    }
+    tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_moq_short_one_gop_publish_namespace_delivers_second_rtt_media_e2e() {
+    use client_utils::tap::{TapDir, TapTransportKind};
+
+    let stream_center = StreamCenter::new();
+    let sc_tx = stream_center.handle();
+    let mut tasks = ServiceTasks::new(stream_center);
+
+    let moq_srv = MoqServer::new(
+        MoqServerConfig {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            ..Default::default()
+        },
+        sc_tx.clone(),
+        server_utils::auth::AdmissionService::local_development(),
+    );
+    let moq_srv = moq_srv.prepare(tasks.cancellation()).await.unwrap();
+    let moq_port = moq_srv.bound_port();
+    let cert_hash = moq_srv.cert_hashes_handle().current_sha256_hashes()[0].clone();
+    tasks.start(|stop| moq_srv.run_until(stop));
+
+    let url = format!("moqt://127.0.0.1:{moq_port}/moq/live/short_announce");
+    let pub_tap = MemoryTap::new();
+    let pub_client = MoqClient::new(
+        MoqClientConfig {
+            publish_mode: moq_client::engine::MoqPublishMode::PublishNamespace,
+            ..MoqClientConfig::default()
+        }
+        .with_pinned_sha256_hashes(vec![cert_hash.clone()]),
+    )
+    .with_tap(pub_tap.clone());
+    let (pub_tx, pub_rx) = mpsc::channel(16);
+
+    let (sps_nal, pps_nal, idr_nal, _p_nal, vcfg) = make_test_video_config();
+    let afmt = AudioFormat {
+        sample_rate: SampleRate::Hz48000,
+        sample_format: SampleFormat::S16,
+        channels: ChannelLayout::Stereo,
+    };
+    pub_tx
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(vcfg),
+            layer_id: None,
+        })
         .await
-        .unwrap()
-        .unwrap()
         .unwrap();
+    pub_tx
+        .send(MediaFrame::AudioConfig {
+            timestamp_nano: 0,
+            audio_format: afmt,
+            config: Box::new(AudioConfig::Opus(OpusConfig::default())),
+        })
+        .await
+        .unwrap();
+    pub_tx
+        .send(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(0),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![sps_nal, pps_nal, idr_nal],
+            },
+        })
+        .await
+        .unwrap();
+    pub_tx
+        .send(MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::CodedFrames,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                20_000_000,
+            ),
+            payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+        })
+        .await
+        .unwrap();
+    // Close input channel BEFORE push even starts so PublishNamespace drains a 1-GOP
+    // pre-closed input across RTT 1 ("catalog") and RTT 2 ("video" + "audio")!
+    drop(pub_tx);
+
+    timeout(Duration::from_secs(4), pub_client.push(&url, pub_rx, None))
+        .await
+        .expect("short PublishNamespace push timed out")
+        .expect("short PublishNamespace push must complete cleanly after 2nd-RTT media ACKs");
+
+    let events = pub_tap.snapshot();
+    let rx_subscribes = events
+        .iter()
+        .filter(|(_, ev)| {
+            matches!(
+                ev,
+                TapEvent::Signaling(TapSignalingEvent::MoqtControl {
+                    direction: TapDir::Rx,
+                    msg_kind: "SUBSCRIBE",
+                    ..
+                })
+            )
+        })
+        .count();
+    let tx_objects = events
+        .iter()
+        .filter(|(_, ev)| {
+            matches!(
+                ev,
+                TapEvent::TransportUnit {
+                    direction: TapDir::Tx,
+                    kind: TapTransportKind::MoqObject { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        rx_subscribes, 3,
+        "server must subscribe to catalog, video, and audio across 2 RTTs"
+    );
+    assert_eq!(
+        tx_objects, 3,
+        "publisher must transmit and confirm FINs for catalog, video, and audio"
+    );
+
+    // Pulling a missing/unnegotiated stream must fail rather than treating an early close as Ok(()).
+    let missing_url = format!("moqt://127.0.0.1:{moq_port}/moq/live/missing_stream");
+    let sub_client =
+        MoqClient::new(MoqClientConfig::default().with_pinned_sha256_hashes(vec![cert_hash]));
+    let (sink, _sub_rx) = frame_channel(16);
+    let pull_res = timeout(
+        Duration::from_secs(3),
+        sub_client.pull_into_sink(&missing_url, sink, None),
+    )
+    .await
+    .expect("missing stream pull timed out");
+    assert!(
+        pull_res.is_err(),
+        "unnegotiated pull must not return Ok(())"
+    );
+
     tasks.shutdown().await;
 }

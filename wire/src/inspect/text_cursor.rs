@@ -112,6 +112,20 @@ pub trait TextCursor<'a>: Sized {
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>;
 
+    /// Open a child on a suffix whose exact extent will only be known after parsing.
+    /// The span covers the bytes consumed by the child. The parent remains at its original position.
+    fn scope_prefix<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        index: Option<u32>,
+        suffix: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>;
+
     /// Record an already-sliced text token `sub` as a `SyntaxValue::Text` leaf node.
     fn record_str(&mut self, field: FieldSpec, sub: &'a str) -> &'a str;
 
@@ -367,6 +381,22 @@ impl<'a> TextCursor<'a> for PlainTextReader<'a> {
     }
 
     #[inline(always)]
+    fn scope_prefix<Sc, T, E, F>(
+        &mut self,
+        _scope: Sc,
+        _index: Option<u32>,
+        suffix: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        f(&mut Self::with_sub(self.root, suffix))
+    }
+
+    #[inline(always)]
     fn record_str(&mut self, _field: FieldSpec, sub: &'a str) -> &'a str {
         sub
     }
@@ -480,6 +510,7 @@ impl<'a> InspectTextReader<'a> {
         scope: Sc,
         index: Option<u32>,
         sub: &'a str,
+        consumed_only: bool,
         f: F,
     ) -> Result<T, E>
     where
@@ -495,6 +526,11 @@ impl<'a> InspectTextReader<'a> {
         let saved_rem = self.rem;
         self.rem = sub;
         let res = f(self);
+        let span = if consumed_only {
+            self.span_of(&sub[..sub.len() - self.rem.len()])
+        } else {
+            span
+        };
         self.rem = saved_rem;
         let failed = if let Err(ref err) = res {
             if self.builder.diagnostics_len() == diags_before {
@@ -617,7 +653,7 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>,
     {
-        self.run_scope(scope, None, sub, f)
+        self.run_scope(scope, None, sub, false, f)
     }
 
     fn scope_str_indexed<Sc, T, E, F>(
@@ -632,7 +668,22 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>,
     {
-        self.run_scope(scope, Some(index), sub, f)
+        self.run_scope(scope, Some(index), sub, false, f)
+    }
+
+    fn scope_prefix<Sc, T, E, F>(
+        &mut self,
+        scope: Sc,
+        index: Option<u32>,
+        suffix: &'a str,
+        f: F,
+    ) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        self.run_scope(scope, index, suffix, true, f)
     }
 
     fn record_str(&mut self, field: FieldSpec, sub: &'a str) -> &'a str {
@@ -745,7 +796,7 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
 
     fn mount_subtree_here(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
         self.builder
-            .mount_at_current_scope(base_byte_offset, subtree);
+            .mount_at_current_scope(base_byte_offset, 0, subtree);
     }
 
     fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {

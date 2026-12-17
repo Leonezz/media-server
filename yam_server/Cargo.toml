@@ -23,9 +23,10 @@ clap = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 config = { workspace = true }
 
-observability = { workspace = true, features = ["otlp-config"] }
+observability = { workspace = true }
 rtmp-server = { workspace = true }
 http-server = { workspace = true }
+mp4-adapter = { workspace = true }
 moq-server = { workspace = true }
 rtsp-server = { workspace = true }
 webrtc-server = { workspace = true }
@@ -36,6 +37,7 @@ stream-center = { workspace = true }
 stream-types = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+stream-center = { workspace = true, features = ["test-support"] }
 client-utils = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
 codec-common = { workspace = true }
@@ -54,4 +56,5 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 turn-server = { workspace = true }
 webrtc-client = { workspace = true }
 webrtc-formats = { workspace = true }
+webrtc-signaling = { workspace = true, features = ["test-support"] }
 wire-codec = { workspace = true }

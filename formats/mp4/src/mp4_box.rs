@@ -1,0 +1,176 @@
+use bytes::{Buf, Bytes};
+use wire_codec::{
+    ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode, WireInspect,
+    WireSchema,
+};
+
+use crate::{
+    box_type::BoxType,
+    boxes::{
+        EventMessageBox, FileTypeBox, FreeSpaceBox, MediaDataBox, MetaBox, MovieBox,
+        MovieFragmentBox, MovieFragmentRandomAccessBox, ProducerReferenceTimeBox,
+        ProgressiveDownloadInfoBox, ProtectionSystemSpecificHeaderBox, SegmentIndexBox,
+        SegmentTypeBox, SubsegmentIndexBox, UserDataBox,
+    },
+    errors::{Mp4FormatError, Mp4FormatResult},
+    fourcc::FourCC,
+    header::{BoxHeader, RawBox, encode_box, finish_exact_sub},
+};
+
+/// Top-level ISO BMFF / MP4 box AST enumerating all supported standard boxes plus [`RawBox`] fallback.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "mp4_box", variant_scopes)]
+#[wire_scope(box_header)]
+#[wire_scope(box_payload)]
+#[wire_transient(unknown_payload)]
+pub enum Mp4Box {
+    Ftyp(FileTypeBox),
+    Styp(SegmentTypeBox),
+    Pdin(ProgressiveDownloadInfoBox),
+    Moov(Box<MovieBox>),
+    Moof(MovieFragmentBox),
+    Mdat(MediaDataBox),
+    Free(FreeSpaceBox),
+    Skip(FreeSpaceBox),
+    Sidx(SegmentIndexBox),
+    Ssix(SubsegmentIndexBox),
+    Prft(ProducerReferenceTimeBox),
+    Emsg(EventMessageBox),
+    Mfra(MovieFragmentRandomAccessBox),
+    Pssh(ProtectionSystemSpecificHeaderBox),
+    Meta(MetaBox),
+    Udta(UserDataBox),
+    #[wire(skip)]
+    Unknown(RawBox),
+}
+
+impl Mp4Box {
+    /// Return the canonical [`BoxType`] for this box node.
+    pub fn box_type(&self) -> BoxType {
+        match self {
+            Self::Ftyp(_) => BoxType::Ftyp,
+            Self::Styp(_) => BoxType::Styp,
+            Self::Pdin(_) => BoxType::Pdin,
+            Self::Moov(_) => BoxType::Moov,
+            Self::Moof(_) => BoxType::Moof,
+            Self::Mdat(_) => BoxType::Mdat,
+            Self::Free(_) => BoxType::Free,
+            Self::Skip(_) => BoxType::Skip,
+            Self::Sidx(_) => BoxType::Sidx,
+            Self::Ssix(_) => BoxType::Ssix,
+            Self::Prft(_) => BoxType::Prft,
+            Self::Emsg(_) => BoxType::Emsg,
+            Self::Mfra(_) => BoxType::Mfra,
+            Self::Pssh(_) => BoxType::Pssh,
+            Self::Meta(_) => BoxType::Meta,
+            Self::Udta(_) => BoxType::Udta,
+            Self::Unknown(raw) => BoxType::from_header(&raw.header),
+        }
+    }
+
+    /// Parse a top-level [`Mp4Box`] from an already framed [`RawBox`].
+    pub fn decode_from_raw(raw: &RawBox) -> Mp4FormatResult<Self> {
+        Self::decode_payload(raw.header, &mut ByteReader::from_bytes(raw.payload.clone()))
+    }
+
+    fn decode_payload<C: ByteCursor>(header: BoxHeader, c: &mut C) -> Mp4FormatResult<Self> {
+        let f = &Self::F;
+        let parsed = match header.box_type {
+            FourCC::FTYP => Self::Ftyp(c.scope(f.ftyp, FileTypeBox::decode_wire)?),
+            FourCC::STYP => Self::Styp(c.scope(f.styp, SegmentTypeBox::decode_wire)?),
+            FourCC::PDIN => Self::Pdin(c.scope(f.pdin, ProgressiveDownloadInfoBox::decode_wire)?),
+            FourCC::MOOV => Self::Moov(Box::new(c.scope(f.moov, MovieBox::decode_wire)?)),
+            FourCC::MOOF => Self::Moof(c.scope(f.moof, MovieFragmentBox::decode_wire)?),
+            FourCC::MDAT => Self::Mdat(c.scope(f.mdat, MediaDataBox::decode_wire)?),
+            FourCC::FREE => Self::Free(c.scope(f.free, FreeSpaceBox::decode_wire)?),
+            FourCC::SKIP => {
+                let mut space = c.scope(f.skip, FreeSpaceBox::decode_wire)?;
+                space.box_type = FourCC::SKIP;
+                Self::Skip(space)
+            }
+            FourCC::SIDX => Self::Sidx(c.scope(f.sidx, SegmentIndexBox::decode_wire)?),
+            FourCC::SSIX => Self::Ssix(c.scope(f.ssix, SubsegmentIndexBox::decode_wire)?),
+            FourCC::PRFT => Self::Prft(c.scope(f.prft, ProducerReferenceTimeBox::decode_wire)?),
+            FourCC::EMSG => Self::Emsg(c.scope(f.emsg, EventMessageBox::decode_wire)?),
+            FourCC::MFRA => Self::Mfra(c.scope(f.mfra, MovieFragmentRandomAccessBox::decode_wire)?),
+            FourCC::PSSH => {
+                Self::Pssh(c.scope(f.pssh, ProtectionSystemSpecificHeaderBox::decode_wire)?)
+            }
+            FourCC::META => Self::Meta(c.scope(f.meta, MetaBox::decode_wire)?),
+            FourCC::UDTA => Self::Udta(c.scope(f.udta, UserDataBox::decode_wire)?),
+            _ => Self::Unknown(RawBox {
+                header,
+                payload: c.remaining_bytes(f.unknown_payload),
+            }),
+        };
+        finish_exact_sub(c)?;
+        Ok(parsed)
+    }
+
+    /// Serialize this box including its complete outer ISO BMFF box header.
+    pub fn encode_to_box_bytes(&self) -> Mp4FormatResult<Bytes> {
+        match self {
+            Self::Ftyp(b) => encode_box(FourCC::FTYP, b),
+            Self::Styp(b) => encode_box(FourCC::STYP, b),
+            Self::Pdin(b) => encode_box(FourCC::PDIN, b),
+            Self::Moov(b) => encode_box(FourCC::MOOV, b.as_ref()),
+            Self::Moof(b) => encode_box(FourCC::MOOF, b),
+            Self::Mdat(b) => encode_box(FourCC::MDAT, b),
+            Self::Free(b) => encode_box(FourCC::FREE, b),
+            Self::Skip(b) => encode_box(FourCC::SKIP, b),
+            Self::Sidx(b) => encode_box(FourCC::SIDX, b),
+            Self::Ssix(b) => encode_box(FourCC::SSIX, b),
+            Self::Prft(b) => encode_box(FourCC::PRFT, b),
+            Self::Emsg(b) => encode_box(FourCC::EMSG, b),
+            Self::Mfra(b) => encode_box(FourCC::MFRA, b),
+            Self::Pssh(b) => encode_box(FourCC::PSSH, b),
+            Self::Meta(b) => encode_box(FourCC::META, b),
+            Self::Udta(b) => encode_box(FourCC::UDTA, b),
+            Self::Unknown(raw) => raw.encode_to_bytes(),
+        }
+    }
+}
+
+impl WireInspect for Mp4Box {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        let f = &Self::F;
+        let header = c.scope(f.box_header, BoxHeader::decode_wire)?;
+        let payload_len = match header.payload_size {
+            Some(sz) => usize::try_from(sz)
+                .map_err(|_| Mp4FormatError::SizeOverflow("top-level box payload"))?,
+            None => c.remaining(),
+        };
+        if c.remaining() < payload_len {
+            return Err(Mp4FormatError::BoxTruncated {
+                box_type: header.box_type,
+                expected: payload_len as u64,
+                actual: c.remaining() as u64,
+            });
+        }
+        c.sub_bytes(f.box_payload, payload_len, |sub| {
+            Self::decode_payload(header, sub)
+        })
+    }
+}
+
+impl WireDecode for Mp4Box {
+    type Error = Mp4FormatError;
+
+    #[inline]
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for Mp4Box {
+    type Error = Mp4FormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
+        let bytes = self.encode_to_box_bytes()?;
+        writer.write_slice(&bytes);
+        Ok(())
+    }
+}

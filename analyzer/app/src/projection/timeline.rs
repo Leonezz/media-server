@@ -437,6 +437,8 @@ impl TimelineModel {
                     InspectTarget::RtspRequest
                     | InspectTarget::RtspResponse
                     | InspectTarget::SdpSession
+                    | InspectTarget::HlsPlaylist
+                    | InspectTarget::DashMpd
                     | InspectTarget::StunMessage
                     | InspectTarget::TurnChannelData
                     | InspectTarget::RtcpCompound => TimelineItemCategory::Signaling,
@@ -445,7 +447,15 @@ impl TimelineModel {
                     | InspectTarget::Av1Obu
                     | InspectTarget::Vp8Frame
                     | InspectTarget::Vp9FrameHeader => TimelineItemCategory::Video,
+                    InspectTarget::IsobmffBox
+                        if pkt.summary.contains("`ftyp`")
+                            || pkt.summary.contains("`styp`")
+                            || pkt.summary.contains("`moov`") =>
+                    {
+                        TimelineItemCategory::Config
+                    }
                     InspectTarget::FlvTag
+                    | InspectTarget::IsobmffBox
                     | InspectTarget::RtpPacket
                     | InspectTarget::RtpH264Packet
                     | InspectTarget::RtspInterleaved

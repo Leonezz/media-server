@@ -4,8 +4,10 @@
 //! ISO/IEC 14496-15 (`avc1`/`avc3`/`hvc1`/`hev1`), AV1-ISOBMFF (`av01`),
 //! VPCodec-ISOBMFF (`vp08`/`vp09`), and Opus-in-ISOBMFF (`Opus`).
 
+pub mod box_type;
 pub mod boxes;
 pub mod descriptors;
 pub mod errors;
 pub mod fourcc;
 pub mod header;
+pub mod mp4_box;

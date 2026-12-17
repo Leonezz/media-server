@@ -265,20 +265,30 @@ impl SyntaxTreeBuilder {
             return;
         }
         // Failed reads may describe more bytes than they committed.
-        let end = if failed_status == Some(NodeStatus::Truncated) {
-            self.tree
-                .nodes
-                .last()
-                .map_or(end, |node| end.max(node.span.end))
+        let committed_end = end;
+        let end = if failed_status.is_some() {
+            self.tree.nodes[scope_id.index() + 1..]
+                .iter()
+                .fold(end, |end, child| end.max(child.span.end))
         } else {
             end
+        };
+        let escapes = &self.tree.ebsp_escapes;
+        let logical_offset = |pos: BitPos| {
+            let skipped = escapes.partition_point(|&byte| byte < pos.byte);
+            pos.to_wire_bits().saturating_sub(8 * skipped as u64)
         };
         while let Some(top) = self.scope_stack.pop() {
             if let Some(node) = self.tree.nodes.get_mut(top.index()) {
                 node.span.end = end;
-                if top == scope_id {
-                    node.span.effective_bits = effective_bits;
-                }
+                // A failed child may extend past the committed cursor. Count
+                // only real EBSP escapes, including in implicitly closed scopes.
+                node.span.effective_bits = if top == scope_id && end == committed_end {
+                    effective_bits
+                } else {
+                    let bits = logical_offset(end).saturating_sub(logical_offset(node.span.start));
+                    u32::try_from(bits).unwrap_or(u32::MAX)
+                };
                 if let Some(st) = failed_status
                     && node.status == NodeStatus::Ok
                 {
@@ -306,13 +316,27 @@ impl SyntaxTreeBuilder {
         NodeStatus::Invalid
     }
 
-    pub(crate) fn mount_at_current_scope(&mut self, base_byte_offset: u32, subtree: SyntaxTree) {
+    pub(crate) fn mount_at_current_scope(
+        &mut self,
+        base_byte_offset: u32,
+        before_byte: u32,
+        subtree: SyntaxTree,
+    ) -> u32 {
         let mut usage = Usage::default();
         usage.include_tree(&subtree);
         if let Some(parent) = self.current_parent()
             && self.reserve(usage)
         {
-            self.tree.mount_subtree(parent, base_byte_offset, subtree);
+            self.tree
+                .mount_subtree_counting_escapes_before(
+                    parent,
+                    base_byte_offset,
+                    subtree,
+                    before_byte,
+                )
+                .1
+        } else {
+            0
         }
     }
 
@@ -377,16 +401,48 @@ mod tests {
     use super::*;
     use crate::WireCodecError;
 
+    const ROOT: FieldDescriptor = FieldDescriptor {
+        name: "test",
+        rust_name: "test",
+        role: super::super::FieldRole::Scope,
+        display: super::super::DisplayHint::Default,
+        unit: None,
+        doc: None,
+    };
+
+    #[test]
+    fn unwinding_failed_scopes_preserves_the_real_escape_and_partial_last_byte() {
+        let mut builder =
+            SyntaxTreeBuilder::with_root(ScopeSpec::from_static(&ROOT), BitOrder::Msb0);
+        let parent = builder.enter_scope(&ROOT, None, BitPos::from_byte(1), BitOrder::Msb0);
+        let child = builder.enter_scope(&ROOT, None, BitPos::from_byte(2), BitOrder::Msb0);
+        builder.ebsp_escapes_mut().push(4);
+        let end = BitPos::new(6, 3);
+        builder.push_node(
+            &ROOT,
+            None,
+            BitSpan {
+                start: BitPos::from_byte(2),
+                end,
+                effective_bits: 27,
+                bit_order: BitOrder::Msb0,
+            },
+            BitCoding::Group,
+            SyntaxValue::Group,
+            None,
+            NodeStatus::Truncated,
+        );
+        builder.exit_scope(parent, BitPos::from_byte(2), 8, Some(NodeStatus::Truncated));
+        for (id, bits) in [(parent, 35), (child, 27)] {
+            let span = builder.tree.nodes[id.index()].span;
+            assert_eq!(span.end, end);
+            assert_eq!(span.effective_bits, bits);
+            assert!(span.has_emulation_prevention());
+        }
+    }
+
     #[test]
     fn output_limits_preserve_parse_result_and_scope_stack() {
-        const ROOT: FieldDescriptor = FieldDescriptor {
-            name: "test",
-            rust_name: "test",
-            role: super::super::FieldRole::Scope,
-            display: super::super::DisplayHint::Default,
-            unit: None,
-            doc: None,
-        };
         let root = ScopeSpec::from_static(&ROOT);
         for nodes in [true, false] {
             let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);

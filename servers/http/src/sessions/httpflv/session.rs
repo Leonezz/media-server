@@ -11,6 +11,8 @@ use std::{
 };
 
 use futures::Stream;
+use tokio_util::bytes::Bytes;
+
 use server_utils::{
     auth::{AuthProtocol, AuthorizedRequest, PlayIntent},
     params::FlvMode,
@@ -22,7 +24,8 @@ use stream_center::{
     stream_source::PlayProtocol,
 };
 use stream_types::EndpointInfo;
-use tokio_util::bytes::Bytes;
+
+use crate::sessions::lookahead::{CodecLookahead, LookaheadError};
 
 use super::{
     engine::{FlvStreamMuxConfig, FlvStreamMuxEngine, supports_audio, supports_video},
@@ -63,9 +66,11 @@ impl HttpFlvSession {
         self
     }
 
-    pub async fn into_body_stream(self) -> HttpFlvSessionResult<HttpFlvBodyStream> {
+    pub async fn into_body_stream(mut self) -> HttpFlvSessionResult<HttpFlvBodyStream> {
         let (meta, intent, grant) = self.request.into_parts();
+        let target_key = intent.stream.to_string();
         if meta.protocol != AuthProtocol::HttpFlv || grant.is_expired() {
+            self.obs.close(&target_key, "forbidden");
             return Err(HttpFlvSessionError::Forbidden);
         }
         let options = intent.options;
@@ -73,62 +78,76 @@ impl HttpFlvSession {
             SubscribeRequest::current(PlayProtocol::HTTPFLV, intent.stream, options.clone());
         request.endpoint =
             EndpointInfo::new(Some(self.obs.session_id().to_owned()), meta.peer_addr);
-        request.attributes = grant.attributes;
-        let mut subscription = self.center.subscribe(request).await?;
+        request.attributes = grant.attributes.clone();
+        let mut subscription = match self.center.subscribe(request).await {
+            Ok(sub) => sub,
+            Err(err) => {
+                self.obs.close(&target_key, "subscribe_failed");
+                return Err(err.into());
+            }
+        };
         let stream_key = subscription.publication().stream_id.to_string();
-        let mut has_audio = options.tracks().audio() && subscription.has_audio();
-        let mut has_video = options.tracks().video() && subscription.has_video();
         let mode = self.config.mode;
-        let mut audio = subscription.snapshot().audio.codec();
-        let mut video = subscription.snapshot().video.codec();
-        if has_video
-            && video.is_none_or(|codec| supports_video(mode, codec))
+        let mut probe = CodecLookahead::new(&subscription, &options);
+        if probe.want_video
+            && probe.video.is_none_or(|codec| supports_video(mode, codec))
             && let Err(error) = subscription.request_keyframe()
         {
             tracing::debug!(%error, "HTTP-FLV keyframe request was not delivered");
         }
-        let mut pending = VecDeque::new();
-        if self.config.mode == FlvMode::Standard {
-            let mut pending_bytes = 0;
-            // Standard FLV cannot mux enhanced codecs. Resolve unknown codecs
-            // before writing its immutable header, preserving every read frame.
+        if mode == FlvMode::Standard {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
-            while pending.len() < 32
-                && ((has_audio && audio.is_none()) || (has_video && video.is_none()))
+            match probe
+                .complete(&mut subscription, Some(deadline), grant.expired())
+                .await
             {
-                let Ok(next) = tokio::time::timeout_at(deadline, subscription.recv()).await else {
-                    break;
-                };
-                let Some(frame) = next? else { break };
-                match &frame {
-                    MediaFrame::AudioConfig { config, .. } => audio = Some(config.as_ref().into()),
-                    MediaFrame::Audio { frame_info, .. } => audio = Some(frame_info.codec_id),
-                    MediaFrame::VideoConfig { config, .. } => video = Some(config.as_ref().into()),
-                    MediaFrame::Video { frame_info, .. } => video = Some(frame_info.codec_id),
-                    MediaFrame::Metadata { .. } => {}
+                Ok(()) => {}
+                Err(LookaheadError::Interrupted) => {
+                    self.obs.close(&stream_key, "grant_expired");
+                    return Err(HttpFlvSessionError::Forbidden);
                 }
-                pending_bytes += frame.retained_bytes();
-                if pending_bytes > 8 * 1024 * 1024 {
-                    return Err(stream_center::errors::StreamCenterError::RequestTooLarge.into());
+                Err(LookaheadError::StreamCenter(e)) => {
+                    self.obs.close(&stream_key, "lookahead_failed");
+                    return Err(HttpFlvSessionError::from(e));
                 }
-                pending.push_back(frame);
+                Err(LookaheadError::RequestTooLarge) => {
+                    self.obs.close(&stream_key, "lookahead_overflow");
+                    return Err(stream_center::errors::StreamCenterError::Busy.into());
+                }
             }
         }
+        if grant.is_expired() {
+            self.obs.close(&stream_key, "grant_expired");
+            return Err(HttpFlvSessionError::Forbidden);
+        }
         // Enhanced FLV can start on a quiet stream before the first headers.
-        // Standard FLV must first establish a compatible output track.
         let allow_unknown = mode != FlvMode::Standard;
-        has_audio &= audio.map_or(allow_unknown, |codec| supports_audio(mode, codec));
-        has_video &= video.map_or(allow_unknown, |codec| supports_video(mode, codec));
-        options
-            .negotiate(has_audio, has_video)
-            .map_err(|_| HttpFlvSessionError::NoCompatibleTracks)?;
+        let has_audio = probe.want_audio
+            && probe
+                .audio
+                .map_or(allow_unknown, |codec| supports_audio(mode, codec));
+        let has_video = probe.want_video
+            && probe
+                .video
+                .map_or(allow_unknown, |codec| supports_video(mode, codec));
+        let pending = probe.pending;
+        if options.negotiate(has_audio, has_video).is_err() {
+            self.obs.close(&stream_key, "no_compatible_tracks");
+            return Err(HttpFlvSessionError::NoCompatibleTracks);
+        }
         let plan = FlvStreamMuxConfig {
             chunk_size: self.config.chunk_size as usize,
             has_video,
             has_audio,
             mode: self.config.mode,
         };
-        let engine = FlvStreamMuxEngine::new(plan)?;
+        let engine = match FlvStreamMuxEngine::new(plan) {
+            Ok(eng) => eng,
+            Err(err) => {
+                self.obs.close(&stream_key, "mux_init_failed");
+                return Err(err);
+            }
+        };
         self.obs.on_connected(
             &stream_key,
             subscription.id(),

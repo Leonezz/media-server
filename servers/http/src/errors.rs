@@ -2,12 +2,17 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use thiserror::Error;
+
+use mp4_adapter::errors::Mp4AdapterError;
 use server_utils::{auth::AuthError, params::ParamError};
 use stream_center::errors::StreamCenterError;
-use thiserror::Error;
 use webrtc_signaling::WebRtcSignalingError;
 
-use crate::sessions::httpflv::errors::HttpFlvSessionError;
+use crate::sessions::{
+    cmaf::errors::CmafIngestSessionError, cmaf_packager::errors::CmafPackagerError,
+    httpflv::errors::HttpFlvSessionError, httpfmp4::errors::HttpFmp4SessionError,
+};
 
 #[derive(Error, Debug)]
 pub enum HttpServerError {
@@ -56,14 +61,101 @@ impl From<HttpFlvSessionError> for HttpServerError {
         match value {
             HttpFlvSessionError::Forbidden => StatusCode::FORBIDDEN,
             Center(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
-            Center(StreamCenterError::Busy | StreamCenterError::Closed) => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Center(
+                StreamCenterError::Busy
+                | StreamCenterError::Closed
+                | StreamCenterError::Delivery(_),
+            ) => StatusCode::SERVICE_UNAVAILABLE,
             Center(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
             NoCompatibleTracks | Center(StreamCenterError::TrackUnavailable) => {
                 StatusCode::NOT_ACCEPTABLE
             }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+        .into()
+    }
+}
+
+impl From<HttpFmp4SessionError> for HttpServerError {
+    fn from(value: HttpFmp4SessionError) -> Self {
+        use HttpFmp4SessionError as E;
+        match value {
+            E::Forbidden => StatusCode::FORBIDDEN,
+            E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
+            E::StreamCenterError(
+                StreamCenterError::Busy
+                | StreamCenterError::Closed
+                | StreamCenterError::Delivery(_),
+            )
+            | E::LookaheadOverflow
+            | E::InitTimeout => StatusCode::SERVICE_UNAVAILABLE,
+            E::StreamCenterError(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
+            E::NoCompatibleTracks
+            | E::StreamCenterError(StreamCenterError::TrackUnavailable)
+            | E::Mp4AdapterError(
+                Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks,
+            ) => StatusCode::NOT_ACCEPTABLE,
+            E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            E::Mp4AdapterError(_) | E::Io(_) | E::StreamCenterError(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+        .into()
+    }
+}
+
+impl From<CmafIngestSessionError> for HttpServerError {
+    fn from(value: CmafIngestSessionError) -> Self {
+        use CmafIngestSessionError as E;
+        match value {
+            E::Forbidden => StatusCode::FORBIDDEN,
+            E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => StatusCode::CONFLICT,
+            E::StreamCenterError(
+                StreamCenterError::Busy
+                | StreamCenterError::Closed
+                | StreamCenterError::Delivery(_),
+            )
+            | E::PublishClosed(_) => StatusCode::SERVICE_UNAVAILABLE,
+            E::InvalidStream(_) | E::Mp4AdapterError(_) | E::BodyRead(_) => StatusCode::BAD_REQUEST,
+            E::StreamCenterError(StreamCenterError::RequestTooLarge) | E::FrameTooLarge(_) => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            E::InitTimeout | E::ReadIdleTimeout => StatusCode::REQUEST_TIMEOUT,
+            E::Io(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+        .into()
+    }
+}
+
+impl From<CmafPackagerError> for HttpServerError {
+    fn from(value: CmafPackagerError) -> Self {
+        use CmafPackagerError as E;
+        match value {
+            E::Forbidden => StatusCode::FORBIDDEN,
+            E::StreamCenterError(
+                StreamCenterError::StreamNotFound(_) | StreamCenterError::InvalidLayer(_),
+            )
+            | E::NotFound => StatusCode::NOT_FOUND,
+            E::StreamCenterError(
+                StreamCenterError::Busy
+                | StreamCenterError::Closed
+                | StreamCenterError::Delivery(_),
+            )
+            | E::LookaheadOverflow
+            | E::InitTimeout
+            | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
+            E::BadRequest(_) => StatusCode::BAD_REQUEST,
+            E::NoCompatibleTracks
+            | E::StreamCenterError(StreamCenterError::TrackUnavailable)
+            | E::Mp4AdapterError(
+                Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks,
+            ) => StatusCode::NOT_ACCEPTABLE,
+            E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
+            E::Mp4AdapterError(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
         .into()
     }
@@ -137,5 +229,59 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE
             );
         }
+    }
+
+    #[test]
+    fn pull_and_push_status_mappings_distinguish_codec_budget_and_internal_errors() {
+        assert_eq!(
+            HttpServerError::from(HttpFmp4SessionError::Mp4AdapterError(
+                Mp4AdapterError::UnsupportedCodec("pcm".into())
+            ))
+            .into_response()
+            .status(),
+            StatusCode::NOT_ACCEPTABLE
+        );
+        assert_eq!(
+            HttpServerError::from(HttpFmp4SessionError::Mp4AdapterError(
+                Mp4AdapterError::InvalidFragment("internal".into())
+            ))
+            .into_response()
+            .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            HttpServerError::from(HttpFmp4SessionError::LookaheadOverflow)
+                .into_response()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            HttpServerError::from(CmafPackagerError::Mp4AdapterError(
+                Mp4AdapterError::UnsupportedCodec("pcm".into())
+            ))
+            .into_response()
+            .status(),
+            StatusCode::NOT_ACCEPTABLE
+        );
+        assert_eq!(
+            HttpServerError::from(CmafPackagerError::Mp4AdapterError(
+                Mp4AdapterError::InvalidFragment("internal".into())
+            ))
+            .into_response()
+            .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            HttpServerError::from(CmafPackagerError::LookaheadOverflow)
+                .into_response()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            HttpServerError::from(CmafIngestSessionError::FrameTooLarge(1_000_000))
+                .into_response()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 }

@@ -50,6 +50,7 @@ pub struct MatrixReport {
 }
 
 pub async fn execute(mut global: GlobalOpts, args: MatrixArgs) -> ClientResult<MatrixReport> {
+    super::reject_tap_out(&global, "matrix")?;
     let http_url = Url::parse(&args.http)?;
     let host = http_url
         .host_str()
@@ -273,6 +274,7 @@ async fn run_ingest_group(
             ice_restart_rebind: false,
             moq_underlay: MoqUnderlayChoice::Auto,
             moq_fetch: None,
+            ordered: false,
         };
 
         let pull_res =
@@ -444,6 +446,7 @@ async fn run_simulcast_case(
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Auto,
         moq_fetch: None,
+        ordered: false,
     };
     let pull_res =
         match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
@@ -609,6 +612,7 @@ async fn run_whep_control_advanced_case(
         ice_restart_rebind,
         moq_underlay: MoqUnderlayChoice::Auto,
         moq_fetch: None,
+        ordered: false,
     };
     let pull_res =
         match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
@@ -729,6 +733,7 @@ async fn run_moq_fetch_case(
         ice_restart_rebind: false,
         moq_underlay: MoqUnderlayChoice::Webtransport,
         moq_fetch: Some(MoqFetchModeChoice::Standalone),
+        ordered: false,
     };
     let pull_res =
         match spawn_protocol_pull_source(pull_cfg, ClientTap::default(), pull_cancel.clone()) {
@@ -828,6 +833,10 @@ fn ingest_endpoint(
             ProtocolKind::Whip,
             format!("{http_base}/webrtc/v1/whip/live/{stream}"),
         ),
+        MatrixIngest::Cmaf => (
+            ProtocolKind::Cmaf,
+            format!("{http_base}/cmaf/v1/live/{stream}"),
+        ),
         MatrixIngest::MoqQuic => (
             ProtocolKind::MoqRawQuic,
             format!("moqt://{host}:{moq_port}{wt_path}/live/{stream}"),
@@ -867,6 +876,24 @@ fn egress_endpoint(
             format!("{http_base}/live_stream/v1/live/{stream}.flv?flv=standard"),
             WhepModeChoice::ClientOffer,
             AudioCodecExpect::None,
+        ),
+        MatrixEgress::Httpfmp4 => (
+            ProtocolKind::Httpfmp4,
+            format!("{http_base}/fmp4/v1/live/{stream}.mp4"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
+        MatrixEgress::Hls => (
+            ProtocolKind::Hls,
+            format!("{http_base}/hls/v1/live/{stream}/master.m3u8"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
+        ),
+        MatrixEgress::Dash => (
+            ProtocolKind::Dash,
+            format!("{http_base}/dash/v1/live/{stream}/manifest.mpd"),
+            WhepModeChoice::ClientOffer,
+            AudioCodecExpect::Opus,
         ),
         MatrixEgress::Rtmp => (
             ProtocolKind::Rtmp,

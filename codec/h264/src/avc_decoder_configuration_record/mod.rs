@@ -18,17 +18,25 @@ pub struct ParameterSetInAvcDecoderConfigurationRecord<T> {
 }
 
 impl<T: Clone> ParameterSetInAvcDecoderConfigurationRecord<T> {
-    fn try_new<'a>(parameter_set: &'a T) -> H264CodecResult<Self>
-    where
-        NalUnit: From<&'a T>,
-    {
-        let length = NalUnit::from(parameter_set).encoded_len();
-        let sequence_parameter_set_length = u16::try_from(length)
+    fn try_from_encoded(parameter_set: &T, nalu: NalUnit) -> H264CodecResult<Self> {
+        let sequence_parameter_set_length = u16::try_from(nalu.encoded_len())
             .map_err(|_| H264CodecError::SyntaxError("parameter set exceeds 65535 bytes".into()))?;
         Ok(Self {
             sequence_parameter_set_length,
             parameter_set: parameter_set.clone(),
         })
+    }
+}
+
+impl ParameterSetInAvcDecoderConfigurationRecord<Sps> {
+    fn try_new(parameter_set: &Sps) -> H264CodecResult<Self> {
+        Self::try_from_encoded(parameter_set, parameter_set.try_to_nalu()?)
+    }
+}
+
+impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
+    fn try_new(parameter_set: &Pps) -> H264CodecResult<Self> {
+        Self::try_from_encoded(parameter_set, parameter_set.try_to_nalu()?)
     }
 }
 
@@ -75,6 +83,22 @@ impl SpsExtRelated {
     fn extension_count(&self) -> H264CodecResult<u8> {
         u8::try_from(self.sequence_parameter_set_ext.len())
             .map_err(|_| H264CodecError::SyntaxError("too many SPS extensions in AvcC".into()))
+    }
+
+    pub(crate) fn validate_header_bounds(&self) -> H264CodecResult<u8> {
+        if self.bit_depth_luma_minus8 > 7 {
+            return Err(H264CodecError::SyntaxError(format!(
+                "bit_depth_luma_minus8 exceeds 3 bits: {}",
+                self.bit_depth_luma_minus8
+            )));
+        }
+        if self.bit_depth_chroma_minus8 > 7 {
+            return Err(H264CodecError::SyntaxError(format!(
+                "bit_depth_chroma_minus8 exceeds 3 bits: {}",
+                self.bit_depth_chroma_minus8
+            )));
+        }
+        self.extension_count()
     }
 
     pub fn bit_depth_luma_minus8(&self) -> u8 {
@@ -132,7 +156,7 @@ impl AvcDecoderConfigurationRecord {
         pps: Option<&Pps>,
     ) -> H264CodecResult<Self> {
         let sps_ext_related = match profile {
-            100 | 110 | 122 | 144 => {
+            100 | 110 | 122 | 144 | 244 => {
                 let fields = sps
                     .and_then(|s| s.profile_idc_related.as_ref())
                     .ok_or_else(|| {
@@ -158,13 +182,13 @@ impl AvcDecoderConfigurationRecord {
             reserved_6_bits_1: 0b111_111,
             num_of_sequence_parameter_sets: u8::from(sps.is_some()),
             sequence_parameter_sets: sps
-                .map(ParameterSetInAvcDecoderConfigurationRecord::try_new)
+                .map(ParameterSetInAvcDecoderConfigurationRecord::<Sps>::try_new)
                 .transpose()?
                 .into_iter()
                 .collect(),
             num_of_picture_parameter_sets: u8::from(pps.is_some()),
             picture_parameter_sets: pps
-                .map(ParameterSetInAvcDecoderConfigurationRecord::try_new)
+                .map(ParameterSetInAvcDecoderConfigurationRecord::<Pps>::try_new)
                 .transpose()?
                 .into_iter()
                 .collect(),
@@ -195,7 +219,7 @@ impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
 #[cfg(test)]
 mod tests {
     use tokio_util::bytes::Bytes;
-    use wire_codec::{WireDecode, WireEncode};
+    use wire_codec::{NodeStatus, WireCodecError, WireDecode, WireEncode, WireInspect};
 
     use super::*;
 
@@ -275,5 +299,136 @@ mod tests {
             .unwrap()
             .bit_depth_luma_minus8 = 256;
         assert!(AvcDecoderConfigurationRecord::try_from((&invalid, &pps)).is_err());
+    }
+
+    #[test]
+    fn round_trip_high444_predictive_avcc() {
+        let wire = Bytes::from_static(&[
+            0x01, 0xf4, 0x00, 0x0d, 0xff, 0xe1, 0x00, 0x1a, 0x67, 0xf4, 0x00, 0x0d, 0x91, 0x96,
+            0x81, 0x41, 0x9f, 0x8d, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
+            0x00, 0xf2, 0x3c, 0x50, 0xaa, 0x80, 0x01, 0x00, 0x05, 0x68, 0xce, 0x0f, 0x19, 0x20,
+            0xff, 0xf8, 0xf8, 0x00,
+        ]);
+        let decoded = AvcDecoderConfigurationRecord::decode_exact(wire.clone()).unwrap();
+        assert_eq!(decoded.avc_profile_indication, 244);
+        let ext = decoded.sps_ext_related.as_ref().unwrap();
+        assert_eq!(ext.chroma_format_idc, ChromaFormatIdc::Chroma444);
+        assert_eq!(decoded.encode_to_bytes().unwrap(), wire);
+    }
+
+    #[test]
+    fn high_profile_tail_truncation_and_non_high_profile_encode_validation() {
+        let full_wire: &[u8] = &[
+            0x01, 0x64, 0x00, 0x1f, 0xff, 0xe0, 0x00, // High profile (100), 0 SPS, 0 PPS
+            0xfd, 0xf8, 0xf8, 0x00, // 4-byte SpsExtRelated
+        ];
+
+        // 0 trailing bytes -> omitted High-profile tail succeeds with None.
+        let omitted = Bytes::copy_from_slice(&full_wire[..7]);
+        let decoded = AvcDecoderConfigurationRecord::decode_exact(omitted.clone()).unwrap();
+        assert!(decoded.sps_ext_related.is_none());
+        let report_ok = AvcDecoderConfigurationRecord::inspect_bytes(omitted);
+        assert!(report_ok.is_ok());
+
+        // 1..=3 trailing bytes -> enters SpsExtRelated::decode_wire and fails with UnexpectedEof.
+        for tail_len in 1..=3 {
+            let truncated = Bytes::copy_from_slice(&full_wire[..7 + tail_len]);
+            let err = AvcDecoderConfigurationRecord::decode_exact(truncated.clone()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    H264CodecError::Wire(WireCodecError::UnexpectedEof { .. })
+                ),
+                "expected UnexpectedEof for tail_len={tail_len}, got {err:?}"
+            );
+            let report = AvcDecoderConfigurationRecord::inspect_bytes(truncated);
+            assert!(report.parsed.is_err());
+            assert!(
+                report
+                    .tree
+                    .nodes
+                    .iter()
+                    .any(|n| n.status == NodeStatus::Truncated),
+                "expected truncated node in syntax tree for tail_len={tail_len}"
+            );
+        }
+
+        // Encoding sps_ext_related with non-High profile (e.g. Baseline=66, Main=77) is rejected.
+        let mut with_ext =
+            AvcDecoderConfigurationRecord::decode_exact(Bytes::from_static(full_wire)).unwrap();
+        assert!(with_ext.sps_ext_related.is_some());
+        for bad_profile in [66u8, 77, 88] {
+            with_ext.avc_profile_indication = bad_profile;
+            let err = with_ext.encode_to_bytes().unwrap_err();
+            assert!(matches!(err, H264CodecError::SyntaxError(_)));
+        }
+    }
+
+    #[test]
+    fn avcc_encode_failure_preserves_caller_buffer_prefix() {
+        use tokio_util::bytes::BytesMut;
+        use wire_codec::ByteWriter;
+
+        use crate::sps_ext::AuxFormatIdcRelated;
+
+        let full_wire: &[u8] = &[
+            0x01, 0x64, 0x00, 0x1f, 0xff, 0xe0, 0x00, // High profile (100), 0 SPS, 0 PPS
+            0xfd, 0xf8, 0xf8, 0x00, // 4-byte SpsExtRelated
+        ];
+
+        // 1. Profile 66 with sps_ext_related: Some(...) must not leave partial header bytes behind.
+        let mut bad_profile_rec =
+            AvcDecoderConfigurationRecord::decode_exact(Bytes::from_static(full_wire)).unwrap();
+        bad_profile_rec.avc_profile_indication = 66;
+
+        let mut buf = BytesMut::from(&b"prefix"[..]);
+        let err = bad_profile_rec
+            .encode(&mut ByteWriter::new(&mut buf))
+            .unwrap_err();
+        assert!(matches!(err, H264CodecError::SyntaxError(_)));
+        assert_eq!(&buf[..], b"prefix");
+
+        // 2. Nested NALU / SpsExt failure after valid header + SPS/PPS writes must also roll back completely.
+        let sps_ebsp = Bytes::from_static(&[
+            0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00, 0x00,
+            0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x83, 0x19, 0x60,
+        ]);
+        let pps_ebsp = Bytes::from_static(&[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+        let sps = Sps::try_from(&NalUnit::decode_exact(sps_ebsp).unwrap()).unwrap();
+        let pps = Pps::try_from((
+            ChromaFormatIdc::Chroma420,
+            &NalUnit::decode_exact(pps_ebsp).unwrap(),
+        ))
+        .unwrap();
+
+        let mut bad_ext_rec = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
+        let invalid_sps_ext = SpsExt {
+            seq_parameter_set_id: 0,
+            aux_format_idc: 1,
+            aux_format_idc_related: Some(AuxFormatIdcRelated {
+                bit_depth_aux_minus8: 9, // out of valid [0, 4] range
+                alpha_incr_flag: false,
+                alpha_opaque_value: u16::MAX,
+                alpha_transparent_value: 0,
+            }),
+            additional_extension_flag: false,
+        };
+        bad_ext_rec.sps_ext_related = Some(
+            SpsExtRelated::try_new(ChromaFormatIdc::Chroma420, 0, 0, vec![invalid_sps_ext])
+                .unwrap(),
+        );
+
+        let mut buf2 = BytesMut::from(&b"prefix"[..]);
+        assert!(bad_ext_rec.encode(&mut ByteWriter::new(&mut buf2)).is_err());
+        assert_eq!(&buf2[..], b"prefix");
+
+        // Also test invalid nested PPS field after SPS has already been encoded.
+        let mut bad_pps_rec = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
+        bad_pps_rec.picture_parameter_sets[0]
+            .parameter_set
+            .weighted_bipred_idc = 7; // exceeds 2-bit u(2) field
+        let mut buf3 = BytesMut::from(&b"prefix"[..]);
+        assert!(bad_pps_rec.encode(&mut ByteWriter::new(&mut buf3)).is_err());
+        assert_eq!(&buf3[..], b"prefix");
     }
 }

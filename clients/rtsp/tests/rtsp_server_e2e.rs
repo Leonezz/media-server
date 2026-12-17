@@ -104,7 +104,7 @@ impl TestRtspEnv {
         codec: VideoCodecCommon,
         publisher: RtspClient<impl WireTap>,
         player: RtspClient<impl WireTap>,
-        commands: impl IntoIterator<Item = ClientControl>,
+        on_playing: impl AsyncFnOnce(&mpsc::Sender<ClientControl>),
     ) {
         let (pub_control, pub_rx) = mpsc::channel(4);
         let (frames, publishing) = start_publisher(url, publisher, Some(pub_rx));
@@ -119,9 +119,7 @@ impl TestRtspEnv {
         send_frames(&frames, trailing).await;
         wait_for_video_and_opus(&mut received, codec).await;
 
-        for command in commands {
-            play_control.send(command).await.unwrap();
-        }
+        on_playing(&play_control).await;
         play_control.send(ClientControl::Stop).await.unwrap();
         assert!(finish(playing).await.frames_received >= 3);
         pub_control.send(ClientControl::Stop).await.unwrap();

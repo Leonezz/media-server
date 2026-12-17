@@ -1,48 +1,48 @@
 //! Async single-loop Tokio Media over QUIC (`Raw QUIC` & `WebTransport/H3`) client (`MoqClient<T>`).
 //!
-//! Drives the pure Sans-I/O [`MoqClientEngine`] over a single bound UDP socket using one flat
+//! Drives the pure Sans-I/O [`MoqClientEngine`](crate::engine::MoqClientEngine) over a single bound UDP socket using one flat
 //! `tokio::select!` event loop (no split send/recv tasks or interior socket locks).
 
+mod control;
+mod session;
+
 use std::{
-    future::pending,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     num::NonZeroUsize,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use client_utils::{
-    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, TokioMpscMediaSink},
+    sink::{ClientControl, DeliveryDriver, FrameSink, TokioMpscMediaSink},
     tap::{NoopTap, WireTap},
 };
 use media_core::MediaFrame;
 use moq_formats::{
-    primitives::{ALPN_H3, ALPN_MOQT, ALPN_MOQT_DRAFT23, Location},
+    primitives::Location,
     transport::{
         messages::FetchMode,
         params::{AuthToken, GroupOrder, SubscriptionFilter},
     },
 };
-use moq_proto::{
-    moqt_engine::MoqtEngineConfig,
-    tls::{MoqCertVerification, build_quic_client_config},
-    underlay_engine::MoqUnderlayKind,
-};
-use tokio::{
-    net::{UdpSocket, lookup_host},
-    sync::mpsc,
-    time,
-};
-use tokio_util::bytes::BytesMut;
+use moq_proto::{tls::MoqCertVerification, underlay_engine::MoqUnderlayKind};
+use tokio::{sync::mpsc, time};
 
+use self::control::{PendingControls, SetupOutcome, await_setup_with_controls};
 use crate::{
-    engine::{
-        MoqClientEngine, MoqClientEngineEvent, MoqClientEngineParams, MoqFetchBatch,
-        MoqPublishMode, MoqSessionMode,
-    },
+    engine::{MoqFetchBatch, MoqPublishMode, MoqSessionMode},
     errors::{MoqClientError, MoqClientResult},
-    url::MoqTargetUrl,
 };
+
+impl MoqSessionMode {
+    fn setup_stage(&self) -> &'static str {
+        match self {
+            Self::PullSubscribe { .. } => "subscribe setup",
+            Self::PullFetch { .. } => "fetch setup",
+            Self::Push { .. } => "publish setup",
+        }
+    }
+}
 
 /// Underlay selection policy when establishing a QUIC connection to a MoQ server.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -206,13 +206,20 @@ impl<T: WireTap> MoqClient<T> {
         self.pull_loop(url, sink, control_rx).await
     }
 
+    fn setup_deadline(&self) -> MoqClientResult<Instant> {
+        time::Instant::now()
+            .checked_add(self.config.setup_timeout)
+            .map(time::Instant::into_std)
+            .ok_or_else(|| moq_proto::errors::MoqProtoError::TimeoutOverflow("setup").into())
+    }
+
     async fn pull_loop<S: FrameSink, C: Into<MoqControl> + Send>(
         &self,
         url: &str,
         sink: S,
         mut control_rx: Option<mpsc::Receiver<C>>,
     ) -> MoqClientResult<()> {
-        let mut delivery =
+        let delivery =
             DeliveryDriver::new(sink, self.config.session.delivery, self.config.want_video)?;
         let mode = MoqSessionMode::PullSubscribe {
             want_video: self.config.want_video,
@@ -220,90 +227,22 @@ impl<T: WireTap> MoqClient<T> {
             filter: self.config.subscription_filter,
             group_order: self.config.group_order,
         };
-        let (udp, mut engine) = self
-            .config
-            .session
-            .until_cancelled(self.bind_and_connect(url, mode))
-            .await?;
-        let mut tx_buf = Vec::with_capacity(65536);
-        let mut rx_buf = vec![0u8; 65536];
-
-        loop {
-            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
-
-            for ev in engine.poll_events() {
-                match ev {
-                    MoqClientEngineEvent::VideoTrack { active } => delivery.set_video_track(active),
-                    MoqClientEngineEvent::Frame(item) => {
-                        delivery.offer(item)?;
-                    }
-                    MoqClientEngineEvent::RequestRejected { code, .. } => {
-                        engine.close(Instant::now(), "request rejected");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                        return Err(MoqClientError::RequestRejected { code });
-                    }
-                    MoqClientEngineEvent::Closed => {
-                        return Err(MoqClientError::ConnectionClosed);
-                    }
-                    MoqClientEngineEvent::SetupCompleted { .. }
-                    | MoqClientEngineEvent::FetchCompleted(_)
-                    | MoqClientEngineEvent::PublishReady
-                    | MoqClientEngineEvent::KeyframeRequested
-                    | MoqClientEngineEvent::Goaway { .. } => {}
-                }
-            }
-
-            engine.drive(Instant::now());
-            let next_deadline = flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
-
-            tokio::select! {
-                _ = self.config.session.cancellation.cancelled() => {
-                    engine.close(Instant::now(), "client cancelled");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
-                }
-
-                result = delivery.progress() => match result? {
-                    DeliveryProgress::Advanced => {}
-                    DeliveryProgress::RequestKeyframe => { let _ = engine.request_keyframe(Instant::now()); }
-                    DeliveryProgress::ConsumerClosed => {
-                        engine.close(Instant::now(), "media sink closed");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                        return Ok(());
-                    }
-                },
-                ctrl = recv_optional_control(&mut control_rx) => {
-                    match ctrl.map(Into::into) {
-                        Some(MoqControl::Client(ClientControl::Stop)) => {
-                            engine.close(Instant::now(), "client stop");
-                            let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                            return Ok(());
-                        }
-                        Some(MoqControl::Client(ClientControl::RequestKeyFrame)) => {
-                            let _ = engine.request_keyframe(Instant::now());
-                        }
-                        Some(MoqControl::Client(ClientControl::SelectLayer(track_name))) => {
-                            engine.select_video_track(Instant::now(), track_name);
-                        }
-                        Some(MoqControl::Fetch { mode, group_order }) => {
-                            let _ = engine.send_fetch(Instant::now(), mode, group_order);
-                        }
-                        None => {
-                            control_rx = None;
-                        }
-                    }
-                }
-
-                recv_res = udp.recv_from(&mut rx_buf) => {
-                    let (n, src) = recv_res?;
-                    drain_inbound_udp(&udp, &mut engine, &mut rx_buf, n, src);
-                }
-
-                () = sleep_until_optional(next_deadline) => {
-                    engine.handle_timeout(Instant::now());
-                }
-            }
-        }
+        let setup_deadline = self.setup_deadline()?;
+        let mut controls = PendingControls::default();
+        let session = match await_setup_with_controls(
+            setup_deadline,
+            &self.config.session,
+            &mut control_rx,
+            &mut controls,
+            mode.setup_stage(),
+            self.bind_and_connect(url, mode, setup_deadline),
+        )
+        .await?
+        {
+            SetupOutcome::Connected(session) => session,
+            SetupOutcome::Stopped => return Ok(()),
+        };
+        session.pull(delivery, control_rx, controls).await
     }
 
     /// Execute a standalone MOQT `FETCH` for `track_name` in `[start, end]` inclusive, returning both
@@ -321,70 +260,18 @@ impl<T: WireTap> MoqClient<T> {
             end,
             group_order: self.config.group_order,
         };
-        let (udp, mut engine) = self
-            .config
-            .session
-            .until_cancelled(self.bind_and_connect(url, mode))
-            .await?;
-        let mut tx_buf = Vec::with_capacity(65536);
-        let mut rx_buf = vec![0u8; 65536];
-        let overall_deadline = Instant::now()
-            .checked_add(self.config.idle_timeout)
-            .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("idle"))?;
-
-        loop {
-            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
-
-            for ev in engine.poll_events() {
-                match ev {
-                    MoqClientEngineEvent::FetchCompleted(batch) => {
-                        engine.close(Instant::now(), "fetch complete");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                        return Ok(batch);
-                    }
-                    MoqClientEngineEvent::RequestRejected { code, .. } => {
-                        engine.close(Instant::now(), "fetch rejected");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                        return Err(MoqClientError::RequestRejected { code });
-                    }
-                    MoqClientEngineEvent::Closed => {
-                        return Err(MoqClientError::ConnectionClosed);
-                    }
-                    MoqClientEngineEvent::SetupCompleted { .. }
-                    | MoqClientEngineEvent::VideoTrack { .. }
-                    | MoqClientEngineEvent::Frame(_)
-                    | MoqClientEngineEvent::PublishReady
-                    | MoqClientEngineEvent::KeyframeRequested
-                    | MoqClientEngineEvent::Goaway { .. } => {}
-                }
-            }
-
-            if Instant::now() >= overall_deadline {
-                return Err(MoqClientError::Timeout("standalone FETCH"));
-            }
-
-            engine.drive(Instant::now());
-            let next_deadline = flush_transmits(&udp, &mut engine, &mut tx_buf)
-                .await?
-                .map(|d| d.min(overall_deadline))
-                .or(Some(overall_deadline));
-
-            tokio::select! {
-                _ = self.config.session.cancellation.cancelled() => {
-                    engine.close(Instant::now(), "client cancelled");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
-                }
-                recv_res = udp.recv_from(&mut rx_buf) => {
-                    let (n, src) = recv_res?;
-                    drain_inbound_udp(&udp, &mut engine, &mut rx_buf, n, src);
-                }
-
-                () = sleep_until_optional(next_deadline) => {
-                    engine.handle_timeout(Instant::now());
-                }
-            }
-        }
+        let setup_deadline = self.setup_deadline()?;
+        let stage = mode.setup_stage();
+        let mut session = time::timeout_at(
+            time::Instant::from_std(setup_deadline),
+            self.config
+                .session
+                .until_cancelled(self.bind_and_connect(url, mode, setup_deadline)),
+        )
+        .await
+        .map_err(|_| MoqClientError::Timeout(stage))??;
+        let result = session.fetch().await;
+        session.finish(result).await
     }
 
     /// Push live [`MediaFrame`]s (`PUBLISH` per track or `PUBLISH_NAMESPACE`) to a MoQ server.
@@ -411,265 +298,22 @@ impl<T: WireTap> MoqClient<T> {
             publish_mode: self.config.publish_mode,
             audio_over_datagram: self.config.audio_over_datagram,
         };
-        let (udp, mut engine) = self
-            .config
-            .session
-            .until_cancelled(self.bind_and_connect(url, mode))
-            .await?;
-        let mut tx_buf = Vec::with_capacity(65536);
-        let mut rx_buf = vec![0u8; 65536];
-        let mut active_frame_rx = Some(frame_rx);
-        let mut drain_deadline: Option<Instant> = None;
-
-        loop {
-            flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
-
-            for ev in engine.poll_events() {
-                match ev {
-                    MoqClientEngineEvent::KeyframeRequested => {
-                        if let Some(tx) = &keyframe_req_tx {
-                            let _ = tx.send(());
-                        }
-                    }
-                    MoqClientEngineEvent::RequestRejected { code, .. } => {
-                        engine.close(Instant::now(), "publish rejected");
-                        let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                        return Err(MoqClientError::RequestRejected { code });
-                    }
-                    MoqClientEngineEvent::Closed => {
-                        if active_frame_rx.is_none() {
-                            return Ok(());
-                        }
-                        return Err(MoqClientError::ConnectionClosed);
-                    }
-                    MoqClientEngineEvent::SetupCompleted { .. }
-                    | MoqClientEngineEvent::VideoTrack { .. }
-                    | MoqClientEngineEvent::Frame(_)
-                    | MoqClientEngineEvent::FetchCompleted(_)
-                    | MoqClientEngineEvent::PublishReady
-                    | MoqClientEngineEvent::Goaway { .. } => {}
-                }
-            }
-
-            if active_frame_rx.is_none() {
-                if engine.is_push_drain_complete() {
-                    engine.close(Instant::now(), "publish complete");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                    return Ok(());
-                }
-                if let Some(dl) = drain_deadline
-                    && Instant::now() >= dl
-                {
-                    engine.close(Instant::now(), "publish drain timeout");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                    return Ok(());
-                }
-            }
-
-            engine.drive(Instant::now());
-            let mut next_deadline = flush_transmits(&udp, &mut engine, &mut tx_buf).await?;
-            if let Some(dl) = drain_deadline {
-                next_deadline = Some(next_deadline.map_or(dl, |d| d.min(dl)));
-            }
-
-            if active_frame_rx.is_none() && engine.is_push_drain_complete() {
-                engine.close(Instant::now(), "publish complete");
-                let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                return Ok(());
-            }
-
-            tokio::select! {
-                _ = self.config.session.cancellation.cancelled() => {
-                    engine.close(Instant::now(), "client cancelled");
-                    let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
-                }
-
-                ctrl = recv_optional_control(&mut control_rx) => {
-                    match ctrl {
-                        Some(ClientControl::Stop) => {
-                            engine.close(Instant::now(), "client stop");
-                            let _ = flush_transmits(&udp, &mut engine, &mut tx_buf).await;
-                            return Ok(());
-                        }
-                        Some(ClientControl::RequestKeyFrame | ClientControl::SelectLayer(_)) => {}
-                        None => {
-                            control_rx = None;
-                        }
-                    }
-                }
-
-                recv_res = udp.recv_from(&mut rx_buf) => {
-                    let (n, src) = recv_res?;
-                    drain_inbound_udp(&udp, &mut engine, &mut rx_buf, n, src);
-                }
-
-                maybe_frame = recv_optional_frame(&mut active_frame_rx), if engine.is_setup_completed() => {
-                    match maybe_frame {
-                        Some(frame) => {
-                            let now = Instant::now();
-                            engine.push_frame(now, &frame)?;
-                            if let Some(rx) = &mut active_frame_rx {
-                                for _ in 0..31 {
-                                    match rx.try_recv() {
-                                        Ok(next_f) => engine.push_frame(now, &next_f)?,
-                                        Err(_) => break,
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            active_frame_rx = None;
-                            let now = Instant::now();
-                            drain_deadline = Some(now + Duration::from_secs(3));
-                            engine.begin_graceful_push_drain(now);
-                        }
-                    }
-                }
-
-                () = sleep_until_optional(next_deadline) => {
-                    engine.handle_timeout(Instant::now());
-                }
-            }
-        }
-    }
-
-    async fn bind_and_connect(
-        &self,
-        url: &str,
-        mode: MoqSessionMode,
-    ) -> MoqClientResult<(UdpSocket, MoqClientEngine<Arc<Mutex<T>>>)> {
-        let target = MoqTargetUrl::parse(url)?;
-        Instant::now()
-            .checked_add(self.config.setup_timeout)
-            .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("setup"))?;
-        let resolved_underlay = self.config.underlay.resolve(target.default_underlay);
-        let alpns = match resolved_underlay {
-            MoqUnderlayKind::RawQuic => vec![ALPN_MOQT.to_vec(), ALPN_MOQT_DRAFT23.to_vec()],
-            MoqUnderlayKind::WebTransport => vec![ALPN_H3.to_vec()],
+        let setup_deadline = self.setup_deadline()?;
+        let mut controls = PendingControls::default();
+        let mut session = match await_setup_with_controls(
+            setup_deadline,
+            &self.config.session,
+            &mut control_rx,
+            &mut controls,
+            mode.setup_stage(),
+            self.bind_and_connect(url, mode, setup_deadline),
+        )
+        .await?
+        {
+            SetupOutcome::Connected(session) => session,
+            SetupOutcome::Stopped => return Ok(()),
         };
-
-        let quic_cfg = build_quic_client_config(
-            &alpns,
-            self.config.cert_verification.clone(),
-            self.config.idle_timeout,
-            self.config.keep_alive_interval,
-        )?;
-
-        let resolved: Vec<SocketAddr> = lookup_host(target.socket_lookup_target())
-            .await
-            .map_err(|e| MoqClientError::DnsResolution(format!("{}: {e}", target.authority)))?
-            .collect();
-        if resolved.is_empty() {
-            return Err(MoqClientError::DnsResolution(target.authority.clone()));
-        }
-
-        let remote_addr = match self.config.bind_address {
-            Some(bind) => resolved
-                .iter()
-                .copied()
-                .find(|a| a.is_ipv4() == bind.is_ipv4())
-                .unwrap_or(resolved[0]),
-            None => resolved[0],
-        };
-
-        let bind_addr = self.config.bind_address.unwrap_or_else(|| {
-            if remote_addr.is_ipv4() {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            } else {
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-            }
-        });
-
-        let udp = UdpSocket::bind(bind_addr).await?;
-        let local_addr = udp.local_addr()?;
-
-        let server_name = self
-            .config
-            .sni_server_name_override
-            .clone()
-            .unwrap_or_else(|| target.host.clone());
-        let engine = MoqClientEngine::connect(
-            Instant::now(),
-            quic_cfg,
-            MoqClientEngineParams {
-                local_addr,
-                remote_addr,
-                server_name,
-                authority: target.authority,
-                transport_path: target.transport_path,
-                namespace: target.namespace,
-                mode,
-                auth: self.config.auth.clone(),
-                moqt_cfg: MoqtEngineConfig {
-                    setup_timeout: self.config.setup_timeout,
-                    max_pending_video_groups: self.config.max_pending_video_groups,
-                    server_implementation: format!("yams-moq-client/{}", env!("CARGO_PKG_VERSION")),
-                    ..Default::default()
-                },
-            },
-            self.tap.clone(),
-        )?;
-
-        Ok((udp, engine))
-    }
-}
-
-async fn flush_transmits<T: WireTap>(
-    udp: &UdpSocket,
-    engine: &mut MoqClientEngine<T>,
-    tx_buf: &mut Vec<u8>,
-) -> MoqClientResult<Option<Instant>> {
-    for _ in 0..64 {
-        let Some((dst, size)) = engine.poll_transmit(Instant::now(), tx_buf) else {
-            return Ok(engine.next_timeout());
-        };
-        udp.send_to(&tx_buf[..size], dst).await?;
-    }
-    Ok(Some(Instant::now()))
-}
-
-fn drain_inbound_udp<T: WireTap>(
-    udp: &UdpSocket,
-    engine: &mut MoqClientEngine<T>,
-    rx_buf: &mut [u8],
-    first_len: usize,
-    first_src: SocketAddr,
-) {
-    let now = Instant::now();
-    engine.handle_datagram(now, first_src, BytesMut::from(&rx_buf[..first_len]));
-    for _ in 0..32 {
-        match udp.try_recv_from(rx_buf) {
-            Ok((n, src)) => {
-                engine.handle_datagram(Instant::now(), src, BytesMut::from(&rx_buf[..n]));
-            }
-            Err(_) => break,
-        }
-    }
-}
-
-async fn recv_optional_control<C>(rx: &mut Option<mpsc::Receiver<C>>) -> Option<C> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => pending().await,
-    }
-}
-
-async fn recv_optional_frame(rx: &mut Option<mpsc::Receiver<MediaFrame>>) -> Option<MediaFrame> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => pending().await,
-    }
-}
-
-async fn sleep_until_optional(deadline: Option<Instant>) {
-    match deadline {
-        Some(d) => {
-            let now = Instant::now();
-            if d > now {
-                time::sleep(d - now).await;
-            }
-        }
-        None => pending().await,
+        let result = session.publish(frame_rx, control_rx, keyframe_req_tx).await;
+        session.finish(result).await
     }
 }

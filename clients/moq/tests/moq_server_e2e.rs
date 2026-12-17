@@ -16,11 +16,14 @@
 use std::{
     net::{IpAddr, Ipv4Addr},
     num::NonZeroU32,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 
 use client_utils::{
+    errors::ClientUtilsError,
     sink::{ClientControl, SequencedMediaFrame, frame_channel},
     tap::{
         MemoryTap, TapDir, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
@@ -59,7 +62,7 @@ use codec_vp9::header::{
     Vp9ColorConfig, Vp9ColorRange, Vp9ColorSpace, Vp9FrameHeader, Vp9FrameHeaderKind,
     Vp9IntraFrameInfo, Vp9Profile,
 };
-use futures::StreamExt;
+use futures::{Sink, StreamExt};
 use moq_client::{
     client::{MoqClient, MoqClientConfig},
     engine::MoqPublishMode,
@@ -69,19 +72,20 @@ use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
     transport::{error_codes::RequestErrorCode, params::AuthToken},
 };
+use moq_proto::connection_driver::ConnectionClose;
 use moq_server::{config::MoqServerConfig, server::MoqServer};
 use server_utils::auth::{
     AdmissionService, AuthCredential, AuthError, AuthFuture, AuthRequest, Authenticator,
 };
 use stream_center::{
-    events::SubscribeRequest,
+    events::{PublishRequest, SubscribeRequest},
     gop::MediaFrame,
     stream_center::{StreamCenter, StreamCenterHandle},
-    stream_source::PlayProtocol,
+    stream_source::{PlayProtocol, PublishProtocol},
 };
 use stream_types::{PlaybackOptions, StreamIdentifier};
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{Instant, interval, timeout},
 };
 use tokio_util::bytes::Bytes;
@@ -489,14 +493,14 @@ async fn test_moq_multicodec_push_and_pull_dual_underlay_with_wire_tap() {
         assert!(!got_video.is_empty(), "missing Video frame for {vcodec:?}");
         assert!(!got_audio.is_empty(), "missing Audio frame for {acodec:?}");
 
-        let _ = sub_ctrl_tx.send(ClientControl::Stop).await;
-        drop(pub_frame_tx);
-        let _ = pub_ctrl_tx.send(ClientControl::Stop).await;
+        sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
         timeout(Duration::from_secs(3), pull_task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        pub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
+        drop(pub_frame_tx);
         timeout(Duration::from_secs(3), push_task)
             .await
             .unwrap()
@@ -635,12 +639,12 @@ async fn test_moq_publish_namespace_audio_datagrams_and_keyframe_request() {
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     sub_ctrl_tx.send(ClientControl::Stop).await.unwrap();
-    drop(pub_frame_tx);
     timeout(Duration::from_secs(3), pull_task)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    drop(pub_frame_tx);
     timeout(Duration::from_secs(3), push_task)
         .await
         .unwrap()
@@ -892,6 +896,260 @@ async fn test_moq_standalone_fetch_and_binary_token_auth() {
 
 #[path = "../../utils/tests/support/blocked.rs"]
 mod blocked;
+
+#[tokio::test]
+async fn loss_of_the_final_quic_ack_is_not_a_successful_short_publication() {
+    use tokio::net::UdpSocket;
+    let env = TestMoqEnv::start(None).await;
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = std::net::SocketAddr::from(([127, 0, 0, 1], env.port));
+    let url = format!(
+        "moqt://{}/moq/live/unconfirmed",
+        relay.local_addr().unwrap()
+    );
+    let cfg = MoqClientConfig {
+        idle_timeout: Duration::from_millis(500),
+        setup_timeout: Duration::from_secs(6),
+        ..MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone())
+    };
+    let client = MoqClient::new(cfg);
+    let (tx, rx) = mpsc::channel(2);
+    let (cfg, frame) = build_video_generator(VideoCodecCommon::AVC);
+    tx.send(MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(cfg),
+        layer_id: None,
+    })
+    .await
+    .unwrap();
+    tx.send(frame(0)).await.unwrap();
+    let push = client.push(&url, rx, None);
+    tokio::pin!(push);
+    // The real server accepts the track and sees the first sample. Keep
+    // the relay socket bound, but stop forwarding before the FIN at EOF.
+    let forward = async {
+        let mut buf = vec![0; 65536];
+        let mut publisher = None;
+        loop {
+            let (n, peer) = relay.recv_from(&mut buf).await.unwrap();
+            let dest = if peer == server {
+                publisher.unwrap()
+            } else {
+                publisher = Some(peer);
+                server
+            };
+            relay.send_to(&buf[..n], dest).await.unwrap();
+        }
+    };
+    tokio::select! {
+        _ = forward => unreachable!(),
+        result = &mut push => panic!("published before EOF: {result:?}"),
+        _ = env.wait_stream_ready("live","unconfirmed") => {}
+    }
+    drop(tx);
+    let result = timeout(Duration::from_secs(4), push)
+        .await
+        .expect("retransmissions must not renew the drain timeout");
+    assert!(
+        matches!(result, Err(MoqClientError::Timeout("publish drain"))),
+        "{result:?}"
+    );
+    env.tasks.shutdown().await;
+}
+
+struct EofSink {
+    first_sample: Option<oneshot::Sender<()>>,
+    closed: Option<oneshot::Sender<()>>,
+    close_error: Option<ClientUtilsError>,
+}
+
+impl EofSink {
+    fn probe(
+        close_error: Option<ClientUtilsError>,
+    ) -> (Self, oneshot::Receiver<()>, oneshot::Receiver<()>) {
+        let (first_sample, ready) = oneshot::channel();
+        let (closed, close_rx) = oneshot::channel();
+        let sink = Self {
+            first_sample: Some(first_sample),
+            closed: Some(closed),
+            close_error,
+        };
+        (sink, ready, close_rx)
+    }
+}
+
+impl Sink<SequencedMediaFrame> for EofSink {
+    type Error = ClientUtilsError;
+
+    fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: SequencedMediaFrame) -> Result<(), Self::Error> {
+        if matches!(item.frame, MediaFrame::Video { .. })
+            && let Some(ready) = self.first_sample.take()
+        {
+            ready.send(()).unwrap();
+        }
+        Ok(())
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.closed.take().unwrap().send(()).unwrap();
+        Poll::Ready(self.close_error.take().map_or(Ok(()), Err))
+    }
+}
+
+async fn pull_until_upstream_eof(
+    env: &TestMoqEnv,
+    stream: &str,
+    pull_url: String,
+    close_error: Option<ClientUtilsError>,
+) -> Result<(), MoqClientError> {
+    let push_url = env.raw_quic_url("live", stream);
+    let config = MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone());
+    let client = MoqClient::new(config.clone());
+    let (frames, rx) = mpsc::channel(16);
+    let publisher = tokio::spawn(async move { client.push(&push_url, rx, None).await });
+    let (cfg, video) = build_video_generator(VideoCodecCommon::AVC);
+    frames
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(cfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    frames.send(video(0)).await.unwrap();
+    env.wait_stream_ready("live", stream).await;
+
+    let (sink, mut ready, mut close_rx) = EofSink::probe(close_error);
+    let subscriber = MoqClient::new(config);
+    let pull = subscriber.pull_into_sink(&pull_url, sink, None);
+    tokio::pin!(pull);
+    let mut tick = interval(Duration::from_millis(33));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ts = 33;
+    timeout(Duration::from_secs(4), async {
+        loop {
+            tokio::select! {
+                result = &mut pull => panic!("subscription ended before publisher EOF: {result:?}"),
+                result = &mut ready => break result.unwrap(),
+                _ = tick.tick() => {
+                    frames.send(video(ts)).await.unwrap();
+                    ts += 33;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // No local Stop: closing only the publisher must deliver the peer's EOF.
+    drop(frames);
+    let (published, pulled) = timeout(Duration::from_secs(4), async {
+        tokio::join!(publisher, pull)
+    })
+    .await
+    .unwrap();
+    published.unwrap().unwrap();
+    close_rx
+        .try_recv()
+        .expect("an owned sink must be closed on EOF");
+    pulled
+}
+
+#[tokio::test]
+async fn upstream_eof_closes_the_sink_on_both_transports() {
+    let env = TestMoqEnv::start(None).await;
+    for (stream, url) in [
+        ("eof_quic", env.raw_quic_url("live", "eof_quic")),
+        ("eof_wt", env.webtransport_url("live", "eof_wt")),
+    ] {
+        pull_until_upstream_eof(&env, stream, url, None)
+            .await
+            .unwrap();
+    }
+    env.tasks.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_eof_preserves_the_sink_close_error() {
+    let env = TestMoqEnv::start(None).await;
+    let result = pull_until_upstream_eof(
+        &env,
+        "eof_error",
+        env.raw_quic_url("live", "eof_error"),
+        Some(ClientUtilsError::DeliveryTimeout),
+    )
+    .await;
+    env.tasks.shutdown().await;
+    assert!(
+        matches!(
+            result,
+            Err(MoqClientError::ClientUtils(
+                ClientUtilsError::DeliveryTimeout
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn server_shutdown_is_not_upstream_eof_and_preserves_the_primary_error() {
+    let env = TestMoqEnv::start(None).await;
+    let url = env.raw_quic_url("live", "shutdown");
+    // Keep the publication independent of the MoQ server so shutdown cannot
+    // race with a publisher disconnect and produce a legitimate upstream EOF.
+    let publication = env
+        .center
+        .publish(PublishRequest::new(
+            PublishProtocol::MoQ,
+            StreamIdentifier::new("live".into(), "shutdown".into()).unwrap(),
+        ))
+        .await
+        .unwrap();
+    let (cfg, video) = build_video_generator(VideoCodecCommon::AVC);
+    publication
+        .send(MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(cfg),
+            layer_id: None,
+        })
+        .await
+        .unwrap();
+    publication.send(video(0)).await.unwrap();
+    env.wait_stream_ready("live", "shutdown").await;
+    let client = MoqClient::new(
+        MoqClientConfig::default().with_pinned_sha256_hashes(env.cert_hashes.clone()),
+    );
+    let (sink, ready, mut closed) = EofSink::probe(Some(ClientUtilsError::DeliveryTimeout));
+    let pull = client.pull_into_sink(&url, sink, None);
+    tokio::pin!(pull);
+    tokio::select! {
+        result = &mut pull => panic!("unexpected early close: {result:?}"),
+        sample = timeout(Duration::from_secs(4), ready) => sample.unwrap().unwrap(),
+    }
+    env.tasks.cancellation().cancel();
+    let result = timeout(Duration::from_secs(4), pull).await.unwrap();
+    publication.close().await.unwrap();
+    env.tasks.shutdown().await;
+    closed
+        .try_recv()
+        .expect("the accepted prefix must still drain");
+    assert!(
+        matches!(
+            result,
+            Err(MoqClientError::ConnectionClosed(
+                ConnectionClose::ServerShutdown
+            ))
+        ),
+        "{result:?}"
+    );
+}
 
 #[tokio::test]
 async fn stop_interrupts_a_blocked_media_sink() {

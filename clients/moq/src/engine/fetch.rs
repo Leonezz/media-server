@@ -1,16 +1,18 @@
-use std::{collections::VecDeque, time::Instant};
-
-use client_utils::{
-    sink::SequencedMediaFrame,
-    tap::{TapDir, TapEvent, TapSignalingEvent, TapTransportKind, WireTap},
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
 };
+
+use client_utils::tap::{TapDir, TapEvent, TapSignalingEvent, TapTransportKind, WireTap};
 use moq_formats::{
     loc::LocProperty,
     primitives::{
         FullTrackName, GroupId, ObjectId, PublisherPriority, RequestId, SubgroupId,
         SubscriberPriority,
     },
-    transport::{data_streams::ObjectStatus, messages::FetchMode, params::GroupOrder},
+    transport::{
+        data_streams::ObjectStatus, kvp::RawParamValue, messages::FetchMode, params::GroupOrder,
+    },
 };
 use tokio_util::bytes::Bytes;
 
@@ -19,37 +21,88 @@ use super::{
     encode_loc_header_bytes,
 };
 
-/// A standalone FETCH is a batch. Live-session FETCHes stream their frames directly.
-/// The data FIN and catalog snapshot can arrive in either order.
-pub(super) struct StandaloneFetch {
-    id: RequestId,
+/// FETCH_OK, data FIN and the catalog can race on different streams.
+/// Only the application owns delivery. Hold early objects here, independently
+/// for each request, until both authorization and decoding context are ready.
+struct FetchRequest {
+    response_by: Option<Instant>,
+    complete_by: Option<Instant>,
     needs_catalog: bool,
-    pending: VecDeque<FetchedMoqObject>,
-    batch: MoqFetchBatch,
+    early: Vec<FetchedMoqObject>,
+    bytes: usize,
     finished: bool,
 }
 
-impl StandaloneFetch {
-    fn new(id: RequestId, needs_catalog: bool) -> Self {
+pub(super) struct Fetches {
+    response_timeout: Duration,
+    requests: HashMap<RequestId, FetchRequest>,
+    pub(super) batch: Option<MoqFetchBatch>,
+}
+
+impl Fetches {
+    pub(super) fn new(response_timeout: Duration) -> Self {
         Self {
-            id,
-            needs_catalog,
-            pending: VecDeque::new(),
-            batch: MoqFetchBatch {
-                objects: Vec::new(),
-                frames: Vec::new(),
-            },
-            finished: false,
+            response_timeout,
+            requests: HashMap::new(),
+            batch: None,
         }
     }
 
-    pub(super) fn push_frame(&mut self, item: SequencedMediaFrame) {
-        self.batch.frames.push(item);
+    pub(super) fn pending(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
+    pub(super) fn awaiting_response(&self) -> bool {
+        self.requests
+            .values()
+            .any(|fetch| fetch.response_by.is_some())
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.requests
+            .values()
+            .filter_map(|fetch| fetch.response_by.or(fetch.complete_by))
+            .min()
+    }
+
+    pub(super) fn remove(&mut self, id: RequestId) {
+        self.requests.remove(&id);
+    }
+
+    pub(super) fn drain_ids(&mut self) -> Vec<RequestId> {
+        self.requests.drain().map(|(id, _)| id).collect()
+    }
+
+    fn buffer(&mut self, id: RequestId, object: FetchedMoqObject) -> Result<(), &'static str> {
+        let mut size = object.payload.len().saturating_add(object.track_name.len());
+        for property in &object.properties {
+            size = size.saturating_add(size_of::<LocProperty>());
+            if let RawParamValue::Bytes(bytes) = property
+                .to_raw()
+                .map_err(|_| "invalid FETCH property")?
+                .value
+            {
+                size = size.saturating_add(bytes.len());
+            }
+        }
+        let mut total = size;
+        let mut objects = 1;
+        for request in self.requests.values() {
+            total = total.saturating_add(request.bytes);
+            objects += request.early.len();
+        }
+        if total > super::MAX_PENDING_ACCEPT_BYTES || objects > super::MAX_PENDING_ACCEPT_EVENTS {
+            return Err("unconfirmed FETCH payload limit exceeded");
+        }
+        let request = self.requests.get_mut(&id).ok_or("unknown FETCH request")?;
+        request.bytes += size;
+        request.early.push(object);
+        Ok(())
     }
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn start_fetch(&mut self) {
+    pub(super) fn start_fetch(&mut self, now: Instant) -> Result<(), &'static str> {
         let MoqSessionMode::PullFetch {
             track_name,
             start,
@@ -57,23 +110,56 @@ impl<T: WireTap> MoqClientEngine<T> {
             group_order,
         } = self.mode.clone()
         else {
-            return;
+            return Ok(());
         };
         let needs_catalog = track_name != FullTrackName::CATALOG_TRACK_NAME;
         if needs_catalog {
-            self.subscribe_catalog();
+            self.subscribe_catalog(now)?;
         }
+        let mode = FetchMode::Standalone {
+            track: FullTrackName::new(self.namespace.clone(), track_name),
+            start,
+            end,
+        };
+        self.queue_fetch(now, mode, group_order, needs_catalog)?;
+        self.fetches.batch = Some(MoqFetchBatch {
+            objects: Vec::new(),
+            frames: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn queue_fetch(
+        &mut self,
+        now: Instant,
+        mode: FetchMode,
+        order: GroupOrder,
+        needs_catalog: bool,
+    ) -> Result<RequestId, &'static str> {
+        if self.fetches.requests.len() >= super::MAX_PENDING_FETCHES {
+            return Err("too many outstanding FETCH requests");
+        }
+        let response_by = now
+            .checked_add(self.fetches.response_timeout)
+            .ok_or("FETCH response timeout overflow")?;
         let params = self.auth_params();
-        if let Some(moqt) = self.driver.moqt_mut() {
-            let mode = FetchMode::Standalone {
-                track: FullTrackName::new(self.namespace.clone(), track_name),
-                start,
-                end,
-            };
-            self.fetch = moqt
-                .send_fetch(mode, SubscriberPriority(128), group_order, params)
-                .map(|id| StandaloneFetch::new(id, needs_catalog));
-        }
+        let id = self
+            .driver
+            .moqt_mut()
+            .and_then(|moqt| moqt.send_fetch(mode, SubscriberPriority(128), order, params))
+            .ok_or("FETCH request credit unavailable")?;
+        self.fetches.requests.insert(
+            id,
+            FetchRequest {
+                response_by: Some(response_by),
+                complete_by: None,
+                needs_catalog,
+                early: Vec::new(),
+                bytes: 0,
+                finished: false,
+            },
+        );
+        Ok(id)
     }
 
     /// Issue an in-session `FETCH` (`Standalone`, `RelativeJoining`, or `AbsoluteJoining`) during an active pull session.
@@ -83,20 +169,29 @@ impl<T: WireTap> MoqClientEngine<T> {
         mode: FetchMode,
         group_order: GroupOrder,
     ) -> Option<RequestId> {
+        if !self.check_pull_deadlines(now) {
+            return None;
+        }
         if let FetchMode::Standalone { track, .. } = &mode
             && track.namespace != self.namespace
         {
+            self.fail_protocol("FETCH target outside the active namespace");
             return None;
         }
-        let params = self.auth_params();
-        let req_id = self.driver.moqt_mut()?.send_fetch(
-            mode,
-            SubscriberPriority(128),
-            group_order,
-            params,
-        )?;
-        self.drive(now);
-        Some(req_id)
+        if !self.is_subscribe_setup_completed() {
+            self.fail_protocol("FETCH requires an active subscription");
+            return None;
+        }
+        match self.queue_fetch(now, mode, group_order, false) {
+            Ok(id) => {
+                self.drive(now);
+                Some(id)
+            }
+            Err(reason) => {
+                self.fail_protocol(reason);
+                None
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -132,40 +227,95 @@ impl<T: WireTap> MoqClientEngine<T> {
             payload,
         };
 
-        if let Some(fetch) = &mut self.fetch
-            && fetch.id == request_id
+        let timeout = self.fetches.response_timeout;
+        let Some(request) = self.fetches.requests.get_mut(&request_id) else {
+            return;
+        };
+        if request.response_by.is_none() && !request.finished {
+            let Some(complete_by) = now.checked_add(timeout) else {
+                self.cancel_all_fetches();
+                self.fail_protocol("FETCH stream timeout overflow");
+                return;
+            };
+            request.complete_by = Some(complete_by);
+        }
+        if request.response_by.is_some()
+            || (request.needs_catalog && self.ingest.catalog().is_none())
         {
-            fetch.pending.push_back(fetched);
-            self.advance_fetch(now);
+            if let Err(reason) = self.fetches.buffer(request_id, fetched) {
+                self.cancel_all_fetches();
+                self.fail_protocol(reason);
+            }
         } else {
-            self.decode_fetched_object(now, Some(request_id), fetched);
+            let live_id = self.fetches.batch.is_none().then_some(request_id);
+            self.decode_fetched_object(now, live_id, fetched);
+        }
+    }
+
+    pub(super) fn accept_fetch(&mut self, now: Instant, request_id: RequestId) {
+        let timeout = self.fetches.response_timeout;
+        if let Some(request) = self.fetches.requests.get_mut(&request_id) {
+            request.response_by = None;
+            let Some(complete_by) = now.checked_add(timeout) else {
+                self.cancel_all_fetches();
+                self.fail_protocol("FETCH stream timeout overflow");
+                return;
+            };
+            request.complete_by = Some(complete_by);
+            self.advance_fetch(now, request_id);
+        }
+    }
+
+    pub(super) fn cancel_all_fetches(&mut self) {
+        let ids = self.fetches.drain_ids();
+        if let Some(moqt) = self.driver.moqt_mut() {
+            for id in ids {
+                moqt.cancel_request(id);
+            }
         }
     }
 
     pub(super) fn finish_fetch(&mut self, now: Instant, request_id: RequestId) {
-        if let Some(fetch) = &mut self.fetch
-            && fetch.id == request_id
-        {
-            fetch.finished = true;
-            self.advance_fetch(now);
+        if let Some(request) = self.fetches.requests.get_mut(&request_id) {
+            request.finished = true;
+            self.advance_fetch(now, request_id);
         }
     }
 
-    pub(super) fn advance_fetch(&mut self, now: Instant) {
-        let Some(fetch) = &mut self.fetch else { return };
-        if fetch.needs_catalog && self.ingest.catalog().is_none() {
+    pub(super) fn fetch_catalog_ready(&mut self, now: Instant) {
+        // Only standalone FETCH subscribes to its own catalog.
+        if self.fetches.batch.is_some()
+            && let Some(&id) = self.fetches.requests.keys().next()
+        {
+            self.advance_fetch(now, id);
+        }
+    }
+
+    fn advance_fetch(&mut self, now: Instant, id: RequestId) {
+        let Some(request) = self.fetches.requests.get_mut(&id) else {
+            return;
+        };
+        if self.protocol_failure.is_some()
+            || request.response_by.is_some()
+            || (request.needs_catalog && self.ingest.catalog().is_none())
+        {
             return;
         }
-        let finished = fetch.finished;
-        while let Some(object) = self.fetch.as_mut().and_then(|f| f.pending.pop_front()) {
-            self.decode_fetched_object(now, None, object);
+        let finished = request.finished;
+        request.bytes = 0;
+        let live_id = self.fetches.batch.is_none().then_some(id);
+        for object in std::mem::take(&mut request.early) {
+            self.decode_fetched_object(now, live_id, object);
         }
-        if finished && let Some(fetch) = self.fetch.take() {
-            if let Some(moqt) = self.driver.moqt_mut() {
-                self.catalog.cancel(moqt);
+        if finished {
+            self.fetches.requests.remove(&id);
+            if let Some(batch) = self.fetches.batch.take() {
+                if let Some(moqt) = self.driver.moqt_mut() {
+                    self.catalog.cancel(moqt);
+                }
+                self.pending_events
+                    .push(MoqClientEngineEvent::FetchCompleted(batch));
             }
-            self.pending_events
-                .push(MoqClientEngineEvent::FetchCompleted(fetch.batch));
         }
     }
 
@@ -220,15 +370,15 @@ impl<T: WireTap> MoqClientEngine<T> {
                 let seq = self.emit_sequenced_frame_item(now, frame.frame, unit_id);
                 if live_id.is_some() {
                     self.pending_events.push(MoqClientEngineEvent::Frame(seq));
-                } else if let Some(fetch) = &mut self.fetch {
-                    fetch.push_frame(seq);
+                } else if let Some(batch) = &mut self.fetches.batch {
+                    batch.frames.push(seq);
                 }
             }
         }
         if live_id.is_none()
-            && let Some(fetch) = &mut self.fetch
+            && let Some(batch) = &mut self.fetches.batch
         {
-            fetch.batch.objects.push(fetched);
+            batch.objects.push(fetched);
         }
     }
 }

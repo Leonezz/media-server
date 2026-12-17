@@ -1,0 +1,256 @@
+//! Decode real fragments to prove the proposed switch point before committing it.
+use super::*;
+
+fn layer_fragments(pto_ms: u64, boundaries: &[u64], dependent: &[u64]) -> (Bytes, Vec<Bytes>) {
+    use mp4_adapter::live::FragmentMode;
+
+    let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((
+        &Sps::try_from(&sps).unwrap(),
+        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+    ))
+    .unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
+
+    let pframe = NalUnit::decode_exact(Bytes::from_static(&[0x41, 0x9A, 0x24, 0x6C])).unwrap();
+    let max_end_ms = pto_ms + boundaries.last().unwrap();
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        max_fragment_duration_ns: 20_000_000,
+        ..Default::default()
+    })
+    .unwrap();
+    mux.push_frame_traced(&MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(avcc)),
+        layer_id: None,
+    })
+    .unwrap();
+    let mut init = None;
+    let mut frame_frags = Vec::new();
+    let mut t = 0u64;
+    while t < max_end_ms {
+        let key = t < pto_ms || !dependent.contains(&(t - pto_ms));
+        for ch in mux
+            .push_frame_traced(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    if key {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::CodedFrames
+                    },
+                    MediaFrameTimestamp::with_timestamp_nano(t * 1_000_000),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![if key { idr.clone() } else { pframe.clone() }],
+                },
+            })
+            .unwrap()
+            .into_chunks()
+        {
+            if ch.is_init {
+                init = Some(ch.bytes);
+            } else {
+                frame_frags.push(ch.bytes);
+            }
+        }
+        t += 50;
+    }
+    for ch in mux.flush_traced().unwrap() {
+        if ch.is_init {
+            init = Some(ch.bytes);
+        } else {
+            frame_frags.push(ch.bytes);
+        }
+    }
+    let segments = boundaries
+        .windows(2)
+        .map(|pair| {
+            let start = ((pto_ms + pair[0]) / 50) as usize;
+            let end = ((pto_ms + pair[1]) / 50) as usize;
+            Bytes::from(frame_frags[start..end].concat())
+        })
+        .collect();
+    (init.unwrap(), segments)
+}
+
+#[derive(Clone, Copy)]
+enum SwitchBoundary {
+    Decodable,
+    Dependent,
+    AlignedDependent,
+    DuringRetry,
+    FinalManifest,
+}
+
+fn overlapping_switch(low_pto: u64, high_pto: u64, boundary: SwitchBoundary, ordered: bool) {
+    use client_utils::tap::NoopTap;
+
+    let dependent = !matches!(boundary, SwitchBoundary::Decodable);
+    let url = Url::parse("https://example.org/live.mpd").unwrap();
+    let (low_init, low) = layer_fragments(low_pto, &[0, 200, 300, 500], &[]);
+    let aligned = matches!(boundary, SwitchBoundary::AlignedDependent);
+    let high_start = if aligned { 200 } else { 100 };
+    let (high_init, high) = layer_fragments(
+        high_pto,
+        &[0, high_start, 300, 500],
+        if dependent {
+            &[150, 200, 250, 350, 400, 450]
+        } else {
+            &[]
+        },
+    );
+    let first_duration = high_start * 90;
+    let second_duration = (300 - high_start) * 90;
+    let high_pto = high_pto * 90;
+    let mpd = format!(
+        r#"<MPD type="static" profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT0.5S">
+      <Period id="p0" duration="PT0.5S">
+        <AdaptationSet contentType="video" segmentAlignment="false">
+          <Representation id="low" bandwidth="500">
+            <SegmentTemplate timescale="1000" startNumber="1" presentationTimeOffset="{low_pto}" initialization="low-init.mp4" media="low-$Number$.m4s">
+              <SegmentTimeline><S t="{low_pto}" d="200"/><S d="100"/><S d="200"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+          <Representation id="high" bandwidth="1500">
+            <SegmentTemplate timescale="90000" startNumber="10" presentationTimeOffset="{high_pto}" initialization="high-init.mp4" media="high-$Number$.m4s">
+              <SegmentTimeline><S t="{high_pto}" d="{first_duration}"/><S d="{second_duration}"/><S d="18000"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#
+    );
+    let mut e = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    )
+    .with_require_complete(ordered);
+    if matches!(boundary, SwitchBoundary::FinalManifest) {
+        // The active layer publishes its final two segments only in the
+        // refreshed, now static MPD.
+        let live = mpd
+            .replace("static", "dynamic")
+            .replace(r#"<S d="100"/><S d="200"/>"#, "");
+        e.schedule_manifest_at(&url, &live, 0).unwrap();
+    } else {
+        e.schedule_manifest_at(&url, &mpd, 0).unwrap();
+    }
+    let mut tap = NoopTap;
+    let mut delivered = Vec::new();
+    let mut fetch = |e: &mut DashPullEngine, path: &str, bytes: &[u8]| {
+        let action = e.next_action().unwrap();
+        let (role, url, number) = match action {
+            DashAction::FetchInit { role, url } => (role, url, None),
+            DashAction::FetchSegment {
+                role, url, number, ..
+            } => (role, url, Some(number)),
+            other => panic!("expected {path}, got {other:?}"),
+        };
+        assert_eq!(url.path(), path);
+        let mut input = e.track_input(role, false);
+        for piece in bytes.chunks(71) {
+            input
+                .push(piece, Instant::now(), &mut tap, &mut delivered)
+                .unwrap();
+        }
+        if let Some(number) = number {
+            e.note_segment_fetched(role, number).unwrap();
+        } else {
+            e.note_init_fetched(role, &url);
+        }
+        delivered.len()
+    };
+    fetch(&mut e, "/low-init.mp4", &low_init);
+    let before = fetch(&mut e, "/low-1.m4s", &low[0]);
+    if matches!(boundary, SwitchBoundary::DuringRetry) {
+        let DashAction::FetchSegment { role, number, .. } = e.next_action().unwrap() else {
+            panic!("expected the next low segment");
+        };
+        e.schedule_missing_segment(role, number).unwrap();
+    }
+    assert!(e.set_preferred_layer(Some("high".into())).unwrap());
+    match boundary {
+        SwitchBoundary::DuringRetry => {
+            assert!(matches!(
+                e.next_action().unwrap(),
+                DashAction::WaitThenReload { .. }
+            ));
+            e.schedule_manifest_at(&url, &mpd, 0).unwrap();
+        }
+        SwitchBoundary::FinalManifest => {
+            assert!(matches!(
+                e.next_action().unwrap(),
+                DashAction::FetchManifest(_)
+            ));
+            e.schedule_manifest_at(&url, &mpd, 0).unwrap();
+        }
+        _ => {}
+    }
+    fetch(&mut e, "/high-init.mp4", &high_init);
+    let after = fetch(&mut e, "/high-11.m4s", &high[1]);
+    if dependent {
+        // A trimmed IDR or an aligned segment starting mid-GOP both require
+        // low for [200, 300) before the next random access point.
+        assert_eq!(before, after, "no leaked candidate config or P-frames");
+        assert_eq!(e.preferred_layer.as_deref(), Some("low"));
+        fetch(&mut e, "/low-2.m4s", &low[1]);
+        fetch(&mut e, "/high-init.mp4", &high_init);
+    }
+    fetch(&mut e, "/high-12.m4s", &high[2]);
+    assert_eq!(e.next_action().unwrap(), DashAction::Finished);
+    e.finish_eof().unwrap();
+    assert_eq!(e.segments_skipped(), 0);
+    assert_eq!(e.preferred_layer.as_deref(), Some("high"));
+    let dts_ms: Vec<_> = delivered
+        .iter()
+        .filter(|item| matches!(item.frame, MediaFrame::Video { .. }))
+        .map(|item| item.frame.get_decode_timestamp_ns() / 1_000_000)
+        .collect();
+    assert_eq!(
+        dts_ms,
+        (0..10).map(|n| low_pto + n * 50).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn overlapping_samples_use_the_original_output_clock_across_pto_changes() {
+    for ordered in [true, false] {
+        for (low, high) in [(1000, 0), (0, 1000), (0, 0)] {
+            overlapping_switch(low, high, SwitchBoundary::Decodable, ordered);
+        }
+    }
+}
+
+#[test]
+fn overlapping_gop_keeps_the_active_decoder_until_the_next_safe_switch() {
+    for ordered in [true, false] {
+        overlapping_switch(0, 0, SwitchBoundary::Dependent, ordered);
+    }
+}
+
+#[test]
+fn an_aligned_segment_can_still_start_with_a_dependent_sample() {
+    for ordered in [true, false] {
+        overlapping_switch(1000, 0, SwitchBoundary::AlignedDependent, ordered);
+    }
+}
+
+#[test]
+fn overlapping_switch_during_retry_preserves_the_decoder_and_backoff() {
+    for ordered in [true, false] {
+        overlapping_switch(1000, 0, SwitchBoundary::DuringRetry, ordered);
+    }
+}
+
+#[test]
+fn rejected_switch_uses_the_final_manifest_to_resume_the_active_layer() {
+    for ordered in [true, false] {
+        overlapping_switch(1000, 0, SwitchBoundary::FinalManifest, ordered);
+    }
+}
