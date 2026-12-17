@@ -4,7 +4,7 @@ use wire_codec::{TextCursor, TextInspect};
 use super::{
     Line, Preamble, Record,
     attributes::{Attributes, positive_float, uint},
-    duplicate_version_error, next_line, record_span, reject, unexpected_uri,
+    next_line, record_span, reject, singleton, unexpected_uri,
 };
 use crate::{
     errors::{HlsFormatError, HlsFormatResult},
@@ -29,13 +29,10 @@ pub(super) fn parse<'a>(
         match record {
             Record::Comment => preamble.comment(c, raw),
             Record::IndependentSegments => {
-                c.record_str(f.independent_segments, raw);
-                preamble.independent_segments = true;
+                preamble.independent(c, raw, Some(f.independent_segments))?
             }
             Record::Version(val) => {
-                if preamble.version.is_some() {
-                    return reject(c, HlsPlaylist::F.tag, raw, duplicate_version_error());
-                }
+                singleton(c, raw, "#EXT-X-VERSION", preamble.version.is_some())?;
                 preamble.version = Some(uint(c, f.version, val, "#EXT-X-VERSION")?);
             }
             Record::Master(Tag::Rendition) => {

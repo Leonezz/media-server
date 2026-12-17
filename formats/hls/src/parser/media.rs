@@ -5,7 +5,7 @@ use wire_codec::{TextCursor, TextInspect};
 use super::{
     Line, Preamble, Record,
     attributes::{float, uint},
-    duplicate_version_error, next_line, record_span, reject, unexpected_uri,
+    next_line, record_span, reject, singleton, unexpected_uri,
 };
 use crate::{
     errors::{HlsFormatError, HlsFormatResult},
@@ -146,13 +146,10 @@ impl MediaBuilder {
         match record {
             Record::Comment => preamble.comment(c, raw),
             Record::IndependentSegments => {
-                c.record_str(f.independent_segments, raw);
-                preamble.independent_segments = true;
+                preamble.independent(c, raw, Some(f.independent_segments))?
             }
             Record::Version(val) => {
-                if preamble.version.is_some() {
-                    return reject(c, HlsPlaylist::F.tag, raw, duplicate_version_error());
-                }
+                singleton(c, raw, "#EXT-X-VERSION", preamble.version.is_some())?;
                 preamble.version = Some(uint(c, f.version, val, "#EXT-X-VERSION")?);
             }
             Record::Media(tag) => self.tag(c, raw, tag, owner)?,
@@ -211,18 +208,12 @@ impl MediaBuilder {
         let f = MediaPlaylist::F;
         match tag {
             Tag::TargetDuration(value) => {
-                if self.target_duration.is_some() {
-                    return reject(
-                        c,
-                        HlsPlaylist::F.tag,
-                        raw,
-                        HlsFormatError::InvalidTag {
-                            tag: "#EXT-X-TARGETDURATION",
-                            detail: "duplicate #EXT-X-TARGETDURATION tag in media playlist"
-                                .to_owned(),
-                        },
-                    );
-                }
+                singleton(
+                    c,
+                    raw,
+                    "#EXT-X-TARGETDURATION",
+                    self.target_duration.is_some(),
+                )?;
                 self.target_duration =
                     Some(uint(c, f.target_duration, value, "#EXT-X-TARGETDURATION")?)
             }
@@ -261,63 +252,26 @@ impl MediaBuilder {
                 )?)
             }
             Tag::PlaylistType(value) => {
-                if self.playlist_type.is_some() {
-                    return reject(
-                        c,
-                        HlsPlaylist::F.tag,
-                        raw,
-                        HlsFormatError::InvalidTag {
-                            tag: "#EXT-X-PLAYLIST-TYPE",
-                            detail: "duplicate #EXT-X-PLAYLIST-TYPE tag in media playlist"
-                                .to_owned(),
-                        },
-                    );
-                }
+                singleton(c, raw, "#EXT-X-PLAYLIST-TYPE", self.playlist_type.is_some())?;
                 self.playlist_type =
                     Some(c.try_map_str(f.playlist_type, value, PlaylistType::parse)?)
             }
             Tag::ServerControl => {
-                if self.server_control.is_some() {
-                    return reject(
-                        c,
-                        HlsPlaylist::F.tag,
-                        raw,
-                        HlsFormatError::InvalidTag {
-                            tag: "#EXT-X-SERVER-CONTROL",
-                            detail: "duplicate #EXT-X-SERVER-CONTROL tag in media playlist"
-                                .to_owned(),
-                        },
-                    );
-                }
+                singleton(
+                    c,
+                    raw,
+                    "#EXT-X-SERVER-CONTROL",
+                    self.server_control.is_some(),
+                )?;
                 self.server_control =
                     Some(c.scope_str(f.server_control, raw, ServerControl::decode_text)?)
             }
             Tag::PartInf => {
-                if self.part_inf.is_some() {
-                    return reject(
-                        c,
-                        HlsPlaylist::F.tag,
-                        raw,
-                        HlsFormatError::InvalidTag {
-                            tag: "#EXT-X-PART-INF",
-                            detail: "duplicate #EXT-X-PART-INF tag in media playlist".to_owned(),
-                        },
-                    );
-                }
+                singleton(c, raw, "#EXT-X-PART-INF", self.part_inf.is_some())?;
                 self.part_inf = Some(c.scope_str(f.part_inf, raw, PartInf::decode_text)?)
             }
             Tag::Skip => {
-                if self.skip.is_some() {
-                    return reject(
-                        c,
-                        HlsPlaylist::F.tag,
-                        raw,
-                        HlsFormatError::InvalidTag {
-                            tag: "#EXT-X-SKIP",
-                            detail: "duplicate #EXT-X-SKIP tag in media playlist".to_owned(),
-                        },
-                    );
-                }
+                singleton(c, raw, "#EXT-X-SKIP", self.skip.is_some())?;
                 if !self.segments.is_empty()
                     || self.pending.discontinuity
                     || self.pending.gap
@@ -447,6 +401,7 @@ impl MediaBuilder {
                 RenditionReport::decode_text,
             )?),
             Tag::EndList => {
+                singleton(c, raw, "#EXT-X-ENDLIST", self.end_list)?;
                 c.record_str(f.end_list, raw);
                 self.end_list = true;
             }

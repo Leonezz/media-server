@@ -85,11 +85,24 @@ pub fn decode_playlist_cursor<'a, C: TextCursor<'a>>(c: &mut C) -> HlsFormatResu
     }
 }
 
-fn duplicate_version_error() -> HlsFormatError {
-    HlsFormatError::InvalidTag {
-        tag: "#EXT-X-VERSION",
-        detail: "duplicate #EXT-X-VERSION tag in playlist".to_owned(),
+fn singleton<'a>(
+    c: &mut impl TextCursor<'a>,
+    raw: &'a str,
+    tag: &'static str,
+    seen: bool,
+) -> HlsFormatResult<()> {
+    if !seen {
+        return Ok(());
     }
+    reject(
+        c,
+        HlsPlaylist::F.tag,
+        raw,
+        HlsFormatError::InvalidTag {
+            tag,
+            detail: format!("duplicate {tag} tag in playlist"),
+        },
+    )
 }
 
 fn next_line<'a>(c: &mut impl TextCursor<'a>) -> Option<Line<'a>> {
@@ -166,14 +179,41 @@ impl<'a> Preamble<'a> {
         }
     }
 
+    fn independent(
+        &mut self,
+        c: &mut impl TextCursor<'a>,
+        raw: &'a str,
+        field: Option<FieldSpec>,
+    ) -> HlsFormatResult<()> {
+        // Until the first playlist-specific tag, diagnostics use the same
+        // default owner as a header-only playlist.
+        if self.independent_segments && field.is_none() {
+            self.flush(
+                c,
+                MasterPlaylist::F.version,
+                MasterPlaylist::F.independent_segments,
+            );
+        }
+        singleton(
+            c,
+            raw,
+            "#EXT-X-INDEPENDENT-SEGMENTS",
+            self.independent_segments,
+        )?;
+        self.independent_segments = true;
+        match field {
+            Some(field) => {
+                c.record_str(field, raw);
+            }
+            None => self.deferred.push(PreambleItem::IndependentSegments(raw)),
+        }
+        Ok(())
+    }
+
     fn scan(&mut self, c: &mut impl TextCursor<'a>) -> HlsFormatResult<Option<Line<'a>>> {
         while let Some(line) = next_line(c) {
             match line.record {
-                Record::IndependentSegments => {
-                    self.independent_segments = true;
-                    self.deferred
-                        .push(PreambleItem::IndependentSegments(line.raw));
-                }
+                Record::IndependentSegments => self.independent(c, line.raw, None)?,
                 Record::Version(val) => {
                     if self.version.is_some() {
                         self.flush(
@@ -181,8 +221,8 @@ impl<'a> Preamble<'a> {
                             MasterPlaylist::F.version,
                             MasterPlaylist::F.independent_segments,
                         );
-                        return reject(c, HlsPlaylist::F.tag, line.raw, duplicate_version_error());
                     }
+                    singleton(c, line.raw, "#EXT-X-VERSION", self.version.is_some())?;
                     match attributes::parse_unsigned_uint::<u8>(val, "#EXT-X-VERSION") {
                         Ok(v) => {
                             self.version = Some(v);
