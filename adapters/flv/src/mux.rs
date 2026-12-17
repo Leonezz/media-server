@@ -1,7 +1,7 @@
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioConfig, AudioFrameInfo},
-    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo},
 };
 use flv_formats::tag::{
     FLVTag,
@@ -136,14 +136,7 @@ fn encode_frame(
             frame_info,
             payload,
         } => {
-            let codec = match payload {
-                VideoFrameUnit::H264 { .. } => VideoCodecCommon::AVC,
-                VideoFrameUnit::Hevc { .. } => VideoCodecCommon::HEVC,
-                VideoFrameUnit::Av1 { .. } => VideoCodecCommon::AV1,
-                VideoFrameUnit::Vp8 { .. } => VideoCodecCommon::VP8,
-                VideoFrameUnit::Vp9 { .. } => VideoCodecCommon::VP9,
-            };
-            if codec != frame_info.codec_id {
+            if payload.codec_id() != frame_info.codec_id {
                 return Err(FlvAdapterError::RemuxFailed(
                     "video payload does not match FLV codec".into(),
                 ));

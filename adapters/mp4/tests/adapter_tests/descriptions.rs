@@ -1,0 +1,664 @@
+//! Description selection, configuration changes and fragment rollback across readers.
+use super::*;
+
+fn higher_level_avcc() -> AvcDecoderConfigurationRecord {
+    let sps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+    let pps_nal = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+    let mut sps = Sps::try_from(&sps_nal).unwrap();
+    let pps = Pps::try_from((ChromaFormatIdc::Chroma420, &pps_nal)).unwrap();
+    sps.level_idc += 1;
+    AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap()
+}
+
+#[test]
+fn mp4_rejects_cross_codec_updates_and_roundtrips_description_changes() {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    // 1. Mp4Muxer rejects cross-codec-family mid-stream transitions (AVC -> HEVC and 48kHz AAC -> 48kHz Opus)
+    //    after samples have been written, even when audio timescale (48,000 Hz) matches!
+    let avc_rec = AvcDecoderConfigurationRecord::decode_exact(avcc_bytes()).unwrap();
+    let avc_cfg = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(avc_rec.clone())),
+        layer_id: None,
+    };
+    let hevc_rec = HevcDecoderConfigurationRecord::decode_exact(hvcc_bytes()).unwrap();
+    let hevc_cfg = MediaFrame::VideoConfig {
+        timestamp_nano: 33_333_333,
+        config: Box::new(VideoConfig::from(hevc_rec)),
+        layer_id: None,
+    };
+    let aac_stereo_cfg = aac_config();
+    let opus_acfg = AudioConfig::Opus(OpusConfig::default());
+    let opus_cfg = MediaFrame::AudioConfig {
+        timestamp_nano: 20_000_000,
+        audio_format: opus_acfg.audio_format().unwrap(),
+        config: Box::new(opus_acfg),
+    };
+
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let mk_avc_frame = |ts_ns: u64| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AVC,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_nano(ts_ns),
+        ),
+        payload: VideoFrameUnit::H264 {
+            nal_units: vec![idr.clone()],
+        },
+    };
+
+    let mut cross_v = Mp4Muxer::new(Cursor::new(Vec::new()));
+    cross_v.write_frame(&avc_cfg).unwrap();
+    cross_v.write_frame(&mk_avc_frame(0)).unwrap();
+    assert!(matches!(
+        cross_v.write_frame(&hevc_cfg),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+
+    let mut cross_a = Mp4Muxer::new(Cursor::new(Vec::new()));
+    cross_a.write_frame(&aac_stereo_cfg).unwrap();
+    cross_a
+        .write_frame(&aac_frame(0, ChannelLayout::Stereo))
+        .unwrap();
+    assert!(matches!(
+        cross_a.write_frame(&opus_cfg),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+
+    // 2. Same-codec multi-stsd standard MP4 (AVC level 30 -> 31 -> 30, AAC 48kHz stereo -> mono -> stereo)
+    //    roundtrips through Mp4Demuxer (including rewind()), emitting VideoConfig / AudioConfig on switches.
+    let avc_cfg2 = MediaFrame::VideoConfig {
+        timestamp_nano: 33_333_333,
+        config: Box::new(VideoConfig::from(higher_level_avcc())),
+        layer_id: None,
+    };
+    // AAC-LC 48kHz Mono: 0x11, 0x88
+    let aac_mono_asc =
+        AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x88])).unwrap();
+    let aac_mono_acfg = AudioConfig::from(aac_mono_asc);
+    let aac_mono_cfg = MediaFrame::AudioConfig {
+        timestamp_nano: 21_333_333,
+        audio_format: aac_mono_acfg.audio_format().unwrap(),
+        config: Box::new(aac_mono_acfg),
+    };
+
+    let mut multi_cur = Cursor::new(Vec::new());
+    let mut multi_mux = Mp4Muxer::new(&mut multi_cur);
+    multi_mux.write_frame(&avc_cfg).unwrap();
+    multi_mux.write_frame(&aac_stereo_cfg).unwrap();
+    multi_mux.write_frame(&mk_avc_frame(0)).unwrap();
+    multi_mux
+        .write_frame(&aac_frame(0, ChannelLayout::Stereo))
+        .unwrap();
+    multi_mux.write_frame(&avc_cfg2).unwrap();
+    multi_mux.write_frame(&aac_mono_cfg).unwrap();
+    multi_mux.write_frame(&mk_avc_frame(33_333_333)).unwrap();
+    multi_mux
+        .write_frame(&aac_frame(21_333_333, ChannelLayout::Mono))
+        .unwrap();
+    multi_mux.write_frame(&avc_cfg).unwrap();
+    multi_mux.write_frame(&aac_stereo_cfg).unwrap();
+    multi_mux.write_frame(&mk_avc_frame(66_666_667)).unwrap();
+    multi_mux
+        .write_frame(&aac_frame(42_666_667, ChannelLayout::Stereo))
+        .unwrap();
+    multi_mux.finish().unwrap();
+
+    let multi_bytes = multi_cur.into_inner();
+    let mut multi_demux =
+        Mp4Demuxer::open(Cursor::new(&multi_bytes), Mp4DemuxConfig::default()).unwrap();
+    for pass in 0..2 {
+        if pass == 1 {
+            multi_demux.rewind().unwrap();
+        }
+        let mut events = Vec::new();
+        while let Some(f) = multi_demux.next_frame().unwrap() {
+            match f {
+                MediaFrame::VideoConfig { config, .. } => {
+                    let VideoConfig::H264(h) = config.as_ref() else {
+                        panic!("expected H264 config");
+                    };
+                    let lvl = h
+                        .avc_decoder_configuration_record
+                        .as_ref()
+                        .unwrap()
+                        .avc_level_indication;
+                    events.push(format!("vcfg:{lvl}"));
+                }
+                MediaFrame::Video { frame_info, .. } => {
+                    events.push(format!("v:{}", frame_info.timestamp.dts() / 1_000_000));
+                }
+                MediaFrame::AudioConfig { audio_format, .. } => {
+                    events.push(format!("acfg:{}", audio_format.channels.count()));
+                }
+                MediaFrame::Audio { frame_info, .. } => {
+                    events.push(format!(
+                        "a:{}ch@{}",
+                        frame_info.format.channels.count(),
+                        frame_info.timestamp_nano / 1_000_000
+                    ));
+                }
+                MediaFrame::Metadata { .. } => {}
+            }
+        }
+        assert_eq!(
+            events,
+            vec![
+                format!("vcfg:{}", TEST_SPS_NALU[3]),
+                "acfg:2".to_owned(),
+                "v:0".to_owned(),
+                "a:2ch@0".to_owned(),
+                "acfg:1".to_owned(),
+                "a:1ch@21".to_owned(),
+                format!("vcfg:{}", TEST_SPS_NALU[3] + 1),
+                "v:33".to_owned(),
+                "acfg:2".to_owned(),
+                "a:2ch@42".to_owned(),
+                format!("vcfg:{}", TEST_SPS_NALU[3]),
+                "v:66".to_owned(),
+            ],
+            "pass {pass} multi-stsd demux sequence mismatch"
+        );
+    }
+
+    // In a regular file the first stsc entry can point at any slot in stsd.
+    let mut reordered = multi_bytes;
+    let (_, moov_bytes) = extract_top_level_boxes(&reordered).pop().unwrap();
+    let mut moov = MovieBox::decode_exact(moov_bytes.clone()).unwrap();
+    for track in &mut moov.tracks {
+        let stbl = &mut track.mdia.minf.stbl;
+        stbl.stsd.entries.swap(0, 1);
+        for run in &mut stbl.stsc.entries {
+            run.sample_description_index =
+                NonZeroU32::new(3 - run.sample_description_index.get()).unwrap();
+        }
+    }
+    reordered.truncate(reordered.len() - moov_bytes.len() - 8);
+    reordered.extend(encode_box(FourCC::MOOV, &moov).unwrap());
+    let mut demux = Mp4Demuxer::open(Cursor::new(reordered), Mp4DemuxConfig::default()).unwrap();
+    assert_eq!(demux.file_info().channels, Some(2));
+    for _ in 0..2 {
+        let first = (0..5)
+            .map(|_| demux.next_frame().unwrap().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summarize(&first),
+            [
+                format!("vcfg:lvl={},len=4", TEST_SPS_NALU[3]),
+                "acfg:2ch".into(),
+                "v".into(),
+                "a:2ch".into()
+            ]
+        );
+        demux.rewind().unwrap();
+    }
+}
+
+// Entry one uses four-byte AVC lengths and stereo AAC. Entry two uses
+// two-byte lengths, a different AVC level and mono AAC.
+fn description_init(default_index: u32) -> Vec<u8> {
+    let frames = build_h264_and_opus_test_frames();
+    let mut file = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut file, Fmp4MuxConfig::default());
+    for frame in [
+        &frames[0],
+        &aac_config(),
+        &frames[2],
+        &aac_frame(0, ChannelLayout::Stereo),
+    ] {
+        mux.write_frame(frame).unwrap();
+    }
+    mux.finish().unwrap();
+    let mut boxes = extract_top_level_boxes(&file).into_iter();
+    let (FourCC::FTYP, ftyp) = boxes.next().unwrap() else {
+        unreachable!()
+    };
+    let (FourCC::MOOV, raw) = boxes.next().unwrap() else {
+        unreachable!()
+    };
+    let mut movie = MovieBox::decode_exact(raw).unwrap();
+    let mut avcc = higher_level_avcc();
+    avcc.length_size_minus_one = 1;
+    movie.tracks[0]
+        .mdia
+        .minf
+        .stbl
+        .stsd
+        .entries
+        .push(SampleEntry::Avc {
+            kind: AvcSampleEntryKind::Avc1,
+            visual: VisualSampleEntryHeader::new(256, 240),
+            avcc: avcc.encode_to_bytes().unwrap(),
+            pasp: None,
+            btrt: None,
+            visual_ext: VisualSampleExtensions::default(),
+        });
+    movie.tracks[1]
+        .mdia
+        .minf
+        .stbl
+        .stsd
+        .entries
+        .push(SampleEntry::Mp4a {
+            audio: AudioSampleEntryHeader::new(1, 48_000),
+            esds: EsdsBox::from_aac_audio_specific_config(0, Bytes::from_static(&[0x11, 0x88]), 0),
+            btrt: None,
+            chnl: None,
+        });
+    for trex in &mut movie.mvex.as_mut().unwrap().trexs {
+        trex.default_sample_description_index = default_index;
+        trex.default_sample_duration = if trex.track_id == 1 { 3_000 } else { 1_024 };
+    }
+    [
+        encode_raw_box(FourCC::FTYP, &ftyp).unwrap(),
+        encode_box(FourCC::MOOV, &movie).unwrap(),
+    ]
+    .concat()
+}
+
+fn two_byte_idr() -> Vec<u8> {
+    let mut v = (TEST_IDR_NALU.len() as u16).to_be_bytes().to_vec();
+    v.extend_from_slice(TEST_IDR_NALU);
+    v
+}
+
+fn description_fragment(seq: u32, index: Option<u32>, video: &[u8], with_tfdt: bool) -> Vec<u8> {
+    let audio = [0x21, 0x10, 0x04, 0x60];
+    let traf = |track_id, len: usize, offset, step: u64| TrackFragmentBox {
+        tfhd: TrackFragmentHeaderBox {
+            full_header: FullBoxHeader::new(0, TfhdFlags::DEFAULT_BASE_IS_MOOF),
+            track_id,
+            base_data_offset: None,
+            sample_description_index: index,
+            default_sample_duration: None,
+            default_sample_size: None,
+            default_sample_flags: None,
+        },
+        tfdt: with_tfdt.then_some(TrackFragmentDecodeTimeBox {
+            full_header: FullBoxHeader::new(1, 0),
+            base_media_decode_time: u64::from(seq - 1) * step,
+        }),
+        truns: vec![TrackRunBox {
+            full_header: FullBoxHeader::new(
+                0,
+                TrunFlags::DATA_OFFSET_PRESENT | TrunFlags::SAMPLE_SIZE_PRESENT,
+            ),
+            sample_count: 1,
+            data_offset: Some(offset),
+            first_sample_flags: None,
+            samples: vec![TrunSample {
+                duration: None,
+                size: Some(len as u32),
+                flags: None,
+                composition_time_offset: None,
+            }],
+        }],
+        sdtp: None,
+        sbgp: Vec::new(),
+        sgpd: Vec::new(),
+        saiz: Vec::new(),
+        saio: Vec::new(),
+        senc: None,
+    };
+    let moof = |offset| {
+        encode_box(
+            FourCC::MOOF,
+            &MovieFragmentBox {
+                mfhd: MovieFragmentHeaderBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    sequence_number: seq,
+                },
+                pssh: Vec::new(),
+                trafs: vec![
+                    traf(1, video.len(), offset, 3_000),
+                    traf(2, audio.len(), offset + video.len() as i32, 1_024),
+                ],
+            },
+        )
+        .unwrap()
+    };
+    let offset = (moof(0).len() + 8) as i32;
+    let mdat = encode_raw_box(FourCC::MDAT, &[video, &audio].concat()).unwrap();
+    [moof(offset), mdat].concat()
+}
+
+fn summarize(frames: &[MediaFrame]) -> Vec<String> {
+    frames
+        .iter()
+        .filter_map(|f| match f {
+            MediaFrame::VideoConfig { config, .. } => {
+                let VideoConfig::H264(h) = config.as_ref() else {
+                    unreachable!()
+                };
+                let rec = h.avc_decoder_configuration_record.as_ref().unwrap();
+                Some(format!(
+                    "vcfg:lvl={},len={}",
+                    rec.avc_level_indication,
+                    rec.length_size_minus_one + 1
+                ))
+            }
+            MediaFrame::Video { .. } => Some("v".to_owned()),
+            MediaFrame::AudioConfig { audio_format, .. } => {
+                Some(format!("acfg:{}ch", audio_format.channels.count()))
+            }
+            MediaFrame::Audio { frame_info, .. } => {
+                Some(format!("a:{}ch", frame_info.format.channels.count()))
+            }
+            MediaFrame::Metadata { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn fragmented_description_changes_reconfigure_all_demuxers() {
+    let mut fmp4_multi = description_init(1);
+    fmp4_multi.extend(description_fragment(
+        1,
+        Some(1),
+        &len_prefixed_sample(TEST_IDR_NALU),
+        true,
+    ));
+    fmp4_multi.extend(description_fragment(2, Some(2), &two_byte_idr(), true));
+    let expected_fmp4_seq = vec![
+        format!("vcfg:lvl={},len=4", TEST_SPS_NALU[3]),
+        "acfg:2ch".to_owned(),
+        "v".to_owned(),
+        "a:2ch".to_owned(),
+        "acfg:1ch".to_owned(),
+        "a:1ch".to_owned(),
+        format!("vcfg:lvl={},len=2", TEST_SPS_NALU[3] + 1),
+        "v".to_owned(),
+    ];
+
+    check_fragmented_readers(&fmp4_multi, 2, &expected_fmp4_seq);
+}
+
+fn check_fragmented_readers(wire: &[u8], channels: u8, expected: &[String]) {
+    let check = |frames: &[MediaFrame]| {
+        assert!(matches!(
+            frames.first(),
+            Some(MediaFrame::Metadata { metadata, .. }) if metadata.audio_channels == Some(channels)
+        ));
+        assert_eq!(summarize(frames), expected);
+    };
+    let mut seek = Mp4Demuxer::open(Cursor::new(wire), Mp4DemuxConfig::default()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(seek.file_info().channels, Some(channels));
+        let mut frames = Vec::new();
+        while let Some(frame) = seek.next_frame().unwrap() {
+            frames.push(frame);
+        }
+        check(&frames);
+        seek.rewind().unwrap();
+    }
+    let mut live = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut frames = Vec::new();
+    live.push_bytes(wire, &mut frames).unwrap();
+    live.finish_eof().unwrap();
+    assert_eq!(live.file_info().unwrap().channels, Some(channels));
+    check(&frames);
+    let mut stream =
+        Fmp4StreamDemuxer::open(NoSeek(Cursor::new(wire)), Mp4DemuxConfig::default()).unwrap();
+    assert_eq!(stream.file_info().channels, Some(channels));
+    frames.clear();
+    while let Some(frame) = stream.next_frame().unwrap() {
+        frames.push(frame);
+    }
+    check(&frames);
+}
+
+#[test]
+fn trex_selects_startup_metadata_and_configuration_for_every_demuxer() {
+    let mut wire = description_init(2);
+    wire.extend(description_fragment(1, None, &two_byte_idr(), true));
+    // Leave the reader on the other description to exercise rewind.
+    wire.extend(description_fragment(
+        2,
+        Some(1),
+        &len_prefixed_sample(TEST_IDR_NALU),
+        true,
+    ));
+    check_fragmented_readers(
+        &wire,
+        1,
+        &[
+            format!("vcfg:lvl={},len=2", TEST_SPS_NALU[3] + 1),
+            "acfg:1ch".into(),
+            "v".into(),
+            "a:1ch".into(),
+            "acfg:2ch".into(),
+            "a:2ch".into(),
+            format!("vcfg:lvl={},len=4", TEST_SPS_NALU[3]),
+            "v".into(),
+        ],
+    );
+}
+
+#[test]
+fn first_fragment_applies_the_edit_on_the_clock_selected_by_tfhd() {
+    let mut wire = description_init(1);
+    let (_, raw) = extract_top_level_boxes(&wire).pop().unwrap();
+    wire.truncate(wire.len() - raw.len() - 8);
+    let mut movie = MovieBox::decode_exact(raw).unwrap();
+    movie.mvhd.timescale = NonZeroU32::new(1000).unwrap();
+    let audio = &mut movie.tracks[1];
+    // mdhd and the default entry use 48 kHz. The first fragment actually
+    // selects a 44.1 kHz AAC description with 10 ms preroll and 10 ms of audio.
+    audio.mdia.minf.stbl.stsd.entries[1] = SampleEntry::Mp4a {
+        audio: AudioSampleEntryHeader::new(1, 44_100),
+        esds: EsdsBox::from_aac_audio_specific_config(0, Bytes::from_static(&[0x12, 0x08]), 0),
+        btrt: None,
+        chnl: None,
+    };
+    audio.edts = Some(EditBox {
+        elst: EditListBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: vec![EditListEntry {
+                segment_duration: 10,
+                media_time: 480,
+                media_rate_integer: 1,
+                media_rate_fraction: 0,
+            }],
+        },
+    });
+    wire.extend(encode_box(FourCC::MOOV, &movie).unwrap());
+    for seq in [1, 2] {
+        wire.extend(description_fragment(seq, Some(2), &two_byte_idr(), true));
+    }
+    let mut source = Mp4Demuxer::open(Cursor::new(wire), Default::default()).unwrap();
+    let mut windows = Vec::new();
+    while let Some(frame) = source.next_frame().unwrap() {
+        if let MediaFrame::Audio { frame_info, .. } = frame {
+            assert_eq!(frame_info.format.sample_rate, SampleRate::Hz44100);
+            windows.push(
+                frame_info
+                    .presentation
+                    .map(|p| (p.skip_samples, p.play_samples.get())),
+            );
+        }
+    }
+    assert_eq!(windows, [Some((441, 441)), None]);
+}
+
+#[test]
+fn invalid_trex_cannot_publish_startup_or_discard_a_pending_fragment() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    for index in [0, 3] {
+        let bad = description_init(index);
+        assert!(matches!(
+            Mp4Demuxer::open(Cursor::new(&bad), Mp4DemuxConfig::default()),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+        assert!(matches!(
+            Fmp4StreamDemuxer::open(NoSeek(Cursor::new(&bad)), Mp4DemuxConfig::default()),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+        let mut live = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut out = Vec::new();
+        assert!(matches!(
+            live.push_bytes(&bad, &mut out),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+        assert!(out.is_empty() && live.file_info().is_none());
+        live.push_bytes(&description_init(2), &mut out).unwrap();
+        let fragment = description_fragment(1, None, &two_byte_idr(), true);
+        let split = u32::from_be_bytes(fragment[..4].try_into().unwrap()) as usize;
+        live.push_bytes(&fragment[..split], &mut out).unwrap();
+        assert!(live.push_bytes(&bad, &mut out).is_err());
+        assert!(!live.is_at_box_boundary());
+        assert_eq!(live.file_info().unwrap().channels, Some(1));
+    }
+}
+
+#[test]
+fn invalid_later_traf_cannot_advance_an_earlier_tracks_clock() {
+    use mp4_adapter::fragment::{TrackFragmentDefaults, resolve_moof_samples};
+    let fragment = description_fragment(1, Some(1), &len_prefixed_sample(TEST_IDR_NALU), false);
+    let (_, raw) = extract_top_level_boxes(&fragment).remove(0);
+    let mut moof = MovieFragmentBox::decode_exact(raw).unwrap();
+    moof.trafs[0].tfhd.default_sample_duration = Some(3_000);
+    moof.trafs[1].tfhd.sample_description_index = Some(3);
+    let mut video = TrackFragmentDefaults {
+        track_id: 1,
+        timescale: NonZeroU32::new(90_000).unwrap(),
+        edit_shift_ns: 0,
+        next_dts_ticks: 7,
+        stsd_entry_count: 2,
+    };
+    let mut audio = TrackFragmentDefaults {
+        track_id: 2,
+        ..video.clone()
+    };
+    assert!(resolve_moof_samples(&moof, 0, Some(&mut video), Some(&mut audio), &[]).is_err());
+    assert_eq!((video.next_dts_ticks, audio.next_dts_ticks), (7, 7));
+}
+
+#[test]
+fn empty_moof_commits_explicit_clocks_without_waiting_for_mdat() {
+    let fragment = description_fragment(2, None, &len_prefixed_sample(TEST_IDR_NALU), true);
+    let (_, raw) = extract_top_level_boxes(&fragment).remove(0);
+    let mut moof = MovieFragmentBox::decode_exact(raw).unwrap();
+    for traf in &mut moof.trafs {
+        traf.truns.clear();
+    }
+    let mut wire = description_init(1);
+    wire.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+    wire.extend(description_fragment(
+        3,
+        None,
+        &len_prefixed_sample(TEST_IDR_NALU),
+        false,
+    ));
+    let check = |frames: &[MediaFrame]| {
+        assert!(
+            matches!(frames, [MediaFrame::Audio { frame_info: a, .. }, MediaFrame::Video { frame_info: v, .. }]
+            if a.timestamp_nano == 21_333_333 && v.timestamp.dts() == 33_333_333)
+        );
+    };
+    let mut live = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut out = Vec::new();
+    live.push_bytes(&wire, &mut out).unwrap();
+    live.finish_eof().unwrap();
+    check(&out[3..]);
+
+    let mut stream =
+        Fmp4StreamDemuxer::open(NoSeek(Cursor::new(&wire)), Mp4DemuxConfig::default()).unwrap();
+    out.clear();
+    while let Some(frame) = stream.next_frame().unwrap() {
+        out.push(frame);
+    }
+    check(&out[3..]);
+}
+
+#[test]
+fn failed_mdat_rolls_back_description_changes_and_implicit_clocks() {
+    let mut start = description_init(1);
+    start.extend(description_fragment(
+        1,
+        None,
+        &len_prefixed_sample(TEST_IDR_NALU),
+        true,
+    ));
+    // The mono config and sample sort before the invalid video sample.
+    let bad = description_fragment(2, Some(2), &[0, 8, 0x65], true);
+    let retry = description_fragment(3, Some(2), &two_byte_idr(), false);
+    let check = |frames: &[MediaFrame]| {
+        assert_eq!(
+            summarize(frames),
+            [
+                "acfg:1ch".to_owned(),
+                "a:1ch".to_owned(),
+                format!("vcfg:lvl={},len=2", TEST_SPS_NALU[3] + 1),
+                "v".to_owned(),
+            ]
+        );
+        assert!(matches!(&frames[1], MediaFrame::Audio { frame_info, .. }
+            if frame_info.timestamp_nano == 21_333_333));
+        assert!(matches!(&frames[3], MediaFrame::Video { frame_info, .. }
+            if frame_info.timestamp.dts() == 33_333_333));
+    };
+    let mut live = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut frames = Vec::new();
+    live.push_bytes(&start, &mut frames).unwrap();
+    frames.clear();
+    assert!(live.push_bytes(&bad, &mut frames).is_err());
+    assert!(frames.is_empty());
+    live.push_bytes(&retry, &mut frames).unwrap();
+    live.finish_eof().unwrap();
+    check(&frames);
+
+    let wire = [start, bad, retry].concat();
+    let mut stream =
+        Fmp4StreamDemuxer::open(NoSeek(Cursor::new(wire)), Mp4DemuxConfig::default()).unwrap();
+    for _ in 0..5 {
+        stream.next_frame().unwrap().unwrap();
+    }
+    assert!(stream.next_frame().is_err());
+    frames.clear();
+    while let Some(frame) = stream.next_frame().unwrap() {
+        frames.push(frame);
+    }
+    check(&frames);
+}
+
+#[test]
+fn out_of_range_tfhd_index_is_rejected_by_all_demuxers() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    for bad_idx in [0u32, 3u32] {
+        let mut bad_wire = description_init(1);
+        bad_wire.extend(description_fragment(
+            1,
+            Some(bad_idx),
+            &len_prefixed_sample(TEST_IDR_NALU),
+            true,
+        ));
+
+        let mut seek = Mp4Demuxer::open(Cursor::new(&bad_wire), Mp4DemuxConfig::default()).unwrap();
+        let mut stream =
+            Fmp4StreamDemuxer::open(NoSeek(Cursor::new(&bad_wire)), Mp4DemuxConfig::default())
+                .unwrap();
+        // Both readers expose the valid initialization prefix before the invalid moof.
+        for _ in 0..3 {
+            seek.next_frame().unwrap().unwrap();
+            stream.next_frame().unwrap().unwrap();
+        }
+        assert!(matches!(
+            seek.next_frame(),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+        assert!(matches!(
+            stream.next_frame(),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+
+        let mut live = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut out = Vec::new();
+        assert!(matches!(
+            live.push_bytes(&bad_wire, &mut out),
+            Err(Mp4AdapterError::InvalidSampleTable(_))
+        ));
+        assert_eq!(out.len(), 3);
+    }
+}

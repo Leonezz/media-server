@@ -10,8 +10,8 @@ use crate::{
 
 use super::{
     BufferedSample, FragmentMux, MuxVideoConfig, VIDEO_TIMESCALE, build_mux_audio_config,
-    encode_video_sample_payload,
-    timing::{Cadence, rescale_signed_ns_to_ticks, rescale_ticks_to_ns},
+    encode_video_sample_payload, require_codec,
+    timing::{AudioEdit, Cadence, rescale_signed_ns_to_ticks, rescale_ticks_to_ns},
 };
 
 pub(crate) enum TrackSelection {
@@ -27,8 +27,13 @@ pub(crate) enum TrackSelection {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Track {
-    Video { cadence: Cadence },
-    Audio { step_ns: u64 },
+    Video {
+        cadence: Cadence,
+    },
+    Audio {
+        step_ns: u64,
+        edit: Option<AudioEdit>,
+    },
 }
 
 impl Track {
@@ -202,6 +207,7 @@ impl FragmentMux {
                 if cfg.selected_layer != frame_info.layer_id {
                     return Ok(Input::Ignored);
                 }
+                require_codec(cfg.codec, frame_info.codec_id)?;
                 let raw_dts_ns = frame_info.timestamp.dts();
                 let raw_pts_ns = frame_info.timestamp.pts();
                 let clock = self.video.clock.unwrap_or_else(|| {
@@ -232,7 +238,7 @@ impl FragmentMux {
                         is_sync: frame_info.frame_type == FrameType::KeyFrame,
                         gap_before: gap,
                         intrinsic_duration_ticks: None,
-                        payload: encode_video_sample_payload(payload)?,
+                        payload: encode_video_sample_payload(frame_info.codec_id, payload)?,
                     },
                 }))
             }
@@ -243,6 +249,7 @@ impl FragmentMux {
                 let Some(cfg) = &self.audio_cfg else {
                     return self.unconfigured_sample("audio");
                 };
+                require_codec(cfg.codec, frame_info.codec_id)?;
                 let raw_ts = frame_info.timestamp_nano;
                 let clock = self.audio.clock.unwrap_or_else(|| {
                     let video_end = self.base_ns.map(|base| {
@@ -264,7 +271,10 @@ impl FragmentMux {
                     .is_some_and(|tail| dts_ns.saturating_sub(tail.end_ns) >= tail.step_ns);
                 Ok(Input::Sample(PendingSample {
                     clock,
-                    track: Track::Audio { step_ns },
+                    track: Track::Audio {
+                        step_ns,
+                        edit: cfg.audio_edit(frame_info)?,
+                    },
                     sample: BufferedSample {
                         ingested_at: frame_info.ingested_at,
                         dts_ns,
@@ -297,7 +307,16 @@ impl FragmentMux {
                 self.video.clock = Some(pending.clock);
                 self.video.samples.push(pending.sample);
             }
-            Track::Audio { step_ns } => {
+            Track::Audio { step_ns, edit } => {
+                // A finite source edit belongs to the recording. An open
+                // live publication may loop or replace that source.
+                if matches!(self.selection, TrackSelection::Configured) && !self.initialized() {
+                    if self.audio.clock.is_none() {
+                        self.audio_edit = edit;
+                    } else if edit.is_some() {
+                        self.audio_edit = None;
+                    }
+                }
                 self.audio.clock = Some(pending.clock);
                 self.audio_tail = Some(AudioTail {
                     end_ns: pending.sample.dts_ns.saturating_add(step_ns),

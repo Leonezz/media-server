@@ -13,10 +13,10 @@ use mp4_formats::{
 use super::{
     BufferedSample, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig, PendingSample, Track,
     TrackSelection, VIDEO_TIMESCALE,
-    boxes::{PreparedTraf, build_fragmented_init_segment, encode_fmp4_fragment},
+    boxes::{InitEdits, PreparedTraf, build_fragmented_init_segment, encode_fmp4_fragment},
     timing::{
-        Cadence, SampleTimings, compute_sample_timings, rescale_ns_to_ticks,
-        rescale_signed_ns_to_ticks, rescale_ticks_to_ns,
+        AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
+        rescale_ns_to_ticks, rescale_signed_ns_to_ticks, rescale_ticks_to_ns,
     },
 };
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
@@ -30,6 +30,15 @@ pub(crate) struct PreparedInit {
     pub(crate) bytes: Bytes,
     video_id: Option<u32>,
     audio_id: Option<u32>,
+    offsets: DecodeOffsets,
+}
+
+/// Only the serialized tfdt is local to each edited track. All cursors,
+/// cut decisions and reported intervals stay on the common decode clock.
+#[derive(Clone, Copy, Default)]
+struct DecodeOffsets {
+    video: i64,
+    audio: i64,
 }
 
 #[derive(Default)]
@@ -50,6 +59,8 @@ pub(crate) struct FragmentMux {
     pub(crate) audio: TrackBuffer,
     pub(crate) video_cadence: Cadence,
     pub(super) audio_tail: Option<super::tracks::AudioTail>,
+    pub(super) audio_edit: Option<AudioEdit>,
+    offsets: DecodeOffsets,
     pub(crate) pending_bytes: usize,
     pub(crate) base_ns: Option<u64>,
     pub(crate) stats: Mp4MuxStats,
@@ -128,6 +139,8 @@ impl FragmentMux {
             audio: TrackBuffer::default(),
             video_cadence: Cadence::default(),
             audio_tail: None,
+            audio_edit: None,
+            offsets: DecodeOffsets::default(),
             pending_bytes: 0,
             base_ns: None,
             stats: Mp4MuxStats::default(),
@@ -241,26 +254,73 @@ impl FragmentMux {
         }
     }
 
+    fn init_timing(&self) -> Mp4AdapterResult<(InitEdits, DecodeOffsets)> {
+        let (Some(edit), Some(cfg), Some(audio)) =
+            (self.audio_edit, &self.audio_cfg, self.audio.samples.first())
+        else {
+            return Ok(Default::default());
+        };
+        let movie_scale = cfg.timescale;
+        let base = self.first_ns().unwrap_or(audio.dts_ns);
+        let audio_start = i128::from(audio.dts_ns) + edit.skip_ns;
+        let video_start = self.video.samples.iter().map(|s| s.pts_ns).min();
+        let first_pts = video_start.map_or(audio_start, |pts| pts.min(audio_start));
+        let delay = presentation_delay(audio_start, first_pts, movie_scale)?;
+        let mut offsets = DecodeOffsets {
+            audio: rescale_signed_ns_to_ticks(
+                i128::from(base) - i128::from(audio.dts_ns),
+                movie_scale.get(),
+            ),
+            video: 0,
+        };
+        let mut edits = InitEdits {
+            movie_scale,
+            audio: Some(edit_box(delay, edit.duration, edit.media_time)),
+            video: None,
+        };
+        if let (Some(video), Some(pts)) = (self.video.samples.first(), video_start) {
+            let delay = presentation_delay(pts, first_pts, movie_scale)?;
+            let origin = i128::from(video.dts_ns).min(pts);
+            // A negative CTS may put the earliest picture before both
+            // decode clocks. Keep the lead in tfdt so its PTS stays at zero.
+            let common_dts =
+                rescale_signed_ns_to_ticks(i128::from(video.dts_ns - base), VIDEO_TIMESCALE);
+            let local_dts =
+                rescale_signed_ns_to_ticks(i128::from(video.dts_ns) - origin, VIDEO_TIMESCALE);
+            offsets.video = local_dts - common_dts;
+            let media_time = rescale_signed_ns_to_ticks(pts - origin, VIDEO_TIMESCALE);
+            if delay != 0 || media_time != 0 {
+                // Video has no declared end at init. Do not cut it at the audio tail.
+                edits.video = Some(edit_box(delay, 0, media_time));
+            }
+        }
+        Ok((edits, offsets))
+    }
+
     pub(crate) fn prepare_init(&self, kind: InitKind) -> Mp4AdapterResult<PreparedInit> {
         let brands: &[FourCC] = match kind {
             InitKind::Fmp4 => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
             InitKind::Cmaf => &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41],
         };
+        let (edits, offsets) = self.init_timing()?;
         let (bytes, video_id, audio_id) = build_fragmented_init_segment(
             self.video_cfg.as_ref(),
             self.audio_cfg.as_ref(),
             brands,
+            edits,
         )?;
         Ok(PreparedInit {
             bytes,
             video_id,
             audio_id,
+            offsets,
         })
     }
 
     pub(crate) fn commit_init(&mut self, init: &PreparedInit) {
         self.video_id = init.video_id;
         self.audio_id = init.audio_id;
+        self.offsets = init.offsets;
         self.stats.bytes_written += init.bytes.len() as u64;
     }
 
@@ -274,6 +334,7 @@ impl FragmentMux {
         };
         let eff_video_id = init.map_or(self.video_id, |i| i.video_id);
         let eff_audio_id = init.map_or(self.audio_id, |i| i.audio_id);
+        let offsets = init.map_or(self.offsets, |i| i.offsets);
         let base = self.base_ns.unwrap_or(first_ns);
         let prefix = boundary.startup_prefix.unwrap_or(usize::MAX);
         let video_samples = self.video.samples.len().min(prefix);
@@ -318,6 +379,7 @@ impl FragmentMux {
                     TrackSpec {
                         track_id: eff_video_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
                         timescale: VIDEO_TIMESCALE,
+                        decode_offset: offsets.video,
                         default_step_ticks: self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                     },
                     base,
@@ -341,6 +403,7 @@ impl FragmentMux {
                     TrackSpec {
                         track_id: eff_audio_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
                         timescale: cfg.timescale.get(),
+                        decode_offset: offsets.audio,
                         default_step_ticks: cfg.default_sample_ticks,
                     },
                     base,
@@ -379,11 +442,6 @@ impl FragmentMux {
             });
         }
         if !fragments.is_empty() {
-            if let Some(init) = init {
-                self.video_id = init.video_id;
-                self.audio_id = init.audio_id;
-                stats.bytes_written += init.bytes.len() as u64;
-            }
             self.base_ns = Some(base);
             self.video.next_dts_ticks = video_cursor;
             self.audio.next_dts_ticks = audio_cursor;
@@ -393,6 +451,9 @@ impl FragmentMux {
             stats.video_frames += video_samples as u64;
             stats.audio_frames += audio_samples as u64;
             self.stats = stats;
+            if let Some(init) = init {
+                self.commit_init(init);
+            }
         }
         Ok(fragments)
     }
@@ -401,6 +462,7 @@ impl FragmentMux {
 struct TrackSpec {
     track_id: u32,
     timescale: u32,
+    decode_offset: i64,
     default_step_ticks: u32,
 }
 
@@ -415,6 +477,7 @@ fn prepare_track_fragment(
     let TrackSpec {
         track_id,
         timescale,
+        decode_offset,
         default_step_ticks,
     } = spec;
     let mut sample_points = Vec::with_capacity(samples.len());
@@ -488,7 +551,13 @@ fn prepare_track_fragment(
         },
         tfdt: Some(TrackFragmentDecodeTimeBox {
             full_header: FullBoxHeader::new(1, 0),
-            base_media_decode_time: tfdt_base_ticks,
+            base_media_decode_time: tfdt_base_ticks
+                .checked_add_signed(decode_offset)
+                .ok_or_else(|| {
+                    Mp4AdapterError::InvalidFragment(
+                        "fragment decode time outside the track clock".into(),
+                    )
+                })?,
         }),
         truns: vec![TrackRunBox {
             full_header: FullBoxHeader::new(u8::from(negative_cts), 0),

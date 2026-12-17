@@ -18,9 +18,20 @@ pub struct TrackFragmentDefaults {
     pub track_id: u32,
     pub timescale: NonZeroU32,
     pub edit_shift_ns: i128,
-    pub trex: Option<TrackExtendsBox>,
     pub next_dts_ticks: u64,
     pub stsd_entry_count: u32,
+}
+
+impl TrackFragmentDefaults {
+    pub(crate) fn description_slot(&self, index: u32) -> Mp4AdapterResult<usize> {
+        if index == 0 || index > self.stsd_entry_count {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {} sample_description_index {index} out of range 1..={}",
+                self.track_id, self.stsd_entry_count
+            )));
+        }
+        Ok((index - 1) as usize)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,12 +77,16 @@ fn advance_unselected_truns(
 pub fn resolve_moof_samples(
     moof: &MovieFragmentBox,
     moof_offset: u64,
-    mut video: Option<&mut TrackFragmentDefaults>,
-    mut audio: Option<&mut TrackFragmentDefaults>,
+    video: Option<&mut TrackFragmentDefaults>,
+    audio: Option<&mut TrackFragmentDefaults>,
     all_trex: &[TrackExtendsBox],
 ) -> Mp4AdapterResult<Vec<FragmentSample>> {
     let mut out = Vec::new();
     let mut prev_traf_end = moof_offset;
+    // Multiple trafs can advance a track in the same moof. Expose those
+    // advances to the caller only after all trafs resolve successfully.
+    let mut next_video = video.as_ref().map_or(0, |t| t.next_dts_ticks);
+    let mut next_audio = audio.as_ref().map_or(0, |t| t.next_dts_ticks);
 
     for traf in &moof.trafs {
         let traf_base = if let Some(bdo) = traf.tfhd.base_data_offset {
@@ -113,25 +128,20 @@ pub fn resolve_moof_samples(
             .or_else(|| trex.map(|t| t.default_sample_description_index))
             .unwrap_or(1);
 
-        let target = if let Some(v) = video.as_mut().filter(|v| v.track_id == track_id) {
-            Some((FragmentTrackKind::Video, &mut **v))
+        let target = if let Some(v) = video.as_deref().filter(|v| v.track_id == track_id) {
+            Some((FragmentTrackKind::Video, v, &mut next_video))
         } else {
             audio
-                .as_mut()
+                .as_deref()
                 .filter(|a| a.track_id == track_id)
-                .map(|a| (FragmentTrackKind::Audio, &mut **a))
+                .map(|a| (FragmentTrackKind::Audio, a, &mut next_audio))
         };
 
-        if let Some((kind, state)) = target {
-            if (traf.tfhd.sample_description_index.is_some()
-                || traf.truns.iter().any(|t| !t.samples.is_empty()))
-                && (sample_description_index == 0
-                    || sample_description_index > state.stsd_entry_count)
+        if let Some((kind, state, next_dts)) = target {
+            if traf.tfhd.sample_description_index.is_some()
+                || traf.truns.iter().any(|t| !t.samples.is_empty())
             {
-                return Err(Mp4AdapterError::InvalidSampleTable(format!(
-                    "track {track_id} sample_description_index {sample_description_index} out of range 1..={}",
-                    state.stsd_entry_count
-                )));
+                state.description_slot(sample_description_index)?;
             }
             if traf.tfhd.duration_is_empty() && traf.truns.is_empty() {
                 prev_traf_end = traf_base;
@@ -141,7 +151,7 @@ pub fn resolve_moof_samples(
             let mut dts_ticks: i128 = if let Some(tfdt) = traf.tfdt {
                 i128::from(tfdt.base_media_decode_time)
             } else {
-                i128::from(state.next_dts_ticks)
+                i128::from(*next_dts)
             };
             let mut running_offset = traf_base;
 
@@ -193,7 +203,9 @@ pub fn resolve_moof_samples(
                 running_offset = trun_cursor;
             }
 
-            state.next_dts_ticks = u64::try_from(dts_ticks.max(0)).unwrap_or(u64::MAX);
+            *next_dts = u64::try_from(dts_ticks).map_err(|_| {
+                Mp4AdapterError::InvalidFragment("fragment decode time overflow".into())
+            })?;
             prev_traf_end = running_offset;
         } else {
             prev_traf_end = advance_unselected_truns(&traf.truns, traf_base, default_size)?;
@@ -201,5 +213,11 @@ pub fn resolve_moof_samples(
     }
 
     out.sort_by_key(|s| s.sample.dts_ns);
+    if let Some(track) = video {
+        track.next_dts_ticks = next_video;
+    }
+    if let Some(track) = audio {
+        track.next_dts_ticks = next_audio;
+    }
     Ok(out)
 }

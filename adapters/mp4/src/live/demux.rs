@@ -9,12 +9,8 @@ use mp4_formats::{
 use wire_codec::{ByteReader, WireDecode};
 
 use crate::{
-    demux::{
-        ActiveAudioState, ActiveVideoState, Mp4DemuxConfig, Mp4FileInfo, build_audio_frame,
-        build_startup_frames, build_video_frame, compute_duration_ns, init_selected_tracks,
-    },
+    demux::{DemuxTracks, Mp4DemuxConfig, Mp4FileInfo, PendingFragment},
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    fragment::{FragmentSample, FragmentTrackKind, resolve_moof_samples},
 };
 
 const DEFAULT_MAX_LIVE_BOX_BYTES: usize = 32 * 1024 * 1024;
@@ -45,10 +41,6 @@ impl Default for Fmp4StreamDemuxConfig {
     }
 }
 
-struct PendingMoof {
-    samples: Vec<FragmentSample>,
-}
-
 /// Pure Sans-I/O incremental fMP4 / CMAF stream demuxer suitable for async chunked HTTP streams.
 pub struct Fmp4StreamDemuxEngine {
     config: Fmp4StreamDemuxConfig,
@@ -56,12 +48,8 @@ pub struct Fmp4StreamDemuxEngine {
     bytes_consumed: u64,
     ftyp_brand: Option<String>,
     file_info: Option<Mp4FileInfo>,
-    video: Option<ActiveVideoState>,
-    audio: Option<ActiveAudioState>,
-    all_trex: Vec<TrackExtendsBox>,
-    timeline_shift_ns: Option<i128>,
-    pending_moof: Option<PendingMoof>,
-    awaiting_mdat: bool,
+    tracks: DemuxTracks,
+    pending_moof: Option<PendingFragment>,
     allow_optional_empty_mdat: bool,
 }
 
@@ -73,12 +61,8 @@ impl Fmp4StreamDemuxEngine {
             bytes_consumed: 0,
             ftyp_brand: None,
             file_info: None,
-            video: None,
-            audio: None,
-            all_trex: Vec::new(),
-            timeline_shift_ns: None,
+            tracks: DemuxTracks::default(),
             pending_moof: None,
-            awaiting_mdat: false,
             allow_optional_empty_mdat: false,
         }
     }
@@ -101,7 +85,7 @@ impl Fmp4StreamDemuxEngine {
     /// Returns `true` when no partial box bytes remain buffered and no `moof` is waiting for its `mdat`.
     #[inline]
     pub fn is_at_box_boundary(&self) -> bool {
-        self.buf.is_empty() && !self.awaiting_mdat
+        self.buf.is_empty() && self.pending_moof.is_none()
     }
 
     /// Feed an arbitrary byte slice into the demuxer, appending decoded frames to `out`.
@@ -195,7 +179,7 @@ impl Fmp4StreamDemuxEngine {
                 self.buf.len()
             )));
         }
-        if self.pending_moof.is_some() || self.awaiting_mdat {
+        if self.pending_moof.is_some() {
             return Err(Mp4AdapterError::InvalidFragment(
                 "unexpected EOF waiting for fragment mdat".into(),
             ));
@@ -265,7 +249,7 @@ impl Fmp4StreamDemuxEngine {
             let reinit_ftyp_allowed = box_type == FourCC::FTYP
                 && self.file_info.is_some()
                 && self.config.allow_reinit_moov;
-            if (self.pending_moof.is_some() || self.awaiting_mdat) && !reinit_ftyp_allowed {
+            if self.pending_moof.is_some() && !reinit_ftyp_allowed {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered ftyp/styp before fragment mdat".into(),
                 ));
@@ -278,66 +262,19 @@ impl Fmp4StreamDemuxEngine {
         }
 
         if box_type == FourCC::MOOV {
-            self.allow_optional_empty_mdat = false;
-            if self.file_info.is_some() {
-                if !self.config.allow_reinit_moov {
-                    return Err(Mp4AdapterError::InvalidFragment(
-                        "duplicate initialization moov box is disallowed by allow_reinit_moov=false"
-                            .into(),
-                    ));
-                }
-                self.pending_moof = None;
-                self.awaiting_mdat = false;
-                self.timeline_shift_ns = None;
-            } else if self.pending_moof.is_some() || self.awaiting_mdat {
+            if self.file_info.is_some() && !self.config.allow_reinit_moov {
                 return Err(Mp4AdapterError::InvalidFragment(
-                    "encountered moov before fragment mdat".into(),
-                ));
-            }
-            let moov = MovieBox::decode_exact(payload)?;
-            let has_nonempty_stbl = moov
-                .tracks
-                .iter()
-                .any(|t| t.mdia.minf.stbl.stsz.sample_count() > 0);
-            if has_nonempty_stbl && !moov.has_mvex() {
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "non-fragmented MP4 with sample tables is unsupported in streaming demuxer"
+                    "duplicate initialization moov box is disallowed by allow_reinit_moov=false"
                         .into(),
                 ));
             }
-
-            let (video_state, audio_state) = init_selected_tracks(&moov, &self.config.demux)?;
-            let duration_ns = compute_duration_ns(&moov, None, None);
-            let startup_frames = build_startup_frames(
-                video_state.as_ref(),
-                audio_state.as_ref(),
-                None,
-                (duration_ns > 0).then_some(duration_ns as f64 / 1_000_000_000.0),
-            );
-
-            self.file_info = Some(Mp4FileInfo {
-                major_brand: self.ftyp_brand.clone(),
-                duration_ns,
-                is_fragmented: true,
-                video_track_id: video_state.as_ref().map(|v| v.track_id),
-                video_codec: video_state.as_ref().map(|v| v.codec),
-                width: video_state.as_ref().and_then(|v| v.width),
-                height: video_state.as_ref().and_then(|v| v.height),
-                audio_track_id: audio_state.as_ref().map(|a| a.track_id),
-                audio_codec: audio_state.as_ref().map(|a| a.codec),
-                sample_rate: audio_state.as_ref().map(|a| a.format.sample_rate.as_hz()),
-                channels: audio_state.as_ref().map(|a| a.format.channels.count()),
-                total_video_samples: 0,
-                total_audio_samples: 0,
-                has_b_frames: false,
-            });
-            self.all_trex = moov
-                .mvex
-                .as_ref()
-                .map(|m| m.trexs.clone())
-                .unwrap_or_default();
-            self.video = video_state;
-            self.audio = audio_state;
+            let moov = MovieBox::decode_exact(payload)?;
+            let (tracks, file_info, startup_frames) =
+                DemuxTracks::open_stream(&moov, &self.config.demux, self.ftyp_brand.clone())?;
+            self.pending_moof = None;
+            self.allow_optional_empty_mdat = false;
+            self.file_info = Some(file_info);
+            self.tracks = tracks;
             out.extend(startup_frames);
             return Ok(());
         }
@@ -349,7 +286,7 @@ impl Fmp4StreamDemuxEngine {
                     "encountered moof before initialization moov in stream".into(),
                 ));
             }
-            if self.pending_moof.is_some() || self.awaiting_mdat {
+            if self.pending_moof.is_some() {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered next moof before mdat for previous fragment".into(),
                 ));
@@ -358,36 +295,21 @@ impl Fmp4StreamDemuxEngine {
             let moof = MovieFragmentBox::decode_exact(payload)?;
             let (total_samples, total_bytes) = count_moof_samples_and_bytes(
                 &moof,
-                &self.all_trex,
+                self.tracks.trex(),
                 self.config.max_samples_per_fragment,
             )?;
-            let resolved = resolve_moof_samples(
-                &moof,
-                box_start,
-                self.video.as_mut().map(|v| &mut v.frag),
-                self.audio.as_mut().map(|a| &mut a.frag),
-                &self.all_trex,
-            )?;
+            let pending = self.tracks.prepare_fragment(&moof, box_start)?;
             if total_samples == 0 || total_bytes == 0 {
-                self.awaiting_mdat = false;
-                self.pending_moof = None;
+                self.tracks = pending.finish_empty();
                 self.allow_optional_empty_mdat = true;
             } else {
-                self.awaiting_mdat = true;
-                if !resolved.is_empty() {
-                    self.pending_moof = Some(PendingMoof { samples: resolved });
-                }
+                self.pending_moof = Some(pending);
             }
             return Ok(());
         }
 
         if box_type == FourCC::MDAT {
-            if self.file_info.is_none() {
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "encountered mdat before initialization moov / moof".into(),
-                ));
-            }
-            if !self.awaiting_mdat {
+            let Some(pending) = self.pending_moof.take() else {
                 if self.allow_optional_empty_mdat && payload.is_empty() {
                     self.allow_optional_empty_mdat = false;
                     return Ok(());
@@ -395,63 +317,8 @@ impl Fmp4StreamDemuxEngine {
                 return Err(Mp4AdapterError::InvalidFragment(
                     "encountered mdat before initialization moov / moof".into(),
                 ));
-            }
-            self.allow_optional_empty_mdat = false;
-            self.awaiting_mdat = false;
-            let Some(mut pending) = self.pending_moof.take() else {
-                return Ok(());
             };
-            let payload_end = payload_start + payload.len() as u64;
-            let shift = *self.timeline_shift_ns.get_or_insert_with(|| {
-                let min_ts = pending
-                    .samples
-                    .iter()
-                    .map(|s| s.sample.dts_ns.min(s.sample.pts_ns))
-                    .min()
-                    .unwrap_or(0);
-                if min_ts < 0 { -min_ts } else { 0 }
-            });
-            if shift != 0 {
-                for s in &mut pending.samples {
-                    s.sample.dts_ns += shift;
-                    s.sample.pts_ns += shift;
-                }
-            }
-
-            for &fs in &pending.samples {
-                let end = fs
-                    .sample
-                    .file_offset
-                    .checked_add(u64::from(fs.sample.size))
-                    .ok_or_else(|| Mp4AdapterError::InvalidFragment("offset overflow".into()))?;
-                if fs.sample.file_offset < payload_start || end > payload_end {
-                    return Err(Mp4AdapterError::InvalidFragment(format!(
-                        "fragment sample range [{}, {}) outside mdat [{}, {})",
-                        fs.sample.file_offset, end, payload_start, payload_end
-                    )));
-                }
-                let rel = (fs.sample.file_offset - payload_start) as usize;
-                let raw = payload.slice(rel..rel + fs.sample.size as usize);
-                match fs.kind {
-                    FragmentTrackKind::Video => {
-                        let v = self.video.as_mut().expect("video state exists");
-                        let (cfg_opt, frame) =
-                            build_video_frame(v, raw, fs.sample, fs.flags_explicit)?;
-                        if let Some(cfg) = cfg_opt {
-                            out.push(cfg);
-                        }
-                        out.push(frame);
-                    }
-                    FragmentTrackKind::Audio => {
-                        let a = self.audio.as_mut().expect("audio state exists");
-                        let (cfg_opt, frame) = build_audio_frame(a, raw, fs.sample)?;
-                        if let Some(cfg) = cfg_opt {
-                            out.push(cfg);
-                        }
-                        out.push(frame);
-                    }
-                }
-            }
+            self.tracks = pending.decode_mdat(payload_start, payload, out)?;
             return Ok(());
         }
 

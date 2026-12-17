@@ -503,6 +503,17 @@ pub enum VideoFrameUnit {
 }
 
 impl VideoFrameUnit {
+    /// The codec of the payload, independent of the declared frame metadata.
+    pub const fn codec_id(&self) -> VideoCodecCommon {
+        match self {
+            Self::H264 { .. } => VideoCodecCommon::AVC,
+            Self::Hevc { .. } => VideoCodecCommon::HEVC,
+            Self::Av1 { .. } => VideoCodecCommon::AV1,
+            Self::Vp8 { .. } => VideoCodecCommon::VP8,
+            Self::Vp9 { .. } => VideoCodecCommon::VP9,
+        }
+    }
+
     pub fn units_cnt(&self) -> usize {
         match self {
             Self::H264 { nal_units } => nal_units.len(),

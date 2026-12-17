@@ -5,27 +5,31 @@ use std::{
 };
 
 use super::{
-    BufferedSample, DEFAULT_MAX_FRAGMENT_BYTES, MOVIE_TIMESCALE, Mp4MuxStats, MuxAudioConfig,
-    MuxVideoConfig, VIDEO_TIMESCALE, build_mux_audio_config, encode_video_sample_payload,
+    DEFAULT_MAX_FRAGMENT_BYTES, MOVIE_TIMESCALE, Mp4MuxStats, MuxAudioConfig, MuxVideoConfig,
+    VIDEO_TIMESCALE, build_mux_audio_config, encode_video_sample_payload, require_codec,
     timing::{
-        Cadence, SampleTimings, compute_sample_timings, rescale_ns_to_ticks,
-        rescale_signed_ns_to_ticks, rescale_signed_ticks_to_ns,
+        AudioEdit, Cadence, SampleTimings, compute_sample_timings, edit_box, presentation_delay,
+        rescale_ns_to_ticks, rescale_signed_ns_to_ticks, rescale_signed_ticks_to_ns,
     },
 };
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
-    track::encode_video_sample_entry,
+    track::{encode_video_sample_entry, supports_audio_codec},
 };
 use bytes::Bytes;
-use codec_common::{FrameType, audio::AudioFrameInfo, video::VideoCodecCommon};
+use codec_common::{
+    FrameType,
+    audio::AudioFrameInfo,
+    video::{VideoCodecCommon, VideoFrameInfo},
+};
 use media_core::MediaFrame;
 use mp4_formats::{
     boxes::{
         ChunkOffsetBox, CompositionOffsetBox, CttsEntries, CttsEntryV0, CttsEntryV1, EditBox,
-        EditListBox, EditListEntry, FileTypeBox, HandlerBox, MediaBox, MediaHeaderBox,
-        MediaInformationBox, MovieBox, MovieHeaderBox, SampleDescriptionBox, SampleEntry,
-        SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry,
-        SyncSampleBox, TimeToSampleBox, TrackBox, TrackHeaderBox,
+        FileTypeBox, HandlerBox, MediaBox, MediaHeaderBox, MediaInformationBox, MovieBox,
+        MovieHeaderBox, SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleSizeMode,
+        SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry, SyncSampleBox, TimeToSampleBox,
+        TrackBox, TrackHeaderBox,
     },
     fourcc::FourCC,
     header::{FullBoxHeader, encode_box},
@@ -185,47 +189,22 @@ fn prepare_track_timing(
 fn track_presentation(
     plan: &PreparedTrackTiming,
     movie_first_pts_ns: i128,
+    movie_scale: NonZeroU32,
+    trimmed: bool,
 ) -> Mp4AdapterResult<(u64, Option<EditBox>)> {
     let overflow = || Mp4AdapterError::InvalidSampleTable("track presentation overflow".into());
-    let delay_ns = u64::try_from(
-        plan.first_pts_ns
-            .checked_sub(movie_first_pts_ns)
-            .ok_or_else(overflow)?,
-    )
-    .map_err(|_| overflow())?;
-    let delay = rescale_ns_to_ticks(delay_ns, MOVIE_TIMESCALE);
+    let delay = presentation_delay(plan.first_pts_ns, movie_first_pts_ns, movie_scale)?;
     let media_time = plan.media_time;
     let duration = u64::try_from(
-        (plan.span_ticks * u128::from(MOVIE_TIMESCALE)).div_ceil(u128::from(plan.timescale.get())),
+        (plan.span_ticks * u128::from(movie_scale.get()))
+            .div_ceil(u128::from(plan.timescale.get())),
     )
     .map_err(|_| overflow())?;
     let total = delay.checked_add(duration).ok_or_else(overflow)?;
-    if delay == 0 && media_time == 0 {
+    if delay == 0 && media_time == 0 && !trimmed {
         return Ok((total, None));
     }
-    let use_v1 = delay > u64::from(u32::MAX)
-        || duration > u64::from(u32::MAX)
-        || media_time > i64::from(i32::MAX);
-    let mut entries = Vec::with_capacity(2);
-    if delay != 0 {
-        entries.push(EditListEntry {
-            segment_duration: delay,
-            media_time: -1,
-            media_rate_integer: 1,
-            media_rate_fraction: 0,
-        });
-    }
-    entries.push(EditListEntry {
-        segment_duration: duration,
-        media_time,
-        media_rate_integer: 1,
-        media_rate_fraction: 0,
-    });
-    let elst = EditListBox {
-        full_header: FullBoxHeader::new(u8::from(use_v1), 0),
-        entries,
-    };
-    Ok((total, Some(EditBox { elst })))
+    Ok((total, Some(edit_box(delay, duration, media_time))))
 }
 
 fn write_mdat_header_64<W: Write>(writer: &mut W, total_box_size: u64) -> Mp4AdapterResult<()> {
@@ -256,12 +235,13 @@ pub struct Mp4Muxer<W: Write + Seek> {
     audio_active_desc_index: NonZeroU32,
     video_first_dts_ns: Option<u64>,
     audio_first_dts_ns: Option<u64>,
+    audio_presentation: Option<AudioEdit>,
     video_last_dts_ticks: u64,
     video_cadence: Cadence,
     audio_last_dts_ticks: u64,
     video_samples: Vec<StdSampleRecord>,
     audio_samples: Vec<StdSampleRecord>,
-    pending_video: VecDeque<BufferedSample>,
+    pending_video: VecDeque<(VideoFrameInfo, Bytes)>,
     pending_audio: VecDeque<(AudioFrameInfo, Bytes)>,
     pending_bytes: usize,
 }
@@ -283,6 +263,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             audio_active_desc_index: one,
             video_first_dts_ns: None,
             audio_first_dts_ns: None,
+            audio_presentation: None,
             video_last_dts_ticks: 0,
             video_cadence: Cadence::default(),
             audio_last_dts_ticks: 0,
@@ -322,25 +303,30 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         Ok(())
     }
 
-    fn write_video_sample(&mut self, sample: BufferedSample) -> Mp4AdapterResult<()> {
+    fn write_video_sample(
+        &mut self,
+        info: &VideoFrameInfo,
+        payload: &Bytes,
+    ) -> Mp4AdapterResult<()> {
         self.ensure_file_header()?;
-        let track_start_ns = *self.video_first_dts_ns.get_or_insert(sample.dts_ns);
-        let rel_dts_ns = sample.dts_ns.saturating_sub(track_start_ns);
-        let rel_pts_ns = sample.pts_ns - i128::from(track_start_ns);
+        let dts_ns = info.timestamp.dts();
+        let track_start_ns = *self.video_first_dts_ns.get_or_insert(dts_ns);
+        let rel_dts_ns = dts_ns.saturating_sub(track_start_ns);
+        let rel_pts_ns = i128::from(info.timestamp.pts()) - i128::from(track_start_ns);
 
         let mut dts_ticks = rescale_ns_to_ticks(rel_dts_ns, VIDEO_TIMESCALE);
         if dts_ticks < self.video_last_dts_ticks {
             dts_ticks = self.video_last_dts_ticks;
         }
         self.video_last_dts_ticks = dts_ticks;
-        self.video_cadence = self.video_cadence.after(sample.dts_ns).0;
+        self.video_cadence = self.video_cadence.after(dts_ns).0;
         let pts_ticks = rescale_signed_ns_to_ticks(rel_pts_ns, VIDEO_TIMESCALE);
 
-        let size = u32::try_from(sample.payload.len()).map_err(|_| {
+        let size = u32::try_from(payload.len()).map_err(|_| {
             Mp4AdapterError::InvalidSampleTable("video sample exceeds 4 GiB".to_owned())
         })?;
         let file_offset = self.bytes_written;
-        self.writer.write_all(&sample.payload)?;
+        self.writer.write_all(payload)?;
         self.mdat_payload_bytes += u64::from(size);
         self.bytes_written += u64::from(size);
         self.video_samples.push(StdSampleRecord {
@@ -348,8 +334,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             size,
             dts_ticks,
             pts_ticks,
-            is_sync: sample.is_sync,
-            intrinsic_duration_ticks: sample.intrinsic_duration_ticks,
+            is_sync: info.frame_type == FrameType::KeyFrame,
+            intrinsic_duration_ticks: None,
             sample_description_index: self.video_active_desc_index,
         });
         Ok(())
@@ -364,8 +350,15 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             Mp4AdapterError::InvalidSampleTable("missing audio config".to_owned())
         })?;
         let timescale = acfg.timescale.get();
+        let edit = acfg.audio_edit(info)?;
         let intrinsic_ticks = acfg.sample_ticks(info, payload);
         self.ensure_file_header()?;
+        if self.audio_samples.is_empty() {
+            self.audio_presentation = edit;
+        } else if edit.is_some() {
+            // A concatenation is no longer the original finite sequence.
+            self.audio_presentation = None;
+        }
         let track_start_ns = *self.audio_first_dts_ns.get_or_insert(info.timestamp_nano);
         let rel_dts_ns = info.timestamp_nano.saturating_sub(track_start_ns);
 
@@ -398,6 +391,24 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         Ok(())
     }
 
+    // The first pending sample pins the codec and layer until a matching
+    // configuration arrives. Reject a conflicting input before writing mdat.
+    fn check_pending_video(
+        &self,
+        codec: VideoCodecCommon,
+        layer: Option<&str>,
+    ) -> Mp4AdapterResult<()> {
+        if let Some((first, _)) = self.pending_video.front() {
+            require_codec(first.codec_id, codec)?;
+            if first.layer_id.as_deref() != layer {
+                return Err(Mp4AdapterError::UnsupportedCodec(
+                    "pending MP4 video belongs to a different layer".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Push one [`MediaFrame`] into the muxer.
     pub fn write_frame(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<()> {
         match frame {
@@ -410,6 +421,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     return Ok(());
                 }
                 let next_codec = VideoCodecCommon::from(config.as_ref());
+                self.check_pending_video(next_codec, layer_id.as_deref())?;
                 let (entry, width, height, _) = encode_video_sample_entry(config)?;
                 if self.video_samples.is_empty() {
                     self.video_entries.clear();
@@ -422,18 +434,13 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                         height,
                         selected_layer: layer_id.clone(),
                     });
-                    while let Some(sample) = self.pending_video.pop_front() {
-                        self.pending_bytes -= sample.payload.len();
-                        self.write_video_sample(sample)?;
+                    while let Some((info, payload)) = self.pending_video.pop_front() {
+                        self.pending_bytes -= payload.len();
+                        self.write_video_sample(&info, &payload)?;
                     }
                 } else {
-                    if let Some(existing) = &self.video_cfg
-                        && existing.codec != next_codec
-                    {
-                        return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                            "incompatible mid-stream video codec change ({:?} -> {:?})",
-                            existing.codec, next_codec
-                        )));
+                    if let Some(existing) = &self.video_cfg {
+                        require_codec(existing.codec, next_codec)?;
                     }
                     if let Some(pos) = self.video_entries.iter().position(|e| *e == entry) {
                         self.video_active_desc_index =
@@ -452,6 +459,12 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             }
             MediaFrame::AudioConfig { config, .. } => {
                 let acfg = build_mux_audio_config(config)?;
+                if let Some((first, _)) = self.pending_audio.front() {
+                    require_codec(first.codec_id, acfg.codec)?;
+                    for (info, _) in &self.pending_audio {
+                        acfg.audio_edit(info)?;
+                    }
+                }
                 if self.audio_samples.is_empty() {
                     self.audio_entries.clear();
                     self.audio_entries.push(acfg.entry.clone());
@@ -463,12 +476,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                     }
                 } else {
                     if let Some(existing) = &self.audio_cfg {
-                        if existing.codec != acfg.codec {
-                            return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                                "incompatible mid-stream audio codec change ({:?} -> {:?})",
-                                existing.codec, acfg.codec
-                            )));
-                        }
+                        require_codec(existing.codec, acfg.codec)?;
                         if existing.timescale != acfg.timescale {
                             return Err(Mp4AdapterError::UnsupportedCodec(format!(
                                 "incompatible mid-stream audio timescale change ({} -> {})",
@@ -491,36 +499,39 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 frame_info,
                 payload,
             } => {
-                if self
-                    .video_cfg
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.selected_layer != frame_info.layer_id)
-                {
-                    return Ok(());
-                }
-                let sample = BufferedSample {
-                    ingested_at: frame_info.ingested_at,
-                    dts_ns: frame_info.timestamp.dts(),
-                    pts_ns: i128::from(frame_info.timestamp.pts()),
-                    is_sync: frame_info.frame_type == FrameType::KeyFrame,
-                    gap_before: false,
-                    intrinsic_duration_ticks: None,
-                    payload: encode_video_sample_payload(payload)?,
-                };
-                if self.video_cfg.is_some() {
-                    self.write_video_sample(sample)?;
+                if let Some(cfg) = &self.video_cfg {
+                    if cfg.selected_layer != frame_info.layer_id {
+                        return Ok(());
+                    }
+                    require_codec(cfg.codec, frame_info.codec_id)?;
                 } else {
-                    self.reserve_pending(self.pending_video.len(), 128, sample.payload.len())?;
-                    self.pending_video.push_back(sample);
+                    self.check_pending_video(frame_info.codec_id, frame_info.layer_id.as_deref())?;
+                }
+                let payload = encode_video_sample_payload(frame_info.codec_id, payload)?;
+                if self.video_cfg.is_some() {
+                    self.write_video_sample(frame_info, &payload)?;
+                } else {
+                    self.reserve_pending(self.pending_video.len(), 128, payload.len())?;
+                    self.pending_video.push_back((frame_info.clone(), payload));
                 }
             }
             MediaFrame::Audio {
                 frame_info,
                 payload,
             } => {
-                if self.audio_cfg.is_some() {
+                if let Some(cfg) = &self.audio_cfg {
+                    require_codec(cfg.codec, frame_info.codec_id)?;
                     self.write_audio_sample(frame_info, payload)?;
                 } else {
+                    if !supports_audio_codec(frame_info.codec_id) {
+                        return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                            "unsupported MP4 audio codec {:?}",
+                            frame_info.codec_id
+                        )));
+                    }
+                    if let Some((first, _)) = self.pending_audio.front() {
+                        require_codec(first.codec_id, frame_info.codec_id)?;
+                    }
                     self.reserve_pending(self.pending_audio.len(), 256, payload.len())?;
                     self.pending_audio
                         .push_back((frame_info.clone(), payload.clone()));
@@ -561,7 +572,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         } else {
             None
         };
-        let audio_plan = if let Some(acfg) = &self.audio_cfg
+        let mut audio_plan = if let Some(acfg) = &self.audio_cfg
             && !self.audio_samples.is_empty()
         {
             Some(prepare_track_timing(
@@ -574,6 +585,23 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             None
         };
 
+        let mut movie_scale = NonZeroU32::new(MOVIE_TIMESCALE).unwrap();
+        if let (Some(plan), Some(edit)) = (&mut audio_plan, self.audio_presentation) {
+            // Keep stts and mdhd on the decode clock. The edit advances only
+            // the first audible PTS and can end partway through the final AU.
+            let available = plan
+                .timings
+                .total_duration
+                .checked_sub(edit.media_time as u64)
+                .filter(|&remaining| remaining > 0)
+                .ok_or_else(|| {
+                    Mp4AdapterError::InvalidSampleTable("recording ended in audio priming".into())
+                })?;
+            plan.first_pts_ns += edit.skip_ns;
+            plan.media_time = edit.media_time;
+            plan.span_ticks = u128::from(edit.duration.min(available));
+            movie_scale = plan.timescale;
+        }
         let movie_first_pts_ns = [
             video_plan.as_ref().map(|p| p.first_pts_ns),
             audio_plan.as_ref().map(|p| p.first_pts_ns),
@@ -589,7 +617,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
         if let (Some(vcfg), Some(plan)) = (&self.video_cfg, video_plan) {
             let timescale = plan.timescale;
-            let (tkhd_duration, edts) = track_presentation(&plan, movie_first_pts_ns)?;
+            let (tkhd_duration, edts) =
+                track_presentation(&plan, movie_first_pts_ns, movie_scale, false)?;
             let SampleTimings {
                 durations,
                 total_duration: media_duration_ticks,
@@ -676,7 +705,12 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         }
 
         if let (Some(acfg), Some(plan)) = (&self.audio_cfg, audio_plan) {
-            let (tkhd_duration, edts) = track_presentation(&plan, movie_first_pts_ns)?;
+            let (tkhd_duration, edts) = track_presentation(
+                &plan,
+                movie_first_pts_ns,
+                movie_scale,
+                self.audio_presentation.is_some(),
+            )?;
             let SampleTimings {
                 durations,
                 total_duration: media_duration_ticks,
@@ -742,7 +776,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
 
         let mvhd = MovieHeaderBox {
             full_header: FullBoxHeader::new(u8::from(max_movie_duration > u64::from(u32::MAX)), 0),
-            timescale: NonZeroU32::new(MOVIE_TIMESCALE).expect("non-zero"),
+            timescale: movie_scale,
             duration: max_movie_duration,
             next_track_id,
             ..MovieHeaderBox::default()

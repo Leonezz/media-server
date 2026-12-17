@@ -403,12 +403,39 @@ fn extract_top_level_boxes(raw: &[u8]) -> Vec<(FourCC, Bytes)> {
     out
 }
 
+fn aac_config() -> MediaFrame {
+    use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
+    let asc = AudioSpecificConfig::decode_exact(Bytes::from_static(&[0x11, 0x90])).unwrap();
+    let config = AudioConfig::from(asc);
+    MediaFrame::AudioConfig {
+        timestamp_nano: 0,
+        audio_format: config.audio_format().unwrap(),
+        config: Box::new(config),
+    }
+}
+
+fn aac_frame(ts_ns: u64, ch: ChannelLayout) -> MediaFrame {
+    MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            AudioCodecCommon::AAC,
+            FrameType::KeyFrame,
+            SampleRate::Hz48000,
+            SampleFormat::S16,
+            ch,
+            ts_ns,
+        ),
+        payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
+    }
+}
+
 #[path = "adapter_tests/cmaf.rs"]
 mod cmaf;
 #[path = "adapter_tests/config.rs"]
 mod config;
 #[path = "adapter_tests/demux.rs"]
 mod demux;
+#[path = "adapter_tests/descriptions.rs"]
+mod descriptions;
 #[path = "adapter_tests/fragments.rs"]
 mod fragments;
 #[path = "adapter_tests/gaps.rs"]

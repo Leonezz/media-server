@@ -1,0 +1,638 @@
+//! One selection and description state for indexed files and both streaming readers.
+use std::{num::NonZeroU64, sync::Arc};
+
+use bytes::Bytes;
+use codec_common::{
+    FrameType, MediaFrameTimestamp,
+    audio::{AudioCodecCommon, AudioFrameInfo},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+};
+use media_core::MediaFrame;
+use mp4_formats::boxes::{HandlerType, MovieBox, MovieFragmentBox, TrackBox, TrackExtendsBox};
+use wire_codec::NaluPackaging;
+
+use super::{Mp4DemuxConfig, Mp4FileInfo};
+use crate::{
+    errors::{Mp4AdapterError, Mp4AdapterResult},
+    fragment::{FragmentSample, FragmentTrackKind, TrackFragmentDefaults, resolve_moof_samples},
+    timeline::{
+        IndexedSample, PresentationEdit, compute_edit_shift_ns, expand_track_samples,
+        normalize_timelines, ticks_to_ns,
+    },
+    track::{
+        DecodedTrackConfig, build_stream_metadata, decode_sample_entry, extract_inband_h264_config,
+        extract_inband_hevc_config,
+    },
+};
+
+// Description tables are immutable and shared with a pending fragment. Only the
+// active index, in-band overrides and decode clocks move at a fragment boundary.
+#[derive(Clone)]
+struct SelectedTrack {
+    descriptions: Arc<[DecodedTrackConfig]>,
+    active_slot: usize,
+    inband_config: Option<Arc<VideoConfig>>,
+    edit: Option<PresentationEdit>,
+    frag: TrackFragmentDefaults,
+}
+
+impl SelectedTrack {
+    fn new(
+        moov: &MovieBox,
+        trak: &TrackBox,
+        descriptions: Vec<DecodedTrackConfig>,
+        read_sample_tables: bool,
+    ) -> Mp4AdapterResult<Self> {
+        let track_id = trak.tkhd.track_id;
+        let stbl = &trak.mdia.minf.stbl;
+        let trex = moov
+            .mvex
+            .as_ref()
+            .and_then(|m| m.trex_for_track(track_id))
+            .copied();
+        let stbl_end_dts_ticks = sum_stts_ticks(trak);
+        let frag = TrackFragmentDefaults {
+            track_id,
+            timescale: trak.mdia.mdhd.timescale,
+            edit_shift_ns: compute_edit_shift_ns(trak, moov.mvhd.timescale),
+            next_dts_ticks: stbl_end_dts_ticks,
+            stsd_entry_count: u32::try_from(descriptions.len()).unwrap_or(u32::MAX),
+        };
+        // A hybrid file starts on its first chunk. Streaming readers begin
+        // directly on fragments, where trex supplies the default for tfhd.
+        let index = stbl
+            .stsc
+            .entries
+            .first()
+            .filter(|_| read_sample_tables && stbl.stsz.sample_count() != 0)
+            .map(|entry| entry.sample_description_index.get())
+            .or_else(|| trex.map(|t| t.default_sample_description_index))
+            .unwrap_or(1);
+        let initial_slot = frag.description_slot(index)?;
+        Ok(Self {
+            descriptions: descriptions.into(),
+            active_slot: initial_slot,
+            inband_config: None,
+            edit: PresentationEdit::from_track(trak, moov.mvhd.timescale, stbl_end_dts_ticks),
+            frag,
+        })
+    }
+
+    fn description(&self) -> &DecodedTrackConfig {
+        &self.descriptions[self.active_slot]
+    }
+
+    fn config_frame(&self, timestamp_nano: u64) -> MediaFrame {
+        match self.description() {
+            DecodedTrackConfig::Video { config, .. } => MediaFrame::VideoConfig {
+                timestamp_nano,
+                config: Box::new(self.inband_config.as_deref().unwrap_or(config).clone()),
+                layer_id: None,
+            },
+            DecodedTrackConfig::Audio { config, format, .. } => MediaFrame::AudioConfig {
+                timestamp_nano,
+                audio_format: *format,
+                config: Box::new(config.clone()),
+            },
+        }
+    }
+
+    fn build_frame(
+        &mut self,
+        raw: Bytes,
+        sample: IndexedSample,
+        flags_explicit: bool,
+        timeline_shift_ns: i128,
+    ) -> Mp4AdapterResult<(Option<MediaFrame>, MediaFrame)> {
+        let slot = self
+            .frag
+            .description_slot(sample.sample_description_index)?;
+        let changed = slot != self.active_slot;
+        let dts_ns = u64::try_from(sample.dts_ns.max(0)).map_err(|_| {
+            Mp4AdapterError::InvalidSampleTable("sample DTS exceeds u64 nanoseconds".into())
+        })?;
+        let mut emit_config = changed;
+        let frame = match &self.descriptions[slot] {
+            DecodedTrackConfig::Video {
+                codec,
+                config,
+                nalu_len_size,
+                inband_parameter_sets,
+                ..
+            } => {
+                let pts_ns = u64::try_from(sample.pts_ns.max(0)).map_err(|_| {
+                    Mp4AdapterError::InvalidSampleTable("sample PTS exceeds u64 nanoseconds".into())
+                })?;
+                let unit = codec_common::video::reader::parse_nal_units_zero_copy(
+                    raw,
+                    *codec,
+                    NaluPackaging::LengthPrefixed {
+                        len_bytes: nalu_len_size.unwrap_or(4),
+                    },
+                )?;
+                if changed {
+                    self.inband_config = None;
+                }
+                if *inband_parameter_sets {
+                    let updated = match &unit {
+                        VideoFrameUnit::H264 { nal_units } => extract_inband_h264_config(nal_units),
+                        VideoFrameUnit::Hevc { nal_units } => extract_inband_hevc_config(nal_units),
+                        _ => None,
+                    };
+                    if let Some(new_config) = updated
+                        && !self
+                            .inband_config
+                            .as_deref()
+                            .unwrap_or(config)
+                            .same_decoder_config(&new_config)
+                    {
+                        self.inband_config = Some(Arc::new(new_config));
+                        emit_config = true;
+                    }
+                }
+                let is_key = unit.has_idr()
+                    || (sample.is_sync
+                        && (flags_explicit
+                            || !matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC)));
+                let frame_type = if is_key {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                };
+                MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        *codec,
+                        frame_type,
+                        MediaFrameTimestamp::new(pts_ns, dts_ns),
+                    ),
+                    payload: unit,
+                }
+            }
+            DecodedTrackConfig::Audio { codec, format, .. } => {
+                let mut frame_info = AudioFrameInfo::new(
+                    *codec,
+                    FrameType::CodedFrames,
+                    format.sample_rate,
+                    format.sample_format,
+                    format.channels,
+                    dts_ns,
+                );
+                frame_info.duration_nano = NonZeroU64::new(sample.duration_ns);
+                // This hint belongs to the first encoded packet only. A
+                // receiver joining at a later tfdt must not skip it again.
+                if *codec == AudioCodecCommon::AAC
+                    && sample.dts_ns == self.frag.edit_shift_ns + timeline_shift_ns
+                    && let Some(edit) = self.edit
+                {
+                    frame_info.presentation = edit.audio(format.sample_rate.as_hz())?;
+                }
+                MediaFrame::Audio {
+                    frame_info,
+                    payload: raw,
+                }
+            }
+        };
+        self.active_slot = slot;
+        Ok((emit_config.then(|| self.config_frame(dts_ns)), frame))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DemuxTracks {
+    video: Option<SelectedTrack>,
+    audio: Option<SelectedTrack>,
+    all_trex: Arc<[TrackExtendsBox]>,
+    timeline_shift_ns: Option<i128>,
+}
+
+pub(super) struct IndexedTracks {
+    pub(super) tracks: DemuxTracks,
+    pub(super) file_info: Mp4FileInfo,
+    pub(super) startup_frames: Vec<MediaFrame>,
+    pub(super) video_samples: Vec<IndexedSample>,
+    pub(super) audio_samples: Vec<IndexedSample>,
+}
+
+impl DemuxTracks {
+    fn new(
+        moov: &MovieBox,
+        config: &Mp4DemuxConfig,
+        read_sample_tables: bool,
+    ) -> Mp4AdapterResult<Self> {
+        let select = |include, handler, id, label| {
+            if !include {
+                return Ok(None);
+            }
+            select_track(&moov.tracks, handler, id, label)?
+                .map(|(track, desc)| SelectedTrack::new(moov, track, desc, read_sample_tables))
+                .transpose()
+        };
+        let video = select(
+            config.include_video,
+            HandlerType::Video,
+            config.video_track_id,
+            "video",
+        )?;
+        let audio = select(
+            config.include_audio,
+            HandlerType::Audio,
+            config.audio_track_id,
+            "audio",
+        )?;
+        if video.is_none() && audio.is_none() {
+            return Err(Mp4AdapterError::NoSupportedTracks);
+        }
+        Ok(Self {
+            video,
+            audio,
+            all_trex: moov
+                .mvex
+                .as_ref()
+                .map(|m| Arc::from(m.trexs.as_slice()))
+                .unwrap_or_default(),
+            timeline_shift_ns: None,
+        })
+    }
+
+    pub(super) fn open_file(
+        moov: &MovieBox,
+        config: &Mp4DemuxConfig,
+        major_brand: Option<String>,
+        is_fragmented: bool,
+        file_len: u64,
+    ) -> Mp4AdapterResult<IndexedTracks> {
+        let mut tracks = Self::new(moov, config, true)?;
+        let expand = |selected: Option<&SelectedTrack>| {
+            let Some(selected) = selected else {
+                return Ok(Vec::new());
+            };
+            let trak = moov
+                .tracks
+                .iter()
+                .find(|t| t.tkhd.track_id == selected.frag.track_id)
+                .expect("selected track exists");
+            expand_track_samples(trak, moov.mvhd.timescale, Some(file_len))
+        };
+        let mut video_samples = expand(tracks.video.as_ref())?;
+        let mut audio_samples = expand(tracks.audio.as_ref())?;
+        let (file_info, startup_frames) = tracks.startup(
+            moov,
+            major_brand,
+            is_fragmented,
+            &video_samples,
+            &audio_samples,
+        )?;
+        // Normalizing decode preroll for unsigned MediaFrame timestamps must
+        // not add to movie presentation duration.
+        if !video_samples.is_empty() || !audio_samples.is_empty() {
+            tracks.timeline_shift_ns = Some(normalize_timelines(&mut [
+                &mut video_samples,
+                &mut audio_samples,
+            ]));
+        }
+        Ok(IndexedTracks {
+            tracks,
+            video_samples,
+            audio_samples,
+            file_info,
+            startup_frames,
+        })
+    }
+
+    pub(crate) fn open_stream(
+        moov: &MovieBox,
+        config: &Mp4DemuxConfig,
+        major_brand: Option<String>,
+    ) -> Mp4AdapterResult<(Self, Mp4FileInfo, Vec<MediaFrame>)> {
+        if !moov.has_mvex()
+            && moov
+                .tracks
+                .iter()
+                .any(|t| t.mdia.minf.stbl.stsz.sample_count() > 0)
+        {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "non-fragmented MP4 with sample tables requires seekable file input".into(),
+            ));
+        }
+        let tracks = Self::new(moov, config, false)?;
+        let (file_info, frames) = tracks.startup(moov, major_brand, true, &[], &[])?;
+        Ok((tracks, file_info, frames))
+    }
+
+    fn startup(
+        &self,
+        moov: &MovieBox,
+        major_brand: Option<String>,
+        is_fragmented: bool,
+        video_samples: &[IndexedSample],
+        audio_samples: &[IndexedSample],
+    ) -> Mp4AdapterResult<(Mp4FileInfo, Vec<MediaFrame>)> {
+        let duration_ns = compute_duration_ns(
+            moov,
+            [
+                (self.video.as_ref(), video_samples),
+                (self.audio.as_ref(), audio_samples),
+            ],
+        )?;
+        let total_dur: u128 = video_samples
+            .iter()
+            .map(|s| u128::from(s.duration_ns))
+            .sum();
+        let frame_rate = if total_dur == 0 {
+            None
+        } else {
+            Some(video_samples.len() as f64 * 1_000_000_000.0 / total_dur as f64)
+        };
+        let metadata = build_stream_metadata(
+            self.video.as_ref().map(SelectedTrack::description),
+            self.audio.as_ref().map(SelectedTrack::description),
+            frame_rate,
+            (duration_ns > 0).then_some(duration_ns as f64 / 1_000_000_000.0),
+        );
+        let info = Mp4FileInfo {
+            major_brand,
+            duration_ns,
+            is_fragmented,
+            video_track_id: self.video.as_ref().map(|t| t.frag.track_id),
+            video_codec: metadata.video_codec,
+            width: metadata.width,
+            height: metadata.height,
+            audio_track_id: self.audio.as_ref().map(|t| t.frag.track_id),
+            audio_codec: metadata.audio_codec,
+            sample_rate: metadata.audio_sample_rate,
+            channels: metadata.audio_channels,
+            total_video_samples: video_samples.len(),
+            total_audio_samples: audio_samples.len(),
+            has_b_frames: video_samples.iter().any(|s| s.pts_ns != s.dts_ns),
+        };
+        let mut frames = Vec::with_capacity(3);
+        frames.push(MediaFrame::Metadata {
+            timestamp_nano: 0,
+            metadata: Box::new(metadata),
+        });
+        frames.extend(
+            self.video
+                .iter()
+                .chain(&self.audio)
+                .map(|track| track.config_frame(0)),
+        );
+        Ok((info, frames))
+    }
+
+    pub(super) fn track_id(&self, kind: FragmentTrackKind) -> u32 {
+        match kind {
+            FragmentTrackKind::Video => self.video.as_ref(),
+            FragmentTrackKind::Audio => self.audio.as_ref(),
+        }
+        .expect("only selected tracks produce samples")
+        .frag
+        .track_id
+    }
+
+    pub(super) fn decode_sample(
+        &mut self,
+        fs: FragmentSample,
+        raw: Bytes,
+    ) -> Mp4AdapterResult<(Option<MediaFrame>, MediaFrame)> {
+        let track = match fs.kind {
+            FragmentTrackKind::Video => self.video.as_mut(),
+            FragmentTrackKind::Audio => self.audio.as_mut(),
+        }
+        .expect("only selected tracks produce samples");
+        track.build_frame(
+            raw,
+            fs.sample,
+            fs.flags_explicit,
+            self.timeline_shift_ns.unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn trex(&self) -> &[TrackExtendsBox] {
+        &self.all_trex
+    }
+
+    pub(crate) fn prepare_fragment(
+        &self,
+        moof: &MovieFragmentBox,
+        box_start: u64,
+    ) -> Mp4AdapterResult<PendingFragment> {
+        let mut tracks = self.clone();
+        let samples = resolve_moof_samples(
+            moof,
+            box_start,
+            tracks.video.as_mut().map(|t| &mut t.frag),
+            tracks.audio.as_mut().map(|t| &mut t.frag),
+            &tracks.all_trex,
+        )?;
+        let mut pending = PendingFragment { tracks, samples };
+        if pending.has_payload() {
+            let shift = *pending.tracks.timeline_shift_ns.get_or_insert_with(|| {
+                -pending
+                    .samples
+                    .iter()
+                    .map(|s| s.sample.dts_ns.min(s.sample.pts_ns))
+                    .min()
+                    .unwrap_or(0)
+                    .min(0)
+            });
+            if shift != 0 {
+                for s in &mut pending.samples {
+                    s.sample.dts_ns += shift;
+                    s.sample.pts_ns += shift;
+                }
+            }
+        }
+        Ok(pending)
+    }
+}
+
+// A streaming reader commits both the frame batch and the candidate state only
+// after the complete mdat has decoded, including every selected track.
+pub(crate) struct PendingFragment {
+    pub(super) tracks: DemuxTracks,
+    pub(super) samples: Vec<FragmentSample>,
+}
+
+impl PendingFragment {
+    pub(crate) fn has_payload(&self) -> bool {
+        self.samples.iter().any(|s| s.sample.size != 0)
+    }
+
+    // A moof with no payload can still establish tfdt for the next fragment.
+    pub(crate) fn finish_empty(self) -> DemuxTracks {
+        debug_assert!(!self.has_payload());
+        self.tracks
+    }
+
+    pub(crate) fn decode_mdat(
+        mut self,
+        payload_start: u64,
+        payload: Bytes,
+        out: &mut Vec<MediaFrame>,
+    ) -> Mp4AdapterResult<DemuxTracks> {
+        let payload_end = payload_start
+            .checked_add(payload.len() as u64)
+            .ok_or_else(|| Mp4AdapterError::InvalidFragment("mdat end offset overflow".into()))?;
+        for fs in self.samples {
+            let end = fs
+                .sample
+                .file_offset
+                .checked_add(u64::from(fs.sample.size))
+                .ok_or_else(|| Mp4AdapterError::InvalidFragment("sample offset overflow".into()))?;
+            if fs.sample.file_offset < payload_start || end > payload_end {
+                return Err(Mp4AdapterError::InvalidFragment(format!(
+                    "fragment sample range [{}, {}) outside mdat [{}, {})",
+                    fs.sample.file_offset, end, payload_start, payload_end
+                )));
+            }
+            let rel = (fs.sample.file_offset - payload_start) as usize;
+            let raw = payload.slice(rel..rel + fs.sample.size as usize);
+            let (config, frame) = self.tracks.decode_sample(fs, raw)?;
+            out.extend(config);
+            out.push(frame);
+        }
+        Ok(self.tracks)
+    }
+}
+
+fn sum_stts_ticks(track: &TrackBox) -> u64 {
+    track
+        .mdia
+        .minf
+        .stbl
+        .stts
+        .entries
+        .iter()
+        .fold(0u64, |acc, e| {
+            acc.saturating_add(u64::from(e.sample_count).saturating_mul(u64::from(e.sample_delta)))
+        })
+}
+
+fn decode_track_stsd_entries(
+    trak: &TrackBox,
+    desired_handler: HandlerType,
+) -> Mp4AdapterResult<Vec<DecodedTrackConfig>> {
+    let id = trak.tkhd.track_id;
+    if trak.mdia.minf.stbl.stsd.entries.is_empty() {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "track {id} has empty stsd"
+        )));
+    }
+    let mut decoded_entries = Vec::with_capacity(trak.mdia.minf.stbl.stsd.entries.len());
+    for entry in &trak.mdia.minf.stbl.stsd.entries {
+        let decoded = decode_sample_entry(entry)?;
+        let matches_handler = matches!(
+            (&desired_handler, &decoded),
+            (HandlerType::Video, DecodedTrackConfig::Video { .. })
+                | (HandlerType::Audio, DecodedTrackConfig::Audio { .. })
+        );
+        if !matches_handler {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {id} stsd entry does not match handler {:?}",
+                trak.mdia.hdlr.handler_type
+            )));
+        }
+        decoded_entries.push(decoded);
+    }
+    Ok(decoded_entries)
+}
+
+fn select_track<'a>(
+    tracks: &'a [TrackBox],
+    desired_handler: HandlerType,
+    explicit_id: Option<u32>,
+    label: &'static str,
+) -> Mp4AdapterResult<Option<(&'a TrackBox, Vec<DecodedTrackConfig>)>> {
+    if let Some(id) = explicit_id {
+        let trak = tracks
+            .iter()
+            .find(|t| t.tkhd.track_id == id)
+            .ok_or(Mp4AdapterError::TrackNotFound(id))?;
+        if trak.mdia.hdlr.handler_type != desired_handler {
+            return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                "requested {label} track {id} has handler {:?}",
+                trak.mdia.hdlr.handler_type
+            )));
+        }
+        let decoded = decode_track_stsd_entries(trak, desired_handler)?;
+        return Ok(Some((trak, decoded)));
+    }
+
+    let mut last_err: Option<Mp4AdapterError> = None;
+    // Prefer enabled tracks first, then fall back to disabled tracks of the same handler.
+    for prefer_enabled in [true, false] {
+        for trak in tracks {
+            if trak.mdia.hdlr.handler_type != desired_handler {
+                continue;
+            }
+            if prefer_enabled && !trak.tkhd.is_enabled() {
+                continue;
+            }
+            if trak.mdia.minf.stbl.stsd.entries.is_empty() {
+                continue;
+            }
+            match decode_track_stsd_entries(trak, desired_handler) {
+                Ok(decoded) => return Ok(Some((trak, decoded))),
+                Err(err) => {
+                    tracing::debug!(
+                        track_id = trak.tkhd.track_id,
+                        %err,
+                        "skipping unsupported MP4 track"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        tracing::warn!(%err, "no supported {label} track could be decoded");
+    }
+    Ok(None)
+}
+
+fn compute_duration_ns(
+    moov: &MovieBox,
+    tracks: [(Option<&SelectedTrack>, &[IndexedSample]); 2],
+) -> Mp4AdapterResult<u64> {
+    // mvhd is already expressed on the edited movie timeline. When its
+    // duration is unknown, prefer mehd, then use the latest presentation end
+    // across all samples (decode order need not match presentation order).
+    let known = |version: u8, duration: u64| {
+        let unknown = if version == 0 {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        (duration != 0 && duration != unknown).then_some(duration)
+    };
+    let duration = known(moov.mvhd.full_header.version, moov.mvhd.duration).or_else(|| {
+        let mehd = moov.mvex.as_ref()?.mehd.as_ref()?;
+        known(mehd.full_header.version, mehd.fragment_duration)
+    });
+    let end = match duration {
+        Some(ticks) => ticks_to_ns(i128::from(ticks), moov.mvhd.timescale),
+        None => {
+            let mut end = 0;
+            for (track, samples) in tracks {
+                let Some(track) = track else { continue };
+                let sample_end = samples
+                    .iter()
+                    .map(|s| s.pts_ns + i128::from(s.duration_ns))
+                    .max();
+                let track_end = match (sample_end, track.edit.map(|edit| edit.end_ns)) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(end), None) | (None, Some(end)) => end,
+                    // No finite bound for this track at init.
+                    (None, None) if moov.has_mvex() => return Ok(0),
+                    (None, None) => continue,
+                };
+                end = end.max(track_end);
+            }
+            end
+        }
+    };
+    u64::try_from(end).map_err(|_| {
+        Mp4AdapterError::InvalidSampleTable("movie duration exceeds u64 nanoseconds".into())
+    })
+}

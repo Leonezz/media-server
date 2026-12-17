@@ -1,6 +1,58 @@
 use std::num::NonZeroU32;
 
+use mp4_formats::{
+    boxes::{EditBox, EditListBox, EditListEntry},
+    header::FullBoxHeader,
+};
+
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
+
+#[derive(Clone, Copy)]
+pub(crate) struct AudioEdit {
+    pub(super) media_time: i64,
+    pub(super) skip_ns: i128,
+    pub(super) duration: u64,
+}
+
+pub(super) fn presentation_delay(
+    start_ns: i128,
+    movie_start_ns: i128,
+    scale: NonZeroU32,
+) -> Mp4AdapterResult<u64> {
+    let delay = start_ns
+        .checked_sub(movie_start_ns)
+        .and_then(|ns| u64::try_from(ns).ok())
+        .ok_or_else(|| Mp4AdapterError::InvalidSampleTable("track delay overflow".into()))?;
+    Ok(rescale_ns_to_ticks(delay, scale.get()))
+}
+
+/// Media time is measured in track ticks. Delay and duration use the movie
+/// clock and must retain the sample precision of an explicit audio trim.
+pub(super) fn edit_box(delay: u64, duration: u64, media_time: i64) -> EditBox {
+    let use_v1 = delay > u64::from(u32::MAX)
+        || duration > u64::from(u32::MAX)
+        || media_time > i64::from(i32::MAX);
+    let mut entries = Vec::with_capacity(2);
+    if delay != 0 {
+        entries.push(EditListEntry {
+            segment_duration: delay,
+            media_time: -1,
+            media_rate_integer: 1,
+            media_rate_fraction: 0,
+        });
+    }
+    entries.push(EditListEntry {
+        segment_duration: duration,
+        media_time,
+        media_rate_integer: 1,
+        media_rate_fraction: 0,
+    });
+    let elst = EditListBox {
+        full_header: FullBoxHeader::new(u8::from(use_v1), 0),
+        entries,
+    };
+    EditBox { elst }
+}
 
 #[inline]
 pub(super) fn rescale_ns_to_ticks(ns: u64, timescale: u32) -> u64 {

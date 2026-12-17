@@ -621,6 +621,7 @@ fn mp4_elst_no_spurious_empty_edit_zero_drift_negative_ct_av_sync_and_stts_overf
     assert_eq!(edits1[0].segment_duration, 100);
 
     let mut demux1 = Mp4Demuxer::open(Cursor::new(&bytes1), Mp4DemuxConfig::default()).unwrap();
+    assert_eq!(demux1.file_info().duration_ns, 100_000_000);
     let mut pass1_frames = Vec::new();
     let mut pass1_ts = Vec::new();
     while let Some(f) = demux1.next_frame().unwrap() {
@@ -629,6 +630,10 @@ fn mp4_elst_no_spurious_empty_edit_zero_drift_negative_ct_av_sync_and_stts_overf
         }
         pass1_frames.push(f);
     }
+    assert!(matches!(
+        pass1_frames.first(),
+        Some(MediaFrame::Metadata { metadata, .. }) if metadata.duration == Some(0.1)
+    ));
     assert_eq!(
         pass1_ts,
         vec![
@@ -716,6 +721,7 @@ fn mp4_elst_no_spurious_empty_edit_zero_drift_negative_ct_av_sync_and_stts_overf
     assert_eq!(a_edits[1].media_time, 0);
 
     let mut av_demux = Mp4Demuxer::open(Cursor::new(av_bytes), Mp4DemuxConfig::default()).unwrap();
+    assert_eq!(av_demux.file_info().duration_ns, 134_000_000);
     let mut v_demux_ts = Vec::new();
     let mut a_demux_ts = Vec::new();
     while let Some(f) = av_demux.next_frame().unwrap() {

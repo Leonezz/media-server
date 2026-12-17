@@ -40,7 +40,20 @@ pub struct Mp4MuxStats {
     pub fragments_written: u64,
 }
 
-pub(crate) fn encode_video_sample_payload(payload: &VideoFrameUnit) -> Mp4AdapterResult<Bytes> {
+fn require_codec<C: PartialEq + std::fmt::Debug>(expected: C, actual: C) -> Mp4AdapterResult<()> {
+    if expected != actual {
+        return Err(Mp4AdapterError::UnsupportedCodec(format!(
+            "MP4 track expects {expected:?}, received {actual:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn encode_video_sample_payload(
+    codec: VideoCodecCommon,
+    payload: &VideoFrameUnit,
+) -> Mp4AdapterResult<Bytes> {
+    require_codec(codec, payload.codec_id())?;
     // Emitted `avcC`/`hvcC` records are always normalized to 4-byte NALU length prefixes.
     let packaging = NaluPackaging::LengthPrefixed { len_bytes: 4 };
     let mut buf = BytesMut::new();
@@ -84,6 +97,27 @@ pub(crate) struct MuxAudioConfig {
 }
 
 impl MuxAudioConfig {
+    fn audio_edit(&self, info: &AudioFrameInfo) -> Mp4AdapterResult<Option<timing::AudioEdit>> {
+        let Some(window) = info.presentation else {
+            return Ok(None);
+        };
+        if self.codec != AudioCodecCommon::AAC
+            || info.format.sample_rate.as_hz() != self.timescale.get()
+        {
+            return Err(Mp4AdapterError::InvalidSampleTable(
+                "audio presentation requires the configured AAC sample clock".into(),
+            ));
+        }
+        let media_time = i64::try_from(window.skip_samples).map_err(|_| {
+            Mp4AdapterError::InvalidSampleTable("audio priming exceeds i64 ticks".into())
+        })?;
+        Ok(Some(timing::AudioEdit {
+            media_time,
+            skip_ns: timing::rescale_signed_ticks_to_ns(i128::from(media_time), self.timescale)?,
+            duration: window.play_samples.get(),
+        }))
+    }
+
     /// Trim encoder padding without interpreting a timestamp gap as a longer packet.
     fn sample_ticks(&self, info: &AudioFrameInfo, payload: &[u8]) -> u32 {
         let packet = if self.is_opus {

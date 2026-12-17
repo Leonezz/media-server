@@ -3,10 +3,10 @@ use std::num::NonZeroU32;
 use bytes::{Bytes, BytesMut};
 use mp4_formats::{
     boxes::{
-        ChunkOffsetBox, FileTypeBox, HandlerBox, MediaBox, MediaHeaderBox, MediaInformationBox,
-        MovieBox, MovieExtendsBox, MovieExtendsHeaderBox, MovieFragmentBox, MovieFragmentHeaderBox,
-        MovieHeaderBox, SampleDescriptionBox, SampleEntry, SampleFlags, SampleSizeBox,
-        SampleSizeMode, SampleTableBox, SampleToChunkBox, TimeToSampleBox, TrackBox,
+        ChunkOffsetBox, EditBox, FileTypeBox, HandlerBox, MediaBox, MediaHeaderBox,
+        MediaInformationBox, MovieBox, MovieExtendsBox, MovieExtendsHeaderBox, MovieFragmentBox,
+        MovieFragmentHeaderBox, MovieHeaderBox, SampleDescriptionBox, SampleEntry, SampleFlags,
+        SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox, TimeToSampleBox, TrackBox,
         TrackExtendsBox, TrackFragmentBox, TrackHeaderBox,
     },
     fourcc::FourCC,
@@ -61,10 +61,27 @@ pub fn encode_styp_box() -> Mp4AdapterResult<Bytes> {
     Ok(encode_box(FourCC::STYP, &styp)?)
 }
 
+pub(super) struct InitEdits {
+    pub(super) movie_scale: NonZeroU32,
+    pub(super) video: Option<EditBox>,
+    pub(super) audio: Option<EditBox>,
+}
+
+impl Default for InitEdits {
+    fn default() -> Self {
+        Self {
+            movie_scale: NonZeroU32::new(MOVIE_TIMESCALE).expect("non-zero"),
+            video: None,
+            audio: None,
+        }
+    }
+}
+
 pub(super) fn build_fragmented_init_segment(
     video_cfg: Option<&MuxVideoConfig>,
     audio_cfg: Option<&MuxAudioConfig>,
     compatible_brands: &[FourCC],
+    edits: InitEdits,
 ) -> Mp4AdapterResult<(Bytes, Option<u32>, Option<u32>)> {
     let mut tracks = Vec::new();
     let mut trexs = Vec::new();
@@ -84,7 +101,7 @@ pub(super) fn build_fragmented_init_segment(
                 0,
             ),
             tref: None,
-            edts: None,
+            edts: edits.video,
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {
                     full_header: FullBoxHeader::new(0, 0),
@@ -119,7 +136,7 @@ pub(super) fn build_fragmented_init_segment(
         tracks.push(TrackBox {
             tkhd: TrackHeaderBox::default_audio(tid, 0),
             tref: None,
-            edts: None,
+            edts: edits.audio,
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {
                     full_header: FullBoxHeader::new(0, 0),
@@ -160,7 +177,7 @@ pub(super) fn build_fragmented_init_segment(
 
     let moov = MovieBox {
         mvhd: MovieHeaderBox {
-            timescale: NonZeroU32::new(MOVIE_TIMESCALE).expect("non-zero"),
+            timescale: edits.movie_scale,
             duration: 0,
             next_track_id,
             ..MovieHeaderBox::default()

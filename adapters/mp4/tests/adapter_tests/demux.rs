@@ -209,6 +209,30 @@ fn interleaved_avc_aac_file(last_audio_ticks: u32) -> Vec<u8> {
 }
 
 #[test]
+fn unknown_movie_duration_uses_edited_presentation_end_instead_of_decode_order() {
+    let mut file = interleaved_avc_aac_file(1024);
+    let (_, moov_bytes) = extract_top_level_boxes(&file).pop().unwrap();
+    file.truncate(file.len() - moov_bytes.len() - 8);
+    let mut moov = MovieBox::decode_exact(moov_bytes).unwrap();
+    let ctts = moov.tracks[0].mdia.minf.stbl.ctts.as_mut().unwrap();
+    let CttsEntries::V1(entries) = &mut ctts.entries else {
+        unreachable!()
+    };
+    // After the 1000-tick edit, the first decoded picture presents last.
+    // Its end is (3000 - 1000 + 1000) / 30000 = 100 ms before DTS normalization.
+    entries[0].sample_offset = 3000;
+    entries[1].sample_offset = 0;
+    for (version, unknown) in [(0, 0), (0, u64::from(u32::MAX)), (1, u64::MAX)] {
+        moov.mvhd.full_header.version = version;
+        moov.mvhd.duration = unknown;
+        let mut wire = file.clone();
+        wire.extend(encode_box(FourCC::MOOV, &moov).unwrap());
+        let demux = Mp4Demuxer::open(Cursor::new(wire), Mp4DemuxConfig::default()).unwrap();
+        assert_eq!(demux.file_info().duration_ns, 100_000_000);
+    }
+}
+
+#[test]
 fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
     let file_bytes = interleaved_avc_aac_file(1024);
     let mut demux = Mp4Demuxer::open(Cursor::new(file_bytes), Mp4DemuxConfig::default()).unwrap();
@@ -527,6 +551,244 @@ fn traced_demux_reports_exact_frames_per_box_and_codec_support_helpers() {
     let total_box_frames: usize = box_events.iter().map(|(_, count)| *count).sum();
     assert!(mdat_frames > 0);
     assert_eq!(total_box_frames, decoded.len());
+}
+
+#[test]
+fn aac_edit_survives_remux_without_exposing_priming_or_padding_as_media() {
+    // Both access units decode to 1024 samples. Only the edit identifies
+    // the audible interval, including a tail that is not a whole millisecond.
+    let mut file = interleaved_avc_aac_file(1024);
+    let (_, payload) = extract_top_level_boxes(&file).pop().unwrap();
+    file.truncate(file.len() - payload.len() - 8);
+    let mut moov = MovieBox::decode_exact(payload).unwrap();
+    moov.tracks.remove(0);
+    moov.mvhd.timescale = NonZeroU32::new(48_000).unwrap();
+    moov.mvhd.duration = 0; // Unknown. A fallback to the last decoded sample would include padding.
+    let audio = &mut moov.tracks[0];
+    audio.mdia.mdhd.duration = 2048;
+    audio.tkhd.duration = 640;
+    audio.edts = Some(EditBox {
+        elst: EditListBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: vec![EditListEntry {
+                segment_duration: 640,
+                media_time: 1024,
+                media_rate_integer: 1,
+                media_rate_fraction: 0,
+            }],
+        },
+    });
+    file.extend(encode_box(FourCC::MOOV, &moov).unwrap());
+    let remux = |wire: Vec<u8>| {
+        let mut source = Mp4Demuxer::open(Cursor::new(wire), Default::default()).unwrap();
+        assert_eq!(source.file_info().duration_ns, 640 * 1_000_000_000 / 48_000);
+        let mut standard = Cursor::new(Vec::new());
+        let mut fragmented = Vec::new();
+        let mut mp4 = Mp4Muxer::new(&mut standard);
+        let mut fmp4 = Fmp4Muxer::new(&mut fragmented, Default::default());
+        while let Some(frame) = source.next_frame().unwrap() {
+            if frame.is_audio() {
+                mp4.write_frame(&frame).unwrap();
+                fmp4.write_frame(&frame).unwrap();
+            }
+        }
+        assert_eq!(mp4.finish().unwrap().audio_frames, 2);
+        assert_eq!(fmp4.finish().unwrap().audio_frames, 2);
+        (standard.into_inner(), fragmented)
+    };
+    let check = |wire: &[u8]| {
+        let moov = extract_top_level_boxes(wire)
+            .into_iter()
+            .find(|(kind, _)| *kind == FourCC::MOOV)
+            .unwrap()
+            .1;
+        let movie = MovieBox::decode_exact(moov).unwrap();
+        let track = &movie.tracks[0];
+        let edit = &track
+            .edts
+            .as_ref()
+            .expect("lost AAC presentation window")
+            .elst
+            .entries;
+        assert_eq!(edit.len(), 1);
+        assert_eq!(edit[0].media_time, 1024);
+        assert_eq!(
+            edit[0].segment_duration * 48_000,
+            640 * u64::from(movie.mvhd.timescale.get())
+        );
+        if !movie.has_mvex() {
+            assert_eq!(movie.mvhd.duration, edit[0].segment_duration);
+            assert_eq!(track.mdia.mdhd.duration, 2048);
+        }
+    };
+    let (standard, fragmented) = remux(file);
+    check(&standard);
+    check(&fragmented);
+    check(&remux(fragmented).0);
+}
+
+#[test]
+fn fragmented_recording_keeps_aac_priming_and_video_reordering_on_separate_clocks() {
+    use codec_common::audio::AudioPresentation;
+    use std::num::NonZeroU64;
+
+    let frames = build_h264_and_opus_test_frames();
+    for (video_dts, audio_dts, cts) in [
+        (21_333_333, 0, 0_i64),
+        (0, 45_333_334, 6_000),
+        (33_333_333, 33_333_333, -3_000),
+    ] {
+        let mut bytes = Vec::new();
+        let mut mux = Fmp4Muxer::new(&mut bytes, Fmp4MuxConfig::default());
+        mux.write_frame(&frames[0]).unwrap();
+        mux.write_frame(&aac_config()).unwrap();
+        for i in 0..3 {
+            let mut video = frames[2].clone();
+            let MediaFrame::Video { frame_info, .. } = &mut video else {
+                unreachable!()
+            };
+            let dts: u64 = video_dts + i * 33_333_333;
+            frame_info.timestamp = MediaFrameTimestamp::new(
+                dts.checked_add_signed(cts * 1_000_000_000 / 90_000)
+                    .unwrap(),
+                dts,
+            );
+            mux.write_frame(&video).unwrap();
+            let mut audio = aac_frame(audio_dts + i * 21_333_333, ChannelLayout::Stereo);
+            let MediaFrame::Audio { frame_info, .. } = &mut audio else {
+                unreachable!()
+            };
+            if i == 0 {
+                frame_info.presentation = Some(AudioPresentation {
+                    skip_samples: 1024,
+                    play_samples: NonZeroU64::new(1901).unwrap(),
+                });
+            }
+            mux.write_frame(&audio).unwrap();
+        }
+        assert_eq!(mux.finish().unwrap().fragments_written, 3);
+        let boxes = extract_top_level_boxes(&bytes);
+        let init = MovieBox::decode_exact(boxes[1].1.clone()).unwrap();
+        let video = &init.tracks[0];
+        let audio = &init.tracks[1];
+        let edits = &audio.edts.as_ref().unwrap().elst.entries;
+        if cts < 0 {
+            assert_eq!(edits.len(), 2);
+            assert_eq!((edits[0].media_time, edits[0].segment_duration), (-1, 2624));
+        } else {
+            assert_eq!(edits.len(), 1);
+        }
+        let trim = edits.last().unwrap();
+        assert_eq!((trim.media_time, trim.segment_duration), (1024, 1901));
+        if cts <= 0 {
+            assert!(video.edts.is_none());
+        } else {
+            let edits = &video.edts.as_ref().unwrap().elst.entries;
+            assert_eq!(edits.len(), 1);
+            assert_eq!((edits[0].media_time, edits[0].segment_duration), (6000, 0));
+        }
+        for (i, (_, raw)) in boxes
+            .into_iter()
+            .filter(|(t, _)| *t == FourCC::MOOF)
+            .enumerate()
+        {
+            let moof = MovieFragmentBox::decode_exact(raw).unwrap();
+            assert_eq!(moof.trafs.len(), 2);
+            let base = |index: usize| moof.trafs[index].tfdt.unwrap().base_media_decode_time;
+            assert_eq!(base(0), i as u64 * 3000 + cts.min(0).unsigned_abs());
+            assert_eq!(base(1), i as u64 * 1024);
+            let offset = moof.trafs[0].truns[0].samples[0].composition_time_offset;
+            assert_eq!(offset.unwrap_or_default(), cts);
+        }
+    }
+}
+
+#[test]
+fn a_finite_input_edit_cannot_end_a_live_publication() {
+    use codec_common::audio::AudioPresentation;
+    use std::num::NonZeroU64;
+
+    let mut packet = aac_frame(0, ChannelLayout::Stereo);
+    let MediaFrame::Audio { frame_info, .. } = &mut packet else {
+        unreachable!()
+    };
+    frame_info.presentation = Some(AudioPresentation {
+        skip_samples: 128,
+        play_samples: NonZeroU64::new(768).unwrap(),
+    });
+    let mut direct = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cmaf = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut stream = Vec::new();
+    let mut events = Vec::new();
+    for frame in [
+        aac_config(),
+        packet,
+        aac_frame(21_333_333, ChannelLayout::Stereo),
+    ] {
+        if let Some(bytes) = direct.push_frame(&frame).unwrap() {
+            stream.extend_from_slice(&bytes);
+        }
+        events.extend(cmaf.push_frame(&frame).unwrap());
+    }
+    if let Some(bytes) = direct.flush().unwrap() {
+        stream.extend_from_slice(&bytes);
+    }
+    events.extend(cmaf.finish().unwrap());
+    let CmafEvent::Init(init) = &events[0] else {
+        panic!("missing CMAF init")
+    };
+    for wire in [stream.as_slice(), init.bytes.as_ref()] {
+        let boxes = extract_top_level_boxes(wire);
+        let movie = MovieBox::decode_exact(boxes[1].1.clone()).unwrap();
+        assert!(movie.tracks[0].edts.is_none());
+    }
+    assert_eq!(direct.stats().audio_frames, 2);
+    assert_eq!(cmaf.stats().audio_frames, 2);
+}
+
+#[test]
+fn invalid_audio_edit_is_rejected_before_a_recording_accepts_the_packet() {
+    use codec_common::audio::AudioPresentation;
+    use std::num::NonZeroU64;
+
+    let mut standard = Cursor::new(Vec::new());
+    let mut fragmented = Vec::new();
+    let mut mp4 = Mp4Muxer::new(&mut standard);
+    let mut fmp4 = Fmp4Muxer::new(&mut fragmented, Default::default());
+    mp4.write_frame(&aac_config()).unwrap();
+    fmp4.write_frame(&aac_config()).unwrap();
+    for (skip_samples, rate) in [(u64::MAX, SampleRate::Hz48000), (1024, SampleRate::Hz44100)] {
+        let mut frame = aac_frame(0, ChannelLayout::Stereo);
+        let MediaFrame::Audio { frame_info, .. } = &mut frame else {
+            unreachable!()
+        };
+        frame_info.format.sample_rate = rate;
+        frame_info.presentation = Some(AudioPresentation {
+            skip_samples,
+            play_samples: NonZeroU64::new(640).unwrap(),
+        });
+        assert!(mp4.write_frame(&frame).is_err());
+        assert!(fmp4.write_frame(&frame).is_err());
+        let mut queued = Cursor::new(Vec::new());
+        let mut pending = Mp4Muxer::new(&mut queued);
+        pending.write_frame(&frame).unwrap();
+        assert!(pending.write_frame(&aac_config()).is_err());
+        assert!(pending.finish().is_err());
+        assert!(queued.into_inner().is_empty());
+    }
+    let valid = aac_frame(0, ChannelLayout::Stereo);
+    mp4.write_frame(&valid).unwrap();
+    fmp4.write_frame(&valid).unwrap();
+    assert_eq!(mp4.finish().unwrap().audio_frames, 1);
+    assert_eq!(fmp4.finish().unwrap().audio_frames, 1);
 }
 
 #[test]
