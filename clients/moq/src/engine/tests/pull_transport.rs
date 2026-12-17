@@ -436,3 +436,363 @@ async fn keepalive_cannot_leave_an_in_session_fetch_response_pending_forever() {
     );
     assert!(!link.client.can_accept_clean_upstream_eof());
 }
+
+#[tokio::test]
+async fn stalled_in_session_fetch_stream_after_fetch_ok_times_out_and_cleans_up() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let _ = link.client.poll_events();
+    let (request, request_id) = link.start_video_fetch();
+    link.accept_fetch(request, request_id);
+    assert!(link.client.fetches.pending());
+
+    let setup_timeout = MoqtEngineConfig::default().setup_timeout;
+    let data = link.peer.streams().open(Dir::Uni).unwrap();
+    let header = UniStreamHeader::Fetch(FetchHeader { request_id });
+    link.write(data, header.encode_to_bytes().unwrap());
+    let object = FetchObjectRecord {
+        group_id: GroupId(0),
+        subgroup_id: SubgroupId(0),
+        object_id: ObjectId(0),
+        publisher_priority: Default::default(),
+        properties: vec![LocProperty::Timestamp(0)],
+        status: ObjectStatus::Normal,
+        payload: make_synthetic_vp8_keyframe(),
+    }
+    .encode_to_bytes()
+    .unwrap();
+
+    // Arrival of a FETCH object before deadline refreshes the stream completion timer.
+    link.now += setup_timeout - Duration::from_secs(1);
+    link.write(data, object);
+    link.exchange();
+    let _ = link.client.poll_events();
+    assert!(link.client.protocol_failure().is_none());
+    assert!(link.client.fetches.pending());
+
+    // Stalling without FIN past the refreshed deadline fails and cleans up unsettled FETCH state.
+    link.now += setup_timeout;
+    link.client.handle_timeout(link.now);
+    let events = link.client.poll_events();
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+        "{events:?}"
+    );
+    assert!(!link.client.fetches.pending());
+    assert!(
+        !link
+            .client
+            .driver
+            .moqt()
+            .unwrap()
+            .has_unsettled_pull_streams()
+    );
+}
+
+#[tokio::test]
+async fn headerless_reset_stream_during_in_session_fetch_cleans_up_unsettled_fetch_state() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let _ = link.client.poll_events();
+    let (request, request_id) = link.start_video_fetch();
+    link.accept_fetch(request, request_id);
+    assert!(link.client.fetches.pending());
+
+    // Peer opens unidirectional stream for FETCH and immediately resets it (QUIC discards header!).
+    let data = link.peer.streams().open(Dir::Uni).unwrap();
+    let reason = VarInt::from_u64(StreamResetErrorCode::InternalError.to_code()).unwrap();
+    link.peer.send_stream(data).reset(reason).unwrap();
+    link.exchange();
+
+    let events = link.client.poll_events();
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+        "{events:?}"
+    );
+    assert!(!link.client.fetches.pending());
+    assert!(
+        !link
+            .client
+            .driver
+            .moqt()
+            .unwrap()
+            .has_unsettled_pull_streams()
+    );
+}
+
+#[tokio::test]
+async fn runtime_layer_switch_to_unknown_or_unanswered_track_times_out_within_setup_timeout() {
+    use moq_formats::msf::{MSF_CATALOG_VERSION, MsfCatalog, MsfCatalogDocument, MsfPackaging};
+
+    // 1. Unknown layer switch on video-only session emits VideoTrack { active: false } and fails at setup_timeout.
+    {
+        let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+        let _ = link.client.poll_events();
+        let setup_timeout = MoqtEngineConfig::default().setup_timeout;
+
+        link.client.select_video_track(link.now, "nonexistent_hd");
+        let switch_evs = link.client.poll_events();
+        assert!(
+            switch_evs
+                .iter()
+                .any(|ev| matches!(ev, MoqClientEngineEvent::VideoTrack { active: false })),
+            "{switch_evs:?}"
+        );
+        assert!(
+            link.client
+                .next_timeout(link.now)
+                .is_some_and(|dl| dl <= link.now + setup_timeout)
+        );
+
+        link.now += setup_timeout;
+        link.client.handle_timeout(link.now);
+        let timeout_evs = link.client.poll_events();
+        assert!(
+            timeout_evs
+                .iter()
+                .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+            "{timeout_evs:?}"
+        );
+    }
+
+    // 2. Runtime switch to a declared second rendition whose SUBSCRIBE_OK is withheld fails at setup_timeout,
+    // and out-of-order FIN subgroup on cancelled track alias does not block clean UpstreamEnded EOF when accepted!
+    {
+        let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+        let _ = link.client.poll_events();
+
+        // Push a two-layer catalog update (`video` + `video_hd`)
+        let two_layer = MsfCatalog {
+            version: MSF_CATALOG_VERSION,
+            generated_at: None,
+            is_complete: Some(true),
+            tracks: vec![
+                MsfTrack {
+                    namespace: None,
+                    name: "video".to_owned(),
+                    packaging: MsfPackaging::Loc,
+                    role: Some(MsfTrackRole::Video),
+                    is_live: true,
+                    stream_mapping: None,
+                    codec: Some(WebCodecsCodec::Vp8),
+                    width: Some(320),
+                    height: Some(180),
+                    framerate: Some(30.0),
+                    bitrate: None,
+                    timescale: Some(1_000_000),
+                    samplerate: None,
+                    channel_config: None,
+                    init_data: None,
+                    render_group: None,
+                    alt_group: None,
+                    depends: Vec::new(),
+                },
+                MsfTrack {
+                    namespace: None,
+                    name: "video_hd".to_owned(),
+                    packaging: MsfPackaging::Loc,
+                    role: Some(MsfTrackRole::Video),
+                    is_live: true,
+                    stream_mapping: None,
+                    codec: Some(WebCodecsCodec::Vp8),
+                    width: Some(1280),
+                    height: Some(720),
+                    framerate: Some(30.0),
+                    bitrate: None,
+                    timescale: Some(1_000_000),
+                    samplerate: None,
+                    channel_config: None,
+                    init_data: None,
+                    render_group: None,
+                    alt_group: None,
+                    depends: Vec::new(),
+                },
+            ],
+        };
+        let cat_json = Bytes::from(
+            MsfCatalogDocument::Snapshot(two_layer)
+                .to_json_vec()
+                .unwrap(),
+        );
+        let cat_uni = link.peer.streams().open(Dir::Uni).unwrap();
+        let mut cat_wire = UniStreamHeader::Subgroup(SubgroupHeader {
+            track_alias: TrackAlias(1),
+            group_id: GroupId(1),
+            subgroup_id_mode: SubgroupIdMode::Zero,
+            publisher_priority: Some(MoqStandardTrackKind::Catalog.default_publisher_priority()),
+            has_properties: false,
+            end_of_group_on_fin: true,
+        })
+        .encode_to_bytes()
+        .unwrap()
+        .to_vec();
+        cat_wire.extend_from_slice(
+            &SubgroupObjectRecord {
+                object_id_delta: 0,
+                properties: Vec::new(),
+                status: ObjectStatus::Normal,
+                payload: cat_json,
+            }
+            .encode_with_to_bytes(false)
+            .unwrap(),
+        );
+        link.write(cat_uni, cat_wire.into());
+        link.peer.send_stream(cat_uni).finish().unwrap();
+        link.exchange();
+        let _ = link.client.poll_events();
+
+        // Switch to `video_hd` -> sends new SUBSCRIBE; server sends an out-of-order closed subgroup
+        // on unconfirmed alias 88 before client switches back to `video`!
+        link.client.select_video_track(link.now, "video_hd");
+        link.exchange();
+        let _hd_req_bi = link.peer.streams().accept(Dir::Bi).unwrap();
+
+        let orphan_uni = link.peer.streams().open(Dir::Uni).unwrap();
+        let mut orphan_wire = UniStreamHeader::Subgroup(SubgroupHeader {
+            track_alias: TrackAlias(88),
+            group_id: GroupId(0),
+            subgroup_id_mode: SubgroupIdMode::Zero,
+            publisher_priority: Some(MoqStandardTrackKind::Video.default_publisher_priority()),
+            has_properties: false,
+            end_of_group_on_fin: true,
+        })
+        .encode_to_bytes()
+        .unwrap()
+        .to_vec();
+        orphan_wire.extend_from_slice(
+            &SubgroupObjectRecord {
+                object_id_delta: 0,
+                properties: Vec::new(),
+                status: ObjectStatus::Normal,
+                payload: make_synthetic_vp8_keyframe(),
+            }
+            .encode_with_to_bytes(false)
+            .unwrap(),
+        );
+        link.write(orphan_uni, orphan_wire.into());
+        link.peer.send_stream(orphan_uni).finish().unwrap();
+        link.exchange();
+
+        // Switch back to `video`, cancelling `video_hd`; server accepts the new `video` SUBSCRIBE:
+        link.client.select_video_track(link.now, "video");
+        link.exchange();
+        let back_bi = link.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::Subscribe(back_req) =
+            RequestStreamMessage::decode_exact(link.received(back_bi)).unwrap()
+        else {
+            panic!("expected SUBSCRIBE(video)");
+        };
+        link.write(
+            back_bi,
+            RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+                request_id: back_req.request_id,
+                track_alias: TrackAlias(2),
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        link.exchange();
+        let _ = link.client.poll_events();
+        assert!(
+            link.client.can_accept_clean_upstream_eof(),
+            "orphaned FIN subgroup from cancelled SUBSCRIBE must not block clean UpstreamEnded EOF"
+        );
+
+        // Now switch to `video_hd` again and withhold SUBSCRIBE_OK past setup_timeout -> must time out!
+        let setup_timeout = MoqtEngineConfig::default().setup_timeout;
+        link.client.select_video_track(link.now, "video_hd");
+        link.exchange();
+        let _ = link.client.poll_events();
+        link.now += setup_timeout;
+        link.client.handle_timeout(link.now);
+        let evs = link.client.poll_events();
+        assert!(
+            evs.iter()
+                .any(|ev| matches!(ev, MoqClientEngineEvent::ProtocolError(_))),
+            "{evs:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn push_and_pull_fetch_remain_in_pending_setup_until_initial_admission() {
+    // 1. Push (PublishNamespace): pending_setup stays Some until PUBLISH_NAMESPACE REQUEST_OK
+    {
+        let mut link = QuicLink::before_setup(MoqPublishMode::PublishNamespace).await;
+        assert!(link.client.pending_setup().is_some());
+        link.complete_setup(RequestId(16));
+        assert!(
+            link.client.pending_setup().is_some(),
+            "SERVER_SETUP alone must not finish PublishNamespace setup before REQUEST_OK"
+        );
+        let ns_bi = link.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::PublishNamespace(ns_req) =
+            RequestStreamMessage::decode_exact(link.received(ns_bi)).unwrap()
+        else {
+            panic!("expected PUBLISH_NAMESPACE");
+        };
+        link.write(
+            ns_bi,
+            RequestStreamMessage::RequestOk(moq_formats::transport::messages::RequestOkMessage {
+                request_id: ns_req.request_id,
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        link.exchange();
+        assert!(
+            link.client.pending_setup().is_none(),
+            "PublishNamespace setup completes on REQUEST_OK without waiting for subscribers"
+        );
+    }
+
+    // 2. PullFetch: pending_setup stays Some until FETCH_OK + catalog SUBSCRIBE_OK
+    {
+        let mut link = QuicLink::before_setup_mode(MoqSessionMode::PullFetch {
+            track_name: "video".to_owned(),
+            start: Location::ZERO,
+            end: Location::ZERO,
+            group_order: GroupOrder::Ascending,
+        })
+        .await;
+        link.complete_setup(RequestId(16));
+        assert!(link.client.pending_setup().is_some());
+
+        let bi0 = link.peer.streams().accept(Dir::Bi).unwrap();
+        let bi1 = link.peer.streams().accept(Dir::Bi).unwrap();
+        let msg0 = RequestStreamMessage::decode_exact(link.received(bi0)).unwrap();
+        let msg1 = RequestStreamMessage::decode_exact(link.received(bi1)).unwrap();
+        let ((cat_bi, cat_id), (fetch_bi, fetch_id)) = match (msg0, msg1) {
+            (RequestStreamMessage::Subscribe(s), RequestStreamMessage::Fetch(f)) => {
+                ((bi0, s.request_id), (bi1, f.request_id))
+            }
+            (RequestStreamMessage::Fetch(f), RequestStreamMessage::Subscribe(s)) => {
+                ((bi1, s.request_id), (bi0, f.request_id))
+            }
+            other => panic!("unexpected PullFetch streams: {other:?}"),
+        };
+
+        link.accept_fetch(fetch_bi, fetch_id);
+        assert!(
+            link.client.pending_setup().is_some(),
+            "PullFetch needing catalog must wait for catalog SUBSCRIBE_OK"
+        );
+
+        link.write(
+            cat_bi,
+            RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
+                request_id: cat_id,
+                track_alias: TrackAlias(1),
+                parameters: Vec::new(),
+            })
+            .encode_to_bytes()
+            .unwrap(),
+        );
+        link.exchange();
+        assert!(link.client.pending_setup().is_none());
+    }
+}

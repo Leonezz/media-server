@@ -4,21 +4,26 @@ use dash_formats::types::{AdaptationSet, ContentType, Period, Representation, Se
 use super::DashPullMode;
 use crate::errors::{DashClientError, DashClientResult};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Selection<'a> {
     pub(super) aset: &'a AdaptationSet,
     pub(super) rep: &'a Representation,
-    pub(super) template: &'a SegmentTemplate,
+    pub(super) template: SegmentTemplate,
 }
 
 impl<'a> Selection<'a> {
-    fn new(aset: &'a AdaptationSet, preferred: Option<&str>) -> DashClientResult<Self> {
+    fn new(
+        period: &'a Period,
+        aset: &'a AdaptationSet,
+        preferred: Option<&str>,
+    ) -> DashClientResult<Self> {
         let rep = pick_representation(aset, preferred);
-        let template = rep
-            .segment_template
-            .as_ref()
-            .or(aset.segment_template.as_ref())
-            .ok_or(DashClientError::MissingSegmentTemplate)?;
+        let template = SegmentTemplate::resolve_hierarchy(
+            period.segment_template.as_ref(),
+            aset.segment_template.as_ref(),
+            rep.segment_template.as_ref(),
+        )
+        .ok_or(DashClientError::MissingSegmentTemplate)?;
         if (template.duration.is_some() || !template.timeline.is_empty())
             && template
                 .media
@@ -36,16 +41,16 @@ impl<'a> Selection<'a> {
         })
     }
 
-    pub(super) fn audio_only(self) -> bool {
+    pub(super) fn audio_only(&self) -> bool {
         is_pure_audio_aset(self.aset)
     }
 
-    pub(super) fn chunked(self, mode: DashPullMode, live: bool) -> bool {
+    pub(super) fn chunked(&self, mode: DashPullMode, live: bool) -> bool {
         live && mode == DashPullMode::AutoLowLatency
             && self.template.availability_time_complete == Some(false)
     }
 
-    pub(super) fn media(self, number: u64, time: u64) -> DashClientResult<String> {
+    pub(super) fn media(&self, number: u64, time: u64) -> DashClientResult<String> {
         self.template
             .resolve_media(&self.rep.id, Some(self.rep.bandwidth), number, Some(time))?
             .filter(|url| !url.trim().is_empty())
@@ -85,7 +90,7 @@ pub(super) fn select_representations_with_audio_for<'a>(
         })
         .ok_or(DashClientError::EmptyManifest)?;
 
-    let primary = Selection::new(primary_aset, preferred_layer)?;
+    let primary = Selection::new(period, primary_aset, preferred_layer)?;
 
     let audio_pair = if !is_muxed_aset(primary_aset) && !is_pure_audio_aset(primary_aset) {
         period
@@ -94,7 +99,7 @@ pub(super) fn select_representations_with_audio_for<'a>(
             .find(|a| {
                 !std::ptr::eq(*a, primary_aset) && !a.representations.is_empty() && is_audio_aset(a)
             })
-            .map(|aset| Selection::new(aset, preferred_audio))
+            .map(|aset| Selection::new(period, aset, preferred_audio))
             .transpose()?
     } else {
         None

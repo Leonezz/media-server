@@ -104,6 +104,7 @@ fn classify_line<'a>(raw: &'a str) -> Line<'a> {
         "#EXT-X-INDEPENDENT-SEGMENTS" => Record::IndependentSegments,
         "#EXT-X-ENDLIST" => Record::Media(Media::EndList),
         "#EXT-X-DISCONTINUITY" => Record::Media(Media::Discontinuity),
+        "#EXT-X-GAP" => Record::Media(Media::Gap(None)),
         _ if !raw.starts_with('#') => Record::Uri,
         _ => match raw.split_once(':') {
             Some(("#EXT-X-VERSION", value)) => Record::Version(value.trim()),
@@ -123,6 +124,7 @@ fn classify_line<'a>(raw: &'a str) -> Line<'a> {
             Some(("#EXT-X-PART-INF", _)) => Record::Media(Media::PartInf),
             Some(("#EXT-X-SKIP", _)) => Record::Media(Media::Skip),
             Some(("#EXT-X-MAP", _)) => Record::Media(Media::Map),
+            Some(("#EXT-X-GAP", value)) => Record::Media(Media::Gap(Some(value))),
             Some(("#EXT-X-PROGRAM-DATE-TIME", value)) => {
                 Record::Media(Media::ProgramDateTime(value.trim()))
             }

@@ -87,7 +87,8 @@ impl From<HttpFmp4SessionError> for HttpServerError {
                 | StreamCenterError::Closed
                 | StreamCenterError::Delivery(_),
             )
-            | E::LookaheadOverflow => StatusCode::SERVICE_UNAVAILABLE,
+            | E::LookaheadOverflow
+            | E::InitTimeout => StatusCode::SERVICE_UNAVAILABLE,
             E::StreamCenterError(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
             E::NoCompatibleTracks
             | E::StreamCenterError(StreamCenterError::TrackUnavailable)

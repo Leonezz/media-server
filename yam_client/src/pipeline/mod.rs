@@ -68,7 +68,8 @@ pub(crate) enum SinkCompletion {
 
 enum SinkKind {
     Local,
-    Recording,
+    Streamed { stop: CancellationToken },
+    Recording { stop: CancellationToken },
     Network { abort: CancellationToken },
 }
 
@@ -93,7 +94,9 @@ impl MediaSinkHandle {
                 SinkKind::Network { .. } => {
                     join_stoppable(self.task, cancel, "stopping network output").await
                 }
-                SinkKind::Local | SinkKind::Recording => join_result(self.task.await),
+                SinkKind::Local | SinkKind::Streamed { .. } | SinkKind::Recording { .. } => {
+                    join_result(self.task.await)
+                }
             }
         };
         (self.tx, join)

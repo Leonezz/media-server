@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use client_utils::tap::{TapUnitId, WireTap};
@@ -24,6 +24,7 @@ struct SelectedTrack {
     id: RequestId,
     video: bool,
     alias: Option<TrackAlias>,
+    response_by: Option<Instant>,
     order: GroupOrder,
     boundary: Option<GroupId>,
     interrupted: bool,
@@ -51,15 +52,54 @@ impl SelectedTrack {
     }
 }
 
-#[derive(Default)]
 pub(super) struct CatalogSelection {
+    response_timeout: Duration,
     request_id: Option<RequestId>,
+    catalog_response_by: Option<Instant>,
+    missing_selection_by: Option<Instant>,
     preferred_video: Option<String>,
     subscriptions: HashMap<String, SelectedTrack>,
     emitted: HashMap<String, Arc<MediaFrame>>,
 }
 
 impl CatalogSelection {
+    pub(super) fn new(response_timeout: Duration) -> Self {
+        Self {
+            response_timeout,
+            request_id: None,
+            catalog_response_by: None,
+            missing_selection_by: None,
+            preferred_video: None,
+            subscriptions: HashMap::new(),
+            emitted: HashMap::new(),
+        }
+    }
+
+    pub(super) fn awaiting_catalog_accept(&self) -> bool {
+        self.catalog_response_by.is_some()
+    }
+
+    pub(super) fn has_missing_selection(&self) -> bool {
+        self.missing_selection_by.is_some()
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.subscriptions
+            .values()
+            .filter_map(|track| track.response_by)
+            .chain(self.catalog_response_by)
+            .chain(self.missing_selection_by)
+            .min()
+    }
+
+    pub(super) fn rejected(&mut self, id: RequestId) {
+        if self.request_id == Some(id) {
+            self.request_id = None;
+            self.catalog_response_by = None;
+        }
+        self.subscriptions.retain(|_, track| track.id != id);
+    }
+
     pub(super) fn video_requests(&self) -> impl Iterator<Item = RequestId> + '_ {
         self.subscriptions
             .values()
@@ -67,6 +107,9 @@ impl CatalogSelection {
     }
 
     pub(super) fn accepted(&mut self, name: &str, id: RequestId, alias: TrackAlias) -> bool {
+        if self.request_id == Some(id) {
+            self.catalog_response_by = None;
+        }
         let Some(track) = self
             .subscriptions
             .get_mut(name)
@@ -75,6 +118,7 @@ impl CatalogSelection {
             return false;
         };
         track.alias = Some(alias);
+        track.response_by = None;
         track.video
     }
 
@@ -117,6 +161,7 @@ impl CatalogSelection {
     }
 
     pub(super) fn cancel(&mut self, moqt: &mut MoqtSessionEngine) {
+        self.catalog_response_by = None;
         if let Some(id) = self.request_id.take() {
             moqt.cancel_request(id);
         }
@@ -124,6 +169,7 @@ impl CatalogSelection {
 
     fn reconcile(
         &mut self,
+        now: Instant,
         mode: &MoqSessionMode,
         namespace: &TrackNamespace,
         cat: &MsfCatalog,
@@ -172,6 +218,9 @@ impl CatalogSelection {
                 MsfTrackRole::Audio if want_audio => (false, SubscriberPriority(32)),
                 _ => continue,
             };
+            let response_by = now
+                .checked_add(self.response_timeout)
+                .ok_or("SUBSCRIBE response timeout overflow")?;
             let full = FullTrackName::new(namespace.clone(), track.name.clone());
             let Some(id) = moqt.send_subscribe(full, priority, group_order, filter, auth.clone())
             else {
@@ -183,12 +232,25 @@ impl CatalogSelection {
                     id,
                     video: is_video,
                     alias: None,
+                    response_by: Some(response_by),
                     order: group_order,
                     boundary: None,
                     interrupted: false,
                 },
             );
             has_video |= is_video;
+        }
+        let missing = ((want_video || want_audio) && self.subscriptions.is_empty())
+            || (want_video && self.preferred_video.is_some() && !has_video);
+        if missing {
+            if self.missing_selection_by.is_none() {
+                self.missing_selection_by = Some(
+                    now.checked_add(self.response_timeout)
+                        .ok_or("SUBSCRIBE selection timeout overflow")?,
+                );
+            }
+        } else {
+            self.missing_selection_by = None;
         }
         Ok(())
     }
@@ -267,7 +329,10 @@ impl CatalogSelection {
 }
 
 impl<T: WireTap> MoqClientEngine<T> {
-    pub(super) fn subscribe_catalog(&mut self) -> Result<(), &'static str> {
+    pub(super) fn subscribe_catalog(&mut self, now: Instant) -> Result<(), &'static str> {
+        let response_by = now
+            .checked_add(self.catalog.response_timeout)
+            .ok_or("catalog SUBSCRIBE timeout overflow")?;
         let auth = self.auth_params();
         let id = self
             .driver
@@ -283,6 +348,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             })
             .ok_or("catalog SUBSCRIBE request credit unavailable")?;
         self.catalog.request_id = Some(id);
+        self.catalog.catalog_response_by = Some(response_by);
         Ok(())
     }
 
@@ -303,6 +369,7 @@ impl<T: WireTap> MoqClientEngine<T> {
     /// Switch the video rendition and emit its configuration before media starts.
     pub fn select_video_track(&mut self, now: Instant, target_track_name: impl Into<String>) {
         self.catalog.preferred_video = Some(target_track_name.into());
+        self.catalog.missing_selection_by = None;
         if self.setup_completed && self.ingest.catalog().is_some() {
             self.catalog_updated(now, None);
             self.drive(now);
@@ -318,7 +385,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         let reconcile_res = match self.driver.moqt_mut() {
             Some(moqt) => self
                 .catalog
-                .reconcile(&self.mode, &self.namespace, cat, auth, moqt),
+                .reconcile(now, &self.mode, &self.namespace, cat, auth, moqt),
             None => Err("MOQT session unavailable"),
         };
         if let Err(reason) = reconcile_res {

@@ -20,6 +20,7 @@ pub struct TrackFragmentDefaults {
     pub edit_shift_ns: i128,
     pub trex: Option<TrackExtendsBox>,
     pub next_dts_ticks: u64,
+    pub stsd_entry_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +123,16 @@ pub fn resolve_moof_samples(
         };
 
         if let Some((kind, state)) = target {
+            if (traf.tfhd.sample_description_index.is_some()
+                || traf.truns.iter().any(|t| !t.samples.is_empty()))
+                && (sample_description_index == 0
+                    || sample_description_index > state.stsd_entry_count)
+            {
+                return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                    "track {track_id} sample_description_index {sample_description_index} out of range 1..={}",
+                    state.stsd_entry_count
+                )));
+            }
             if traf.tfhd.duration_is_empty() && traf.truns.is_empty() {
                 prev_traf_end = traf_base;
                 continue;

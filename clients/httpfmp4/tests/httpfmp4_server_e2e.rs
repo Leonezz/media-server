@@ -319,3 +319,213 @@ fn demux_engine_reports_box_boundary_across_partial_pushes() {
         .unwrap();
     assert!(demux.is_at_box_boundary());
 }
+
+#[tokio::test]
+async fn e2e_httpfmp4_hard_cancellation_after_setup_returns_err_cancelled() {
+    use client_utils::errors::ClientUtilsError;
+    use httpfmp4_client::errors::HttpFmp4ClientError;
+
+    let env = TestHttpEnv::start().await;
+    let sid = StreamIdentifier::new("live".into(), "cancel_test".into()).unwrap();
+    let mut pub_handle = env
+        .center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    pub_handle.ignore_control();
+    for frame in sample_frames() {
+        pub_handle.send(frame).await.unwrap();
+    }
+
+    let url = Url::parse(&format!("http://{}/fmp4/v1/live/cancel_test.mp4", env.addr)).unwrap();
+    let session = SessionOptions::default();
+    let token = session.cancellation.clone();
+    let cfg = HttpFmp4ClientConfig {
+        session,
+        ..Default::default()
+    };
+    let (mut sink, mut rx) = frame_channel(32);
+    let pull_task = tokio::spawn(async move {
+        HttpFmp4Client::<NativeHttp1Backend>::new(cfg)
+            .pull_into_sink(&url, &mut sink)
+            .await
+    });
+
+    let first = tokio::time::timeout(Duration::from_secs(3), rx.next())
+        .await
+        .unwrap();
+    assert!(first.is_some());
+
+    token.cancel();
+    let res = tokio::time::timeout(Duration::from_secs(3), pull_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            res,
+            Err(HttpFmp4ClientError::ClientUtils(
+                ClientUtilsError::Cancelled
+            ))
+        ),
+        "expected Err(Cancelled) on hard CancellationToken after setup, got {res:?}"
+    );
+    pub_handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_httpfmp4_flushes_accepted_frames_before_eof_truncation_demux_error_or_timeout() {
+    use httpfmp4_client::errors::HttpFmp4ClientError;
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Build init + 6 single-frame fragments so multiple frames remain queued in DeliveryDriver
+    // behind a slow capacity-1 sink when the stream fails.
+    let sps = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((
+        &Sps::try_from(&sps).unwrap(),
+        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+    ))
+    .unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        max_fragment_duration_ns: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut valid_wire = Vec::new();
+    if let Some(b) = mux
+        .push_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(avcc)),
+            layer_id: None,
+        })
+        .unwrap()
+    {
+        valid_wire.extend_from_slice(&b);
+    }
+    for i in 0..6u64 {
+        if let Some(b) = mux
+            .push_frame(&MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AVC,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(i * 33_333_333),
+                ),
+                payload: VideoFrameUnit::H264 {
+                    nal_units: vec![idr.clone()],
+                },
+            })
+            .unwrap()
+        {
+            valid_wire.extend_from_slice(&b);
+        }
+    }
+    if let Some(b) = mux.flush().unwrap() {
+        valid_wire.extend_from_slice(&b);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum FailureKind {
+        EofTruncation,
+        MidStreamCorruptBox,
+        ReadIdleTimeout,
+    }
+
+    for kind in [
+        FailureKind::EofTruncation,
+        FailureKind::MidStreamCorruptBox,
+        FailureKind::ReadIdleTimeout,
+    ] {
+        let payload = valid_wire.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.write_all(&payload).await.unwrap();
+            match kind {
+                FailureKind::EofTruncation => {
+                    // 6 bytes of a 32-byte box followed by immediate EOF.
+                    sock.write_all(b"\x00\x00\x00\x20mo").await.unwrap();
+                }
+                FailureKind::MidStreamCorruptBox => {
+                    // Invalid ISO BMFF box header with declared size 4 (< 8-byte header).
+                    sock.write_all(b"\x00\x00\x00\x04moof\x00\x00\x00\x00")
+                        .await
+                        .unwrap();
+                }
+                FailureKind::ReadIdleTimeout => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        });
+
+        // Capacity-1 channel + slow consumer guarantees remaining accepted frames are still
+        // buffered inside DeliveryDriver when EOF truncation / corrupt box / timeout triggers.
+        let (mut sink, mut rx) = frame_channel(1);
+        let consumer = tokio::spawn(async move {
+            let mut video = 0usize;
+            while let Some(item) = rx.next().await {
+                if matches!(item.frame, MediaFrame::Video { .. }) {
+                    video += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            video
+        });
+
+        let url = Url::parse(&format!("http://{addr}/live.mp4")).unwrap();
+        let cfg = HttpFmp4ClientConfig {
+            session: SessionOptions::ordered(),
+            read_idle_timeout: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let err = HttpFmp4Client::<NativeHttp1Backend>::new(cfg)
+            .pull_into_sink(&url, &mut sink)
+            .await
+            .unwrap_err();
+        drop(sink);
+        server.abort();
+
+        match kind {
+            FailureKind::EofTruncation => {
+                assert!(
+                    matches!(err, HttpFmp4ClientError::Mp4Adapter(_)),
+                    "expected Mp4Adapter on EOF truncation, got {err:?}"
+                );
+            }
+            FailureKind::MidStreamCorruptBox => {
+                assert!(
+                    matches!(
+                        err,
+                        HttpFmp4ClientError::Mp4Adapter(_) | HttpFmp4ClientError::Mp4Format(_)
+                    ),
+                    "expected MP4 error on corrupt box, got {err:?}"
+                );
+            }
+            FailureKind::ReadIdleTimeout => {
+                assert!(
+                    matches!(err, HttpFmp4ClientError::ReadIdleTimeout(_)),
+                    "expected ReadIdleTimeout, got {err:?}"
+                );
+            }
+        }
+        let delivered = consumer.await.unwrap();
+        assert_eq!(
+            delivered, 6,
+            "all 6 accepted video frames must flush before returning {kind:?}"
+        );
+    }
+}

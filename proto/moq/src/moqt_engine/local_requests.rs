@@ -350,7 +350,9 @@ impl MoqtSessionEngine {
 
     /// Cancel a local request, including a request still waiting for QUIC stream credit.
     pub fn cancel_request(&mut self, request_id: RequestId) {
-        self.inbound_fetches.remove(&request_id);
+        if self.inbound_fetches.remove(&request_id).is_some() {
+            self.evict_inbound_fetch_streams(request_id);
+        }
         self.finish_local_request(request_id);
     }
 
@@ -358,6 +360,13 @@ impl MoqtSessionEngine {
         let Some(req) = self.local.remove(id) else {
             return;
         };
+        let was_pending_subscribe = matches!(
+            req.state,
+            RequestState::Subscribe {
+                accepted: false,
+                ..
+            }
+        );
         // A successful FETCH may receive its response FIN well before the first
         // data object. Cancellation or rejection also invalidates that data.
         if matches!(req.state, RequestState::Fetching) {
@@ -376,6 +385,12 @@ impl MoqtSessionEngine {
             self.pending_actions.retain(|a| {
                 !matches!(a, MoqtTransportAction::OpenBiRequestStream { request_id, .. } if *request_id == id)
             });
+        }
+        if was_pending_subscribe
+            && self.role == MoqEndpointRole::Client
+            && !self.has_pending_subscribe_accept()
+        {
+            self.evict_unresolved_inbound_subgroups();
         }
     }
 
@@ -458,6 +473,10 @@ impl MoqtSessionEngine {
                             track_alias: ok.track_alias,
                         });
                     self.replay_pending_uni_streams_for_alias(ok.track_alias);
+                    if self.role == MoqEndpointRole::Client && !self.has_pending_subscribe_accept()
+                    {
+                        self.evict_unresolved_inbound_subgroups();
+                    }
                 }
                 (RequestStreamMessage::FetchOk(ok), state @ RequestState::Fetching) => {
                     *state = RequestState::FetchAccepted;

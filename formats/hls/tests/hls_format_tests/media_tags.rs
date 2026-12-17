@@ -99,6 +99,7 @@ seg_20.m4s
             uri: "seg_105.m4s".to_owned(),
             byte_range: None,
             discontinuity: false,
+            gap: false,
             program_date_time: None,
             init_map: Some(InitMap {
                 uri: "init_v1.mp4".to_owned(),
@@ -128,7 +129,9 @@ seg_20.m4s
         delta_m3u8
             .contains("#EXT-X-SKIP:SKIPPED-SEGMENTS=5,RECENTLY-REMOVED-DATERANGES=\"dr1\tdr2\"\n")
     );
-    assert!(delta_m3u8.contains("#EXT-X-DISCONTINUITY\n#EXT-X-PART:"));
+    assert!(
+        delta_m3u8.contains("#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init_v2.mp4\"\n#EXT-X-PART:")
+    );
     let reparsed_delta = MediaPlaylist::parse(&delta_m3u8).unwrap();
     assert_eq!(reparsed_delta, delta_media);
     let mut media_buf = bytes::BytesMut::new();
@@ -418,5 +421,152 @@ fn post_skip_tail_map_is_distinct_from_the_skipped_header_map() {
         assert_eq!(MediaPlaylist::parse(&rendered).unwrap(), media);
         let map = report.tree.find_by_path("trailing_init_map.uri").unwrap();
         assert_eq!(&input[map.span.byte_range()], "\"c.mp4\"");
+    }
+}
+
+#[test]
+fn ext_x_gap_discontinuity_map_roundtrip_and_singleton_header_validation() {
+    // 1. #EXT-X-GAP on full MediaSegment (both before #EXTINF and between #EXTINF and URI) + roundtrip
+    let gap_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:8
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:2.0,
+seg_10.m4s
+#EXT-X-GAP
+#EXTINF:2.0,
+seg_11.m4s
+#EXTINF:2.0,
+#EXT-X-GAP
+seg_12.m4s
+#EXTINF:2.0,
+seg_13.m4s
+#EXT-X-ENDLIST
+";
+    let parsed_gap = MediaPlaylist::parse(gap_m3u8).unwrap();
+    let inspect_gap = HlsPlaylist::inspect_text(gap_m3u8);
+    assert_eq!(
+        inspect_gap.parsed.unwrap(),
+        HlsPlaylist::Media(parsed_gap.clone())
+    );
+    assert_eq!(
+        parsed_gap
+            .segments
+            .iter()
+            .map(|s| s.gap)
+            .collect::<Vec<_>>(),
+        vec![false, true, true, false]
+    );
+    let rendered_gap = parsed_gap.try_to_m3u8().unwrap();
+    assert_eq!(rendered_gap.matches("#EXT-X-GAP\n").count(), 2);
+    assert_eq!(MediaPlaylist::parse(&rendered_gap).unwrap(), parsed_gap);
+
+    // Reject #EXT-X-GAP with arguments, duplicate #EXT-X-GAP on same segment, or dangling #EXT-X-GAP
+    for bad_gap in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP:YES\n#EXTINF:2.0,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP\n#EXT-X-GAP\n#EXTINF:2.0,\nseg.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP\n#EXT-X-ENDLIST\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"h.m4s\"\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP\n#EXT-X-RENDITION-REPORT:URI=\"r.m3u8\",LAST-MSN=1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP\n#EXT-X-PART:DURATION=0.5,URI=\"p.m4s\",GAP=YES\n",
+    ] {
+        let plain_err = parse_playlist(bad_gap).unwrap_err();
+        let inspect_rep = HlsPlaylist::inspect_text(bad_gap);
+        let inspect_err = inspect_rep.parsed.unwrap_err();
+        assert_eq!(plain_err.to_string(), inspect_err.to_string());
+        assert!(!inspect_rep.tree.diagnostics.is_empty());
+    }
+
+    // 2. #EXT-X-DISCONTINUITY emitted BEFORE #EXT-X-MAP and resets active_map so identical URI roundtrips
+    let disc_same_map = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:2.0,
+seg_0.m4s
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXTINF:2.0,
+seg_1.m4s
+#EXT-X-DISCONTINUITY
+#EXT-X-MAP:URI=\"init.mp4\"
+#EXT-X-PART:DURATION=0.5,URI=\"part_2_0.m4s\",INDEPENDENT=YES
+";
+    let parsed_disc = MediaPlaylist::parse(disc_same_map).unwrap();
+    assert_eq!(
+        parsed_disc.segments[0].init_map,
+        Some(InitMap {
+            uri: "init.mp4".to_owned(),
+            byte_range: None
+        })
+    );
+    assert!(parsed_disc.segments[1].discontinuity);
+    assert_eq!(
+        parsed_disc.segments[1].init_map,
+        Some(InitMap {
+            uri: "init.mp4".to_owned(),
+            byte_range: None
+        })
+    );
+    assert!(parsed_disc.trailing_discontinuity);
+    assert_eq!(
+        parsed_disc.trailing_init_map,
+        Some(InitMap {
+            uri: "init.mp4".to_owned(),
+            byte_range: None
+        })
+    );
+    let rendered_disc = parsed_disc.try_to_m3u8().unwrap();
+    assert!(rendered_disc.contains(
+        "seg_0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg_1.m4s"
+    ));
+    assert!(
+        rendered_disc
+            .contains("seg_1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-PART:")
+    );
+    assert_eq!(MediaPlaylist::parse(&rendered_disc).unwrap(), parsed_disc);
+
+    // Also test when header `media.init_map` matches post-discontinuity `seg.init_map`!
+    let mut header_map_disc = parsed_disc;
+    header_map_disc.init_map = header_map_disc.segments[0].init_map.take();
+    let rendered_hdr_disc = header_map_disc.try_to_m3u8().unwrap();
+    assert!(rendered_hdr_disc.contains(
+        "seg_0.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg_1.m4s"
+    ));
+    assert_eq!(
+        MediaPlaylist::parse(&rendered_hdr_disc).unwrap().segments[1].init_map,
+        header_map_disc.init_map
+    );
+
+    // 3. Reject duplicate singleton playlist headers and misplaced #EXT-X-DISCONTINUITY-SEQUENCE / #EXT-X-MEDIA-SEQUENCE
+    for bad_headers in [
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-TARGETDURATION:4\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-PLAYLIST-TYPE:EVENT\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=NO\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-PART-INF:PART-TARGET=1.0\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.m4s\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART:DURATION=0.5,URI=\"p0.m4s\"\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n#EXTINF:2.0,\nseg0.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DISCONTINUITY\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n#EXTINF:2.0,\nseg0.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-PART:DURATION=0.5,URI=\"p0.m4s\"\n#EXT-X-MEDIA-SEQUENCE:5\n#EXTINF:2.0,\nseg0.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-DISCONTINUITY\n#EXT-X-MEDIA-SEQUENCE:5\n#EXTINF:2.0,\nseg0.m4s\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n#EXT-X-MEDIA-SEQUENCE:5\n",
+    ] {
+        let plain_err = parse_playlist(bad_headers).unwrap_err();
+        let inspect_rep = HlsPlaylist::inspect_text(bad_headers);
+        let inspect_err = inspect_rep.parsed.unwrap_err();
+        assert_eq!(
+            plain_err.to_string(),
+            inspect_err.to_string(),
+            "Plain vs Inspect mismatch on:\n{bad_headers}"
+        );
+        assert!(!inspect_rep.tree.diagnostics.is_empty());
     }
 }

@@ -366,7 +366,11 @@ pub fn spawn_protocol_pull_source(
                 })
             }
             ProtocolKind::MoqRawQuic | ProtocolKind::MoqWebTransport => {
-                let discovered = discover_moq_hashes(&cfg.global).await?;
+                let discovered = tokio::select! {
+                    _ = cancel.cancelled() => return Err(client_utils::errors::ClientUtilsError::Cancelled.into()),
+                    result = tokio::time::timeout(cfg.global.connect_timeout, discover_moq_hashes(&cfg.global)) =>
+                        result.map_err(|_| ClientError::Timeout("discovering MoQ certificate"))??,
+                };
                 let cert_verification = build_moq_cert_verification(&cfg.global, &discovered)?;
                 let subscription_filter = match cfg.moq_fetch {
                     Some(MoqFetchModeChoice::Absolute) => SubscriptionFilter::AbsoluteStart {
@@ -391,6 +395,13 @@ pub fn spawn_protocol_pull_source(
                 };
                 let client = MoqClient::new(client_cfg).with_tap(tap);
                 if matches!(cfg.moq_fetch, Some(MoqFetchModeChoice::Standalone)) {
+                    let cancel_fetch = cancel.clone();
+                    let hard_cancel_fetch = hard_cancel.clone();
+                    let stopper =
+                        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                            cancel_fetch.cancelled().await;
+                            hard_cancel_fetch.cancel();
+                        }));
                     let batch = client
                         .fetch(
                             &cfg.url,
@@ -402,11 +413,17 @@ pub fn spawn_protocol_pull_source(
                             },
                         )
                         .await?;
+                    drop(stopper);
                     let objects_len = batch.objects.len();
                     let frames_len = batch.frames.len() as u64;
                     for seq_frame in batch.frames {
-                        if frame_tx.send(seq_frame.frame).await.is_err() {
-                            break;
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            res = frame_tx.send(seq_frame.frame) => {
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                     return Ok(SourceReport {

@@ -891,3 +891,188 @@ async fn e2e_hls_shared_audio_rendition_preserves_404_retry_across_layer_switch(
         "expected MissingSegment {{ msn: 1 }}, got {persistent_err:?}"
     );
 }
+
+#[tokio::test]
+async fn e2e_hls_select_layer_during_inflight_probe_aborts_or_discards_stale_probe() {
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Notify,
+    };
+
+    let (init_mp4, segments) = build_video_only_fmp4_segments(&[(5, 640, 30), (5, 640, 30)]);
+
+    // Test both:
+    // - `hang_probe = true`: `/layers/mid/index.m3u8` stalls indefinitely until aborted by `LayerSwitchInterrupted`
+    // - `hang_probe = false`: server queues `SelectLayer(next_target)` right as it sends 200 OK for `/layers/mid/index.m3u8`
+    for hang_probe in [true, false] {
+        for next_target in ["low", "high"] {
+            let init_c = init_mp4.clone();
+            let s0_c = segments[0].clone();
+            let s1_c = segments[1].clone();
+
+            let low_s0_started = Arc::new(Notify::new());
+            let release_low_s0 = Arc::new(Notify::new());
+            let mid_probe_started = Arc::new(Notify::new());
+            let request_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+            let ctrl_srv = ctrl_tx.clone();
+            let target_str = next_target.to_owned();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let started_srv = low_s0_started.clone();
+            let release_srv = release_low_s0.clone();
+            let mid_started_srv = mid_probe_started.clone();
+            let log_srv = request_log.clone();
+
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let init = init_c.clone();
+                    let s0 = s0_c.clone();
+                    let s1 = s1_c.clone();
+                    let started = started_srv.clone();
+                    let release = release_srv.clone();
+                    let mid_started = mid_started_srv.clone();
+                    let log = log_srv.clone();
+                    let ctrl = ctrl_srv.clone();
+                    let tgt = target_str.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("")
+                                .to_owned();
+                            log.lock().unwrap().push(path.clone());
+
+                            if path == "/master.m3u8" {
+                                let body = "#EXTM3U\n#EXT-X-VERSION:7\n\
+#EXT-X-STREAM-INF:BANDWIDTH=3000000\nlayers/high/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=1500000\nlayers/mid/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=500000\nlayers/low/index.m3u8\n";
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                            } else if path == "/layers/mid/index.m3u8" {
+                                if hang_probe {
+                                    mid_started.notify_one();
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                    return;
+                                }
+                                // Queue overriding SelectLayer right as the probe HTTP response is sent!
+                                let _ = ctrl.send(ClientControl::SelectLayer(tgt.clone())).await;
+                                let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nseg_0.m4s\n#EXTINF:1.0,\nseg_1.m4s\n#EXT-X-ENDLIST\n";
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                            } else if path == "/layers/low/index.m3u8"
+                                || path == "/layers/high/index.m3u8"
+                            {
+                                let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nseg_0.m4s\n#EXTINF:1.0,\nseg_1.m4s\n#EXT-X-ENDLIST\n";
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                            } else if path.ends_with("/init.mp4") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                                    init.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&init).await;
+                            } else if path == "/layers/low/seg_0.m4s" {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                                    s0.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&s0[..16]).await;
+                                started.notify_one();
+                                release.notified().await;
+                                let _ = sock.write_all(&s0[16..]).await;
+                            } else if path.ends_with("/seg_1.m4s") {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
+                                    s1.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&s1).await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let url = Url::parse(&format!("http://{addr}/master.m3u8")).unwrap();
+            let cfg = HlsClientConfig {
+                preferred_layer: Some("low".into()),
+                session: SessionOptions::ordered(),
+                ..Default::default()
+            };
+            let (mut sink, mut rx) = frame_channel(64);
+            let pull_task = tokio::spawn(async move {
+                let res = HlsClient::<NativeHttp1Backend>::new(cfg)
+                    .pull(&url, &mut sink, Some(&mut ctrl_rx))
+                    .await;
+                drop(sink);
+                res
+            });
+
+            low_s0_started.notified().await;
+            ctrl_tx
+                .send(ClientControl::SelectLayer("mid".into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            release_low_s0.notify_one();
+
+            if hang_probe {
+                mid_probe_started.notified().await;
+                ctrl_tx
+                    .send(ClientControl::SelectLayer(next_target.into()))
+                    .await
+                    .unwrap();
+            }
+
+            let rep = tokio::time::timeout(Duration::from_secs(3), pull_task)
+                .await
+                .expect(
+                    "stale/hanging probe must abort immediately without waiting 15s idle timeout",
+                )
+                .unwrap()
+                .unwrap();
+
+            let expected_final = format!("/layers/{next_target}/index.m3u8");
+            assert_eq!(rep.final_url.path(), expected_final);
+
+            let mut video = 0usize;
+            while let Some(item) = rx.next().await {
+                if matches!(item.frame, MediaFrame::Video { .. }) {
+                    video += 1;
+                }
+            }
+            assert_eq!(video, 10);
+
+            let observed = request_log.lock().unwrap().clone();
+            assert!(
+                !observed
+                    .iter()
+                    .any(|p| p == "/layers/mid/init.mp4" || p == "/layers/mid/seg_1.m4s"),
+                "cancelled/superseded `mid` probe must never commit or fetch mid media, observed: {observed:?}"
+            );
+        }
+    }
+}

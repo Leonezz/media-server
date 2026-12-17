@@ -45,7 +45,7 @@ impl FileOutput {
 
     pub(crate) fn spawn(self, mode: FlvOutputMode, cancel: CancellationToken) -> MediaSinkHandle {
         match self.format {
-            FileOutputFormat::Flv => spawn_flv_file_sink(self.path, mode),
+            FileOutputFormat::Flv => spawn_flv_file_sink(self.path, mode, cancel),
             FileOutputFormat::Mp4 => spawn_mp4_file_sink(self.path, cancel),
             FileOutputFormat::Fmp4 => spawn_fmp4_sink(self.path, cancel),
         }
@@ -253,18 +253,22 @@ fn install(files: Vec<PreparedRecording>, mut undo: Vec<Replacement>) -> ClientR
 /// as its file is ready, even while a sibling is still waiting for a network acknowledgement.
 pub(super) fn spawn_recording(
     target: PathBuf,
+    cancel: CancellationToken,
     write: impl FnOnce(
         &mut BufWriter<NamedTempFile>,
         mpsc::Receiver<MediaFrame>,
+        CancellationToken,
     ) -> ClientResult<SinkReport>
     + Send
     + 'static,
 ) -> MediaSinkHandle {
     let (tx, rx) = mpsc::channel(128);
+    let stop = cancel.child_token();
+    let worker_stop = stop.clone();
     let task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
         let mut writer = stage_file(&target)?;
-        let mut report = write(&mut writer, rx)?;
+        let mut report = write(&mut writer, rx, worker_stop)?;
         report.target = Some(target.display().to_string());
         if report.bytes_sent == 0 {
             report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -277,7 +281,7 @@ pub(super) fn spawn_recording(
     MediaSinkHandle {
         tx,
         task,
-        kind: SinkKind::Recording,
+        kind: SinkKind::Recording { stop },
     }
 }
 

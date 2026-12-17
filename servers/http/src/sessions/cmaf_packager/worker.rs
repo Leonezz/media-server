@@ -20,8 +20,8 @@ use stream_center::{
 use stream_types::{EndpointInfo, PlaybackOptions};
 
 use crate::sessions::lookahead::{
-    DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES, LookaheadError,
-    resolve_codecs_lookahead,
+    COMPANION_LOOKAHEAD_TIMEOUT, DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES,
+    InitialCodecLookaheadError, resolve_initial_and_companion_codecs,
 };
 
 use super::{
@@ -117,13 +117,18 @@ pub(super) async fn run_packager_loop(
         tracing::debug!(%error, "CMAF packager keyframe request was not delivered");
     }
 
-    let mut pending = match resolve_codecs_lookahead(
+    let init_timeout = guard.handle.config().init_timeout();
+    let idle_timeout = guard.handle.config().idle_timeout();
+    let initial_wait = init_timeout.min(idle_timeout);
+    let mut pending = match resolve_initial_and_companion_codecs(
         &mut subscription,
         has_audio,
         has_video,
+        options.preferred_layer().is_some(),
         &mut audio,
         &mut video,
-        Duration::from_millis(200),
+        initial_wait,
+        COMPANION_LOOKAHEAD_TIMEOUT,
         DEFAULT_LOOKAHEAD_MAX_FRAMES,
         DEFAULT_LOOKAHEAD_MAX_BYTES,
         Some(&stop),
@@ -132,19 +137,47 @@ pub(super) async fn run_packager_loop(
     .await
     {
         Ok(frames) => frames,
-        Err(LookaheadError::Cancelled | LookaheadError::Forbidden) => {
+        Err(InitialCodecLookaheadError::Cancelled | InitialCodecLookaheadError::Forbidden) => {
             guard.handle.set_failed(TerminalReason::Closed);
             guard.close_reason = "shutdown";
             return;
         }
-        Err(LookaheadError::StreamCenter(err)) => {
+        Err(InitialCodecLookaheadError::EmptyEof) => {
+            guard.handle.set_failed(TerminalReason::StreamNotFound);
+            guard.close_reason = "stream_not_found";
+            return;
+        }
+        Err(InitialCodecLookaheadError::InitTimeout) => {
+            if idle_timeout < init_timeout {
+                guard.close_reason = "idle_timeout";
+                return;
+            }
+            let extra = init_timeout
+                .saturating_sub(guard.handle.last_accessed_age())
+                .min(Duration::from_millis(50));
+            if !extra.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {
+                        guard.handle.set_failed(TerminalReason::Closed);
+                        guard.close_reason = "shutdown";
+                        return;
+                    }
+                    _ = tokio::time::sleep(extra) => {}
+                }
+            }
+            tokio::task::yield_now().await;
+            guard.close_reason = "init_timeout";
+            return;
+        }
+        Err(InitialCodecLookaheadError::StreamCenter(err)) => {
             guard
                 .handle
                 .set_failed(TerminalReason::from_stream_center(err));
             guard.close_reason = "stream_error";
             return;
         }
-        Err(LookaheadError::RequestTooLarge) => {
+        Err(InitialCodecLookaheadError::RequestTooLarge) => {
             guard.handle.set_failed(TerminalReason::LookaheadOverflow);
             guard.close_reason = "lookahead_overflow";
             return;

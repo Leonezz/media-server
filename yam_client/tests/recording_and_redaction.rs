@@ -1109,3 +1109,125 @@ async fn pipe_whip_201_answer_without_ice_establishment_fails_and_preserves_sibl
     );
     assert_no_temp_files(dir.path());
 }
+
+#[tokio::test]
+async fn pull_duration_stop_moq_discovery_fetch_cancel_and_overall_timeout_preserve_contracts() {
+    use std::time::{Duration, Instant};
+
+    use tokio::net::UdpSocket;
+    use yam_client::cli::MoqFetchModeChoice;
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing_mp4 = dir.path().join("kept.mp4");
+    let existing_flv = dir.path().join("kept.flv");
+    let sentinel_mp4 = b"PRE_EXISTING_MP4_ON_PULL_LIMIT_AND_TIMEOUT";
+    let sentinel_flv = b"PRE_EXISTING_FLV_ON_PULL_LIMIT_AND_TIMEOUT";
+    fs::write(&existing_mp4, sentinel_mp4).unwrap();
+    fs::write(&existing_flv, sentinel_flv).unwrap();
+
+    // Hanging TCP server (acts as both stalled RTSP server and stalled MoQ HTTP discovery endpoint).
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let mut held_sockets = Vec::new();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = tcp_listener.accept().await {
+            held_sockets.push(sock);
+        }
+    });
+
+    // Hanging UDP socket (acts as silent MoQ QUIC peer for standalone FETCH).
+    let udp_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_addr = udp_peer.local_addr().unwrap();
+
+    // 1. Intentional `--duration` stop during RTSP setup with pre-existing `.mp4` and `.flv` succeeds cleanly!
+    for out_path in [&existing_mp4, &existing_flv] {
+        let mut args = default_pull_args(
+            format!("rtsp://{tcp_addr}/live/stalled_setup"),
+            Some(out_path.clone()),
+        );
+        args.duration = Some(Duration::from_millis(60));
+        let global = GlobalOpts {
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let rep = commands::pull::execute(global, args)
+            .await
+            .expect("intentional --duration stop during RTSP setup must return Ok");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "limit stop stalled: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(rep.frames_forwarded, 0);
+    }
+    assert_eq!(fs::read(&existing_mp4).unwrap(), sentinel_mp4);
+    assert_eq!(fs::read(&existing_flv).unwrap(), sentinel_flv);
+    assert_no_temp_files(dir.path());
+
+    // 2. MoQ pull stalled in HTTP certificate discovery cancels promptly on `--duration` without stalling 3s!
+    {
+        let mut args = default_pull_args(format!("https://{udp_addr}/moq/live/cam"), None);
+        args.duration = Some(Duration::from_millis(60));
+        let global = GlobalOpts {
+            moq_server_info: Some(format!("http://{tcp_addr}/rest/v1/server-info")),
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let rep = commands::pull::execute(global, args)
+            .await
+            .expect("MoQ pull discovery cancelled by --duration must return Ok");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "MoQ pull discovery ignored cancellation and hit 3s join_stoppable timeout: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(rep.frames_forwarded, 0);
+    }
+
+    // 3. MoQ standalone FETCH cancels promptly on `--duration` (bridging `cancel` -> `hard_cancel`)
+    //    AND `--timeout` ALWAYS preserves `ClientError::Timeout("overall pull")` even with 0-frame recordings!
+    {
+        let mut dur_args = default_pull_args(format!("moqt://{udp_addr}/moq/live/cam"), None);
+        dur_args.moq_fetch = Some(MoqFetchModeChoice::Standalone);
+        dur_args.duration = Some(Duration::from_millis(60));
+        let global = GlobalOpts {
+            insecure: true,
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let rep = commands::pull::execute(global.clone(), dur_args)
+            .await
+            .expect("MoQ standalone FETCH stopped by --duration must return Ok");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "MoQ standalone FETCH stalled on cancellation: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(rep.frames_forwarded, 0);
+
+        let mut timeout_args = default_pull_args(
+            format!("moqt://{udp_addr}/moq/live/cam"),
+            Some(existing_flv.clone()),
+        );
+        timeout_args.moq_fetch = Some(MoqFetchModeChoice::Standalone);
+        timeout_args.timeout = Some(Duration::from_millis(60));
+        let t1 = Instant::now();
+        let err = commands::pull::execute(global, timeout_args)
+            .await
+            .expect_err("overall --timeout must fail");
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "MoQ standalone FETCH --timeout teardown stalled: {:?}",
+            t1.elapsed()
+        );
+        assert!(
+            matches!(err, ClientError::Timeout("overall pull")),
+            "expected Timeout(\"overall pull\"), got {err:?}"
+        );
+        assert_eq!(fs::read(&existing_flv).unwrap(), sentinel_flv);
+        assert_no_temp_files(dir.path());
+    }
+}

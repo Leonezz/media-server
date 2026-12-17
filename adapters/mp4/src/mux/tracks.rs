@@ -1,6 +1,6 @@
 //! One track plan for file fMP4, live fMP4 and CMAF. Configuration is mutable
 //! until its first dependent sample is queued, and track membership freezes at init.
-use codec_common::FrameType;
+use codec_common::{FrameType, video::VideoCodecCommon};
 use media_core::MediaFrame;
 
 use crate::{
@@ -9,9 +9,9 @@ use crate::{
 };
 
 use super::{
-    BufferedSample, FragmentMux, MuxVideoConfig, build_mux_audio_config,
+    BufferedSample, FragmentMux, MuxVideoConfig, VIDEO_TIMESCALE, build_mux_audio_config,
     encode_video_sample_payload,
-    timing::{Cadence, rescale_ticks_to_ns},
+    timing::{Cadence, rescale_signed_ns_to_ticks, rescale_ticks_to_ns},
 };
 
 pub(crate) enum TrackSelection {
@@ -166,6 +166,7 @@ impl FragmentMux {
                     ));
                 }
                 self.video_cfg = Some(MuxVideoConfig {
+                    codec: VideoCodecCommon::from(config.as_ref()),
                     entry,
                     width,
                     height,
@@ -213,6 +214,13 @@ impl FragmentMux {
                 });
                 let dts_ns = clock.decode_time(raw_dts_ns)?;
                 let pts_ns = clock.presentation_time(raw_pts_ns)?;
+                let cts_ticks =
+                    rescale_signed_ns_to_ticks(pts_ns - i128::from(dts_ns), VIDEO_TIMESCALE);
+                if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&cts_ticks) {
+                    return Err(Mp4AdapterError::InvalidFragment(format!(
+                        "video composition offset {cts_ticks} does not fit ISO BMFF trun"
+                    )));
+                }
                 let (cadence, gap) = self.video_cadence.after(dts_ns);
                 Ok(Input::Sample(PendingSample {
                     clock,

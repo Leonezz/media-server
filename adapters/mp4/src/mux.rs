@@ -6,13 +6,16 @@ mod tracks;
 
 pub use boxes::encode_styp_box;
 pub use file::Mp4Muxer;
-pub(crate) use fragment::{Boundary, FragmentMux, InitKind};
+pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
 
 use std::{io::Write, num::NonZeroU32};
 
 use bytes::{Bytes, BytesMut};
-use codec_common::{audio::AudioFrameInfo, video::VideoFrameUnit};
+use codec_common::{
+    audio::{AudioCodecCommon, AudioFrameInfo},
+    video::{VideoCodecCommon, VideoFrameUnit},
+};
 use media_core::MediaFrame;
 use mp4_formats::boxes::SampleEntry;
 use wire_codec::{ByteWriter, NaluPackaging, WireEncodeWith};
@@ -54,6 +57,7 @@ pub(crate) fn build_mux_audio_config(
     let (entry, timescale) = encode_audio_sample_entry(0, config)?;
     let (default_sample_ticks, is_opus) = audio_default_sample_ticks(config);
     Ok(MuxAudioConfig {
+        codec: AudioCodecCommon::from(config),
         entry,
         timescale,
         default_sample_ticks,
@@ -63,6 +67,7 @@ pub(crate) fn build_mux_audio_config(
 
 #[derive(Debug, Clone)]
 pub(crate) struct MuxVideoConfig {
+    pub(crate) codec: VideoCodecCommon,
     pub(crate) entry: SampleEntry,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -71,6 +76,7 @@ pub(crate) struct MuxVideoConfig {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MuxAudioConfig {
+    pub(crate) codec: AudioCodecCommon,
     pub(crate) entry: SampleEntry,
     pub(crate) timescale: NonZeroU32,
     pub(crate) default_sample_ticks: u32,
@@ -106,6 +112,13 @@ pub(crate) struct BufferedSample {
     pub(crate) gap_before: bool,
     pub(crate) intrinsic_duration_ticks: Option<u32>,
     pub(crate) payload: Bytes,
+}
+
+impl BufferedSample {
+    #[inline]
+    pub(crate) fn video_cts_ticks(&self) -> i64 {
+        timing::rescale_signed_ns_to_ticks(self.pts_ns - i128::from(self.dts_ns), VIDEO_TIMESCALE)
+    }
 }
 
 /// Configuration for streaming non-seekable [`Fmp4Muxer`].
@@ -154,11 +167,14 @@ impl<W: Write> Fmp4Muxer<W> {
         if self.mux.pending_samples() == 0 {
             return Ok(());
         }
-        if !self.mux.initialized() {
-            let init = self.mux.init(InitKind::Fmp4)?;
-            self.writer.write_all(&init)?;
+        let prepared_init = (!self.mux.initialized())
+            .then(|| self.mux.prepare_init(InitKind::Fmp4))
+            .transpose()?;
+        let fragments = self.mux.flush_with_init(prepared_init.as_ref(), boundary)?;
+        if let Some(init) = prepared_init {
+            self.writer.write_all(&init.bytes)?;
         }
-        for fragment in self.mux.flush(boundary)? {
+        for fragment in fragments {
             self.writer.write_all(&fragment.bytes)?;
             self.writer.flush()?;
         }

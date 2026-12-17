@@ -57,6 +57,7 @@ fn static_vod_mpd_roundtrip() {
             start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
             duration: Some(IsoDuration::try_from_secs_f64(12.5).unwrap()),
             base_url: None,
+            segment_template: None,
             adaptation_sets: vec![AdaptationSet {
                 id: Some(0),
                 content_type: Some(ContentType::Video),
@@ -70,8 +71,10 @@ fn static_vod_mpd_roundtrip() {
                 base_url: None,
                 segment_template: Some(SegmentTemplate {
                     timescale: 1000,
+                    has_timescale: true,
                     duration: Some(4000),
                     start_number: 1,
+                    has_start_number: true,
                     initialization: Some("$RepresentationID$/init.mp4".to_owned()),
                     media: Some("$RepresentationID$/seg_$Number%05d$.m4s".to_owned()),
                     presentation_time_offset: None,
@@ -145,6 +148,7 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
             start: Some(IsoDuration::try_from_secs_f64(0.0).unwrap()),
             duration: None,
             base_url: None,
+            segment_template: None,
             adaptation_sets: vec![AdaptationSet {
                 id: Some(0),
                 content_type: Some(ContentType::Video),
@@ -170,8 +174,10 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                         base_url: Some("layers/high/".to_owned()),
                         segment_template: Some(SegmentTemplate {
                             timescale: 1000,
+                            has_timescale: true,
                             duration: None,
                             start_number: 10,
+                            has_start_number: true,
                             initialization: Some("init.mp4".to_owned()),
                             media: Some("seg_$Number$.m4s".to_owned()),
                             presentation_time_offset: Some(20_000),
@@ -203,8 +209,10 @@ fn dynamic_ll_dash_cmaf_mpd_roundtrip_and_simulcast_representations() {
                         base_url: Some("layers/low/".to_owned()),
                         segment_template: Some(SegmentTemplate {
                             timescale: 1000,
+                            has_timescale: true,
                             duration: None,
                             start_number: 10,
+                            has_start_number: true,
                             initialization: Some("init.mp4".to_owned()),
                             media: Some("seg_$Number$.m4s".to_owned()),
                             presentation_time_offset: None,
@@ -847,4 +855,144 @@ fn iso_duration_normalizes_negative_zero_to_positive_zero() {
     let dur = IsoDuration::try_from_secs_f64(-0.0).unwrap();
     assert!(dur.as_secs_f64().is_sign_positive());
     assert_eq!(dur.to_string(), "PT0S");
+}
+
+#[test]
+fn period_segment_template_hierarchy_inheritance_and_inspect_roundtrip() {
+    use wire_codec::{InspectTextReader, PlainTextReader, TextCursor};
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT4S">
+  <Period id="p0" duration="PT4S">
+    <SegmentTemplate timescale="90000" duration="180000" startNumber="10" initialization="$RepresentationID$/init.mp4" presentationTimeOffset="90000" availabilityTimeOffset="1.5" availabilityTimeComplete="false">
+      <SegmentTimeline>
+        <S t="90000" d="180000" r="1"/>
+      </SegmentTimeline>
+    </SegmentTemplate>
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+      <SegmentTemplate media="$RepresentationID$/seg_$Number$.m4s"/>
+      <Representation id="inherit_all" bandwidth="1000000"/>
+      <Representation id="override_one" bandwidth="2000000">
+        <SegmentTemplate timescale="1" startNumber="1" duration="2">
+          <SegmentTimeline>
+            <S t="1" d="2" r="1"/>
+          </SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"#;
+
+    let mut plain = PlainTextReader::new(xml);
+    let parsed_plain = Mpd::decode_text(&mut plain).unwrap();
+    let mut inspect = InspectTextReader::new_root(Mpd::SCHEMA.root, xml);
+    let res_inspect = Mpd::decode_text(&mut inspect);
+    assert_eq!(plain.current_offset(), inspect.current_offset());
+    let report = inspect.finish(res_inspect);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(parsed, parsed_plain);
+
+    let p_ts_node = report
+        .tree
+        .find_by_path("period[0].segment_template.timescale")
+        .expect("period[0].segment_template.timescale");
+    assert_eq!(&xml[p_ts_node.span.byte_range()], "90000");
+
+    // Roundtrip XML serialization preserves omitted @timescale/@startNumber on AdaptationSet
+    // vs explicit @timescale="1" / @startNumber="1" on Representation!
+    let rendered = parsed.try_to_xml().unwrap();
+    let reparsed = parse_mpd(&rendered).unwrap();
+    assert_eq!(reparsed, parsed);
+
+    let period = &reparsed.periods[0];
+    let aset = &period.adaptation_sets[0];
+    let inherited = SegmentTemplate::resolve_hierarchy(
+        period.segment_template.as_ref(),
+        aset.segment_template.as_ref(),
+        aset.representations[0].segment_template.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(inherited.timescale, 90_000);
+    assert_eq!(inherited.start_number, 10);
+    assert_eq!(inherited.duration, Some(180_000));
+    assert_eq!(
+        inherited.initialization.as_deref(),
+        Some("$RepresentationID$/init.mp4")
+    );
+    assert_eq!(
+        inherited.media.as_deref(),
+        Some("$RepresentationID$/seg_$Number$.m4s")
+    );
+    assert_eq!(inherited.presentation_time_offset, Some(90_000));
+    assert_eq!(inherited.availability_time_offset, Some(1.5));
+    assert_eq!(inherited.availability_time_complete, Some(false));
+    assert_eq!(inherited.timeline.len(), 1);
+    assert_eq!(inherited.timeline[0].d, 180_000);
+
+    let overridden = SegmentTemplate::resolve_hierarchy(
+        period.segment_template.as_ref(),
+        aset.segment_template.as_ref(),
+        aset.representations[1].segment_template.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(overridden.timescale, 1);
+    assert_eq!(overridden.start_number, 1);
+    assert_eq!(overridden.duration, Some(2));
+    assert_eq!(
+        overridden.initialization.as_deref(),
+        Some("$RepresentationID$/init.mp4")
+    );
+    assert_eq!(
+        overridden.media.as_deref(),
+        Some("$RepresentationID$/seg_$Number$.m4s")
+    );
+    assert_eq!(overridden.timeline[0].d, 2);
+}
+
+#[test]
+fn empty_or_whitespace_required_attributes_rejected_symmetrically_across_plain_and_inspect() {
+    use wire_codec::{InspectTextReader, PlainTextReader, TextCursor};
+
+    for (xml, expected_attr) in [
+        (r#"<MPD profiles="" minBufferTime="PT1S"/>"#, "MPD@profiles"),
+        (
+            r#"<MPD profiles="   &#9; " minBufferTime="PT1S"/>"#,
+            "MPD@profiles",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><UTCTiming schemeIdUri=""/></MPD>"#,
+            "UTCTiming@schemeIdUri",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><UTCTiming schemeIdUri="  "/></MPD>"#,
+            "UTCTiming@schemeIdUri",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="" bandwidth="100"/></AdaptationSet></Period></MPD>"#,
+            "Representation@id",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="   " bandwidth="100"/></AdaptationSet></Period></MPD>"#,
+            "Representation@id",
+        ),
+    ] {
+        let mut plain = PlainTextReader::new(xml);
+        let plain_err = Mpd::decode_text(&mut plain).unwrap_err();
+        let mut inspect = InspectTextReader::new_root(Mpd::SCHEMA.root, xml);
+        let inspect_res = Mpd::decode_text(&mut inspect);
+        assert_eq!(plain.current_offset(), inspect.current_offset(), "{xml}");
+        let report = inspect.finish(inspect_res);
+        let inspect_err = report.parsed.unwrap_err();
+        assert_eq!(plain_err.to_string(), inspect_err.to_string(), "{xml}");
+        assert!(
+            matches!(
+                plain_err,
+                DashFormatError::InvalidAttribute { ref name, .. } if name == expected_attr
+            ),
+            "expected InvalidAttribute({expected_attr}), got {plain_err:?}"
+        );
+        assert!(!report.tree.diagnostics.is_empty(), "{xml}");
+    }
 }

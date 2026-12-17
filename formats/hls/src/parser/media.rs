@@ -26,6 +26,7 @@ pub(super) enum Tag<'a> {
     Skip,
     Map,
     Discontinuity,
+    Gap(Option<&'a str>),
     ProgramDateTime(&'a str),
     ByteRange(&'a str),
     Part,
@@ -41,6 +42,7 @@ impl Tag<'_> {
             self,
             Self::Map
                 | Self::Discontinuity
+                | Self::Gap(_)
                 | Self::ProgramDateTime(_)
                 | Self::ByteRange(_)
                 | Self::Part
@@ -57,6 +59,7 @@ enum Owner {
 #[derive(Default)]
 struct PendingSegment {
     discontinuity: bool,
+    gap: bool,
     init_map: Option<InitMap>,
     post_discontinuity_init_map: Option<InitMap>,
     program_date_time: Option<String>,
@@ -98,13 +101,29 @@ pub(super) fn parse<'a>(
                 builder.segment(c, &mut preamble, &mut prefix, line.raw, value)?;
             }
             Record::Media(ref tag) if tag.modifies_segment() => prefix.push(line),
-            Record::Media(Tag::Skip) | Record::Master(_) | Record::Uri => {
+            Record::Media(Tag::Skip | Tag::Sequence(_) | Tag::DiscontinuitySequence(_))
+            | Record::Master(_)
+            | Record::Uri => {
                 for previous in prefix.drain(..) {
                     builder.line(c, &mut preamble, previous, Owner::Playlist)?;
                 }
                 builder.line(c, &mut preamble, line, Owner::Playlist)?;
             }
             _ if prefix.is_empty() => builder.line(c, &mut preamble, line, Owner::Playlist)?,
+            Record::Version(_)
+            | Record::IndependentSegments
+            | Record::Media(
+                Tag::TargetDuration(_) | Tag::PlaylistType(_) | Tag::ServerControl | Tag::PartInf,
+            ) if builder.header_map_allowed()
+                && prefix
+                    .iter()
+                    .all(|l| matches!(l.record, Record::Media(Tag::Map) | Record::Comment)) =>
+            {
+                for previous in prefix.drain(..) {
+                    builder.line(c, &mut preamble, previous, Owner::Playlist)?;
+                }
+                builder.line(c, &mut preamble, line, Owner::Playlist)?;
+            }
             _ => prefix.push(line),
         }
         next = next_line(c);
@@ -176,23 +195,46 @@ impl MediaBuilder {
                 },
             );
         }
+        if matches!(
+            tag,
+            Tag::PreloadHint | Tag::RenditionReport | Tag::EndList | Tag::Skip
+        ) && self.pending.gap
+        {
+            return reject(
+                c,
+                HlsPlaylist::F.tag,
+                raw,
+                HlsFormatError::UnexpectedEof { tag: "#EXT-X-GAP" },
+            );
+        }
 
         let f = MediaPlaylist::F;
         match tag {
             Tag::TargetDuration(value) => {
+                if self.target_duration.is_some() {
+                    return reject(
+                        c,
+                        HlsPlaylist::F.tag,
+                        raw,
+                        HlsFormatError::InvalidTag {
+                            tag: "#EXT-X-TARGETDURATION",
+                            detail: "duplicate #EXT-X-TARGETDURATION tag in media playlist"
+                                .to_owned(),
+                        },
+                    );
+                }
                 self.target_duration =
                     Some(uint(c, f.target_duration, value, "#EXT-X-TARGETDURATION")?)
             }
             Tag::Sequence(value) => {
-                if self.media_sequence.is_some() || !self.segments.is_empty() || self.skip.is_some()
-                {
+                if self.media_sequence.is_some() || self.has_segment_or_modifier() {
                     return reject(
                         c,
                         HlsPlaylist::F.tag,
                         raw,
                         HlsFormatError::InvalidTag {
                             tag: "#EXT-X-MEDIA-SEQUENCE",
-                            detail: "#EXT-X-MEDIA-SEQUENCE must appear at most once and before any media segments or #EXT-X-SKIP".to_owned(),
+                            detail: "#EXT-X-MEDIA-SEQUENCE must appear at most once and before any media segments, #EXT-X-PART, #EXT-X-DISCONTINUITY, or #EXT-X-SKIP".to_owned(),
                         },
                     );
                 }
@@ -200,6 +242,17 @@ impl MediaBuilder {
                 self.media_sequence = Some(self.next_sequence);
             }
             Tag::DiscontinuitySequence(value) => {
+                if self.discontinuity_sequence.is_some() || self.has_segment_or_modifier() {
+                    return reject(
+                        c,
+                        HlsPlaylist::F.tag,
+                        raw,
+                        HlsFormatError::InvalidTag {
+                            tag: "#EXT-X-DISCONTINUITY-SEQUENCE",
+                            detail: "#EXT-X-DISCONTINUITY-SEQUENCE must appear at most once and before any media segments, #EXT-X-PART, #EXT-X-DISCONTINUITY, or #EXT-X-SKIP".to_owned(),
+                        },
+                    );
+                }
                 self.discontinuity_sequence = Some(uint(
                     c,
                     f.discontinuity_sequence,
@@ -208,14 +261,49 @@ impl MediaBuilder {
                 )?)
             }
             Tag::PlaylistType(value) => {
+                if self.playlist_type.is_some() {
+                    return reject(
+                        c,
+                        HlsPlaylist::F.tag,
+                        raw,
+                        HlsFormatError::InvalidTag {
+                            tag: "#EXT-X-PLAYLIST-TYPE",
+                            detail: "duplicate #EXT-X-PLAYLIST-TYPE tag in media playlist"
+                                .to_owned(),
+                        },
+                    );
+                }
                 self.playlist_type =
                     Some(c.try_map_str(f.playlist_type, value, PlaylistType::parse)?)
             }
             Tag::ServerControl => {
+                if self.server_control.is_some() {
+                    return reject(
+                        c,
+                        HlsPlaylist::F.tag,
+                        raw,
+                        HlsFormatError::InvalidTag {
+                            tag: "#EXT-X-SERVER-CONTROL",
+                            detail: "duplicate #EXT-X-SERVER-CONTROL tag in media playlist"
+                                .to_owned(),
+                        },
+                    );
+                }
                 self.server_control =
                     Some(c.scope_str(f.server_control, raw, ServerControl::decode_text)?)
             }
             Tag::PartInf => {
+                if self.part_inf.is_some() {
+                    return reject(
+                        c,
+                        HlsPlaylist::F.tag,
+                        raw,
+                        HlsFormatError::InvalidTag {
+                            tag: "#EXT-X-PART-INF",
+                            detail: "duplicate #EXT-X-PART-INF tag in media playlist".to_owned(),
+                        },
+                    );
+                }
                 self.part_inf = Some(c.scope_str(f.part_inf, raw, PartInf::decode_text)?)
             }
             Tag::Skip => {
@@ -232,6 +320,7 @@ impl MediaBuilder {
                 }
                 if !self.segments.is_empty()
                     || self.pending.discontinuity
+                    || self.pending.gap
                     || !self.pending.parts.is_empty()
                     || self.pending.program_date_time.is_some()
                     || !self.preload_hints.is_empty()
@@ -265,15 +354,20 @@ impl MediaBuilder {
             }
             Tag::ExtInf(_) => unreachable!("EXTINF opens the segment scope"),
             Tag::Map => {
+                let is_header_map = owner == Owner::Playlist
+                    && self.header_map_allowed()
+                    && !self.pending.discontinuity;
                 let field = if owner == Owner::Segment {
                     MediaSegment::F.init_map
-                } else if self.header_map_allowed() && !self.pending.discontinuity {
+                } else if is_header_map {
                     f.init_map
                 } else {
                     f.trailing_init_map
                 };
                 let map = c.scope_str(field, raw, InitMap::decode_text)?;
-                if self.pending.discontinuity {
+                if is_header_map {
+                    self.header_init_map = Some(map);
+                } else if self.pending.discontinuity {
                     self.pending.post_discontinuity_init_map = Some(map);
                 } else {
                     self.pending.init_map = Some(map);
@@ -287,6 +381,32 @@ impl MediaBuilder {
                 };
                 c.record_str(field, raw);
                 self.pending.discontinuity = true;
+            }
+            Tag::Gap(Some(_)) => {
+                return reject(
+                    c,
+                    HlsPlaylist::F.tag,
+                    raw,
+                    HlsFormatError::InvalidTag {
+                        tag: "#EXT-X-GAP",
+                        detail: "#EXT-X-GAP must not have attributes or arguments".to_owned(),
+                    },
+                );
+            }
+            Tag::Gap(None) => {
+                if self.pending.gap {
+                    return reject(
+                        c,
+                        HlsPlaylist::F.tag,
+                        raw,
+                        HlsFormatError::InvalidTag {
+                            tag: "#EXT-X-GAP",
+                            detail: "duplicate #EXT-X-GAP tag on media segment".to_owned(),
+                        },
+                    );
+                }
+                c.record_str(MediaSegment::F.gap, raw);
+                self.pending.gap = true;
             }
             Tag::ProgramDateTime(value) => {
                 self.pending.program_date_time = Some(
@@ -336,6 +456,16 @@ impl MediaBuilder {
 
     fn header_map_allowed(&self) -> bool {
         self.segments.is_empty() && self.skip.is_none()
+    }
+
+    fn has_segment_or_modifier(&self) -> bool {
+        !self.segments.is_empty()
+            || !self.pending.parts.is_empty()
+            || self.pending.discontinuity
+            || self.pending.gap
+            || self.pending.byte_range.is_some()
+            || self.pending.program_date_time.is_some()
+            || self.skip.is_some()
     }
 
     fn segment<'a>(
@@ -401,6 +531,7 @@ impl MediaBuilder {
                 uri,
                 byte_range: pending.byte_range,
                 discontinuity: pending.discontinuity,
+                gap: pending.gap,
                 program_date_time: pending.program_date_time,
                 init_map: pending.post_discontinuity_init_map.or(pending.init_map),
                 parts: pending.parts,
@@ -416,6 +547,9 @@ impl MediaBuilder {
                 tag: "#EXT-X-BYTERANGE",
             });
         }
+        if self.pending.gap {
+            return Err(HlsFormatError::UnexpectedEof { tag: "#EXT-X-GAP" });
+        }
         let target_duration = self
             .target_duration
             .ok_or_else(|| HlsFormatError::InvalidTag {
@@ -424,7 +558,7 @@ impl MediaBuilder {
             })?;
         let (init_map, trailing_init_map) = if self.header_map_allowed() {
             (
-                self.pending.init_map,
+                self.pending.init_map.or(self.header_init_map),
                 self.pending.post_discontinuity_init_map,
             )
         } else {

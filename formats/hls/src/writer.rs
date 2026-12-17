@@ -345,14 +345,15 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
         media.init_map.as_ref()
     };
     for seg in &media.segments {
+        if seg.discontinuity {
+            out.write_str("#EXT-X-DISCONTINUITY\n")?;
+            active_map = None;
+        }
         if let Some(ref map) = seg.init_map
             && active_map != Some(map)
         {
             write_init_map(out, map)?;
             active_map = Some(map);
-        }
-        if seg.discontinuity {
-            out.write_str("#EXT-X-DISCONTINUITY\n")?;
         }
         if let Some(ref pdt) = seg.program_date_time {
             out.write_str("#EXT-X-PROGRAM-DATE-TIME:")?;
@@ -361,6 +362,9 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
         }
         for part in &seg.parts {
             write_part(out, part)?;
+        }
+        if seg.gap {
+            out.write_str("#EXT-X-GAP\n")?;
         }
         if let Some(br) = seg.byte_range {
             writeln!(out, "#EXT-X-BYTERANGE:{br}")?;
@@ -374,18 +378,11 @@ pub fn write_media_playlist<W: Write>(out: &mut W, media: &MediaPlaylist) -> std
         out.write_char('\n')?;
     }
 
-    if media.segments.is_empty() && media.trailing_discontinuity {
+    if media.trailing_discontinuity {
         out.write_str("#EXT-X-DISCONTINUITY\n")?;
-        if let Some(ref map) = media.trailing_init_map {
-            write_init_map(out, map)?;
-        }
-    } else {
-        if let Some(ref map) = media.trailing_init_map {
-            write_init_map(out, map)?;
-        }
-        if media.trailing_discontinuity {
-            out.write_str("#EXT-X-DISCONTINUITY\n")?;
-        }
+    }
+    if let Some(ref map) = media.trailing_init_map {
+        write_init_map(out, map)?;
     }
     for part in &media.trailing_parts {
         write_part(out, part)?;

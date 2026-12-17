@@ -74,10 +74,23 @@ struct Outcomes {
 impl Outcomes {
     // Success reports keep CLI order. Failure precedence follows observation
     // order, with cancellation and an unexplained early close as fallbacks.
-    fn record(&mut self, completion: Completion) -> bool {
+    fn record(
+        &mut self,
+        completion: Completion,
+        allow_stopped_source: bool,
+        started: Instant,
+    ) -> bool {
         let error = match completion {
             Completion::Source(Ok(report)) => {
                 self.source = Some(report);
+                return false;
+            }
+            Completion::Source(Err(err)) if allow_stopped_source && err.is_cancelled() => {
+                self.source = Some(SourceReport {
+                    kind: "stopped".into(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
                 return false;
             }
             Completion::Sink(index, Ok(report)) => {
@@ -123,7 +136,16 @@ pub(crate) async fn run_with_tap(
     tap: ClientTap,
 ) -> ClientResult<PipelineReport> {
     let started = Instant::now();
-    let has_recording = sinks.iter().any(|s| matches!(s.kind, SinkKind::Recording));
+    let has_recording = sinks
+        .iter()
+        .any(|s| matches!(s.kind, SinkKind::Recording { .. }));
+    let limit_stop_tokens: Vec<_> = sinks
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SinkKind::Recording { stop } | SinkKind::Streamed { stop } => Some(stop.clone()),
+            _ => None,
+        })
+        .collect();
     let abort_tokens: Vec<_> = sinks
         .iter()
         .filter_map(|s| match &s.kind {
@@ -157,7 +179,9 @@ pub(crate) async fn run_with_tap(
     }));
 
     let mut frames_forwarded = 0;
+    let mut limit_stopped = false;
     if outputs.is_empty() {
+        limit_stopped = true;
         source.stop.cancel();
     } else {
         // Watch every receiver throughout recv, reserve AND the interval
@@ -179,7 +203,7 @@ pub(crate) async fn run_with_tap(
                 _ = &mut limit => ForwardEnd::Limit,
                 Some(done) = workers.next() => {
                     let output = matches!(done, Completion::Sink(..));
-                    if outcomes.record(done) {
+                    if outcomes.record(done, limit_stopped && !cancel.is_cancelled(), started) {
                         abort();
                         break;
                     }
@@ -194,6 +218,7 @@ pub(crate) async fn run_with_tap(
             match end {
                 ForwardEnd::Eof => eof = true,
                 ForwardEnd::Limit => {
+                    limit_stopped = true;
                     source.stop.cancel();
                     break;
                 }
@@ -208,12 +233,20 @@ pub(crate) async fn run_with_tap(
         }
     }
 
+    if limit_stopped && frames_forwarded == 0 && !cancel.is_cancelled() {
+        for token in &limit_stop_tokens {
+            token.cancel();
+        }
+    }
+
     // Release senders only after successful input EOF, requested stop, or
     // signalling a hard abort. Always reap every worker before publishing.
     source.rx.close();
     drop(outputs);
     while let Some(done) = workers.next().await {
-        if outcomes.record(done) && (!cancel.is_cancelled() || outcomes.error.is_some()) {
+        if outcomes.record(done, limit_stopped && !cancel.is_cancelled(), started)
+            && (!cancel.is_cancelled() || outcomes.error.is_some())
+        {
             abort();
         }
     }

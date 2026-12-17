@@ -167,3 +167,210 @@ async fn pull_during_switch(kind: &'static str, candidate: &'static str, expecte
     requests.push(&second);
     assert_eq!(observed, requests);
 }
+
+#[tokio::test]
+async fn e2e_ended_simulcast_shared_pto_and_different_start_numbers_switch_cleanly() {
+    use stream_center::events::StreamTrackIds;
+
+    let env = TestHttpEnv::start().await;
+    let sid = StreamIdentifier::new("live".into(), "ended_sim".into()).unwrap();
+    let mut req = PublishRequest::new(PublishProtocol::WebRTC, sid);
+    req.track_ids = StreamTrackIds {
+        simulcast_rids: vec!["h".to_owned(), "l".to_owned()],
+        announced_video_codec: Some(VideoCodecCommon::AVC),
+        announced_audio_codec: None,
+        complete: true,
+        ..Default::default()
+    };
+    let mut pub_handle = env.center.publish(req).await.unwrap();
+    pub_handle.ignore_control();
+
+    let sps = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
+    let pps = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
+    let avcc = AvcDecoderConfigurationRecord::try_from((
+        &Sps::try_from(&sps).unwrap(),
+        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
+    ))
+    .unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let pframe = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    for lid in ["l", "h"] {
+        pub_handle
+            .send(MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::from(avcc.clone())),
+                layer_id: Some(lid.to_owned()),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Touch manifest once after initial frames so both layer packagers spin up!
+    for &ms in &[0u64, 500] {
+        for lid in ["l", "h"] {
+            pub_handle
+                .send(
+                    MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::AVC,
+                            if ms == 0 {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(ms * 1_000_000),
+                        ),
+                        payload: VideoFrameUnit::H264 {
+                            nal_units: vec![if ms == 0 { idr.clone() } else { pframe.clone() }],
+                        },
+                    }
+                    .with_video_layer(Some(lid.to_owned())),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let url = Url::parse(&format!(
+        "http://{}/dash/v1/live/ended_sim/manifest.mpd",
+        env.addr
+    ))
+    .unwrap();
+
+    {
+        let (mut warm_sink, mut warm_rx) = frame_channel(32);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(2);
+        let u = url.clone();
+        let h = tokio::spawn(async move {
+            DashClient::<NativeHttp1Backend>::default()
+                .pull(&u, &mut warm_sink, Some(&mut ctrl_rx))
+                .await
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(3), warm_rx.next()).await;
+        let _ = ctrl_tx.send(ClientControl::Stop).await;
+        let _ = h.await;
+    }
+
+    // Drive `l` through 8 segments (evicting early segments past t > 0) while `h` cuts fewer,
+    // longer GOPs and ends later (`end_h > end_l`), producing divergent `first_t`, `startNumber`,
+    // and `last_end_t` across the two ended simulcast representations!
+    for seg_idx in 1..=8u64 {
+        let kf_ms = seg_idx * 2_000;
+        for &(ms, is_key) in &[(kf_ms, true), (kf_ms + 500, false)] {
+            if seg_idx <= 7 {
+                pub_handle
+                    .send(
+                        MediaFrame::Video {
+                            frame_info: VideoFrameInfo::new(
+                                VideoCodecCommon::AVC,
+                                if is_key {
+                                    FrameType::KeyFrame
+                                } else {
+                                    FrameType::CodedFrames
+                                },
+                                MediaFrameTimestamp::with_timestamp_nano(ms * 1_000_000),
+                            ),
+                            payload: VideoFrameUnit::H264 {
+                                nal_units: vec![if is_key { idr.clone() } else { pframe.clone() }],
+                            },
+                        }
+                        .with_video_layer(Some("l".to_owned())),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let h_key = is_key && seg_idx % 2 == 0;
+            pub_handle
+                .send(
+                    MediaFrame::Video {
+                        frame_info: VideoFrameInfo::new(
+                            VideoCodecCommon::AVC,
+                            if h_key {
+                                FrameType::KeyFrame
+                            } else {
+                                FrameType::CodedFrames
+                            },
+                            MediaFrameTimestamp::with_timestamp_nano(ms * 1_000_000),
+                        ),
+                        payload: VideoFrameUnit::H264 {
+                            nal_units: vec![if h_key { idr.clone() } else { pframe.clone() }],
+                        },
+                    }
+                    .with_video_layer(Some("h".to_owned())),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    pub_handle.close().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Fetch the ended static simulcast MPD directly and verify both representations share
+    // the exact same `presentationTimeOffset` (`min(first_t)`) and full spanning duration!
+    {
+        use client_utils::{
+            http::{HttpClient, HttpClientConfig, HttpClientConnection, HttpMethod},
+            tap::NoopTap,
+        };
+        use std::sync::{Arc, Mutex};
+        let http =
+            HttpClient::<NativeHttp1Backend>::new(HttpClientConfig::default(), &url).unwrap();
+        let (_, head, mut conn) = http
+            .execute_with_tap(
+                &url,
+                HttpMethod::Get,
+                Vec::new(),
+                Bytes::new(),
+                Arc::new(Mutex::new(NoopTap)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status, 200);
+        let mut body = Vec::new();
+        while let Some(chunk) = conn.next_body_chunk().await.unwrap() {
+            body.extend_from_slice(&chunk);
+        }
+        let mpd = dash_formats::parser::parse_mpd(std::str::from_utf8(&body).unwrap()).unwrap();
+        assert_eq!(mpd.mpd_type, dash_formats::types::MpdType::Static);
+        let reps = &mpd.periods[0].adaptation_sets[0].representations;
+        assert_eq!(reps.len(), 2);
+        let tpl_0 = reps[0].segment_template.as_ref().unwrap();
+        let tpl_1 = reps[1].segment_template.as_ref().unwrap();
+        let first_0 = tpl_0.timeline.first().unwrap().t.unwrap();
+        let first_1 = tpl_1.timeline.first().unwrap().t.unwrap();
+        assert_ne!(first_0, first_1, "layers must have divergent first_t");
+        let expected_pto = first_0.min(first_1);
+        assert!(expected_pto > 0);
+        assert_eq!(tpl_0.presentation_time_offset, Some(expected_pto));
+        assert_eq!(tpl_1.presentation_time_offset, Some(expected_pto));
+        let end_0 = tpl_0.timeline.last().map(|e| e.t.unwrap() + e.d).unwrap();
+        let end_1 = tpl_1.timeline.last().map(|e| e.t.unwrap() + e.d).unwrap();
+        let expected_dur_secs = (end_0.max(end_1) - expected_pto) as f64 / 1000.0;
+        assert_eq!(
+            mpd.media_presentation_duration.map(|d| d.as_secs_f64()),
+            Some(expected_dur_secs)
+        );
+    }
+
+    // Pull the ended static simulcast MPD cleanly end-to-end!
+    let tap = MemoryTap::new();
+    let (mut sink, mut rx) = frame_channel(64);
+    let rep = DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+        preferred_layer: Some("l".into()),
+        session: SessionOptions::ordered(),
+        ..Default::default()
+    })
+    .with_tap(tap)
+    .pull_into_sink(&url, &mut sink)
+    .await
+    .unwrap();
+    drop(sink);
+    assert!(rep.frames_emitted > 0);
+    let mut frames = 0usize;
+    while rx.next().await.is_some() {
+        frames += 1;
+    }
+    assert!(frames > 0);
+}

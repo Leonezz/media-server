@@ -302,6 +302,7 @@ pub struct MediaSegment {
     pub uri: String,
     pub byte_range: Option<ByteRange>,
     pub discontinuity: bool,
+    pub gap: bool,
     pub program_date_time: Option<String>,
     pub init_map: Option<InitMap>,
     #[wire(rename = "partial_segment")]

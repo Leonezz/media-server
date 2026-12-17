@@ -452,3 +452,69 @@ fn partial_segment_paths_belong_to_their_segment_or_the_trailing_playlist() {
         assert_eq!(report.tree.find_by_path(path).unwrap().id, id);
     }
 }
+
+#[test]
+fn pre_header_init_map_keeps_playlist_headers_at_root_playlist_depth() {
+    let input = "\
+#EXTM3U
+#EXT-X-MAP:URI=\"init.mp4\"
+# comment before headers
+#EXT-X-VERSION:9
+#EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-DISCONTINUITY-SEQUENCE:3
+#EXT-X-PLAYLIST-TYPE:EVENT
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES
+#EXT-X-PART-INF:PART-TARGET=0.5
+#EXT-X-GAP
+#EXTINF:2.0,
+seg_10.m4s
+";
+    let report = HlsPlaylist::inspect_text(input);
+    assert!(report.is_ok(), "tree:\n{}", report.tree);
+    let plain = parse_playlist(input).unwrap();
+    assert_eq!(report.parsed.unwrap(), plain);
+
+    for root_path in [
+        "init_map",
+        "version",
+        "independent_segments",
+        "target_duration",
+        "media_sequence",
+        "discontinuity_sequence",
+        "playlist_type",
+        "server_control",
+        "part_inf",
+        "segment[0]",
+    ] {
+        let node = report
+            .tree
+            .find_by_path(root_path)
+            .unwrap_or_else(|| panic!("missing root path `{root_path}` in:\n{}", report.tree));
+        assert_eq!(
+            node.depth, 1,
+            "`{root_path}` must be at root Playlist depth 1, got {} in:\n{}",
+            node.depth, report.tree
+        );
+    }
+
+    let gap_node = report.tree.find_by_path("segment[0].gap").unwrap();
+    assert_eq!(gap_node.depth, 2);
+    assert_eq!(&input[gap_node.span.byte_range()], "#EXT-X-GAP");
+
+    for parent in &report.tree.nodes {
+        let mut prev_end = parent.span.start.byte;
+        for child in report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.parent == Some(parent.id))
+        {
+            assert_eq!(child.depth, parent.depth + 1);
+            assert!(child.span.start.byte >= prev_end);
+            assert!(child.span.end.byte <= parent.span.end.byte);
+            prev_end = child.span.end.byte;
+        }
+    }
+}

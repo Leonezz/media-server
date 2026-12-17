@@ -14,7 +14,7 @@ use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     mux::{
         Boundary, DEFAULT_MAX_FRAGMENT_BYTES, DEFAULT_MAX_FRAGMENT_DURATION_NS, FragmentMux,
-        InitKind, Input, Mp4MuxStats, Track, TrackSelection, encode_styp_box,
+        InitKind, Input, Mp4MuxStats, PreparedInit, Track, TrackSelection, encode_styp_box,
     },
     track::rfc6381_codec_string,
 };
@@ -180,11 +180,16 @@ impl CmafSegmenter {
         self.mux.stats
     }
 
-    fn ensure_init(&mut self, events: &mut Vec<CmafEvent>) -> Mp4AdapterResult<()> {
-        if self.mux.initialized() || self.mux.pending_samples() == 0 {
+    fn ensure_init(
+        &mut self,
+        pending_init: &mut Option<PreparedInit>,
+        events: &mut Vec<CmafEvent>,
+    ) -> Mp4AdapterResult<()> {
+        if self.mux.initialized() || pending_init.is_some() || self.mux.pending_samples() == 0 {
             return Ok(());
         }
-        let bytes = self.mux.init(InitKind::Cmaf)?;
+        let prepared = self.mux.prepare_init(InitKind::Cmaf)?;
+        let bytes = prepared.bytes.clone();
         let video = self.mux.video_cfg.as_ref();
         let audio = self.mux.audio_cfg.as_ref();
         events.push(CmafEvent::Init(CmafInitSegment {
@@ -195,6 +200,7 @@ impl CmafSegmenter {
             has_video: video.is_some(),
             has_audio: audio.is_some(),
         }));
+        *pending_init = Some(prepared);
         // While waiting for the second config a single track can span
         // several disjoint runs. Close only the earlier runs here so that
         // the last one can still be paired with the incoming track.
@@ -208,7 +214,7 @@ impl CmafSegmenter {
             .skip(1)
             .find_map(|(i, s)| s.gap_before.then_some(i))
         {
-            self.flush_part(Boundary::startup_cut(count), events)?;
+            self.flush_part(pending_init, Boundary::startup_cut(count), events)?;
             self.finish_segment(true, events);
         }
         Ok(())
@@ -216,15 +222,17 @@ impl CmafSegmenter {
 
     fn flush_part(
         &mut self,
+        pending_init: &mut Option<PreparedInit>,
         boundary: Boundary,
         events: &mut Vec<CmafEvent>,
     ) -> Mp4AdapterResult<()> {
         let independent = self.mux.video_cfg.is_none()
             || self.mux.video.samples.first().is_some_and(|s| s.is_sync);
-        let mut fragments = self.mux.flush(boundary)?;
+        let mut fragments = self.mux.flush_with_init(pending_init.as_ref(), boundary)?;
         let Some(first) = fragments.first() else {
             return Ok(());
         };
+        *pending_init = None;
         let first_ns = first.start_ns;
         let floor_ns = self.previous_end_ns.unwrap_or_default();
         let post_gap_start_ns = fragments
@@ -311,6 +319,7 @@ impl CmafSegmenter {
     /// Push one [`MediaFrame`] and collect any newly available init, parts and segments.
     pub fn push_frame(&mut self, frame: &MediaFrame) -> Mp4AdapterResult<Vec<CmafEvent>> {
         let mut events = Vec::new();
+        let mut pending_init = None;
         match self.mux.select(frame)? {
             Input::Ignored => return Ok(events),
             Input::Configured => {}
@@ -326,8 +335,8 @@ impl CmafSegmenter {
                     }
                 }
                 if cut != Cut::Keep {
-                    self.ensure_init(&mut events)?;
-                    self.flush_part(self.cut_boundary(&next), &mut events)?;
+                    self.ensure_init(&mut pending_init, &mut events)?;
+                    self.flush_part(&mut pending_init, self.cut_boundary(&next), &mut events)?;
                     if let Cut::Segment { gap } = cut {
                         self.finish_segment(gap, &mut events);
                     }
@@ -336,7 +345,10 @@ impl CmafSegmenter {
             }
         }
         if self.mux.ready() {
-            self.ensure_init(&mut events)?;
+            self.ensure_init(&mut pending_init, &mut events)?;
+        }
+        if let Some(init) = pending_init {
+            self.mux.commit_init(&init);
         }
         Ok(events)
     }
@@ -344,9 +356,13 @@ impl CmafSegmenter {
     /// Explicit EOF drains any available track, even when its peer never arrived.
     pub fn finish(&mut self) -> Mp4AdapterResult<Vec<CmafEvent>> {
         let mut events = Vec::new();
-        self.ensure_init(&mut events)?;
-        self.flush_part(Boundary::default(), &mut events)?;
+        let mut pending_init = None;
+        self.ensure_init(&mut pending_init, &mut events)?;
+        self.flush_part(&mut pending_init, Boundary::default(), &mut events)?;
         self.finish_segment(false, &mut events);
+        if let Some(init) = pending_init {
+            self.mux.commit_init(&init);
+        }
         Ok(events)
     }
 }

@@ -72,6 +72,13 @@ struct PendingUniOpen {
     fin: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupTimer {
+    Unarmed,
+    Armed(Instant),
+    Completed,
+}
+
 /// Only a peer application close with the agreed success code and reason
 /// denotes a completed subscription. Other close paths remain failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +204,7 @@ pub struct QuicMoqConnectionDriver {
     pending_bi_opens: VecDeque<PendingBiOpen>,
     pending_uni_opens: VecDeque<PendingUniOpen>,
 
+    setup_timer: SetupTimer,
     close_reason: Option<ConnectionClose>,
 }
 
@@ -227,6 +235,7 @@ impl QuicMoqConnectionDriver {
             pending_client_wt_connect_bi: None,
             pending_bi_opens: VecDeque::new(),
             pending_uni_opens: VecDeque::new(),
+            setup_timer: SetupTimer::Unarmed,
             close_reason: None,
         }
     }
@@ -260,6 +269,7 @@ impl QuicMoqConnectionDriver {
             pending_client_wt_connect_bi: None,
             pending_bi_opens: VecDeque::new(),
             pending_uni_opens: VecDeque::new(),
+            setup_timer: SetupTimer::Unarmed,
             close_reason: None,
         }
     }
@@ -364,6 +374,7 @@ impl QuicMoqConnectionDriver {
     }
 
     pub fn close(&mut self, now: Instant, code: u64, reason: &str) {
+        self.setup_timer = SetupTimer::Completed;
         if self.close_reason.is_some() {
             return;
         }
@@ -375,14 +386,54 @@ impl QuicMoqConnectionDriver {
         self.close_reason = Some(ConnectionClose::Local);
     }
 
+    fn arm_setup_timer(&mut self, now: Instant) {
+        if self.close_reason.is_some()
+            || self
+                .moqt
+                .as_ref()
+                .is_some_and(MoqtSessionEngine::is_setup_completed)
+        {
+            self.setup_timer = SetupTimer::Completed;
+            return;
+        }
+        if matches!(self.setup_timer, SetupTimer::Unarmed) {
+            match now.checked_add(self.moqt_cfg.setup_timeout) {
+                Some(deadline) => self.setup_timer = SetupTimer::Armed(deadline),
+                None => self.close(
+                    now,
+                    SessionErrorCode::InternalError.to_code(),
+                    "invalid MoQ setup timeout",
+                ),
+            }
+        }
+    }
+
     pub fn handle_connection_event(&mut self, ev: quinn_proto::ConnectionEvent) {
         self.conn.handle_event(ev);
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
+        self.arm_setup_timer(now);
         self.conn.handle_timeout(now);
         if let Some(moqt) = &mut self.moqt {
             moqt.handle_timeout(now);
+        }
+        self.pump_moqt_actions(now);
+        if let SetupTimer::Armed(deadline) = self.setup_timer {
+            if self.close_reason.is_some()
+                || self
+                    .moqt
+                    .as_ref()
+                    .is_some_and(MoqtSessionEngine::is_setup_completed)
+            {
+                self.setup_timer = SetupTimer::Completed;
+            } else if now >= deadline {
+                self.close(
+                    now,
+                    SessionErrorCode::ControlMessageTimeout.to_code(),
+                    "MOQT SETUP handshake timed out",
+                );
+            }
         }
     }
 
@@ -393,6 +444,7 @@ impl QuicMoqConnectionDriver {
         max_datagrams: usize,
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
+        self.arm_setup_timer(now);
         buf.clear();
         self.conn.poll_transmit(now, max_datagrams, buf)
     }
@@ -400,6 +452,7 @@ impl QuicMoqConnectionDriver {
     /// Advance all Sans-I/O state machines (`Connection` -> `Underlay` -> `MoqtSessionEngine` -> `Connection`)
     /// until quiescence and return high-level [`MoqtSessionEvent`]s and the earliest timer deadline.
     pub fn drive(&mut self, now: Instant) -> DriverPoll {
+        self.arm_setup_timer(now);
         // Credit may arrive after the application cancelled a request. Drop its
         // queued open before handling StreamEvent::Available or sending any bytes.
         if let Some(engine) = &self.moqt {
@@ -517,6 +570,15 @@ impl QuicMoqConnectionDriver {
             out.endpoint_events.push(ep_ev);
         }
 
+        if self.close_reason.is_some()
+            || self
+                .moqt
+                .as_ref()
+                .is_some_and(MoqtSessionEngine::is_setup_completed)
+        {
+            self.setup_timer = SetupTimer::Completed;
+        }
+
         // 5. Compute earliest next timeout across QUIC and MOQT engines
         out.next_timeout = self.next_timeout();
         out.close_reason = self.close_reason;
@@ -529,8 +591,13 @@ impl QuicMoqConnectionDriver {
     pub fn next_timeout(&mut self) -> Option<Instant> {
         let quic = self.conn.poll_timeout();
         let moqt = self.moqt.as_ref().and_then(MoqtSessionEngine::next_timeout);
+        let setup = match self.setup_timer {
+            SetupTimer::Armed(deadline) if self.close_reason.is_none() => Some(deadline),
+            _ => None,
+        };
         quic.into_iter()
             .chain(moqt)
+            .chain(setup)
             .chain(self.reads.resume_at)
             .min()
     }

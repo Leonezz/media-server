@@ -44,9 +44,13 @@ fn switching_mid_segment_keeps_random_access_barriers() {
         );
         engine.schedule_playlist_for(role, &url, &high).unwrap();
         if ordered {
-            let HlsAction::FetchPlaylist { url: old, .. } = engine.next_action() else {
-                panic!("old layer must supply the dependent part")
+            let HlsAction::WaitThenReload {
+                url: old, delay, ..
+            } = engine.next_action()
+            else {
+                panic!("old layer must preserve its delayed reload to supply the dependent part")
             };
+            assert!(!delay.is_zero());
             assert!(old.path().contains("/low/"));
             engine.schedule_playlist_for(role, &old, &high).unwrap();
             assert!(
@@ -573,4 +577,122 @@ fn ordered_standard_segments_stages_across_slid_or_ended_candidate_and_promotes_
         }
     }
     assert!(saw_audio_reload_before_p13);
+}
+
+#[test]
+fn ordered_audio_only_primary_ll_hls_switches_without_independent_yes_on_parts() {
+    use std::time::Instant;
+
+    use client_utils::tap::NoopTap;
+    use media_core::MediaFrame;
+
+    use crate::engine::tests::fixtures::build_av_fmp4_fixtures;
+
+    let (_, _, (audio_init, audio_frags)) = build_av_fmp4_fixtures();
+    let master_url = Url::parse("https://example.org/master.m3u8").unwrap();
+    let master_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:9\n\
+#EXT-X-STREAM-INF:BANDWIDTH=192000,CODECS=\"Opus\"\n\
+layers/high/index.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=96000,CODECS=\"Opus\"\n\
+layers/low/index.m3u8\n";
+    // Every #EXT-X-PART omits INDEPENDENT=YES (as allowed for audio-only streams).
+    let audio_ll_m3u8 = format!(
+        "{PARTS_HEAD}#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXT-X-PART:DURATION=0.5,URI=\"10.0.m4s\"\n\
+#EXT-X-PART:DURATION=0.5,URI=\"10.1.m4s\"\n\
+#EXTINF:1.0,\n\
+10.m4s\n\
+#EXT-X-PART:DURATION=0.5,URI=\"11.0.m4s\"\n\
+#EXT-X-PART:DURATION=0.5,URI=\"11.1.m4s\"\n\
+#EXTINF:1.0,\n\
+11.m4s\n\
+#EXT-X-ENDLIST\n"
+    );
+
+    // Test switching both mid-segment at `(10, 1)` (`switch_after = 1`) and at segment start `(11, 0)` (`switch_after = 2`).
+    for switch_after in [1usize, 2usize] {
+        let mut engine = HlsPullEngine::new(
+            HlsPullMode::AutoLowLatency,
+            Some("low".into()),
+            Default::default(),
+        )
+        .with_require_complete(true);
+        engine
+            .schedule_playlist_for(HlsTrackRole::Primary, &master_url, master_m3u8)
+            .unwrap();
+
+        let mut out = Vec::new();
+        let mut fetched_parts = Vec::new();
+        loop {
+            match engine.next_action() {
+                HlsAction::Finished => {
+                    engine.finish_eof().unwrap();
+                    break;
+                }
+                HlsAction::FetchPlaylist { role, url } => {
+                    engine
+                        .schedule_playlist_for(role, &url, &audio_ll_m3u8)
+                        .unwrap();
+                }
+                HlsAction::FetchInit { role, init } => {
+                    engine
+                        .track_input(role, MediaRequest::Init)
+                        .push(&audio_init, Instant::now(), &mut NoopTap, &mut out)
+                        .unwrap();
+                    engine.note_init_fetched(role, init);
+                    assert!(!engine.primary.may_have_video());
+                }
+                HlsAction::FetchPart {
+                    role,
+                    url,
+                    msn,
+                    part,
+                    ..
+                } => {
+                    let frag_idx = (msn as usize - 10) * 2 + part as usize;
+                    engine
+                        .track_input(role, MediaRequest::Media(msn))
+                        .push(
+                            &audio_frags[frag_idx],
+                            Instant::now(),
+                            &mut NoopTap,
+                            &mut out,
+                        )
+                        .unwrap();
+                    engine.note_part_fetched(role, msn, part);
+                    fetched_parts.push(url.path().to_owned());
+                    if fetched_parts.len() == switch_after {
+                        assert!(engine.set_preferred_layer(Some("high".into())));
+                    }
+                }
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+
+        let expected = if switch_after == 1 {
+            vec![
+                "/layers/low/10.0.m4s",
+                "/layers/high/10.1.m4s",
+                "/layers/high/11.0.m4s",
+                "/layers/high/11.1.m4s",
+            ]
+        } else {
+            vec![
+                "/layers/low/10.0.m4s",
+                "/layers/low/10.1.m4s",
+                "/layers/high/11.0.m4s",
+                "/layers/high/11.1.m4s",
+            ]
+        };
+        assert_eq!(fetched_parts, expected);
+        let audio_dts: Vec<u64> = out
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Audio { .. }))
+            .map(|f| f.frame.get_decode_timestamp_ns())
+            .collect();
+        let expected_dts: Vec<u64> = (0..100).map(|i| i * 20_000_000).collect();
+        assert_eq!(audio_dts, expected_dts);
+    }
 }

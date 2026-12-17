@@ -569,3 +569,82 @@ async fn failed_output_reaps_a_source_stuck_during_shutdown() {
     );
     assert!(source_task.is_finished());
 }
+
+#[tokio::test]
+async fn limit_stop_during_source_setup_completes_cleanly_and_preserves_recordings() {
+    use crate::{
+        cli::FlvOutputMode,
+        pipeline::sinks::{flv::spawn_flv_file_sink, mp4::spawn_fmp4_sink},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing_mp4 = dir.path().join("existing.mp4");
+    let existing_m4s = dir.path().join("existing.m4s");
+    let existing_flv = dir.path().join("existing.flv");
+    std::fs::write(&existing_mp4, b"keep-mp4").unwrap();
+    std::fs::write(&existing_m4s, b"keep-m4s").unwrap();
+    std::fs::write(&existing_flv, b"keep-flv").unwrap();
+
+    // Simulate a source inside `SessionOptions::setup` that returns `Err(Cancelled)` when `source.stop` fires.
+    for use_duration in [false, true] {
+        let cancel = CancellationToken::new();
+        let (_src_tx, src_rx) = mpsc::channel(4);
+        let stop = cancel.child_token();
+        let stop_wait = stop.clone();
+        let source = MediaSourceHandle {
+            stop,
+            rx: src_rx,
+            keyframe_tx: None,
+            task: tokio::spawn(async move {
+                stop_wait.cancelled().await;
+                Err(rtsp_client::errors::RtspClientError::ClientUtils(
+                    client_utils::errors::ClientUtilsError::Cancelled,
+                )
+                .into())
+            }),
+        };
+        let sinks = vec![
+            spawn_stats_sink("stats"),
+            spawn_mp4_file_sink(existing_mp4.clone(), cancel.clone()),
+            spawn_fmp4_sink(existing_m4s.clone(), cancel.clone()),
+            spawn_flv_file_sink(
+                existing_flv.clone(),
+                FlvOutputMode::Enhanced,
+                cancel.clone(),
+            ),
+        ];
+        let (duration, max_frames) = if use_duration {
+            (Some(Duration::from_millis(25)), None)
+        } else {
+            (None, Some(0))
+        };
+        let report = run_fanout_pump(source, sinks, duration, max_frames, cancel.clone())
+            .await
+            .expect("intentional --duration / --max-frames stop during setup must succeed cleanly");
+        assert!(!cancel.is_cancelled());
+        assert_eq!(report.frames_forwarded, 0);
+        assert_eq!(report.source.kind, "stopped");
+        assert_eq!(std::fs::read(&existing_mp4).unwrap(), b"keep-mp4");
+        assert_eq!(std::fs::read(&existing_m4s).unwrap(), b"keep-m4s");
+        assert_eq!(std::fs::read(&existing_flv).unwrap(), b"keep-flv");
+    }
+
+    // Also verify empty outputs stops a setup-phase source cleanly without error.
+    let cancel = CancellationToken::new();
+    let (_src_tx, src_rx) = mpsc::channel(4);
+    let stop = cancel.child_token();
+    let stop_wait = stop.clone();
+    let source = MediaSourceHandle {
+        stop,
+        rx: src_rx,
+        keyframe_tx: None,
+        task: tokio::spawn(async move {
+            stop_wait.cancelled().await;
+            Err(client_utils::errors::ClientUtilsError::Cancelled.into())
+        }),
+    };
+    let report = run_fanout_pump(source, Vec::new(), None, None, cancel)
+        .await
+        .unwrap();
+    assert_eq!(report.source.kind, "stopped");
+}

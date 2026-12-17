@@ -335,3 +335,58 @@ async fn e2e_hls_4s_60fps_240_frame_segment_delivers_all_frames_under_default_li
     assert_eq!(report.segments_fetched, 1);
     assert_eq!(delivered_video, 240);
 }
+
+#[tokio::test]
+async fn e2e_hls_hard_cancellation_after_setup_returns_err_cancelled() {
+    use client_utils::errors::ClientUtilsError;
+    use hls_client::errors::HlsClientError;
+
+    let env = TestHttpEnv::start().await;
+    let sid = StreamIdentifier::new("live".into(), "cancel_hls".into()).unwrap();
+    let mut pub_handle = env
+        .center
+        .publish(PublishRequest::new(PublishProtocol::RTMP, sid))
+        .await
+        .unwrap();
+    pub_handle.ignore_control();
+    for frame in build_frames(&[0, 150, 300, 450, 550]) {
+        pub_handle.send(frame).await.unwrap();
+    }
+
+    let url = Url::parse(&format!(
+        "http://{}/hls/v1/live/cancel_hls/index.m3u8",
+        env.addr
+    ))
+    .unwrap();
+    let session = SessionOptions::default();
+    let token = session.cancellation.clone();
+    let cfg = HlsClientConfig {
+        session,
+        ..Default::default()
+    };
+    let (mut sink, mut rx) = frame_channel(32);
+    let pull_task = tokio::spawn(async move {
+        HlsClient::<NativeHttp1Backend>::new(cfg)
+            .pull_into_sink(&url, &mut sink)
+            .await
+    });
+
+    let first = tokio::time::timeout(Duration::from_secs(3), rx.next())
+        .await
+        .unwrap();
+    assert!(first.is_some());
+
+    token.cancel();
+    let res = tokio::time::timeout(Duration::from_secs(3), pull_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            res,
+            Err(HlsClientError::ClientUtils(ClientUtilsError::Cancelled))
+        ),
+        "expected Err(Cancelled) on hard CancellationToken after setup, got {res:?}"
+    );
+    pub_handle.close().await.unwrap();
+}

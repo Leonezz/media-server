@@ -384,6 +384,7 @@ impl CmafWindow {
                 uri: format!("{asset_prefix}seg_{}.m4s{query_suffix}", seg.msn),
                 byte_range: None,
                 discontinuity: seg.discontinuity,
+                gap: false,
                 program_date_time: None,
                 init_map: if idx == 0 {
                     Some(init_map.clone())

@@ -14,18 +14,172 @@ use crate::errors::{DashClientError, DashClientResult};
 mod boundary;
 pub(super) use boundary::TrackExtent;
 
-pub(super) fn abs_period_start_secs(mpd: &Mpd, period_idx: usize, base_offset_secs: f64) -> f64 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) struct MediaTime {
+    pub(in crate::engine) ticks: u64,
+    pub(in crate::engine) timescale: u64,
+}
+
+impl MediaTime {
+    #[inline]
+    pub(in crate::engine) fn cmp_rational(self, other: Self) -> std::cmp::Ordering {
+        (u128::from(self.ticks) * u128::from(other.timescale.max(1)))
+            .cmp(&(u128::from(other.ticks) * u128::from(self.timescale.max(1))))
+    }
+
+    #[inline]
+    pub(in crate::engine) fn max_rational(self, other: Self) -> Self {
+        if self.cmp_rational(other) == std::cmp::Ordering::Less {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) struct MediaInterval {
+    pub(in crate::engine) start_ticks: u64,
+    pub(in crate::engine) end_ticks: u64,
+    pub(in crate::engine) timescale: u64,
+}
+
+impl MediaInterval {
+    #[inline]
+    pub(in crate::engine) fn start(self) -> MediaTime {
+        MediaTime {
+            ticks: self.start_ticks,
+            timescale: self.timescale,
+        }
+    }
+
+    #[inline]
+    pub(in crate::engine) fn end(self) -> MediaTime {
+        MediaTime {
+            ticks: self.end_ticks,
+            timescale: self.timescale,
+        }
+    }
+
+    #[inline]
+    pub(in crate::engine) fn covers(self, target: MediaTime) -> bool {
+        self.start().cmp_rational(target) != std::cmp::Ordering::Greater
+            && target.cmp_rational(self.end()) == std::cmp::Ordering::Less
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) struct ExpandedSegment {
+    pub(in crate::engine) number: u64,
+    pub(in crate::engine) raw_time: u64,
+    pub(in crate::engine) interval: MediaInterval,
+}
+
+pub(in crate::engine) fn scale_ticks_round(ticks: u64, from_ts: u64, to_ts: u64) -> Option<u64> {
+    if from_ts == 0 || to_ts == 0 {
+        return None;
+    }
+    if from_ts == to_ts || ticks == 0 {
+        return Some(ticks);
+    }
+    let num = u128::from(ticks) * u128::from(to_ts) + u128::from(from_ts) / 2;
+    u64::try_from(num / u128::from(from_ts)).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeriodOrigin {
+    PtoAnchored,
+    Unanchored(MediaTime),
+}
+
+impl PeriodOrigin {
+    pub(super) fn origin_for(self, tpl: &SegmentTemplate) -> u64 {
+        if let Some(pto) = tpl.presentation_time_offset {
+            return pto;
+        }
+        match self {
+            Self::PtoAnchored => 0,
+            Self::Unanchored(epoch) => {
+                scale_ticks_round(epoch.ticks, epoch.timescale, tpl.timescale).unwrap_or(0)
+            }
+        }
+    }
+}
+
+/// Determine at the Period level whether all selected tracks share an unanchored
+/// wall-clock media epoch (only when `@presentationTimeOffset` is omitted on all
+/// selected tracks AND no selected track starts near `0`).
+pub(super) fn resolve_period_origin(
+    primary: &Selection<'_>,
+    audio: Option<&Selection<'_>>,
+    prior_primary: Option<TrackExtent>,
+) -> PeriodOrigin {
+    let mut min_unanchored: Option<MediaTime> = None;
+    let mut saw_slid_without_zero = false;
+    for sel in [Some(primary), audio].into_iter().flatten() {
+        let tpl = &sel.template;
+        if tpl.presentation_time_offset.is_some() {
+            return PeriodOrigin::PtoAnchored;
+        }
+        if !tpl.timeline.is_empty() {
+            if tpl.timescale == 0 {
+                return PeriodOrigin::PtoAnchored;
+            }
+            let first = &tpl.timeline[0];
+            let first_t = first.t.unwrap_or(0);
+            if tpl.start_number <= 1 {
+                // A 0-based `startNumber="1"` window after `seg_0` evicted has `first_t <= 2 * d`
+                // and is an ordinary 0-anchored timeline, NOT an unanchored epoch.
+                if first_t <= first.d.saturating_mul(2) {
+                    return PeriodOrigin::PtoAnchored;
+                }
+                let candidate = MediaTime {
+                    ticks: first_t,
+                    timescale: tpl.timescale,
+                };
+                min_unanchored = Some(match min_unanchored {
+                    Some(cur) if cur.cmp_rational(candidate) != std::cmp::Ordering::Greater => cur,
+                    _ => candidate,
+                });
+            } else {
+                saw_slid_without_zero = true;
+            }
+        } else if tpl.duration.is_some() {
+            return PeriodOrigin::PtoAnchored;
+        }
+    }
+    if saw_slid_without_zero {
+        return match prior_primary.and_then(TrackExtent::unanchored_epoch) {
+            Some(epoch) => PeriodOrigin::Unanchored(epoch),
+            None => PeriodOrigin::PtoAnchored,
+        };
+    }
+    match min_unanchored {
+        Some(epoch) => PeriodOrigin::Unanchored(epoch),
+        None => match prior_primary.and_then(TrackExtent::unanchored_epoch) {
+            Some(epoch) => PeriodOrigin::Unanchored(epoch),
+            None => PeriodOrigin::PtoAnchored,
+        },
+    }
+}
+
+pub(super) fn try_abs_period_start_secs(
+    mpd: &Mpd,
+    period_idx: usize,
+    base_offset_secs: Option<f64>,
+) -> Option<f64> {
     let mut acc = base_offset_secs;
     for (idx, p) in mpd.periods.iter().enumerate() {
         if let Some(start) = p.start {
-            acc = start.as_secs_f64();
+            acc = Some(start.as_secs_f64());
         }
         if idx == period_idx {
             return acc;
         }
-        if let Some(dur) = p.duration {
-            acc += dur.as_secs_f64();
-        }
+        acc = match (acc, p.duration) {
+            (Some(s), Some(dur)) => Some(s + dur.as_secs_f64()),
+            _ => None,
+        };
     }
     acc
 }
@@ -33,13 +187,13 @@ pub(super) fn abs_period_start_secs(mpd: &Mpd, period_idx: usize, base_offset_se
 pub(super) fn period_bound_duration_secs(
     mpd: &Mpd,
     period_idx: usize,
-    base_offset_secs: f64,
+    base_offset_secs: Option<f64>,
 ) -> Option<f64> {
     let period = mpd.periods.get(period_idx)?;
     if let Some(dur) = period.duration {
         return Some(dur.as_secs_f64());
     }
-    let start_secs = abs_period_start_secs(mpd, period_idx, base_offset_secs);
+    let start_secs = try_abs_period_start_secs(mpd, period_idx, base_offset_secs)?;
     if let Some(next_p) = mpd.periods.get(period_idx + 1)
         && let Some(next_start) = next_p.start
     {
@@ -65,12 +219,7 @@ pub(super) fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-pub(super) fn period_elapsed_secs(
-    mpd: &Mpd,
-    period_idx: usize,
-    now_unix_ms: i64,
-    base_offset_secs: f64,
-) -> Option<f64> {
+pub(super) fn mpd_elapsed_since_ast_secs(mpd: &Mpd, now_unix_ms: i64) -> Option<f64> {
     let ast_ms = mpd
         .availability_start_time
         .as_deref()
@@ -83,8 +232,18 @@ pub(super) fn period_elapsed_secs(
             .and_then(parse_rfc3339_ms)
             .unwrap_or(ast_ms)
     };
-    let period_start = abs_period_start_secs(mpd, period_idx, base_offset_secs);
-    Some((ref_ms as f64 - ast_ms as f64) / 1000.0 - period_start)
+    Some((ref_ms as f64 - ast_ms as f64) / 1000.0)
+}
+
+pub(super) fn period_elapsed_secs(
+    mpd: &Mpd,
+    period_idx: usize,
+    now_unix_ms: i64,
+    base_offset_secs: Option<f64>,
+) -> Option<f64> {
+    let elapsed_since_ast = mpd_elapsed_since_ast_secs(mpd, now_unix_ms)?;
+    let period_start = try_abs_period_start_secs(mpd, period_idx, base_offset_secs)?;
+    Some(elapsed_since_ast - period_start)
 }
 
 /// Shared by the selected tracks. Wall time and advertised media are distinct
@@ -100,23 +259,24 @@ pub(super) struct PeriodClock {
 }
 
 impl PeriodClock {
-    /// Only an unclocked dynamic MPD needs successor publication as evidence.
-    /// A fixed-duration template alone only announces a track.
-    pub(super) fn last_published(mpd: &Mpd, preferred: Option<&str>) -> Option<usize> {
-        if mpd.mpd_type != MpdType::Dynamic
-            || mpd
-                .availability_start_time
-                .as_deref()
-                .and_then(parse_rfc3339_ms)
-                .is_some()
-        {
+    /// Identify the latest Period that has started (not in the future by wall-clock)
+    /// and published `<SegmentTimeline>` entries on all selected tracks.
+    pub(super) fn last_published(
+        mpd: &Mpd,
+        now_unix_ms: i64,
+        base_offset_secs: Option<f64>,
+        preferred: Option<&str>,
+    ) -> Option<usize> {
+        if mpd.mpd_type != MpdType::Dynamic {
             return None;
         }
-        mpd.periods.iter().rposition(|period| {
-            select_representations_for(period, preferred).is_ok_and(|(primary, audio)| {
-                !primary.template.timeline.is_empty()
-                    && audio.is_none_or(|a| !a.template.timeline.is_empty())
-            })
+        mpd.periods.iter().enumerate().rposition(|(idx, period)| {
+            period_elapsed_secs(mpd, idx, now_unix_ms, base_offset_secs)
+                .is_none_or(|elapsed| elapsed >= 0.0)
+                && select_representations_for(period, preferred).is_ok_and(|(primary, audio)| {
+                    !primary.template.timeline.is_empty()
+                        && audio.is_none_or(|a| !a.template.timeline.is_empty())
+                })
         })
     }
 
@@ -124,7 +284,7 @@ impl PeriodClock {
         mpd: &Mpd,
         idx: usize,
         now_ms: i64,
-        base_offset_secs: f64,
+        base_offset_secs: Option<f64>,
         published: Option<usize>,
     ) -> Self {
         let live = mpd.mpd_type == MpdType::Dynamic;
@@ -143,9 +303,10 @@ impl PeriodClock {
 
     fn closed(self) -> bool {
         !self.live
-            || self.elapsed.map_or(self.published_successor, |now| {
-                self.duration.is_some_and(|end| now >= end)
-            })
+            || match (self.elapsed, self.duration) {
+                (Some(now), Some(end)) => now >= end,
+                (_, None) | (None, Some(_)) => self.published_successor,
+            }
     }
 }
 
@@ -201,17 +362,6 @@ fn consume_expansion_budget(remaining_budget: &mut usize, count: u64) -> DashCli
         },
     )?;
     Ok(count_usize)
-}
-
-fn initial_timeline_origin(tpl: &SegmentTemplate, first_t: u64) -> u64 {
-    let pto = tpl.presentation_time_offset.unwrap_or(0);
-    // A clipped window cannot tell us the durations of preceding segments.
-    // Only an initial segment can establish an otherwise unanchored media clock.
-    if tpl.start_number <= 1 && first_t.saturating_sub(pto) > tpl.timeline[0].d {
-        first_t
-    } else {
-        pto
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -290,7 +440,7 @@ fn resolve_timeline_entry_count(
 /// clipping and deferral of the active CTE segment until Period settlement.
 #[derive(Default)]
 pub(super) struct SegmentWindow {
-    pub(super) available: Vec<(u64, u64)>,
+    pub(super) available: Vec<ExpandedSegment>,
     pub(super) declared_through: Option<u64>,
     pub(super) covers_period: bool,
     pub(super) period_closed: bool,
@@ -299,13 +449,14 @@ pub(super) struct SegmentWindow {
 
 pub(super) fn expand_available_segments(
     clock: PeriodClock,
-    source: Selection<'_>,
+    source: &Selection<'_>,
+    period_origin: PeriodOrigin,
     ll_cte: bool,
     previous: Option<&TrackSchedule>,
     last_consumed: Option<u64>,
     remaining_budget: &mut usize,
 ) -> DashClientResult<SegmentWindow> {
-    let tpl = source.template;
+    let tpl = &source.template;
     if tpl.timescale == 0 {
         return Err(DashClientError::InvalidManifest(
             "<SegmentTemplate> timescale must be non-zero",
@@ -336,11 +487,11 @@ pub(super) fn expand_available_segments(
         let el_ticks = live_elapsed
             .map(|el| checked_secs_to_ticks_floor(el, timescale))
             .transpose()?;
-        // Resolve an unanchored media clock only once. Wall time and the first
-        // visible S can both change during a single Period.
+        // Resolve an unanchored media clock at the Period level and retain/scale
+        // it across refreshes and Representation switches within the Period.
         let base_t = prior
             .and_then(|extent| extent.origin(tpl))
-            .unwrap_or_else(|| initial_timeline_origin(tpl, first_t0));
+            .unwrap_or_else(|| period_origin.origin_for(tpl));
         let period_end = dur_ticks
             .map(|ticks| {
                 base_t
@@ -431,12 +582,17 @@ pub(super) fn expand_available_segments(
         } else {
             published
         };
-        let period_closed = period_closed
-            || (elapsed.is_none()
-                && clock.has_successor
-                && period_dur.is_some()
-                && !open
-                && covers_period);
+        let period_closed = if open && period_dur.is_none() && elapsed.is_some() {
+            false
+        } else {
+            period_closed
+                || (!open && clock.published_successor && period_dur.is_none())
+                || (elapsed.is_none()
+                    && clock.has_successor
+                    && period_dur.is_some()
+                    && !open
+                    && covers_period)
+        };
         let window_start_ticks = if is_live {
             if let Some(tsbd) = clock.depth {
                 let tsbd_ticks = checked_secs_to_ticks_ceil(tsbd, timescale)?;
@@ -484,8 +640,29 @@ pub(super) fn expand_available_segments(
             if emit_count > 0 {
                 let reserve_n = consume_expansion_budget(remaining_budget, emit_count)?;
                 out.reserve(reserve_n);
+                let is_open_tail = entry.r.is_some_and(|r| r < 0) && idx + 1 == tpl.timeline.len();
                 for i in first_i..count {
-                    out.push((num + i, t0 + i * entry.d));
+                    let raw_time = t0 + i * entry.d;
+                    let mut raw_end = raw_time + entry.d;
+                    if is_open_tail
+                        && let Some(pe) = period_end
+                        && pe > raw_time
+                    {
+                        raw_end = raw_end.min(pe);
+                    }
+                    let start_ticks = raw_time.saturating_sub(base_t);
+                    let end_ticks = raw_end
+                        .saturating_sub(base_t)
+                        .max(start_ticks.saturating_add(1));
+                    out.push(ExpandedSegment {
+                        number: num + i,
+                        raw_time,
+                        interval: MediaInterval {
+                            start_ticks,
+                            end_ticks,
+                            timescale,
+                        },
+                    });
                 }
             }
             num = next_num;
@@ -591,21 +768,56 @@ pub(super) fn expand_available_segments(
 
             let emit_count = latest_k - first_k + 1;
             let cap = consume_expansion_budget(remaining_budget, emit_count)?;
+            let period_ticks_opt = period_dur
+                .map(|p_dur| checked_secs_to_ticks_ceil(p_dur, timescale))
+                .transpose()?;
             let mut out = Vec::with_capacity(cap);
             for k in first_k..=latest_k {
-                out.push((tpl.start_number + k, pto + k * dur));
+                let raw_time = pto + k * dur;
+                let start_ticks = k * dur;
+                let mut end_ticks = start_ticks.saturating_add(dur);
+                if let Some(pt) = period_ticks_opt
+                    && pt > start_ticks
+                {
+                    end_ticks = end_ticks.min(pt);
+                }
+                out.push(ExpandedSegment {
+                    number: tpl.start_number + k,
+                    raw_time,
+                    interval: MediaInterval {
+                        start_ticks,
+                        end_ticks,
+                        timescale,
+                    },
+                });
             }
             window.available = out;
             return Ok(window);
         }
         let _ = consume_expansion_budget(remaining_budget, 1)?;
-        window.available.push((tpl.start_number, pto));
+        window.available.push(ExpandedSegment {
+            number: tpl.start_number,
+            raw_time: pto,
+            interval: MediaInterval {
+                start_ticks: 0,
+                end_ticks: dur,
+                timescale,
+            },
+        });
         return Ok(window);
     }
 
     let Some(total_secs) = period_dur else {
         let _ = consume_expansion_budget(remaining_budget, 1)?;
-        window.available.push((tpl.start_number, pto));
+        window.available.push(ExpandedSegment {
+            number: tpl.start_number,
+            raw_time: pto,
+            interval: MediaInterval {
+                start_ticks: 0,
+                end_ticks: dur,
+                timescale,
+            },
+        });
         return Ok(window);
     };
     let total_ticks = checked_secs_to_ticks_ceil(total_secs, timescale)?;
@@ -630,7 +842,21 @@ pub(super) fn expand_available_segments(
     let cap = consume_expansion_budget(remaining_budget, count)?;
     let mut out = Vec::with_capacity(cap);
     for i in 0..count {
-        out.push((tpl.start_number + i, pto + i * dur));
+        let raw_time = pto + i * dur;
+        let start_ticks = i * dur;
+        let mut end_ticks = start_ticks.saturating_add(dur);
+        if total_ticks > start_ticks {
+            end_ticks = end_ticks.min(total_ticks);
+        }
+        out.push(ExpandedSegment {
+            number: tpl.start_number + i,
+            raw_time,
+            interval: MediaInterval {
+                start_ticks,
+                end_ticks,
+                timescale,
+            },
+        });
     }
     window.available = out;
     Ok(window)

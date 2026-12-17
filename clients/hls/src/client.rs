@@ -176,11 +176,14 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         let (first_url, body) = driver.setup(url).await?;
         engine.schedule_playlist_for(HlsTrackRole::Primary, &first_url, playlist_text(&body)?)?;
         let result: HlsClientResult<()> = async {
-            while driver.running() {
+            while driver.running()? {
                 if let Some(layer) = driver.take_pending_layer() {
                     engine.set_preferred_layer(layer);
                 }
                 match engine.next_action() {
+                    HlsAction::MissingSegment { msn, .. } => {
+                        return Err(HlsClientError::MissingSegment { msn });
+                    }
                     HlsAction::MissingPart { msn, part, .. } => {
                         return Err(HlsClientError::MissingPart { msn, part });
                     }
@@ -205,6 +208,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         engine.enqueue_front(action);
                     }
                     HlsAction::FetchPlaylist { role, url } => {
+                        let is_probe = engine.is_variant_probe(role);
                         let blocking = has_ll_hls_blocking_query(&url).then(|| {
                             Duration::from_secs(
                                 engine
@@ -214,19 +218,51 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                             )
                         });
                         let outcome = match driver
-                            .manifest(&url, blocking)
+                            .manifest_with_interrupt(&url, blocking, blocking.is_some() || is_probe)
                             .await
                             .map_err(HlsClientError::from)
                         {
                             Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 })
-                                if engine.abandon_variant_probe(role) =>
+                                if is_probe =>
                             {
+                                if !driver.running()? {
+                                    break;
+                                }
+                                if let Some(layer) = driver.take_pending_layer() {
+                                    engine.set_preferred_layer(layer);
+                                }
+                                if engine.variant_probe_url(role) == Some(&url) {
+                                    engine.abandon_variant_probe(role);
+                                }
                                 continue;
+                            }
+                            Err(err) if is_probe => {
+                                if !driver.running()? {
+                                    break;
+                                }
+                                if let Some(layer) = driver.take_pending_layer() {
+                                    engine.set_preferred_layer(layer);
+                                }
+                                if engine.variant_probe_url(role) != Some(&url) {
+                                    continue;
+                                }
+                                return Err(err);
                             }
                             result => result?,
                         };
                         match outcome {
                             ManifestFetchOutcome::Ok { final_url, body } => {
+                                if is_probe {
+                                    if !driver.running()? {
+                                        break;
+                                    }
+                                    if let Some(layer) = driver.take_pending_layer() {
+                                        engine.set_preferred_layer(layer);
+                                    }
+                                    if engine.variant_probe_url(role) != Some(&url) {
+                                        continue;
+                                    }
+                                }
                                 engine.schedule_playlist_for(
                                     role,
                                     &final_url,
@@ -316,7 +352,9 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         .await;
         if let Err(error) = result {
             // Preserve the original failure while flushing the accepted ordered prefix.
-            let _ = driver.drain().await;
+            if !session.cancellation.is_cancelled() {
+                let _ = driver.drain().await;
+            }
             return Err(error);
         }
         let final_url = engine.media_url().cloned().unwrap_or_else(|| url.clone());

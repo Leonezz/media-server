@@ -13,6 +13,8 @@ pub enum HttpFmp4SessionError {
     NoCompatibleTracks,
     #[error("initial codec lookahead buffer exceeded budget")]
     LookaheadOverflow,
+    #[error("timed out waiting for initial media track configuration")]
+    InitTimeout,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("stream center error: {0}")]

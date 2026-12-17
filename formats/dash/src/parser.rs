@@ -70,7 +70,12 @@ fn decode_mpd_inner<'a, C: TextCursor<'a>>(
                     Some(c.try_map_str(Mpd::F.mpd_type, attr.raw, |_| MpdType::parse(&attr.value))?)
             }
             "profiles" => {
-                profiles = Some(record_attribute(c, Mpd::F.profiles, attr)?);
+                profiles = Some(record_non_empty_attribute(
+                    c,
+                    Mpd::F.profiles,
+                    attr,
+                    "MPD@profiles",
+                )?);
             }
             "minBufferTime" => {
                 min_buffer_time = Some(parse_duration_cursor(c, Mpd::F.min_buffer_time, attr)?);
@@ -273,7 +278,12 @@ fn decode_utc_timing_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "schemeIdUri" => {
-                scheme_id_uri = Some(record_attribute(c, f.scheme_id_uri, attr)?);
+                scheme_id_uri = Some(record_non_empty_attribute(
+                    c,
+                    f.scheme_id_uri,
+                    attr,
+                    "UTCTiming@schemeIdUri",
+                )?);
             }
             "value" => value = Some(record_attribute(c, f.value, attr)?),
             _ => {
@@ -303,6 +313,7 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
     let mut start = None;
     let mut duration = None;
     let mut base_url = None;
+    let mut segment_template = None;
     let mut adaptation_sets = Vec::new();
     let mut unknown_attr_idx = 0u32;
     let mut unknown_elem_idx = 0u32;
@@ -330,6 +341,15 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
                 "BaseURL" => {
                     base_url = Some(read_base_url_cursor(c, xml, child, f.base_url)?);
                 }
+                "SegmentTemplate" => {
+                    segment_template = Some(xml.element(
+                        c,
+                        f.segment_template,
+                        None,
+                        child,
+                        decode_segment_template_cursor,
+                    )?);
+                }
                 "AdaptationSet" => {
                     let aset = xml.element(
                         c,
@@ -355,6 +375,7 @@ fn decode_period_cursor<'a, C: TextCursor<'a>>(
         start,
         duration,
         base_url,
+        segment_template,
         adaptation_sets,
     })
 }
@@ -495,7 +516,14 @@ fn decode_representation_cursor<'a, C: TextCursor<'a>>(
 
     for attr in &tag.attrs {
         match attr.name {
-            "id" => id = Some(record_attribute(c, f.id, attr)?),
+            "id" => {
+                id = Some(record_non_empty_attribute(
+                    c,
+                    f.id,
+                    attr,
+                    "Representation@id",
+                )?)
+            }
             "bandwidth" => {
                 bandwidth = Some(parse_uint_cursor(c, f.bandwidth, attr, "bandwidth")?);
             }
@@ -569,8 +597,10 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
 ) -> DashFormatResult<SegmentTemplate> {
     let f = &SegmentTemplate::F;
     let mut timescale = 1u64;
+    let mut has_timescale = false;
     let mut duration = None;
     let mut start_number = 1u64;
+    let mut has_start_number = false;
     let mut initialization = None;
     let mut media = None;
     let mut presentation_time_offset = None;
@@ -600,10 +630,12 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
                     }
                     Ok((v, v))
                 })?;
+                has_timescale = true;
             }
             "duration" => duration = Some(parse_uint_cursor(c, f.duration, attr, "duration")?),
             "startNumber" => {
                 start_number = parse_uint_cursor(c, f.start_number, attr, "startNumber")?;
+                has_start_number = true;
             }
             "initialization" => {
                 initialization = Some(record_attribute(c, f.initialization, attr)?);
@@ -672,8 +704,10 @@ fn decode_segment_template_cursor<'a, C: TextCursor<'a>>(
 
     Ok(SegmentTemplate {
         timescale,
+        has_timescale,
         duration,
         start_number,
+        has_start_number,
         initialization,
         media,
         presentation_time_offset,
@@ -772,6 +806,24 @@ fn record_attribute<'a, C: TextCursor<'a>>(
     attr: &Attribute<'a>,
 ) -> DashFormatResult<String> {
     let TextLabel(s) = c.try_map_str(field, attr.raw, |_| {
+        Ok::<_, DashFormatError>(TextLabel(attr.value.to_string()))
+    })?;
+    Ok(s)
+}
+
+fn record_non_empty_attribute<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    attr: &Attribute<'a>,
+    name: &'static str,
+) -> DashFormatResult<String> {
+    let TextLabel(s) = c.try_map_str(field, attr.raw, |_| {
+        if attr.value.trim().is_empty() {
+            return Err(DashFormatError::InvalidAttribute {
+                name: name.to_owned(),
+                detail: "attribute must not be empty".to_owned(),
+            });
+        }
         Ok::<_, DashFormatError>(TextLabel(attr.value.to_string()))
     })?;
     Ok(s)

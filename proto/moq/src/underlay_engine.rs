@@ -87,6 +87,10 @@ pub struct UnderlayPoll {
     pub events: Vec<UnderlayEvent>,
 }
 
+const MAX_PRE_CONNECT_STREAMS: usize = 16;
+const MAX_PRE_CONNECT_BYTES: usize = 64 * 1024;
+const MAX_IGNORED_UNI_STREAMS: usize = 1024;
+
 /// Deterministic Sans-I/O underlay adapter unifying Raw QUIC (`moqt` / `moqt-23` ALPN)
 /// and WebTransport over HTTP/3 (`h3` ALPN) symmetrically for both servers and clients.
 #[derive(Debug)]
@@ -376,6 +380,13 @@ impl UnderlayFramingEngine {
             return;
         }
         if Some(stream_id) == self.peer_h3_control_stream {
+            if self.peer_control_buf.len().saturating_add(data.len()) > MAX_PRE_CONNECT_BYTES {
+                poll.actions.push(UnderlayAction::CloseConnection {
+                    code: 0x0107,
+                    reason: "HTTP/3 control stream buffer limit exceeded".to_owned(),
+                });
+                return;
+            }
             self.peer_control_buf.extend_from_slice(data);
             if let Err(e) = self.drain_peer_h3_control() {
                 poll.actions.push(UnderlayAction::CloseConnection {
@@ -383,6 +394,24 @@ impl UnderlayFramingEngine {
                     reason: e.to_string(),
                 });
             }
+            return;
+        }
+
+        if !self.pending_uni.contains_key(&stream_id)
+            && self.pending_stream_count() >= MAX_PRE_CONNECT_STREAMS
+        {
+            poll.actions.push(UnderlayAction::CloseConnection {
+                code: 0x0105,
+                reason: "too many buffered pre-CONNECT WebTransport streams".to_owned(),
+            });
+            return;
+        }
+        if self.pending_buffered_bytes().saturating_add(data.len()) > MAX_PRE_CONNECT_BYTES {
+            self.pending_uni.remove(&stream_id);
+            poll.actions.push(UnderlayAction::CloseConnection {
+                code: 0x0107,
+                reason: "pre-CONNECT WebTransport stream buffer limit exceeded".to_owned(),
+            });
             return;
         }
 
@@ -430,6 +459,13 @@ impl UnderlayFramingEngine {
             | H3UniStreamType::Unknown(_) => {
                 self.pending_uni.remove(&stream_id);
                 if !fin {
+                    if self.ignored_uni_streams.len() >= MAX_IGNORED_UNI_STREAMS {
+                        poll.actions.push(UnderlayAction::CloseConnection {
+                            code: 0x0105,
+                            reason: "too many ignored HTTP/3 unidirectional streams".to_owned(),
+                        });
+                        return;
+                    }
                     self.ignored_uni_streams.insert(stream_id);
                 }
             }
@@ -464,6 +500,14 @@ impl UnderlayFramingEngine {
                 rest.advance(consumed);
                 if sid != expected_sid {
                     if !fin {
+                        if self.ignored_uni_streams.len() >= MAX_IGNORED_UNI_STREAMS {
+                            poll.actions.push(UnderlayAction::CloseConnection {
+                                code: 0x0105,
+                                reason: "too many ignored WebTransport unidirectional streams"
+                                    .to_owned(),
+                            });
+                            return;
+                        }
                         self.ignored_uni_streams.insert(stream_id);
                     }
                     return;
@@ -509,6 +553,24 @@ impl UnderlayFramingEngine {
                 stream_id,
                 data: Bytes::copy_from_slice(data),
                 fin,
+            });
+            return;
+        }
+
+        if !self.pending_bi.contains_key(&stream_id)
+            && self.pending_stream_count() >= MAX_PRE_CONNECT_STREAMS
+        {
+            poll.actions.push(UnderlayAction::CloseConnection {
+                code: 0x0105,
+                reason: "too many buffered pre-CONNECT WebTransport streams".to_owned(),
+            });
+            return;
+        }
+        if self.pending_buffered_bytes().saturating_add(data.len()) > MAX_PRE_CONNECT_BYTES {
+            self.pending_bi.remove(&stream_id);
+            poll.actions.push(UnderlayAction::CloseConnection {
+                code: 0x0107,
+                reason: "pre-CONNECT WebTransport stream buffer limit exceeded".to_owned(),
             });
             return;
         }
@@ -652,6 +714,13 @@ impl UnderlayFramingEngine {
         fin: bool,
         poll: &mut UnderlayPoll,
     ) {
+        if self.wt_connect_rx_buf.len().saturating_add(data.len()) > MAX_PRE_CONNECT_BYTES {
+            poll.actions.push(UnderlayAction::CloseConnection {
+                code: 0x0107,
+                reason: "WebTransport CONNECT response buffer limit exceeded".to_owned(),
+            });
+            return;
+        }
         self.wt_connect_rx_buf.extend_from_slice(data);
         loop {
             match H3Frame::try_decode(&mut self.wt_connect_rx_buf) {
@@ -721,19 +790,44 @@ impl UnderlayFramingEngine {
             .drain()
             .map(|(sid, (buf, fin))| (sid, buf, fin))
             .collect();
-        bi_streams.sort_by_key(|(sid, ..)| *sid);
-        for (sid, buf, fin) in bi_streams {
-            self.handle_wt_bi_stream(sid, &buf, fin, poll);
-        }
         let mut uni_streams: Vec<(StreamId, BytesMut, bool)> = self
             .pending_uni
             .drain()
             .map(|(sid, (buf, fin))| (sid, buf, fin))
             .collect();
+        bi_streams.sort_by_key(|(sid, ..)| *sid);
+        for (sid, buf, fin) in bi_streams {
+            self.handle_wt_bi_stream(sid, &buf, fin, poll);
+            if poll
+                .actions
+                .iter()
+                .any(|a| matches!(a, UnderlayAction::CloseConnection { .. }))
+            {
+                return;
+            }
+        }
         uni_streams.sort_by_key(|(sid, ..)| *sid);
         for (sid, buf, fin) in uni_streams {
             self.handle_wt_uni_stream(sid, &buf, fin, poll);
+            if poll
+                .actions
+                .iter()
+                .any(|a| matches!(a, UnderlayAction::CloseConnection { .. }))
+            {
+                return;
+            }
         }
+    }
+
+    fn pending_stream_count(&self) -> usize {
+        self.pending_bi.len().saturating_add(self.pending_uni.len())
+    }
+
+    fn pending_buffered_bytes(&self) -> usize {
+        self.pending_bi
+            .values()
+            .chain(self.pending_uni.values())
+            .fold(0usize, |acc, (buf, _)| acc.saturating_add(buf.len()))
     }
 
     fn drain_peer_h3_control(&mut self) -> MoqFormatResult<()> {
@@ -845,5 +939,81 @@ mod tests {
             data: Bytes::from_static(b"req-payload"),
             fin: true,
         }));
+    }
+
+    #[test]
+    fn pre_connect_webtransport_streams_enforce_count_and_byte_caps() {
+        // 1. Stream count cap (> MAX_PRE_CONNECT_STREAMS across pending_bi + pending_uni)
+        {
+            let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
+            let _ = server.on_connection_established();
+            let mut early_uni = BytesMut::new();
+            write_wt_uni_header(0, &mut ByteWriter::new(&mut early_uni)).unwrap();
+            early_uni.extend_from_slice(b"tiny");
+            let mut early_bi = BytesMut::new();
+            write_wt_bi_header(0, &mut ByteWriter::new(&mut early_bi)).unwrap();
+            early_bi.extend_from_slice(b"tiny");
+
+            for idx in 0..(MAX_PRE_CONNECT_STREAMS / 2) as u64 {
+                let u = server.handle_stream_data(
+                    StreamId::new(Side::Client, Dir::Uni, idx),
+                    &early_uni,
+                    true,
+                );
+                assert!(u.actions.is_empty());
+                let b = server.handle_stream_data(
+                    StreamId::new(Side::Client, Dir::Bi, idx + 1),
+                    &early_bi,
+                    true,
+                );
+                assert!(b.actions.is_empty());
+            }
+            let over = server.handle_stream_data(
+                StreamId::new(Side::Client, Dir::Uni, 99),
+                &early_uni,
+                true,
+            );
+            assert!(
+                over.actions
+                    .iter()
+                    .any(|a| matches!(a, UnderlayAction::CloseConnection { .. })),
+                "{over:?}"
+            );
+        }
+
+        // 2. Aggregate byte cap (> MAX_PRE_CONNECT_BYTES across pending_bi + pending_uni)
+        {
+            let mut server = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
+            let _ = server.on_connection_established();
+            let mut big = BytesMut::new();
+            write_wt_uni_header(0, &mut ByteWriter::new(&mut big)).unwrap();
+            big.extend_from_slice(&vec![0x55; 24 * 1024]);
+
+            for idx in 0..2u64 {
+                let p = server.handle_stream_data(
+                    StreamId::new(Side::Client, Dir::Uni, idx),
+                    &big,
+                    false,
+                );
+                assert!(p.actions.is_empty());
+            }
+            // 3rd ~24 KiB stream pushes aggregate > 64 KiB -> CloseConnection
+            let over = server.handle_stream_data(
+                StreamId::new(Side::Client, Dir::Bi, 1),
+                &{
+                    let mut b = BytesMut::new();
+                    write_wt_bi_header(0, &mut ByteWriter::new(&mut b)).unwrap();
+                    b.extend_from_slice(&vec![0x66; 24 * 1024]);
+                    b
+                },
+                false,
+            );
+            assert!(
+                over.actions
+                    .iter()
+                    .any(|a| matches!(a, UnderlayAction::CloseConnection { .. })),
+                "{over:?}"
+            );
+        }
     }
 }

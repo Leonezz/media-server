@@ -199,11 +199,7 @@ fn invalid_switch_keeps_the_current_decode_boundary_and_declared_tail() {
         take_segment(&mut engine, "/low-1.m4s");
         engine.primary.schedule.awaiting_video_keyframe = false;
         let err = engine.set_preferred_layer(Some("high".into())).unwrap_err();
-        if ordered {
-            assert!(matches!(err, DashClientError::MissingSegment { number: 2 }));
-        } else {
-            assert!(matches!(err, DashClientError::Url(_)));
-        }
+        assert!(matches!(err, DashClientError::Url(_)));
         assert_eq!(engine.preferred_layer.as_deref(), Some("low"));
         assert!(!engine.primary.schedule.awaiting_video_keyframe);
         assert_eq!(engine.segments_skipped(), 0);
@@ -1255,4 +1251,109 @@ fn initial_join_and_period_transition_reject_dependent_video_in_ordered_and_wait
             ..
         }
     ));
+}
+
+#[test]
+fn missing_segment_without_file_info_preserves_keyframe_guard_and_manifest_validates_urls_before_mutating_state()
+ {
+    let url = Url::parse("https://cdn.example.org/dash/live.mpd?token=s3cr3t").unwrap();
+
+    // 1. Issue #19.1: When `track.demux.file_info()` is `None` (e.g. self-initializing segments
+    //    or 404 before `moov` is parsed), skipping a missing segment on `Primary` in Live mode
+    //    MUST preserve `awaiting_video_keyframe = true`!
+    let self_init_mpd = r#"<MPD type="static" profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period id="p0" duration="PT2S">
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="seg-$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut e1 = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default());
+    assert!(e1.file_info().is_none());
+    e1.schedule_manifest_at(&url, self_init_mpd, 0).unwrap();
+    let DashAction::FetchSegment {
+        role: DashTrackRole::Primary,
+        number: 1,
+        ..
+    } = e1.next_action().unwrap()
+    else {
+        panic!()
+    };
+    e1.schedule_missing_segment(DashTrackRole::Primary, 1)
+        .unwrap();
+    let _ = e1.next_action().unwrap();
+    e1.schedule_manifest_at(&url, self_init_mpd, 0).unwrap();
+    let DashAction::FetchSegment {
+        role: DashTrackRole::Primary,
+        number: 1,
+        ..
+    } = e1.next_action().unwrap()
+    else {
+        panic!()
+    };
+    e1.schedule_missing_segment(DashTrackRole::Primary, 1)
+        .unwrap();
+    assert_eq!(e1.segments_skipped(), 1);
+    assert!(
+        e1.primary.schedule.awaiting_video_keyframe,
+        "Primary must keep awaiting_video_keyframe=true when file_info() is None"
+    );
+
+    // 2. Issue #19.2: `schedule_manifest_at` validates layer URLs (and CredentialScope) BEFORE
+    //    mutating `manifest_url` or applying a destructive `PeriodRefresh`!
+    let scope = client_utils::http::HttpClient::<client_utils::http::DefaultHttpBackend>::new(
+        client_utils::http::HttpClientConfig::default(),
+        &url,
+    )
+    .unwrap()
+    .scope()
+    .clone();
+    let cross_origin_mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+      <Period id="p0">
+        <BaseURL>https://evil.example.net/hijack/</BaseURL>
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" initialization="init.mp4" media="seg-$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut scoped = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_http_scope(scope);
+    assert!(
+        scoped
+            .schedule_manifest_at(&url, cross_origin_mpd, 0)
+            .is_err()
+    );
+    assert!(
+        scoped.manifest_url().is_none(),
+        "failed initial manifest must not latch manifest_url"
+    );
+
+    // Reload after valid Period `p0` attempting to replace into `p1` with an out-of-scope URL
+    // must NOT mutate `active_period_id`, `segments_skipped`, or active queue!
+    let valid_p0 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S" availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT2S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="p0-$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let evil_p1 = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S" availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p1" start="PT2S" duration="PT2S">
+        <BaseURL>https://evil.example.net/p1/</BaseURL>
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="p1-$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    scoped.schedule_manifest_at(&url, valid_p0, 2500).unwrap();
+    take_segment(&mut scoped, "/dash/p0-1.m4s");
+    // `p0-2` is still unconsumed in `scoped.queue`; `evil_p1` would evict `p0` and skip `p0-2` if applied!
+    assert!(scoped.schedule_manifest_at(&url, evil_p1, 3500).is_err());
+    assert_eq!(scoped.active_period_id.as_deref(), Some("p0"));
+    assert_eq!(scoped.segments_skipped(), 0);
+    take_segment(&mut scoped, "/dash/p0-2.m4s");
 }

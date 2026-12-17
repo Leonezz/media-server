@@ -171,6 +171,7 @@ impl<'a> SegmentPlan<'a> {
                 msn: u64,
                 url: Url,
                 byte_range: Option<ByteRange>,
+                gap: bool,
                 map: Option<(u64, HlsInit)>,
                 discontinuity_sequence: u64,
             },
@@ -198,6 +199,7 @@ impl<'a> SegmentPlan<'a> {
                     msn: seg.sequence,
                     url: resolve_hls_url(base_url, &seg.uri)?,
                     byte_range: seg_br,
+                    gap: seg.gap,
                     map: self.active_map.clone(),
                     discontinuity_sequence: self.discontinuity_sequence,
                 });
@@ -263,17 +265,21 @@ impl<'a> SegmentPlan<'a> {
                     msn,
                     url,
                     byte_range,
+                    gap,
                     map,
                     discontinuity_sequence,
                 } => {
                     if !track.is_segment_fully_consumed(*msn) {
                         track.next_expected_msn.get_or_insert(*msn);
-                        Self::push_init(&mut self.planned_init, track.role, map, out);
+                        if !*gap {
+                            Self::push_init(&mut self.planned_init, track.role, map, out);
+                        }
                         out.push(Step::Segment {
                             role: track.role,
                             url: url.clone(),
                             msn: *msn,
                             byte_range: *byte_range,
+                            gap: *gap,
                             discontinuity_sequence: *discontinuity_sequence,
                         });
                     }
@@ -342,12 +348,15 @@ impl<'a> SegmentPlan<'a> {
             }
             if !track.is_segment_fully_consumed(seg.sequence) {
                 track.next_expected_msn.get_or_insert(seg.sequence);
-                Self::push_init(&mut self.planned_init, track.role, &self.active_map, out);
+                if !seg.gap {
+                    Self::push_init(&mut self.planned_init, track.role, &self.active_map, out);
+                }
                 out.push(Step::Segment {
                     role: track.role,
                     url: resolve_hls_url(base_url, &seg.uri)?,
                     msn: seg.sequence,
                     byte_range: seg_br,
+                    gap: seg.gap,
                     discontinuity_sequence: self.discontinuity_sequence,
                 });
             }

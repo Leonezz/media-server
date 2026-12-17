@@ -557,3 +557,198 @@ async fn test_in_memory_quinn_proto_dual_underlay_raw_quic_and_webtransport() {
         assert_eq!(H3UniStreamType::WebTransport.to_wire(), 0x54);
     }
 }
+
+#[tokio::test]
+async fn webtransport_h3_client_stalling_before_extended_connect_times_out_at_setup_timeout() {
+    use crate::engine::connection_driver::ConnectionClose;
+
+    let mut t = Instant::now();
+    let cfg = MoqServerConfig::default();
+    let (server_quic_cfg, cert_resolver) = build_quic_server_config(&cfg).await.unwrap();
+    let cert_hash = cert_resolver.hashes_handle().current_sha256_hashes()[0].clone();
+
+    let server_addr: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+    let client_addr: SocketAddr = "127.0.0.1:55001".parse().unwrap();
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_quic_cfg)),
+        true,
+        None,
+    );
+    let mut client_ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+    let client_cfg = build_quic_client_config(
+        &[ALPN_H3.to_vec()],
+        MoqCertVerification::PinnedSha256Hex(vec![cert_hash]),
+        Duration::from_secs(30),
+        Some(Duration::from_millis(400)),
+    )
+    .unwrap();
+
+    // Raw QUIC client connection (`ALPN: h3`) that completes TLS and exchanges keep-alive PINGs,
+    // NEVER opening an HTTP/3 Extended CONNECT stream!
+    let (client_ch, mut raw_client_conn) = client_ep
+        .connect(t, client_cfg, server_addr, "localhost")
+        .unwrap();
+
+    let setup_timeout = Duration::from_secs(2);
+    let mut server_driver: Option<(quinn_proto::ConnectionHandle, QuicMoqConnectionDriver)> = None;
+    let mut scratch = Vec::with_capacity(65536);
+    let mut resp_buf = Vec::with_capacity(4096);
+
+    let exchange =
+        |now: Instant,
+         raw_client: &mut quinn_proto::Connection,
+         client_ep: &mut Endpoint,
+         server_ep: &mut Endpoint,
+         server_driver: &mut Option<(quinn_proto::ConnectionHandle, QuicMoqConnectionDriver)>,
+         scratch: &mut Vec<u8>,
+         resp_buf: &mut Vec<u8>| {
+            for _ in 0..16 {
+                let mut moved = false;
+                while let Some(ev) = raw_client.poll_endpoint_events() {
+                    if let Some(rev) = client_ep.handle_event(client_ch, ev) {
+                        raw_client.handle_event(rev);
+                    }
+                }
+                while let Some(tx) = {
+                    scratch.clear();
+                    raw_client.poll_transmit(now, 1, scratch)
+                } {
+                    moved = true;
+                    resp_buf.clear();
+                    if let Some(ev) = server_ep.handle(
+                        now,
+                        client_addr,
+                        Some(server_addr.ip()),
+                        None,
+                        BytesMut::from(&scratch[..tx.size]),
+                        resp_buf,
+                    ) {
+                        match ev {
+                            DatagramEvent::NewConnection(inc) => {
+                                let (sch, sconn) =
+                                    server_ep.accept(inc, now, resp_buf, None).unwrap();
+                                *server_driver = Some((
+                                    sch,
+                                    QuicMoqConnectionDriver::new(
+                                        sconn,
+                                        "/moq",
+                                        MoqtEngineConfig {
+                                            setup_timeout,
+                                            ..Default::default()
+                                        },
+                                    ),
+                                ));
+                            }
+                            DatagramEvent::ConnectionEvent(_, cev) => {
+                                if let Some((_, drv)) = server_driver {
+                                    drv.handle_connection_event(cev);
+                                }
+                            }
+                            DatagramEvent::Response(_) => {}
+                        }
+                    }
+                }
+                if let Some((sch, drv)) = server_driver {
+                    let dpoll = drv.drive(now);
+                    for ep_ev in dpoll.endpoint_events {
+                        if let Some(rev) = server_ep.handle_event(*sch, ep_ev) {
+                            drv.handle_connection_event(rev);
+                        }
+                    }
+                    while let Some(tx) = drv.poll_transmit(now, 1, scratch) {
+                        moved = true;
+                        resp_buf.clear();
+                        if let Some(DatagramEvent::ConnectionEvent(_, cev)) = client_ep.handle(
+                            now,
+                            server_addr,
+                            Some(client_addr.ip()),
+                            None,
+                            BytesMut::from(&scratch[..tx.size]),
+                            resp_buf,
+                        ) {
+                            raw_client.handle_event(cev);
+                        }
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+        };
+
+    exchange(
+        t,
+        &mut raw_client_conn,
+        &mut client_ep,
+        &mut server_ep,
+        &mut server_driver,
+        &mut scratch,
+        &mut resp_buf,
+    );
+    let (_, drv) = server_driver.as_mut().expect("server accepted connection");
+    assert_eq!(drv.underlay_kind(), Some(MoqUnderlayKind::WebTransport));
+    assert!(drv.moqt().is_none(), "no Extended CONNECT sent yet");
+    let expected_deadline = t + setup_timeout;
+    assert!(
+        drv.next_timeout().is_some_and(|dl| dl <= expected_deadline),
+        "server driver must advertise pre-CONNECT setup deadline"
+    );
+
+    // Advance in 400ms steps (< setup_timeout) with active keep-alive PINGs -> still alive before 2s
+    for _ in 0..4 {
+        t += Duration::from_millis(400);
+        raw_client_conn.handle_timeout(t);
+        server_driver.as_mut().unwrap().1.handle_timeout(t);
+        exchange(
+            t,
+            &mut raw_client_conn,
+            &mut client_ep,
+            &mut server_ep,
+            &mut server_driver,
+            &mut scratch,
+            &mut resp_buf,
+        );
+        assert!(
+            server_driver
+                .as_mut()
+                .unwrap()
+                .1
+                .drive(t)
+                .close_reason
+                .is_none(),
+            "must remain open before setup_timeout"
+        );
+    }
+
+    // Cross setup_timeout (2.0s) -> server closes promptly despite active QUIC keep-alives!
+    t += Duration::from_millis(500);
+    raw_client_conn.handle_timeout(t);
+    server_driver.as_mut().unwrap().1.handle_timeout(t);
+    let poll = server_driver.as_mut().unwrap().1.drive(t);
+    assert_eq!(poll.close_reason, Some(ConnectionClose::Local));
+    exchange(
+        t,
+        &mut raw_client_conn,
+        &mut client_ep,
+        &mut server_ep,
+        &mut server_driver,
+        &mut scratch,
+        &mut resp_buf,
+    );
+
+    let mut peer_closed_code = None;
+    while let Some(ev) = raw_client_conn.poll() {
+        if let quinn_proto::Event::ConnectionLost {
+            reason: quinn_proto::ConnectionError::ApplicationClosed(close),
+        } = ev
+        {
+            peer_closed_code = Some(close.error_code.into_inner());
+        }
+    }
+    assert_eq!(
+        peer_closed_code,
+        Some(SessionErrorCode::ControlMessageTimeout.to_code())
+    );
+}

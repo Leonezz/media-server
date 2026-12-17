@@ -151,8 +151,13 @@ impl TrackInput<'_> {
     ) -> HttpFmp4ClientResult<()> {
         let initial = out.len();
         let init_before = self.demux.init_boxes_received();
-        self.demux
-            .push_bytes_with_sequencer(bytes, now, self.sequencer, tap, out)?;
+        if let Err(err) = self
+            .demux
+            .push_bytes_with_sequencer(bytes, now, self.sequencer, tap, out)
+        {
+            out.truncate(initial);
+            return Err(err);
+        }
         if self.demux.init_boxes_received() > init_before
             && self
                 .demux
@@ -224,9 +229,11 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
 
     /// Controls arriving during a segment are coalesced and applied only before
     /// the next dispatch. No request can race a layer change.
-    pub fn running(&mut self) -> bool {
-        !self.config.session.cancellation.is_cancelled()
-            && drain_ready_controls(&mut self.controls, &mut self.state)
+    pub fn running(&mut self) -> ClientUtilsResult<bool> {
+        if self.config.session.cancellation.is_cancelled() {
+            return Err(ClientUtilsError::Cancelled);
+        }
+        Ok(drain_ready_controls(&mut self.controls, &mut self.state))
     }
 
     pub fn take_pending_layer(&mut self) -> Option<Option<String>> {
@@ -310,6 +317,18 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         url: &Url,
         blocking_timeout: Option<Duration>,
     ) -> HttpFmp4ClientResult<ManifestFetchOutcome> {
+        self.manifest_with_interrupt(url, blocking_timeout, blocking_timeout.is_some())
+            .await
+    }
+
+    /// Fetch a manifest or candidate rendition probe, optionally allowing a queued
+    /// [`ClientControl::SelectLayer`] command to abort the in-flight HTTP request.
+    pub async fn manifest_with_interrupt(
+        &mut self,
+        url: &Url,
+        blocking_timeout: Option<Duration>,
+        interruptible: bool,
+    ) -> HttpFmp4ClientResult<ManifestFetchOutcome> {
         let headers = self.headers(self.config.manifest_accept);
         let idle = self.config.idle_timeout;
         let head_timeout = blocking_timeout.unwrap_or(idle).max(idle);
@@ -338,7 +357,7 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         };
         match wait_with_delivery(
             operation,
-            blocking_timeout.is_some(),
+            interruptible,
             &mut self.delivery,
             self.config.session,
             &mut self.controls,
@@ -554,14 +573,17 @@ async fn wait_with_delivery<O, S: FrameSink>(
 ) -> ClientUtilsResult<Wait<O>> {
     tokio::pin!(operation);
     loop {
-        if session.cancellation.is_cancelled() || !drain_ready_controls(controls, state) {
+        if session.cancellation.is_cancelled() {
+            return Err(ClientUtilsError::Cancelled);
+        }
+        if !drain_ready_controls(controls, state) {
             return Ok(Wait::Stopped);
         }
         if interruptible && state.has_pending_layer() {
             return Ok(Wait::LayerSwitch);
         }
         tokio::select! {
-            _ = session.cancellation.cancelled() => return Ok(Wait::Stopped),
+            _ = session.cancellation.cancelled() => return Err(ClientUtilsError::Cancelled),
             command = recv_control(controls) => {
                 if let Some(command) = command { state.record_control(command); }
             }

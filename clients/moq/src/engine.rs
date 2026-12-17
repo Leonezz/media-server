@@ -174,6 +174,8 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
     quic_handshake_emitted: bool,
     setup_completed: bool,
     subscribe_setup_completed: bool,
+    publish_setup_completed: bool,
+    fetch_setup_completed: bool,
     protocol_failure: Option<&'static str>,
     closed_event_emitted: bool,
 
@@ -213,7 +215,9 @@ impl<T: WireTap> MoqClientEngine<T> {
                 )))
             })?;
 
-        let fetches = Fetches::new(params.moqt_cfg.setup_timeout);
+        let setup_timeout = params.moqt_cfg.setup_timeout;
+        let catalog = CatalogSelection::new(setup_timeout);
+        let fetches = Fetches::new(setup_timeout);
         let driver = QuicMoqConnectionDriver::new_client(
             conn,
             params.authority,
@@ -233,7 +237,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             mode: params.mode,
             auth_token: params.auth,
             ingest: MoqIngestEngine::new(),
-            catalog: CatalogSelection::default(),
+            catalog,
             fetches,
             publisher: Publisher::new(),
             tap,
@@ -241,6 +245,8 @@ impl<T: WireTap> MoqClientEngine<T> {
             quic_handshake_emitted: false,
             setup_completed: false,
             subscribe_setup_completed: false,
+            publish_setup_completed: false,
+            fetch_setup_completed: false,
             protocol_failure: None,
             closed_event_emitted: false,
             ep_transmits: VecDeque::new(),
@@ -268,17 +274,19 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.subscribe_setup_completed
     }
 
-    /// A subscription is established only when its requested tracks have
-    /// been accepted. A terminal event already queued for the driver wins.
+    /// Each mode remains in setup until initial protocol admission completes.
+    /// A terminal event already queued for the driver wins.
     pub(crate) fn pending_setup(&self) -> Option<&MoqSessionMode> {
         let ready = match self.mode {
             MoqSessionMode::PullSubscribe { .. } => self.is_subscribe_setup_completed(),
-            MoqSessionMode::Push { .. } | MoqSessionMode::PullFetch { .. } => {
-                self.is_setup_completed()
-            }
+            MoqSessionMode::Push { .. } => self.publish_setup_completed,
+            MoqSessionMode::PullFetch { .. } => self.fetch_setup_completed,
         };
-        (!ready && !self.closed_event_emitted && self.protocol_failure.is_none())
-            .then_some(&self.mode)
+        (!ready
+            && !self.closed_event_emitted
+            && self.protocol_failure.is_none()
+            && !self.publisher.has_failure())
+        .then_some(&self.mode)
     }
 
     pub const fn protocol_failure(&self) -> Option<&'static str> {
@@ -372,11 +380,13 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     pub fn next_timeout(&mut self, now: Instant) -> Option<Instant> {
         if self.pending_events.is_empty() {
+            let active = !self.closed_event_emitted && self.protocol_failure.is_none();
             self.driver
                 .next_timeout()
                 .into_iter()
                 .chain(self.publisher.handoff_deadline())
-                .chain(self.fetches.deadline())
+                .chain(active.then(|| self.catalog.deadline()).flatten())
+                .chain(active.then(|| self.fetches.deadline()).flatten())
                 .min()
         } else {
             Some(now)
@@ -488,12 +498,38 @@ impl<T: WireTap> MoqClientEngine<T> {
                 && self.setup_completed
                 && self.protocol_failure.is_none()
                 && self.ingest.catalog().is_some()
+                && !self.catalog.has_missing_selection()
                 && self
                     .driver
                     .moqt()
                     .is_some_and(|moqt| !moqt.is_closed() && !moqt.has_pending_subscribe_accept())
             {
                 self.subscribe_setup_completed = true;
+            }
+            if !self.publish_setup_completed
+                && let MoqSessionMode::Push { publish_mode, .. } = self.mode
+                && self.setup_completed
+                && self.protocol_failure.is_none()
+                && !self.publisher.has_failure()
+                && match publish_mode {
+                    MoqPublishMode::PublishNamespace => self.publisher.is_namespace_accepted(),
+                    MoqPublishMode::PublishTracks => {
+                        !self.publisher.has_pending_accept()
+                            && (self.publisher.has_accepted_any_track()
+                                || self.publisher.is_draining_empty())
+                    }
+                }
+            {
+                self.publish_setup_completed = true;
+            }
+            if !self.fetch_setup_completed
+                && matches!(self.mode, MoqSessionMode::PullFetch { .. })
+                && self.setup_completed
+                && self.protocol_failure.is_none()
+                && !self.fetches.awaiting_response()
+                && !self.catalog.awaiting_catalog_accept()
+            {
+                self.fetch_setup_completed = true;
             }
 
             if let Some(reason) = poll.close_reason
@@ -508,14 +544,21 @@ impl<T: WireTap> MoqClientEngine<T> {
                 break;
             }
         }
+        let catalog_deadline = self.catalog.deadline();
+        if !self.closed_event_emitted && catalog_deadline.is_some_and(|deadline| now >= deadline) {
+            self.fail_protocol("SUBSCRIBE response timeout");
+        }
         let fetch_deadline = self.fetches.deadline();
         if !self.closed_event_emitted && fetch_deadline.is_some_and(|deadline| now >= deadline) {
+            self.cancel_all_fetches();
             self.fail_protocol("FETCH response timeout");
         }
+        let active = !self.closed_event_emitted && self.protocol_failure.is_none();
         next_timeout
             .into_iter()
             .chain(self.publisher.handoff_deadline())
-            .chain(fetch_deadline)
+            .chain(active.then(|| self.catalog.deadline()).flatten())
+            .chain(active.then(|| self.fetches.deadline()).flatten())
             .min()
     }
 
@@ -562,11 +605,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                     return;
                 }
                 if self.fetches.batch.is_some()
+                    || (subgroup.is_none() && self.fetches.pending())
                     || self.ingest.catalog().is_none()
                     || subgroup
                         .as_ref()
                         .is_some_and(|(track, ..)| track.name == FullTrackName::CATALOG_TRACK_NAME)
                 {
+                    self.cancel_all_fetches();
                     self.fail_protocol("catalog or FETCH data stream reset");
                 } else if let Some(needs_video_keyframe) = self.catalog.interrupt(subgroup) {
                     self.pending_events
@@ -642,6 +687,8 @@ impl<T: WireTap> MoqClientEngine<T> {
                 error_code,
                 ..
             } => {
+                self.fetches.remove(request_id);
+                self.catalog.rejected(request_id);
                 self.protocol_failure.get_or_insert("request rejected");
                 self.pending_events
                     .push(MoqClientEngineEvent::RequestRejected {
@@ -671,7 +718,7 @@ impl<T: WireTap> MoqClientEngine<T> {
     fn on_setup_completed(&mut self, now: Instant) {
         match self.mode {
             MoqSessionMode::PullSubscribe { .. } => {
-                if let Err(reason) = self.subscribe_catalog() {
+                if let Err(reason) = self.subscribe_catalog(now) {
                     self.fail_protocol(reason);
                 }
             }

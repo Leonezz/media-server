@@ -20,6 +20,7 @@ use mp4_adapter::{
 };
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
 use stream_center::{
+    errors::StreamCenterError,
     events::{SubscribeRequest, Subscription},
     gop::MediaFrame,
     stream_center::StreamCenterHandle,
@@ -27,9 +28,12 @@ use stream_center::{
 };
 use stream_types::EndpointInfo;
 
-use crate::sessions::lookahead::{
-    DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES, LookaheadError,
-    resolve_codecs_lookahead,
+use crate::sessions::{
+    cmaf_packager::MAX_CMAF_INIT_TIMEOUT,
+    lookahead::{
+        COMPANION_LOOKAHEAD_TIMEOUT, DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES,
+        InitialCodecLookaheadError, resolve_initial_and_companion_codecs,
+    },
 };
 
 use super::{
@@ -37,16 +41,21 @@ use super::{
     obs::HttpFmp4SessionObs,
 };
 
+const DEFAULT_FMP4_INIT_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum HttpFmp4SessionConfigError {
     #[error("expected duration between 1ms and 60000ms")]
     InvalidMaxFragmentDuration,
+    #[error("expected init_timeout > 0 and <= 3600000ms")]
+    InvalidInitTimeout,
 }
 
 impl HttpFmp4SessionConfigError {
     pub const fn reason(&self) -> &'static str {
         match self {
             Self::InvalidMaxFragmentDuration => "expected duration between 1ms and 60000ms",
+            Self::InvalidInitTimeout => "expected init_timeout > 0 and <= 3600000ms",
         }
     }
 }
@@ -55,6 +64,7 @@ impl HttpFmp4SessionConfigError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpFmp4SessionConfig {
     fragment_mode: FragmentMode,
+    init_timeout: Duration,
 }
 
 impl Default for HttpFmp4SessionConfig {
@@ -64,6 +74,7 @@ impl Default for HttpFmp4SessionConfig {
                 max_fragment_duration_ns: 200_000_000,
                 flush_on_video_frame: true,
             },
+            init_timeout: DEFAULT_FMP4_INIT_TIMEOUT,
         }
     }
 }
@@ -81,12 +92,31 @@ impl HttpFmp4SessionConfig {
                 }
             }
         }
-        Ok(Self { fragment_mode })
+        Ok(Self {
+            fragment_mode,
+            init_timeout: DEFAULT_FMP4_INIT_TIMEOUT,
+        })
+    }
+
+    pub fn with_init_timeout(
+        mut self,
+        init_timeout: Duration,
+    ) -> Result<Self, HttpFmp4SessionConfigError> {
+        if init_timeout.is_zero() || init_timeout > MAX_CMAF_INIT_TIMEOUT {
+            return Err(HttpFmp4SessionConfigError::InvalidInitTimeout);
+        }
+        self.init_timeout = init_timeout;
+        Ok(self)
     }
 
     #[inline]
     pub const fn fragment_mode(&self) -> FragmentMode {
         self.fragment_mode
+    }
+
+    #[inline]
+    pub const fn init_timeout(&self) -> Duration {
+        self.init_timeout
     }
 }
 
@@ -153,13 +183,15 @@ impl HttpFmp4Session {
         }
 
         // Resolve initial codec presence before emitting immutable moov/mvex init segment.
-        let pending = match resolve_codecs_lookahead(
+        let pending = match resolve_initial_and_companion_codecs(
             &mut subscription,
             has_audio,
             has_video,
+            options.preferred_layer().is_some(),
             &mut audio,
             &mut video,
-            Duration::from_millis(200),
+            self.config.init_timeout(),
+            COMPANION_LOOKAHEAD_TIMEOUT,
             DEFAULT_LOOKAHEAD_MAX_FRAMES,
             DEFAULT_LOOKAHEAD_MAX_BYTES,
             None,
@@ -168,15 +200,26 @@ impl HttpFmp4Session {
         .await
         {
             Ok(frames) => frames,
-            Err(LookaheadError::Forbidden) => {
+            Err(InitialCodecLookaheadError::Forbidden) => {
                 self.obs.close(&stream_key, "grant_expired");
                 return Err(HttpFmp4SessionError::Forbidden);
             }
-            Err(LookaheadError::StreamCenter(e)) => {
+            Err(InitialCodecLookaheadError::EmptyEof) => {
+                let sid = subscription.publication().stream_id.clone();
+                self.obs.close(&stream_key, "stream_not_found");
+                return Err(StreamCenterError::StreamNotFound(sid).into());
+            }
+            Err(InitialCodecLookaheadError::InitTimeout) => {
+                self.obs.close(&stream_key, "init_timeout");
+                return Err(HttpFmp4SessionError::InitTimeout);
+            }
+            Err(InitialCodecLookaheadError::StreamCenter(e)) => {
                 self.obs.close(&stream_key, "lookahead_failed");
                 return Err(HttpFmp4SessionError::from(e));
             }
-            Err(LookaheadError::RequestTooLarge | LookaheadError::Cancelled) => {
+            Err(
+                InitialCodecLookaheadError::RequestTooLarge | InitialCodecLookaheadError::Cancelled,
+            ) => {
                 self.obs.close(&stream_key, "lookahead_overflow");
                 return Err(HttpFmp4SessionError::LookaheadOverflow);
             }

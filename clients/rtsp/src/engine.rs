@@ -307,6 +307,12 @@ impl RtspClientEngine {
         self.phase
     }
 
+    pub(crate) fn resume_read_idle(&mut self, now: Instant) {
+        if now > self.last_rx_at {
+            self.last_rx_at = now;
+        }
+    }
+
     #[inline]
     pub fn is_playing(&self) -> bool {
         self.phase == RtspClientPhase::Playing

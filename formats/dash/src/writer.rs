@@ -103,6 +103,9 @@ pub(crate) fn validate_mpd(mpd: &Mpd) -> DashFormatResult<()> {
         if let Some(ref base) = period.base_url {
             check_xml_str("Period/BaseURL", base)?;
         }
+        if let Some(ref tpl) = period.segment_template {
+            validate_segment_template(tpl)?;
+        }
         for aset in &period.adaptation_sets {
             validate_rates(aset.frame_rate.as_deref(), aset.audio_sampling_rate)?;
             if let Some(ref ct) = aset.content_type {
@@ -254,6 +257,9 @@ fn write_period<W: Write>(out: &mut W, period: &Period) -> std::fmt::Result {
     if let Some(ref base) = period.base_url {
         write_text_elem(out, "    ", "BaseURL", base)?;
     }
+    if let Some(ref tpl) = period.segment_template {
+        write_segment_template(out, "    ", tpl)?;
+    }
     for aset in &period.adaptation_sets {
         write_adaptation_set(out, aset)?;
     }
@@ -362,11 +368,13 @@ fn write_segment_template<W: Write>(
     indent: &str,
     tpl: &SegmentTemplate,
 ) -> std::fmt::Result {
-    write!(
-        out,
-        "{indent}<SegmentTemplate timescale=\"{}\" startNumber=\"{}\"",
-        tpl.timescale, tpl.start_number
-    )?;
+    write!(out, "{indent}<SegmentTemplate")?;
+    if tpl.explicit_timescale().is_some() {
+        write!(out, " timescale=\"{}\"", tpl.timescale)?;
+    }
+    if tpl.explicit_start_number().is_some() {
+        write!(out, " startNumber=\"{}\"", tpl.start_number)?;
+    }
     if let Some(dur) = tpl.duration {
         write!(out, " duration=\"{dur}\"")?;
     }

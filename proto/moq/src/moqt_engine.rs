@@ -237,6 +237,9 @@ struct ActiveOutboundSubgroup {
 
 pub(crate) const MAX_QUEUED_STREAM_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_PENDING_STREAMS: usize = 1024;
+pub(crate) const MAX_UNRESOLVED_ALIAS_STREAMS: usize = 16;
+pub(crate) const MAX_UNRESOLVED_ALIAS_STREAM_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_UNRESOLVED_ALIAS_TOTAL_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_PENDING_VIDEO_GROUPS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 #[derive(Debug, Clone)]
@@ -291,6 +294,7 @@ pub struct MoqtSessionEngine {
 
     // Data plane streams
     inbound_uni: HashMap<StreamId, InboundUniState>,
+    ignored_inbound_uni: HashSet<StreamId>,
     outbound_subgroups: HashMap<OutboundSubgroupKey, ActiveOutboundSubgroup>,
     stopped_subgroups: HashSet<OutboundSubgroupKey>,
     uni_stream_to_subgroup: HashMap<StreamId, OutboundSubgroupKey>,
@@ -390,6 +394,7 @@ impl MoqtSessionEngine {
             egress_track_aliases: HashMap::new(),
             inbound_alias_to_track: HashMap::new(),
             inbound_uni: HashMap::new(),
+            ignored_inbound_uni: HashSet::new(),
             outbound_subgroups: HashMap::new(),
             stopped_subgroups: HashSet::new(),
             uni_stream_to_subgroup: HashMap::new(),
@@ -755,6 +760,8 @@ impl MoqtSessionEngine {
         self.closed = true;
         self.local.clear();
         self.inbound_fetches.clear();
+        self.inbound_uni.clear();
+        self.ignored_inbound_uni.clear();
         self.pending_actions
             .retain(|action| !matches!(action, MoqtTransportAction::OpenBiRequestStream { .. }));
         self.pending_actions

@@ -134,6 +134,27 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
         .map(|(_, _, s)| s.window_duration_ms)
         .max()
         .unwrap_or(1);
+    let min_first_t = entries
+        .iter()
+        .filter_map(|(_, _, s)| s.timeline.first().and_then(|e| e.t))
+        .min();
+    let max_last_end_t = entries
+        .iter()
+        .filter_map(|(_, _, s)| timeline_end_ms(&s.timeline))
+        .max();
+    let shared_pto = if all_ended {
+        min_first_t.filter(|&t| t > 0)
+    } else {
+        None
+    };
+    let presentation_duration_ms = if all_ended {
+        match (min_first_t, max_last_end_t) {
+            (Some(first), Some(last_end)) => last_end.saturating_sub(first),
+            _ => window_duration_ms,
+        }
+    } else {
+        window_duration_ms
+    };
 
     let representations: Vec<Representation> = entries
         .into_iter()
@@ -147,11 +168,6 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
             } else {
                 "audio/mp4"
             };
-            let pto = if all_ended {
-                snap.timeline.first().and_then(|e| e.t).filter(|&t| t > 0)
-            } else {
-                None
-            };
             Representation {
                 id,
                 bandwidth: snap.bandwidth_bps,
@@ -164,11 +180,13 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
                 base_url: Some(base_url),
                 segment_template: Some(SegmentTemplate {
                     timescale: 1000,
+                    has_timescale: true,
                     duration: None,
                     start_number: snap.start_number,
+                    has_start_number: true,
                     initialization: Some(format!("init.mp4{query_suffix}")),
                     media: Some(format!("seg_$Number$.m4s{query_suffix}")),
-                    presentation_time_offset: pto,
+                    presentation_time_offset: shared_pto,
                     availability_time_offset: ato,
                     availability_time_complete: live.then_some(false),
                     timeline: snap.timeline,
@@ -213,7 +231,7 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
         profiles,
         min_buffer_time: IsoDuration::from_millis(part_target_ms.max(250)),
         media_presentation_duration: all_ended
-            .then(|| IsoDuration::from_millis(window_duration_ms.max(1))),
+            .then(|| IsoDuration::from_millis(presentation_duration_ms.max(1))),
         availability_start_time: (!all_ended).then(|| format_iso_utc(ast_ms)),
         publish_time: (!all_ended).then(|| format_iso_utc(now_ms)),
         minimum_update_period: (!all_ended)
@@ -248,9 +266,28 @@ fn build_mpd(entries: Vec<(String, String, DashWindowSnapshot)>, query_suffix: &
             start: Some(IsoDuration::from_millis(0)),
             duration: None,
             base_url: None,
+            segment_template: None,
             adaptation_sets: vec![adaptation_set],
         }],
     }
+}
+
+fn timeline_end_ms(timeline: &[dash_formats::types::SegmentTimelineEntry]) -> Option<u64> {
+    if timeline.is_empty() {
+        return None;
+    }
+    let mut cur_t = 0u64;
+    let mut max_end = 0u64;
+    for entry in timeline {
+        let t0 = entry.t.unwrap_or(cur_t);
+        let count = entry
+            .r
+            .filter(|&r| r > 0)
+            .map_or(1u64, |r| (r as u64).saturating_add(1));
+        cur_t = t0.saturating_add(count.saturating_mul(entry.d));
+        max_end = max_end.max(cur_t);
+    }
+    Some(max_end)
 }
 
 fn format_iso_utc(unix_ms: i64) -> String {
@@ -263,4 +300,87 @@ fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dash_formats::types::SegmentTimelineEntry;
+    use mp4_adapter::cmaf::CmafInitSegment;
+    use tokio_util::bytes::Bytes;
+
+    fn dummy_snapshot(
+        bandwidth_bps: u64,
+        start_number: u64,
+        first_t: u64,
+        durations: &[u64],
+    ) -> DashWindowSnapshot {
+        let mut cur = first_t;
+        let mut timeline = Vec::with_capacity(durations.len());
+        for &d in durations {
+            timeline.push(SegmentTimelineEntry {
+                t: Some(cur),
+                d,
+                r: None,
+            });
+            cur += d;
+        }
+        DashWindowSnapshot {
+            init: CmafInitSegment {
+                bytes: Bytes::new(),
+                has_video: true,
+                has_audio: false,
+                video_codec_rfc6381: None,
+                audio_codec_rfc6381: None,
+                video_dimensions: Some((1280, 720)),
+            },
+            bandwidth_bps,
+            availability_start_unix_ms: 1_700_000_000_000,
+            start_number,
+            timeline,
+            all_segments_independent: true,
+            ended: true,
+            target_seg_ms: 2000,
+            part_target_ms: 250,
+            window_duration_ms: cur.saturating_sub(first_t).max(1),
+        }
+    }
+
+    #[test]
+    fn ended_simulcast_mpd_uses_single_shared_pto_and_spanning_presentation_duration() {
+        // `low` retained [2000..9000) (7s), `high` retained [4000..10000) (6s).
+        // Shared Period origin MUST be `shared_pto = 2000` on BOTH representations,
+        // and `mediaPresentationDuration` MUST span `10000 - 2000 = 8000ms` (`PT8S`)!
+        let entries = vec![
+            (
+                "high".to_owned(),
+                "layers/high/instances/1/".to_owned(),
+                dummy_snapshot(2_000_000, 2, 4_000, &[2_000, 2_000, 2_000]),
+            ),
+            (
+                "low".to_owned(),
+                "layers/low/instances/2/".to_owned(),
+                dummy_snapshot(500_000, 1, 2_000, &[2_000, 2_000, 3_000]),
+            ),
+        ];
+        let mpd = build_mpd(entries, "");
+        assert_eq!(mpd.mpd_type, MpdType::Static);
+        assert_eq!(
+            mpd.media_presentation_duration.map(|d| d.as_secs_f64()),
+            Some(8.0)
+        );
+        let reps = &mpd.periods[0].adaptation_sets[0].representations;
+        assert_eq!(reps.len(), 2);
+        for rep in reps {
+            assert_eq!(
+                rep.segment_template
+                    .as_ref()
+                    .unwrap()
+                    .presentation_time_offset,
+                Some(2_000)
+            );
+        }
+        let xml = mpd.try_to_xml().unwrap();
+        assert_eq!(dash_formats::parser::parse_mpd(&xml).unwrap(), mpd);
+    }
 }

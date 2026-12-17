@@ -26,6 +26,7 @@ use super::{
 /// for each request, until both authorization and decoding context are ready.
 struct FetchRequest {
     response_by: Option<Instant>,
+    complete_by: Option<Instant>,
     needs_catalog: bool,
     early: Vec<FetchedMoqObject>,
     bytes: usize,
@@ -51,11 +52,25 @@ impl Fetches {
         !self.requests.is_empty()
     }
 
+    pub(super) fn awaiting_response(&self) -> bool {
+        self.requests
+            .values()
+            .any(|fetch| fetch.response_by.is_some())
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.requests
             .values()
-            .filter_map(|fetch| fetch.response_by)
+            .filter_map(|fetch| fetch.response_by.or(fetch.complete_by))
             .min()
+    }
+
+    pub(super) fn remove(&mut self, id: RequestId) {
+        self.requests.remove(&id);
+    }
+
+    pub(super) fn drain_ids(&mut self) -> Vec<RequestId> {
+        self.requests.drain().map(|(id, _)| id).collect()
     }
 
     fn buffer(&mut self, id: RequestId, object: FetchedMoqObject) -> Result<(), &'static str> {
@@ -99,7 +114,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         };
         let needs_catalog = track_name != FullTrackName::CATALOG_TRACK_NAME;
         if needs_catalog {
-            self.subscribe_catalog()?;
+            self.subscribe_catalog(now)?;
         }
         let mode = FetchMode::Standalone {
             track: FullTrackName::new(self.namespace.clone(), track_name),
@@ -137,6 +152,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             id,
             FetchRequest {
                 response_by: Some(response_by),
+                complete_by: None,
                 needs_catalog,
                 early: Vec::new(),
                 bytes: 0,
@@ -208,13 +224,23 @@ impl<T: WireTap> MoqClientEngine<T> {
             payload,
         };
 
-        let Some(request) = self.fetches.requests.get(&request_id) else {
+        let timeout = self.fetches.response_timeout;
+        let Some(request) = self.fetches.requests.get_mut(&request_id) else {
             return;
         };
+        if request.response_by.is_none() && !request.finished {
+            let Some(complete_by) = now.checked_add(timeout) else {
+                self.cancel_all_fetches();
+                self.fail_protocol("FETCH stream timeout overflow");
+                return;
+            };
+            request.complete_by = Some(complete_by);
+        }
         if request.response_by.is_some()
             || (request.needs_catalog && self.ingest.catalog().is_none())
         {
             if let Err(reason) = self.fetches.buffer(request_id, fetched) {
+                self.cancel_all_fetches();
                 self.fail_protocol(reason);
             }
         } else {
@@ -224,9 +250,25 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     pub(super) fn accept_fetch(&mut self, now: Instant, request_id: RequestId) {
+        let timeout = self.fetches.response_timeout;
         if let Some(request) = self.fetches.requests.get_mut(&request_id) {
             request.response_by = None;
+            let Some(complete_by) = now.checked_add(timeout) else {
+                self.cancel_all_fetches();
+                self.fail_protocol("FETCH stream timeout overflow");
+                return;
+            };
+            request.complete_by = Some(complete_by);
             self.advance_fetch(now, request_id);
+        }
+    }
+
+    pub(super) fn cancel_all_fetches(&mut self) {
+        let ids = self.fetches.drain_ids();
+        if let Some(moqt) = self.driver.moqt_mut() {
+            for id in ids {
+                moqt.cancel_request(id);
+            }
         }
     }
 

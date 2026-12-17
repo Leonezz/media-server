@@ -72,8 +72,29 @@ pub struct Mp4FileInfo {
     pub has_b_frames: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct VideoDescriptionEntry {
+    pub(crate) codec: VideoCodecCommon,
+    pub(crate) config: VideoConfig,
+    pub(crate) nalu_len_size: Option<u8>,
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+    pub(crate) inband_parameter_sets: bool,
+    pub(crate) bitrate_bps: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AudioDescriptionEntry {
+    pub(crate) codec: AudioCodecCommon,
+    pub(crate) config: codec_common::audio::AudioConfig,
+    pub(crate) format: AudioFormat,
+    pub(crate) bitrate_bps: Option<u32>,
+}
+
 pub(crate) struct ActiveVideoState {
     pub(crate) track_id: u32,
+    pub(crate) descriptions: Vec<VideoDescriptionEntry>,
+    pub(crate) active_description_index: u32,
     pub(crate) codec: VideoCodecCommon,
     pub(crate) config: VideoConfig,
     pub(crate) nalu_len_size: Option<u8>,
@@ -85,14 +106,69 @@ pub(crate) struct ActiveVideoState {
     pub(crate) frag: TrackFragmentDefaults,
 }
 
+impl ActiveVideoState {
+    fn entry_for(&self, index: u32) -> Mp4AdapterResult<&VideoDescriptionEntry> {
+        index
+            .checked_sub(1)
+            .and_then(|i| self.descriptions.get(i as usize))
+            .ok_or_else(|| {
+                Mp4AdapterError::InvalidSampleTable(format!(
+                    "track {} sample_description_index {index} out of range 1..={}",
+                    self.track_id,
+                    self.descriptions.len()
+                ))
+            })
+    }
+
+    pub(crate) fn activate_description(&mut self, index: u32) -> Mp4AdapterResult<()> {
+        let desc = self.entry_for(index)?.clone();
+        self.active_description_index = index;
+        self.codec = desc.codec;
+        self.config = desc.config;
+        self.nalu_len_size = desc.nalu_len_size;
+        self.width = desc.width;
+        self.height = desc.height;
+        self.inband_parameter_sets = desc.inband_parameter_sets;
+        self.bitrate_bps = desc.bitrate_bps;
+        Ok(())
+    }
+}
+
 pub(crate) struct ActiveAudioState {
     pub(crate) track_id: u32,
+    pub(crate) descriptions: Vec<AudioDescriptionEntry>,
+    pub(crate) active_description_index: u32,
     pub(crate) codec: AudioCodecCommon,
     pub(crate) config: codec_common::audio::AudioConfig,
     pub(crate) format: AudioFormat,
     pub(crate) bitrate_bps: Option<u32>,
     pub(crate) stbl_end_dts_ticks: u64,
     pub(crate) frag: TrackFragmentDefaults,
+}
+
+impl ActiveAudioState {
+    fn entry_for(&self, index: u32) -> Mp4AdapterResult<&AudioDescriptionEntry> {
+        index
+            .checked_sub(1)
+            .and_then(|i| self.descriptions.get(i as usize))
+            .ok_or_else(|| {
+                Mp4AdapterError::InvalidSampleTable(format!(
+                    "track {} sample_description_index {index} out of range 1..={}",
+                    self.track_id,
+                    self.descriptions.len()
+                ))
+            })
+    }
+
+    pub(crate) fn activate_description(&mut self, index: u32) -> Mp4AdapterResult<()> {
+        let desc = self.entry_for(index)?.clone();
+        self.active_description_index = index;
+        self.codec = desc.codec;
+        self.config = desc.config;
+        self.format = desc.format;
+        self.bitrate_bps = desc.bitrate_bps;
+        Ok(())
+    }
 }
 
 /// Seekable ISO BMFF / MP4 & fMP4 demuxer emitting DTS-interleaved [`MediaFrame`]s.
@@ -283,9 +359,11 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         self.video_cursor = 0;
         self.audio_cursor = 0;
         if let Some(ref mut v) = self.video {
+            v.activate_description(1)?;
             v.frag.next_dts_ticks = v.stbl_end_dts_ticks;
         }
         if let Some(ref mut a) = self.audio {
+            a.activate_description(1)?;
             a.frag.next_dts_ticks = a.stbl_end_dts_ticks;
         }
         self.fragment_cursor_pos = self.fragment_start_pos;
@@ -362,8 +440,13 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
         self.reader.read_exact(&mut buf)?;
         let raw = buf.freeze();
 
-        let a = self.audio.as_ref().expect("audio state exists");
-        Ok(Some(build_audio_frame(a, raw, sample)))
+        let a = self.audio.as_mut().expect("audio state exists");
+        let (cfg_opt, frame) = build_audio_frame(a, raw, sample)?;
+        if let Some(cfg) = cfg_opt {
+            self.queued.push_back(frame);
+            return Ok(Some(cfg));
+        }
+        Ok(Some(frame))
     }
 
     fn load_next_fragment(&mut self) -> Mp4AdapterResult<bool> {
@@ -458,8 +541,13 @@ impl<R: Read + Seek> Mp4Demuxer<R> {
                 Ok(Some(frame))
             }
             FragmentTrackKind::Audio => {
-                let a = self.audio.as_ref().expect("audio state exists");
-                Ok(Some(build_audio_frame(a, raw, fs.sample)))
+                let a = self.audio.as_mut().expect("audio state exists");
+                let (cfg_opt, frame) = build_audio_frame(a, raw, fs.sample)?;
+                if let Some(cfg) = cfg_opt {
+                    self.queued.push_back(frame);
+                    return Ok(Some(cfg));
+                }
+                Ok(Some(frame))
             }
         }
     }
@@ -494,19 +582,35 @@ pub(crate) fn init_selected_tracks(
         return Err(Mp4AdapterError::NoSupportedTracks);
     }
 
-    let video_state = if let Some((trak, decoded)) = video_pair {
-        let DecodedTrackConfig::Video {
-            codec,
-            config: vcfg,
-            nalu_len_size,
-            width,
-            height,
-            inband_parameter_sets,
-            bitrate_bps,
-        } = decoded
-        else {
-            unreachable!()
-        };
+    let video_state = if let Some((trak, decoded_entries)) = video_pair {
+        let descriptions: Vec<VideoDescriptionEntry> = decoded_entries
+            .into_iter()
+            .map(|decoded| {
+                let DecodedTrackConfig::Video {
+                    codec,
+                    config: vcfg,
+                    nalu_len_size,
+                    width,
+                    height,
+                    inband_parameter_sets,
+                    bitrate_bps,
+                } = decoded
+                else {
+                    unreachable!("select_track verified video entries")
+                };
+                VideoDescriptionEntry {
+                    codec,
+                    config: vcfg,
+                    nalu_len_size,
+                    width,
+                    height,
+                    inband_parameter_sets,
+                    bitrate_bps,
+                }
+            })
+            .collect();
+        let first = descriptions[0].clone();
+        let stsd_entry_count = u32::try_from(descriptions.len()).unwrap_or(u32::MAX);
         let track_id = trak.tkhd.track_id;
         let trex = moov
             .mvex
@@ -517,13 +621,15 @@ pub(crate) fn init_selected_tracks(
         let stbl_end_dts_ticks = sum_stts_ticks(trak);
         Some(ActiveVideoState {
             track_id,
-            codec,
-            config: vcfg,
-            nalu_len_size,
-            width,
-            height,
-            inband_parameter_sets,
-            bitrate_bps,
+            descriptions,
+            active_description_index: 1,
+            codec: first.codec,
+            config: first.config,
+            nalu_len_size: first.nalu_len_size,
+            width: first.width,
+            height: first.height,
+            inband_parameter_sets: first.inband_parameter_sets,
+            bitrate_bps: first.bitrate_bps,
             stbl_end_dts_ticks,
             frag: TrackFragmentDefaults {
                 track_id,
@@ -531,22 +637,36 @@ pub(crate) fn init_selected_tracks(
                 edit_shift_ns,
                 trex,
                 next_dts_ticks: stbl_end_dts_ticks,
+                stsd_entry_count,
             },
         })
     } else {
         None
     };
 
-    let audio_state = if let Some((trak, decoded)) = audio_pair {
-        let DecodedTrackConfig::Audio {
-            codec,
-            config: acfg,
-            format,
-            bitrate_bps,
-        } = decoded
-        else {
-            unreachable!()
-        };
+    let audio_state = if let Some((trak, decoded_entries)) = audio_pair {
+        let descriptions: Vec<AudioDescriptionEntry> = decoded_entries
+            .into_iter()
+            .map(|decoded| {
+                let DecodedTrackConfig::Audio {
+                    codec,
+                    config: acfg,
+                    format,
+                    bitrate_bps,
+                } = decoded
+                else {
+                    unreachable!("select_track verified audio entries")
+                };
+                AudioDescriptionEntry {
+                    codec,
+                    config: acfg,
+                    format,
+                    bitrate_bps,
+                }
+            })
+            .collect();
+        let first = descriptions[0].clone();
+        let stsd_entry_count = u32::try_from(descriptions.len()).unwrap_or(u32::MAX);
         let track_id = trak.tkhd.track_id;
         let trex = moov
             .mvex
@@ -557,10 +677,12 @@ pub(crate) fn init_selected_tracks(
         let stbl_end_dts_ticks = sum_stts_ticks(trak);
         Some(ActiveAudioState {
             track_id,
-            codec,
-            config: acfg,
-            format,
-            bitrate_bps,
+            descriptions,
+            active_description_index: 1,
+            codec: first.codec,
+            config: first.config,
+            format: first.format,
+            bitrate_bps: first.bitrate_bps,
             stbl_end_dts_ticks,
             frag: TrackFragmentDefaults {
                 track_id,
@@ -568,6 +690,7 @@ pub(crate) fn init_selected_tracks(
                 edit_shift_ns,
                 trex,
                 next_dts_ticks: stbl_end_dts_ticks,
+                stsd_entry_count,
             },
         })
     } else {
@@ -642,17 +765,32 @@ pub(crate) fn build_video_frame(
     sample: IndexedSample,
     flags_explicit: bool,
 ) -> Mp4AdapterResult<(Option<MediaFrame>, MediaFrame)> {
-    let len_bytes = v.nalu_len_size.unwrap_or(4);
+    let desc_changed = sample.sample_description_index != v.active_description_index;
+    let (codec, len_bytes, inband_parameter_sets) = if desc_changed {
+        let desc = v.entry_for(sample.sample_description_index)?;
+        (
+            desc.codec,
+            desc.nalu_len_size.unwrap_or(4),
+            desc.inband_parameter_sets,
+        )
+    } else {
+        let _ = v.entry_for(sample.sample_description_index)?;
+        (
+            v.codec,
+            v.nalu_len_size.unwrap_or(4),
+            v.inband_parameter_sets,
+        )
+    };
     let unit = codec_common::video::reader::parse_nal_units_zero_copy(
         raw,
-        v.codec,
+        codec,
         NaluPackaging::LengthPrefixed { len_bytes },
     )?;
 
     let dts_ns = u64::try_from(sample.dts_ns.max(0)).unwrap_or(0);
     let pts_ns = u64::try_from(sample.pts_ns.max(0)).unwrap_or(dts_ns);
 
-    let updated_cfg = if v.inband_parameter_sets {
+    let updated_cfg = if inband_parameter_sets {
         match &unit {
             VideoFrameUnit::H264 { nal_units } => extract_inband_h264_config(nal_units),
             VideoFrameUnit::Hevc { nal_units } => extract_inband_hevc_config(nal_units),
@@ -666,23 +804,32 @@ pub(crate) fn build_video_frame(
         sample.is_sync || unit.has_idr()
     } else {
         unit.has_idr()
-            || (sample.is_sync
-                && !matches!(v.codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC))
+            || (sample.is_sync && !matches!(codec, VideoCodecCommon::AVC | VideoCodecCommon::HEVC))
     };
     let frame_type = if is_key {
         FrameType::KeyFrame
     } else {
         FrameType::CodedFrames
     };
-    let frame_info = VideoFrameInfo::new(
-        v.codec,
-        frame_type,
-        MediaFrameTimestamp::new(pts_ns, dts_ns),
-    );
+    let frame_info =
+        VideoFrameInfo::new(codec, frame_type, MediaFrameTimestamp::new(pts_ns, dts_ns));
     let video_frame = MediaFrame::Video {
         frame_info,
         payload: unit,
     };
+
+    if desc_changed {
+        v.activate_description(sample.sample_description_index)?;
+        if let Some(new_cfg) = updated_cfg {
+            v.config = new_cfg;
+        }
+        let cfg_frame = MediaFrame::VideoConfig {
+            timestamp_nano: dts_ns,
+            config: Box::new(v.config.clone()),
+            layer_id: None,
+        };
+        return Ok((Some(cfg_frame), video_frame));
+    }
 
     if let Some(new_cfg) = updated_cfg
         && !v.config.same_decoder_config(&new_cfg)
@@ -700,11 +847,23 @@ pub(crate) fn build_video_frame(
 }
 
 pub(crate) fn build_audio_frame(
-    a: &ActiveAudioState,
+    a: &mut ActiveAudioState,
     raw: Bytes,
     sample: IndexedSample,
-) -> MediaFrame {
+) -> Mp4AdapterResult<(Option<MediaFrame>, MediaFrame)> {
     let dts_ns = u64::try_from(sample.dts_ns.max(0)).unwrap_or(0);
+    let cfg_frame = if sample.sample_description_index != a.active_description_index {
+        a.activate_description(sample.sample_description_index)?;
+        Some(MediaFrame::AudioConfig {
+            timestamp_nano: dts_ns,
+            audio_format: a.format,
+            config: Box::new(a.config.clone()),
+        })
+    } else {
+        let _ = a.entry_for(sample.sample_description_index)?;
+        None
+    };
+
     let mut frame_info = AudioFrameInfo::new(
         a.codec,
         FrameType::CodedFrames,
@@ -714,10 +873,11 @@ pub(crate) fn build_audio_frame(
         dts_ns,
     );
     frame_info.duration_nano = NonZeroU64::new(sample.duration_ns);
-    MediaFrame::Audio {
+    let audio_frame = MediaFrame::Audio {
         frame_info,
         payload: raw,
-    }
+    };
+    Ok((cfg_frame, audio_frame))
 }
 
 pub(crate) fn read_box_payload<R: Read>(
@@ -761,12 +921,41 @@ pub(crate) fn discard_box_payload<R: Read>(
     Ok(())
 }
 
+fn decode_track_stsd_entries(
+    trak: &TrackBox,
+    desired_handler: HandlerType,
+) -> Mp4AdapterResult<Vec<DecodedTrackConfig>> {
+    let id = trak.tkhd.track_id;
+    if trak.mdia.minf.stbl.stsd.entries.is_empty() {
+        return Err(Mp4AdapterError::InvalidSampleTable(format!(
+            "track {id} has empty stsd"
+        )));
+    }
+    let mut decoded_entries = Vec::with_capacity(trak.mdia.minf.stbl.stsd.entries.len());
+    for entry in &trak.mdia.minf.stbl.stsd.entries {
+        let decoded = decode_sample_entry(entry)?;
+        let matches_handler = matches!(
+            (&desired_handler, &decoded),
+            (HandlerType::Video, DecodedTrackConfig::Video { .. })
+                | (HandlerType::Audio, DecodedTrackConfig::Audio { .. })
+        );
+        if !matches_handler {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {id} stsd entry does not match handler {:?}",
+                trak.mdia.hdlr.handler_type
+            )));
+        }
+        decoded_entries.push(decoded);
+    }
+    Ok(decoded_entries)
+}
+
 pub(crate) fn select_track<'a>(
     tracks: &'a [TrackBox],
     desired_handler: HandlerType,
     explicit_id: Option<u32>,
     label: &'static str,
-) -> Mp4AdapterResult<Option<(&'a TrackBox, DecodedTrackConfig)>> {
+) -> Mp4AdapterResult<Option<(&'a TrackBox, Vec<DecodedTrackConfig>)>> {
     if let Some(id) = explicit_id {
         let trak = tracks
             .iter()
@@ -778,10 +967,7 @@ pub(crate) fn select_track<'a>(
                 trak.mdia.hdlr.handler_type
             )));
         }
-        let first_entry = trak.mdia.minf.stbl.stsd.entries.first().ok_or_else(|| {
-            Mp4AdapterError::InvalidSampleTable(format!("track {id} has empty stsd"))
-        })?;
-        let decoded = decode_sample_entry(first_entry)?;
+        let decoded = decode_track_stsd_entries(trak, desired_handler)?;
         return Ok(Some((trak, decoded)));
     }
 
@@ -795,10 +981,10 @@ pub(crate) fn select_track<'a>(
             if prefer_enabled && !trak.tkhd.is_enabled() {
                 continue;
             }
-            let Some(first_entry) = trak.mdia.minf.stbl.stsd.entries.first() else {
+            if trak.mdia.minf.stbl.stsd.entries.is_empty() {
                 continue;
-            };
-            match decode_sample_entry(first_entry) {
+            }
+            match decode_track_stsd_entries(trak, desired_handler) {
                 Ok(decoded) => return Ok(Some((trak, decoded))),
                 Err(err) => {
                     tracing::debug!(

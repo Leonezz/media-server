@@ -3,7 +3,7 @@ use std::{collections::HashSet, time::Duration};
 
 use dash_formats::{
     mpd::Mpd,
-    types::{AdaptationSet, MpdType, Period, Representation, SegmentTemplate},
+    types::{AdaptationSet, MpdType, Period, Representation},
 };
 use url::Url;
 
@@ -12,41 +12,34 @@ use super::{
     MAX_MANIFEST_EXPANDED_SEGMENTS, MIN_RELOAD_FLOOR_SECS, TrackSchedule,
     period::PeriodRefresh,
     selection::{Selection, select_representations_for},
-    timeline::{PeriodClock, TrackExtent, expand_available_segments},
+    timeline::{
+        MediaInterval, MediaTime, PeriodClock, PeriodOrigin, expand_available_segments,
+        resolve_period_origin,
+    },
 };
 use crate::errors::{DashClientError, DashClientResult};
 
 mod track;
 
 #[derive(Clone, Copy)]
-pub(super) struct JoinAnchor {
-    ticks: u64,
-    timescale: u64,
-}
+pub(super) struct JoinAnchor(MediaTime);
 
 impl JoinAnchor {
-    fn at(tpl: &SegmentTemplate, extent: Option<TrackExtent>, timestamp: u64) -> Self {
-        let origin = extent
-            .and_then(|e| e.origin(tpl))
-            .unwrap_or_else(|| tpl.presentation_time_offset.unwrap_or(0));
-        Self {
-            ticks: timestamp.saturating_sub(origin),
-            timescale: tpl.timescale,
-        }
+    fn from_interval(interval: MediaInterval) -> Self {
+        Self(interval.start())
     }
 
     fn at_or_before(self, target: Self) -> bool {
-        u128::from(self.ticks) * u128::from(target.timescale)
-            <= u128::from(target.ticks) * u128::from(self.timescale)
+        self.0.cmp_rational(target.0) != std::cmp::Ordering::Greater
     }
 }
 
 /// Candidate actions and the bounded schedule changes they depend on. No
 /// demuxers or delivered media participate in preparation or rollback.
 pub(super) struct PreparedPeriod {
-    primary: TrackSchedule,
+    pub(super) primary: TrackSchedule,
     audio: Option<TrackSchedule>,
-    primary_plan: TrackSchedulePlan,
+    pub(super) primary_plan: TrackSchedulePlan,
     audio_plan: Option<TrackSchedulePlan>,
     join_anchor: Option<JoinAnchor>,
     skipped: u64,
@@ -56,9 +49,15 @@ pub(super) struct PreparedPeriod {
 }
 
 impl PreparedPeriod {
-    pub(super) fn starts_with(&self, expected: u64) -> bool {
-        matches!(self.primary_plan.segments.first(),
-            Some(DashAction::FetchSegment { number, .. }) if *number == expected)
+    pub(super) fn covers_primary_boundary(&self, target: MediaTime) -> bool {
+        let Some(DashAction::FetchSegment { number, .. }) = self.primary_plan.segments.first()
+        else {
+            return false;
+        };
+        self.primary
+            .segment_intervals
+            .get(number)
+            .is_some_and(|iv| iv.covers(target))
     }
 }
 
@@ -77,19 +76,27 @@ impl DashPullEngine {
         let is_live = mpd.mpd_type == MpdType::Dynamic;
         let mut remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;
         let mut join_period = None;
-        let refresh = self.period_refresh(mpd);
+        let refresh = self.period_refresh(mpd, now_unix_ms);
         let active = refresh.active_index();
         let base_offset = refresh.offset_secs;
-        let published = PeriodClock::last_published(mpd, preferred_layer);
+        let published = PeriodClock::last_published(mpd, now_unix_ms, base_offset, preferred_layer);
         if let Some(update) = mpd.minimum_update_period {
             reload_delay(update.as_secs_f64())?;
         }
         for (period_idx, period) in mpd.periods.iter().enumerate() {
             let (primary, audio) = select_representations_for(period, preferred_layer)?;
+            let prior_primary = (active == Some(period_idx))
+                .then_some(self.primary.schedule.extent)
+                .flatten();
+            let period_origin = resolve_period_origin(&primary, audio.as_ref(), prior_primary);
             let clock = PeriodClock::new(mpd, period_idx, now_unix_ms, base_offset, published);
             let mut primary_can_join = false;
             let mut audio_has_segments = audio.is_none();
-            for (idx, selected) in std::iter::once(primary).chain(audio).enumerate() {
+            for (idx, selected) in [Some(&primary), audio.as_ref()]
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 let previous = if active != Some(period_idx) {
                     None
                 } else if idx == 0 {
@@ -98,13 +105,16 @@ impl DashPullEngine {
                     self.audio.as_ref().map(|track| &track.schedule)
                 };
                 let Selection {
-                    rep, template: tpl, ..
-                } = selected;
+                    rep,
+                    template: ref tpl,
+                    ..
+                } = *selected;
                 tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))?;
                 let ll = selected.chunked(self.mode, is_live);
                 let window = expand_available_segments(
                     clock,
                     selected,
+                    period_origin,
                     ll,
                     previous,
                     None,
@@ -150,12 +160,12 @@ impl DashPullEngine {
         };
         for period in &mpd.periods {
             let (primary, audio) = select_representations_for(period, preferred_layer)?;
-            for selected in std::iter::once(primary).chain(audio) {
+            for selected in [Some(&primary), audio.as_ref()].into_iter().flatten() {
                 let Selection {
                     aset,
                     rep,
-                    template: tpl,
-                } = selected;
+                    template: ref tpl,
+                } = *selected;
                 let base = resolve_representation_base_url(fetched_url, mpd, period, aset, rep)?;
                 if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
                     check_target(&base, &init_rel)?;
@@ -211,11 +221,13 @@ impl DashPullEngine {
 
         let (primary_source, audio_source) = select_representations_for(period, preferred)?;
         let base_offset = position.offset_secs;
-        let published = PeriodClock::last_published(mpd, preferred);
+        let published = PeriodClock::last_published(mpd, now_unix_ms, base_offset, preferred);
         let clock = PeriodClock::new(mpd, period_idx, now_unix_ms, base_offset, published);
         let clock_elapsed = clock.elapsed;
         let mut primary = self.primary.schedule.clone();
         let mut audio = self.audio.as_ref().map(|track| track.schedule.clone());
+        let period_origin =
+            resolve_period_origin(&primary_source, audio_source.as_ref(), primary.extent);
         let mut join_anchor = self.join_anchor;
         let mut skipped = 0;
         let continuing = primary.initial_sync_done;
@@ -226,11 +238,12 @@ impl DashPullEngine {
             mpd,
             period_idx,
             clock,
+            period_origin,
             join_anchor: &mut join_anchor,
             remaining_budget: &mut remaining_budget,
         };
-        let primary_plan = context.track(DashTrackRole::Primary, &mut primary, primary_source)?;
-        let audio_plan = if let Some(source) = audio_source {
+        let primary_plan = context.track(DashTrackRole::Primary, &mut primary, &primary_source)?;
+        let audio_plan = if let Some(ref source) = audio_source {
             let track = audio.get_or_insert_with(|| TrackSchedule {
                 initial_sync_done: continuing && context.join_anchor.is_none(),
                 ..Default::default()
@@ -372,10 +385,10 @@ fn reload_delay(seconds: f64) -> DashClientResult<Duration> {
     ))
 }
 
-struct TrackSchedulePlan {
+pub(super) struct TrackSchedulePlan {
     skipped: u64,
     init_url: Option<Url>,
-    segments: Vec<DashAction>,
+    pub(super) segments: Vec<DashAction>,
     ll_cte: bool,
     target_seg_secs: f64,
 }
@@ -387,6 +400,7 @@ struct PeriodPlan<'a> {
     mpd: &'a Mpd,
     period_idx: usize,
     clock: PeriodClock,
+    period_origin: PeriodOrigin,
     join_anchor: &'a mut Option<JoinAnchor>,
     remaining_budget: &'a mut usize,
 }

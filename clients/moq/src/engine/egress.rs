@@ -117,6 +117,28 @@ impl Publisher {
         self.namespace = Namespace::Accepted;
     }
 
+    pub(super) fn has_failure(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    pub(super) fn is_namespace_accepted(&self) -> bool {
+        matches!(self.namespace, Namespace::Accepted)
+    }
+
+    pub(super) fn has_pending_accept(&self) -> bool {
+        self.earliest_pending_accept().is_some()
+    }
+
+    pub(super) fn has_accepted_any_track(&self) -> bool {
+        self.tracks
+            .values()
+            .any(|state| matches!(state, PublishTrackState::Accepted { .. }))
+    }
+
+    pub(super) fn is_draining_empty(&self) -> bool {
+        self.drain.is_some() && self.tracks.is_empty() && self.queued.is_empty()
+    }
+
     pub(super) fn cancel(&mut self, id: RequestId) {
         self.subscribers.retain(|sub| sub.request_id != id);
     }

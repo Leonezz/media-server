@@ -451,3 +451,397 @@ async fn cancellation_returns_err_cancelled_and_stop_skips_teardown_when_outboun
         );
     }
 }
+
+async fn complete_play_handshake(peer: &mut DuplexStream, buf: &mut BytesMut) {
+    assert_eq!(read_next_rtsp_request(peer, buf).await, "DESCRIBE");
+    let sdp = "v=0\r\n\
+o=- 0 0 IN IP4 0.0.0.0\r\n\
+s=live/test\r\n\
+t=0 0\r\n\
+a=control:*\r\n\
+m=video 0 RTP/AVP 96\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=control:control=video\r\n";
+    let describe = format!(
+        "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Base: rtsp://127.0.0.1:8554/live/test\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
+        sdp.len(),
+        sdp
+    );
+    peer.write_all(describe.as_bytes()).await.unwrap();
+    assert_eq!(read_next_rtsp_request(peer, buf).await, "SETUP");
+    peer.write_all(
+        b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: sess-play\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_next_rtsp_request(peer, buf).await, "PLAY");
+    peer.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: sess-play\r\n\r\n")
+        .await
+        .unwrap();
+}
+
+fn encode_interleaved_vp8_frame(
+    egress: &mut rtp_adapter::engine::RtpEgressTrackEngine,
+    ms: u64,
+) -> Bytes {
+    use rtsp_formats::interleaved::RtspInterleavedPacket;
+    use tokio_util::codec::Encoder;
+    use wire_codec::WireEncode;
+
+    egress.begin_frame(sample_vp8_frame(ms, 180)).unwrap();
+    let pkts = egress.take_transport_batch().unwrap();
+    let mut codec = RtspMessageFramed::default();
+    let mut dst = BytesMut::new();
+    for pkt in pkts {
+        codec
+            .encode(
+                RtspMessage::Interleaved(
+                    RtspInterleavedPacket::try_new(0, pkt.encode_to_bytes().unwrap()).unwrap(),
+                ),
+                &mut dst,
+            )
+            .unwrap();
+    }
+    dst.freeze()
+}
+
+struct SlowDrainPullMedia {
+    capacity: usize,
+    buffered: usize,
+    delivered: usize,
+    step_delay: Duration,
+    finish_delay: Duration,
+}
+
+impl Media for SlowDrainPullMedia {
+    fn can_accept(&self, _item: &SequencedMediaFrame) -> bool {
+        self.buffered < self.capacity
+    }
+
+    fn deliver(&mut self, _item: SequencedMediaFrame) -> RtspClientResult<()> {
+        self.buffered += 1;
+        Ok(())
+    }
+
+    async fn progress(&mut self) -> RtspClientResult<MediaProgress> {
+        if self.buffered == 0 {
+            std::future::pending().await
+        } else {
+            tokio::time::sleep(self.step_delay).await;
+            self.buffered -= 1;
+            self.delivered += 1;
+            Ok(MediaProgress::Advanced)
+        }
+    }
+
+    async fn finish(&mut self) -> RtspClientResult<()> {
+        while self.buffered > 0 {
+            tokio::time::sleep(self.step_delay).await;
+            self.buffered -= 1;
+            self.delivered += 1;
+        }
+        tokio::time::sleep(self.finish_delay).await;
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn teardown_exits_immediately_on_non_200_response_without_waiting_for_sleep() {
+    let config = RtspClientConfig {
+        connect_timeout: Duration::from_secs(5),
+        engine: RtspClientEngineConfig {
+            send_options: false,
+            transport: RtspTransportPreference::TcpInterleaved,
+            write_timeout: Duration::from_secs(5),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut media = ScriptedPublishMedia::vp8(Vec::new());
+    let (client_io, mut server_io) = duplex(8192);
+    let mut session = build_duplex_session(client_io, &config, media.tracks());
+    let start = tokio::time::Instant::now();
+    let mut server_buf = BytesMut::new();
+    let server = async {
+        complete_publish_handshake(&mut server_io, &mut server_buf).await;
+        assert_eq!(
+            read_next_rtsp_request(&mut server_io, &mut server_buf).await,
+            "TEARDOWN"
+        );
+        // Reply 454 Session Not Found while keeping TCP socket open!
+        server_io
+            .write_all(b"RTSP/1.0 454 Session Not Found\r\nCSeq: 4\r\n\r\n")
+            .await
+            .unwrap();
+        server_io
+    };
+    let mut controls = None;
+    let ((res, elapsed), _held_server_io) = tokio::join!(
+        async {
+            let r = session
+                .drive(&config, &mut NoopTap, &mut media, &mut controls)
+                .await;
+            (r, start.elapsed())
+        },
+        server
+    );
+    assert!(matches!(res, Ok(Exit::Complete)));
+    assert_eq!(
+        elapsed,
+        Duration::ZERO,
+        "non-200 TEARDOWN response must exit immediately instead of waiting 2s"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_tcp_eof_slow_sink_drain_suppresses_read_idle_timeout_and_honors_stop() {
+    use sdp_formats::attributes::rtpmap::RtpMap;
+
+    let make_config = || RtspClientConfig {
+        connect_timeout: Duration::from_secs(5),
+        engine: RtspClientEngineConfig {
+            send_options: false,
+            transport: RtspTransportPreference::TcpInterleaved,
+            read_timeout: Duration::from_millis(400),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rtpmap = RtpMap {
+        payload_type: 96,
+        encoding_name: "VP8".to_owned(),
+        clock_rate: 90_000,
+        encoding_params: None,
+    };
+
+    // 1. Slow Ordered drain exceeding 3x read_timeout after TCP EOF completes cleanly with 0 false ReadIdleTimeout!
+    {
+        let config = make_config();
+        let (client_io, mut server_io) = duplex(16384);
+        let mut session = build_duplex_session(client_io, &config, None);
+        let mut media = SlowDrainPullMedia {
+            capacity: 1,
+            buffered: 0,
+            delivered: 0,
+            step_delay: Duration::from_millis(700),
+            finish_delay: Duration::from_millis(700),
+        };
+        let mut server_buf = BytesMut::new();
+        let server = async {
+            complete_play_handshake(&mut server_io, &mut server_buf).await;
+            let mut egress =
+                rtp_adapter::engine::RtpEgressTrackEngine::from_sdp(0x1234, &rtpmap, None, 1200)
+                    .unwrap();
+            for ms in [0, 33] {
+                let wire = encode_interleaved_vp8_frame(&mut egress, ms);
+                server_io.write_all(&wire).await.unwrap();
+            }
+            drop(server_io);
+        };
+        let mut tap = NoopTap;
+        let mut controls = None;
+        let start = tokio::time::Instant::now();
+        let (res, ()) = tokio::join!(
+            session.drive(&config, &mut tap, &mut media, &mut controls),
+            server
+        );
+        assert!(
+            matches!(res, Ok(Exit::Complete)),
+            "post-EOF sink drain must not fail with ReadIdleTimeout"
+        );
+        // VideoConfig + 2 video frames = 3 items * 700ms + 700ms finish_delay >= 2100ms (>> 400ms read_timeout)
+        assert!(start.elapsed() >= Duration::from_millis(2100));
+        assert!(media.delivered >= 2);
+    }
+
+    // 2. ClientControl::Stop during post-EOF media.finish() aborts immediately despite non-Stop commands!
+    {
+        let config = make_config();
+        let (client_io, mut server_io) = duplex(16384);
+        let mut session = build_duplex_session(client_io, &config, None);
+        let mut media = SlowDrainPullMedia {
+            capacity: 8,
+            buffered: 0,
+            delivered: 0,
+            step_delay: Duration::ZERO,
+            finish_delay: Duration::from_secs(10),
+        };
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+        let mut server_buf = BytesMut::new();
+        let server = async {
+            complete_play_handshake(&mut server_io, &mut server_buf).await;
+            let mut egress =
+                rtp_adapter::engine::RtpEgressTrackEngine::from_sdp(0x5678, &rtpmap, None, 1200)
+                    .unwrap();
+            server_io
+                .write_all(&encode_interleaved_vp8_frame(&mut egress, 0))
+                .await
+                .unwrap();
+            drop(server_io);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ctrl_tx.send(ClientControl::RequestKeyFrame).await.unwrap();
+            ctrl_tx.send(ClientControl::Stop).await.unwrap();
+        };
+        let mut tap = NoopTap;
+        let mut controls = Some(&mut ctrl_rx);
+        let start = tokio::time::Instant::now();
+        let (res, ()) = tokio::join!(
+            session.drive(&config, &mut tap, &mut media, &mut controls),
+            server
+        );
+        assert!(matches!(res, Ok(Exit::Complete)));
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_stop_control_flood_cannot_starve_outbound_drain_or_teardown() {
+    let config = RtspClientConfig {
+        connect_timeout: Duration::from_secs(5),
+        engine: RtspClientEngineConfig {
+            send_options: false,
+            transport: RtspTransportPreference::TcpInterleaved,
+            write_timeout: Duration::from_millis(500),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut media = ScriptedPublishMedia::vp8(vec![sample_vp8_frame(0, 2048)]);
+    let (client_io, mut server_io) = duplex(512);
+    let mut session = build_duplex_session(client_io, &config, media.tracks());
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(64);
+    for _ in 0..64 {
+        ctrl_tx.try_send(ClientControl::RequestKeyFrame).unwrap();
+    }
+    let spammer = tokio::spawn(async move {
+        for _ in 0..128 {
+            if ctrl_tx
+                .send(ClientControl::SelectLayer("high".into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+
+    let mut server_buf = BytesMut::new();
+    let server = async {
+        complete_publish_handshake(&mut server_io, &mut server_buf).await;
+        // Read interleaved RTP + RTCP BYE + RTSP TEARDOWN and reply 200 OK
+        assert_eq!(
+            read_next_rtsp_request(&mut server_io, &mut server_buf).await,
+            "TEARDOWN"
+        );
+        server_io
+            .write_all(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let mut tap = NoopTap;
+    let mut controls = Some(&mut ctrl_rx);
+    let (res, ()) = tokio::join!(
+        session.drive(&config, &mut tap, &mut media, &mut controls),
+        server
+    );
+    spammer.abort();
+    assert!(matches!(res, Ok(Exit::Complete)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_between_large_frame_batches_sends_bye_and_teardown_cleanly() {
+    use client_utils::tap::{TapDir, TapEvent, TapTransportKind};
+
+    struct StopAfterFirstBatch {
+        packets: usize,
+        stop_tx: mpsc::Sender<ClientControl>,
+    }
+    impl WireTap for StopAfterFirstBatch {
+        const ENABLED: bool = true;
+
+        fn on_event(&mut self, _: Instant, event: TapEvent) {
+            if matches!(
+                event,
+                TapEvent::TransportUnit {
+                    direction: TapDir::Tx,
+                    kind: TapTransportKind::Rtp { .. },
+                    ..
+                }
+            ) {
+                self.packets += 1;
+                if self.packets == 32 {
+                    let _ = self.stop_tx.try_send(ClientControl::Stop);
+                }
+            }
+        }
+    }
+
+    let config = RtspClientConfig {
+        connect_timeout: Duration::from_secs(5),
+        engine: RtspClientEngineConfig {
+            send_options: false,
+            transport: RtspTransportPreference::TcpInterleaved,
+            write_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // 64 KiB VP8 frame splits into > 32 RTP packets (first batch = 32 packets, has_pending_sample() == true).
+    let mut media = ScriptedPublishMedia::vp8(vec![
+        sample_vp8_frame(0, 64 * 1024),
+        sample_vp8_frame(33, 256),
+    ]);
+    // Large duplex buffer so the 32-packet batch flushes completely (`!has_pending_outbound()`).
+    let (client_io, mut server_io) = duplex(128 * 1024);
+    let mut session = build_duplex_session(client_io, &config, media.tracks());
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
+    let mut tap = StopAfterFirstBatch {
+        packets: 0,
+        stop_tx: ctrl_tx,
+    };
+
+    let mut server_buf = BytesMut::new();
+    let server = async {
+        complete_publish_handshake(&mut server_io, &mut server_buf).await;
+        // Must receive TEARDOWN (after RTCP BYE) even though frame 0 had remaining unpacketized batches!
+        let mut codec = RtspMessageFramed::default();
+        let mut scratch = [0u8; 8192];
+        let mut saw_rtcp_bye = false;
+        loop {
+            while let Some(msg) = codec.decode(&mut server_buf).unwrap() {
+                match msg {
+                    RtspMessage::Interleaved(pkt) if pkt.channel_id == 1 => {
+                        saw_rtcp_bye = true;
+                    }
+                    RtspMessage::Request(req)
+                        if req.method() == rtsp_formats::consts::methods::RtspMethod::TearDown =>
+                    {
+                        server_io
+                            .write_all(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n")
+                            .await
+                            .unwrap();
+                        return saw_rtcp_bye;
+                    }
+                    _ => {}
+                }
+            }
+            let n = server_io.read(&mut scratch).await.unwrap();
+            assert!(n > 0, "expected TEARDOWN before EOF");
+            server_buf.extend_from_slice(&scratch[..n]);
+        }
+    };
+
+    let mut controls = Some(&mut ctrl_rx);
+    let (res, saw_rtcp_bye) = tokio::join!(
+        session.drive(&config, &mut tap, &mut media, &mut controls),
+        server
+    );
+    assert!(matches!(res, Ok(Exit::Complete)));
+    assert!(
+        saw_rtcp_bye,
+        "expected RTCP BYE on channel 1 before TEARDOWN"
+    );
+    assert_eq!(session.engine.rtp_packets_sent(), 32);
+    assert_eq!(session.engine.frames_published(), 0);
+}

@@ -26,6 +26,12 @@ pub(crate) enum InitKind {
     Cmaf,
 }
 
+pub(crate) struct PreparedInit {
+    pub(crate) bytes: Bytes,
+    video_id: Option<u32>,
+    audio_id: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct TrackBuffer {
     pub(super) clock: Option<super::tracks::TrackClock>,
@@ -180,6 +186,23 @@ impl FragmentMux {
         }
     }
 
+    pub(crate) fn incompatible_trun_version(&self, next: &PendingSample) -> bool {
+        if !matches!(next.track, Track::Video { .. }) || self.video.samples.is_empty() {
+            return false;
+        }
+        let next_cts = next.sample.video_cts_ticks();
+        if next_cts < 0 {
+            self.video
+                .samples
+                .iter()
+                .any(|s| s.video_cts_ticks() > i64::from(i32::MAX))
+        } else if next_cts > i64::from(i32::MAX) {
+            self.video.samples.iter().any(|s| s.video_cts_ticks() < 0)
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn should_split(
         &self,
         next: &PendingSample,
@@ -192,8 +215,8 @@ impl FragmentMux {
             return false;
         }
         // Startup may wait for a second track, but only within the same
-        // hard payload budget as an initialized fragment.
-        if self.exceeds_payload_limit(next, 0) {
+        // hard payload budget and trun version invariants as an initialized fragment.
+        if self.exceeds_payload_limit(next, 0) || self.incompatible_trun_version(next) {
             return true;
         }
         if !self.ready() {
@@ -218,7 +241,7 @@ impl FragmentMux {
         }
     }
 
-    pub(crate) fn init(&mut self, kind: InitKind) -> Mp4AdapterResult<Bytes> {
+    pub(crate) fn prepare_init(&self, kind: InitKind) -> Mp4AdapterResult<PreparedInit> {
         let brands: &[FourCC] = match kind {
             InitKind::Fmp4 => &[FourCC::ISO5, FourCC::ISO6, FourCC::MP41],
             InitKind::Cmaf => &[FourCC::ISO5, FourCC::ISO6, FourCC::CMFC, FourCC::MP41],
@@ -228,16 +251,29 @@ impl FragmentMux {
             self.audio_cfg.as_ref(),
             brands,
         )?;
-        self.video_id = video_id;
-        self.audio_id = audio_id;
-        self.stats.bytes_written += bytes.len() as u64;
-        Ok(bytes)
+        Ok(PreparedInit {
+            bytes,
+            video_id,
+            audio_id,
+        })
     }
 
-    pub(crate) fn flush(&mut self, boundary: Boundary) -> Mp4AdapterResult<Vec<Fragment>> {
+    pub(crate) fn commit_init(&mut self, init: &PreparedInit) {
+        self.video_id = init.video_id;
+        self.audio_id = init.audio_id;
+        self.stats.bytes_written += init.bytes.len() as u64;
+    }
+
+    pub(crate) fn flush_with_init(
+        &mut self,
+        init: Option<&PreparedInit>,
+        boundary: Boundary,
+    ) -> Mp4AdapterResult<Vec<Fragment>> {
         let Some(first_ns) = self.first_ns() else {
             return Ok(Vec::new());
         };
+        let eff_video_id = init.map_or(self.video_id, |i| i.video_id);
+        let eff_audio_id = init.map_or(self.audio_id, |i| i.audio_id);
         let base = self.base_ns.unwrap_or(first_ns);
         let prefix = boundary.startup_prefix.unwrap_or(usize::MAX);
         let video_samples = self.video.samples.len().min(prefix);
@@ -280,7 +316,7 @@ impl FragmentMux {
             if !video.is_empty() {
                 let track = prepare_track_fragment(
                     TrackSpec {
-                        track_id: self.video_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
+                        track_id: eff_video_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
                         timescale: VIDEO_TIMESCALE,
                         default_step_ticks: self.video_cadence.step_ticks(VIDEO_TIMESCALE),
                     },
@@ -303,7 +339,7 @@ impl FragmentMux {
                     .ok_or(Mp4AdapterError::NoSupportedTracks)?;
                 let track = prepare_track_fragment(
                     TrackSpec {
-                        track_id: self.audio_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
+                        track_id: eff_audio_id.ok_or(Mp4AdapterError::NoSupportedTracks)?,
                         timescale: cfg.timescale.get(),
                         default_step_ticks: cfg.default_sample_ticks,
                     },
@@ -343,6 +379,11 @@ impl FragmentMux {
             });
         }
         if !fragments.is_empty() {
+            if let Some(init) = init {
+                self.video_id = init.video_id;
+                self.audio_id = init.audio_id;
+                stats.bytes_written += init.bytes.len() as u64;
+            }
             self.base_ns = Some(base);
             self.video.next_dts_ticks = video_cursor;
             self.audio.next_dts_ticks = audio_cursor;
@@ -402,7 +443,7 @@ fn prepare_track_fragment(
         durations,
         ctts: ctts_info,
         total_duration,
-    } = compute_sample_timings(&sample_points, default_step_ticks.max(1), next_dts_ticks);
+    } = compute_sample_timings(&sample_points, default_step_ticks.max(1), next_dts_ticks)?;
 
     let end_ticks = tfdt_base_ticks
         .checked_add(total_duration)

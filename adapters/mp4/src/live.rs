@@ -187,16 +187,20 @@ impl Fmp4StreamMuxEngine {
         if self.pending_samples() == 0 {
             return Ok(());
         }
-        if !self.init_emitted() {
+        let prepared_init = (!self.init_emitted())
+            .then(|| self.mux.prepare_init(InitKind::Fmp4))
+            .transpose()?;
+        let fragments = self.mux.flush_with_init(prepared_init.as_ref(), boundary)?;
+        if let Some(init) = prepared_init {
             chunks.push(Fmp4EmittedChunk {
                 is_init: true,
-                bytes: self.mux.init(InitKind::Fmp4)?,
+                bytes: init.bytes,
                 video_samples: 0,
                 audio_samples: 0,
                 last_ingested_at: None,
             });
         }
-        for fragment in self.mux.flush(boundary)? {
+        for fragment in fragments {
             chunks.push(Fmp4EmittedChunk {
                 is_init: false,
                 bytes: fragment.bytes,

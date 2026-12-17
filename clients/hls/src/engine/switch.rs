@@ -88,12 +88,17 @@ impl HlsPullEngine {
         }
     }
 
-    pub(super) fn is_variant_probe(&self, role: HlsTrackRole) -> bool {
-        matches!(
-            (self.pending_variant.as_ref().map(|p| &p.phase), role),
-            (Some(Phase::Primary), HlsTrackRole::Primary)
-                | (Some(Phase::Audio(_)), HlsTrackRole::Audio)
-        )
+    pub(crate) fn is_variant_probe(&self, role: HlsTrackRole) -> bool {
+        self.variant_probe_url(role).is_some()
+    }
+
+    pub(crate) fn variant_probe_url(&self, role: HlsTrackRole) -> Option<&Url> {
+        let pending = self.pending_variant.as_ref()?;
+        match (&pending.phase, role) {
+            (Phase::Primary, HlsTrackRole::Primary) => Some(&pending.primary),
+            (Phase::Audio(_), HlsTrackRole::Audio) => pending.audio.as_ref(),
+            _ => None,
+        }
     }
 
     /// An absent optional rendition cannot invalidate the active queue.
@@ -130,6 +135,14 @@ impl HlsPullEngine {
                     .primary
                     .next_expected_msn
                     .filter(|&m| self.primary.has_partial_progress_on(m));
+                if let Some(msn) = partial
+                    && self
+                        .queue
+                        .iter()
+                        .any(|s| s.role() == Some(HlsTrackRole::Primary) && s.msn() == Some(msn))
+                {
+                    return None;
+                }
                 if let Some(target) = partial.or(self.primary.last_consumed_msn)
                     && let Some(audio) = &mut self.audio
                     && !audio.is_segment_fully_consumed(target)
@@ -143,14 +156,6 @@ impl HlsPullEngine {
                         return self.queue.remove(index);
                     }
                     return audio.take_reload().map(Step::Request);
-                }
-                if let Some(msn) = partial
-                    && self
-                        .queue
-                        .iter()
-                        .any(|s| s.role() == Some(HlsTrackRole::Primary) && s.msn() == Some(msn))
-                {
-                    return None;
                 }
             }
         }
@@ -198,9 +203,9 @@ impl HlsPullEngine {
             .iter()
             .any(|s| s.role() == Some(HlsTrackRole::Primary))
             && !self.primary.has_exhausted_endlist()
+            && self.primary.pending_reload.is_none()
             && let Some(url) = &self.primary.media_url
         {
-            self.primary.pending_reload = None;
             self.enqueue_front(HlsAction::FetchPlaylist {
                 role: HlsTrackRole::Primary,
                 url: strip_hls_query(url),
@@ -218,11 +223,16 @@ impl HlsPullEngine {
         let change_audio = self.changes_audio(pending.audio.as_ref());
         let (primary, audio) = match role {
             HlsTrackRole::Primary => {
+                let needs_independent = self.primary.may_have_video();
                 let boundary =
                     if self.require_complete && self.primary.has_consumed_or_partial_media() {
-                        let Some(boundary) =
-                            switch_boundary(self.mode, &self.primary, media, change_audio)
-                        else {
+                        let Some(boundary) = switch_boundary(
+                            self.mode,
+                            &self.primary,
+                            media,
+                            change_audio,
+                            needs_independent,
+                        ) else {
                             self.reject_candidate(
                                 pending,
                                 candidate_ended_before_cursor(&self.primary, media),
@@ -245,7 +255,19 @@ impl HlsPullEngine {
                 }
                 let plan =
                     track.plan_playlist(self.mode, self.require_complete, fetched_url, media)?;
-                if track.reloaded_for_skip {
+                if track.reloaded_for_skip
+                    || (self.require_complete
+                        && plan
+                            .actions
+                            .iter()
+                            .find(|s| s.msn().is_some())
+                            .is_some_and(|s| {
+                                matches!(
+                                    s,
+                                    Step::Part { gap: true, .. } | Step::Segment { gap: true, .. }
+                                )
+                            }))
+                {
                     self.reject_candidate(pending, false);
                     return Ok(());
                 }
@@ -269,11 +291,34 @@ impl HlsPullEngine {
                 });
                 if self.require_complete
                     && source.has_consumed_or_partial_media()
-                    && let Some((msn, _)) = current_switch_cursor(source)
-                    && !can_switch_at_msn_start(self.mode, role, media, msn)
+                    && let Some((msn, part)) = current_switch_cursor(source)
+                    && !can_switch_at_msn_start(self.mode, false, media, msn)
                 {
-                    self.reject_candidate(pending, candidate_ended_before_cursor(source, media));
-                    return Ok(());
+                    let primary_msn = current_switch_cursor(&primary.track).map(|(m, _)| m);
+                    let audio_caught_up = part == 0
+                        && !source.has_partial_progress_on(msn)
+                        && (!media.segments.is_empty() || media.skip.is_some())
+                        && media.trailing_parts.is_empty()
+                        && compute_trailing_msn(media) == msn
+                        && primary_msn.is_some_and(|p_msn| {
+                            if media.end_list {
+                                msn > p_msn
+                                    && !primary
+                                        .plan
+                                        .actions
+                                        .iter()
+                                        .any(|s| s.msn().is_some_and(|m| m >= msn))
+                            } else {
+                                msn >= p_msn
+                            }
+                        });
+                    if !audio_caught_up {
+                        self.reject_candidate(
+                            pending,
+                            candidate_ended_before_cursor(source, media),
+                        );
+                        return Ok(());
+                    }
                 }
                 let mut track = self.prepare_track(
                     role,
@@ -289,7 +334,12 @@ impl HlsPullEngine {
                             .actions
                             .iter()
                             .find(|s| s.msn().is_some())
-                            .is_some_and(|s| matches!(s, Step::Part { gap: true, .. })))
+                            .is_some_and(|s| {
+                                matches!(
+                                    s,
+                                    Step::Part { gap: true, .. } | Step::Segment { gap: true, .. }
+                                )
+                            }))
                 {
                     self.reject_candidate(pending, false);
                     return Ok(());
@@ -311,7 +361,9 @@ impl HlsPullEngine {
     ) -> HlsTrackState {
         let mut track = HlsTrackState::new(role, self.demux_config.clone());
         track.media_url = Some(url);
-        track.require_random_access();
+        let video = source.may_have_video();
+        track.awaiting_independent_part = video;
+        track.awaiting_video_keyframe = video;
         if source.has_consumed_or_partial_media() {
             track.initial_sync_done = true;
             track.last_consumed_msn = source.last_consumed_msn;
@@ -438,6 +490,7 @@ fn switch_boundary(
     track: &HlsTrackState,
     candidate: &MediaPlaylist,
     change_audio: bool,
+    needs_independent: bool,
 ) -> Option<SwitchBoundary> {
     let msn = track.next_expected_msn?;
     let part = track
@@ -445,7 +498,7 @@ fn switch_boundary(
         .filter(|&(part_msn, _)| part_msn == msn)
         .map_or(0, |(_, p)| p as usize);
     if part == 0 && !track.has_partial_progress_on(msn) {
-        return can_switch_at_msn_start(mode, track.role, candidate, msn)
+        return can_switch_at_msn_start(mode, needs_independent, candidate, msn)
             .then_some(SwitchBoundary::AtCursor);
     }
     if part == 0 {
@@ -465,7 +518,7 @@ fn switch_boundary(
     if let Some(next) = target_parts.get(part) {
         // A newly selected audio rendition might only offer whole segments.
         // It cannot resume a partially delivered muxed audio segment by index.
-        return (!change_audio && next.independent && !next.gap)
+        return (!change_audio && (!needs_independent || next.independent) && !next.gap)
             .then_some(SwitchBoundary::AtCursor);
     }
 
@@ -478,7 +531,7 @@ fn switch_boundary(
     if active_parts.len() != part || elapsed.abs_diff(duration) > Duration::from_micros(1) {
         return None;
     }
-    can_switch_at_msn_start(mode, track.role, candidate, msn.checked_add(1)?)
+    can_switch_at_msn_start(mode, needs_independent, candidate, msn.checked_add(1)?)
         .then_some(SwitchBoundary::AfterSegment(msn))
 }
 
@@ -486,7 +539,7 @@ fn switch_boundary(
 /// next sequence number happens to match the active cursor.
 fn can_switch_at_msn_start(
     mode: HlsPullMode,
-    role: HlsTrackRole,
+    needs_independent: bool,
     candidate: &MediaPlaylist,
     msn: u64,
 ) -> bool {
@@ -495,10 +548,18 @@ fn can_switch_at_msn_start(
     {
         return false;
     }
+    if candidate
+        .segments
+        .iter()
+        .find(|s| s.sequence == msn)
+        .is_some_and(|s| s.gap && (mode == HlsPullMode::StandardSegments || s.parts.is_empty()))
+    {
+        return false;
+    }
     parts_at(candidate, msn).is_some_and(|parts| {
         parts
             .first()
-            .is_none_or(|part| !part.gap && (role == HlsTrackRole::Audio || part.independent))
+            .is_none_or(|part| !part.gap && (!needs_independent || part.independent))
     })
 }
 
@@ -509,6 +570,14 @@ fn candidate_ended_before_cursor(track: &HlsTrackState, candidate: &MediaPlaylis
     let Some((msn, part)) = current_switch_cursor(track) else {
         return false;
     };
+    if track.has_exhausted_endlist()
+        && part == 0
+        && candidate.trailing_parts.is_empty()
+        && (!candidate.segments.is_empty() || candidate.skip.is_some())
+        && compute_trailing_msn(candidate) == msn
+    {
+        return false;
+    }
     if !candidate.trailing_parts.is_empty() {
         let trailing_msn = compute_trailing_msn(candidate);
         let last_part = (candidate.trailing_parts.len() - 1) as u32;

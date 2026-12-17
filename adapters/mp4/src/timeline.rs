@@ -46,6 +46,7 @@ pub fn expand_track_samples(
     }
 
     // 1. Expand stsc + stco + stsz into (file_offset, size, sample_description_index).
+    let stsd_count = u32::try_from(stbl.stsd.entries.len()).unwrap_or(u32::MAX);
     let chunk_offsets = &stbl.stco.offsets;
     let stsc = &stbl.stsc.entries;
     if stsc[0].first_chunk.get() != 1 {
@@ -53,6 +54,14 @@ pub fn expand_track_samples(
             "track {track_id} stsc must start at chunk 1, got {}",
             stsc[0].first_chunk
         )));
+    }
+    for entry in stsc {
+        if entry.sample_description_index.get() > stsd_count {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {track_id} stsc sample_description_index {} exceeds stsd entry count {stsd_count}",
+                entry.sample_description_index
+            )));
+        }
     }
     for win in stsc.windows(2) {
         if win[1].first_chunk <= win[0].first_chunk {

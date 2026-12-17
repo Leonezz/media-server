@@ -290,21 +290,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 continue;
             }
             if reading && (tcp_eof || self.engine.phase() == RtspClientPhase::Closed) {
-                config.session.until_cancelled(media.finish()).await?;
-                return Ok(Exit::Complete);
+                let finish = media.finish();
+                tokio::pin!(finish);
+                loop {
+                    if config.session.cancellation.is_cancelled() {
+                        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    }
+                    tokio::select! {
+                        _ = config.session.cancellation.cancelled() => {
+                            return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                        }
+                        res = &mut finish => {
+                            res?;
+                            return Ok(Exit::Complete);
+                        }
+                        ctrl = recv_control(controls) => {
+                            if ctrl == ClientControl::Stop {
+                                return Ok(Exit::Complete);
+                            }
+                        }
+                    }
+                }
             }
 
             if self.engine.has_pending_udp() {
                 datagram.start();
             }
-            let deadline = self.engine.poll_timeout();
+            let effective_deadline = if tcp_eof || !reading {
+                None
+            } else {
+                self.engine.poll_timeout()
+            };
             let is_ready = if publishing {
                 self.engine.is_recording()
             } else {
                 self.engine.is_playing()
             };
-            let setup = (!is_ready).then_some(self.setup_deadline);
-            let fallback = self.fallback_deadline(config);
+            let setup = (!is_ready && !tcp_eof).then_some(self.setup_deadline);
+            let fallback = if tcp_eof {
+                None
+            } else {
+                self.fallback_deadline(config)
+            };
             // A queued Stop takes precedence over accepting or resuming a
             // sample. Keep socket reads, partial writes and timers fair.
             let control_pending = controls.as_deref().is_some_and(|rx| !rx.is_empty());
@@ -351,7 +378,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     _ => continue,
                 },
                 _ = wait_deadline(fallback) => break DriveBreak::RetryOverTcp,
-                timer = wait_protocol_timer(deadline, setup) => {
+                timer = wait_protocol_timer(effective_deadline, setup) => {
                     timer?;
                     if let Some(kind) = self.engine.handle_timeout(now_std(), random_rtcp_jitter(), tap)? {
                         return Err(timeout_to_err(kind, &config.engine));
@@ -361,7 +388,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     let (index, is_rtcp, n) = result?;
                     self.engine.handle_udp_datagram(now_std(), index, is_rtcp, &udp_scratch[..n], tap)?;
                 }
-                result = self.reader.read(&mut tcp_scratch), if reading => {
+                result = self.reader.read(&mut tcp_scratch), if reading && !tcp_eof => {
                     let n = match result {
                         Ok(n) => n,
                         Err(err) => {
@@ -431,6 +458,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 return Ok(());
             }
             media.deliver(item)?;
+            self.engine.resume_read_idle(now_std());
         }
         while let Some(event) = self.engine.step(now_std(), tap)? {
             match event {
@@ -474,7 +502,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     fn can_teardown_cleanly(&self) -> bool {
         !self.tcp_unclean
-            && !self.engine.has_pending_sample()
             && !self.engine.has_pending_outbound()
             && self.engine.session_id().is_some()
     }
@@ -544,17 +571,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let outcome = {
             tokio::pin!(drain);
             loop {
+                if config.session.cancellation.is_cancelled() {
+                    break Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                }
                 tokio::select! {
-                    biased;
                     _ = config.session.cancellation.cancelled() => {
                         break Err(client_utils::errors::ClientUtilsError::Cancelled.into());
                     }
+                    res = &mut drain => break res,
                     ctrl = recv_control(controls) => {
                         if ctrl == ClientControl::Stop {
                             break Ok(());
                         }
                     }
-                    res = &mut drain => break res,
                 }
             }
         };
@@ -588,12 +617,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     .await
                     .is_ok()
             {
-                while self.engine.phase() == RtspClientPhase::WaitingTeardown {
+                'waiting: while self.engine.phase() == RtspClientPhase::WaitingTeardown {
                     match self.reader.read(scratch).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             self.engine.feed_inbound(now_std(), &scratch[..n]);
-                            while let Ok(Some(_)) = self.engine.step(now_std(), tap) {}
+                            loop {
+                                match self.engine.step(now_std(), tap) {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => break,
+                                    Err(_) => break 'waiting,
+                                }
+                            }
                         }
                     }
                 }
@@ -601,19 +636,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let _ = self.tcp.shutdown().await;
         };
         tokio::pin!(exchange);
-        let sleep = tokio::time::sleep(limit);
+        let deadline = tokio::time::Instant::now() + limit;
+        let sleep = tokio::time::sleep_until(deadline);
         tokio::pin!(sleep);
         loop {
+            if config.session.cancellation.is_cancelled() || tokio::time::Instant::now() >= deadline
+            {
+                break;
+            }
             tokio::select! {
-                biased;
                 _ = config.session.cancellation.cancelled() => break,
+                _ = &mut sleep => break,
+                () = &mut exchange => break,
                 ctrl = recv_control(controls) => {
                     if ctrl == ClientControl::Stop {
                         break;
                     }
                 }
-                _ = &mut sleep => break,
-                () = &mut exchange => break,
             }
         }
     }

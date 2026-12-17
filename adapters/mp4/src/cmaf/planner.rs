@@ -18,6 +18,7 @@ impl CmafSegmenter {
         let sample = &next.sample;
         let dts = sample.dts_ns;
         let full = mux.exceeds_payload_limit(next, segment.bytes);
+        let trun_split = mux.incompatible_trun_version(next);
         let run_start = if !mux.initialized() {
             mux.video
                 .samples
@@ -34,6 +35,7 @@ impl CmafSegmenter {
         // A timestamp hole does not use any of its media-duration budget.
         if !mux.ready()
             && !full
+            && !trun_split
             && (sample.gap_before
                 || cfg.max_segment_duration_ns == 0
                 || run_start.is_none_or(|start| {
@@ -59,6 +61,9 @@ impl CmafSegmenter {
         let gap = (sample.gap_before || overrun) && !self.peer_covers(next);
         if gap || ceiling || full {
             return Cut::Segment { gap };
+        }
+        if trun_split {
+            return Cut::Part;
         }
         // A track still catching up inside an already-published or post-gap
         // peer interval must buffer until media advances past the frontier.

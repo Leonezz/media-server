@@ -79,6 +79,11 @@ pub enum HlsAction {
         delay: Duration,
         url: Url,
     },
+    /// A declared full-segment gap (`#EXT-X-GAP`) in ordered playback, after the valid prefix.
+    MissingSegment {
+        role: HlsTrackRole,
+        msn: u64,
+    },
     /// A declared gap in ordered playback, after the valid prefix.
     MissingPart {
         role: HlsTrackRole,
@@ -94,6 +99,7 @@ impl HlsAction {
         match self {
             Self::FetchInit { role, .. }
             | Self::FetchPart { role, .. }
+            | Self::MissingSegment { role, .. }
             | Self::MissingPart { role, .. }
             | Self::FetchSegment { role, .. }
             | Self::FetchPlaylist { role, .. }
@@ -117,6 +123,7 @@ enum Step {
         msn: u64,
         url: Url,
         byte_range: Option<ByteRange>,
+        gap: bool,
         discontinuity_sequence: u64,
     },
     Part {
@@ -147,6 +154,7 @@ impl Step {
             Self::Request(
                 HlsAction::FetchSegment { msn, .. }
                 | HlsAction::FetchPart { msn, .. }
+                | HlsAction::MissingSegment { msn, .. }
                 | HlsAction::MissingPart { msn, .. },
             ) => Some(*msn),
             Self::Init { .. } | Self::Request(_) => None,
@@ -670,12 +678,25 @@ impl HlsPullEngine {
                     msn,
                     url,
                     byte_range,
+                    gap,
                     discontinuity_sequence,
                 } => {
+                    let ordered = self.require_complete;
                     let Some(track) = self.track_mut(role) else {
                         continue;
                     };
                     track.note_discontinuity_sequence(discontinuity_sequence);
+                    if gap && ordered {
+                        return HlsAction::MissingSegment { role, msn };
+                    }
+                    if gap {
+                        track.missing_segment_attempts.remove(&msn);
+                        track.missing_part_attempts.retain(|&(m, _), _| m != msn);
+                        track.mark_segment_consumed(msn);
+                        track.require_random_access();
+                        self.segments_skipped += 1;
+                        continue;
+                    }
                     HlsAction::FetchSegment {
                         role,
                         url,

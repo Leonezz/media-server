@@ -8,6 +8,7 @@ use std::{
 };
 
 use client_utils::{
+    errors::ClientUtilsError,
     http::{
         DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
         HttpMethod, HttpResponseHead, redact_url_for_debug,
@@ -167,68 +168,93 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
         let mut delivery = DeliveryDriver::new(sink, session.delivery, false)?;
         let mut ctrl_state = SegmentedControlState::default();
 
-        'body: loop {
-            let read = timeout(idle_timeout, conn.next_body_chunk());
-            tokio::pin!(read);
-            let chunk = loop {
-                tokio::select! {
-                    _ = session.cancellation.cancelled() => break 'body,
-                    command = recv_control(&mut control_rx) => {
-                        if let Some(cmd) = command {
-                            ctrl_state.record_control(cmd);
-                            if ctrl_state.is_stopped() {
+        let result: HttpFmp4ClientResult<()> = async {
+            'body: loop {
+                if session.cancellation.is_cancelled() {
+                    return Err(ClientUtilsError::Cancelled.into());
+                }
+                let read = timeout(idle_timeout, conn.next_body_chunk());
+                tokio::pin!(read);
+                let chunk = loop {
+                    tokio::select! {
+                        _ = session.cancellation.cancelled() => {
+                            return Err(ClientUtilsError::Cancelled.into());
+                        }
+                        command = recv_control(&mut control_rx) => {
+                            if let Some(cmd) = command {
+                                ctrl_state.record_control(cmd);
+                                if ctrl_state.is_stopped() {
+                                    break 'body;
+                                }
+                            }
+                        }
+                        result = delivery.progress() => {
+                            if result? == DeliveryProgress::ConsumerClosed {
                                 break 'body;
                             }
                         }
-                    }
-                    result = delivery.progress() => {
-                        if result? == DeliveryProgress::ConsumerClosed {
-                            break 'body;
+                        result = &mut read => {
+                            break result.map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle_timeout))??;
                         }
                     }
-                    result = &mut read => {
-                        break result.map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle_timeout))??;
-                    }
+                };
+                let Some(chunk) = chunk else {
+                    demux.finish_eof()?;
+                    let _ = drain_delivery_interruptible(
+                        &mut delivery,
+                        session,
+                        &mut control_rx,
+                        &mut ctrl_state,
+                    )
+                    .await?;
+                    break 'body;
+                };
+
+                if chunk.is_empty() {
+                    continue;
                 }
-            };
-            let Some(chunk) = chunk else {
-                demux.finish_eof()?;
+                for piece in chunk.chunks(DEMUX_CHUNK_STEP_BYTES) {
+                    batch.clear();
+                    let had_info = demux.file_info().is_some();
+                    let push_res = demux.push_bytes(piece, Instant::now(), &mut shared_tap, &mut batch);
+                    if !had_info
+                        && let Some(info) = demux.file_info()
+                        && info.video_codec.is_some()
+                    {
+                        delivery.set_video_track(true);
+                    }
+                    if !batch.is_empty()
+                        && !offer_frames_bounded(
+                            &mut delivery,
+                            &mut batch,
+                            session,
+                            &mut control_rx,
+                            &mut ctrl_state,
+                        )
+                        .await?
+                    {
+                        push_res?;
+                        break 'body;
+                    }
+                    push_res?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = result {
+            // Flush accepted valid prefix frames before returning truncation, parse, or timeout errors.
+            if !session.cancellation.is_cancelled() {
                 let _ = drain_delivery_interruptible(
                     &mut delivery,
                     session,
                     &mut control_rx,
                     &mut ctrl_state,
                 )
-                .await?;
-                break 'body;
-            };
-
-            if chunk.is_empty() {
-                continue;
+                .await;
             }
-            for piece in chunk.chunks(DEMUX_CHUNK_STEP_BYTES) {
-                batch.clear();
-                let had_info = demux.file_info().is_some();
-                demux.push_bytes(piece, Instant::now(), &mut shared_tap, &mut batch)?;
-                if !had_info
-                    && let Some(info) = demux.file_info()
-                    && info.video_codec.is_some()
-                {
-                    delivery.set_video_track(true);
-                }
-                if !batch.is_empty()
-                    && !offer_frames_bounded(
-                        &mut delivery,
-                        &mut batch,
-                        session,
-                        &mut control_rx,
-                        &mut ctrl_state,
-                    )
-                    .await?
-                {
-                    break 'body;
-                }
-            }
+            return Err(error);
         }
 
         Ok(HttpFmp4PullReport {

@@ -1,3 +1,7 @@
+use std::num::NonZeroU32;
+
+use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
+
 #[inline]
 pub(super) fn rescale_ns_to_ticks(ns: u64, timescale: u32) -> u64 {
     let scaled = ((u128::from(ns) * u128::from(timescale)) + 500_000_000) / 1_000_000_000;
@@ -9,6 +13,27 @@ pub(crate) fn rescale_ticks_to_ns(ticks: u64, timescale: u32) -> u64 {
     let ts = u128::from(timescale.max(1));
     let scaled = (u128::from(ticks) * 1_000_000_000u128 + (ts / 2)) / ts;
     u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+#[inline]
+pub(super) fn rescale_signed_ticks_to_ns(
+    ticks: i128,
+    timescale: NonZeroU32,
+) -> Mp4AdapterResult<i128> {
+    let ts = i128::from(timescale.get());
+    let num = ticks.checked_mul(1_000_000_000).ok_or_else(|| {
+        Mp4AdapterError::InvalidSampleTable("timestamp tick conversion overflow".into())
+    })?;
+    let half = ts / 2;
+    let rounded = if num >= 0 {
+        num.checked_add(half)
+    } else {
+        num.checked_sub(half)
+    }
+    .ok_or_else(|| {
+        Mp4AdapterError::InvalidSampleTable("timestamp tick conversion overflow".into())
+    })?;
+    Ok(rounded / ts)
 }
 
 #[inline]
@@ -104,15 +129,23 @@ pub(super) fn compute_sample_timings(
     samples: &[(u64, i64, Option<u32>)],
     fallback_dur: u32,
     next_dts_ticks: Option<u64>,
-) -> SampleTimings {
+) -> Mp4AdapterResult<SampleTimings> {
     let mut durations = Vec::with_capacity(samples.len());
     for idx in 0..samples.len() {
         let dur = if idx + 1 < samples.len() {
             let delta = samples[idx + 1].0.saturating_sub(samples[idx].0);
-            u32::try_from(delta).unwrap_or(u32::MAX)
+            u32::try_from(delta).map_err(|_| {
+                Mp4AdapterError::InvalidSampleTable(format!(
+                    "sample decode delta {delta} exceeds u32::MAX"
+                ))
+            })?
         } else if let Some(next_dts) = next_dts_ticks {
             let delta = next_dts.saturating_sub(samples[idx].0);
-            u32::try_from(delta).unwrap_or(u32::MAX)
+            u32::try_from(delta).map_err(|_| {
+                Mp4AdapterError::InvalidSampleTable(format!(
+                    "sample decode delta {delta} exceeds u32::MAX"
+                ))
+            })?
         } else if let Some(intrinsic) = samples[idx].2 {
             intrinsic.max(1)
         } else {
@@ -121,13 +154,21 @@ pub(super) fn compute_sample_timings(
         durations.push(dur);
     }
 
-    let total_duration: u64 = durations.iter().map(|&d| u64::from(d)).sum();
+    let total_duration = durations.iter().try_fold(0u64, |acc, &d| {
+        acc.checked_add(u64::from(d)).ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable("total track duration overflows u64".into())
+        })
+    })?;
     let mut cts_offsets = Vec::with_capacity(samples.len());
     let mut any_nonzero_cts = false;
     let mut any_negative_cts = false;
     for &(dts, pts, _) in samples {
         let cts = i128::from(pts) - i128::from(dts);
-        let cts64 = i64::try_from(cts).unwrap_or(0);
+        let cts64 = i64::try_from(cts).map_err(|_| {
+            Mp4AdapterError::InvalidSampleTable(format!(
+                "sample composition offset {cts} overflows i64"
+            ))
+        })?;
         if cts64 != 0 {
             any_nonzero_cts = true;
         }
@@ -138,9 +179,9 @@ pub(super) fn compute_sample_timings(
     }
 
     let ctts = any_nonzero_cts.then_some((any_negative_cts, cts_offsets));
-    SampleTimings {
+    Ok(SampleTimings {
         durations,
         ctts,
         total_duration,
-    }
+    })
 }

@@ -167,3 +167,208 @@ fn sliding_open_repeat_is_independent_of_duration_before_the_visible_window() {
     refresh(&mut slow, 21_500, AST, &slid).unwrap();
     expect_reload(&mut slow);
 }
+
+#[test]
+fn anonymous_sliding_window_tsbd_and_predecessor_guards_reject_newly_appended_equal_length_period()
+{
+    // Issue #15:
+    // 1. All anonymous Periods have identical `duration="PT3S"` and `media="seg-$Number$.m4s"`,
+    //    `P0` evicts leaving `[P1 (3 segs), P2 (3 segs)]` where `P2` has >= segments as `P1`'s
+    //    previous snapshot (2 segs)! With `AST` + `timeShiftBufferDepth="PT4S"` at `t = 8.5s`,
+    //    `P0` (`[0..3s)`) ended before `8.5 - 4.0 = 4.5s`, so `P1` MUST match `idx = 0` (NOT `P2`)!
+    let clock_tsbd = r#"availabilityStartTime="1970-01-01T00:00:00Z" timeShiftBufferDepth="PT4S""#;
+    let p_two = timeline_period(r#"duration="PT3S""#, "seg", 1, r#"<S t="0" d="1" r="1"/>"#);
+    let p_three = timeline_period(r#"duration="PT3S""#, "seg", 1, r#"<S t="0" d="1" r="2"/>"#);
+
+    let mut e = engine(true);
+    refresh(&mut e, 4_500, clock_tsbd, &format!("{p_three}{p_two}")).unwrap();
+    take_segment(&mut e, "/seg-1.m4s");
+    take_segment(&mut e, "/seg-2.m4s");
+    assert_eq!(e.active_period_idx, 1);
+
+    // At t = 8.5s, P0 slid out and P2 ALREADY has 3 segments (`r="2"` >= P1's old `r="1"`!).
+    refresh(&mut e, 8_500, clock_tsbd, &format!("{p_three}{p_three}")).unwrap();
+    assert_eq!(e.active_period_idx, 0);
+    // Delivers P1's remaining seg-3, THEN advances into P2 for seg-1..=3!
+    for n in [3, 1, 2, 3] {
+        take_segment(&mut e, &format!("/seg-{n}.m4s"));
+    }
+    assert_eq!(e.active_period_idx, 1);
+    assert_eq!(e.segments_skipped(), 0);
+
+    // 2. Without `timeShiftBufferDepth`, `same_predecessor` disambiguates `P0` vs `P1` via
+    //    `startNumber` / timeline coverage (`P0` had slid to `startNumber=2..=3`, whereas `P1` has `1..=3`)
+    //    and audio track parity!
+    let p0_slid = timeline_period(r#"duration="PT3S""#, "seg", 2, r#"<S t="1" d="1" r="1"/>"#);
+    let mut e2 = engine(true);
+    refresh(&mut e2, 4_500, AST, &format!("{p0_slid}{p_two}")).unwrap();
+    take_segment(&mut e2, "/seg-1.m4s");
+    take_segment(&mut e2, "/seg-2.m4s");
+    refresh(&mut e2, 8_500, AST, &format!("{p_three}{p_three}")).unwrap();
+    assert_eq!(e2.active_period_idx, 0);
+    for n in [3, 1, 2, 3] {
+        take_segment(&mut e2, &format!("/seg-{n}.m4s"));
+    }
+}
+
+#[test]
+fn ast_multi_period_open_duration_finite_timeline_closes_on_published_successor_without_miscomputing_start()
+ {
+    // Issue #16: Dynamic MPD WITH `@availabilityStartTime` and `timeShiftBufferDepth="PT3S"`,
+    // where `p0` omits `@duration` (`start="PT0S"`, finite `<SegmentTimeline>` with `availabilityTimeComplete="false"`)
+    // and `p1` omits `@start` (`duration="PT4S"`).
+    // - While `p1` has `<SegmentTimeline/>`, `p0` stays open (deferring active CTE segment `p0-2` in Standard mode).
+    // - Once `p1` publishes `<S t="0" d="1000" r="1"/>` at `now = 10_500ms`, `p0` closes (emitting `p0-2`),
+    //   advances to `p1`, AND `p1`'s start time is `None` (NOT falsely `0.0s`, which at `10.5s` with `PT3S` TSBD
+    //   would have clipped `p1`'s `[0..2000ms)` segments out of existence!).
+    let clock = r#"availabilityStartTime="1970-01-01T00:00:00Z" timeShiftBufferDepth="PT3S""#;
+    let build = |p1_entries: &str| {
+        format!(
+            r#"<Period id="p0" start="PT0S">
+              <AdaptationSet contentType="video">
+                <SegmentTemplate timescale="1000" startNumber="1" media="p0-$Number$.m4s" availabilityTimeComplete="false">
+                  <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+                </SegmentTemplate>
+                <Representation id="v" bandwidth="1000"/>
+              </AdaptationSet>
+            </Period>
+            <Period id="p1" duration="PT4S">
+              <AdaptationSet contentType="video">
+                <SegmentTemplate timescale="1000" startNumber="1" media="p1-$Number$.m4s">
+                  <SegmentTimeline>{p1_entries}</SegmentTimeline>
+                </SegmentTemplate>
+                <Representation id="v" bandwidth="1000"/>
+              </AdaptationSet>
+            </Period>"#
+        )
+    };
+
+    let mut e = engine(true);
+    refresh(&mut e, 2_000, clock, &build("")).unwrap();
+    // `p0` is still open -> in StandardSegments mode `p0-2` is deferred as active trailing CTE.
+    take_segment(&mut e, "/p0-1.m4s");
+    expect_reload(&mut e);
+    assert_eq!(e.active_period_id.as_deref(), Some("p0"));
+
+    // At `now = 10_500ms`, `p1` publishes segments `1, 2`.
+    refresh(
+        &mut e,
+        10_500,
+        clock,
+        &build(r#"<S t="0" d="1000" r="1"/>"#),
+    )
+    .unwrap();
+    take_segment(&mut e, "/p0-2.m4s");
+    take_segment(&mut e, "/p1-1.m4s");
+    take_segment(&mut e, "/p1-2.m4s");
+    assert_eq!(e.active_period_id.as_deref(), Some("p1"));
+}
+
+#[test]
+fn multi_period_replace_accounts_for_skipped_intermediate_periods_gaps_and_full_evicted_offset() {
+    // Issue #17:
+    // 1. `[p0 (2s, 2 segs), p1 (3s, 3 segs)]`: engine consumes all of `p0` (`p0-1`, `p0-2`),
+    //    then BOTH `p0` and unentered `p1` evict, leaving `[p2]`!
+    let p0 = r#"<Period duration="PT2S">
+      <AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1" startNumber="1" media="p0-$Number$.m4s">
+          <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+        </SegmentTemplate>
+        <Representation id="v" bandwidth="500"/>
+      </AdaptationSet>
+      <AdaptationSet contentType="audio">
+        <SegmentTemplate timescale="1" startNumber="1" media="a0-$Number$.m4s">
+          <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+        </SegmentTemplate>
+        <Representation id="a" bandwidth="64"/>
+      </AdaptationSet>
+    </Period>"#;
+    let p1 = r#"<Period duration="PT3S">
+      <AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1" startNumber="10" media="p1-$Number$.m4s">
+          <SegmentTimeline><S t="0" d="1" r="2"/></SegmentTimeline>
+        </SegmentTemplate>
+        <Representation id="v" bandwidth="500"/>
+      </AdaptationSet>
+      <AdaptationSet contentType="audio">
+        <SegmentTemplate timescale="1" startNumber="10" media="a1-$Number$.m4s">
+          <SegmentTimeline><S t="0" d="1" r="2"/></SegmentTimeline>
+        </SegmentTemplate>
+        <Representation id="a" bandwidth="64"/>
+      </AdaptationSet>
+    </Period>"#;
+    // `p2` omits `@start` and uses fixed `duration="1"` so its expansion depends on `evicted_period_offset_secs == 5.0`!
+    let p2 = r#"<Period duration="PT2S">
+      <AdaptationSet contentType="video">
+        <SegmentTemplate timescale="1" duration="1" startNumber="1" media="p2-$Number$.m4s"/>
+        <Representation id="v" bandwidth="500"/>
+      </AdaptationSet>
+      <AdaptationSet contentType="audio">
+        <SegmentTemplate timescale="1" duration="1" startNumber="1" media="a2-$Number$.m4s"/>
+        <Representation id="a" bandwidth="64"/>
+      </AdaptationSet>
+    </Period>"#;
+
+    for ordered in [true, false] {
+        let mut e = engine(ordered);
+        // At t = 1.5s, `p0` is active (before `p1` at 2.0s); consume all 2 video + 2 audio segments of `p0`.
+        refresh(&mut e, 1_500, AST, &format!("{p0}{p1}")).unwrap();
+        for n in 1..=2 {
+            take_segment(&mut e, &format!("/p0-{n}.m4s"));
+            take_segment(&mut e, &format!("/a0-{n}.m4s"));
+        }
+        e.primary.schedule.awaiting_video_keyframe = false;
+        e.audio.as_mut().unwrap().schedule.awaiting_video_keyframe = false;
+
+        // Reload at t = 6.2s after BOTH `p0` (2s) and `p1` (3s) evicted (`evicted_period_offset_secs` MUST be 5.0s,
+        // so at t = 6.2s only 1 segment `[5..6s)` of `p2` is complete, NOT 2 segments!).
+        let res = refresh(&mut e, 6_200, AST, p2);
+        if ordered {
+            assert!(
+                matches!(res, Err(DashClientError::MissingSegment { number: 10 })),
+                "Ordered must fail when intermediate Period p1 was skipped, got {res:?}"
+            );
+        } else {
+            res.unwrap();
+            // `p1` had 3 video + 3 audio = 6 skipped segments!
+            assert_eq!(e.segments_skipped(), 6);
+            assert_eq!(e.evicted_period_offset_secs, Some(5.0));
+            assert!(e.primary.schedule.awaiting_video_keyframe);
+            assert!(e.audio.as_ref().unwrap().schedule.awaiting_video_keyframe);
+            take_segment(&mut e, "/p2-1.m4s");
+            take_segment(&mut e, "/a2-1.m4s");
+            expect_reload(&mut e);
+        }
+    }
+
+    // 2. Unannounced Period gap: `[p0 (id="p0", start=PT0S, dur=PT2S)]` consumed completely,
+    //    then next MPD jumps to `[p_gap (id="p2", start=PT6S, dur=PT2S)]` (4s gap `[2s..6s)`)!
+    let g0 = timeline_period(
+        r#"id="p0" start="PT0S" duration="PT2S""#,
+        "g0",
+        1,
+        r#"<S t="0" d="1" r="1"/>"#,
+    );
+    let g2 = timeline_period(
+        r#"id="p2" start="PT6S" duration="PT2S""#,
+        "g2",
+        1,
+        r#"<S t="0" d="1" r="1"/>"#,
+    );
+    for ordered in [true, false] {
+        let mut e = engine(ordered);
+        refresh(&mut e, 2_500, AST, &g0).unwrap();
+        take_segment(&mut e, "/g0-1.m4s");
+        take_segment(&mut e, "/g0-2.m4s");
+        let res = refresh(&mut e, 8_500, AST, &g2);
+        if ordered {
+            assert!(matches!(res, Err(DashClientError::MissingSegment { .. })));
+        } else {
+            res.unwrap();
+            assert!(e.segments_skipped() >= 4);
+            assert_eq!(e.evicted_period_offset_secs, Some(6.0));
+            take_segment(&mut e, "/g2-1.m4s");
+            take_segment(&mut e, "/g2-2.m4s");
+        }
+    }
+}

@@ -475,3 +475,117 @@ async fn e2e_hls_empty_200_and_window_evicted_404_error_in_ordered_and_recover_i
         }
     }
 }
+
+#[tokio::test]
+async fn e2e_hls_ext_x_gap_full_segment_never_fetches_gap_uri_in_ordered_or_live() {
+    use hls_client::errors::HlsClientError;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (init_mp4, segments) =
+        build_video_only_fmp4_segments(&[(30, 640, 30), (30, 640, 30), (30, 640, 30)]);
+    let gap_hits = Arc::new(AtomicUsize::new(0));
+    let gap_hits_srv = gap_hits.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let init = init_mp4.clone();
+            let segs = segments.clone();
+            let gh = gap_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let (ctype, body): (&str, &[u8]) = match path {
+                        "/gap_seg.m3u8" => (
+                            "application/vnd.apple.mpegurl",
+                            b"#EXTM3U\n#EXT-X-VERSION:8\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.0,\nseg_0.m4s\n#EXT-X-GAP\n#EXTINF:1.0,\nseg_1_gap.m4s\n#EXTINF:1.0,\nseg_2.m4s\n#EXT-X-ENDLIST\n",
+                        ),
+                        "/init.mp4" => ("video/mp4", &init),
+                        "/seg_0.m4s" => ("video/mp4", &segs[0]),
+                        "/seg_2.m4s" => ("video/mp4", &segs[2]),
+                        "/seg_1_gap.m4s" => {
+                            gh.fetch_add(1, Ordering::SeqCst);
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 500 Gap Fetched\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                            continue;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                            continue;
+                        }
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                }
+            });
+        }
+    });
+
+    let url = Url::parse(&format!("http://{addr}/gap_seg.m3u8")).unwrap();
+
+    // 1. Ordered: flushes 30 frames from seg_0, fails with MissingSegment { msn: 1 }, zero HTTP GETs to seg_1_gap.m4s!
+    {
+        let (mut sink, mut rx) = frame_channel(64);
+        let err = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+            session: SessionOptions::ordered(),
+            ..Default::default()
+        })
+        .pull_into_sink(&url, &mut sink)
+        .await
+        .unwrap_err();
+        drop(sink);
+        assert!(
+            matches!(err, HlsClientError::MissingSegment { msn: 1 }),
+            "expected MissingSegment(1), got {err:?}"
+        );
+        let mut video = 0usize;
+        while let Some(item) = rx.next().await {
+            if matches!(item.frame, MediaFrame::Video { .. }) {
+                video += 1;
+            }
+        }
+        assert_eq!(video, 30);
+        assert_eq!(gap_hits.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. Live: skips seg_1_gap without HTTP GET and delivers 60 frames (seg_0 + seg_2)!
+    {
+        let (mut sink, mut rx) = frame_channel(128);
+        let rep = HlsClient::<NativeHttp1Backend>::default()
+            .pull_into_sink(&url, &mut sink)
+            .await
+            .unwrap();
+        drop(sink);
+        let mut video = 0usize;
+        while let Some(item) = rx.next().await {
+            if matches!(item.frame, MediaFrame::Video { .. }) {
+                video += 1;
+            }
+        }
+        assert_eq!(rep.segments_fetched, 2);
+        assert_eq!(rep.segments_skipped, 1);
+        assert_eq!(video, 60);
+        assert_eq!(gap_hits.load(Ordering::SeqCst), 0);
+    }
+}

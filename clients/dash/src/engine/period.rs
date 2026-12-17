@@ -1,10 +1,13 @@
 //! Match the active Period across MPD reloads and settle both tracks before reusing numbers.
-use dash_formats::{mpd::Mpd, types::Period};
+use dash_formats::{
+    mpd::Mpd,
+    types::{MpdType, Period, SegmentTemplate},
+};
 
 use super::{
     DashPullEngine, TrackSchedule,
     selection::{Selection, select_representations_for, select_representations_with_audio_for},
-    timeline,
+    timeline::{self, TrackExtent},
 };
 use crate::errors::{DashClientError, DashClientResult};
 
@@ -13,7 +16,7 @@ use crate::errors::{DashClientError, DashClientResult};
 #[derive(Clone, Copy)]
 pub(super) struct PeriodRefresh {
     pub(super) index: usize,
-    pub(super) offset_secs: f64,
+    pub(super) offset_secs: Option<f64>,
     transition: Transition,
 }
 
@@ -21,7 +24,12 @@ pub(super) struct PeriodRefresh {
 enum Transition {
     First,
     Resume,
-    Replace { duration: Option<f64> },
+    Replace {
+        active_duration: Option<f64>,
+        skipped_segments: u64,
+        first_missing_number: Option<u64>,
+        has_gap: bool,
+    },
 }
 
 impl PeriodRefresh {
@@ -36,7 +44,12 @@ impl PeriodRefresh {
         {
             self.index = index;
             if matches!(self.transition, Transition::Resume) {
-                self.transition = Transition::Replace { duration: None };
+                self.transition = Transition::Replace {
+                    active_duration: None,
+                    skipped_segments: 0,
+                    first_missing_number: None,
+                    has_gap: false,
+                };
             }
         }
         self
@@ -63,25 +76,33 @@ impl DashPullEngine {
         }
     }
 
-    pub(super) fn period_refresh(&self, mpd: &Mpd) -> PeriodRefresh {
+    pub(super) fn period_refresh(&self, mpd: &Mpd, now_unix_ms: i64) -> PeriodRefresh {
         let Some((_, previous, _)) = self.last_mpd.as_ref() else {
             return PeriodRefresh {
                 index: 0,
-                offset_secs: 0.0,
+                offset_secs: Some(0.0),
                 transition: Transition::First,
             };
         };
         let shift = ast_shift_secs(previous, mpd);
         let old_idx = self.active_period_idx;
         let old_offset = self.evicted_period_offset_secs;
-        let old_start = timeline::abs_period_start_secs(previous, old_idx, old_offset);
+        let old_start = timeline::try_abs_period_start_secs(previous, old_idx, old_offset);
+        let tsb_floor_secs = (mpd.mpd_type == MpdType::Dynamic)
+            .then(|| {
+                let elapsed = timeline::mpd_elapsed_since_ast_secs(mpd, now_unix_ms)?;
+                let depth = mpd.time_shift_buffer_depth?.as_secs_f64();
+                Some(elapsed - depth)
+            })
+            .flatten();
 
         // A durable ID identifies the Period even when the manifest drops its prefix.
-        // For anonymous Periods only the active media and its predecessors provide
-        // evidence. A future announcement may be replaced or withdrawn at any time.
-        let offset_for = |index: usize| {
+        // For anonymous Periods only the active media, predecessors, and wall-clock
+        // time-shift eviction window provide evidence.
+        let offset_for = |index: usize| -> Option<f64> {
             let evicted = old_idx.saturating_sub(index);
-            (timeline::abs_period_start_secs(previous, evicted, old_offset) - shift).max(0.0)
+            timeline::try_abs_period_start_secs(previous, evicted, old_offset)
+                .map(|s| (s - shift).max(0.0))
         };
         let matched = if let Some(id) = &self.active_period_id {
             mpd.periods.iter().position(|p| p.id.as_ref() == Some(id))
@@ -97,39 +118,184 @@ impl DashPullEngine {
                 {
                     return false;
                 }
-                let start = timeline::abs_period_start_secs(mpd, idx, offset_for(idx));
-                if (start + shift - old_start).abs() > 1e-6 {
-                    return false;
+                let cand_offset = offset_for(idx);
+                let start = timeline::try_abs_period_start_secs(mpd, idx, cand_offset);
+                match (start, old_start) {
+                    (Some(cs), Some(os)) if (cs + shift - os).abs() > 1e-6 => return false,
+                    (Some(_), None) | (None, Some(_)) => return false,
+                    _ => {}
+                }
+                if idx > 0
+                    && let Some(tsb_floor) = tsb_floor_secs
+                {
+                    // Under candidate `idx > 0`, `mpd.periods[0]` is claimed to be an un-evicted
+                    // predecessor. If wall-clock + `timeShiftBufferDepth` proves `mpd.periods[0]`
+                    // would have already ended strictly before `tsb_floor`, reject `idx`!
+                    for pred_idx in 0..idx {
+                        if let (Some(p_start), Some(p_dur)) = (
+                            timeline::try_abs_period_start_secs(mpd, pred_idx, cand_offset),
+                            timeline::period_bound_duration_secs(mpd, pred_idx, cand_offset),
+                        ) && p_start + p_dur + 1e-6 < tsb_floor
+                        {
+                            return false;
+                        }
+                    }
                 }
                 let evicted = old_idx - idx;
                 previous.periods[evicted..old_idx]
                     .iter()
                     .zip(&mpd.periods[..idx])
                     .all(|(before, after)| {
-                        same_predecessor(before, after, self.preferred_layer.as_deref())
+                        same_predecessor(before, after, self.preferred_layer.as_deref(), false)
                     })
                     && self.same_active_tracks(old, candidate)
             })
         };
         if let Some(index) = matched {
+            let new_offset = mpd
+                .periods
+                .first()
+                .and_then(|p| p.start)
+                .map(|s| s.as_secs_f64())
+                .or_else(|| offset_for(index));
             return PeriodRefresh {
                 index,
-                offset_secs: offset_for(index),
+                offset_secs: new_offset,
                 transition: Transition::Resume,
             };
         }
 
-        // Convert the successor's start to the old clock before settling a
-        // previously open Period. The new window itself uses the new clock.
-        let duration =
-            timeline::period_bound_duration_secs(previous, old_idx, old_offset).or_else(|| {
-                let end = mpd.periods.first()?.start?.as_secs_f64() + shift;
-                (end > old_start).then_some(end - old_start)
+        // `old_idx` was evicted! Determine which (if any) successor `k > old_idx` in `previous`
+        // corresponds to `mpd.periods[0]`, so we account for all intermediate evicted periods
+        // `previous.periods[old_idx + 1 .. evicted_end_idx]` and any positive media gap.
+        let preferred = self.preferred_layer.as_deref();
+        let matched_k = mpd.periods.first().and_then(|first_new| {
+            if let Some(ref id) = first_new.id {
+                ((old_idx + 1)..previous.periods.len())
+                    .find(|&k| previous.periods[k].id.as_ref() == Some(id))
+            } else {
+                let mpd0_start_old = first_new.start.map(|s| s.as_secs_f64() + shift);
+                ((old_idx + 1)..previous.periods.len()).find(|&k| {
+                    let prev_k = &previous.periods[k];
+                    if prev_k.id.is_some() {
+                        return false;
+                    }
+                    let prev_k_start = timeline::try_abs_period_start_secs(previous, k, old_offset);
+                    if let (Some(pks), Some(ns)) = (prev_k_start, mpd0_start_old)
+                        && (pks - ns).abs() > 1e-6
+                    {
+                        return false;
+                    }
+                    if let (Some(tsb_floor), Some(pks), Some(pkd)) = (
+                        tsb_floor_secs,
+                        prev_k_start,
+                        timeline::period_bound_duration_secs(previous, k, old_offset),
+                    ) && (pks - shift) + pkd + 1e-6 < tsb_floor
+                    {
+                        return false;
+                    }
+                    same_predecessor(prev_k, first_new, preferred, true)
+                })
+            }
+        });
+        let evicted_end_idx = matched_k.unwrap_or(previous.periods.len());
+
+        // Convert the successor's start to the old clock before settling a previously open Period
+        // when no intermediate periods intervened.
+        let active_duration = timeline::period_bound_duration_secs(previous, old_idx, old_offset)
+            .or_else(|| {
+                if evicted_end_idx == old_idx + 1 {
+                    let os = old_start?;
+                    let end = mpd.periods.first()?.start?.as_secs_f64() + shift;
+                    (end > os).then_some(end - os)
+                } else {
+                    None
+                }
             });
+
+        let mut skipped_segments = 0u64;
+        let mut first_missing_number: Option<u64> = None;
+        for k in (old_idx + 1)..evicted_end_idx {
+            let (count, first_num) =
+                count_skipped_period_segments(previous, k, old_offset, preferred);
+            skipped_segments = skipped_segments.saturating_add(count);
+            if first_missing_number.is_none() {
+                first_missing_number = first_num;
+            }
+        }
+
+        let last_evicted_idx = evicted_end_idx - 1;
+        let evicted_end_in_old_clock = if last_evicted_idx == old_idx {
+            old_start.zip(active_duration).map(|(s, d)| s + d)
+        } else {
+            timeline::try_abs_period_start_secs(previous, last_evicted_idx, old_offset)
+                .zip(timeline::period_bound_duration_secs(
+                    previous,
+                    last_evicted_idx,
+                    old_offset,
+                ))
+                .map(|(s, d)| s + d)
+        };
+
+        let mut has_gap = skipped_segments > 0;
+        if let (Some(evicted_end), Some(first_new_start)) = (
+            evicted_end_in_old_clock,
+            mpd.periods.first().and_then(|p| p.start),
+        ) {
+            let mpd0_start_old_clock = first_new_start.as_secs_f64() + shift;
+            let gap_secs = mpd0_start_old_clock - evicted_end;
+            if gap_secs > 1e-6 {
+                has_gap = true;
+                let seg_secs = mpd
+                    .periods
+                    .first()
+                    .and_then(|p| select_representations_for(p, preferred).ok())
+                    .map(|(pri, _)| estimate_period_seg_secs(&pri.template))
+                    .unwrap_or(2.0);
+                let tracks = 1u64 + u64::from(self.audio.is_some());
+                let gap_segs = ((gap_secs / seg_secs).ceil() as u64)
+                    .max(1)
+                    .saturating_mul(tracks);
+                skipped_segments = skipped_segments.saturating_add(gap_segs);
+                if first_missing_number.is_none() {
+                    let fallback = self
+                        .primary
+                        .schedule
+                        .next_expected_number
+                        .or_else(|| {
+                            mpd.periods
+                                .first()
+                                .and_then(|p| select_representations_for(p, preferred).ok())
+                                .map(|(pri, _)| pri.template.start_number)
+                        })
+                        .unwrap_or(1);
+                    first_missing_number = Some(fallback);
+                }
+            }
+        }
+
+        let new_offset_secs = mpd
+            .periods
+            .first()
+            .and_then(|p| p.start)
+            .map(|s| s.as_secs_f64())
+            .or_else(|| {
+                matched_k.and_then(|k| {
+                    timeline::try_abs_period_start_secs(previous, k, old_offset)
+                        .map(|s| (s - shift).max(0.0))
+                })
+            })
+            .or_else(|| evicted_end_in_old_clock.map(|end| (end - shift).max(0.0)));
+
         PeriodRefresh {
             index: 0,
-            offset_secs: (old_start + duration.unwrap_or(0.0) - shift).max(0.0),
-            transition: Transition::Replace { duration },
+            offset_secs: new_offset_secs,
+            transition: Transition::Replace {
+                active_duration,
+                skipped_segments,
+                first_missing_number,
+                has_gap,
+            },
         }
     }
 
@@ -151,10 +317,12 @@ impl DashPullEngine {
         else {
             return false;
         };
-        same_source(old, new, primary)
+        same_source(&old, &new, primary)
             && match (old_audio, new_audio) {
                 (None, _) => true,
-                (Some(old), Some(new)) => audio.is_none_or(|track| same_source(old, new, track)),
+                (Some(ref old), Some(ref new)) => {
+                    audio.is_none_or(|track| same_source(old, new, track))
+                }
                 // A disappearing audio track is settled by the track planner.
                 (Some(_), None) => true,
             }
@@ -170,9 +338,19 @@ impl DashPullEngine {
                 self.active_period_idx = refresh.index;
                 self.active_period_id = mpd.periods[refresh.index].id.clone();
             }
-            Transition::Replace { duration } => {
-                self.advance_to_period(mpd, refresh.index, duration)?
-            }
+            Transition::Replace {
+                active_duration,
+                skipped_segments,
+                first_missing_number,
+                has_gap,
+            } => self.settle_and_advance_period(
+                mpd,
+                refresh.index,
+                active_duration,
+                skipped_segments,
+                first_missing_number,
+                has_gap,
+            )?,
         }
         self.evicted_period_offset_secs = refresh.offset_secs;
         Ok(())
@@ -184,6 +362,18 @@ impl DashPullEngine {
         next_idx: usize,
         evicted_duration: Option<f64>,
     ) -> DashClientResult<()> {
+        self.settle_and_advance_period(mpd, next_idx, evicted_duration, 0, None, false)
+    }
+
+    fn settle_and_advance_period(
+        &mut self,
+        mpd: &Mpd,
+        next_idx: usize,
+        evicted_duration: Option<f64>,
+        extra_skipped: u64,
+        extra_missing_number: Option<u64>,
+        extra_gap: bool,
+    ) -> DashClientResult<()> {
         let primary = self
             .primary
             .schedule
@@ -192,21 +382,31 @@ impl DashPullEngine {
             Some(track) => track.schedule.pending_at_boundary(evicted_duration)?,
             None => None,
         };
+        let had_media = self.primary.schedule.initial_sync_done;
         let losses = [primary, audio].into_iter().flatten();
-        if self.require_complete
-            && let Some((number, _)) = losses.clone().min()
-        {
-            return Err(DashClientError::MissingSegment { number });
+        if self.require_complete {
+            if let Some((number, _)) = losses.clone().min() {
+                return Err(DashClientError::MissingSegment { number });
+            }
+            if had_media && let Some(number) = extra_missing_number {
+                return Err(DashClientError::MissingSegment { number });
+            }
         }
         self.segments_skipped = losses.fold(self.segments_skipped, |n, (_, count)| {
             n.saturating_add(count)
         });
+        if had_media && extra_skipped > 0 {
+            self.segments_skipped = self.segments_skipped.saturating_add(extra_skipped);
+        }
         self.active_period_idx = next_idx;
         self.active_period_id = mpd.periods[next_idx].id.clone();
         self.join_anchor = None;
+        let gap = had_media && extra_gap;
+        self.primary.response_progress = None;
         self.primary.schedule.reset_for_new_period(true);
         if let Some(track) = &mut self.audio {
-            track.schedule.reset_for_new_period(audio.is_some());
+            track.response_progress = None;
+            track.schedule.reset_for_new_period(audio.is_some() || gap);
         }
         Ok(())
     }
@@ -239,28 +439,62 @@ fn ast_shift_secs(previous: &Mpd, next: &Mpd) -> f64 {
     }
 }
 
-fn same_source(old: Selection<'_>, next: Selection<'_>, track: &TrackSchedule) -> bool {
+fn same_source(old: &Selection<'_>, next: &Selection<'_>, track: &TrackSchedule) -> bool {
     same_template_header(old, next)
         && track
             .extent
             .filter(|_| track.initial_sync_done)
-            .is_none_or(|extent| extent.can_continue_to(old.template, next.template))
+            .is_none_or(|extent| extent.can_continue_to(&old.template, &next.template))
 }
 
-fn same_predecessor(old: &Period, next: &Period, preferred: Option<&str>) -> bool {
+fn same_predecessor(
+    old: &Period,
+    next: &Period,
+    preferred: Option<&str>,
+    allow_announced_to_publish: bool,
+) -> bool {
     if old.id.is_some() || next.id.is_some() {
         return old.id == next.id;
     }
-    let (Ok((before, _)), Ok((after, _))) = (
+    if old.base_url != next.base_url
+        || (allow_announced_to_publish
+            && old.duration.is_some_and(|dur| next.duration != Some(dur)))
+        || (!allow_announced_to_publish && old.duration != next.duration)
+    {
+        return false;
+    }
+    let (Ok((before, before_audio)), Ok((after, after_audio))) = (
         select_representations_for(old, preferred),
         select_representations_for(next, preferred),
     ) else {
         return false;
     };
-    old.base_url == next.base_url && same_template_header(before, after)
+    same_track(&before, &after, allow_announced_to_publish)
+        && match (before_audio, after_audio) {
+            (None, None) => true,
+            (Some(ref ba), Some(ref aa)) => same_track(ba, aa, allow_announced_to_publish),
+            (Some(_), None) | (None, Some(_)) => false,
+        }
 }
 
-fn same_template_header(old: Selection<'_>, next: Selection<'_>) -> bool {
+fn same_track(
+    before: &Selection<'_>,
+    after: &Selection<'_>,
+    allow_announced_to_publish: bool,
+) -> bool {
+    if !same_template_header(before, after)
+        || before.template.duration != after.template.duration
+        || after.template.start_number < before.template.start_number
+    {
+        return false;
+    }
+    match TrackExtent::from_template(&before.template) {
+        Some(extent) => extent.can_continue_to(&before.template, &after.template),
+        None => allow_announced_to_publish || after.template.timeline.is_empty(),
+    }
+}
+
+fn same_template_header(old: &Selection<'_>, next: &Selection<'_>) -> bool {
     old.aset.base_url == next.aset.base_url
         && old.rep.base_url == next.rep.base_url
         && old.template.initialization == next.template.initialization
@@ -268,4 +502,84 @@ fn same_template_header(old: Selection<'_>, next: Selection<'_>) -> bool {
         && old.template.timescale == next.template.timescale
         && old.template.presentation_time_offset.unwrap_or(0)
             == next.template.presentation_time_offset.unwrap_or(0)
+}
+
+fn estimate_period_seg_secs(tpl: &SegmentTemplate) -> f64 {
+    let ts = tpl.timescale.max(1) as f64;
+    if let Some(dur) = tpl.duration.filter(|&d| d > 0) {
+        return ((dur as f64) / ts).max(0.1);
+    }
+    if let Some(last) = tpl.timeline.last().filter(|e| e.d > 0) {
+        return ((last.d as f64) / ts).max(0.1);
+    }
+    2.0
+}
+
+fn count_skipped_period_segments(
+    mpd: &Mpd,
+    period_idx: usize,
+    base_offset: Option<f64>,
+    preferred: Option<&str>,
+) -> (u64, Option<u64>) {
+    let Some(period) = mpd.periods.get(period_idx) else {
+        return (0, None);
+    };
+    let p_dur = timeline::period_bound_duration_secs(mpd, period_idx, base_offset);
+    let Ok((primary, audio)) = select_representations_for(period, preferred) else {
+        return (0, None);
+    };
+    let mut total_skipped = 0u64;
+    let mut first_missing: Option<u64> = None;
+    for (track_idx, sel) in [Some(primary), audio].into_iter().flatten().enumerate() {
+        let tpl = &sel.template;
+        let ts = tpl.timescale.max(1) as f64;
+        let count = if !tpl.timeline.is_empty() {
+            let pto = tpl.presentation_time_offset.unwrap_or(0);
+            let mut cur_t: Option<u64> = None;
+            let mut segs = 0u64;
+            for (i, entry) in tpl.timeline.iter().enumerate() {
+                if entry.d == 0 {
+                    continue;
+                }
+                let t0 = entry.t.or(cur_t).unwrap_or(pto);
+                let c = match entry.r.unwrap_or(0) {
+                    r if r >= 0 => (r as u64).saturating_add(1),
+                    _ => match tpl.timeline.get(i + 1).and_then(|n| n.t) {
+                        Some(nt) if nt >= t0 => (nt - t0) / entry.d,
+                        _ => match p_dur {
+                            Some(secs) if secs > 0.0 => {
+                                let bound = pto.saturating_add((secs * ts).round() as u64);
+                                if bound > t0 {
+                                    (bound - t0).div_ceil(entry.d)
+                                } else {
+                                    1
+                                }
+                            }
+                            _ => 1,
+                        },
+                    },
+                };
+                segs = segs.saturating_add(c);
+                cur_t = Some(t0.saturating_add(c.saturating_mul(entry.d)));
+            }
+            segs
+        } else if let Some(dur) = tpl.duration.filter(|&d| d > 0) {
+            match p_dur {
+                Some(secs) if secs <= 0.0 => 0,
+                Some(secs) => ((secs * ts).ceil() as u64).div_ceil(dur).max(1),
+                None => 1,
+            }
+        } else if p_dur == Some(0.0) {
+            0
+        } else {
+            1
+        };
+        if count > 0 {
+            total_skipped = total_skipped.saturating_add(count);
+            if track_idx == 0 || first_missing.is_none() {
+                first_missing = Some(tpl.start_number);
+            }
+        }
+    }
+    (total_skipped, first_missing)
 }

@@ -177,25 +177,24 @@ fn negative_cts_bframe_and_tkhd_delay_duration_and_esds_es_id_zero() {
     let v_trak = &moov.tracks[0];
     let a_trak = &moov.tracks[1];
 
-    // Decode lasts 6,000 ticks, but the first picture is presented at tick
-    // 6,000 and lasts another 3,000. The edit must cover it after the 200 ms delay.
+    // Audio starts at 0 ms. Video's B-frame presents at 166.67 ms (before
+    // the IDR's 200 ms DTS) and the IDR ends at 300 ms, so ctts shifts by +3000
+    // ticks (CT' in [0, 12000)) after a 167 ms empty edit (duration 134 ms -> tkhd 301).
     assert_eq!(v_trak.mdia.mdhd.duration, 6_000);
-    assert_eq!(v_trak.tkhd.duration, 300);
-    let elst_sum: u64 = v_trak
-        .edts
-        .as_ref()
-        .unwrap()
-        .elst
-        .entries
-        .iter()
-        .map(|e| e.segment_duration)
-        .sum();
+    assert_eq!(v_trak.tkhd.duration, 301);
+    let edits = &v_trak.edts.as_ref().unwrap().elst.entries;
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0].media_time, -1);
+    assert_eq!(edits[0].segment_duration, 167);
+    assert_eq!(edits[1].media_time, 0);
+    assert_eq!(edits[1].segment_duration, 134);
+    let elst_sum: u64 = edits.iter().map(|e| e.segment_duration).sum();
     assert_eq!(v_trak.tkhd.duration, elst_sum);
 
     match &v_trak.mdia.minf.stbl.ctts.as_ref().unwrap().entries {
         CttsEntries::V1(entries) => {
-            assert_eq!(entries[0].sample_offset, 6000);
-            assert_eq!(entries[1].sample_offset, -6000);
+            assert_eq!(entries[0].sample_offset, 9000);
+            assert_eq!(entries[1].sample_offset, -3000);
         }
         other => panic!("expected ctts v1, got {other:?}"),
     }
@@ -553,4 +552,407 @@ fn mp4_and_fmp4_steady_1fps_video_preserves_last_frame_and_total_duration() {
         }
     }
     assert_eq!(frag_durations, vec![90_000, 90_000, 90_000, 90_000]);
+}
+
+#[test]
+fn mp4_elst_no_spurious_empty_edit_zero_drift_negative_ct_av_sync_and_stts_overflow() {
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let acfg = base[1].clone();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let non_idr = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    // 1. Single-track B-frame video with positive `first > 0` (I0: DTS=0, PTS=66.67ms;
+    //    B1: DTS=33.33ms, PTS=33.33ms; P2: DTS=66.67ms, PTS=100ms -> first = 3000 ticks):
+    //    must emit a SINGLE elst entry (no leading empty edit) and roundtrip with zero 1ms drift.
+    let single_track_frames = vec![
+        vcfg.clone(),
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::new(66_666_667, 0),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr.clone()],
+            },
+        },
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::new(33_333_333, 33_333_333),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![non_idr.clone()],
+            },
+        },
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::new(100_000_000, 66_666_667),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![non_idr.clone()],
+            },
+        },
+    ];
+
+    let mut cur1 = Cursor::new(Vec::new());
+    let mut mux1 = Mp4Muxer::new(&mut cur1);
+    for f in &single_track_frames {
+        mux1.write_frame(f).unwrap();
+    }
+    mux1.finish().unwrap();
+    let bytes1 = cur1.into_inner();
+    let boxes1 = extract_top_level_boxes(&bytes1);
+    let (_, moov1_raw) = boxes1.iter().find(|(t, _)| *t == FourCC::MOOV).unwrap();
+    let moov1 = MovieBox::decode_exact(moov1_raw.clone()).unwrap();
+    let edits1 = &moov1.tracks[0].edts.as_ref().unwrap().elst.entries;
+    assert_eq!(
+        edits1.len(),
+        1,
+        "single-track positive-CT video must not emit a spurious empty edit"
+    );
+    assert_eq!(edits1[0].media_time, 3_000);
+    assert_eq!(edits1[0].segment_duration, 100);
+
+    let mut demux1 = Mp4Demuxer::open(Cursor::new(&bytes1), Mp4DemuxConfig::default()).unwrap();
+    let mut pass1_frames = Vec::new();
+    let mut pass1_ts = Vec::new();
+    while let Some(f) = demux1.next_frame().unwrap() {
+        if let MediaFrame::Video { ref frame_info, .. } = f {
+            pass1_ts.push((frame_info.timestamp.dts(), frame_info.timestamp.pts()));
+        }
+        pass1_frames.push(f);
+    }
+    assert_eq!(
+        pass1_ts,
+        vec![
+            (0, 66_666_666),
+            (33_333_333, 33_333_333),
+            (66_666_666, 99_999_999),
+        ]
+    );
+
+    // Re-muxing and re-demuxing pass1 output must remain 100% drift-free.
+    let mut cur2 = Cursor::new(Vec::new());
+    let mut mux2 = Mp4Muxer::new(&mut cur2);
+    for f in &pass1_frames {
+        mux2.write_frame(f).unwrap();
+    }
+    mux2.finish().unwrap();
+    let mut demux2 =
+        Mp4Demuxer::open(Cursor::new(cur2.into_inner()), Mp4DemuxConfig::default()).unwrap();
+    let mut pass2_ts = Vec::new();
+    while let Some(f) = demux2.next_frame().unwrap() {
+        if let MediaFrame::Video { frame_info, .. } = f {
+            pass2_ts.push((frame_info.timestamp.dts(), frame_info.timestamp.pts()));
+        }
+    }
+    assert_eq!(pass2_ts, pass1_ts);
+
+    // 2. Multi-track A/V where video has `first < 0` and presents BEFORE audio:
+    //    Video I0 (DTS=33.33ms, PTS=100ms), Video B1 (DTS=66.67ms, PTS=0ms), Audio A0 (PTS=50ms).
+    let mut av_cur = Cursor::new(Vec::new());
+    let mut av_mux = Mp4Muxer::new(&mut av_cur);
+    av_mux.write_frame(&vcfg).unwrap();
+    av_mux.write_frame(&acfg).unwrap();
+    av_mux
+        .write_frame(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::new(100_000_000, 33_333_333),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr.clone()],
+            },
+        })
+        .unwrap();
+    av_mux
+        .write_frame(&MediaFrame::Audio {
+            frame_info: AudioFrameInfo::new(
+                AudioCodecCommon::OPUS,
+                FrameType::KeyFrame,
+                SampleRate::Hz48000,
+                SampleFormat::S16,
+                ChannelLayout::Stereo,
+                50_000_000,
+            ),
+            payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
+        })
+        .unwrap();
+    av_mux
+        .write_frame(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::CodedFrames,
+                MediaFrameTimestamp::new(0, 66_666_667),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![non_idr.clone()],
+            },
+        })
+        .unwrap();
+    av_mux.finish().unwrap();
+
+    let av_bytes = av_cur.into_inner();
+    let av_boxes = extract_top_level_boxes(&av_bytes);
+    let (_, av_moov_raw) = av_boxes.iter().find(|(t, _)| *t == FourCC::MOOV).unwrap();
+    let av_moov = MovieBox::decode_exact(av_moov_raw.clone()).unwrap();
+    assert!(
+        av_moov.tracks[0].edts.is_none(),
+        "earliest track rebased to CT'=0 needs no elst"
+    );
+    assert_eq!(av_moov.tracks[0].tkhd.duration, 134);
+    let a_edits = &av_moov.tracks[1].edts.as_ref().unwrap().elst.entries;
+    assert_eq!(a_edits.len(), 2);
+    assert_eq!(a_edits[0].media_time, -1);
+    assert_eq!(a_edits[0].segment_duration, 50);
+    assert_eq!(a_edits[1].media_time, 0);
+
+    let mut av_demux = Mp4Demuxer::open(Cursor::new(av_bytes), Mp4DemuxConfig::default()).unwrap();
+    let mut v_demux_ts = Vec::new();
+    let mut a_demux_ts = Vec::new();
+    while let Some(f) = av_demux.next_frame().unwrap() {
+        match f {
+            MediaFrame::Video { frame_info, .. } => {
+                v_demux_ts.push((frame_info.timestamp.dts(), frame_info.timestamp.pts()));
+            }
+            MediaFrame::Audio { frame_info, .. } => {
+                a_demux_ts.push(frame_info.timestamp_nano);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(v_demux_ts, vec![(0, 100_000_000), (33_333_333, 0)]);
+    assert_eq!(a_demux_ts, vec![50_000_000]);
+
+    // 3. Explicit stts delta > u32::MAX failure instead of silent clamping.
+    let mut overflow_cur = Cursor::new(Vec::new());
+    let mut overflow_mux = Mp4Muxer::new(&mut overflow_cur);
+    overflow_mux.write_frame(&vcfg).unwrap();
+    overflow_mux
+        .write_frame(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr.clone()],
+            },
+        })
+        .unwrap();
+    // 50,000 seconds = 4,500,000,000 ticks @ 90 kHz > u32::MAX (4,294,967,295).
+    overflow_mux
+        .write_frame(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AVC,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(50_000_000_000_000),
+            ),
+            payload: VideoFrameUnit::H264 {
+                nal_units: vec![idr],
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        overflow_mux.finish(),
+        Err(Mp4AdapterError::InvalidSampleTable(_))
+    ));
+}
+
+#[test]
+fn fragmented_muxers_reject_unencodable_trun_cts_without_wedging_and_split_v0_v1_runs() {
+    use mp4_adapter::{errors::Mp4AdapterError, live::FragmentMode};
+
+    let base = build_h264_and_opus_test_frames();
+    let vcfg = base[0].clone();
+    let idr = NalUnit::decode_exact(Bytes::from_static(TEST_IDR_NALU)).unwrap();
+    let non_idr = NalUnit::decode_exact(Bytes::from_static(TEST_NON_IDR_NALU)).unwrap();
+
+    let mk_video = |dts_ns: u64, pts_ns: u64, is_key: bool| MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AVC,
+            if is_key {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            },
+            MediaFrameTimestamp::new(pts_ns, dts_ns),
+        ),
+        payload: VideoFrameUnit::H264 {
+            nal_units: vec![if is_key { idr.clone() } else { non_idr.clone() }],
+        },
+    };
+
+    // Out-of-range CTS offsets: > u32::MAX (48,000s = 4.32e9 ticks) and < i32::MIN (-30,000s = -2.7e9 ticks).
+    let over_u32 = mk_video(0, 48_000_000_000_000, true);
+    let under_i32 = mk_video(30_000_000_000_000, 0, false);
+
+    // 1. Rejection before state/init commit in Fmp4Muxer, Fmp4StreamMuxEngine, and CmafSegmenter.
+    let mut fmp4_bytes = Vec::new();
+    let mut fmp4_mux = Fmp4Muxer::new(&mut fmp4_bytes, Fmp4MuxConfig::default());
+    fmp4_mux.write_frame(&vcfg).unwrap();
+    assert!(matches!(
+        fmp4_mux.write_frame(&over_u32),
+        Err(Mp4AdapterError::InvalidFragment(_))
+    ));
+    assert!(matches!(
+        fmp4_mux.write_frame(&under_i32),
+        Err(Mp4AdapterError::InvalidFragment(_))
+    ));
+    fmp4_mux.write_frame(&mk_video(0, 0, true)).unwrap();
+    fmp4_mux
+        .write_frame(&mk_video(33_333_333, 33_333_333, false))
+        .unwrap();
+    assert_eq!(fmp4_mux.finish().unwrap().video_frames, 2);
+    assert!(!fmp4_bytes.is_empty());
+
+    let mut live_mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: true,
+        expect_audio: false,
+        fragment_mode: FragmentMode::EveryKeyframe,
+        ..Default::default()
+    })
+    .unwrap();
+    live_mux.push_frame(&vcfg).unwrap();
+    assert!(matches!(
+        live_mux.push_frame(&over_u32),
+        Err(Mp4AdapterError::InvalidFragment(_))
+    ));
+    assert!(matches!(
+        live_mux.push_frame(&under_i32),
+        Err(Mp4AdapterError::InvalidFragment(_))
+    ));
+    assert!(!live_mux.init_emitted());
+    assert_eq!(live_mux.pending_samples(), 0);
+    live_mux.push_frame(&mk_video(0, 0, true)).unwrap();
+    let flushed_live = live_mux.finish_eof().unwrap().expect("emits init + frag");
+    assert!(live_mux.init_emitted());
+    let mut check_demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut decoded_live = Vec::new();
+    check_demux
+        .push_bytes(&flushed_live, &mut decoded_live)
+        .unwrap();
+    check_demux.finish_eof().unwrap();
+    assert_eq!(
+        decoded_live
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .count(),
+        1
+    );
+
+    let mut cmaf = CmafSegmenter::new(CmafSegmenterConfig {
+        expect_video: true,
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    cmaf.push_frame(&vcfg).unwrap();
+    assert!(matches!(
+        cmaf.push_frame(&over_u32),
+        Err(Mp4AdapterError::InvalidFragment(_))
+    ));
+    assert!(matches!(
+        cmaf.push_frame(&under_i32),
+        Err(Mp4AdapterError::InvalidFragment(_))
+    ));
+    assert!(!cmaf.init_emitted());
+    let mut cmaf_evs = cmaf.push_frame(&mk_video(0, 0, true)).unwrap();
+    cmaf_evs.extend(cmaf.finish().unwrap());
+    assert!(cmaf.init_emitted());
+    assert!(cmaf_evs.iter().any(|e| matches!(e, CmafEvent::Init(_))));
+    assert!(cmaf_evs.iter().any(|e| matches!(e, CmafEvent::Segment(_))));
+
+    // 2. Mixed trun v0-only (> i32::MAX: 24,000s = 2,160,000,000 ticks) and trun v1-only (< 0: -3,000 ticks)
+    //    in both orders must auto-split fragments/parts so every trun encodes cleanly.
+    for v0_first in [true, false] {
+        let pair = if v0_first {
+            vec![
+                mk_video(0, 24_000_000_000_000, true),
+                mk_video(33_333_333, 0, false),
+            ]
+        } else {
+            vec![
+                mk_video(33_333_333, 0, true),
+                mk_video(66_666_667, 24_000_066_666_667, false),
+            ]
+        };
+
+        // Fmp4Muxer
+        let mut f_out = Vec::new();
+        let mut f_mux = Fmp4Muxer::new(
+            &mut f_out,
+            Fmp4MuxConfig {
+                fragment_duration_ns: Some(10_000_000_000),
+                ..Default::default()
+            },
+        );
+        f_mux.write_frame(&vcfg).unwrap();
+        for s in &pair {
+            f_mux.write_frame(s).unwrap();
+        }
+        let f_stats = f_mux.finish().unwrap();
+        assert_eq!(f_stats.video_frames, 2);
+        assert_eq!(f_stats.fragments_written, 2);
+
+        // Fmp4StreamMuxEngine (EveryKeyframe so only the trun version conflict triggers the cut)
+        let mut l_mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+            expect_video: true,
+            expect_audio: false,
+            fragment_mode: FragmentMode::EveryKeyframe,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut l_wire = Vec::new();
+        l_mux.push_frame(&vcfg).unwrap();
+        for s in &pair {
+            if let Some(b) = l_mux.push_frame(s).unwrap() {
+                l_wire.extend_from_slice(&b);
+            }
+        }
+        if let Some(b) = l_mux.finish_eof().unwrap() {
+            l_wire.extend_from_slice(&b);
+        }
+        assert_eq!(l_mux.stats().fragments_written, 2);
+        let mut l_demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+        let mut l_frames = Vec::new();
+        l_demux.push_bytes(&l_wire, &mut l_frames).unwrap();
+        l_demux.finish_eof().unwrap();
+        assert_eq!(
+            l_frames
+                .iter()
+                .filter(|f| matches!(f, MediaFrame::Video { .. }))
+                .count(),
+            2
+        );
+
+        // CmafSegmenter (part_target = 1s so only the trun version conflict triggers the part cut)
+        let mut c_mux = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_video: true,
+            expect_audio: false,
+            part_target_duration_ns: 1_000_000_000,
+            min_segment_duration_ns: 2_000_000_000,
+            target_segment_duration_ns: 4_000_000_000,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut c_events = c_mux.push_frame(&vcfg).unwrap();
+        for s in &pair {
+            c_events.extend(c_mux.push_frame(s).unwrap());
+        }
+        c_events.extend(c_mux.finish().unwrap());
+        let part_count = c_events
+            .iter()
+            .filter(|e| matches!(e, CmafEvent::Part(_)))
+            .count();
+        assert_eq!(part_count, 2);
+    }
 }

@@ -124,7 +124,7 @@ impl HttpFmp4DemuxEngine {
         let saw_pending_moof = &mut self.saw_pending_moof;
         let pending_moof_unit = &mut self.pending_moof_unit;
         let mut frame_batches: SmallVec<[(SmallVec<[TapUnitId; 4]>, usize); 8]> = SmallVec::new();
-        self.demux.push_bytes_traced(
+        let demux_res = self.demux.push_bytes_traced(
             chunk,
             &mut self.raw_frames,
             |fourcc, raw_box, box_frames| {
@@ -171,7 +171,7 @@ impl HttpFmp4DemuxEngine {
                     frame_batches.push((units, box_frames.len()));
                 }
             },
-        )?;
+        );
 
         for frame in &self.raw_frames {
             if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
@@ -216,6 +216,7 @@ impl HttpFmp4DemuxEngine {
                 frame,
             });
         }
+        demux_res?;
         Ok(())
     }
 

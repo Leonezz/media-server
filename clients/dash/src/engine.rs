@@ -7,7 +7,10 @@ use std::{
 
 use client_utils::{http::CredentialScope, tap::TapSequencer};
 use dash_formats::{mpd::Mpd, parser::parse_mpd, types::MpdType};
-use httpfmp4_client::{engine::HttpFmp4DemuxEngine, segmented::TrackInput};
+use httpfmp4_client::{
+    engine::HttpFmp4DemuxEngine,
+    segmented::{MediaProgress, SegmentContinuation, TrackInput},
+};
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
 
@@ -61,6 +64,7 @@ pub enum DashAction {
 struct DashTrackState {
     demux: HttpFmp4DemuxEngine,
     schedule: TrackSchedule,
+    response_progress: Option<MediaProgress>,
 }
 
 impl DashTrackState {
@@ -68,6 +72,7 @@ impl DashTrackState {
         Self {
             demux: HttpFmp4DemuxEngine::new(demux_config),
             schedule: TrackSchedule::default(),
+            response_progress: None,
         }
     }
 }
@@ -78,6 +83,9 @@ impl DashTrackState {
 struct TrackSchedule {
     committed_init_url: Option<Url>,
     consumed_segments: HashSet<u64>,
+    segment_intervals: HashMap<u64, timeline::MediaInterval>,
+    consumed_media_end: Option<timeline::MediaTime>,
+    progress: MediaProgress,
     last_consumed_number: Option<u64>,
     next_expected_number: Option<u64>,
     // The queue contains only the currently fetchable subset.
@@ -105,6 +113,13 @@ impl TrackSchedule {
         Some((first, (last - first).saturating_add(1)))
     }
 
+    fn media_cursor(&self) -> Option<timeline::MediaTime> {
+        self.consumed_media_end.or_else(|| {
+            let next = self.next_expected_number?;
+            self.segment_intervals.get(&next).map(|iv| iv.start())
+        })
+    }
+
     fn reset_for_new_period(&mut self, gap: bool) {
         // Only an actual media join carries over to subsequent Periods.
         *self = Self {
@@ -116,6 +131,13 @@ impl TrackSchedule {
 
     fn mark_segment_consumed(&mut self, number: u64) {
         self.consumed_segments.insert(number);
+        if let Some(&iv) = self.segment_intervals.get(&number) {
+            let end = iv.end();
+            self.consumed_media_end = Some(
+                self.consumed_media_end
+                    .map_or(end, |prev| prev.max_rational(end)),
+            );
+        }
         self.advance_consumed_watermark_to(number);
     }
 
@@ -143,7 +165,7 @@ pub struct DashPullEngine {
     last_mpd: Option<(Url, Mpd, i64)>,
     active_period_idx: usize,
     active_period_id: Option<String>,
-    evicted_period_offset_secs: f64,
+    evicted_period_offset_secs: Option<f64>,
     join_anchor: Option<plan::JoinAnchor>,
     mpd_remaining_budget: usize,
 
@@ -179,7 +201,7 @@ impl DashPullEngine {
             last_mpd: None,
             active_period_idx: 0,
             active_period_id: None,
-            evicted_period_offset_secs: 0.0,
+            evicted_period_offset_secs: Some(0.0),
             join_anchor: None,
             mpd_remaining_budget: MAX_MANIFEST_EXPANDED_SEGMENTS,
             queue: VecDeque::new(),
@@ -305,10 +327,11 @@ impl DashPullEngine {
         if !self.try_pending_layer(fetched_url, &mpd, now_unix_ms)? {
             let refresh =
                 self.validate_mpd_for_layer(&mpd, now_unix_ms, self.preferred_layer.as_deref())?;
+            self.validate_layer_urls(fetched_url, &mpd, self.preferred_layer.as_deref())?;
+            self.apply_period_refresh(&mpd, refresh)?;
             if self.manifest_url.is_none() {
                 self.manifest_url = Some(fetched_url.clone());
             }
-            self.apply_period_refresh(&mpd, refresh)?;
             self.schedule_mpd(fetched_url, &mpd, now_unix_ms)?;
         }
         self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
@@ -352,6 +375,7 @@ impl DashPullEngine {
 
     pub fn note_init_fetched(&mut self, role: DashTrackRole, url: &Url) {
         if let Some(track) = self.track_mut(role) {
+            track.response_progress = None;
             track.schedule.committed_init_url = Some(url.clone());
         }
     }
@@ -359,6 +383,9 @@ impl DashPullEngine {
     pub fn note_segment_fetched(&mut self, role: DashTrackRole, number: u64) {
         self.segments_fetched += 1;
         if let Some(track) = self.track_mut(role) {
+            if let Some(progress) = track.response_progress.take() {
+                track.schedule.progress = progress;
+            }
             track.schedule.missing_attempts.remove(&number);
             track.schedule.mark_segment_consumed(number);
         }
@@ -372,16 +399,18 @@ impl DashPullEngine {
     ) -> DashClientResult<()> {
         let require_complete = self.require_complete;
         let attempts = if let Some(track) = self.track_mut(role) {
+            track.response_progress = None;
             let count = track.schedule.missing_attempts.entry(number).or_insert(0);
             *count = count.saturating_add(1);
             let cur = *count;
             if cur >= 2 && !require_complete {
                 track.schedule.missing_attempts.remove(&number);
                 track.schedule.mark_segment_consumed(number);
-                track.schedule.awaiting_video_keyframe = track
-                    .demux
-                    .file_info()
-                    .is_some_and(|i| i.video_codec.is_some());
+                track.schedule.awaiting_video_keyframe = role == DashTrackRole::Primary
+                    && track
+                        .demux
+                        .file_info()
+                        .is_none_or(|i| i.video_codec.is_some());
             }
             cur
         } else {
@@ -431,10 +460,11 @@ impl DashPullEngine {
                 .as_mut()
                 .expect("only selected audio tracks have scheduled requests"),
         };
+        let progress = track.response_progress.insert(track.schedule.progress);
         TrackInput {
             primary: role == DashTrackRole::Primary,
             require_complete: self.require_complete,
-            continuation: httpfmp4_client::segmented::SegmentContinuation::Fresh,
+            continuation: SegmentContinuation::resume(progress),
             demux: &mut track.demux,
             sequencer: &mut self.sequencer,
             awaiting_video_keyframe: &mut track.schedule.awaiting_video_keyframe,

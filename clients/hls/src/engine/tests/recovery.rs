@@ -606,3 +606,83 @@ seg_{}.m4s\n",
         );
     }
 }
+
+#[test]
+fn ext_x_gap_full_segment_fails_ordered_skips_in_live_and_defers_ordered_switch() {
+    let url = Url::parse("http://127.0.0.1:8000/vod/index.m3u8").unwrap();
+    let init_url = Url::parse("http://127.0.0.1:8000/vod/init.mp4").unwrap();
+    let gap_m3u8 = "#EXTM3U\n\
+#EXT-X-VERSION:8\n\
+#EXT-X-TARGETDURATION:2\n\
+#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n\
+#EXTINF:2.0,\n\
+seg_10.m4s\n\
+#EXT-X-GAP\n\
+#EXTINF:2.0,\n\
+seg_11_gap.m4s\n\
+#EXTINF:2.0,\n\
+seg_12.m4s\n\
+#EXT-X-ENDLIST\n";
+
+    // 1. Ordered mode: delivers MSN 10, then emits MissingSegment { msn: 11 } without FetchSegment(11)!
+    let mut ordered = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    )
+    .with_require_complete(true);
+    ordered
+        .schedule_playlist_for(HlsTrackRole::Primary, &url, gap_m3u8)
+        .unwrap();
+    assert!(matches!(ordered.next_action(), HlsAction::FetchInit { .. }));
+    ordered.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
+    assert!(matches!(
+        ordered.next_action(),
+        HlsAction::FetchSegment { msn: 10, .. }
+    ));
+    ordered.note_segment_fetched(HlsTrackRole::Primary, 10);
+    assert_eq!(
+        ordered.next_action(),
+        HlsAction::MissingSegment {
+            role: HlsTrackRole::Primary,
+            msn: 11,
+        }
+    );
+
+    // 2. Live mode: skips MSN 11 without HTTP fetch, marks random access required, and fetches MSN 12!
+    let mut live = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        None,
+        Fmp4StreamDemuxConfig::default(),
+    );
+    live.schedule_playlist_for(HlsTrackRole::Primary, &url, gap_m3u8)
+        .unwrap();
+    assert!(matches!(live.next_action(), HlsAction::FetchInit { .. }));
+    live.note_init_fetched(HlsTrackRole::Primary, init_at(&init_url, 0));
+    assert!(matches!(
+        live.next_action(),
+        HlsAction::FetchSegment { msn: 10, .. }
+    ));
+    live.note_segment_fetched(HlsTrackRole::Primary, 10);
+    assert!(!live.primary.awaiting_video_keyframe);
+    assert!(matches!(
+        live.next_action(),
+        HlsAction::FetchSegment { msn: 12, .. }
+    ));
+    assert_eq!(live.segments_skipped(), 1);
+    assert!(live.primary.awaiting_video_keyframe);
+    live.note_segment_fetched(HlsTrackRole::Primary, 12);
+    assert_eq!(live.next_action(), HlsAction::Finished);
+
+    // 3. Ordered layer switch stays on `low` across a full `#EXT-X-GAP` segment on `high` at MSN 11,
+    //    then switches to `high` at MSN 12!
+    let low_full = "#EXTM3U\n#EXT-X-VERSION:8\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\n10.m4s\n#EXTINF:2.0,\n11.m4s\n#EXTINF:2.0,\n12.m4s\n#EXT-X-ENDLIST\n";
+    let high_gap_11 = "#EXTM3U\n#EXT-X-VERSION:8\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n\
+#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\n10.m4s\n#EXT-X-GAP\n#EXTINF:2.0,\n11.m4s\n#EXTINF:2.0,\n12.m4s\n#EXT-X-ENDLIST\n";
+    assert_eq!(
+        ordered_switch_paths(low_full, high_gap_11, 1),
+        ["low/10.m4s", "low/11.m4s", "high/12.m4s"]
+    );
+}

@@ -492,7 +492,8 @@ fn static_mpd_layer_switch_enforces_same_cross_period_cumulative_budget() {
 }
 
 #[test]
-fn multi_period_second_period_invalid_media_url_propagates_error_from_next_action() {
+fn multi_period_second_period_invalid_media_url_rejected_upfront_and_next_action_propagates_errors()
+{
     let url = Url::parse("http://127.0.0.1:8000/dash/two_periods.mpd").unwrap();
     // Period 0 has valid URLs; Period 1 has an unparseable IPv6 host in `<BaseURL>`.
     let mpd_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -518,28 +519,148 @@ fn multi_period_second_period_invalid_media_url_propagates_error_from_next_actio
         None,
         Fmp4StreamDemuxConfig::default(),
     );
-    let first = {
-        engine.schedule_manifest_at(&url, mpd_xml, 0).unwrap();
-        engine.next_action().unwrap()
-    };
-    let DashAction::FetchInit { role, url: init_u } = first else {
-        panic!("expected Period 0 FetchInit, got {first:?}");
-    };
-    engine.note_init_fetched(role, &init_u);
-
-    let seg1 = engine.next_action().unwrap();
-    let DashAction::FetchSegment { role, number, .. } = seg1 else {
-        panic!("expected Period 0 FetchSegment, got {seg1:?}");
-    };
-    assert_eq!(number, 1);
-    engine.note_segment_fetched(role, 1);
-
-    // Advancing from Period 0 into Period 1 MUST return Err(DashClientError::Url(_)), NOT Finished!
+    // Upfront URL validation rejects Period 1's invalid `<BaseURL>` before mutating `manifest_url`!
     let err = engine
-        .next_action()
-        .expect_err("Period 1 URL parse failure must propagate from next_action()");
+        .schedule_manifest_at(&url, mpd_xml, 0)
+        .expect_err("Period 1 invalid BaseURL must be rejected upfront");
     assert!(
         matches!(err, DashClientError::Url(_)),
         "expected DashClientError::Url, got {err:?}"
     );
+    assert!(engine.manifest_url().is_none());
+
+    // Also verify `next_action()` propagates errors if Period 1 expansion exhausts `mpd_remaining_budget`.
+    let valid_xml = mpd_xml.replace("http://[::invalid_ipv6]/p1/", "p1/");
+    engine.schedule_manifest_at(&url, &valid_xml, 0).unwrap();
+    let DashAction::FetchInit { role, url: init_u } = engine.next_action().unwrap() else {
+        panic!("expected Period 0 FetchInit");
+    };
+    engine.note_init_fetched(role, &init_u);
+    take_segment(&mut engine, "/dash/p0/seg_1.m4s");
+    engine.mpd_remaining_budget = 0;
+    assert!(matches!(
+        engine.next_action(),
+        Err(DashClientError::ManifestBudgetExceeded { .. })
+    ));
+}
+
+#[test]
+fn period_segment_template_hierarchy_inheritance_and_zero_based_or_late_track_period_origin() {
+    let url = Url::parse("https://example.org/dash/manifest.mpd").unwrap();
+
+    // 1. Issue #14: 3-level `<SegmentTemplate>` inheritance (`Period -> AdaptationSet -> Representation`).
+    let inherited_mpd = r#"<MPD type="static" profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period id="p0" duration="PT2S">
+        <SegmentTemplate timescale="90000" startNumber="10" initialization="$RepresentationID$-init.mp4">
+          <SegmentTimeline><S t="0" d="90000" r="1"/></SegmentTimeline>
+        </SegmentTemplate>
+        <AdaptationSet contentType="video">
+          <SegmentTemplate media="$RepresentationID$-$Number$.m4s"/>
+          <Representation id="low" bandwidth="500"/>
+          <Representation id="high" bandwidth="2000">
+            <SegmentTemplate timescale="1" startNumber="1">
+              <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut e_inh = DashPullEngine::new(
+        DashPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    )
+    .with_require_complete(true);
+    e_inh.schedule_manifest_at(&url, inherited_mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url: low_i } = e_inh.next_action().unwrap() else {
+        panic!()
+    };
+    assert_eq!(low_i.path(), "/dash/low-init.mp4");
+    e_inh.note_init_fetched(role, &low_i);
+    take_segment(&mut e_inh, "/dash/low-10.m4s");
+    // Switch to `high`, which overrides `timescale=1, startNumber=1` while inheriting `initialization` & `media`!
+    assert!(e_inh.set_preferred_layer(Some("high".into())).unwrap());
+    let DashAction::FetchInit { role, url: high_i } = e_inh.next_action().unwrap() else {
+        panic!()
+    };
+    assert_eq!(high_i.path(), "/dash/high-init.mp4");
+    e_inh.note_init_fetched(role, &high_i);
+    take_segment(&mut e_inh, "/dash/high-2.m4s");
+    assert_eq!(e_inh.next_action().unwrap(), DashAction::Finished);
+
+    // 2. Issue #18.1: 0-based `startNumber="1"` sliding window where `seg_0` ([0..2100ms)) evicted,
+    //    leaving `startNumber="1"` with `<S t="2100" d="2000" r="1"/>` inside `<Period duration="PT6.1S">`:
+    //    MUST stay 0-anchored (`origin = 0`, NOT `2100`), settling at `seg_2` (6100ms) and advancing to `p1`!
+    let zero_based_slid = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT6.1S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" startNumber="1" media="p0-$Number$.m4s">
+            <SegmentTimeline><S t="2100" d="2000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT6.1S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="2000" startNumber="0" media="p1-$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut e_zb = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    e_zb.schedule_manifest_at(&url, zero_based_slid, 5_500)
+        .unwrap();
+    take_segment(&mut e_zb, "/dash/p0-1.m4s");
+    take_segment(&mut e_zb, "/dash/p0-2.m4s");
+    e_zb.schedule_manifest_at(&url, zero_based_slid, 8_500)
+        .unwrap();
+    take_segment(&mut e_zb, "/dash/p1-0.m4s");
+    assert_eq!(e_zb.active_period_id.as_deref(), Some("p1"));
+
+    // 3. Issue #18.2: Multi-AdaptationSet Period with late-starting Video (`t="4000" d="1000"`, `startNumber="1"`)
+    //    and early Audio (`t="0" d="1000" r="5"`, `startNumber="1"`) inside `<Period duration="PT6S">`:
+    //    Both share `origin = 0` so live join at `v-1` (`4000ms`) selects `a-5` (`4000ms`, NOT `a-1` `0ms`!),
+    //    and `settled_through(6.0)` closes Video at `v-2` (`6000ms`) and advances to `p1`!
+    let late_video_mpd = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S"
+      availabilityStartTime="1970-01-01T00:00:00Z">
+      <Period id="p0" start="PT0S" duration="PT6S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" startNumber="1" media="v0-$Number$.m4s">
+            <SegmentTimeline><S t="4000" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio">
+          <SegmentTemplate timescale="1000" startNumber="1" media="a0-$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="5"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="a" bandwidth="128"/>
+        </AdaptationSet>
+      </Period>
+      <Period id="p1" start="PT6S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="v1-$Number$.m4s"/>
+          <Representation id="v" bandwidth="1000"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio">
+          <SegmentTemplate timescale="1000" duration="1000" startNumber="1" media="a1-$Number$.m4s"/>
+          <Representation id="a" bandwidth="128"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let mut e_lv = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+        .with_require_complete(true);
+    e_lv.schedule_manifest_at(&url, late_video_mpd, 5_800)
+        .unwrap();
+    take_segment(&mut e_lv, "/dash/v0-1.m4s");
+    take_segment(&mut e_lv, "/dash/a0-5.m4s");
+    take_segment(&mut e_lv, "/dash/v0-2.m4s");
+    take_segment(&mut e_lv, "/dash/a0-6.m4s");
+    e_lv.schedule_manifest_at(&url, late_video_mpd, 7_500)
+        .unwrap();
+    take_segment(&mut e_lv, "/dash/v1-1.m4s");
+    take_segment(&mut e_lv, "/dash/a1-1.m4s");
+    assert_eq!(e_lv.active_period_id.as_deref(), Some("p1"));
 }

@@ -1,7 +1,9 @@
 //! Bounded per-track evidence retained across reloads, independent of the fetchable window.
 use dash_formats::types::SegmentTemplate;
 
-use super::{checked_secs_to_ticks_ceil, checked_secs_to_ticks_round};
+use super::{
+    MediaTime, checked_secs_to_ticks_ceil, checked_secs_to_ticks_round, scale_ticks_round,
+};
 use crate::{
     engine::selection::Selection,
     errors::{DashClientError, DashClientResult},
@@ -17,6 +19,7 @@ pub(in crate::engine) struct TrackExtent {
 #[derive(Clone, Copy)]
 enum Tail {
     Fixed {
+        pto: u64,
         duration: u64,
     },
     Timeline {
@@ -35,7 +38,38 @@ impl TrackExtent {
         Self {
             timescale: tpl.timescale,
             start_number: tpl.start_number,
-            tail: Tail::Fixed { duration },
+            tail: Tail::Fixed {
+                pto: tpl.presentation_time_offset.unwrap_or(0),
+                duration,
+            },
+        }
+    }
+
+    pub(in crate::engine) fn from_template(tpl: &SegmentTemplate) -> Option<Self> {
+        if !tpl.timeline.is_empty() {
+            let pto = tpl.presentation_time_offset.unwrap_or(0);
+            let mut cur_t: Option<u64> = None;
+            let mut end = tpl.timeline[0].t.unwrap_or(pto);
+            let mut next_number = tpl.start_number;
+            for (i, entry) in tpl.timeline.iter().enumerate() {
+                let t0 = entry.t.or(cur_t).unwrap_or(pto);
+                let count = match entry.r.unwrap_or(0) {
+                    r if r >= 0 => (r as u64).saturating_add(1),
+                    _ => match tpl.timeline.get(i + 1).and_then(|n| n.t) {
+                        Some(nt) if entry.d > 0 && nt >= t0 => (nt - t0) / entry.d,
+                        _ => 1,
+                    },
+                };
+                let next_t = t0.saturating_add(count.saturating_mul(entry.d));
+                cur_t = Some(next_t);
+                end = end.max(next_t);
+                next_number = next_number.saturating_add(count);
+            }
+            Some(Self::timeline(tpl, pto, end, next_number, 0))
+        } else {
+            tpl.duration
+                .filter(|&d| d > 0)
+                .map(|dur| Self::fixed(tpl, dur))
         }
     }
 
@@ -68,15 +102,42 @@ impl TrackExtent {
         }
     }
 
-    pub(in crate::engine) fn origin(self, tpl: &SegmentTemplate) -> Option<u64> {
+    pub(in crate::engine) fn self_origin(self) -> MediaTime {
+        let ticks = match self.tail {
+            Tail::Fixed { pto, .. } => pto,
+            Tail::Timeline { base, .. } => base,
+        };
+        MediaTime {
+            ticks,
+            timescale: self.timescale.max(1),
+        }
+    }
+
+    pub(in crate::engine) fn unanchored_epoch(self) -> Option<MediaTime> {
         match self.tail {
-            Tail::Timeline { pto, base, .. }
-                if self.timescale == tpl.timescale
-                    && pto == tpl.presentation_time_offset.unwrap_or(0) =>
-            {
-                Some(base)
+            Tail::Timeline { pto, base, .. } if base > pto && self.timescale > 0 => {
+                Some(MediaTime {
+                    ticks: base - pto,
+                    timescale: self.timescale,
+                })
             }
             _ => None,
+        }
+    }
+
+    pub(in crate::engine) fn origin(self, tpl: &SegmentTemplate) -> Option<u64> {
+        if tpl.timescale == 0 || self.timescale == 0 {
+            return None;
+        }
+        if let Some(explicit_pto) = tpl.presentation_time_offset {
+            return Some(explicit_pto);
+        }
+        match self.tail {
+            Tail::Fixed { .. } => Some(0),
+            Tail::Timeline { pto, base, .. } => {
+                let delta = base.saturating_sub(pto);
+                scale_ticks_round(delta, self.timescale, tpl.timescale)
+            }
         }
     }
 
@@ -89,7 +150,7 @@ impl TrackExtent {
             return false;
         }
         match self.tail {
-            Tail::Fixed { duration } => {
+            Tail::Fixed { duration, .. } => {
                 next.timeline.is_empty() && next.duration.is_none_or(|d| d == duration)
             }
             Tail::Timeline {
@@ -149,7 +210,7 @@ impl TrackExtent {
     ) -> DashClientResult<Option<u64>> {
         let overflow = || DashClientError::InvalidManifest("Period segment number overflow");
         let last = match self.tail {
-            Tail::Fixed { duration } => {
+            Tail::Fixed { duration, .. } => {
                 let ticks = checked_secs_to_ticks_ceil(duration_secs, self.timescale)?;
                 let count = ticks.div_ceil(duration).max(1);
                 self.start_number
@@ -239,12 +300,12 @@ fn observable_audio_cadence(
 }
 
 /// Rounding is strictly less than one sample/frame, expressed in the template's clock.
-pub(super) fn frame_ticks(source: Selection<'_>) -> u64 {
+pub(super) fn frame_ticks(source: &Selection<'_>) -> u64 {
     let Selection {
         aset,
         rep,
-        template: tpl,
-    } = source;
+        template: ref tpl,
+    } = *source;
     let scale = u128::from(tpl.timescale);
     if !source.audio_only() {
         let Some(rate) = rep.frame_rate.as_deref().or(aset.frame_rate.as_deref()) else {

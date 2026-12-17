@@ -271,8 +271,12 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                             self.queued.push_back(frame);
                         }
                         FragmentTrackKind::Audio => {
-                            let a = self.audio.as_ref().expect("audio state exists");
-                            self.queued.push_back(build_audio_frame(a, raw, fs.sample));
+                            let a = self.audio.as_mut().expect("audio state exists");
+                            let (cfg_opt, frame) = build_audio_frame(a, raw, fs.sample)?;
+                            if let Some(cfg) = cfg_opt {
+                                self.queued.push_back(cfg);
+                            }
+                            self.queued.push_back(frame);
                         }
                     }
                 }

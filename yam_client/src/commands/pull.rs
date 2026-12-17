@@ -74,10 +74,8 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
                 // Keep ownership of the running pipeline until every worker has
                 // stopped and staged files have been discarded.
                 cancel.cancel();
-                match pipeline.await {
-                    Err(error) if !error.is_cancelled() => Err(error),
-                    _ => Err(ClientError::Timeout("overall pull")),
-                }
+                let _ = pipeline.await;
+                Err(ClientError::Timeout("overall pull"))
             }
         },
         None => pipeline.await,

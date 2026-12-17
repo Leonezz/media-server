@@ -5,7 +5,7 @@
 use std::{future::Future, pin::Pin, task::Poll};
 
 use client_utils::{
-    errors::ClientUtilsResult,
+    errors::{ClientUtilsError, ClientUtilsResult},
     sink::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
         SessionOptions,
@@ -160,7 +160,8 @@ async fn pump_delivery_nonblocking<S: FrameSink>(
 /// makes progress so large GOP segments (e.g. 4s 60fps = 240 frames) never falsely overflow
 /// [`media_core::delivery::LiveBacklog`].
 ///
-/// Returns `Ok(false)` when stopped via cancellation, `ClientControl::Stop`, or `ConsumerClosed`.
+/// Returns `Ok(false)` when cooperatively stopped via `ClientControl::Stop` or `ConsumerClosed`,
+/// or `Err(ClientUtilsError::Cancelled)` when `session.cancellation` fires.
 pub async fn offer_frames_bounded<S: FrameSink>(
     delivery: &mut DeliveryDriver<&mut S>,
     frames: &mut Vec<SequencedMediaFrame>,
@@ -168,7 +169,11 @@ pub async fn offer_frames_bounded<S: FrameSink>(
     control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
     ctrl_state: &mut SegmentedControlState,
 ) -> ClientUtilsResult<bool> {
-    if session.cancellation.is_cancelled() || !drain_ready_controls(control_rx, ctrl_state) {
+    if session.cancellation.is_cancelled() {
+        frames.clear();
+        return Err(ClientUtilsError::Cancelled);
+    }
+    if !drain_ready_controls(control_rx, ctrl_state) {
         frames.clear();
         return Ok(false);
     }
@@ -177,7 +182,7 @@ pub async fn offer_frames_bounded<S: FrameSink>(
     for item in frames.drain(..) {
         while !delivery.can_accept(&item) {
             tokio::select! {
-                _ = session.cancellation.cancelled() => return Ok(false),
+                _ = session.cancellation.cancelled() => return Err(ClientUtilsError::Cancelled),
                 command = recv_control(control_rx) => {
                     if let Some(cmd) = command {
                         ctrl_state.record_control(cmd);
@@ -227,7 +232,10 @@ async fn pump_and_yield_delivery<S: FrameSink>(
     loop {
         let before_submitted = delivery.submitted();
         tokio::task::yield_now().await;
-        if session.cancellation.is_cancelled() || !drain_ready_controls(control_rx, ctrl_state) {
+        if session.cancellation.is_cancelled() {
+            return Err(ClientUtilsError::Cancelled);
+        }
+        if !drain_ready_controls(control_rx, ctrl_state) {
             return Ok(false);
         }
         match pump_delivery_nonblocking(delivery).await? {
@@ -254,14 +262,17 @@ pub async fn drain_delivery_interruptible<S: FrameSink>(
     control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
     ctrl_state: &mut SegmentedControlState,
 ) -> ClientUtilsResult<bool> {
-    if session.cancellation.is_cancelled() || !drain_ready_controls(control_rx, ctrl_state) {
+    if session.cancellation.is_cancelled() {
+        return Err(ClientUtilsError::Cancelled);
+    }
+    if !drain_ready_controls(control_rx, ctrl_state) {
         return Ok(false);
     }
     let drain = delivery.drain(false);
     tokio::pin!(drain);
     loop {
         tokio::select! {
-            _ = session.cancellation.cancelled() => return Ok(false),
+            _ = session.cancellation.cancelled() => return Err(ClientUtilsError::Cancelled),
             command = recv_control(control_rx) => {
                 if let Some(cmd) = command {
                     ctrl_state.record_control(cmd);
@@ -458,6 +469,53 @@ mod tests {
                     | Err(ClientUtilsError::Delivery(DeliveryError::RecoveryTimeout))
             ),
             "expected Live recovery/delivery timeout on stalled sink, got {final_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hard_cancellation_returns_err_cancelled_while_stop_control_returns_ok_false() {
+        let (mut sink, _stalled_rx) = frame_channel(1);
+        let session = SessionOptions::ordered();
+        session.cancellation.cancel();
+
+        let mut delivery = DeliveryDriver::new(&mut sink, session.delivery, true).unwrap();
+        let mut batch = build_240_frame_4s_60fps_batch();
+        let mut ctrl_state = SegmentedControlState::default();
+        let mut none_ctrl: Option<&mut mpsc::Receiver<ClientControl>> = None;
+
+        let err = offer_frames_bounded(
+            &mut delivery,
+            &mut batch,
+            &session,
+            &mut none_ctrl,
+            &mut ctrl_state,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ClientUtilsError::Cancelled));
+
+        let drain_err =
+            drain_delivery_interruptible(&mut delivery, &session, &mut none_ctrl, &mut ctrl_state)
+                .await
+                .unwrap_err();
+        assert!(matches!(drain_err, ClientUtilsError::Cancelled));
+
+        let coop_session = SessionOptions::ordered();
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(2);
+        ctrl_tx.send(ClientControl::Stop).await.unwrap();
+        let mut some_ctrl = Some(&mut ctrl_rx);
+        let mut coop_state = SegmentedControlState::default();
+        let mut coop_batch = build_240_frame_4s_60fps_batch();
+        assert!(
+            !offer_frames_bounded(
+                &mut delivery,
+                &mut coop_batch,
+                &coop_session,
+                &mut some_ctrl,
+                &mut coop_state,
+            )
+            .await
+            .unwrap()
         );
     }
 }

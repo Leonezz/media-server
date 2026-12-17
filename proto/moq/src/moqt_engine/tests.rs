@@ -755,3 +755,151 @@ fn truncated_inbound_subgroup_or_fetch_fin_is_a_protocol_violation() {
         ));
     }
 }
+
+fn encode_subgroup_wire(alias: TrackAlias, payload_len: usize) -> Bytes {
+    use moq_formats::transport::data_streams::{
+        SubgroupHeader, SubgroupIdMode, SubgroupObjectRecord,
+    };
+    use wire_codec::{ByteWriter, WireEncode, WireEncodeWith};
+
+    let mut buf = BytesMut::with_capacity(32 + payload_len);
+    let mut writer = ByteWriter::new(&mut buf);
+    SubgroupHeader {
+        track_alias: alias,
+        group_id: GroupId(0),
+        subgroup_id_mode: SubgroupIdMode::Zero,
+        publisher_priority: Some(PublisherPriority(64)),
+        has_properties: false,
+        end_of_group_on_fin: true,
+    }
+    .encode(&mut writer)
+    .unwrap();
+    SubgroupObjectRecord {
+        object_id_delta: 0,
+        properties: Vec::new(),
+        status: ObjectStatus::Normal,
+        payload: Bytes::from(vec![0xAB; payload_len]),
+    }
+    .encode_with(&mut writer, false)
+    .unwrap();
+    buf.freeze()
+}
+
+#[test]
+fn unresolved_alias_subgroups_enforce_stream_count_and_total_byte_caps() {
+    // 1. Stream count cap (> MAX_UNRESOLVED_ALIAS_STREAMS)
+    {
+        let (_, mut server) = pair();
+        let small = encode_subgroup_wire(TrackAlias(99), 64);
+        for idx in 0..MAX_UNRESOLVED_ALIAS_STREAMS as u64 {
+            let uni = StreamId::new(Side::Client, Dir::Uni, idx);
+            server.handle_uni_stream_data(uni, &small, true);
+            assert!(server.poll().actions.is_empty());
+        }
+        assert_eq!(server.inbound_uni.len(), MAX_UNRESOLVED_ALIAS_STREAMS);
+
+        let over = StreamId::new(Side::Client, Dir::Uni, MAX_UNRESOLVED_ALIAS_STREAMS as u64);
+        server.handle_uni_stream_data(over, &small, true);
+        let poll = server.poll();
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+        assert!(server.inbound_uni.is_empty());
+    }
+
+    // 2. Total byte cap (> MAX_UNRESOLVED_ALIAS_TOTAL_BYTES across <= MAX_UNRESOLVED_ALIAS_STREAMS, each <= 256 KiB)
+    {
+        let (_, mut server) = pair();
+        let chunk = encode_subgroup_wire(TrackAlias(77), 200 * 1024);
+        assert!(chunk.len() <= MAX_UNRESOLVED_ALIAS_STREAM_BYTES);
+        // 5 * ~200 KiB <= 1 MiB fits; 6th exceeds 1 MiB.
+        for idx in 0..5u64 {
+            let uni = StreamId::new(Side::Client, Dir::Uni, idx);
+            server.handle_uni_stream_data(uni, &chunk, true);
+            assert!(server.poll().actions.is_empty());
+        }
+        let sixth = StreamId::new(Side::Client, Dir::Uni, 5);
+        server.handle_uni_stream_data(sixth, &chunk, true);
+        let poll = server.poll();
+        assert!(matches!(
+            poll.actions.as_slice(),
+            [MoqtTransportAction::CloseSession {
+                code: SessionErrorCode::ProtocolViolation,
+                ..
+            }]
+        ));
+        assert!(server.inbound_uni.is_empty());
+    }
+}
+
+#[test]
+fn client_cancelled_or_absent_subscribe_evicts_unresolved_alias_subgroups_for_clean_eof() {
+    let (mut client, mut server) = pair();
+
+    // 1. Unknown alias arriving when no local SUBSCRIBE is awaiting SUBSCRIBE_OK is dropped immediately.
+    let stray_fin = StreamId::new(Side::Server, Dir::Uni, 0);
+    let wire = encode_subgroup_wire(TrackAlias(42), 128);
+    client.handle_uni_stream_data(stray_fin, &wire, true);
+    assert!(client.inbound_uni.is_empty());
+    assert!(!client.has_unsettled_pull_streams());
+    assert!(client.poll().actions.is_empty());
+
+    // Multi-chunk unknown-alias stream without FIN emits StopSending and ignores trailing chunks/reset.
+    let stray_open = StreamId::new(Side::Server, Dir::Uni, 1);
+    client.handle_uni_stream_data(stray_open, &wire[..12], false);
+    assert!(client.inbound_uni.is_empty());
+    assert!(!client.has_unsettled_pull_streams());
+    assert!(matches!(
+        client.poll().actions.as_slice(),
+        [MoqtTransportAction::StopSending {
+            stream_id,
+            code: StreamResetErrorCode::Cancelled,
+        }] if *stream_id == stray_open
+    ));
+    client.handle_uni_stream_data(stray_open, &wire[12..], false);
+    client.handle_stream_reset(stray_open, StreamResetErrorCode::Cancelled);
+    let after_reset = client.poll();
+    assert!(after_reset.actions.is_empty() && after_reset.events.is_empty());
+
+    // 2. Out-of-order FIN subgroup buffered while SUBSCRIBE is pending is swept when SUBSCRIBE is cancelled,
+    // including when a sibling SUBSCRIBE finishes later.
+    let video_req = client
+        .send_server_subscribe(track(), Default::default())
+        .unwrap();
+    let _video_sid = open(&mut client, &mut server, video_req);
+    let audio_track = FullTrackName::new(track().namespace, "audio");
+    let audio_req = client
+        .send_server_subscribe(audio_track.clone(), Default::default())
+        .unwrap();
+    let audio_sid = open(&mut client, &mut server, audio_req);
+
+    // Out-of-order closed subgroup for `video_req` (alias 50) arrives before SUBSCRIBE_OK:
+    let early_video_uni = StreamId::new(Side::Server, Dir::Uni, 2);
+    client.handle_uni_stream_data(
+        early_video_uni,
+        &encode_subgroup_wire(TrackAlias(50), 64),
+        true,
+    );
+    assert_eq!(client.inbound_uni.len(), 1);
+    assert!(client.has_unsettled_pull_streams());
+
+    // Cancel `video_req` while `audio_req` is still pending, then deliver `SUBSCRIBE_OK` for `audio_req`:
+    client.cancel_request(video_req);
+    let _ = client.poll();
+    let audio_alias = server.accept_subscribe(audio_req, &audio_track, Default::default());
+    let MoqtTransportAction::WriteStream { bytes, fin, .. } = server.poll().actions.pop().unwrap()
+    else {
+        panic!("missing audio SUBSCRIBE_OK")
+    };
+    assert_ne!(audio_alias, TrackAlias(50));
+    client.handle_bi_stream_data(audio_sid, &bytes, fin);
+    let _ = client.poll();
+
+    // Now no pending SUBSCRIBE remains -> orphaned alias-50 subgroup stream is evicted!
+    assert!(client.inbound_uni.is_empty());
+    assert!(!client.has_unsettled_pull_streams());
+}

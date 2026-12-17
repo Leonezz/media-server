@@ -443,8 +443,12 @@ impl Fmp4StreamDemuxEngine {
                         out.push(frame);
                     }
                     FragmentTrackKind::Audio => {
-                        let a = self.audio.as_ref().expect("audio state exists");
-                        out.push(build_audio_frame(a, raw, fs.sample));
+                        let a = self.audio.as_mut().expect("audio state exists");
+                        let (cfg_opt, frame) = build_audio_frame(a, raw, fs.sample)?;
+                        if let Some(cfg) = cfg_opt {
+                            out.push(cfg);
+                        }
+                        out.push(frame);
                     }
                 }
             }

@@ -9,7 +9,7 @@ use super::{
     MuxVideoConfig, VIDEO_TIMESCALE, build_mux_audio_config, encode_video_sample_payload,
     timing::{
         Cadence, SampleTimings, compute_sample_timings, rescale_ns_to_ticks,
-        rescale_signed_ns_to_ticks, rescale_ticks_to_ns,
+        rescale_signed_ns_to_ticks, rescale_signed_ticks_to_ns,
     },
 };
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
     track::encode_video_sample_entry,
 };
 use bytes::Bytes;
-use codec_common::{FrameType, audio::AudioFrameInfo};
+use codec_common::{FrameType, audio::AudioFrameInfo, video::VideoCodecCommon};
 use media_core::MediaFrame;
 use mp4_formats::{
     boxes::{
@@ -118,26 +118,87 @@ fn rle_ctts(negative: bool, offsets: &[i64]) -> Mp4AdapterResult<CompositionOffs
     })
 }
 
+struct PreparedTrackTiming {
+    timings: SampleTimings,
+    timescale: NonZeroU32,
+    first_pts_ns: i128,
+    media_time: i64,
+    span_ticks: u128,
+}
+
+fn prepare_track_timing(
+    samples: &[StdSampleRecord],
+    first_dts_ns: u64,
+    fallback_dur: u32,
+    timescale: NonZeroU32,
+) -> Mp4AdapterResult<PreparedTrackTiming> {
+    let overflow = || Mp4AdapterError::InvalidSampleTable("track presentation overflow".into());
+    let sample_points: Vec<(u64, i64, Option<u32>)> = samples
+        .iter()
+        .map(|s| (s.dts_ticks, s.pts_ticks, s.intrinsic_duration_ticks))
+        .collect();
+    let mut timings = compute_sample_timings(&sample_points, fallback_dur, None)?;
+    let (first, end) = timings.presentation_bounds();
+    let first_offset_ns = rescale_signed_ticks_to_ns(first, timescale)?;
+    let first_pts_ns = i128::from(first_dts_ns)
+        .checked_add(first_offset_ns)
+        .ok_or_else(overflow)?;
+    let span_ticks =
+        u128::try_from(end.checked_sub(first).ok_or_else(overflow)?).map_err(|_| overflow())?;
+
+    let media_time = if first < 0 {
+        if let Some((_, offsets)) = timings.ctts.take() {
+            let mut shifted = Vec::with_capacity(offsets.len());
+            let mut any_nonzero = false;
+            let mut any_negative = false;
+            for offset in offsets {
+                let adj = i128::from(offset)
+                    .checked_sub(first)
+                    .and_then(|v| i64::try_from(v).ok())
+                    .ok_or_else(overflow)?;
+                if adj != 0 {
+                    any_nonzero = true;
+                }
+                if adj < 0 {
+                    any_negative = true;
+                }
+                shifted.push(adj);
+            }
+            timings.ctts = any_nonzero.then_some((any_negative, shifted));
+        }
+        0
+    } else {
+        i64::try_from(first).map_err(|_| overflow())?
+    };
+
+    Ok(PreparedTrackTiming {
+        timings,
+        timescale,
+        first_pts_ns,
+        media_time,
+        span_ticks,
+    })
+}
+
 /// An edit is a presentation interval. Decode duration alone can cut off
 /// delayed pictures, and the last decoded picture need not be the last shown.
 fn track_presentation(
-    timing: &SampleTimings,
-    delay_ns: u64,
-    timescale: NonZeroU32,
+    plan: &PreparedTrackTiming,
+    movie_first_pts_ns: i128,
 ) -> Mp4AdapterResult<(u64, Option<EditBox>)> {
     let overflow = || Mp4AdapterError::InvalidSampleTable("track presentation overflow".into());
-    let (first, end) = timing.presentation_bounds();
-    // Negative composition offsets stay signed in ctts. A normal elst entry
-    // begins at a non-negative media time (the sentinel -1 means empty).
-    let media_time = i64::try_from(first.max(0)).map_err(|_| overflow())?;
-    let start_ns = delay_ns
-        .checked_add(rescale_ticks_to_ns(media_time as u64, timescale.get()))
-        .ok_or_else(overflow)?;
-    let delay = rescale_ns_to_ticks(start_ns, MOVIE_TIMESCALE);
-    let span = u128::try_from(end - i128::from(media_time)).map_err(|_| overflow())?;
-    let duration =
-        u64::try_from((span * u128::from(MOVIE_TIMESCALE)).div_ceil(u128::from(timescale.get())))
-            .map_err(|_| overflow())?;
+    let delay_ns = u64::try_from(
+        plan.first_pts_ns
+            .checked_sub(movie_first_pts_ns)
+            .ok_or_else(overflow)?,
+    )
+    .map_err(|_| overflow())?;
+    let delay = rescale_ns_to_ticks(delay_ns, MOVIE_TIMESCALE);
+    let media_time = plan.media_time;
+    let duration = u64::try_from(
+        (plan.span_ticks * u128::from(MOVIE_TIMESCALE)).div_ceil(u128::from(plan.timescale.get())),
+    )
+    .map_err(|_| overflow())?;
     let total = delay.checked_add(duration).ok_or_else(overflow)?;
     if delay == 0 && media_time == 0 {
         return Ok((total, None));
@@ -325,7 +386,11 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             file_offset,
             size,
             dts_ticks,
-            pts_ticks: i64::try_from(dts_ticks).unwrap_or(i64::MAX),
+            pts_ticks: i64::try_from(dts_ticks).map_err(|_| {
+                Mp4AdapterError::InvalidSampleTable(
+                    "audio sample timestamp exceeds i64 ticks".to_owned(),
+                )
+            })?,
             is_sync: true,
             intrinsic_duration_ticks: Some(intrinsic_ticks),
             sample_description_index: self.audio_active_desc_index,
@@ -344,12 +409,14 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 {
                     return Ok(());
                 }
+                let next_codec = VideoCodecCommon::from(config.as_ref());
                 let (entry, width, height, _) = encode_video_sample_entry(config)?;
                 if self.video_samples.is_empty() {
                     self.video_entries.clear();
                     self.video_entries.push(entry.clone());
                     self.video_active_desc_index = NonZeroU32::new(1).expect("non-zero");
                     self.video_cfg = Some(MuxVideoConfig {
+                        codec: next_codec,
                         entry,
                         width,
                         height,
@@ -359,17 +426,27 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                         self.pending_bytes -= sample.payload.len();
                         self.write_video_sample(sample)?;
                     }
-                } else if let Some(pos) = self.video_entries.iter().position(|e| *e == entry) {
-                    self.video_active_desc_index =
-                        NonZeroU32::new((pos + 1) as u32).expect("non-zero");
                 } else {
-                    self.video_entries.push(entry.clone());
-                    self.video_active_desc_index =
-                        NonZeroU32::new(self.video_entries.len() as u32).expect("non-zero");
-                    if let Some(vcfg) = &mut self.video_cfg {
-                        vcfg.entry = entry;
-                        vcfg.width = vcfg.width.max(width);
-                        vcfg.height = vcfg.height.max(height);
+                    if let Some(existing) = &self.video_cfg
+                        && existing.codec != next_codec
+                    {
+                        return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                            "incompatible mid-stream video codec change ({:?} -> {:?})",
+                            existing.codec, next_codec
+                        )));
+                    }
+                    if let Some(pos) = self.video_entries.iter().position(|e| *e == entry) {
+                        self.video_active_desc_index =
+                            NonZeroU32::new((pos + 1) as u32).expect("non-zero");
+                    } else {
+                        self.video_entries.push(entry.clone());
+                        self.video_active_desc_index =
+                            NonZeroU32::new(self.video_entries.len() as u32).expect("non-zero");
+                        if let Some(vcfg) = &mut self.video_cfg {
+                            vcfg.entry = entry;
+                            vcfg.width = vcfg.width.max(width);
+                            vcfg.height = vcfg.height.max(height);
+                        }
                     }
                 }
             }
@@ -385,13 +462,19 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                         self.write_audio_sample(&info, &payload)?;
                     }
                 } else {
-                    if let Some(existing) = &self.audio_cfg
-                        && existing.timescale != acfg.timescale
-                    {
-                        return Err(Mp4AdapterError::UnsupportedCodec(format!(
-                            "incompatible mid-stream audio timescale change ({} -> {})",
-                            existing.timescale, acfg.timescale
-                        )));
+                    if let Some(existing) = &self.audio_cfg {
+                        if existing.codec != acfg.codec {
+                            return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                                "incompatible mid-stream audio codec change ({:?} -> {:?})",
+                                existing.codec, acfg.codec
+                            )));
+                        }
+                        if existing.timescale != acfg.timescale {
+                            return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                                "incompatible mid-stream audio timescale change ({} -> {})",
+                                existing.timescale, acfg.timescale
+                            )));
+                        }
                     }
                     if let Some(pos) = self.audio_entries.iter().position(|e| *e == acfg.entry) {
                         self.audio_active_desc_index =
@@ -467,40 +550,51 @@ impl<W: Write + Seek> Mp4Muxer<W> {
         self.writer.write_all(&total_mdat_size.to_be_bytes())?;
         self.writer.seek(SeekFrom::End(0))?;
 
-        let base_dts_ns = match (self.video_first_dts_ns, self.audio_first_dts_ns) {
-            (Some(v), Some(a)) => v.min(a),
-            (Some(v), None) => v,
-            (None, Some(a)) => a,
-            (None, None) => 0,
+        let video_plan = if self.video_cfg.is_some() && !self.video_samples.is_empty() {
+            let timescale = NonZeroU32::new(VIDEO_TIMESCALE).expect("video media clock");
+            Some(prepare_track_timing(
+                &self.video_samples,
+                self.video_first_dts_ns.unwrap_or(0),
+                self.video_cadence.step_ticks(VIDEO_TIMESCALE),
+                timescale,
+            )?)
+        } else {
+            None
         };
+        let audio_plan = if let Some(acfg) = &self.audio_cfg
+            && !self.audio_samples.is_empty()
+        {
+            Some(prepare_track_timing(
+                &self.audio_samples,
+                self.audio_first_dts_ns.unwrap_or(0),
+                acfg.default_sample_ticks.max(1),
+                acfg.timescale,
+            )?)
+        } else {
+            None
+        };
+
+        let movie_first_pts_ns = [
+            video_plan.as_ref().map(|p| p.first_pts_ns),
+            audio_plan.as_ref().map(|p| p.first_pts_ns),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(0);
+
         let mut tracks = Vec::new();
         let mut next_track_id = 1u32;
         let mut max_movie_duration: u64 = 0;
 
-        if let Some(vcfg) = &self.video_cfg
-            && !self.video_samples.is_empty()
-        {
-            let sample_points: Vec<(u64, i64, Option<u32>)> = self
-                .video_samples
-                .iter()
-                .map(|s| (s.dts_ticks, s.pts_ticks, s.intrinsic_duration_ticks))
-                .collect();
-            let timings = compute_sample_timings(
-                &sample_points,
-                self.video_cadence.step_ticks(VIDEO_TIMESCALE),
-                None,
-            );
-            let delay_ns = self
-                .video_first_dts_ns
-                .unwrap_or(base_dts_ns)
-                .saturating_sub(base_dts_ns);
-            let timescale = NonZeroU32::new(VIDEO_TIMESCALE).expect("video media clock");
-            let (tkhd_duration, edts) = track_presentation(&timings, delay_ns, timescale)?;
+        if let (Some(vcfg), Some(plan)) = (&self.video_cfg, video_plan) {
+            let timescale = plan.timescale;
+            let (tkhd_duration, edts) = track_presentation(&plan, movie_first_pts_ns)?;
             let SampleTimings {
                 durations,
                 total_duration: media_duration_ticks,
                 ctts: ctts_info,
-            } = timings;
+            } = plan.timings;
             max_movie_duration = max_movie_duration.max(tkhd_duration);
 
             let sizes: Vec<u32> = self.video_samples.iter().map(|s| s.size).collect();
@@ -581,26 +675,13 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             next_track_id += 1;
         }
 
-        if let Some(acfg) = &self.audio_cfg
-            && !self.audio_samples.is_empty()
-        {
-            let sample_points: Vec<(u64, i64, Option<u32>)> = self
-                .audio_samples
-                .iter()
-                .map(|s| (s.dts_ticks, s.pts_ticks, s.intrinsic_duration_ticks))
-                .collect();
-            let timings =
-                compute_sample_timings(&sample_points, acfg.default_sample_ticks.max(1), None);
-            let delay_ns = self
-                .audio_first_dts_ns
-                .unwrap_or(base_dts_ns)
-                .saturating_sub(base_dts_ns);
-            let (tkhd_duration, edts) = track_presentation(&timings, delay_ns, acfg.timescale)?;
+        if let (Some(acfg), Some(plan)) = (&self.audio_cfg, audio_plan) {
+            let (tkhd_duration, edts) = track_presentation(&plan, movie_first_pts_ns)?;
             let SampleTimings {
                 durations,
                 total_duration: media_duration_ticks,
                 ..
-            } = timings;
+            } = plan.timings;
             max_movie_duration = max_movie_duration.max(tkhd_duration);
 
             let sizes: Vec<u32> = self.audio_samples.iter().map(|s| s.size).collect();

@@ -95,6 +95,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
                     offset: Some(0),
                 }),
                 discontinuity: true,
+                gap: false,
                 program_date_time: Some("2026-12-14T16:00:00Z".to_owned()),
                 init_map: Some(init.clone()),
                 parts: vec![
@@ -121,6 +122,7 @@ fn ll_hls_media_playlist_roundtrip_with_parts_trailing_hints_and_reports() {
                 uri: "seg_11.m4s".to_owned(),
                 byte_range: None,
                 discontinuity: false,
+                gap: true,
                 program_date_time: None,
                 init_map: None,
                 parts: vec![PartialSegment {
@@ -350,6 +352,7 @@ fn serializer_rejects_and_sanitizes_quotes_and_control_chars() {
             title: Some("t\n#EXT-X-FAKE".to_owned()),
             uri: "seg.m4s\r\n#EXT-X-FAKE".to_owned(),
             discontinuity: false,
+            gap: false,
             byte_range: None,
             program_date_time: None,
             init_map: None,

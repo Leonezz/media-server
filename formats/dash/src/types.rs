@@ -291,15 +291,19 @@ pub struct SegmentTimelineEntry {
     pub r: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, WireSchema)]
+#[derive(Debug, Clone, WireSchema)]
 #[wire(name = "dash_segment_template")]
 #[wire_transient(unknown_attribute)]
 #[wire_transient(unknown_element)]
 #[wire_scope(timeline_entry)]
 pub struct SegmentTemplate {
     pub timescale: u64,
+    #[wire(skip)]
+    pub has_timescale: bool,
     pub duration: Option<u64>,
     pub start_number: u64,
+    #[wire(skip)]
+    pub has_start_number: bool,
     pub initialization: Option<String>,
     pub media: Option<String>,
     pub presentation_time_offset: Option<u64>,
@@ -309,12 +313,30 @@ pub struct SegmentTemplate {
     pub timeline: Vec<SegmentTimelineEntry>,
 }
 
+impl PartialEq for SegmentTemplate {
+    fn eq(&self, other: &Self) -> bool {
+        self.timescale == other.timescale
+            && self.explicit_timescale().is_some() == other.explicit_timescale().is_some()
+            && self.duration == other.duration
+            && self.start_number == other.start_number
+            && self.explicit_start_number().is_some() == other.explicit_start_number().is_some()
+            && self.initialization == other.initialization
+            && self.media == other.media
+            && self.presentation_time_offset == other.presentation_time_offset
+            && self.availability_time_offset == other.availability_time_offset
+            && self.availability_time_complete == other.availability_time_complete
+            && self.timeline == other.timeline
+    }
+}
+
 impl Default for SegmentTemplate {
     fn default() -> Self {
         Self {
             timescale: 1,
+            has_timescale: false,
             duration: None,
             start_number: 1,
+            has_start_number: false,
             initialization: None,
             media: None,
             presentation_time_offset: None,
@@ -326,6 +348,67 @@ impl Default for SegmentTemplate {
 }
 
 impl SegmentTemplate {
+    #[inline]
+    pub fn explicit_timescale(&self) -> Option<u64> {
+        (self.has_timescale || self.timescale != 1).then_some(self.timescale)
+    }
+
+    #[inline]
+    pub fn explicit_start_number(&self) -> Option<u64> {
+        (self.has_start_number || self.start_number != 1).then_some(self.start_number)
+    }
+
+    /// Merge `<SegmentTemplate>` across `Period -> AdaptationSet -> Representation`
+    /// per ISO/IEC 23009-1 §5.3.9.2.2, overriding only explicitly present attributes
+    /// and non-empty `<SegmentTimeline>` entries at lower levels.
+    pub fn resolve_hierarchy(
+        period: Option<&Self>,
+        adaptation_set: Option<&Self>,
+        representation: Option<&Self>,
+    ) -> Option<Self> {
+        let mut merged: Option<Self> = None;
+        for level in [period, adaptation_set, representation]
+            .into_iter()
+            .flatten()
+        {
+            match &mut merged {
+                None => merged = Some(level.clone()),
+                Some(acc) => {
+                    if let Some(ts) = level.explicit_timescale() {
+                        acc.timescale = ts;
+                        acc.has_timescale = true;
+                    }
+                    if level.duration.is_some() {
+                        acc.duration = level.duration;
+                    }
+                    if let Some(sn) = level.explicit_start_number() {
+                        acc.start_number = sn;
+                        acc.has_start_number = true;
+                    }
+                    if level.initialization.is_some() {
+                        acc.initialization.clone_from(&level.initialization);
+                    }
+                    if level.media.is_some() {
+                        acc.media.clone_from(&level.media);
+                    }
+                    if level.presentation_time_offset.is_some() {
+                        acc.presentation_time_offset = level.presentation_time_offset;
+                    }
+                    if level.availability_time_offset.is_some() {
+                        acc.availability_time_offset = level.availability_time_offset;
+                    }
+                    if level.availability_time_complete.is_some() {
+                        acc.availability_time_complete = level.availability_time_complete;
+                    }
+                    if !level.timeline.is_empty() {
+                        acc.timeline.clone_from(&level.timeline);
+                    }
+                }
+            }
+        }
+        merged
+    }
+
     pub fn resolve_initialization(
         &self,
         rep_id: &str,
@@ -539,5 +622,6 @@ pub struct Period {
     pub start: Option<IsoDuration>,
     pub duration: Option<IsoDuration>,
     pub base_url: Option<String>,
+    pub segment_template: Option<SegmentTemplate>,
     pub adaptation_sets: Vec<AdaptationSet>,
 }

@@ -174,7 +174,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         let (first_url, body) = driver.setup(url).await?;
         engine.schedule_manifest_at(&first_url, manifest_text(&body)?, now_unix_ms())?;
         let result: DashClientResult<()> = async {
-            while driver.running() {
+            while driver.running()? {
                 if let Some(layer) = driver.take_pending_layer() {
                     // SelectLayer is a best-effort control with no reply channel.
                     // Its candidate is isolated; rejection leaves this session playable.
