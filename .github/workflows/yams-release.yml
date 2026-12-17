@@ -6,7 +6,12 @@ on:
       - .github/workflows/yams-release.yml
   workflow_dispatch:
   push:
+    # Branch previews also work when a stacked PR has no test merge ref.
+    # GitHub does not apply path filters to tags.
+    branches: ["**"]
     tags: ["v[0-9]*"]
+    paths:
+      - .github/workflows/yams-release.yml
 
 permissions:
   contents: read
@@ -21,7 +26,11 @@ defaults:
 
 jobs:
   prepare:
-    if: github.event_name != 'push' || !github.event.deleted
+    # Same-repository branches already have a push run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && !github.event.deleted) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -40,7 +49,8 @@ jobs:
           source = path.read_text()
           manifest = tomllib.loads(source)
           package = manifest["workspace"]["package"]
-          tag = os.environ["GITHUB_REF_NAME"] if os.environ["GITHUB_EVENT_NAME"] == "push" else "v" + package["version"]
+          tag_push = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_TYPE"] == "tag"
+          tag = os.environ["GITHUB_REF_NAME"] if tag_push else "v" + package["version"]
           if not re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag):
               raise SystemExit("Expected vMAJOR.MINOR.PATCH")
           version = tag[1:]
@@ -150,7 +160,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'push' && !github.event.deleted
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     needs: [prepare, package]
     runs-on: ubuntu-24.04
     permissions:

@@ -292,7 +292,7 @@ media-server/
 ./yam_client --help
 ```
 
-推送 `vMAJOR.MINOR.PATCH` 标签会触发[发布工作流](.github/workflows/yams-release.yml)。每个平台都会解压两个程序，核对版本，并用客户端向本机服务端推送 8 帧合成音视频。四个平台全部通过后，工作流将 8 个压缩包和校验文件发布到同一份 Release。手动运行只生成预览包。桌面端继续使用独立的 `analyzer-v*` 标签。
+推送 `vMAJOR.MINOR.PATCH` 标签会触发[发布工作流](.github/workflows/yams-release.yml)。每个平台都会解压两个程序，核对版本，并用客户端向本机服务端推送 8 帧合成音视频。四个平台全部通过后，工作流将 8 个压缩包和校验文件发布到同一份 Release。修改工作流的分支推送和手动运行只生成预览包。桌面端继续使用独立的 `analyzer-v*` 标签。
 
 ### 环境要求
 
