@@ -1,12 +1,12 @@
 use super::{FrameSink, SequencedMediaFrame};
 use crate::errors::{ClientUtilsError, ClientUtilsResult};
-use media_core::delivery::{DeliveryError, DeliveryPolicy, LiveBacklog, Offer, QueueLimits};
+use media_core::delivery::{DeliveryError, DeliveryPolicy, LiveBacklog, Offer};
 use std::{
     collections::VecDeque,
     future::poll_fn,
     pin::Pin,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -20,10 +20,7 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
-            delivery: DeliveryPolicy::Live {
-                limits: QueueLimits::new(180, 8 * 1024 * 1024, Duration::from_secs(3)).unwrap(),
-                recovery_timeout: Duration::from_secs(8),
-            },
+            delivery: DeliveryPolicy::live(),
             cancellation: CancellationToken::new(),
         }
     }
@@ -31,10 +28,7 @@ impl Default for SessionOptions {
 impl SessionOptions {
     pub fn ordered() -> Self {
         Self {
-            delivery: DeliveryPolicy::Ordered {
-                limits: QueueLimits::new(512, 16 * 1024 * 1024, Duration::from_secs(5)).unwrap(),
-                stall_timeout: Duration::from_secs(5),
-            },
+            delivery: DeliveryPolicy::ordered(),
             cancellation: CancellationToken::new(),
         }
     }
@@ -299,7 +293,9 @@ impl<S: FrameSink> DeliveryDriver<S> {
 mod tests {
     use super::*;
     use futures::{pin_mut, poll};
+    use media_core::delivery::QueueLimits;
     use media_core::{MediaFrame, StreamMetadata};
+    use std::time::Duration;
     use tokio::sync::oneshot;
     fn frame(seq: u64) -> SequencedMediaFrame {
         SequencedMediaFrame {

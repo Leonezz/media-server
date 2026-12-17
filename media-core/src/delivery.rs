@@ -62,6 +62,27 @@ pub enum DeliveryPolicy {
     },
 }
 impl DeliveryPolicy {
+    pub const DEFAULT_ORDERED_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Shared playback budgets. Protocol owners choose whether loss is allowed.
+    pub fn live() -> Self {
+        Self::Live {
+            limits: QueueLimits::new(180, 8 * 1024 * 1024, Duration::from_secs(3)).unwrap(),
+            recovery_timeout: Duration::from_secs(8),
+        }
+    }
+
+    pub fn ordered() -> Self {
+        Self::try_ordered(Self::DEFAULT_ORDERED_STALL_TIMEOUT).unwrap()
+    }
+
+    pub fn try_ordered(stall_timeout: Duration) -> Result<Self, InvalidLimits> {
+        Ok(Self::Ordered {
+            limits: QueueLimits::new(512, 16 * 1024 * 1024, stall_timeout)?,
+            stall_timeout,
+        })
+    }
+
     pub fn limits(self) -> QueueLimits {
         match self {
             Self::Live { limits, .. } | Self::Ordered { limits, .. } => limits,
@@ -510,6 +531,29 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn ordered_limits_follow_the_validated_stall_timeout() {
+        let timeout = Duration::from_secs(12);
+        let policy = DeliveryPolicy::try_ordered(timeout).unwrap();
+        assert_eq!(policy.limits().max_age(), timeout);
+        assert_eq!(
+            policy.limits().max_bytes(),
+            DeliveryPolicy::ordered().limits().max_bytes()
+        );
+        assert_eq!(
+            policy.limits().max_frames(),
+            DeliveryPolicy::ordered().limits().max_frames()
+        );
+        assert_eq!(
+            DeliveryPolicy::try_ordered(Duration::ZERO),
+            Err(InvalidLimits)
+        );
+        assert_eq!(
+            DeliveryPolicy::try_ordered(Duration::MAX),
+            Err(InvalidLimits)
+        );
+    }
+
     #[test]
     fn budget_includes_headers_and_non_payload_memory() {
         let now = Instant::now();

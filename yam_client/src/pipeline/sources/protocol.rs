@@ -8,7 +8,7 @@ use dash_client::client::{DashClient, DashClientConfig};
 use hls_client::client::{HlsClient, HlsClientConfig};
 use httpflv_client::client::{HttpFlvClient, HttpFlvClientConfig};
 use httpfmp4_client::client::{HttpFmp4Client, HttpFmp4ClientConfig};
-use media_core::delivery::{DeliveryPolicy, QueueLimits};
+use media_core::delivery::DeliveryPolicy;
 use moq_client::client::{MoqClient, MoqClientConfig, MoqControl};
 use moq_formats::{
     primitives::{GroupId, Location, ObjectId},
@@ -61,6 +61,16 @@ pub fn spawn_protocol_pull_source(
     tap: ClientTap,
     cancel: CancellationToken,
 ) -> ClientResult<MediaSourceHandle> {
+    let delivery = if cfg.ordered {
+        let timeout = cfg
+            .global
+            .idle_timeout
+            .max(DeliveryPolicy::DEFAULT_ORDERED_STALL_TIMEOUT);
+        DeliveryPolicy::try_ordered(timeout)
+            .map_err(client_utils::errors::ClientUtilsError::from)?
+    } else {
+        DeliveryPolicy::live()
+    };
     let (frame_tx, frame_rx) = mpsc::channel(128);
 
     let stop = cancel.child_token();
@@ -68,21 +78,9 @@ pub fn spawn_protocol_pull_source(
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let hard_cancel = CancellationToken::new();
-        let session = if cfg.ordered {
-            let stall_timeout = cfg.global.idle_timeout.max(Duration::from_secs(5));
-            SessionOptions {
-                delivery: DeliveryPolicy::Ordered {
-                    limits: QueueLimits::new(512, 16 * 1024 * 1024, stall_timeout)
-                        .expect("valid ordered queue limits"),
-                    stall_timeout,
-                },
-                cancellation: hard_cancel.clone(),
-            }
-        } else {
-            SessionOptions {
-                cancellation: hard_cancel.clone(),
-                ..Default::default()
-            }
+        let session = SessionOptions {
+            delivery,
+            cancellation: hard_cancel.clone(),
         };
 
         match cfg.protocol {
