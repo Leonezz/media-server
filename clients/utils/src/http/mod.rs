@@ -35,6 +35,46 @@ pub use message::{HttpEndpoint, HttpMethod, HttpRequest, HttpResponseHead, redac
 pub use policy::CredentialScope;
 use policy::{Next, RequestPolicy};
 
+/// Serve a finite sequence of GETs from a loopback fixture. The caller drives
+/// this future alongside the client so a failed assertion cannot leak a task.
+#[cfg(feature = "test-support")]
+pub async fn serve_get_responses(listener: tokio::net::TcpListener, responses: &[(&str, &[u8])]) {
+    serve_get_responses_with(listener, responses, |_| {}).await;
+}
+
+/// Trigger controls at an observed request boundary, before its response.
+#[cfg(feature = "test-support")]
+pub async fn serve_get_responses_with(
+    listener: tokio::net::TcpListener,
+    responses: &[(&str, &[u8])],
+    mut on_request: impl FnMut(&str),
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (target, body) in responses {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let mut len = 0;
+        while !request[..len].ends_with(b"\r\n\r\n") {
+            let n = socket.read(&mut request[len..]).await.unwrap();
+            assert!(n > 0, "missing or oversized request for {target}");
+            len += n;
+        }
+        assert!(
+            request[..len].starts_with(format!("GET {target} HTTP/1.1\r\n").as_bytes()),
+            "expected a GET for {target}"
+        );
+        on_request(target);
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        socket.write_all(&response).await.unwrap();
+    }
+}
+
 #[cfg(feature = "hyper-client")]
 pub type DefaultHttpBackend = hyper_backend::HyperHttpBackend;
 

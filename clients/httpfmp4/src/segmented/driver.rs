@@ -3,7 +3,7 @@
 use std::{
     future::Future,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use tokio::{sync::mpsc, time::timeout};
@@ -17,19 +17,15 @@ use client_utils::{
         ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SequencedMediaFrame,
         SessionOptions,
     },
-    tap::{TapSequencer, WireTap},
+    tap::WireTap,
 };
-use media_core::MediaFrame;
 use mp4_adapter::errors::Mp4AdapterError;
 
 use super::{
-    ByteSliceRange, DEMUX_CHUNK_STEP_BYTES, SegmentedControlState, drain_delivery_interruptible,
-    drain_ready_controls, offer_frames_bounded, recv_control,
+    ByteSliceRange, DEMUX_CHUNK_STEP_BYTES, SegmentContinuation, SegmentedControlState, TrackInput,
+    drain_delivery_interruptible, drain_ready_controls, offer_decoded_prefix, recv_control,
 };
-use crate::{
-    engine::HttpFmp4DemuxEngine,
-    errors::{HttpFmp4ClientError, HttpFmp4ClientResult},
-};
+use crate::errors::{HttpFmp4ClientError, HttpFmp4ClientResult};
 
 pub struct SegmentedConfig<'a> {
     pub session: &'a SessionOptions,
@@ -58,142 +54,9 @@ pub enum SegmentKind {
 pub enum SegmentStreamOutcome {
     Completed,
     Missing,
+    /// A speculative response was superseded or has no usable access point.
+    ProbeRejected,
     Stopped,
-}
-
-/// A complete fragment may repackage the samples of several previously
-/// streamed chunks. Compare decode times per track, never interleaved order
-/// or presentation times (which can go backwards).
-#[derive(Clone, Copy, Default)]
-pub struct MediaProgress {
-    audio: Option<u64>,
-    video: Option<u64>,
-}
-
-impl MediaProgress {
-    /// A new audio rendition must not inherit a video decoder's position.
-    pub fn audio_only(self) -> Self {
-        Self {
-            audio: self.audio,
-            video: None,
-        }
-    }
-
-    /// Merge samples already delivered by an external audio rendition.
-    pub fn include_audio(&mut self, other: Self) {
-        self.audio = self.audio.max(other.audio);
-    }
-
-    fn position(&mut self, frame: &MediaFrame) -> Option<&mut Option<u64>> {
-        match frame {
-            MediaFrame::Audio { .. } => Some(&mut self.audio),
-            MediaFrame::Video { .. } => Some(&mut self.video),
-            _ => None,
-        }
-    }
-}
-
-pub enum SegmentContinuation<'a> {
-    Fresh,
-    Resume {
-        after: MediaProgress,
-        progress: &'a mut MediaProgress,
-    },
-}
-
-impl<'a> SegmentContinuation<'a> {
-    /// Only filter samples already delivered *before* this response. Keep the
-    /// updated watermarks for later responses, including part-to-full promotion.
-    pub fn resume(progress: &'a mut MediaProgress) -> Self {
-        Self::Resume {
-            after: *progress,
-            progress,
-        }
-    }
-
-    fn already_delivered(&mut self, frame: &MediaFrame) -> bool {
-        let Self::Resume { after, .. } = self else {
-            return false;
-        };
-        after
-            .position(frame)
-            .is_some_and(|last| last.is_some_and(|t| frame.get_decode_timestamp_ns() <= t))
-    }
-
-    fn record(&mut self, frame: &MediaFrame) {
-        if let Self::Resume { progress, .. } = self
-            && let Some(last) = progress.position(frame)
-        {
-            *last = (*last).max(Some(frame.get_decode_timestamp_ns()));
-        }
-    }
-}
-
-/// Borrow the selected track for exactly one response. Track selection and
-/// recovery policy stay with its protocol engine.
-pub struct TrackInput<'a> {
-    pub primary: bool,
-    pub require_complete: bool,
-    pub continuation: SegmentContinuation<'a>,
-    pub demux: &'a mut HttpFmp4DemuxEngine,
-    pub sequencer: &'a mut TapSequencer,
-    pub awaiting_video_keyframe: &'a mut bool,
-    pub chunk_counter: Option<&'a mut u64>,
-}
-
-impl TrackInput<'_> {
-    pub fn push<T: WireTap>(
-        &mut self,
-        bytes: &[u8],
-        now: Instant,
-        tap: &mut T,
-        out: &mut Vec<SequencedMediaFrame>,
-    ) -> HttpFmp4ClientResult<()> {
-        let initial = out.len();
-        let init_before = self.demux.init_boxes_received();
-        if let Err(err) = self
-            .demux
-            .push_bytes_with_sequencer(bytes, now, self.sequencer, tap, out)
-        {
-            out.truncate(initial);
-            return Err(err);
-        }
-        if self.demux.init_boxes_received() > init_before
-            && self
-                .demux
-                .file_info()
-                .is_some_and(|info| info.video_codec.is_none())
-        {
-            *self.awaiting_video_keyframe = false;
-        }
-        let mut index = 0;
-        let mut dependent = false;
-        out.retain(|item| {
-            index += 1;
-            if index <= initial {
-                return true;
-            }
-            if self.continuation.already_delivered(&item.frame) {
-                return false;
-            }
-            if *self.awaiting_video_keyframe && matches!(item.frame, MediaFrame::Video { .. }) {
-                if !item.frame.is_video_key_frame() {
-                    dependent = true;
-                    return false;
-                }
-                *self.awaiting_video_keyframe = false;
-            }
-            self.continuation.record(&item.frame);
-            true
-        });
-        if dependent && self.require_complete {
-            return Err(Mp4AdapterError::InvalidFragment(
-                "dependent video at a required random access boundary".into(),
-            )
-            .into());
-        }
-        Ok(())
-    }
 }
 
 pub struct SegmentedDriver<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink> {
@@ -227,8 +90,7 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         })
     }
 
-    /// Controls arriving during a segment are coalesced and applied only before
-    /// the next dispatch. No request can race a layer change.
+    /// Active requests run to a boundary. Only uncommitted probes can be interrupted.
     pub fn running(&mut self) -> ClientUtilsResult<bool> {
         if self.config.session.cancellation.is_cancelled() {
             return Err(ClientUtilsError::Cancelled);
@@ -253,12 +115,10 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
 
     /// Return any unexpired delay when a layer control interrupts a pending reload.
     pub async fn wait_reload(&mut self, delay: Duration) -> ClientUtilsResult<Option<Duration>> {
-        let start = Instant::now();
-        let deadline = tokio::time::Instant::now()
-            .checked_add(delay)
-            .ok_or_else(|| {
-                ClientUtilsError::HttpProtocol("manifest reload exceeds the timer range".into())
-            })?;
+        let start = tokio::time::Instant::now();
+        let deadline = start.checked_add(delay).ok_or_else(|| {
+            ClientUtilsError::HttpProtocol("manifest reload exceeds the timer range".into())
+        })?;
         match wait_with_delivery(
             tokio::time::sleep_until(deadline),
             true,
@@ -380,10 +240,33 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         kind: SegmentKind,
         mut input: TrackInput<'_>,
     ) -> HttpFmp4ClientResult<SegmentStreamOutcome> {
+        input.continuation.start_probe(
+            tokio::time::Instant::now().into_std(),
+            self.config.session.delivery.limits(),
+        );
+        match self.read_segment(url, byte_range, kind, &mut input).await {
+            // The active decoder is still usable until the candidate has
+            // emitted its first access point. Never absorb a Sink failure.
+            Err(SegmentFailure::Response(_)) | Ok(SegmentStreamOutcome::Missing)
+                if !input.continuation.active() =>
+            {
+                Ok(SegmentStreamOutcome::ProbeRejected)
+            }
+            Err(SegmentFailure::Response(err) | SegmentFailure::Session(err)) => Err(err),
+            Ok(outcome) => Ok(outcome),
+        }
+    }
+
+    async fn read_segment(
+        &mut self,
+        url: &Url,
+        byte_range: Option<ByteSliceRange>,
+        kind: SegmentKind,
+        input: &mut TrackInput<'_>,
+    ) -> Result<SegmentStreamOutcome, SegmentFailure> {
         let init_before = input.demux.init_boxes_received();
         let fragments_before = input.demux.fragments_received();
         let samples_before = input.demux.media_samples_received();
-        let idle = self.config.idle_timeout;
         let max_bytes = self.config.max_segment_bytes;
         let expected_range = if let Some(br) = byte_range {
             let len = usize::try_from(br.length).map_err(|_| {
@@ -412,47 +295,52 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             Bytes::new(),
             self.tap.clone(),
         );
-        let Wait::Done(response) = wait_with_delivery(
-            timeout(idle, request),
-            false,
+        let (_, head, mut conn) = match wait_segment_io(
+            request,
+            &input.continuation,
+            &self.config,
             &mut self.delivery,
-            self.config.session,
             &mut self.controls,
             &mut self.state,
         )
         .await?
-        else {
-            return Ok(SegmentStreamOutcome::Stopped);
+        {
+            Wait::Done(response) => response,
+            Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected),
+            Wait::Stopped => return Ok(SegmentStreamOutcome::Stopped),
         };
-        let (_, head, mut conn) =
-            response.map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))??;
         if head.status == 404 && kind == SegmentKind::Media {
             return Ok(SegmentStreamOutcome::Missing);
         }
         if !(head.status == 200 || (byte_range.is_some() && head.status == 206)) {
             return Err(HttpFmp4ClientError::UnexpectedHttpStatus {
                 status: head.status,
-            });
+            }
+            .into());
         }
         let mut raw_body_bytes = 0usize;
-        if input.primary && *input.awaiting_video_keyframe && kind == SegmentKind::Media {
+        if input.primary
+            && input.continuation.active()
+            && *input.awaiting_video_keyframe
+            && kind == SegmentKind::Media
+        {
             self.delivery.require_video_keyframe();
         }
         loop {
-            let Wait::Done(next) = wait_with_delivery(
-                timeout(idle, conn.next_body_chunk()),
-                false,
+            let chunk = match wait_segment_io(
+                conn.next_body_chunk(),
+                &input.continuation,
+                &self.config,
                 &mut self.delivery,
-                self.config.session,
                 &mut self.controls,
                 &mut self.state,
             )
             .await?
-            else {
-                return Ok(SegmentStreamOutcome::Stopped);
-            };
-            let Some(chunk) = next.map_err(|_| HttpFmp4ClientError::ReadIdleTimeout(idle))?? else {
-                break;
+            {
+                Wait::Done(Some(chunk)) => chunk,
+                Wait::Done(None) => break,
+                Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected),
+                Wait::Stopped => return Ok(SegmentStreamOutcome::Stopped),
             };
             if chunk.is_empty() {
                 continue;
@@ -490,9 +378,33 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             for piece in effective_slice.chunks(DEMUX_CHUNK_STEP_BYTES) {
                 self.batch.clear();
                 let previous_init = input.demux.init_boxes_received();
-                input.push(piece, Instant::now(), &mut self.tap, &mut self.batch)?;
+                let was_active = input.continuation.active();
+                // A body and a newer control may become ready in the same poll.
+                if !was_active {
+                    if !self
+                        .running()
+                        .map_err(|err| SegmentFailure::Session(err.into()))?
+                    {
+                        return Ok(SegmentStreamOutcome::Stopped);
+                    }
+                    if self.state.has_pending_layer() {
+                        return Ok(SegmentStreamOutcome::ProbeRejected);
+                    }
+                }
+                let decoded = input.push(
+                    piece,
+                    tokio::time::Instant::now().into_std(),
+                    &mut self.tap,
+                    &mut self.batch,
+                );
+                if !input.continuation.active() {
+                    if input.continuation.rejected() || decoded.is_err() {
+                        return Ok(SegmentStreamOutcome::ProbeRejected);
+                    }
+                    continue;
+                }
                 if input.primary
-                    && input.demux.init_boxes_received() > previous_init
+                    && (!was_active || input.demux.init_boxes_received() > previous_init)
                     && let Some(info) = input.demux.file_info()
                 {
                     self.delivery.set_video_track(info.video_codec.is_some());
@@ -500,15 +412,16 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
                         self.delivery.require_video_keyframe();
                     }
                 }
-                if !self.batch.is_empty()
-                    && !offer_frames_bounded(
-                        &mut self.delivery,
-                        &mut self.batch,
-                        self.config.session,
-                        &mut self.controls,
-                        &mut self.state,
-                    )
-                    .await?
+                if !offer_decoded_prefix(
+                    decoded,
+                    &mut self.delivery,
+                    &mut self.batch,
+                    self.config.session,
+                    &mut self.controls,
+                    &mut self.state,
+                )
+                .await
+                .map_err(SegmentFailure::Session)?
                 {
                     return Ok(SegmentStreamOutcome::Stopped);
                 }
@@ -532,20 +445,21 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
         }
 
         if !input.demux.is_at_box_boundary() {
-            return Err(HttpFmp4ClientError::Mp4Adapter(
-                Mp4AdapterError::InvalidFragment(
+            return Err(
+                HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::InvalidFragment(
                     "truncated ISO BMFF box at end of segment response".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
 
         match kind {
-            SegmentKind::Initialization if input.demux.init_boxes_received() <= init_before => {
-                Err(Mp4AdapterError::InvalidFragment(
+            SegmentKind::Initialization if input.demux.init_boxes_received() <= init_before => Err(
+                HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::InvalidFragment(
                     "empty or missing moov in initialization segment".into(),
-                )
-                .into())
-            }
+                ))
+                .into(),
+            ),
             SegmentKind::Media
                 if input.demux.fragments_received() <= fragments_before
                     || input.demux.media_samples_received() <= samples_before =>
@@ -554,6 +468,59 @@ impl<'a, 'ctrl, B: HttpClientBackend, T: WireTap, S: FrameSink>
             }
             _ => Ok(SegmentStreamOutcome::Completed),
         }
+    }
+}
+
+// Distinguish where an error came from. Network reads and a user-provided
+// Sink can both return ClientUtilsError::Io.
+enum SegmentFailure {
+    Response(HttpFmp4ClientError),
+    Session(HttpFmp4ClientError),
+}
+
+impl From<HttpFmp4ClientError> for SegmentFailure {
+    fn from(error: HttpFmp4ClientError) -> Self {
+        Self::Response(error)
+    }
+}
+
+impl From<ClientUtilsError> for SegmentFailure {
+    fn from(error: ClientUtilsError) -> Self {
+        Self::Response(error.into())
+    }
+}
+
+async fn wait_segment_io<O, S: FrameSink>(
+    operation: impl Future<Output = ClientUtilsResult<O>>,
+    continuation: &SegmentContinuation<'_>,
+    config: &SegmentedConfig<'_>,
+    delivery: &mut DeliveryDriver<&mut S>,
+    controls: &mut Option<&mut mpsc::Receiver<ClientControl>>,
+    state: &mut SegmentedControlState,
+) -> Result<Wait<O>, SegmentFailure> {
+    let limit =
+        continuation.read_timeout(tokio::time::Instant::now().into_std(), config.idle_timeout);
+    if limit.is_zero() {
+        return Err(HttpFmp4ClientError::ReadIdleTimeout(limit).into());
+    }
+    let result = wait_with_delivery(
+        timeout(limit, operation),
+        !continuation.active(),
+        delivery,
+        config.session,
+        controls,
+        state,
+    )
+    .await
+    .map_err(|err| SegmentFailure::Session(err.into()))?;
+    match result {
+        Wait::Done(value) => {
+            Ok(Wait::Done(value.map_err(|_| {
+                HttpFmp4ClientError::ReadIdleTimeout(limit)
+            })??))
+        }
+        Wait::LayerSwitch => Ok(Wait::LayerSwitch),
+        Wait::Stopped => Ok(Wait::Stopped),
     }
 }
 
@@ -572,6 +539,7 @@ async fn wait_with_delivery<O, S: FrameSink>(
     state: &mut SegmentedControlState,
 ) -> ClientUtilsResult<Wait<O>> {
     tokio::pin!(operation);
+    let mut completed = None;
     loop {
         if session.cancellation.is_cancelled() {
             return Err(ClientUtilsError::Cancelled);
@@ -582,6 +550,12 @@ async fn wait_with_delivery<O, S: FrameSink>(
         if interruptible && state.has_pending_layer() {
             return Ok(Wait::LayerSwitch);
         }
+        // Polling the HTTP operation can itself make cancellation or a
+        // replacement ready. Apply the same guard before returning its
+        // result, including an error, without polling a completed future.
+        if let Some(output) = completed {
+            return Ok(Wait::Done(output));
+        }
         tokio::select! {
             _ = session.cancellation.cancelled() => return Err(ClientUtilsError::Cancelled),
             command = recv_control(controls) => {
@@ -590,7 +564,7 @@ async fn wait_with_delivery<O, S: FrameSink>(
             result = delivery.progress() => {
                 if result? == DeliveryProgress::ConsumerClosed { return Ok(Wait::Stopped); }
             }
-            output = &mut operation => return Ok(Wait::Done(output)),
+            output = &mut operation => completed = Some(output),
         }
     }
 }
@@ -615,5 +589,137 @@ async fn read_manifest<C: HttpClientConnection>(
             .into());
         }
         acc.extend_from_slice(&chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::segmented::{AccessPointProbe, tests::build_240_frame_4s_60fps_batch};
+
+    #[tokio::test]
+    async fn an_interrupt_queued_by_the_final_poll_precedes_the_candidate_response() {
+        let session = SessionOptions::ordered();
+        let (mut sink, _rx) = client_utils::sink::frame_channel(1);
+        let mut delivery = DeliveryDriver::new(&mut sink, session.delivery, false).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut state = SegmentedControlState::default();
+        for status in [200, 404, 500] {
+            let response = async {
+                tx.try_send(ClientControl::SelectLayer("replacement".into()))
+                    .unwrap();
+                status
+            };
+            let result = wait_with_delivery(
+                response,
+                true,
+                &mut delivery,
+                &session,
+                &mut Some(&mut rx),
+                &mut state,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Wait::LayerSwitch));
+            assert_eq!(state.take_pending_layer(), Some(Some("replacement".into())));
+        }
+        let cancelled = wait_with_delivery(
+            async {
+                session.cancellation.cancel();
+            },
+            true,
+            &mut delivery,
+            &session,
+            &mut Some(&mut rx),
+            &mut state,
+        )
+        .await;
+        assert!(matches!(cancelled, Err(ClientUtilsError::Cancelled)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speculative_reads_share_one_deadline_and_only_response_errors_can_fall_back() {
+        let session = SessionOptions::ordered();
+        let config = SegmentedConfig {
+            session: &session,
+            extra_headers: &[],
+            manifest_accept: "",
+            segment_accept: "",
+            idle_timeout: Duration::from_secs(30),
+            max_manifest_bytes: 1024,
+            max_segment_bytes: 1024,
+        };
+        let mut sink = Box::pin(futures::sink::unfold(
+            (),
+            |(), _: SequencedMediaFrame| async {
+                Err::<(), _>(ClientUtilsError::Io(std::io::Error::other("sink")))
+            },
+        ));
+        let mut delivery = DeliveryDriver::new(&mut sink, session.delivery, false).unwrap();
+        let mut probe = AccessPointProbe::default();
+        let mut input = SegmentContinuation::default().with_access_point_probe(&mut probe);
+        let start = tokio::time::Instant::now();
+        let limits = session.delivery.limits();
+        input.start_probe(start.into_std(), limits);
+        let mut state = SegmentedControlState::default();
+        let mut control = None;
+        let disconnect =
+            async { Err::<(), _>(ClientUtilsError::Io(std::io::Error::other("body"))) };
+        let network = wait_segment_io(
+            disconnect,
+            &input,
+            &config,
+            &mut delivery,
+            &mut control,
+            &mut state,
+        )
+        .await;
+        assert!(matches!(
+            network,
+            Err(SegmentFailure::Response(HttpFmp4ClientError::ClientUtils(
+                ClientUtilsError::Io(_)
+            )))
+        ));
+
+        // The same error while draining the old layer is terminal for the session.
+        delivery
+            .offer(build_240_frame_4s_60fps_batch().remove(0))
+            .unwrap();
+        let sink_failure = wait_segment_io::<(), _>(
+            std::future::pending(),
+            &input,
+            &config,
+            &mut delivery,
+            &mut control,
+            &mut state,
+        )
+        .await;
+        assert!(matches!(
+            sink_failure,
+            Err(SegmentFailure::Session(HttpFmp4ClientError::ClientUtils(
+                ClientUtilsError::Io(_)
+            )))
+        ));
+
+        let (mut sink, _rx) = client_utils::sink::frame_channel(1);
+        let mut delivery = DeliveryDriver::new(&mut sink, session.delivery, false).unwrap();
+        tokio::time::advance(limits.max_age() / 2).await;
+        input.start_probe(tokio::time::Instant::now().into_std(), limits);
+        let stale = wait_segment_io::<(), _>(
+            std::future::pending(),
+            &input,
+            &config,
+            &mut delivery,
+            &mut control,
+            &mut state,
+        )
+        .await;
+        assert!(matches!(
+            stale,
+            Err(SegmentFailure::Response(
+                HttpFmp4ClientError::ReadIdleTimeout(_)
+            ))
+        ));
+        assert_eq!(start.elapsed(), limits.max_age());
     }
 }

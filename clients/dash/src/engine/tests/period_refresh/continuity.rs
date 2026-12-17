@@ -76,6 +76,30 @@ fn publishing_an_announced_successor_does_not_reset_an_active_anonymous_period()
 }
 
 #[test]
+fn an_announced_period_published_as_a_timeline_is_not_an_evicted_period() {
+    let first = timeline_period(
+        r#"start="PT0S" duration="PT2S""#,
+        "p0",
+        1,
+        r#"<S t="0" d="1" r="1"/>"#,
+    );
+    let announced = timeline_period(r#"start="PT2S""#, "p1", 1, "")
+        .replace("<SegmentTimeline></SegmentTimeline>", "")
+        .replace(r#"timescale="1""#, r#"timescale="1" duration="1""#);
+    let published = timeline_period(r#"start="PT2S""#, "p1", 1, r#"<S t="0" d="1"/>"#);
+    for ordered in [true, false] {
+        let mut e = engine(ordered);
+        refresh(&mut e, 1500, AST, &format!("{first}{announced}")).unwrap();
+        take_segment(&mut e, "/p0-1.m4s");
+        take_segment(&mut e, "/p0-2.m4s");
+        refresh(&mut e, 3500, AST, &published).unwrap();
+        take_segment(&mut e, "/p1-1.m4s");
+        assert_eq!(e.segments_skipped(), 0);
+        assert_eq!(e.evicted_period_offset_secs, Some(2.0));
+    }
+}
+
+#[test]
 fn preflight_charges_only_the_new_period_after_a_long_period_slides_out() {
     let mut e = engine(true);
     let first = timeline_period(
@@ -176,25 +200,25 @@ fn anonymous_sliding_window_tsbd_and_predecessor_guards_reject_newly_appended_eq
     //    `P0` evicts leaving `[P1 (3 segs), P2 (3 segs)]` where `P2` has >= segments as `P1`'s
     //    previous snapshot (2 segs)! With `AST` + `timeShiftBufferDepth="PT4S"` at `t = 8.5s`,
     //    `P0` (`[0..3s)`) ended before `8.5 - 4.0 = 4.5s`, so `P1` MUST match `idx = 0` (NOT `P2`)!
-    let clock_tsbd = r#"availabilityStartTime="1970-01-01T00:00:00Z" timeShiftBufferDepth="PT4S""#;
     let p_two = timeline_period(r#"duration="PT3S""#, "seg", 1, r#"<S t="0" d="1" r="1"/>"#);
     let p_three = timeline_period(r#"duration="PT3S""#, "seg", 1, r#"<S t="0" d="1" r="2"/>"#);
 
-    let mut e = engine(true);
-    refresh(&mut e, 4_500, clock_tsbd, &format!("{p_three}{p_two}")).unwrap();
-    take_segment(&mut e, "/seg-1.m4s");
-    take_segment(&mut e, "/seg-2.m4s");
-    assert_eq!(e.active_period_idx, 1);
-
-    // At t = 8.5s, P0 slid out and P2 ALREADY has 3 segments (`r="2"` >= P1's old `r="1"`!).
-    refresh(&mut e, 8_500, clock_tsbd, &format!("{p_three}{p_three}")).unwrap();
-    assert_eq!(e.active_period_idx, 0);
-    // Delivers P1's remaining seg-3, THEN advances into P2 for seg-1..=3!
-    for n in [3, 1, 2, 3] {
-        take_segment(&mut e, &format!("/seg-{n}.m4s"));
+    // [0, 3) is out of the window at its exact lower bound as well as just after.
+    for (now, depth) in [(8500, "4"), (9000, "6"), (9001, "6"), (9200, "6.2")] {
+        let clock = format!(r#"{AST} timeShiftBufferDepth="PT{depth}S""#);
+        let mut e = engine(true);
+        refresh(&mut e, 5000, &clock, &format!("{p_three}{p_two}")).unwrap();
+        take_segment(&mut e, "/seg-1.m4s");
+        take_segment(&mut e, "/seg-2.m4s");
+        assert_eq!(e.active_period_idx, 1);
+        refresh(&mut e, now, &clock, &format!("{p_three}{p_three}")).unwrap();
+        assert_eq!(e.active_period_idx, 0, "wall clock {now} ms");
+        for n in [3, 1, 2, 3] {
+            take_segment(&mut e, &format!("/seg-{n}.m4s"));
+        }
+        assert_eq!(e.active_period_idx, 1);
+        assert_eq!(e.segments_skipped(), 0);
     }
-    assert_eq!(e.active_period_idx, 1);
-    assert_eq!(e.segments_skipped(), 0);
 
     // 2. Without `timeShiftBufferDepth`, `same_predecessor` disambiguates `P0` vs `P1` via
     //    `startNumber` / timeline coverage (`P0` had slid to `startNumber=2..=3`, whereas `P1` has `1..=3`)

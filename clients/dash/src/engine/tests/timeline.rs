@@ -47,7 +47,9 @@ fn dash_engine_dynamic_number_template_advances_across_wall_clock() {
             chunked: false,
         }
     );
-    engine.note_segment_fetched(DashTrackRole::Primary, 2);
+    engine
+        .note_segment_fetched(DashTrackRole::Primary, 2)
+        .unwrap();
 
     let s3 = engine.next_action().unwrap();
     assert_eq!(
@@ -59,7 +61,9 @@ fn dash_engine_dynamic_number_template_advances_across_wall_clock() {
             chunked: false,
         }
     );
-    engine.note_segment_fetched(DashTrackRole::Primary, 3);
+    engine
+        .note_segment_fetched(DashTrackRole::Primary, 3)
+        .unwrap();
     assert!(matches!(
         engine.next_action().unwrap(),
         DashAction::WaitThenReload { .. }
@@ -81,7 +85,9 @@ fn dash_engine_dynamic_number_template_advances_across_wall_clock() {
             chunked: false,
         }
     );
-    engine.note_segment_fetched(DashTrackRole::Primary, 4);
+    engine
+        .note_segment_fetched(DashTrackRole::Primary, 4)
+        .unwrap();
     let s5 = engine.next_action().unwrap();
     assert_eq!(
         s5,
@@ -148,7 +154,7 @@ fn dash_engine_expands_negative_repeat_timeline_and_multi_period() {
                 ..
             } => {
                 fetched_urls.push(u.path().to_owned());
-                engine.note_segment_fetched(role, number);
+                engine.note_segment_fetched(role, number).unwrap();
             }
             other => panic!("unexpected action in static multi-period MPD: {other:?}"),
         }
@@ -608,16 +614,22 @@ fn period_segment_template_hierarchy_inheritance_and_zero_based_or_late_track_pe
         </AdaptationSet>
       </Period>
     </MPD>"#;
-    let mut e_zb = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
-        .with_require_complete(true);
-    e_zb.schedule_manifest_at(&url, zero_based_slid, 5_500)
-        .unwrap();
-    take_segment(&mut e_zb, "/dash/p0-1.m4s");
-    take_segment(&mut e_zb, "/dash/p0-2.m4s");
-    e_zb.schedule_manifest_at(&url, zero_based_slid, 8_500)
-        .unwrap();
-    take_segment(&mut e_zb, "/dash/p1-0.m4s");
-    assert_eq!(e_zb.active_period_id.as_deref(), Some("p1"));
+    // A much longer first GOP can be evicted, too. The retained timeline
+    // still reaches exactly the same Period boundary in both cases.
+    for (first, duration) in [(2100, 2000), (4100, 1000)] {
+        let mpd = zero_based_slid.replace(
+            r#"<S t="2100" d="2000" r="1"/>"#,
+            &format!(r#"<S t="{first}" d="{duration}" r="1"/>"#),
+        );
+        let mut e = DashPullEngine::new(DashPullMode::StandardSegments, None, Default::default())
+            .with_require_complete(true);
+        e.schedule_manifest_at(&url, &mpd, 5_500).unwrap();
+        take_segment(&mut e, "/dash/p0-1.m4s");
+        take_segment(&mut e, "/dash/p0-2.m4s");
+        e.schedule_manifest_at(&url, &mpd, 8_500).unwrap();
+        take_segment(&mut e, "/dash/p1-0.m4s");
+        assert_eq!(e.active_period_id.as_deref(), Some("p1"));
+    }
 
     // 3. Issue #18.2: Multi-AdaptationSet Period with late-starting Video (`t="4000" d="1000"`, `startNumber="1"`)
     //    and early Audio (`t="0" d="1000" r="5"`, `startNumber="1"`) inside `<Period duration="PT6S">`:

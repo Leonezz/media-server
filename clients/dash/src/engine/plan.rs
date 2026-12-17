@@ -88,8 +88,9 @@ impl DashPullEngine {
             let prior_primary = (active == Some(period_idx))
                 .then_some(self.primary.schedule.extent)
                 .flatten();
-            let period_origin = resolve_period_origin(&primary, audio.as_ref(), prior_primary);
             let clock = PeriodClock::new(mpd, period_idx, now_unix_ms, base_offset, published);
+            let period_origin =
+                resolve_period_origin(clock, &primary, audio.as_ref(), prior_primary);
             let mut primary_can_join = false;
             let mut audio_has_segments = audio.is_none();
             for (idx, selected) in [Some(&primary), audio.as_ref()]
@@ -226,8 +227,12 @@ impl DashPullEngine {
         let clock_elapsed = clock.elapsed;
         let mut primary = self.primary.schedule.clone();
         let mut audio = self.audio.as_ref().map(|track| track.schedule.clone());
-        let period_origin =
-            resolve_period_origin(&primary_source, audio_source.as_ref(), primary.extent);
+        let period_origin = resolve_period_origin(
+            clock,
+            &primary_source,
+            audio_source.as_ref(),
+            primary.extent,
+        );
         let mut join_anchor = self.join_anchor;
         let mut skipped = 0;
         let continuing = primary.initial_sync_done;
@@ -387,7 +392,7 @@ fn reload_delay(seconds: f64) -> DashClientResult<Duration> {
 
 pub(super) struct TrackSchedulePlan {
     skipped: u64,
-    init_url: Option<Url>,
+    pub(super) init_url: Option<Url>,
     pub(super) segments: Vec<DashAction>,
     ll_cte: bool,
     target_seg_secs: f64,

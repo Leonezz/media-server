@@ -47,8 +47,12 @@ fn dash_engine_selects_representation_and_prunes_consumed_window() {
         Some("l".to_owned()),
         Fmp4StreamDemuxConfig::default(),
     );
-    engine.note_segment_fetched(DashTrackRole::Primary, 1);
-    engine.note_segment_fetched(DashTrackRole::Primary, 10);
+    engine
+        .note_segment_fetched(DashTrackRole::Primary, 1)
+        .unwrap();
+    engine
+        .note_segment_fetched(DashTrackRole::Primary, 10)
+        .unwrap();
 
     let url = Url::parse("http://127.0.0.1:8000/dash/v1/live/s/manifest.mpd?token=abc").unwrap();
     let mpd = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -237,7 +241,7 @@ fn dash_engine_demuxes_separate_video_and_audio_adaptation_sets_without_moov_clo
                     .push(payload, now, &mut tap, &mut out)
                     .unwrap();
                 assert!(engine.track_input(role, false).demux.is_at_box_boundary());
-                engine.note_segment_fetched(role, number);
+                engine.note_segment_fetched(role, number).unwrap();
             }
             other => panic!("unexpected action: {other:?}"),
         }
@@ -295,9 +299,10 @@ fn take_segment(engine: &mut DashPullEngine, expected: &str) {
         panic!("expected {expected}, got {action:?}")
     };
     assert_eq!(url.path(), expected);
-    engine.note_segment_fetched(role, number);
+    engine.note_segment_fetched(role, number).unwrap();
 }
 
+mod access_point;
 mod layer_switch;
 mod period_refresh;
 mod recovery;

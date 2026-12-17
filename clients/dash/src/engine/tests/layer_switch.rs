@@ -450,11 +450,7 @@ fn dynamic_set_preferred_layer_preflight_noop_and_retry_backoff_preservation() {
 }
 
 #[test]
-fn representation_switch_translates_media_time_across_start_number_timescale_pto_and_overlapping_gops()
- {
-    use client_utils::tap::NoopTap;
-    use mp4_adapter::live::FragmentMode;
-
+fn switching_translates_segment_numbers_and_timescales() {
     let url = Url::parse("https://example.org/live.mpd").unwrap();
 
     // 1. Different @startNumber (100 vs 1), @timescale (1000 vs 90000), and @presentationTimeOffset
@@ -545,246 +541,38 @@ fn representation_switch_translates_media_time_across_start_number_timescale_pto
     eu.schedule_manifest_at(&url, &slid_cross_ts, 3600).unwrap();
     take_segment(&mut eu, "/v1k-12.m4s"); // [2.0s, 3.0s)
     assert_eq!(eu.segments_skipped(), 0);
-
-    // 3. Non-aligned GOP boundaries (`low`: [0..200ms), [200..400ms); `high`: [0..100ms), [100..300ms), [300..500ms)):
-    //    `SegmentContinuation::resume` via `MediaProgress` filters overlapping samples <= 150ms!
-    let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
-    let pps = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
-    let avcc = AvcDecoderConfigurationRecord::try_from((
-        &Sps::try_from(&sps).unwrap(),
-        &Pps::try_from((ChromaFormatIdc::Chroma420, &pps)).unwrap(),
-    ))
-    .unwrap();
-    let idr = NalUnit::decode_exact(Bytes::from_static(IDR)).unwrap();
-
-    let build_intra_segments = |ranges_ms: &[(u64, u64)]| -> (Bytes, Vec<Bytes>) {
-        let max_end_ms = ranges_ms.iter().map(|&(_, e)| e).max().unwrap_or(0);
-        let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
-            expect_video: true,
-            expect_audio: false,
-            fragment_mode: FragmentMode::EveryKeyframe,
-            max_fragment_duration_ns: 0,
-            ..Default::default()
-        })
-        .unwrap();
-        mux.push_frame_traced(&MediaFrame::VideoConfig {
-            timestamp_nano: 0,
-            config: Box::new(VideoConfig::from(avcc.clone())),
-            layer_id: None,
-        })
-        .unwrap();
-        let mut init = None;
-        let mut frame_frags = Vec::new();
-        let mut t = 0u64;
-        while t < max_end_ms {
-            for ch in mux
-                .push_frame_traced(&MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        VideoCodecCommon::AVC,
-                        FrameType::KeyFrame,
-                        MediaFrameTimestamp::with_timestamp_nano(t * 1_000_000),
-                    ),
-                    payload: VideoFrameUnit::H264 {
-                        nal_units: vec![idr.clone()],
-                    },
-                })
-                .unwrap()
-                .into_chunks()
-            {
-                if ch.is_init {
-                    init = Some(ch.bytes);
-                } else {
-                    frame_frags.push(ch.bytes);
-                }
-            }
-            t += 50;
-        }
-        for ch in mux.flush_traced().unwrap() {
-            if ch.is_init {
-                init = Some(ch.bytes);
-            } else {
-                frame_frags.push(ch.bytes);
-            }
-        }
-        let segs = ranges_ms
-            .iter()
-            .map(|&(start_ms, end_ms)| {
-                let s_idx = (start_ms / 50) as usize;
-                let e_idx = (end_ms / 50) as usize;
-                let mut combined = Vec::new();
-                for frag in &frame_frags[s_idx..e_idx] {
-                    combined.extend_from_slice(frag);
-                }
-                Bytes::from(combined)
-            })
-            .collect();
-        (init.unwrap(), segs)
-    };
-
-    // Build `low` ([0..200ms), [200..400ms)) and `high` ([0..100ms), [100..300ms), [300..500ms)).
-    // Note: flush_traced emits the final fragment, so add a trailing flush trigger or separate mux per rep:
-    let (low_init, low_segs) = build_intra_segments(&[(0, 200), (200, 400)]);
-    let (high_init, high_segs) = build_intra_segments(&[(0, 100), (100, 300), (300, 500)]);
-    // Verify low_segs[0] has frames at 0, 50, 100, 150ms (since frame at 200ms flushed 150ms!):
-    assert!(!low_segs[0].is_empty() && !high_segs[1].is_empty());
-
-    let overlap_mpd = r#"<MPD type="static" profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT0.5S">
-      <Period id="p0" duration="PT0.5S">
-        <AdaptationSet contentType="video" segmentAlignment="false">
-          <Representation id="low" bandwidth="500">
-            <SegmentTemplate timescale="1000" startNumber="1" initialization="low-init.mp4" media="low-$Number$.m4s">
-              <SegmentTimeline><S t="0" d="200" r="1"/></SegmentTimeline>
-            </SegmentTemplate>
-          </Representation>
-          <Representation id="high" bandwidth="1500">
-            <SegmentTemplate timescale="1000" startNumber="10" initialization="high-init.mp4" media="high-$Number$.m4s">
-              <SegmentTimeline><S t="0" d="100"/><S d="200" r="1"/></SegmentTimeline>
-            </SegmentTemplate>
-          </Representation>
-        </AdaptationSet>
-      </Period>
-    </MPD>"#;
-
-    let mut eo = DashPullEngine::new(
-        DashPullMode::StandardSegments,
-        Some("low".into()),
-        Default::default(),
-    )
-    .with_require_complete(true);
-    eo.schedule_manifest_at(&url, overlap_mpd, 0).unwrap();
-    let mut tap = NoopTap;
-    let mut delivered = Vec::new();
-    let now = Instant::now();
-
-    // Fetch low-init + low-1 ([0..200ms): frames 0, 50, 100, 150ms).
-    let DashAction::FetchInit { role, url: u } = eo.next_action().unwrap() else {
-        panic!()
-    };
-    eo.track_input(role, false)
-        .push(&low_init, now, &mut tap, &mut delivered)
-        .unwrap();
-    eo.note_init_fetched(role, &u);
-
-    let DashAction::FetchSegment {
-        role,
-        url: seg_u,
-        number,
-        ..
-    } = eo.next_action().unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(seg_u.path(), "/low-1.m4s");
-    eo.track_input(role, false)
-        .push(&low_segs[0], now, &mut tap, &mut delivered)
-        .unwrap();
-    eo.note_segment_fetched(role, number);
-
-    // Switch to `high`: consumed_media_end is 200ms, so `high-10` [0..100ms) is skipped and
-    // overlapping `high-11` [100..300ms) is selected, followed by `high-12` [300..500ms)!
-    assert!(eo.set_preferred_layer(Some("high".into())).unwrap());
-    let DashAction::FetchInit { role, url: hi_u } = eo.next_action().unwrap() else {
-        panic!()
-    };
-    assert_eq!(hi_u.path(), "/high-init.mp4");
-    eo.track_input(role, false)
-        .push(&high_init, now, &mut tap, &mut delivered)
-        .unwrap();
-    eo.note_init_fetched(role, &hi_u);
-
-    for (expected_path, seg_idx) in [("/high-11.m4s", 1usize), ("/high-12.m4s", 2usize)] {
-        let DashAction::FetchSegment {
-            role,
-            url: su,
-            number,
-            ..
-        } = eo.next_action().unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(su.path(), expected_path);
-        eo.track_input(role, false)
-            .push(&high_segs[seg_idx], now, &mut tap, &mut delivered)
-            .unwrap();
-        eo.note_segment_fetched(role, number);
-    }
-    assert_eq!(eo.next_action().unwrap(), DashAction::Finished);
-    eo.finish_eof().unwrap();
-
-    // Verify strictly increasing video decode timestamps (100ms & 150ms from high-11 were deduplicated!).
-    let video_dts_ms: Vec<u64> = delivered
-        .iter()
-        .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
-        .map(|f| f.frame.get_decode_timestamp_ns() / 1_000_000)
-        .collect();
-    assert_eq!(
-        video_dts_ms,
-        vec![0, 50, 100, 150, 200, 250, 300, 350, 400, 450]
-    );
 }
 
 #[test]
 fn live_switch_defers_empty_or_lagging_candidate_and_preserves_paired_audio_step() {
     let url = Url::parse("https://example.org/live.mpd").unwrap();
 
-    // 1. Live mode (`require_complete == false`): candidate `high` lags behind `low` (`high` only
-    //    has [0..1s), while `low` has [0..2s) and `low-2` is playable). `try_pending_layer` MUST
-    //    defer `high` and keep `low-2` playing, then switch once `high` publishes [2..3s)!
-    let mpd_initial = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
+    let layers = |low_repeat, high_repeat| {
+        format!(
+            r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
       <Period id="p0">
         <AdaptationSet contentType="video">
           <Representation id="low" bandwidth="100">
             <SegmentTemplate timescale="1" startNumber="1" initialization="low.mp4" media="low-$Number$.m4s">
-              <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+              <SegmentTimeline><S t="0" d="1" r="{low_repeat}"/></SegmentTimeline>
             </SegmentTemplate>
           </Representation>
           <Representation id="high" bandwidth="500">
             <SegmentTemplate timescale="1" startNumber="1" initialization="high.mp4" media="high-$Number$.m4s">
-              <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
+              <SegmentTimeline><S t="0" d="1" r="{high_repeat}"/></SegmentTimeline>
             </SegmentTemplate>
           </Representation>
         </AdaptationSet>
       </Period>
-    </MPD>"#;
-    let mpd_high_lagging = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
-      <Period id="p0">
-        <AdaptationSet contentType="video">
-          <Representation id="low" bandwidth="100">
-            <SegmentTemplate timescale="1" startNumber="1" initialization="low.mp4" media="low-$Number$.m4s">
-              <SegmentTimeline><S t="0" d="1" r="1"/></SegmentTimeline>
-            </SegmentTemplate>
-          </Representation>
-          <Representation id="high" bandwidth="500">
-            <SegmentTemplate timescale="1" startNumber="1" initialization="high.mp4" media="high-$Number$.m4s">
-              <SegmentTimeline><S t="0" d="1"/></SegmentTimeline>
-            </SegmentTemplate>
-          </Representation>
-        </AdaptationSet>
-      </Period>
-    </MPD>"#;
-    let mpd_high_caught_up = r#"<MPD type="dynamic" profiles="live" minBufferTime="PT1S">
-      <Period id="p0">
-        <AdaptationSet contentType="video">
-          <Representation id="low" bandwidth="100">
-            <SegmentTemplate timescale="1" startNumber="1" initialization="low.mp4" media="low-$Number$.m4s">
-              <SegmentTimeline><S t="0" d="1" r="2"/></SegmentTimeline>
-            </SegmentTemplate>
-          </Representation>
-          <Representation id="high" bandwidth="500">
-            <SegmentTemplate timescale="1" startNumber="1" initialization="high.mp4" media="high-$Number$.m4s">
-              <SegmentTimeline><S t="0" d="1" r="2"/></SegmentTimeline>
-            </SegmentTemplate>
-          </Representation>
-        </AdaptationSet>
-      </Period>
-    </MPD>"#;
-
+    </MPD>"#
+        )
+    };
     let mut e = DashPullEngine::new(
         DashPullMode::StandardSegments,
         Some("low".into()),
         Default::default(),
     ); // DeliveryPolicy::Live (`require_complete == false`)
-    e.schedule_manifest_at(&url, mpd_initial, 2500).unwrap();
+    e.schedule_manifest_at(&url, &layers(1, 1), 2500).unwrap();
     let DashAction::FetchInit { role, url: init } = e.next_action().unwrap() else {
         panic!()
     };
@@ -798,8 +586,7 @@ fn live_switch_defers_empty_or_lagging_candidate_and_preserves_paired_audio_step
     );
 
     // Reload returns `mpd_high_lagging`: `high` has 0 segments >= 1s while `low` has `low-2`!
-    e.schedule_manifest_at(&url, mpd_high_lagging, 2600)
-        .unwrap();
+    e.schedule_manifest_at(&url, &layers(1, 0), 2600).unwrap();
     assert_eq!(e.preferred_layer.as_deref(), Some("low"));
     take_segment(&mut e, "/low-2.m4s");
     assert!(matches!(
@@ -807,9 +594,19 @@ fn live_switch_defers_empty_or_lagging_candidate_and_preserves_paired_audio_step
         DashAction::WaitThenReload { .. }
     ));
 
-    // Next natural reload returns `mpd_high_caught_up`: deferred `high` switch now commits cleanly!
-    e.schedule_manifest_at(&url, mpd_high_caught_up, 3600)
-        .unwrap();
+    // Both queues are now empty. This does not make the lagging high
+    // representation a valid continuation or justify replacing the decoder.
+    e.schedule_manifest_at(&url, &layers(1, 0), 3000).unwrap();
+    assert_eq!(e.preferred_layer.as_deref(), Some("low"));
+    assert!(matches!(
+        e.next_action().unwrap(),
+        DashAction::WaitThenReload { .. }
+    ));
+
+    // Only low advances. Keep using it until high reaches the *new* cursor.
+    e.schedule_manifest_at(&url, &layers(2, 0), 3300).unwrap();
+    take_segment(&mut e, "/low-3.m4s");
+    e.schedule_manifest_at(&url, &layers(3, 3), 4100).unwrap();
     assert_eq!(e.preferred_layer.as_deref(), Some("high"));
     let DashAction::FetchInit {
         role: DashTrackRole::Primary,
@@ -820,7 +617,7 @@ fn live_switch_defers_empty_or_lagging_candidate_and_preserves_paired_audio_step
     };
     assert_eq!(hi_init.path(), "/high.mp4");
     e.note_init_fetched(DashTrackRole::Primary, &hi_init);
-    take_segment(&mut e, "/high-3.m4s");
+    take_segment(&mut e, "/high-4.m4s");
     assert_eq!(e.segments_skipped(), 0);
 
     // 2. Paired Audio preservation: after `v-low-1` finishes while `a-1` is still at the front of

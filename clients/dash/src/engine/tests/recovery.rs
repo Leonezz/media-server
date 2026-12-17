@@ -430,7 +430,8 @@ fn dash_live_sliding_window_large_sequence_jump_advances_watermark_in_o_window()
         ));
         live.note_init_fetched(DashTrackRole::Primary, &init_url);
         while let DashAction::FetchSegment { number, .. } = live.next_action().unwrap() {
-            live.note_segment_fetched(DashTrackRole::Primary, number);
+            live.note_segment_fetched(DashTrackRole::Primary, number)
+                .unwrap();
         }
         assert!(live.primary.schedule.consumed_segments.len() <= 3);
 
@@ -466,7 +467,9 @@ fn dash_live_sliding_window_large_sequence_jump_advances_watermark_in_o_window()
         };
         ordered.note_init_fetched(DashTrackRole::Primary, &init_url);
         while let DashAction::FetchSegment { number, .. } = ordered.next_action().unwrap() {
-            ordered.note_segment_fetched(DashTrackRole::Primary, number);
+            ordered
+                .note_segment_fetched(DashTrackRole::Primary, number)
+                .unwrap();
         }
         let err = ordered
             .schedule_manifest_at(&url, &w1, (jumped_start + 10) as i64 * 1_000)
@@ -513,7 +516,7 @@ fn period_eviction_settles_retry_on_either_track_even_after_a_layer_change() {
                     engine.schedule_missing_segment(role, number).unwrap();
                     break;
                 }
-                engine.note_segment_fetched(role, number);
+                engine.note_segment_fetched(role, number).unwrap();
             }
             assert!(engine.has_pending_retry());
             if failed == DashTrackRole::Audio {
@@ -1054,18 +1057,31 @@ fn anonymous_periods_without_start_zero_segment_init_skip_and_static_retry_switc
         Some(DashAction::WaitThenReload { .. })
     ));
 
-    // Switching to `good_high` during pending retry succeeds and preserves the pending `WaitThenReload`!
+    // A valid switch keeps the old decoder and retry deadline until the
+    // refreshed MPD confirms the candidate can take over.
     assert!(
         retry_eng
             .set_preferred_layer(Some("good_high".into()))
             .unwrap()
     );
-    assert_eq!(retry_eng.preferred_layer.as_deref(), Some("good_high"));
-    assert!(retry_eng.primary.schedule.committed_init_url.is_none());
+    assert_eq!(retry_eng.preferred_layer.as_deref(), Some("low"));
+    assert_eq!(
+        retry_eng.primary.schedule.committed_init_url.as_ref(),
+        Some(&low_init)
+    );
     assert!(matches!(
         retry_eng.next_action().unwrap(),
         DashAction::WaitThenReload { .. }
     ));
+    retry_eng
+        .schedule_manifest_at(&url, static_retry_mpd, 0)
+        .unwrap();
+    assert_eq!(retry_eng.preferred_layer.as_deref(), Some("good_high"));
+    assert!(retry_eng.primary.schedule.committed_init_url.is_none());
+    assert!(
+        matches!(retry_eng.next_action().unwrap(), DashAction::FetchInit {url, ..} if url.path() == "/high-init.mp4")
+    );
+    take_segment(&mut retry_eng, "/high-2.m4s");
 }
 
 #[test]
@@ -1198,7 +1214,7 @@ fn initial_join_and_period_transition_reject_dependent_video_in_ordered_and_wait
                         .unwrap();
                     assert!(!eng.primary.schedule.awaiting_video_keyframe);
                 }
-                eng.note_segment_fetched(role, number);
+                eng.note_segment_fetched(role, number).unwrap();
             }
             other => panic!("unexpected action: {other:?}"),
         }

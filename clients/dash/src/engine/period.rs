@@ -88,13 +88,18 @@ impl DashPullEngine {
         let old_idx = self.active_period_idx;
         let old_offset = self.evicted_period_offset_secs;
         let old_start = timeline::try_abs_period_start_secs(previous, old_idx, old_offset);
-        let tsb_floor_secs = (mpd.mpd_type == MpdType::Dynamic)
+        let tsb_floor_ns = (mpd.mpd_type == MpdType::Dynamic)
             .then(|| {
-                let elapsed = timeline::mpd_elapsed_since_ast_secs(mpd, now_unix_ms)?;
-                let depth = mpd.time_shift_buffer_depth?.as_secs_f64();
-                Some(elapsed - depth)
+                let elapsed = timeline::mpd_elapsed_since_ast_ns(mpd, now_unix_ms)?;
+                let depth =
+                    timeline::period_boundary_ns(mpd.time_shift_buffer_depth?.as_secs_f64());
+                Some(elapsed.saturating_sub(depth))
             })
             .flatten();
+        // Periods and segments both occupy half-open intervals. A Period
+        // ending at the lower edge has no media left in the current window.
+        let expired =
+            |end: f64| tsb_floor_ns.is_some_and(|floor| timeline::period_boundary_ns(end) <= floor);
 
         // A durable ID identifies the Period even when the manifest drops its prefix.
         // For anonymous Periods only the active media, predecessors, and wall-clock
@@ -125,17 +130,12 @@ impl DashPullEngine {
                     (Some(_), None) | (None, Some(_)) => return false,
                     _ => {}
                 }
-                if idx > 0
-                    && let Some(tsb_floor) = tsb_floor_secs
-                {
-                    // Under candidate `idx > 0`, `mpd.periods[0]` is claimed to be an un-evicted
-                    // predecessor. If wall-clock + `timeShiftBufferDepth` proves `mpd.periods[0]`
-                    // would have already ended strictly before `tsb_floor`, reject `idx`!
+                if tsb_floor_ns.is_some() {
                     for pred_idx in 0..idx {
                         if let (Some(p_start), Some(p_dur)) = (
                             timeline::try_abs_period_start_secs(mpd, pred_idx, cand_offset),
                             timeline::period_bound_duration_secs(mpd, pred_idx, cand_offset),
-                        ) && p_start + p_dur + 1e-6 < tsb_floor
+                        ) && expired(p_start + p_dur)
                         {
                             return false;
                         }
@@ -186,11 +186,10 @@ impl DashPullEngine {
                     {
                         return false;
                     }
-                    if let (Some(tsb_floor), Some(pks), Some(pkd)) = (
-                        tsb_floor_secs,
+                    if let (Some(pks), Some(pkd)) = (
                         prev_k_start,
                         timeline::period_bound_duration_secs(previous, k, old_offset),
-                    ) && (pks - shift) + pkd + 1e-6 < tsb_floor
+                    ) && expired(pks - shift + pkd)
                     {
                         return false;
                     }
@@ -483,9 +482,19 @@ fn same_track(
     allow_announced_to_publish: bool,
 ) -> bool {
     if !same_template_header(before, after)
-        || before.template.duration != after.template.duration
         || after.template.start_number < before.template.start_number
     {
+        return false;
+    }
+    // A future Period can advertise an estimated duration before its first
+    // timeline is published. No segment in this track has been consumed yet.
+    if allow_announced_to_publish
+        && before.template.timeline.is_empty()
+        && !after.template.timeline.is_empty()
+    {
+        return true;
+    }
+    if before.template.duration != after.template.duration {
         return false;
     }
     match TrackExtent::from_template(&before.template) {

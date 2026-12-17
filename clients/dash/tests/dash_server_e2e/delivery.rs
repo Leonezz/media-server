@@ -1,6 +1,58 @@
 use super::*;
 
 #[tokio::test]
+async fn ordered_dash_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
+    let (init, segments) = build_video_only_dash_segments(&[(6, 6)]);
+    let manifest = br#"<MPD type="static" minBufferTime="PT1S" profiles="live" mediaPresentationDuration="PT1S">
+        <Period><AdaptationSet contentType="video"><Representation id="video" bandwidth="100">
+        <SegmentTemplate timescale="1" duration="1" startNumber="1" initialization="init.mp4"
+          media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>"#;
+    let body = [segments[0].as_ref(), b"\0\0\0\x04moof"].concat();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/manifest.mpd",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let responses: &[(&str, &[u8])] = &[
+        ("/manifest.mpd", manifest),
+        ("/init.mp4", &init),
+        ("/seg-1.m4s", &body),
+    ];
+    let client = DashClient::<NativeHttp1Backend>::new(DashClientConfig {
+        session: SessionOptions::ordered(),
+        ..Default::default()
+    });
+    let (mut sink, mut rx) = frame_channel(16);
+    let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            client_utils::http::serve_get_responses(listener, responses),
+            client.pull_into_sink(&url, &mut sink)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(dash_client::errors::DashClientError::Mp4Adapter(
+                mp4_adapter::errors::Mp4AdapterError::InvalidFragment(_)
+            ))
+        ),
+        "{result:?}"
+    );
+    drop(sink);
+    let mut times = Vec::new();
+    while let Some(item) = rx.next().await {
+        if matches!(item.frame, MediaFrame::Video { .. }) {
+            times.push(item.frame.get_decode_timestamp_ns());
+        }
+    }
+    assert_eq!(times.len(), 6);
+    assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[tokio::test]
 async fn e2e_dash_multi_adaptation_set_query_token_and_truncation_detection() {
     use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

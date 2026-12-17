@@ -83,6 +83,20 @@ impl HttpFmp4DemuxEngine {
         self.bytes_received
     }
 
+    /// Commit a probed track in a session that uses a shared, external tap
+    /// sequencer. Decoder state belongs to the candidate, totals to the session.
+    pub fn adopt(&mut self, candidate: Self) {
+        self.demux = candidate.demux;
+        self.pending_moof_unit = candidate.pending_moof_unit;
+        self.saw_pending_moof = candidate.saw_pending_moof;
+        self.boxes_received += candidate.boxes_received;
+        self.init_boxes_received += candidate.init_boxes_received;
+        self.fragments_received += candidate.fragments_received;
+        self.media_samples_received += candidate.media_samples_received;
+        self.frames_emitted += candidate.frames_emitted;
+        self.bytes_received += candidate.bytes_received;
+    }
+
     /// Returns `true` when no partial ISO BMFF box bytes remain buffered and no `moof` is awaiting its `mdat`.
     #[inline]
     pub fn is_at_box_boundary(&self) -> bool {

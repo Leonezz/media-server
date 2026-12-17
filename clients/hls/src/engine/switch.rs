@@ -89,16 +89,11 @@ impl HlsPullEngine {
     }
 
     pub(crate) fn is_variant_probe(&self, role: HlsTrackRole) -> bool {
-        self.variant_probe_url(role).is_some()
-    }
-
-    pub(crate) fn variant_probe_url(&self, role: HlsTrackRole) -> Option<&Url> {
-        let pending = self.pending_variant.as_ref()?;
-        match (&pending.phase, role) {
-            (Phase::Primary, HlsTrackRole::Primary) => Some(&pending.primary),
-            (Phase::Audio(_), HlsTrackRole::Audio) => pending.audio.as_ref(),
-            _ => None,
-        }
+        matches!(
+            (self.pending_variant.as_ref().map(|p| &p.phase), role),
+            (Some(Phase::Primary), HlsTrackRole::Primary)
+                | (Some(Phase::Audio(_)), HlsTrackRole::Audio)
+        )
     }
 
     /// An absent optional rendition cannot invalidate the active queue.

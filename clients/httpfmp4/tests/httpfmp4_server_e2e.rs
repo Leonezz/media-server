@@ -373,14 +373,9 @@ async fn e2e_httpfmp4_hard_cancellation_after_setup_returns_err_cancelled() {
     pub_handle.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn e2e_httpfmp4_flushes_accepted_frames_before_eof_truncation_demux_error_or_timeout() {
-    use httpfmp4_client::errors::HttpFmp4ClientError;
+fn six_keyframe_fragments() -> Vec<u8> {
     use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // Build init + 6 single-frame fragments so multiple frames remain queued in DeliveryDriver
-    // behind a slow capacity-1 sink when the stream fails.
     let sps = NalUnit::decode_exact(Bytes::from_static(TEST_SPS_NALU)).unwrap();
     let pps = NalUnit::decode_exact(Bytes::from_static(TEST_PPS_NALU)).unwrap();
     let avcc = AvcDecoderConfigurationRecord::try_from((
@@ -429,6 +424,74 @@ async fn e2e_httpfmp4_flushes_accepted_frames_before_eof_truncation_demux_error_
     if let Some(b) = mux.flush().unwrap() {
         valid_wire.extend_from_slice(&b);
     }
+    valid_wire
+}
+
+#[test]
+fn segment_prefix_and_error_are_independent_of_http_chunk_boundaries() {
+    use client_utils::tap::{NoopTap, TapSequencer};
+    use httpfmp4_client::{
+        engine::HttpFmp4DemuxEngine,
+        errors::HttpFmp4ClientError,
+        segmented::{MediaProgress, SegmentContinuation, TrackInput},
+    };
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    let mut wire = six_keyframe_fragments();
+    let valid = wire.len();
+    wire.extend_from_slice(b"\0\0\0\x04moof");
+    let mut baseline = None;
+    for step in [wire.len(), valid, valid - 1, valid + 3, 1] {
+        let mut demux = HttpFmp4DemuxEngine::new(Default::default());
+        let mut progress = MediaProgress::default();
+        let mut input = TrackInput {
+            primary: true,
+            require_complete: true,
+            continuation: SegmentContinuation::resume(&mut progress),
+            demux: &mut demux,
+            sequencer: &mut TapSequencer::new(),
+            awaiting_video_keyframe: &mut true,
+            chunk_counter: None,
+        };
+        let mut out = Vec::new();
+        let result = wire.chunks(step).try_for_each(|bytes| {
+            input.push(bytes, std::time::Instant::now(), &mut NoopTap, &mut out)
+        });
+        assert!(
+            matches!(
+                result,
+                Err(HttpFmp4ClientError::Mp4Adapter(
+                    Mp4AdapterError::InvalidFragment(_)
+                ))
+            ),
+            "step {step}: {result:?}"
+        );
+        let frames = out
+            .iter()
+            .map(|item| {
+                (
+                    item.frame_seq,
+                    item.frame.is_sequence_header(),
+                    item.frame.get_decode_timestamp_ns(),
+                    item.frame.get_presentation_timestamp_ns(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(frames.len(), 8);
+        assert!(matches!(out[0].frame, MediaFrame::Metadata { .. }));
+        assert!(frames[1].1);
+        assert!(frames[2..].windows(2).all(|pair| pair[0].2 < pair[1].2));
+        assert_eq!(baseline.get_or_insert_with(|| frames.clone()), &frames);
+    }
+}
+
+#[tokio::test]
+async fn e2e_httpfmp4_flushes_accepted_frames_before_eof_truncation_demux_error_or_timeout() {
+    use httpfmp4_client::errors::HttpFmp4ClientError;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Leave several decoded frames queued behind a slow capacity-1 sink.
+    let valid_wire = six_keyframe_fragments();
 
     #[derive(Clone, Copy, Debug)]
     enum FailureKind {

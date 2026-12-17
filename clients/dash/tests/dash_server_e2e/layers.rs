@@ -11,165 +11,207 @@ async fn e2e_dash_rejected_live_layer_keeps_the_playable_queue() {
     pull_during_switch("dynamic", "http://outside.invalid/", "low").await;
 }
 
-async fn pull_during_switch(kind: &'static str, candidate: &'static str, expected: &str) {
-    use std::sync::{Arc, Mutex};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        sync::Notify,
-    };
-
-    let (init_mp4, segs) = build_video_only_dash_segments(&[(5, 30), (5, 30)]);
-    let seg_1 = segs[0].clone();
-    let seg_2 = segs[1].clone();
-
-    let low_seg_started = Arc::new(Notify::new());
-    let release_low_seg = Arc::new(Notify::new());
-    let request_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-
+async fn pull_layer_script<B: HttpClientBackend>(
+    responses: &[(&str, &[u8])],
+    commands: &[(&str, &str)],
+    stop_after_video: Option<usize>,
+) -> (dash_client::client::DashPullReport, Vec<MediaFrame>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let started_srv = low_seg_started.clone();
-    let release_srv = release_low_seg.clone();
-    let log_srv = request_log.clone();
-
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let init = init_mp4.clone();
-            let s1 = seg_1.clone();
-            let s2 = seg_2.clone();
-            let started = started_srv.clone();
-            let release = release_srv.clone();
-            let log = log_srv.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .unwrap_or("")
-                        .to_owned();
-                    log.lock().unwrap().push(path.clone());
-
-                    if path == "/manifest.mpd" {
-                        let mpd = format!(
-                            r#"<?xml version="1.0" encoding="UTF-8"?>
-<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="{kind}" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
-  <Period id="0" duration="PT2S">
-    <AdaptationSet id="0" contentType="video" mimeType="video/mp4">
-      <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s">
-        <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
-      </SegmentTemplate>
-      <Representation id="high" bandwidth="2000000" codecs="avc1.42c01e"><BaseURL>{candidate}</BaseURL></Representation>
-      <Representation id="low" bandwidth="500000" codecs="avc1.42c01e"><BaseURL>layers/low/</BaseURL></Representation>
-    </AdaptationSet>
-  </Period>
-</MPD>"#
-                        );
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: {}\r\n\r\n{mpd}",
-                            mpd.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                    } else if path.ends_with("/init.mp4") {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
-                            init.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&init).await;
-                    } else if path == "/layers/low/seg_1.m4s" {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
-                            s1.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&s1[..16]).await;
-                        started.notify_one();
-                        release.notified().await;
-                        let _ = sock.write_all(&s1[16..]).await;
-                    } else if path.ends_with("/seg_1.m4s") {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
-                            s1.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&s1).await;
-                    } else if path.ends_with("/seg_2.m4s") {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n\r\n",
-                            s2.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(&s2).await;
-                    }
-                }
-            });
-        }
-    });
-
-    let url = Url::parse(&format!("http://{addr}/manifest.mpd")).unwrap();
-    let cfg = DashClientConfig {
-        preferred_layer: Some("low".into()),
-        session: SessionOptions::ordered(),
-        ..Default::default()
-    };
+    let url = Url::parse(&format!(
+        "http://{}/manifest.mpd",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
     let (mut sink, mut rx) = frame_channel(64);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
-
-    let pull_task = tokio::spawn(async move {
-        let res = DashClient::<NativeHttp1Backend>::new(cfg)
-            .pull(&url, &mut sink, Some(&mut ctrl_rx))
-            .await;
-        drop(sink);
-        res
+    let mut commands = commands.iter().peekable();
+    let server = client_utils::http::serve_get_responses_with(listener, responses, |path| {
+        if let Some((_, layer)) = commands.next_if(|(target, _)| *target == path) {
+            ctrl_tx
+                .try_send(ClientControl::SelectLayer((*layer).into()))
+                .unwrap();
+        }
     });
-
-    low_seg_started.notified().await;
-    ctrl_tx
-        .send(ClientControl::SelectLayer("high".into()))
+    let pull = async {
+        let report = DashClient::<B>::new(DashClientConfig {
+            preferred_layer: Some("low".into()),
+            session: SessionOptions::ordered(),
+            ..Default::default()
+        })
+        .pull(&url, &mut sink, Some(&mut ctrl_rx))
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    release_low_seg.notify_one();
-
-    let (rep, video_frames) = tokio::time::timeout(Duration::from_secs(4), async {
-        let mut video_frames = 0usize;
+        drop(sink);
+        report
+    };
+    let collect = async {
+        let mut frames = Vec::new();
+        let mut video = 0;
         while let Some(item) = rx.next().await {
             if matches!(item.frame, MediaFrame::Video { .. }) {
-                video_frames += 1;
-                if kind == "dynamic" && video_frames == 10 {
+                video += 1;
+                if Some(video) == stop_after_video {
                     ctrl_tx.send(ClientControl::Stop).await.unwrap();
                 }
             }
+            frames.push(item.frame);
         }
-        (pull_task.await.unwrap().unwrap(), video_frames)
+        frames
+    };
+    let ((), report, frames) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, pull, collect)
     })
     .await
     .unwrap();
-    assert_eq!(video_frames, 10);
-    assert_eq!(rep.segments_fetched, 2);
+    assert!(commands.next().is_none());
+    (report, frames)
+}
 
-    let observed = request_log.lock().unwrap().clone();
-    let mut requests = vec![
-        "/manifest.mpd",
-        "/layers/low/init.mp4",
-        "/layers/low/seg_1.m4s",
+async fn pull_during_switch(kind: &str, candidate: &str, expected: &str) {
+    let (init, segments) = build_video_only_dash_segments(&[(5, 5), (5, 5)]);
+    let mpd = format!(
+        r#"<MPD type="{kind}" profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+      <Period id="0" duration="PT2S">
+        <AdaptationSet contentType="video">
+          <SegmentTemplate timescale="1000" startNumber="1" initialization="init.mp4" media="seg_$Number$.m4s">
+            <SegmentTimeline><S t="0" d="1000" r="1"/></SegmentTimeline>
+          </SegmentTemplate>
+          <Representation id="high" bandwidth="2000"><BaseURL>{candidate}</BaseURL></Representation>
+          <Representation id="low" bandwidth="500"><BaseURL>layers/low/</BaseURL></Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#
+    );
+    let mut responses: Vec<(&str, &[u8])> = vec![
+        ("/manifest.mpd", mpd.as_bytes()),
+        ("/layers/low/init.mp4", &init),
+        ("/layers/low/seg_1.m4s", &segments[0]),
     ];
     if expected == "high" {
-        requests.push("/layers/high/init.mp4");
+        responses.push(("/layers/high/init.mp4", &init));
     }
     let second = format!("/layers/{expected}/seg_2.m4s");
-    requests.push(&second);
-    assert_eq!(observed, requests);
+    responses.push((&second, &segments[1]));
+    let (report, frames) = pull_layer_script::<NativeHttp1Backend>(
+        &responses,
+        &[("/layers/low/seg_1.m4s", "high")],
+        (kind == "dynamic").then_some(10),
+    )
+    .await;
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .count(),
+        10
+    );
+    assert_eq!(report.segments_fetched, 2);
 }
 
 #[tokio::test]
-async fn e2e_ended_simulcast_shared_pto_and_different_start_numbers_switch_cleanly() {
+async fn overlapping_video_switch_commits_only_a_decodable_continuation() {
+    exercise_layer_probe::<NativeHttp1Backend>().await;
+    #[cfg(feature = "hyper-client")]
+    exercise_layer_probe::<client_utils::http::hyper_backend::HyperHttpBackend>().await;
+}
+
+async fn exercise_layer_probe<B: HttpClientBackend>() {
+    // The first low GOP has slid out. Its 1s raw origin must also be used
+    // for the high layer, whose media starts at zero in a different scale.
+    let mpd = br#"<MPD type="static" profiles="vod" minBufferTime="PT1S" mediaPresentationDuration="PT0.5S">
+      <Period id="0" duration="PT0.5S">
+        <AdaptationSet contentType="video" segmentAlignment="false">
+          <Representation id="low" bandwidth="500">
+            <SegmentTemplate timescale="1000" presentationTimeOffset="1000" initialization="l.mp4" media="l-$Number$.m4s">
+              <SegmentTimeline><S t="1000" d="200"/><S d="100"/><S d="200"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+          <Representation id="high" bandwidth="2000">
+            <SegmentTemplate timescale="90000" startNumber="10" initialization="h.mp4" media="h-$Number$.m4s">
+              <SegmentTimeline><S t="0" d="9000"/><S d="18000" r="1"/></SegmentTimeline>
+            </SegmentTemplate>
+          </Representation>
+        </AdaptationSet>
+      </Period>
+    </MPD>"#;
+    let (low_init, low) = build_video_only_dash_segments(&[(20, 20), (4, 20), (2, 20), (4, 20)]);
+    let (high_init, high) = build_video_only_dash_segments(&[(2, 20), (4, 20), (4, 20)]);
+    let (_, intra) = build_video_only_dash_segments(&[(1, 20); 10]);
+    let random_access = intra[2..6].concat();
+    let prefix: &[(&str, &[u8])] = &[
+        ("/manifest.mpd", mpd),
+        ("/l.mp4", &low_init),
+        ("/l-1.m4s", &low[1]),
+        ("/h.mp4", &high_init),
+    ];
+    let check_output =
+        |report: dash_client::client::DashPullReport, frames: &[MediaFrame], configs| {
+            assert_eq!(report.segments_skipped, 0);
+            assert_eq!(report.segments_fetched, 3);
+            let video: Vec<_> = frames
+                .iter()
+                .filter(|f| matches!(f, MediaFrame::Video { .. }))
+                .collect();
+            assert_eq!(video.len(), 10);
+            for (n, frame) in video.into_iter().enumerate() {
+                let expected = (1000 + n as u64 * 50) * 1_000_000;
+                assert_eq!(frame.get_decode_timestamp_ns(), expected);
+                assert_eq!(frame.get_presentation_timestamp_ns(), expected);
+            }
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|f| matches!(f, MediaFrame::VideoConfig { .. }))
+                    .count(),
+                configs
+            );
+        };
+    // If the 100ms IDR was trimmed, resume low for [200, 300) and retry at
+    // the next common boundary. Missing or invalid probes take the same path.
+    for (body, immediate) in [
+        (Some(random_access.as_slice()), true),
+        (Some(high[1].as_ref()), false),
+        (Some(&[][..]), false),
+        (Some(&b"\0\0\0\x04moof"[..]), false),
+        (None, false),
+    ] {
+        let mut responses = prefix.to_vec();
+        if let Some(body) = body {
+            responses.push(("/h-11.m4s", body));
+        } else {
+            // An invalid initialization must not leak config or fetch media.
+            responses.last_mut().unwrap().1 = &[];
+        }
+        if !immediate {
+            responses.push(("/l-2.m4s", &low[2]));
+            responses.push(("/h.mp4", &high_init));
+        }
+        responses.push(("/h-12.m4s", &high[2]));
+        let (report, frames) =
+            pull_layer_script::<B>(&responses, &[("/l-1.m4s", "high")], None).await;
+        check_output(report, &frames, 2);
+    }
+    // A newer command cancels either speculative request, even when the
+    // response would have contained a decodable continuation.
+    for cancelled in ["/h.mp4", "/h-11.m4s"] {
+        let mut responses = prefix.to_vec();
+        if cancelled == "/h-11.m4s" {
+            responses.push((cancelled, &random_access));
+        }
+        responses.push(("/l-2.m4s", &low[2]));
+        responses.push(("/l-3.m4s", &low[3]));
+        let (report, frames) = pull_layer_script::<B>(
+            &responses,
+            &[("/l-1.m4s", "high"), (cancelled, "low")],
+            None,
+        )
+        .await;
+        check_output(report, &frames, 1);
+    }
+}
+
+#[tokio::test]
+async fn e2e_ended_simulcast_uses_a_shared_pto_across_different_start_numbers() {
     use stream_center::events::StreamTrackIds;
 
     let env = TestHttpEnv::start().await;

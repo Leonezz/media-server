@@ -26,7 +26,7 @@ use crate::{
     errors::{HttpFmp4ClientError, HttpFmp4ClientResult},
     segmented::{
         DEMUX_CHUNK_STEP_BYTES, SegmentedControlState, drain_delivery_interruptible,
-        offer_frames_bounded, recv_control,
+        offer_decoded_prefix, recv_control,
     },
 };
 
@@ -223,20 +223,16 @@ impl<B: HttpClientBackend, T: WireTap> HttpFmp4Client<B, T> {
                     {
                         delivery.set_video_track(true);
                     }
-                    if !batch.is_empty()
-                        && !offer_frames_bounded(
-                            &mut delivery,
-                            &mut batch,
-                            session,
-                            &mut control_rx,
-                            &mut ctrl_state,
-                        )
-                        .await?
-                    {
-                        push_res?;
+                    if !offer_decoded_prefix(
+                        push_res,
+                        &mut delivery,
+                        &mut batch,
+                        session,
+                        &mut control_rx,
+                        &mut ctrl_state,
+                    ).await? {
                         break 'body;
                     }
-                    push_res?;
                 }
             }
             Ok(())

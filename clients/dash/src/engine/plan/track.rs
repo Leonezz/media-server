@@ -6,7 +6,7 @@ use super::{
     expand_available_segments, join_preserving_query, resolve_representation_base_url,
 };
 use crate::{
-    engine::timeline::{ExpandedSegment, MediaTime, TrackExtent},
+    engine::timeline::{ExpandedSegment, MediaTime},
     errors::{DashClientError, DashClientResult},
 };
 
@@ -45,12 +45,10 @@ impl PeriodPlan<'_> {
             .is_some_and(|old| old != &rep.id);
         let mut switch_state = None;
         if rep_changed {
-            let old_raw_origin = track.extent.map(TrackExtent::self_origin);
             let cursor = track
                 .initial_sync_done
                 .then(|| track.media_cursor())
                 .flatten();
-            let prev_consumed_end = track.consumed_media_end;
             let old_next_expected = track.next_expected_number;
             track.committed_init_url = None;
             track.consumed_segments.clear();
@@ -59,7 +57,7 @@ impl PeriodPlan<'_> {
             track.last_consumed_number = None;
             track.next_expected_number = None;
             track.declared_through = None;
-            switch_state = Some((old_raw_origin, cursor, prev_consumed_end, old_next_expected));
+            switch_state = Some((cursor, old_next_expected));
         }
         let init_url =
             if let Some(init_rel) = tpl.resolve_initialization(&rep.id, Some(rep.bandwidth))? {
@@ -86,15 +84,16 @@ impl PeriodPlan<'_> {
             remaining_budget,
         )?;
 
-        if let Some((old_raw_origin, ..)) = switch_state {
-            let new_raw_origin = window.extent.map(TrackExtent::self_origin);
-            let same_raw_clock = match (old_raw_origin, new_raw_origin) {
-                (Some(a), Some(b)) => a.cmp_rational(b) == std::cmp::Ordering::Equal,
-                _ => false,
-            };
-            if !same_raw_clock {
-                track.progress = Default::default();
-            }
+        // Manifest intervals are Period-relative. The already delivered
+        // samples pin the output clock, even if the next raw tfdt base moves.
+        if rep_changed
+            && track.consumed_media_end.is_some()
+            && let (Some(old), Some(new)) = (track.extent, window.extent)
+        {
+            let delta = old.self_origin().as_ns() - new.self_origin().as_ns();
+            track.timestamp_shift_ns = track.timestamp_shift_ns.checked_add(delta).ok_or(
+                DashClientError::InvalidManifest("Representation time shift overflow"),
+            )?;
         }
 
         let mut available = window.available;
@@ -114,20 +113,18 @@ impl PeriodPlan<'_> {
             track.segment_intervals.insert(seg.number, seg.interval);
         }
 
-        let newly_skipped =
-            if let Some((_, switch_cursor, prev_consumed_end, old_next_expected)) = switch_state {
-                track.reconcile_switched_window(
-                    &available,
-                    tpl,
-                    switch_cursor,
-                    prev_consumed_end,
-                    old_next_expected,
-                    has_video,
-                    require_complete,
-                )?
-            } else {
-                track.reconcile_window(&available, tpl.start_number, has_video, require_complete)?
-            };
+        let newly_skipped = if let Some((switch_cursor, old_next_expected)) = switch_state {
+            track.reconcile_switched_window(
+                &available,
+                tpl,
+                switch_cursor,
+                old_next_expected,
+                has_video,
+                require_complete,
+            )?
+        } else {
+            track.reconcile_window(&available, tpl.start_number, has_video, require_complete)?
+        };
 
         let active = is_live && !window.period_closed;
         if active && !ll_cte && tpl.availability_time_complete == Some(false) {
@@ -196,18 +193,15 @@ impl PeriodPlan<'_> {
 impl TrackSchedule {
     /// Translate the Period-relative media cursor onto a newly selected Representation's
     /// expanded segment intervals without carrying over old representation `$Number$` cursors.
-    #[allow(clippy::too_many_arguments)]
     fn reconcile_switched_window(
         &mut self,
         available: &[ExpandedSegment],
         tpl: &SegmentTemplate,
         switch_cursor: Option<MediaTime>,
-        prev_consumed_end: Option<MediaTime>,
         old_next_expected: Option<u64>,
         has_video: bool,
         require_complete: bool,
     ) -> DashClientResult<u64> {
-        self.consumed_media_end = prev_consumed_end;
         let Some(cursor) = switch_cursor else {
             if let Some(first) = available.first() {
                 self.segment_intervals.retain(|&num, _| num >= first.number);

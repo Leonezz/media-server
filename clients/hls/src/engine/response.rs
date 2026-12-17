@@ -180,7 +180,7 @@ impl HlsPullEngine {
         };
         let disc_seq = track.active_discontinuity_sequence.unwrap_or(0);
         let continuation = match request {
-            MediaRequest::Init => SegmentContinuation::Fresh,
+            MediaRequest::Init => SegmentContinuation::default(),
             MediaRequest::Media(msn) => {
                 // A different part grid, a promoted full segment or a previously
                 // advanced audio track can all overlap the same media time.

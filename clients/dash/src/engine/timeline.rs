@@ -21,6 +21,12 @@ pub(in crate::engine) struct MediaTime {
 }
 
 impl MediaTime {
+    /// Keep the same integer rounding as the fMP4 sample clock. Even a
+    /// u64 tick count at 1 Hz fits in i128 nanoseconds.
+    pub(in crate::engine) fn as_ns(self) -> i128 {
+        i128::from(self.ticks) * 1_000_000_000 / i128::from(self.timescale.max(1))
+    }
+
     #[inline]
     pub(in crate::engine) fn cmp_rational(self, other: Self) -> std::cmp::Ordering {
         (u128::from(self.ticks) * u128::from(other.timescale.max(1)))
@@ -106,10 +112,10 @@ impl PeriodOrigin {
     }
 }
 
-/// Determine at the Period level whether all selected tracks share an unanchored
-/// wall-clock media epoch (only when `@presentationTimeOffset` is omitted on all
-/// selected tracks AND no selected track starts near `0`).
+/// Prefer the default zero PTO unless every selected track needs a shared
+/// media epoch to fit the Period or the clock of an open live timeline.
 pub(super) fn resolve_period_origin(
+    clock: PeriodClock,
     primary: &Selection<'_>,
     audio: Option<&Selection<'_>>,
     prior_primary: Option<TrackExtent>,
@@ -128,9 +134,18 @@ pub(super) fn resolve_period_origin(
             let first = &tpl.timeline[0];
             let first_t = first.t.unwrap_or(0);
             if tpl.start_number <= 1 {
-                // A 0-based `startNumber="1"` window after `seg_0` evicted has `first_t <= 2 * d`
-                // and is an ordinary 0-anchored timeline, NOT an unanchored epoch.
-                if first_t <= first.d.saturating_mul(2) {
+                // The missing first GOP in a 0-based sliding window can be
+                // arbitrarily longer than the first retained one. Its length
+                // gives no evidence that the media epoch has changed.
+                let start = first_t as f64 / tpl.timescale as f64;
+                let open = tpl
+                    .timeline
+                    .last()
+                    .is_some_and(|s| s.r.is_some_and(|r| r < 0));
+                let outside_period = clock.duration.is_some_and(|end| start >= end);
+                let ahead_of_clock = (open || clock.duration.is_none())
+                    && clock.elapsed.is_some_and(|now| now >= 0.0 && start > now);
+                if first_t == 0 || (!outside_period && !ahead_of_clock) {
                     return PeriodOrigin::PtoAnchored;
                 }
                 let candidate = MediaTime {
@@ -219,7 +234,7 @@ pub(super) fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-pub(super) fn mpd_elapsed_since_ast_secs(mpd: &Mpd, now_unix_ms: i64) -> Option<f64> {
+pub(super) fn mpd_elapsed_since_ast_ns(mpd: &Mpd, now_unix_ms: i64) -> Option<i128> {
     let ast_ms = mpd
         .availability_start_time
         .as_deref()
@@ -232,7 +247,13 @@ pub(super) fn mpd_elapsed_since_ast_secs(mpd: &Mpd, now_unix_ms: i64) -> Option<
             .and_then(parse_rfc3339_ms)
             .unwrap_or(ast_ms)
     };
-    Some((ref_ms as f64 - ast_ms as f64) / 1000.0)
+    Some((i128::from(ref_ms) - i128::from(ast_ms)) * 1_000_000)
+}
+
+/// Compare MPD boundaries at the media clock's nanosecond precision. This
+/// avoids splitting an exact edge such as 9.2 s - 6.2 s across two values.
+pub(super) fn period_boundary_ns(seconds: f64) -> i128 {
+    (seconds * 1_000_000_000.0).round() as i128
 }
 
 pub(super) fn period_elapsed_secs(
@@ -241,9 +262,11 @@ pub(super) fn period_elapsed_secs(
     now_unix_ms: i64,
     base_offset_secs: Option<f64>,
 ) -> Option<f64> {
-    let elapsed_since_ast = mpd_elapsed_since_ast_secs(mpd, now_unix_ms)?;
+    let elapsed_since_ast = mpd_elapsed_since_ast_ns(mpd, now_unix_ms)?;
     let period_start = try_abs_period_start_secs(mpd, period_idx, base_offset_secs)?;
-    Some(elapsed_since_ast - period_start)
+    Some(
+        elapsed_since_ast.saturating_sub(period_boundary_ns(period_start)) as f64 / 1_000_000_000.0,
+    )
 }
 
 /// Shared by the selected tracks. Wall time and advertised media are distinct

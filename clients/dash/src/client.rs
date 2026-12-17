@@ -180,7 +180,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                     // Its candidate is isolated; rejection leaves this session playable.
                     let _ = engine.set_preferred_layer(layer);
                 }
-                match engine.next_action()? {
+                let (role, url, number, chunked) = match engine.next_action()? {
                     DashAction::Finished => {
                         engine.finish_eof()?;
                         driver.drain().await?;
@@ -199,62 +199,55 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                             }
                         };
                         engine.enqueue_front(action);
+                        continue;
                     }
-                    DashAction::FetchManifest(url) => match driver.manifest(&url, None).await? {
-                        ManifestFetchOutcome::Ok { final_url, body } => {
-                            engine.schedule_manifest_at(
-                                &final_url,
-                                manifest_text(&body)?,
-                                now_unix_ms(),
-                            )?;
-                        }
-                        ManifestFetchOutcome::BlockingReloadRejected
-                        | ManifestFetchOutcome::LayerSwitchInterrupted => {
-                            engine.enqueue_front(DashAction::FetchManifest(url))
-                        }
-                        ManifestFetchOutcome::Stopped => break,
-                    },
-                    DashAction::FetchInit { role, url } => {
-                        match driver
-                            .segment(
-                                &url,
-                                None,
-                                SegmentKind::Initialization,
-                                engine.track_input(role, false),
-                            )
-                            .await?
-                        {
-                            SegmentStreamOutcome::Completed => engine.note_init_fetched(role, &url),
-                            SegmentStreamOutcome::Missing => {
-                                return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
+                    DashAction::FetchManifest(url) => {
+                        match driver.manifest(&url, None).await? {
+                            ManifestFetchOutcome::Ok { final_url, body } => {
+                                engine.schedule_manifest_at(
+                                    &final_url,
+                                    manifest_text(&body)?,
+                                    now_unix_ms(),
+                                )?;
                             }
-                            SegmentStreamOutcome::Stopped => break,
+                            ManifestFetchOutcome::BlockingReloadRejected
+                            | ManifestFetchOutcome::LayerSwitchInterrupted => {
+                                engine.enqueue_front(DashAction::FetchManifest(url))
+                            }
+                            ManifestFetchOutcome::Stopped => break,
                         }
+                        continue;
                     }
-
+                    DashAction::FetchInit { role, url } => (role, url, None, false),
                     DashAction::FetchSegment {
                         role,
                         url,
                         number,
                         chunked,
-                    } => {
-                        match driver
-                            .segment(
-                                &url,
-                                None,
-                                SegmentKind::Media,
-                                engine.track_input(role, chunked),
-                            )
-                            .await?
-                        {
-                            SegmentStreamOutcome::Completed => {
-                                engine.note_segment_fetched(role, number)
-                            }
-                            SegmentStreamOutcome::Missing => {
-                                engine.schedule_missing_segment(role, number)?
-                            }
-                            SegmentStreamOutcome::Stopped => break,
-                        }
+                    } => (role, url, Some(number), chunked),
+                };
+                let kind = if number.is_some() {
+                    SegmentKind::Media
+                } else {
+                    SegmentKind::Initialization
+                };
+                let response = driver
+                    .segment(&url, None, kind, engine.track_input(role, chunked))
+                    .await?;
+                match (number, response) {
+                    (_, SegmentStreamOutcome::Stopped) => break,
+                    (_, SegmentStreamOutcome::ProbeRejected) => {
+                        engine.reject_uncommitted_probe()?;
+                    }
+                    (Some(n), SegmentStreamOutcome::Completed) => {
+                        engine.note_segment_fetched(role, n)?
+                    }
+                    (Some(n), SegmentStreamOutcome::Missing) => {
+                        engine.schedule_missing_segment(role, n)?
+                    }
+                    (None, SegmentStreamOutcome::Completed) => engine.note_init_fetched(role, &url),
+                    (None, SegmentStreamOutcome::Missing) => {
+                        return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
                     }
                 }
             }

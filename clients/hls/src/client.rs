@@ -180,7 +180,8 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                 if let Some(layer) = driver.take_pending_layer() {
                     engine.set_preferred_layer(layer);
                 }
-                match engine.next_action() {
+                let action = engine.next_action();
+                let (role, url, range, request) = match action {
                     HlsAction::MissingSegment { msn, .. } => {
                         return Err(HlsClientError::MissingSegment { msn });
                     }
@@ -206,6 +207,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                             }
                         };
                         engine.enqueue_front(action);
+                        continue;
                     }
                     HlsAction::FetchPlaylist { role, url } => {
                         let is_probe = engine.is_variant_probe(role);
@@ -225,44 +227,13 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                             Err(HlsClientError::UnexpectedHttpStatus { status: 404 | 410 })
                                 if is_probe =>
                             {
-                                if !driver.running()? {
-                                    break;
-                                }
-                                if let Some(layer) = driver.take_pending_layer() {
-                                    engine.set_preferred_layer(layer);
-                                }
-                                if engine.variant_probe_url(role) == Some(&url) {
-                                    engine.abandon_variant_probe(role);
-                                }
+                                engine.abandon_variant_probe(role);
                                 continue;
-                            }
-                            Err(err) if is_probe => {
-                                if !driver.running()? {
-                                    break;
-                                }
-                                if let Some(layer) = driver.take_pending_layer() {
-                                    engine.set_preferred_layer(layer);
-                                }
-                                if engine.variant_probe_url(role) != Some(&url) {
-                                    continue;
-                                }
-                                return Err(err);
                             }
                             result => result?,
                         };
                         match outcome {
                             ManifestFetchOutcome::Ok { final_url, body } => {
-                                if is_probe {
-                                    if !driver.running()? {
-                                        break;
-                                    }
-                                    if let Some(layer) = driver.take_pending_layer() {
-                                        engine.set_preferred_layer(layer);
-                                    }
-                                    if engine.variant_probe_url(role) != Some(&url) {
-                                        continue;
-                                    }
-                                }
                                 engine.schedule_playlist_for(
                                     role,
                                     &final_url,
@@ -277,74 +248,61 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                             }
                             ManifestFetchOutcome::Stopped => break,
                         }
+                        continue;
                     }
-                    HlsAction::FetchInit { role, init } => {
-                        match driver
-                            .segment(
-                                &init.url,
-                                init.byte_range.map(to_byte_slice_range),
-                                SegmentKind::Initialization,
-                                engine.track_input(role, MediaRequest::Init),
-                            )
-                            .await?
-                        {
-                            SegmentStreamOutcome::Completed => engine.note_init_fetched(role, init),
-                            SegmentStreamOutcome::Missing => {
-                                return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
-                            }
-                            SegmentStreamOutcome::Stopped => break,
-                        }
+                    HlsAction::FetchInit { role, ref init } => {
+                        (role, &init.url, init.byte_range, MediaRequest::Init)
                     }
-
                     HlsAction::FetchSegment {
                         role,
-                        url,
+                        ref url,
                         msn,
                         byte_range,
-                    } => {
-                        match driver
-                            .segment(
-                                &url,
-                                byte_range.map(to_byte_slice_range),
-                                SegmentKind::Media,
-                                engine.track_input(role, MediaRequest::Media(msn)),
-                            )
-                            .await?
-                        {
-                            SegmentStreamOutcome::Completed => {
-                                engine.note_segment_fetched(role, msn)
-                            }
-                            SegmentStreamOutcome::Missing => {
-                                engine.schedule_missing_segment(role, msn)?
-                            }
-                            SegmentStreamOutcome::Stopped => break,
-                        }
                     }
-                    HlsAction::FetchPart {
+                    | HlsAction::FetchPart {
                         role,
-                        url,
+                        ref url,
                         msn,
-                        part,
                         byte_range,
-                    } => {
-                        match driver
-                            .segment(
-                                &url,
-                                byte_range.map(to_byte_slice_range),
-                                SegmentKind::Media,
-                                engine.track_input(role, MediaRequest::Media(msn)),
-                            )
-                            .await?
-                        {
-                            SegmentStreamOutcome::Completed => {
-                                engine.note_part_fetched(role, msn, part)
-                            }
-                            SegmentStreamOutcome::Missing => {
-                                engine.schedule_missing_part(role, msn, part)?
-                            }
-                            SegmentStreamOutcome::Stopped => break,
-                        }
+                        ..
+                    } => (role, url, byte_range, MediaRequest::Media(msn)),
+                };
+                let kind = match request {
+                    MediaRequest::Init => SegmentKind::Initialization,
+                    MediaRequest::Media(_) => SegmentKind::Media,
+                };
+                let outcome = driver
+                    .segment(
+                        url,
+                        range.map(to_byte_slice_range),
+                        kind,
+                        engine.track_input(role, request),
+                    )
+                    .await?;
+                let missing = match outcome {
+                    SegmentStreamOutcome::Stopped => break,
+                    SegmentStreamOutcome::Completed => false,
+                    SegmentStreamOutcome::Missing => true,
+                    SegmentStreamOutcome::ProbeRejected => {
+                        unreachable!("HLS probes playlists only")
                     }
+                };
+                match action {
+                    HlsAction::FetchInit { .. } if missing => {
+                        return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
+                    }
+                    HlsAction::FetchInit { init, .. } => engine.note_init_fetched(role, init),
+                    HlsAction::FetchSegment { msn, .. } if missing => {
+                        engine.schedule_missing_segment(role, msn)?
+                    }
+                    HlsAction::FetchSegment { msn, .. } => engine.note_segment_fetched(role, msn),
+                    HlsAction::FetchPart { msn, part, .. } if missing => {
+                        engine.schedule_missing_part(role, msn, part)?
+                    }
+                    HlsAction::FetchPart { msn, part, .. } => {
+                        engine.note_part_fetched(role, msn, part)
+                    }
+                    _ => unreachable!("only segment requests reach this point"),
                 }
             }
             Ok(())

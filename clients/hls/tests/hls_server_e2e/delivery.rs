@@ -1,6 +1,62 @@
 use super::*;
 
 #[tokio::test]
+async fn ordered_hls_drains_a_valid_fragment_before_a_coalesced_invalid_box() {
+    let (init, segments) = build_video_only_fmp4_segments(&[(6, 640, 6)]);
+    let manifest = br#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:1,
+seg-1.m4s
+#EXT-X-ENDLIST
+"#;
+    let body = [segments[0].as_ref(), b"\0\0\0\x04moof"].concat();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/index.m3u8",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let responses: &[(&str, &[u8])] = &[
+        ("/index.m3u8", manifest),
+        ("/init.mp4", &init),
+        ("/seg-1.m4s", &body),
+    ];
+    let client = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+        session: SessionOptions::ordered(),
+        ..Default::default()
+    });
+    let (mut sink, mut rx) = frame_channel(16);
+    let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            client_utils::http::serve_get_responses(listener, responses),
+            client.pull_into_sink(&url, &mut sink)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(hls_client::errors::HlsClientError::Mp4Adapter(
+                mp4_adapter::errors::Mp4AdapterError::InvalidFragment(_)
+            ))
+        ),
+        "{result:?}"
+    );
+    drop(sink);
+    let mut times = Vec::new();
+    while let Some(item) = rx.next().await {
+        if matches!(item.frame, MediaFrame::Video { .. }) {
+            times.push(item.frame.get_decode_timestamp_ns());
+        }
+    }
+    assert_eq!(times.len(), 6);
+    assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[tokio::test]
 async fn e2e_hls_separate_audio_rendition_byterange_token_400_fallback_and_truncation() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -14,10 +14,11 @@ use client_utils::{
 use tokio::sync::mpsc::{self, error::TryRecvError};
 
 mod driver;
+mod track;
 pub use driver::{
-    ManifestFetchOutcome, MediaProgress, SegmentContinuation, SegmentKind, SegmentStreamOutcome,
-    SegmentedConfig, SegmentedDriver, TrackInput,
+    ManifestFetchOutcome, SegmentKind, SegmentStreamOutcome, SegmentedConfig, SegmentedDriver,
 };
+pub use track::{AccessPointProbe, MediaProgress, SegmentContinuation, TrackInput};
 
 /// Maximum byte slice fed into [`crate::engine::HttpFmp4DemuxEngine`] in one synchronous step.
 pub const DEMUX_CHUNK_STEP_BYTES: usize = 16 * 1024;
@@ -153,6 +154,22 @@ async fn pump_delivery_nonblocking<S: FrameSink>(
         }
     }
     Ok(NonBlockingPump::Idle)
+}
+
+/// A demux step may have completed several records before reporting an error.
+/// Offer that prefix even if the malformed record shared the same HTTP read.
+pub(crate) async fn offer_decoded_prefix<S: FrameSink>(
+    decoded: crate::errors::HttpFmp4ClientResult<()>,
+    delivery: &mut DeliveryDriver<&mut S>,
+    frames: &mut Vec<SequencedMediaFrame>,
+    session: &SessionOptions,
+    control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
+    ctrl_state: &mut SegmentedControlState,
+) -> crate::errors::HttpFmp4ClientResult<bool> {
+    let running = frames.is_empty()
+        || offer_frames_bounded(delivery, frames, session, control_rx, ctrl_state).await?;
+    decoded?;
+    Ok(running)
 }
 
 /// Offer `frames` to `delivery` in bounded batches of [`DELIVERY_BATCH_FRAMES`], actively pumping
@@ -324,7 +341,7 @@ mod tests {
     const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
     const NON_IDR: &[u8] = &[0x41, 0x9A, 0x24, 0x6C];
 
-    fn build_240_frame_4s_60fps_batch() -> Vec<SequencedMediaFrame> {
+    pub(super) fn build_240_frame_4s_60fps_batch() -> Vec<SequencedMediaFrame> {
         let sps = NalUnit::decode_exact(Bytes::from_static(SPS)).unwrap();
         let pps = NalUnit::decode_exact(Bytes::from_static(PPS)).unwrap();
         let avcc = AvcDecoderConfigurationRecord::try_from((

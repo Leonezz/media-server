@@ -86,6 +86,7 @@ struct TrackSchedule {
     segment_intervals: HashMap<u64, timeline::MediaInterval>,
     consumed_media_end: Option<timeline::MediaTime>,
     progress: MediaProgress,
+    timestamp_shift_ns: i128,
     last_consumed_number: Option<u64>,
     next_expected_number: Option<u64>,
     // The queue contains only the currently fetchable subset.
@@ -152,7 +153,7 @@ impl TrackSchedule {
 pub struct DashPullEngine {
     mode: DashPullMode,
     preferred_layer: Option<String>,
-    pending_layer: Option<Option<String>>,
+    pending_layer: Option<switch::PendingLayer>,
     http_scope: Option<CredentialScope>,
     require_complete: bool,
     demux_config: Fmp4StreamDemuxConfig,
@@ -341,6 +342,13 @@ impl DashPullEngine {
     /// Pop the next scheduled [`DashAction`], advancing across multi-Period MPDs using the shared
     /// whole-manifest cumulative segment budget and propagating any scheduling errors to callers.
     pub fn next_action(&mut self) -> DashClientResult<DashAction> {
+        if let Some(probe) = self
+            .pending_layer
+            .as_mut()
+            .and_then(switch::PendingLayer::probe)
+        {
+            return Ok(probe.next_action());
+        }
         if let Some(next) = self.queue.pop_front() {
             return Ok(next);
         }
@@ -374,13 +382,32 @@ impl DashPullEngine {
     }
 
     pub fn note_init_fetched(&mut self, role: DashTrackRole, url: &Url) {
+        if role == DashTrackRole::Primary
+            && let Some(probe) = self
+                .pending_layer
+                .as_mut()
+                .and_then(switch::PendingLayer::probe)
+        {
+            probe.note_init_fetched(url);
+            return;
+        }
         if let Some(track) = self.track_mut(role) {
             track.response_progress = None;
             track.schedule.committed_init_url = Some(url.clone());
         }
     }
 
-    pub fn note_segment_fetched(&mut self, role: DashTrackRole, number: u64) {
+    pub fn note_segment_fetched(
+        &mut self,
+        role: DashTrackRole,
+        number: u64,
+    ) -> DashClientResult<()> {
+        if role == DashTrackRole::Primary {
+            if self.reject_uncommitted_probe()? {
+                return Ok(());
+            }
+            self.commit_accepted_probe(number);
+        }
         self.segments_fetched += 1;
         if let Some(track) = self.track_mut(role) {
             if let Some(progress) = track.response_progress.take() {
@@ -389,6 +416,10 @@ impl DashPullEngine {
             track.schedule.missing_attempts.remove(&number);
             track.schedule.mark_segment_consumed(number);
         }
+        if role == DashTrackRole::Primary {
+            self.retry_layer_after_progress();
+        }
+        Ok(())
     }
 
     /// Record a missing segment (`404` or empty body) and enqueue retry/recovery inside [`DashPullEngine`].
@@ -397,6 +428,9 @@ impl DashPullEngine {
         role: DashTrackRole,
         number: u64,
     ) -> DashClientResult<()> {
+        if role == DashTrackRole::Primary && self.reject_uncommitted_probe()? {
+            return Ok(());
+        }
         let require_complete = self.require_complete;
         let attempts = if let Some(track) = self.track_mut(role) {
             track.response_progress = None;
@@ -453,6 +487,18 @@ impl DashPullEngine {
     }
 
     pub(crate) fn track_input(&mut self, role: DashTrackRole, chunked: bool) -> TrackInput<'_> {
+        if role == DashTrackRole::Primary
+            && let Some(probe) = self
+                .pending_layer
+                .as_mut()
+                .and_then(switch::PendingLayer::probe)
+        {
+            return probe.input(
+                self.require_complete,
+                &mut self.sequencer,
+                chunked.then_some(&mut self.chunks_received),
+            );
+        }
         let track = match role {
             DashTrackRole::Primary => &mut self.primary,
             DashTrackRole::Audio => self
@@ -464,7 +510,10 @@ impl DashPullEngine {
         TrackInput {
             primary: role == DashTrackRole::Primary,
             require_complete: self.require_complete,
-            continuation: SegmentContinuation::resume(progress),
+            continuation: SegmentContinuation::resume_at(
+                progress,
+                track.schedule.timestamp_shift_ns,
+            ),
             demux: &mut track.demux,
             sequencer: &mut self.sequencer,
             awaiting_video_keyframe: &mut track.schedule.awaiting_video_keyframe,
