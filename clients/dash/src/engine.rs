@@ -388,12 +388,18 @@ impl DashPullEngine {
                 .as_mut()
                 .and_then(switch::PendingLayer::probe)
         {
-            probe.note_init_fetched(url);
+            probe.note_init_fetched(url, &self.primary.demux);
             return;
         }
         if let Some(track) = self.track_mut(role) {
             track.response_progress = None;
             track.schedule.committed_init_url = Some(url.clone());
+        }
+        if let Some(audio) = &mut self.audio
+            && self.primary.schedule.committed_init_url.is_some()
+            && audio.schedule.committed_init_url.is_some()
+        {
+            self.primary.demux.pair_timelines(&mut audio.demux);
         }
     }
 

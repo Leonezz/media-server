@@ -38,7 +38,33 @@ impl HlsPullEngine {
     pub(super) fn commit_plan(&mut self, plan: TrackPlan) {
         self.segments_skipped += plan.skipped_segments;
         self.parts_skipped += plan.skipped_parts;
-        self.queue.extend(plan.actions);
+        // The other rendition may already have a full VOD window queued.
+        // Compare durations within these plans, never sequence numbers from
+        // different playlists. An init wins a tie with its companion's media.
+        if self.queue.is_empty()
+            || plan.actions.is_empty()
+            || self.queue.iter().any(|s| matches!(s, Step::Request(_)))
+        {
+            self.queue.extend(plan.actions);
+            return;
+        }
+        let mut queued = std::mem::take(&mut self.queue);
+        let mut incoming = plan.actions.into_iter().peekable();
+        self.queue.reserve(queued.len() + incoming.len());
+        let (mut queued_time, mut incoming_time) = (0.0, 0.0);
+        while let (Some(a), Some(b)) = (queued.front(), incoming.peek()) {
+            if (queued_time, !matches!(a, Step::Init { .. }))
+                <= (incoming_time, !matches!(b, Step::Init { .. }))
+            {
+                queued_time += a.duration_secs();
+                self.queue.push_back(queued.pop_front().unwrap());
+            } else {
+                incoming_time += b.duration_secs();
+                self.queue.push_back(incoming.next().unwrap());
+            }
+        }
+        self.queue.extend(queued);
+        self.queue.extend(incoming);
     }
 }
 

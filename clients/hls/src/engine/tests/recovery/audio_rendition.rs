@@ -194,15 +194,14 @@ aseg_12.m4s\n\
             .schedule_playlist_for(HlsTrackRole::Audio, &a1_url, audio_m3u8)
             .unwrap();
 
-        // Primary consumes init + MSN 10 BEFORE Audio has fetched init or MSN 10!
-        let HlsAction::FetchInit {
-            role: HlsTrackRole::Primary,
-            init: p_init,
-        } = engine.next_action()
-        else {
-            panic!()
-        };
-        engine.note_init_fetched(HlsTrackRole::Primary, p_init);
+        // Initialize both clocks. Only primary has consumed media at the switch.
+        for expected in [HlsTrackRole::Primary, HlsTrackRole::Audio] {
+            let HlsAction::FetchInit { role, init } = engine.next_action() else {
+                panic!("missing {expected:?} init")
+            };
+            assert_eq!(role, expected);
+            engine.note_init_fetched(role, init);
+        }
         let HlsAction::FetchSegment {
             role: HlsTrackRole::Primary,
             msn: 10,
@@ -253,8 +252,8 @@ aseg_12.m4s\n\
                 vec![
                     ("/audio1/aseg_10.m4s".to_owned(), 10),
                     ("/layers/split2/seg_11.m4s".to_owned(), 11),
-                    ("/layers/split2/seg_12.m4s".to_owned(), 12),
                     ("/audio2/aseg_11.m4s".to_owned(), 11),
+                    ("/layers/split2/seg_12.m4s".to_owned(), 12),
                     ("/audio2/aseg_12.m4s".to_owned(), 12),
                 ]
             );

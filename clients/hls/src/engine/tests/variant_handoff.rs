@@ -129,6 +129,27 @@ impl Playback {
         }
     }
 
+    fn start_primary(&mut self) {
+        for role in [Some(Primary), self.engine.audio.as_ref().map(|_| Audio)]
+            .into_iter()
+            .flatten()
+        {
+            let action = self.engine.next_action();
+            assert!(matches!(action, HlsAction::FetchInit { role: got, .. } if got == role));
+            self.media(action);
+        }
+        let action = self.engine.next_action();
+        assert!(matches!(
+            action,
+            HlsAction::FetchSegment {
+                role: Primary,
+                msn: 10,
+                ..
+            }
+        ));
+        self.media(action);
+    }
+
     fn finish(&mut self, mut manifest: impl FnMut(HlsTrackRole, &Url) -> String) {
         for _ in 0..32 {
             match self.engine.next_action() {
@@ -166,12 +187,102 @@ impl Playback {
 }
 
 #[test]
+fn split_vod_interleaves_segments_and_parts_by_duration() {
+    let parts = (10..13)
+        .map(|msn| {
+            format!(
+                "#EXT-X-PART:DURATION=0.5,URI=\"{msn}.0\",INDEPENDENT=YES\n\
+             #EXT-X-PART:DURATION=0.5,URI=\"{msn}.1\",INDEPENDENT=YES\n\
+             #EXTINF:1,\n{msn}.m4s\n"
+            )
+        })
+        .collect::<String>();
+    let mut p = Playback::start(
+        true,
+        VOD,
+        Some(&format!(
+            "#EXT-X-PART-INF:PART-TARGET=0.5\n{parts}#EXT-X-ENDLIST\n"
+        )),
+    );
+    p.consume(2); // both initialization segments
+    for msn in 10..13 {
+        let segment = p.engine.next_action();
+        assert!(
+            matches!(segment, HlsAction::FetchSegment { role: Primary, msn: n, .. } if n == msn)
+        );
+        p.media(segment);
+        for part in [0, 1] {
+            let piece = p.engine.next_action();
+            assert!(
+                matches!(piece, HlsAction::FetchPart { role: Audio, msn: n, part: i, .. } if n == msn && i == part)
+            );
+            p.media(piece);
+        }
+    }
+    assert_eq!(p.engine.next_action(), HlsAction::Finished);
+    p.assert_contiguous(150);
+}
+
+#[test]
+fn split_vod_recording_keeps_preroll_across_gops_in_the_first_segment() {
+    use mp4_adapter::{live::Fmp4StreamDemuxEngine, mux::Fmp4Muxer};
+    let mut p = Playback::start(true, VOD, Some(VOD));
+    p.finish(|_, _| panic!("static presentation must not reload"));
+    p.assert_contiguous(150);
+    let mut bytes = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut bytes, Default::default());
+    for item in p.out {
+        let mut frame = item.frame;
+        if let MediaFrame::Video { frame_info, .. } = &mut frame {
+            // Simulate one audio packet of preroll relative to the first picture.
+            frame_info.timestamp = codec_common::MediaFrameTimestamp::with_timestamp_nano(
+                frame_info.timestamp.dts() + 20_000_000,
+            );
+        }
+        mux.write_frame(&frame).unwrap();
+    }
+    let stats = mux.finish().unwrap();
+    assert_eq!((stats.video_frames, stats.audio_frames), (150, 150));
+    let mut demux = Fmp4StreamDemuxEngine::new(Default::default());
+    let mut frames = Vec::new();
+    demux.push_bytes(&bytes, &mut frames).unwrap();
+    demux.finish_eof().unwrap();
+    for audio in [true, false] {
+        let dts: Vec<_> = frames
+            .iter()
+            .filter(|frame| match frame {
+                MediaFrame::Video { .. } => !audio,
+                MediaFrame::Audio { .. } => audio,
+                _ => false,
+            })
+            .map(MediaFrame::get_decode_timestamp_ns)
+            .collect();
+        let origin = if audio { 0 } else { 20_000_000 };
+        assert_eq!(dts.len(), 150);
+        for (index, timestamp) in dts.into_iter().enumerate() {
+            assert_eq!(timestamp, origin + index as u64 * 20_000_000);
+        }
+    }
+}
+
+#[test]
 fn lagging_external_audio_waits_for_a_real_reload_before_switching() {
     for target in ["muxed", "second"] {
         let mut p = Playback::start(true, VOD, Some(TEN));
-        p.consume(3); // video init, 10, 11
+        p.start_primary();
+        p.consume(1); // audio 10
+        let url = match p.engine.next_action() {
+            HlsAction::WaitThenReload {
+                role: Audio, url, ..
+            }
+            | HlsAction::FetchPlaylist { role: Audio, url } => url,
+            other => panic!("expected audio refresh, got {other:?}"),
+        };
+        p.engine
+            .schedule_playlist_for(Audio, &url, &playlist(TEN))
+            .unwrap();
+        p.consume(1); // video 11
         assert!(p.engine.set_preferred_layer(Some(target.into())));
-        p.consume(2); // audio init, 10
         for body in [TEN, TEN, VOD] {
             let HlsAction::WaitThenReload {
                 role: Audio,
@@ -196,9 +307,9 @@ fn lagging_external_audio_waits_for_a_real_reload_before_switching() {
 fn rejected_or_cancelled_switch_keeps_the_entire_old_audio_plan() {
     for cancel in [false, true] {
         let mut p = Playback::start(true, VOD, Some(VOD));
-        p.consume(2); // video init, 10
+        p.start_primary();
         assert!(p.engine.set_preferred_layer(Some("muxed".into())));
-        p.consume(2); // audio init, 10
+        p.consume(1); // audio 10
         if cancel {
             assert!(p.engine.set_preferred_layer(Some("split".into())));
         }
@@ -236,7 +347,7 @@ fn temporary_candidate_lag_cannot_starve_playable_media() {
 fn a_new_audio_group_must_cover_the_handoff_before_committing_either_track() {
     for split in [true, false] {
         let mut p = Playback::start(true, VOD, split.then_some(VOD));
-        p.consume(2);
+        p.start_primary();
         let active = p.engine.media_url().unwrap().clone();
         assert!(p.engine.set_preferred_layer(Some("second".into())));
         p.finish(|role, _| match role {
@@ -403,9 +514,9 @@ fn repeated_map_uris_commit_the_position_of_the_dispatched_init() {
 #[test]
 fn cancelling_while_inspecting_new_audio_preserves_the_active_plan() {
     let mut p = Playback::start(true, VOD, Some(VOD));
-    p.consume(2);
+    p.start_primary();
     p.engine.set_preferred_layer(Some("second".into()));
-    p.consume(2);
+    p.consume(1); // audio 10
     let HlsAction::FetchPlaylist { role: Primary, url } = p.engine.next_action() else {
         panic!()
     };
@@ -478,8 +589,8 @@ fn external_audio_switch_commits_when_active_audio_already_consumed_ahead_to_end
     //    with [10, 11, 12] + #EXT-X-ENDLIST) must commit video at MSN 11 and finish contiguously!
     {
         let mut p = Playback::start(true, VOD, Some(VOD));
-        // Drain Primary init + 10, then skip ahead to drain Audio init + 10 + 11 + 12 while keeping Primary 11, 12 queued.
-        p.consume(2); // Primary init, 10
+        // Drain audio 10 through 12 while keeping primary 11 and 12 queued.
+        p.start_primary();
         let mut deferred_primary = Vec::new();
         while let Some(step) = p.engine.queue.pop_front() {
             if step.role() == Some(Primary) {
@@ -508,7 +619,7 @@ fn external_audio_switch_commits_when_active_audio_already_consumed_ahead_to_end
     //    Switch must commit immediately at Primary MSN 11, then reload `second` and `b` for MSN 12!
     {
         let mut p = Playback::start(true, two_segs, Some(two_segs));
-        p.consume(2); // Primary init, 10
+        p.start_primary();
         let mut deferred_primary = Vec::new();
         while let Some(step) = p.engine.queue.pop_front() {
             if step.role() == Some(Primary) {

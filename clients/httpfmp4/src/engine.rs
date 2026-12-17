@@ -53,6 +53,17 @@ impl HttpFmp4DemuxEngine {
         self.demux.file_info()
     }
 
+    /// Both initialization segments belong to one presentation.
+    pub fn pair_timelines(&mut self, audio: &mut Self) {
+        self.align_timeline_with(audio);
+        audio.align_timeline_with(self);
+    }
+
+    /// A pending rendition may read the active clock without modifying it.
+    pub fn align_timeline_with(&mut self, active: &Self) {
+        self.demux.align_timeline_with(&active.demux);
+    }
+
     #[inline]
     pub fn boxes_received(&self) -> u64 {
         self.boxes_received

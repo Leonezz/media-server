@@ -84,18 +84,6 @@ impl PeriodPlan<'_> {
             remaining_budget,
         )?;
 
-        // Manifest intervals are Period-relative. The already delivered
-        // samples pin the output clock, even if the next raw tfdt base moves.
-        if rep_changed
-            && track.consumed_media_end.is_some()
-            && let (Some(old), Some(new)) = (track.extent, window.extent)
-        {
-            let delta = old.self_origin().as_ns() - new.self_origin().as_ns();
-            track.timestamp_shift_ns = track.timestamp_shift_ns.checked_add(delta).ok_or(
-                DashClientError::InvalidManifest("Representation time shift overflow"),
-            )?;
-        }
-
         let mut available = window.available;
         let has_video = !selected.audio_only();
         track.period_complete = window.period_closed && window.covers_period;
@@ -191,6 +179,18 @@ impl PeriodPlan<'_> {
 }
 
 impl TrackSchedule {
+    /// Realign raw decode epochs, never the first sample. A rendition that
+    /// starts late in the Period must keep that delay.
+    pub(super) fn align_output_to(&mut self, reference: &Self) -> DashClientResult<()> {
+        if let (Some(anchor), Some(local)) = (reference.extent, self.extent) {
+            let delta = anchor.self_origin().as_ns() - local.self_origin().as_ns();
+            self.timestamp_shift_ns = reference.timestamp_shift_ns.checked_add(delta).ok_or(
+                DashClientError::InvalidManifest("Representation time shift overflow"),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Translate the Period-relative media cursor onto a newly selected Representation's
     /// expanded segment intervals without carrying over old representation `$Number$` cursors.
     fn reconcile_switched_window(

@@ -248,12 +248,23 @@ impl DashPullEngine {
             remaining_budget: &mut remaining_budget,
         };
         let primary_plan = context.track(DashTrackRole::Primary, &mut primary, &primary_source)?;
+        // The first delivered track pins the Period clock across refreshes
+        // and representation changes, including independently packaged audio.
+        if let Some(active) = std::iter::once(&self.primary)
+            .chain(&self.audio)
+            .map(|track| &track.schedule)
+            .find(|track| track.consumed_media_end.is_some() && track.extent.is_some())
+        {
+            primary.align_output_to(active)?;
+        }
         let audio_plan = if let Some(ref source) = audio_source {
             let track = audio.get_or_insert_with(|| TrackSchedule {
                 initial_sync_done: continuing && context.join_anchor.is_none(),
                 ..Default::default()
             });
-            Some(context.track(DashTrackRole::Audio, track, source)?)
+            let plan = context.track(DashTrackRole::Audio, track, source)?;
+            track.align_output_to(&primary)?;
+            Some(plan)
         } else {
             if let Some(track) = audio.as_mut() {
                 let pending = track.outstanding();

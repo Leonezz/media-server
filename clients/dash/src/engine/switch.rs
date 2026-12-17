@@ -71,8 +71,9 @@ impl LayerProbe {
             .clone()
     }
 
-    pub(super) fn note_init_fetched(&mut self, url: &Url) {
+    pub(super) fn note_init_fetched(&mut self, url: &Url, active: &HttpFmp4DemuxEngine) {
         self.candidate.primary.committed_init_url = Some(url.clone());
+        self.demux.align_timeline_with(active);
     }
 
     pub(super) fn input<'a>(

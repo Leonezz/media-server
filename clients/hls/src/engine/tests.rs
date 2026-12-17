@@ -218,6 +218,15 @@ aseg10.cmfa\n\
                     discontinuity_sequence: 0,
                 },
             },
+            // Both edit lists must be available before the first media sample.
+            HlsAction::FetchInit {
+                role: HlsTrackRole::Audio,
+                init: HlsInit {
+                    url: Url::parse("http://127.0.0.1:8000/hls/audio/ainit.mp4").unwrap(),
+                    byte_range: None,
+                    discontinuity_sequence: 0,
+                },
+            },
             HlsAction::FetchSegment {
                 role: HlsTrackRole::Primary,
                 url: Url::parse("http://127.0.0.1:8000/hls/video/archive.cmfv").unwrap(),
@@ -226,6 +235,12 @@ aseg10.cmfa\n\
                     length: 1000,
                     offset: Some(500),
                 }),
+            },
+            HlsAction::FetchSegment {
+                role: HlsTrackRole::Audio,
+                url: Url::parse("http://127.0.0.1:8000/hls/audio/aseg10.cmfa").unwrap(),
+                msn: 10,
+                byte_range: None,
             },
             HlsAction::FetchInit {
                 role: HlsTrackRole::Primary,
@@ -260,20 +275,6 @@ aseg10.cmfa\n\
                 url: Url::parse("http://127.0.0.1:8000/hls/video/tail_0.cmfv").unwrap(),
                 msn: 12,
                 part: 0,
-                byte_range: None,
-            },
-            HlsAction::FetchInit {
-                role: HlsTrackRole::Audio,
-                init: HlsInit {
-                    url: Url::parse("http://127.0.0.1:8000/hls/audio/ainit.mp4").unwrap(),
-                    byte_range: None,
-                    discontinuity_sequence: 0,
-                },
-            },
-            HlsAction::FetchSegment {
-                role: HlsTrackRole::Audio,
-                url: Url::parse("http://127.0.0.1:8000/hls/audio/aseg10.cmfa").unwrap(),
-                msn: 10,
                 byte_range: None,
             },
         ]

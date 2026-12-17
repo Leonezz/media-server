@@ -123,6 +123,7 @@ enum Step {
         msn: u64,
         url: Url,
         byte_range: Option<ByteRange>,
+        duration_secs: f64,
         gap: bool,
         discontinuity_sequence: u64,
     },
@@ -133,12 +134,22 @@ enum Step {
         url: Url,
         byte_range: Option<ByteRange>,
         independent: bool,
+        duration_secs: f64,
         gap: bool,
         discontinuity_sequence: u64,
     },
 }
 
 impl Step {
+    fn duration_secs(&self) -> f64 {
+        match self {
+            Self::Segment { duration_secs, .. } | Self::Part { duration_secs, .. } => {
+                *duration_secs
+            }
+            Self::Request(_) | Self::Init { .. } => 0.0,
+        }
+    }
+
     pub(super) fn role(&self) -> Option<HlsTrackRole> {
         match self {
             Self::Request(action) => action.role(),
@@ -680,6 +691,7 @@ impl HlsPullEngine {
                     byte_range,
                     gap,
                     discontinuity_sequence,
+                    ..
                 } => {
                     let ordered = self.require_complete;
                     let Some(track) = self.track_mut(role) else {
@@ -713,6 +725,7 @@ impl HlsPullEngine {
                     independent,
                     gap,
                     discontinuity_sequence,
+                    ..
                 } => {
                     let ordered = self.require_complete;
                     let Some(track) = self.track_mut(role) else {

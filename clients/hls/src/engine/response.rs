@@ -27,6 +27,13 @@ impl HlsPullEngine {
             track.committed_init = Some(init);
             track.committed_init_msn = map_msn;
         }
+        if let Some(audio) = &mut self.audio
+            && let (Some(video_init), Some(audio_init)) =
+                (&self.primary.committed_init, &audio.committed_init)
+            && video_init.discontinuity_sequence == audio_init.discontinuity_sequence
+        {
+            self.primary.demux.pair_timelines(&mut audio.demux);
+        }
     }
 
     pub fn note_segment_fetched(&mut self, role: HlsTrackRole, msn: u64) {
