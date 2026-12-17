@@ -316,7 +316,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             if self.engine.has_pending_udp() {
                 datagram.start();
             }
-            let effective_deadline = if tcp_eof || !reading {
+            let effective_deadline = if tcp_eof {
                 None
             } else {
                 self.engine.poll_timeout()
@@ -489,6 +489,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 RtspClientEvent::PublishStarted { .. } => {}
                 RtspClientEvent::MediaFrame(item) => {
                     if !media.can_accept(&item) {
+                        self.engine.pause_read_idle();
                         self.pending = Some(item);
                         break;
                     }

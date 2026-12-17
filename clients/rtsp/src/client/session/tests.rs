@@ -65,11 +65,11 @@ fn sample_vp8_frame(ms: u64, size: usize) -> MediaFrame {
     }
 }
 
-fn build_duplex_session(
-    stream: DuplexStream,
+fn build_duplex_session<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     config: &RtspClientConfig,
     tracks: Option<&RtspPublishTracks>,
-) -> Session<DuplexStream> {
+) -> Session<S> {
     let now = now_std();
     let target = RtspTargetUrl::parse("rtsp://127.0.0.1:8554/live/test").unwrap();
     let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51000);
@@ -470,12 +470,12 @@ a=control:control=video\r\n";
     peer.write_all(describe.as_bytes()).await.unwrap();
     assert_eq!(read_next_rtsp_request(peer, buf).await, "SETUP");
     peer.write_all(
-        b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: sess-play\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
+        b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: sess-play;timeout=4\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n",
     )
     .await
     .unwrap();
     assert_eq!(read_next_rtsp_request(peer, buf).await, "PLAY");
-    peer.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: sess-play\r\n\r\n")
+    peer.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: sess-play;timeout=4\r\n\r\n")
         .await
         .unwrap();
 }
@@ -591,6 +591,65 @@ async fn teardown_exits_immediately_on_non_200_response_without_waiting_for_slee
         Duration::ZERO,
         "non-200 TEARDOWN response must exit immediately instead of waiting 2s"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backpressured_player_still_maintains_the_rtsp_session() {
+    let config = RtspClientConfig {
+        engine: RtspClientEngineConfig {
+            send_options: false,
+            transport: RtspTransportPreference::TcpInterleaved,
+            read_timeout: Duration::from_millis(400),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (client, mut peer) = duplex(16384);
+    let mut session = build_duplex_session(client, &config, None);
+    let mut media = SlowDrainPullMedia {
+        capacity: 1,
+        buffered: 0,
+        delivered: 0,
+        step_delay: Duration::from_secs(6),
+        finish_delay: Duration::ZERO,
+    };
+    let server = async {
+        let mut buf = BytesMut::new();
+        complete_play_handshake(&mut peer, &mut buf).await;
+        let rtpmap = sdp_formats::attributes::rtpmap::RtpMap {
+            payload_type: 96,
+            encoding_name: "VP8".to_owned(),
+            clock_rate: 90_000,
+            encoding_params: None,
+        };
+        let mut egress =
+            rtp_adapter::engine::RtpEgressTrackEngine::from_sdp(0x1234, &rtpmap, None, 1200)
+                .unwrap();
+        for ms in [0, 33] {
+            peer.write_all(&encode_interleaved_vp8_frame(&mut egress, ms))
+                .await
+                .unwrap();
+        }
+        // A four-second session needs a keepalive at two seconds. The socket is
+        // open, but we deliberately cannot read while delivery is suspended.
+        let request = timeout(
+            Duration::from_millis(3500),
+            read_next_rtsp_request(&mut peer, &mut buf),
+        )
+        .await;
+        assert_eq!(request.as_deref().ok(), Some("GET_PARAMETER"));
+        config.session.cancellation.cancel();
+    };
+    let mut tap = NoopTap;
+    let mut controls = None;
+    let (result, ()) = tokio::join!(
+        session.drive(&config, &mut tap, &mut media, &mut controls),
+        server
+    );
+    assert!(matches!(
+        result,
+        Err(RtspClientError::ClientUtils(ClientUtilsError::Cancelled))
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -751,31 +810,9 @@ async fn non_stop_control_flood_cannot_starve_outbound_drain_or_teardown() {
 
 #[tokio::test(start_paused = true)]
 async fn stop_between_large_frame_batches_sends_bye_and_teardown_cleanly() {
-    use client_utils::tap::{TapDir, TapEvent, TapTransportKind};
-
-    struct StopAfterFirstBatch {
-        packets: usize,
-        stop_tx: mpsc::Sender<ClientControl>,
-    }
-    impl WireTap for StopAfterFirstBatch {
-        const ENABLED: bool = true;
-
-        fn on_event(&mut self, _: Instant, event: TapEvent) {
-            if matches!(
-                event,
-                TapEvent::TransportUnit {
-                    direction: TapDir::Tx,
-                    kind: TapTransportKind::Rtp { .. },
-                    ..
-                }
-            ) {
-                self.packets += 1;
-                if self.packets == 32 {
-                    let _ = self.stop_tx.try_send(ClientControl::Stop);
-                }
-            }
-        }
-    }
+    use rtp_formats::rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket};
+    use tokio_util::io::InspectWriter;
+    use wire_codec::WireDecode;
 
     let config = RtspClientConfig {
         connect_timeout: Duration::from_secs(5),
@@ -794,12 +831,25 @@ async fn stop_between_large_frame_batches_sends_bye_and_teardown_cleanly() {
     ]);
     // Large duplex buffer so the 32-packet batch flushes completely (`!has_pending_outbound()`).
     let (client_io, mut server_io) = duplex(128 * 1024);
-    let mut session = build_duplex_session(client_io, &config, media.tracks());
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
-    let mut tap = StopAfterFirstBatch {
-        packets: 0,
-        stop_tx: ctrl_tx,
-    };
+    // WireTap observes packetization, which can precede even the first write.
+    // Stop only after the transport has accepted the entire first RTP batch.
+    let mut written = BytesMut::new();
+    let mut codec = RtspMessageFramed::default();
+    let mut packets = 0;
+    let client_io = InspectWriter::new(client_io, move |bytes| {
+        written.extend_from_slice(bytes);
+        while let Some(message) = codec.decode(&mut written).unwrap() {
+            if matches!(message, RtspMessage::Interleaved(packet) if packet.channel_id == 0) {
+                packets += 1;
+                if packets == 32 {
+                    ctrl_tx.try_send(ClientControl::Stop).unwrap();
+                }
+            }
+        }
+    });
+    let mut session = build_duplex_session(client_io, &config, media.tracks());
+    let mut tap = NoopTap;
 
     let mut server_buf = BytesMut::new();
     let server = async {
@@ -812,7 +862,12 @@ async fn stop_between_large_frame_batches_sends_bye_and_teardown_cleanly() {
             while let Some(msg) = codec.decode(&mut server_buf).unwrap() {
                 match msg {
                     RtspMessage::Interleaved(pkt) if pkt.channel_id == 1 => {
-                        saw_rtcp_bye = true;
+                        let rtcp =
+                            RtcpCompoundPacket::decode_exact(pkt.payload().as_ref()).unwrap();
+                        saw_rtcp_bye |= rtcp
+                            .packets()
+                            .iter()
+                            .any(|p| matches!(p, RtcpPacket::Bye(_)));
                     }
                     RtspMessage::Request(req)
                         if req.method() == rtsp_formats::consts::methods::RtspMethod::TearDown =>
@@ -833,10 +888,14 @@ async fn stop_between_large_frame_batches_sends_bye_and_teardown_cleanly() {
     };
 
     let mut controls = Some(&mut ctrl_rx);
-    let (res, saw_rtcp_bye) = tokio::join!(
-        session.drive(&config, &mut tap, &mut media, &mut controls),
-        server
-    );
+    let (res, saw_rtcp_bye) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            session.drive(&config, &mut tap, &mut media, &mut controls),
+            server
+        )
+    })
+    .await
+    .expect("timed out waiting for BYE and TEARDOWN");
     assert!(matches!(res, Ok(Exit::Complete)));
     assert!(
         saw_rtcp_bye,

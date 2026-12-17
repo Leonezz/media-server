@@ -201,7 +201,7 @@ impl RtspClientEngine {
         if data.is_empty() {
             return Ok(());
         }
-        self.last_rx_at = now;
+        self.resume_read_idle(now);
         self.total_rx_bytes = self.total_rx_bytes.saturating_add(data.len() as u64);
         let payload = Bytes::copy_from_slice(data);
         self.process_inbound_track_packet(now, track_index, is_rtcp, payload, tap)
