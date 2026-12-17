@@ -334,10 +334,16 @@ fn fmp4_track_plan_late_audio_late_video_and_pre_init_config_update() {
         payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE, 0x01]),
     };
 
-    // 1. Late audio samples in Fmp4Muxer: VideoConfig + AudioConfig -> 2 video IDRs (flushes init + frag 1)
+    // 1. Late audio samples in Fmp4Muxer: VideoConfig + AudioConfig -> 2 video IDRs (forced cut)
     //    -> 4 Opus audio frames -> finish() -> demux verifies BOTH tracks and 2 video + 4 audio frames!
     let mut out_late_audio = Vec::new();
-    let mut mux_late_audio = Fmp4Muxer::new(&mut out_late_audio, Fmp4MuxConfig::default());
+    let mut mux_late_audio = Fmp4Muxer::new(
+        &mut out_late_audio,
+        Fmp4MuxConfig {
+            max_fragment_duration_ns: 33_333_333,
+            ..Default::default()
+        },
+    );
     mux_late_audio.write_frame(&vcfg).unwrap();
     mux_late_audio.write_frame(&acfg).unwrap();
     mux_late_audio.write_frame(&mk_video_idr(0)).unwrap();
@@ -350,6 +356,7 @@ fn fmp4_track_plan_late_audio_late_video_and_pre_init_config_update() {
             .unwrap();
     }
     let stats_late_audio = mux_late_audio.finish().unwrap();
+    assert!(stats_late_audio.fragments_written > 1);
     assert_eq!(stats_late_audio.video_frames, 2);
     assert_eq!(stats_late_audio.audio_frames, 4);
 

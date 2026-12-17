@@ -72,6 +72,14 @@ impl Fmp4StreamDemuxEngine {
         self.file_info.as_ref()
     }
 
+    /// Bind a newly initialized rendition to a companion or previous decoder
+    /// on the same timeline. Never change a clock after media has started.
+    pub fn align_timeline_with(&mut self, peer: &Self) {
+        if self.file_info.is_some() && peer.file_info.is_some() && self.pending_moof.is_none() {
+            self.tracks.align_timeline_with(&peer.tracks);
+        }
+    }
+
     #[inline]
     pub fn buffered_bytes(&self) -> usize {
         self.buf.len()

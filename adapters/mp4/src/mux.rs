@@ -114,7 +114,7 @@ impl MuxAudioConfig {
         Ok(Some(timing::AudioEdit {
             media_time,
             skip_ns: timing::rescale_signed_ticks_to_ns(i128::from(media_time), self.timescale)?,
-            duration: window.play_samples.get(),
+            duration: window.play_samples,
         }))
     }
 
@@ -158,8 +158,9 @@ impl BufferedSample {
 /// Configuration for streaming non-seekable [`Fmp4Muxer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fmp4MuxConfig {
-    /// Target minimum fragment span in nanoseconds (`None` splits at every video keyframe, or
-    /// every 2 seconds for audio-only streams).
+    /// Target minimum span in nanoseconds. Once configured tracks have started,
+    /// `None` splits at each video keyframe or every two seconds for audio only.
+    /// The first fragment can wait for audio priming up to the hard limits.
     pub fragment_duration_ns: Option<u64>,
     /// Maximum fragment duration ceiling in nanoseconds before force-flushing a non-keyframe fragment.
     pub max_fragment_duration_ns: u64,

@@ -88,14 +88,15 @@ fn delayed_b_frames_are_inside_the_mp4_presentation_edit_through_eos() {
         let count = order.len() as u64;
         let end = (count + 2) * 750;
         assert!(
-            media.media_time as u64 + media.segment_duration * 90 >= end,
+            media.media_time as u64 + media.segment_duration * 90_000 / 48_000 >= end,
             "an edit ending at the last DTS trims presented pictures"
         );
         assert_eq!(track.mdia.mdhd.duration, count * 750);
         assert_eq!(media.media_time, 1_500);
-        assert_eq!(edits[0].segment_duration, 21);
-        assert_eq!(media.segment_duration, (count * 1_000).div_ceil(120));
-        assert_eq!(track.tkhd.duration, 21 + media.segment_duration);
+        assert_eq!(movie.mvhd.timescale.get(), 48_000);
+        assert_eq!(edits[0].segment_duration, 1_024);
+        assert_eq!(media.segment_duration, count * 400);
+        assert_eq!(track.tkhd.duration, 1_024 + media.segment_duration);
         assert_eq!(movie.mvhd.duration, track.tkhd.duration);
     }
 }
@@ -179,15 +180,16 @@ fn negative_cts_bframe_and_tkhd_delay_duration_and_esds_es_id_zero() {
 
     // Audio starts at 0 ms. Video's B-frame presents at 166.67 ms (before
     // the IDR's 200 ms DTS) and the IDR ends at 300 ms, so ctts shifts by +3000
-    // ticks (CT' in [0, 12000)) after a 167 ms empty edit (duration 134 ms -> tkhd 301).
+    // ticks (CT' in [0, 12000)). At 48 kHz the edit takes exactly 8,000 ticks.
     assert_eq!(v_trak.mdia.mdhd.duration, 6_000);
-    assert_eq!(v_trak.tkhd.duration, 301);
+    assert_eq!(moov.mvhd.timescale.get(), 48_000);
+    assert_eq!(v_trak.tkhd.duration, 14_400);
     let edits = &v_trak.edts.as_ref().unwrap().elst.entries;
     assert_eq!(edits.len(), 2);
     assert_eq!(edits[0].media_time, -1);
-    assert_eq!(edits[0].segment_duration, 167);
+    assert_eq!(edits[0].segment_duration, 8_000);
     assert_eq!(edits[1].media_time, 0);
-    assert_eq!(edits[1].segment_duration, 134);
+    assert_eq!(edits[1].segment_duration, 6_400);
     let elst_sum: u64 = edits.iter().map(|e| e.segment_duration).sum();
     assert_eq!(v_trak.tkhd.duration, elst_sum);
 
@@ -713,15 +715,16 @@ fn mp4_elst_no_spurious_empty_edit_zero_drift_negative_ct_av_sync_and_stts_overf
         av_moov.tracks[0].edts.is_none(),
         "earliest track rebased to CT'=0 needs no elst"
     );
-    assert_eq!(av_moov.tracks[0].tkhd.duration, 134);
+    assert_eq!(av_moov.mvhd.timescale.get(), 48_000);
+    assert_eq!(av_moov.tracks[0].tkhd.duration, 6_400);
     let a_edits = &av_moov.tracks[1].edts.as_ref().unwrap().elst.entries;
     assert_eq!(a_edits.len(), 2);
     assert_eq!(a_edits[0].media_time, -1);
-    assert_eq!(a_edits[0].segment_duration, 50);
+    assert_eq!(a_edits[0].segment_duration, 2_400);
     assert_eq!(a_edits[1].media_time, 0);
 
     let mut av_demux = Mp4Demuxer::open(Cursor::new(av_bytes), Mp4DemuxConfig::default()).unwrap();
-    assert_eq!(av_demux.file_info().duration_ns, 134_000_000);
+    assert_eq!(av_demux.file_info().duration_ns, 133_333_333);
     let mut v_demux_ts = Vec::new();
     let mut a_demux_ts = Vec::new();
     while let Some(f) = av_demux.next_frame().unwrap() {

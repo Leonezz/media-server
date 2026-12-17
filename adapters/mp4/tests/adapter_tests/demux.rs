@@ -555,6 +555,15 @@ fn traced_demux_reports_exact_frames_per_box_and_codec_support_helpers() {
 
 #[test]
 fn aac_edit_survives_remux_without_exposing_priming_or_padding_as_media() {
+    check_aac_edit(640);
+}
+
+#[test]
+fn open_ended_aac_edit_preserves_priming_until_the_actual_end_of_recording() {
+    check_aac_edit(0);
+}
+
+fn check_aac_edit(duration: u64) {
     // Both access units decode to 1024 samples. Only the edit identifies
     // the audible interval, including a tail that is not a whole millisecond.
     let mut file = interleaved_avc_aac_file(1024);
@@ -566,12 +575,12 @@ fn aac_edit_survives_remux_without_exposing_priming_or_padding_as_media() {
     moov.mvhd.duration = 0; // Unknown. A fallback to the last decoded sample would include padding.
     let audio = &mut moov.tracks[0];
     audio.mdia.mdhd.duration = 2048;
-    audio.tkhd.duration = 640;
+    audio.tkhd.duration = duration;
     audio.edts = Some(EditBox {
         elst: EditListBox {
             full_header: FullBoxHeader::new(0, 0),
             entries: vec![EditListEntry {
-                segment_duration: 640,
+                segment_duration: duration,
                 media_time: 1024,
                 media_rate_integer: 1,
                 media_rate_fraction: 0,
@@ -579,9 +588,13 @@ fn aac_edit_survives_remux_without_exposing_priming_or_padding_as_media() {
         },
     });
     file.extend(encode_box(FourCC::MOOV, &moov).unwrap());
-    let remux = |wire: Vec<u8>| {
+    let audible = if duration == 0 { 1024 } else { duration };
+    let remux = |wire: Vec<u8>, expected_ticks: u64| {
         let mut source = Mp4Demuxer::open(Cursor::new(wire), Default::default()).unwrap();
-        assert_eq!(source.file_info().duration_ns, 640 * 1_000_000_000 / 48_000);
+        assert_eq!(
+            source.file_info().duration_ns,
+            expected_ticks * 1_000_000_000 / 48_000
+        );
         let mut standard = Cursor::new(Vec::new());
         let mut fragmented = Vec::new();
         let mut mp4 = Mp4Muxer::new(&mut standard);
@@ -614,17 +627,18 @@ fn aac_edit_survives_remux_without_exposing_priming_or_padding_as_media() {
         assert_eq!(edit[0].media_time, 1024);
         assert_eq!(
             edit[0].segment_duration * 48_000,
-            640 * u64::from(movie.mvhd.timescale.get())
+            (if movie.has_mvex() { duration } else { audible })
+                * u64::from(movie.mvhd.timescale.get())
         );
         if !movie.has_mvex() {
             assert_eq!(movie.mvhd.duration, edit[0].segment_duration);
             assert_eq!(track.mdia.mdhd.duration, 2048);
         }
     };
-    let (standard, fragmented) = remux(file);
+    let (standard, fragmented) = remux(file, audible);
     check(&standard);
     check(&fragmented);
-    check(&remux(fragmented).0);
+    check(&remux(fragmented, duration).0);
 }
 
 #[test]
@@ -661,7 +675,7 @@ fn fragmented_recording_keeps_aac_priming_and_video_reordering_on_separate_clock
             if i == 0 {
                 frame_info.presentation = Some(AudioPresentation {
                     skip_samples: 1024,
-                    play_samples: NonZeroU64::new(1901).unwrap(),
+                    play_samples: NonZeroU64::new(1901),
                 });
             }
             mux.write_frame(&audio).unwrap();
@@ -714,7 +728,7 @@ fn a_finite_input_edit_cannot_end_a_live_publication() {
     };
     frame_info.presentation = Some(AudioPresentation {
         skip_samples: 128,
-        play_samples: NonZeroU64::new(768).unwrap(),
+        play_samples: NonZeroU64::new(768),
     });
     let mut direct = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
         expect_video: false,
@@ -773,7 +787,7 @@ fn invalid_audio_edit_is_rejected_before_a_recording_accepts_the_packet() {
         frame_info.format.sample_rate = rate;
         frame_info.presentation = Some(AudioPresentation {
             skip_samples,
-            play_samples: NonZeroU64::new(640).unwrap(),
+            play_samples: NonZeroU64::new(640),
         });
         assert!(mp4.write_frame(&frame).is_err());
         assert!(fmp4.write_frame(&frame).is_err());

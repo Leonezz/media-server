@@ -240,6 +240,16 @@ impl FragmentMux {
         {
             return true;
         }
+        // A recording can receive a whole video segment (several GOPs)
+        // before its companion's first packet. The packet carries the audio
+        // edit and may precede the first video DTS. Defer only soft cuts.
+        if matches!(self.selection, TrackSelection::Configured)
+            && !self.initialized()
+            && self.audio_cfg.is_some()
+            && self.audio.samples.is_empty()
+        {
+            return false;
+        }
         match next.track {
             Track::Video { .. } => {
                 sample.is_sync
@@ -275,7 +285,11 @@ impl FragmentMux {
         };
         let mut edits = InitEdits {
             movie_scale,
-            audio: Some(edit_box(delay, edit.duration, edit.media_time)),
+            audio: Some(edit_box(
+                delay,
+                edit.duration.map_or(0, |d| d.get()),
+                edit.media_time,
+            )),
             video: None,
         };
         if let (Some(video), Some(pts)) = (self.video.samples.first(), video_start) {

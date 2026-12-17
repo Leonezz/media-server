@@ -230,16 +230,16 @@ pub fn compute_edit_shift_ns(track: &TrackBox, movie_timescale: NonZeroU32) -> i
 
 #[derive(Clone, Copy)]
 pub(crate) struct PresentationEdit {
-    pub(crate) end_ns: i128,
+    pub(crate) end_ns: Option<i128>,
     media_timescale: NonZeroU32,
     movie_timescale: NonZeroU32,
     skip_ticks: u64,
-    duration: u64,
+    duration: Option<NonZeroU64>,
     decoded_ticks: u64,
 }
 
 impl PresentationEdit {
-    /// Only a single finite, unit-rate interval after any leading delay is
+    /// Only a single unit-rate interval after any leading delay is
     /// representable by a trim. A series of cuts needs a different playback plan.
     pub(crate) fn from_track(
         track: &TrackBox,
@@ -250,22 +250,26 @@ impl PresentationEdit {
         if edit.media_time < 0
             || edit.media_rate_integer != 1
             || edit.media_rate_fraction != 0
-            || edit.segment_duration == 0
+            || (edit.segment_duration == 0 && edit.media_time == 0)
             || !leading.iter().all(EditListEntry::is_empty)
         {
             return None;
         }
-        let end = leading
-            .iter()
-            .fold(i128::from(edit.segment_duration), |n, entry| {
+        // A fragmented initialization may specify priming before the final
+        // length is known. Do not infer a presentation end from that edit.
+        let duration = NonZeroU64::new(edit.segment_duration);
+        let end_ns = duration.map(|length| {
+            let end = leading.iter().fold(i128::from(length.get()), |n, entry| {
                 n + i128::from(entry.segment_duration)
             });
+            ticks_to_ns(end, movie_timescale)
+        });
         Some(Self {
-            end_ns: ticks_to_ns(end, movie_timescale),
+            end_ns,
             media_timescale: track.mdia.mdhd.timescale,
             movie_timescale,
             skip_ticks: edit.media_time as u64,
-            duration: edit.segment_duration,
+            duration,
             decoded_ticks,
         })
     }
@@ -283,14 +287,21 @@ impl PresentationEdit {
                 })
         };
         let skip_samples = samples(self.skip_ticks, self.media_timescale)?;
-        let Some(play_samples) = NonZeroU64::new(samples(self.duration, self.movie_timescale)?)
-        else {
-            return Ok(None);
+        let play_samples = if let Some(length) = self.duration {
+            let Some(play) = NonZeroU64::new(samples(length.get(), self.movie_timescale)?) else {
+                return Ok(None);
+            };
+            if skip_samples == 0
+                && self.decoded_ticks != 0
+                && play.get() >= samples(self.decoded_ticks, self.media_timescale)?
+            {
+                return Ok(None);
+            }
+            Some(play)
+        } else {
+            None
         };
-        if skip_samples == 0
-            && self.decoded_ticks != 0
-            && play_samples.get() >= samples(self.decoded_ticks, self.media_timescale)?
-        {
+        if skip_samples == 0 && play_samples.is_none() {
             return Ok(None);
         }
         Ok(Some(AudioPresentation {

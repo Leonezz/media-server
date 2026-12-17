@@ -175,6 +175,36 @@ fn sample_larger_than_a_whole_segment_fails_before_committing_its_clock() {
 }
 
 #[test]
+fn recording_waits_for_configured_audio_only_until_the_first_hard_cut() {
+    let base = build_h264_and_opus_test_frames();
+    // A 500-byte NAL with its length prefix takes 504 bytes. Two GOPs fit
+    // before each hard limit. Without a limit we can keep waiting until EOF.
+    for (max_fragment_bytes, max_fragment_duration_ns, fragments) in [
+        (1_008, 100_000_000, 2),
+        (2_000, 40_000_000, 2),
+        (2_000, 100_000_000, 1),
+    ] {
+        let mut mux = Fmp4Muxer::new(
+            std::io::sink(),
+            Fmp4MuxConfig {
+                max_fragment_bytes,
+                max_fragment_duration_ns,
+                ..Default::default()
+            },
+        );
+        for frame in &base[..2] {
+            mux.write_frame(frame).unwrap();
+        }
+        for ms in [0, 20, 40] {
+            mux.write_frame(&padded_idr(&base[2], ms, 500)).unwrap();
+        }
+        let stats = mux.finish().unwrap();
+        assert_eq!((stats.video_frames, stats.audio_frames), (3, 0));
+        assert_eq!(stats.fragments_written, fragments);
+    }
+}
+
+#[test]
 fn all_fragmented_writers_reject_a_picture_larger_than_their_payload_budget() {
     let base = build_h264_and_opus_test_frames();
     let huge = padded_idr(&base[2], 100_000, 1000);

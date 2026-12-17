@@ -308,7 +308,7 @@ impl FragmentMux {
                 self.video.samples.push(pending.sample);
             }
             Track::Audio { step_ns, edit } => {
-                // A finite source edit belongs to the recording. An open
+                // A source edit belongs to the recording. An open
                 // live publication may loop or replace that source.
                 if matches!(self.selection, TrackSelection::Configured) && !self.initialized() {
                     if self.audio.clock.is_none() {

@@ -1,4 +1,4 @@
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use mp4_formats::{
     boxes::{EditBox, EditListBox, EditListEntry},
@@ -11,7 +11,7 @@ use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 pub(crate) struct AudioEdit {
     pub(super) media_time: i64,
     pub(super) skip_ns: i128,
-    pub(super) duration: u64,
+    pub(super) duration: Option<NonZeroU64>,
 }
 
 pub(super) fn presentation_delay(

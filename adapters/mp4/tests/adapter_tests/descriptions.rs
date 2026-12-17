@@ -265,7 +265,16 @@ fn two_byte_idr() -> Vec<u8> {
 }
 
 fn description_fragment(seq: u32, index: Option<u32>, video: &[u8], with_tfdt: bool) -> Vec<u8> {
-    let audio = [0x21, 0x10, 0x04, 0x60];
+    fragment_with_payloads(seq, index, video, &[0x21, 0x10, 0x04, 0x60], with_tfdt)
+}
+
+fn fragment_with_payloads(
+    seq: u32,
+    index: Option<u32>,
+    video: &[u8],
+    audio: &[u8],
+    with_tfdt: bool,
+) -> Vec<u8> {
     let traf = |track_id, len: usize, offset, step: u64| TrackFragmentBox {
         tfhd: TrackFragmentHeaderBox {
             full_header: FullBoxHeader::new(0, TfhdFlags::DEFAULT_BASE_IS_MOOF),
@@ -303,6 +312,13 @@ fn description_fragment(seq: u32, index: Option<u32>, video: &[u8], with_tfdt: b
         senc: None,
     };
     let moof = |offset| {
+        let mut trafs = Vec::new();
+        if !video.is_empty() {
+            trafs.push(traf(1, video.len(), offset, 3_000));
+        }
+        if !audio.is_empty() {
+            trafs.push(traf(2, audio.len(), offset + video.len() as i32, 1_024));
+        }
         encode_box(
             FourCC::MOOF,
             &MovieFragmentBox {
@@ -311,16 +327,13 @@ fn description_fragment(seq: u32, index: Option<u32>, video: &[u8], with_tfdt: b
                     sequence_number: seq,
                 },
                 pssh: Vec::new(),
-                trafs: vec![
-                    traf(1, video.len(), offset, 3_000),
-                    traf(2, audio.len(), offset + video.len() as i32, 1_024),
-                ],
+                trafs,
             },
         )
         .unwrap()
     };
     let offset = (moof(0).len() + 8) as i32;
-    let mdat = encode_raw_box(FourCC::MDAT, &[video, &audio].concat()).unwrap();
+    let mdat = encode_raw_box(FourCC::MDAT, &[video, audio].concat()).unwrap();
     [moof(offset), mdat].concat()
 }
 
@@ -437,6 +450,55 @@ fn trex_selects_startup_metadata_and_configuration_for_every_demuxer() {
 }
 
 #[test]
+fn one_init_preserves_preroll_when_tracks_arrive_in_separate_fragments() {
+    let mut init = description_init(1);
+    let (_, raw) = extract_top_level_boxes(&init).pop().unwrap();
+    init.truncate(init.len() - raw.len() - 8);
+    let mut movie = MovieBox::decode_exact(raw).unwrap();
+    movie.tracks[1].edts = Some(EditBox {
+        elst: EditListBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: vec![EditListEntry {
+                segment_duration: 0,
+                media_time: 1024,
+                media_rate_integer: 1,
+                media_rate_fraction: 0,
+            }],
+        },
+    });
+    init.extend(encode_box(FourCC::MOOV, &movie).unwrap());
+    let video = len_prefixed_sample(TEST_IDR_NALU);
+    let audio = [0x21, 0x10, 0x04, 0x60];
+    for audio_first in [false, true] {
+        let mut wire = init.clone();
+        for (seq, send_audio) in [(1, audio_first), (2, !audio_first)] {
+            let (v, a): (&[u8], &[u8]) = if send_audio {
+                (&[], &audio)
+            } else {
+                (&video, &[])
+            };
+            wire.extend(fragment_with_payloads(seq, None, v, a, false));
+        }
+        let mut reader = Fmp4StreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        reader.push_bytes(&wire, &mut frames).unwrap();
+        reader.finish_eof().unwrap();
+        let clock = |video: bool| {
+            frames
+                .iter()
+                .find(|frame| match frame {
+                    MediaFrame::Video { .. } => video,
+                    MediaFrame::Audio { .. } => !video,
+                    _ => false,
+                })
+                .unwrap()
+                .get_decode_timestamp_ns()
+        };
+        assert_eq!((clock(true), clock(false)), (21_333_333, 0));
+    }
+}
+
+#[test]
 fn first_fragment_applies_the_edit_on_the_clock_selected_by_tfhd() {
     let mut wire = description_init(1);
     let (_, raw) = extract_top_level_boxes(&wire).pop().unwrap();
@@ -475,7 +537,7 @@ fn first_fragment_applies_the_edit_on_the_clock_selected_by_tfhd() {
             windows.push(
                 frame_info
                     .presentation
-                    .map(|p| (p.skip_samples, p.play_samples.get())),
+                    .map(|p| (p.skip_samples, p.play_samples.unwrap().get())),
             );
         }
     }

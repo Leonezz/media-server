@@ -214,6 +214,39 @@ pub(super) struct IndexedTracks {
 }
 
 impl DemuxTracks {
+    /// Use actual timestamps where available. A selected track may have its
+    /// own initialization or arrive in a later moof, so reserve its declared
+    /// decoder preroll until its first sample is known.
+    fn preroll_ns(&self, samples: &[FragmentSample]) -> i128 {
+        let mut video = self.video.as_ref();
+        let mut audio = self.audio.as_ref();
+        let mut first = 0;
+        for sample in samples {
+            match sample.kind {
+                FragmentTrackKind::Video => video = None,
+                FragmentTrackKind::Audio => audio = None,
+            }
+            first = first.min(sample.sample.dts_ns).min(sample.sample.pts_ns);
+        }
+        for track in video.into_iter().chain(audio) {
+            first = first.min(track.frag.edit_shift_ns);
+        }
+        -first
+    }
+
+    /// Separately initialized renditions share a presentation clock. Account
+    /// for both edit lists before either decoder normalizes its first sample.
+    /// A replacement inherits the offset already used for delivered media.
+    pub(crate) fn align_timeline_with(&mut self, peer: &Self) {
+        if self.timeline_shift_ns.is_some() {
+            return;
+        }
+        self.timeline_shift_ns = peer.timeline_shift_ns.or_else(|| {
+            let shift = self.preroll_ns(&[]).max(peer.preroll_ns(&[]));
+            (shift > 0).then_some(shift)
+        });
+    }
+
     fn new(
         moov: &MovieBox,
         config: &Mp4DemuxConfig,
@@ -426,15 +459,10 @@ impl DemuxTracks {
         )?;
         let mut pending = PendingFragment { tracks, samples };
         if pending.has_payload() {
-            let shift = *pending.tracks.timeline_shift_ns.get_or_insert_with(|| {
-                -pending
-                    .samples
-                    .iter()
-                    .map(|s| s.sample.dts_ns.min(s.sample.pts_ns))
-                    .min()
-                    .unwrap_or(0)
-                    .min(0)
-            });
+            let shift = *pending
+                .tracks
+                .timeline_shift_ns
+                .get_or_insert_with(|| self.preroll_ns(&pending.samples));
             if shift != 0 {
                 for s in &mut pending.samples {
                     s.sample.dts_ns += shift;
@@ -620,7 +648,7 @@ fn compute_duration_ns(
                     .iter()
                     .map(|s| s.pts_ns + i128::from(s.duration_ns))
                     .max();
-                let track_end = match (sample_end, track.edit.map(|edit| edit.end_ns)) {
+                let track_end = match (sample_end, track.edit.and_then(|edit| edit.end_ns)) {
                     (Some(a), Some(b)) => a.min(b),
                     (Some(end), None) | (None, Some(end)) => end,
                     // No finite bound for this track at init.

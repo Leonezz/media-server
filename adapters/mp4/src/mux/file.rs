@@ -585,7 +585,12 @@ impl<W: Write + Seek> Mp4Muxer<W> {
             None
         };
 
-        let mut movie_scale = NonZeroU32::new(MOVIE_TIMESCALE).unwrap();
+        // Even without an explicit trim, one track may start a fraction of
+        // a millisecond after the other. Keep edit delays on the sample clock.
+        let movie_scale = audio_plan.as_ref().map_or_else(
+            || NonZeroU32::new(MOVIE_TIMESCALE).unwrap(),
+            |plan| plan.timescale,
+        );
         if let (Some(plan), Some(edit)) = (&mut audio_plan, self.audio_presentation) {
             // Keep stts and mdhd on the decode clock. The edit advances only
             // the first audible PTS and can end partway through the final AU.
@@ -599,8 +604,8 @@ impl<W: Write + Seek> Mp4Muxer<W> {
                 })?;
             plan.first_pts_ns += edit.skip_ns;
             plan.media_time = edit.media_time;
-            plan.span_ticks = u128::from(edit.duration.min(available));
-            movie_scale = plan.timescale;
+            plan.span_ticks =
+                u128::from(edit.duration.map_or(available, |d| d.get().min(available)));
         }
         let movie_first_pts_ns = [
             video_plan.as_ref().map(|p| p.first_pts_ns),
