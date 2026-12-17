@@ -130,6 +130,7 @@ jobs:
             tar -xzf "dist/$name.tar.gz" -C "$unpack"
             test "$("$unpack/$name/$bin" --version)" = "$bin $VERSION"
           done
+          (cd dist && shasum -a 256 *.tar.gz > "SHA256SUMS-$PLATFORM")
 
           cd "$unpack/yam_server-v$VERSION-$PLATFORM"
           ./yam_server -c config/config.example.ini --http-port 18080 \
@@ -155,7 +156,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yams-packages-${{ matrix.platform }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS-*
           compression-level: 0
           if-no-files-found: error
 
@@ -180,7 +183,9 @@ jobs:
         run: |
           set -euo pipefail
           assets=(yam_{server,client}-v"$VERSION"-{linux,macos}-{aarch64,x86_64}.tar.gz)
-          sha256sum "${assets[@]}" > SHA256SUMS
+          export LC_ALL=C
+          sha256sum "${assets[@]}" | sort -k2 > SHA256SUMS
+          sort -k2 SHA256SUMS-{linux,macos}-{aarch64,x86_64} | diff -u - SHA256SUMS
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "YAMS $GITHUB_REF_NAME" --generate-notes \
