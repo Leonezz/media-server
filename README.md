@@ -283,6 +283,17 @@ media-server/
 
 ## 5. 快速开始与构建指南
 
+### 使用预编译的服务端和客户端
+
+在 [GitHub Releases](https://github.com/Leonezz/media-server/releases) 打开形如 `v1.2.3` 的版本，按需下载 `yam_server` 或 `yam_client`。文件名标明了系统（Linux 或 macOS）和架构（`x86_64` 或 `aarch64`）。用同一版本的 `SHA256SUMS` 校验后解压，在各自的目录中运行以下命令。
+
+```bash
+./yam_server -c config/config.example.ini  # 示例仅监听本机
+./yam_client --help
+```
+
+推送 `vMAJOR.MINOR.PATCH` 标签会触发[发布工作流](.github/workflows/yams-release.yml)。每个平台都会解压两个程序，核对版本，并用客户端向本机服务端推送 8 帧合成音视频。四个平台全部通过后，工作流将 8 个压缩包和校验文件发布到同一份 Release。手动运行只生成预览包。桌面端继续使用独立的 `analyzer-v*` 标签。
+
 ### 环境要求
 
 - **Rust**：Nightly 工具链（仓库根目录 [rust-toolchain.toml](rust-toolchain.toml) 自动锁定 Rust 2024 Edition 所需版本）
