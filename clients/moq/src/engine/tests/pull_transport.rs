@@ -103,7 +103,14 @@ impl QuicLink {
     async fn subscribed_video(credit: RequestId) -> Self {
         let mut link = Self::with_video_catalog(credit).await;
         let (vid_bi, video_id) = link.video_subscription();
-        link.write(
+        link.accept_video(vid_bi, video_id);
+        assert!(link.client.is_subscribe_setup_completed());
+        assert!(link.client.can_accept_clean_upstream_eof());
+        link
+    }
+
+    fn accept_video(&mut self, vid_bi: StreamId, video_id: RequestId) {
+        self.write(
             vid_bi,
             RequestStreamMessage::SubscribeOk(SubscribeOkMessage {
                 request_id: video_id,
@@ -113,11 +120,23 @@ impl QuicLink {
             .encode_to_bytes()
             .unwrap(),
         );
-        link.exchange();
-        assert!(link.client.is_subscribe_setup_completed());
-        assert!(link.client.can_accept_clean_upstream_eof());
+        assert!(self.send_to_client());
+        self.exchange();
+    }
 
-        link
+    fn resubscribe_video(&mut self) -> (StreamId, RequestId) {
+        self.client.select_video_track(self.now, "missing");
+        self.client.select_video_track(self.now, "video");
+        self.exchange();
+        let bi = self.peer.streams().accept(Dir::Bi).unwrap();
+        let RequestStreamMessage::Subscribe(req) =
+            RequestStreamMessage::decode_exact(self.received(bi)).unwrap()
+        else {
+            panic!("expected a second video SUBSCRIBE");
+        };
+        assert_eq!(req.track.name, "video");
+        assert_eq!(req.request_id, RequestId(4));
+        (bi, req.request_id)
     }
 
     fn open_video(&mut self, group: u64) -> StreamId {
@@ -182,7 +201,171 @@ impl QuicLink {
             .unwrap(),
         );
         self.peer.send_stream(request).finish().unwrap();
+        assert!(self.send_to_client());
         self.exchange();
+    }
+}
+
+#[tokio::test]
+async fn resubscribe_drops_old_partial_group_and_replays_new_early_group_only_after_accept() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let old = link.open_video(1);
+    let record = SubgroupObjectRecord {
+        object_id_delta: 0,
+        properties: vec![LocProperty::Timestamp(33_000)],
+        status: ObjectStatus::Normal,
+        payload: make_synthetic_vp8_keyframe(),
+    }
+    .encode_with_to_bytes(true)
+    .unwrap();
+    link.write(old, record.slice(..record.len() - 1));
+    link.exchange();
+    // Hold the last byte in flight. The replacement uses the same name and alias.
+    link.write(old, record.slice(record.len() - 1..));
+    link.peer.send_stream(old).finish().unwrap();
+    let _ = link.client.poll_events();
+    let (bi, request) = link.resubscribe_video();
+    let has_picture = |event: &MoqClientEngineEvent| matches!(event, MoqClientEngineEvent::Frame(item) if item.frame.is_video_key_frame());
+    assert!(!link.client.poll_events().iter().any(has_picture));
+    link.send_keyframe(2);
+    assert!(!link.client.poll_events().iter().any(has_picture));
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    link.accept_video(bi, request);
+    let events = link.client.poll_events();
+    assert_eq!(
+        events.iter().filter(|event| has_picture(event)).count(),
+        1,
+        "{events:?}"
+    );
+    assert!(link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn cancellation_of_repeated_unfinished_subgroups_releases_receive_state() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let header = UniStreamHeader::Subgroup(SubgroupHeader {
+        track_alias: TrackAlias(88),
+        group_id: GroupId(0),
+        subgroup_id_mode: SubgroupIdMode::Zero,
+        publisher_priority: Some(MoqStandardTrackKind::Video.default_publisher_priority()),
+        has_properties: false,
+        end_of_group_on_fin: false,
+    })
+    .encode_to_bytes()
+    .unwrap();
+    // More than the concurrent stream budget, but only one stream at a time.
+    // A real Quinn receiver stops reading after STOP_SENDING and never reports
+    // the corresponding RESET as a readable stream to the application.
+    for _ in 0..1025 {
+        let sid = link.peer.streams().open(Dir::Uni).unwrap();
+        link.write(sid, header.clone());
+        link.exchange();
+        assert!(!link.client.driver.moqt().unwrap().is_closed());
+        assert!(link.peer.send_stream(sid).stopped().unwrap().is_some());
+        link.peer
+            .send_stream(sid)
+            .reset(VarInt::from_u32(0))
+            .unwrap();
+        link.now += Duration::from_millis(5);
+        link.peer.handle_timeout(link.now);
+        link.client.handle_timeout(link.now);
+        link.exchange();
+    }
+    assert!(link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn expired_runtime_subscribe_cannot_be_accepted_by_a_late_packet() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let (bi, request) = link.resubscribe_video();
+    let _ = link.client.poll_events();
+    link.now += MoqtEngineConfig::default().setup_timeout + Duration::from_millis(1);
+    link.accept_video(bi, request);
+    assert_eq!(
+        link.client.protocol_failure(),
+        Some("SUBSCRIBE response timeout")
+    );
+    assert!(
+        !link
+            .client
+            .poll_events()
+            .iter()
+            .any(|event| matches!(event, MoqClientEngineEvent::VideoTrack { active: true }))
+    );
+    assert!(!link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn missing_layer_keeps_one_deadline_across_retries_and_expiry_precedes_control() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    let timeout = MoqtEngineConfig::default().setup_timeout;
+    link.client.select_video_track(link.now, "missing");
+    link.client
+        .select_video_track(link.now + timeout / 2, "missing");
+    assert!(!link.client.can_accept_clean_upstream_eof());
+    link.client.select_video_track(link.now + timeout, "video");
+    assert_eq!(
+        link.client.protocol_failure(),
+        Some("SUBSCRIBE response timeout")
+    );
+    assert!(link.client.video_subscribe_request_id().is_none());
+}
+
+#[tokio::test]
+async fn missing_layer_rejects_an_early_upstream_end() {
+    let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+    link.client.select_video_track(link.now, "missing");
+    link.peer.close(
+        link.now,
+        VarInt::from_u32(0),
+        Bytes::from_static(b"upstream_ended"),
+    );
+    assert!(link.send_to_client());
+    assert!(link.client.poll_events().iter().any(|event| matches!(
+        event,
+        MoqClientEngineEvent::Closed(ConnectionClose::UpstreamEnded)
+    )));
+    assert!(!link.client.can_accept_clean_upstream_eof());
+}
+
+#[tokio::test]
+async fn expired_fetch_cannot_be_revived_by_late_response_or_final_data() {
+    for response_pending in [true, false] {
+        let mut link = QuicLink::subscribed_video(RequestId(64)).await;
+        let _ = link.client.poll_events();
+        let (bi, id) = link.start_video_fetch();
+        if !response_pending {
+            link.accept_fetch(bi, id);
+        }
+        link.now += MoqtEngineConfig::default().setup_timeout + Duration::from_millis(1);
+        if response_pending {
+            link.accept_fetch(bi, id);
+        } else {
+            let sid = link.peer.streams().open(Dir::Uni).unwrap();
+            link.write(
+                sid,
+                UniStreamHeader::Fetch(FetchHeader { request_id: id })
+                    .encode_to_bytes()
+                    .unwrap(),
+            );
+            link.peer.send_stream(sid).finish().unwrap();
+            assert!(link.send_to_client());
+            link.exchange();
+        }
+        assert_eq!(
+            link.client.protocol_failure(),
+            Some("FETCH response timeout")
+        );
+        assert!(!link.client.fetches.pending());
+        assert!(
+            !link
+                .client
+                .driver
+                .moqt()
+                .unwrap()
+                .has_unsettled_pull_streams()
+        );
+        assert!(!link.client.can_accept_clean_upstream_eof());
     }
 }
 
@@ -533,6 +716,7 @@ async fn runtime_layer_switch_to_unknown_or_unanswered_track_times_out_within_se
         let setup_timeout = MoqtEngineConfig::default().setup_timeout;
 
         link.client.select_video_track(link.now, "nonexistent_hd");
+        assert!(!link.client.can_accept_clean_upstream_eof());
         let switch_evs = link.client.poll_events();
         assert!(
             switch_evs

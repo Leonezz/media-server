@@ -786,6 +786,44 @@ fn encode_subgroup_wire(alias: TrackAlias, payload_len: usize) -> Bytes {
 }
 
 #[test]
+fn split_header_cannot_migrate_to_a_new_subscription_reusing_the_alias() {
+    let (mut client, mut server) = pair();
+    let mut subscribe = |client: &mut MoqtSessionEngine| {
+        let id = client
+            .send_server_subscribe(track(), Default::default())
+            .unwrap();
+        let sid = open(client, &mut server, id);
+        let alias = server.accept_subscribe(id, &track(), Default::default());
+        let MoqtTransportAction::WriteStream { bytes, .. } = server.poll().actions.pop().unwrap()
+        else {
+            panic!("missing SUBSCRIBE_OK")
+        };
+        (id, sid, alias, bytes)
+    };
+    let (first, sid, alias, ok) = subscribe(&mut client);
+    // The accepted request's response FIN need not coincide with the data FIN.
+    client.handle_bi_stream_data(sid, &ok, true);
+    client.poll();
+    let old = StreamId::new(Side::Server, Dir::Uni, 0);
+    let wire = encode_subgroup_wire(alias, 4);
+    client.handle_uni_stream_data(old, &wire[..1], false);
+    client.cancel_request(first);
+    let (second, sid, same_alias, ok) = subscribe(&mut client);
+    assert_eq!(same_alias, alias);
+    // A new stream racing ahead of the new SUBSCRIBE_OK remains deliverable.
+    let new = StreamId::new(Side::Server, Dir::Uni, 1);
+    client.handle_uni_stream_data(new, &wire, true);
+    assert!(client.poll().events.is_empty());
+    client.handle_bi_stream_data(sid, &ok, false);
+    client.handle_uni_stream_data(old, &wire[1..], true);
+    assert!(matches!(client.poll().events.as_slice(), [
+        MoqtSessionEvent::ServerSubscribeAccepted { request_id: id, .. },
+        MoqtSessionEvent::InboundObject { request_id: owner, .. },
+    ] if *id == second && *owner == second));
+    assert!(!client.has_unsettled_pull_streams());
+}
+
+#[test]
 fn unresolved_alias_subgroups_enforce_stream_count_and_total_byte_caps() {
     // 1. Stream count cap (> MAX_UNRESOLVED_ALIAS_STREAMS)
     {

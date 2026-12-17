@@ -100,12 +100,17 @@ async fn publish_short_gop(audio_first: bool, delayed_audio: bool) {
                     let (ch, conn) = srv_ep.accept(inc, now, srv_resp_buf, None).unwrap();
                     *srv_slot = Some((
                         ch,
-                        QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                        QuicMoqConnectionDriver::new(
+                            now,
+                            conn,
+                            "/moq",
+                            MoqtEngineConfig::default(),
+                        ),
                     ));
                 }
                 Some(DatagramEvent::ConnectionEvent(_, cev)) => {
                     if let Some((_, drv)) = srv_slot {
-                        drv.handle_connection_event(cev);
+                        drv.handle_connection_event(now, cev);
                     }
                 }
                 _ => {}
@@ -115,7 +120,7 @@ async fn publish_short_gop(audio_first: bool, delayed_audio: bool) {
             let poll = drv.drive(now);
             for ep_ev in poll.endpoint_events {
                 if let Some(rev) = srv_ep.handle_event(*ch, ep_ev) {
-                    drv.handle_connection_event(rev);
+                    drv.handle_connection_event(now, rev);
                 }
             }
             for ev in poll.moqt_events {

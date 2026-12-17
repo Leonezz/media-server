@@ -159,12 +159,17 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                             .unwrap();
                         srv_conn_slot = Some((
                             ch,
-                            QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                            QuicMoqConnectionDriver::new(
+                                now,
+                                conn,
+                                "/moq",
+                                MoqtEngineConfig::default(),
+                            ),
                         ));
                     }
                     Some(DatagramEvent::ConnectionEvent(_, cev)) => {
                         if let Some((_, drv)) = &mut srv_conn_slot {
-                            drv.handle_connection_event(cev);
+                            drv.handle_connection_event(now, cev);
                         }
                     }
                     _ => {}
@@ -175,7 +180,7 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                 let poll = srv_drv.drive(now);
                 for ep_ev in poll.endpoint_events {
                     if let Some(rev) = srv_ep.handle_event(*srv_ch, ep_ev) {
-                        srv_drv.handle_connection_event(rev);
+                        srv_drv.handle_connection_event(now, rev);
                     }
                 }
                 for ev in poll.moqt_events {
@@ -482,12 +487,17 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                             .unwrap();
                         *srv_conn_slot = Some((
                             ch,
-                            QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                            QuicMoqConnectionDriver::new(
+                                now,
+                                conn,
+                                "/moq",
+                                MoqtEngineConfig::default(),
+                            ),
                         ));
                     }
                     Some(DatagramEvent::ConnectionEvent(_, cev)) => {
                         if let Some((_, drv)) = srv_conn_slot {
-                            drv.handle_connection_event(cev);
+                            drv.handle_connection_event(now, cev);
                         }
                     }
                     _ => {}
@@ -497,7 +507,7 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                 let poll = srv_drv.drive(now);
                 for ep_ev in poll.endpoint_events {
                     if let Some(rev) = srv_ep.handle_event(*srv_ch, ep_ev) {
-                        srv_drv.handle_connection_event(rev);
+                        srv_drv.handle_connection_event(now, rev);
                     }
                 }
                 for ev in poll.moqt_events {

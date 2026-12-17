@@ -16,7 +16,7 @@ use moq_formats::{
 use wire_codec::{ByteWriter, WireDecode, WireEncode, WireEncodeWith};
 
 use super::{
-    ActiveOutboundSubgroup, InboundUniState, MoqtSessionEngine, MoqtSessionEvent,
+    ActiveOutboundSubgroup, InboundTrack, InboundUniState, MoqtSessionEngine, MoqtSessionEvent,
     MoqtTransportAction, OutboundSubgroupKey, OutboundUniContext,
 };
 
@@ -52,7 +52,8 @@ impl MoqtSessionEngine {
                 Some(UniStreamHeader::Subgroup(header)) => self
                     .inbound_alias_to_track
                     .get(&header.track_alias)
-                    .map(|track| (track.clone(), header.track_alias, header.group_id)),
+                    .and_then(InboundTrack::active)
+                    .map(|(id, track)| (track.clone(), header.track_alias, header.group_id, id)),
                 _ => None,
             };
             if subgroup.is_some() || self.role == crate::underlay_engine::MoqEndpointRole::Client {
@@ -156,17 +157,22 @@ impl MoqtSessionEngine {
             return;
         }
 
+        let local_request_end = self
+            .inbound_uni
+            .get(&stream_id)
+            .map_or(self.local.next, |stream| stream.local_request_end);
         let can_wait_for_alias = self.role != crate::underlay_engine::MoqEndpointRole::Client
-            || self.has_pending_subscribe_accept();
+            || self.has_pending_subscribe_before(local_request_end);
         let mut protocol_err = None;
         let mut emitted = Vec::new();
         let mut waiting_for_alias = false;
-        let mut evict_unknown_alias = false;
+        let mut discard_stream = false;
         let (effective_fin, decoded_header, state_buf_empty) = {
             let state = self
                 .inbound_uni
                 .entry(stream_id)
                 .or_insert_with(|| InboundUniState {
+                    local_request_end,
                     buf: BytesMut::new(),
                     header: None,
                     next_expected_obj_id: ObjectId(0),
@@ -191,12 +197,21 @@ impl MoqtSessionEngine {
             {
                 match hdr {
                     UniStreamHeader::Subgroup(sub_hdr) => {
-                        if let Some(track) = self
+                        match self
                             .inbound_alias_to_track
                             .get(&sub_hdr.track_alias)
-                            .cloned()
+                            .and_then(InboundTrack::active)
                         {
-                            loop {
+                            // Only local requests share the monotonically allocated
+                            // request range captured when this stream was opened.
+                            Some((id, _))
+                                if id.is_client_initiated()
+                                    == local_request_end.is_client_initiated()
+                                    && id >= local_request_end =>
+                            {
+                                discard_stream = true
+                            }
+                            Some((request_id, track)) => loop {
                                 match SubgroupObjectRecord::try_decode(
                                     sub_hdr.has_properties,
                                     &mut state.buf,
@@ -214,6 +229,7 @@ impl MoqtSessionEngine {
                                                 sub_hdr.resolved_subgroup_id(Some(obj_id))
                                             });
                                         emitted.push(MoqtSessionEvent::InboundObject {
+                                            request_id,
                                             track: track.clone(),
                                             track_alias: sub_hdr.track_alias,
                                             group_id: sub_hdr.group_id,
@@ -232,24 +248,25 @@ impl MoqtSessionEngine {
                                         break;
                                     }
                                 }
+                            },
+                            None if !can_wait_for_alias => discard_stream = true,
+                            None if state.buf.len() <= super::MAX_UNRESOLVED_ALIAS_STREAM_BYTES => {
+                                // Hold out-of-order subgroup data until SUBSCRIBE_OK / PUBLISH registers `track_alias`.
+                                waiting_for_alias = true;
                             }
-                        } else if !can_wait_for_alias {
-                            evict_unknown_alias = true;
-                        } else if state.buf.len() <= super::MAX_UNRESOLVED_ALIAS_STREAM_BYTES {
-                            // Hold out-of-order subgroup data until SUBSCRIBE_OK / PUBLISH registers `track_alias`.
-                            waiting_for_alias = true;
-                        } else {
-                            protocol_err = Some((
-                                SessionErrorCode::ProtocolViolation,
-                                "unresolved track alias buffer full".into(),
-                            ));
+                            None => {
+                                protocol_err = Some((
+                                    SessionErrorCode::ProtocolViolation,
+                                    "unresolved track alias buffer full".into(),
+                                ));
+                            }
                         }
                     }
                     UniStreamHeader::Fetch(fetch_hdr)
                         if !self.inbound_fetches.contains_key(&fetch_hdr.request_id) =>
                     {
                         // Late fragments of a cancelled FETCH must not reach the application.
-                        state.buf.clear();
+                        discard_stream = true;
                     }
                     UniStreamHeader::Fetch(fetch_hdr) => loop {
                         match FetchObjectRecord::try_decode(&mut state.buf) {
@@ -283,7 +300,7 @@ impl MoqtSessionEngine {
             (effective_fin, decoded_header, state.buf.is_empty())
         };
 
-        if evict_unknown_alias {
+        if discard_stream {
             self.evict_inbound_uni_stream(stream_id, effective_fin);
             return;
         }
@@ -334,9 +351,14 @@ impl MoqtSessionEngine {
         }
         match ObjectDatagram::decode_exact(data) {
             Ok(dgram) => {
-                if let Some(track) = self.inbound_alias_to_track.get(&dgram.track_alias).cloned() {
+                if let Some((request_id, track)) = self
+                    .inbound_alias_to_track
+                    .get(&dgram.track_alias)
+                    .and_then(InboundTrack::active)
+                {
                     self.pending_events.push(MoqtSessionEvent::InboundObject {
-                        track,
+                        request_id,
+                        track: track.clone(),
                         track_alias: dgram.track_alias,
                         group_id: dgram.group_id,
                         subgroup_id: SubgroupId(0),
@@ -608,20 +630,25 @@ impl MoqtSessionEngine {
         }
     }
 
-    pub(super) fn evict_unresolved_inbound_subgroups(&mut self) {
-        let unresolved: Vec<(StreamId, bool)> = self
+    pub(super) fn evict_subgroups(&mut self, revoked: Option<TrackAlias>) {
+        let streams: Vec<(StreamId, bool)> = self
             .inbound_uni
             .iter()
-            .filter_map(|(&sid, st)| match st.header {
-                Some(UniStreamHeader::Subgroup(sh))
-                    if !self.inbound_alias_to_track.contains_key(&sh.track_alias) =>
-                {
-                    Some((sid, st.fin_seen))
-                }
-                _ => None,
+            .filter_map(|(&sid, st)| {
+                let Some(UniStreamHeader::Subgroup(sh)) = st.header else {
+                    return None;
+                };
+                let orphaned = self.role == crate::underlay_engine::MoqEndpointRole::Client
+                    && self
+                        .inbound_alias_to_track
+                        .get(&sh.track_alias)
+                        .and_then(InboundTrack::active)
+                        .is_none()
+                    && !self.has_pending_subscribe_before(st.local_request_end);
+                (revoked == Some(sh.track_alias) || orphaned).then_some((sid, st.fin_seen))
             })
             .collect();
-        for (sid, fin_seen) in unresolved {
+        for (sid, fin_seen) in streams {
             self.evict_inbound_uni_stream(sid, fin_seen);
             if self.closed {
                 break;
@@ -669,6 +696,11 @@ impl MoqtSessionEngine {
         }
     }
 
+    /// The transport has discarded unread bytes and will no longer deliver FIN or RESET.
+    pub fn notify_inbound_stopped(&mut self, stream_id: StreamId) {
+        self.ignored_inbound_uni.remove(&stream_id);
+    }
+
     fn unresolved_inbound_uni_usage(&self) -> (usize, usize) {
         let mut streams = 0usize;
         let mut bytes = 0usize;
@@ -676,7 +708,7 @@ impl MoqtSessionEngine {
             if matches!(
                 st.header,
                 Some(UniStreamHeader::Subgroup(sh))
-                    if !self.inbound_alias_to_track.contains_key(&sh.track_alias)
+                    if self.inbound_alias_to_track.get(&sh.track_alias).and_then(InboundTrack::active).is_none()
             ) {
                 streams += 1;
                 bytes = bytes.saturating_add(st.buf.len());

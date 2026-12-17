@@ -62,7 +62,13 @@ impl MoqtSessionEngine {
             );
             return;
         }
-        self.inbound_alias_to_track.insert(alias, track);
+        self.inbound_alias_to_track.insert(
+            alias,
+            super::InboundTrack {
+                track,
+                request_id: Some(request_id),
+            },
+        );
         self.replay_pending_uni_streams_for_alias(alias);
         let msg =
             RequestStreamMessage::PublishOk(moq_formats::transport::messages::PublishOkMessage {

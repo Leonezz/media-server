@@ -294,6 +294,7 @@ impl PreparedMoqServer {
                         };
 
                         let task = MoqSessionTask::new(
+                            now,
                             ch,
                             src_addr,
                             conn,

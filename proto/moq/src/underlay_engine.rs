@@ -309,9 +309,9 @@ impl UnderlayFramingEngine {
         poll
     }
 
-    /// Release all framing state without interpreting a reset as a successful FIN.
+    /// Retire framing state on RESET or local STOP without reporting a successful FIN.
     /// A reset on an HTTP/3 control or WebTransport CONNECT stream is fatal.
-    pub(crate) fn reset_stream(&mut self, id: StreamId) -> bool {
+    pub(crate) fn release_stream(&mut self, id: StreamId) -> bool {
         self.ignored_uni_streams.remove(&id);
         self.active_app_bi.remove(&id);
         self.active_app_uni.remove(&id);

@@ -31,12 +31,17 @@ async fn publish_drain_ignores_ping_acks_with_blackholed_streams_and_renews_on_s
                         let (ch, conn) = srv_ep.accept(inc, now, &mut srv_resp_buf, None).unwrap();
                         *srv_slot = Some((
                             ch,
-                            QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                            QuicMoqConnectionDriver::new(
+                                now,
+                                conn,
+                                "/moq",
+                                MoqtEngineConfig::default(),
+                            ),
                         ));
                     }
                     Some(DatagramEvent::ConnectionEvent(_, cev)) => {
                         if let Some((_, drv)) = srv_slot {
-                            drv.handle_connection_event(cev);
+                            drv.handle_connection_event(now, cev);
                         }
                     }
                     _ => {}
@@ -46,7 +51,7 @@ async fn publish_drain_ignores_ping_acks_with_blackholed_streams_and_renews_on_s
                 let poll = drv.drive(now);
                 for ep_ev in poll.endpoint_events {
                     if let Some(rev) = srv_ep.handle_event(*ch, ep_ev) {
-                        drv.handle_connection_event(rev);
+                        drv.handle_connection_event(now, rev);
                     }
                 }
                 for ev in poll.moqt_events {
@@ -137,7 +142,7 @@ async fn publish_drain_ignores_ping_acks_with_blackholed_streams_and_renews_on_s
                 &mut srv_resp_buf,
             ) && let Some((_, drv)) = &mut srv_slot
             {
-                drv.handle_connection_event(cev);
+                drv.handle_connection_event(now, cev);
             }
         }
         if let Some((_, drv)) = &mut srv_slot {
@@ -184,7 +189,7 @@ async fn publish_drain_ignores_ping_acks_with_blackholed_streams_and_renews_on_s
                     )
                     && let Some((_, drv)) = &mut srv_slot
                 {
-                    drv.handle_connection_event(cev);
+                    drv.handle_connection_event(now, cev);
                     let _ = drv.drive(now);
                 }
             }
@@ -308,7 +313,7 @@ async fn publish_drain_ignores_ping_acks_with_blackholed_streams_and_renews_on_s
                 &mut srv_resp_buf,
             ) && let Some((_, drv)) = &mut srv_slot
             {
-                drv.handle_connection_event(cev);
+                drv.handle_connection_event(now, cev);
                 // Flush delayed ACK timer on server for each single delivered packet
                 drv.handle_timeout(now + Duration::from_millis(30));
                 let _ = drv.drive(now);
@@ -353,12 +358,17 @@ async fn publish_negotiation_deadline_queue_bound_and_publish_namespace_drain() 
                         let (ch, conn) = srv_ep.accept(inc, now, &mut srv_resp_buf, None).unwrap();
                         srv_slot = Some((
                             ch,
-                            QuicMoqConnectionDriver::new(conn, "/moq", MoqtEngineConfig::default()),
+                            QuicMoqConnectionDriver::new(
+                                now,
+                                conn,
+                                "/moq",
+                                MoqtEngineConfig::default(),
+                            ),
                         ));
                     }
                     Some(DatagramEvent::ConnectionEvent(_, cev)) => {
                         if let Some((_, drv)) = &mut srv_slot {
-                            drv.handle_connection_event(cev);
+                            drv.handle_connection_event(now, cev);
                         }
                     }
                     _ => {}
@@ -368,7 +378,7 @@ async fn publish_negotiation_deadline_queue_bound_and_publish_namespace_drain() 
                 let poll = drv.drive(now);
                 for ep_ev in poll.endpoint_events {
                     if let Some(rev) = srv_ep.handle_event(*ch, ep_ev) {
-                        drv.handle_connection_event(rev);
+                        drv.handle_connection_event(now, rev);
                     }
                 }
                 // Complete SETUP only — withhold PUBLISH_OK / REQUEST_OK initially!
@@ -576,7 +586,7 @@ async fn publish_negotiation_deadline_queue_bound_and_publish_namespace_drain() 
                     BytesMut::from(&tx_buf[..size]),
                     &mut srv_resp_buf,
                 ) {
-                    srv_drv.handle_connection_event(cev);
+                    srv_drv.handle_connection_event(now, cev);
                 }
             }
             let _ = cli.drain_deadline(now, idle).unwrap();

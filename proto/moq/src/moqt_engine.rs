@@ -169,10 +169,11 @@ pub enum MoqtSessionEvent {
     /// QUIC can discard all stream bytes on reset, including the header.
     /// A known FETCH reset is reported as RequestRejected instead.
     InboundDataReset {
-        subgroup: Option<(FullTrackName, TrackAlias, GroupId)>,
+        subgroup: Option<(FullTrackName, TrackAlias, GroupId, RequestId)>,
         code: StreamResetErrorCode,
     },
     InboundObject {
+        request_id: RequestId,
         track: FullTrackName,
         track_alias: TrackAlias,
         group_id: GroupId,
@@ -217,7 +218,24 @@ pub struct MoqtEnginePoll {
 }
 
 #[derive(Debug)]
+struct InboundTrack {
+    track: FullTrackName,
+    // The alias names a track for the whole connection. Its current grant
+    // lasts only until the owning SUBSCRIBE or PUBLISH is withdrawn.
+    request_id: Option<RequestId>,
+}
+
+impl InboundTrack {
+    fn active(&self) -> Option<(RequestId, &FullTrackName)> {
+        self.request_id.map(|id| (id, &self.track))
+    }
+}
+
+#[derive(Debug)]
 struct InboundUniState {
+    // A split stream header must not attach to a request issued after its
+    // first bytes were received. Local request IDs increase monotonically.
+    local_request_end: RequestId,
     buf: BytesMut,
     header: Option<UniStreamHeader>,
     next_expected_obj_id: ObjectId,
@@ -290,7 +308,7 @@ pub struct MoqtSessionEngine {
     // Track alias registries
     next_egress_alias: u64,
     egress_track_aliases: HashMap<FullTrackName, TrackAlias>,
-    inbound_alias_to_track: HashMap<TrackAlias, FullTrackName>,
+    inbound_alias_to_track: HashMap<TrackAlias, InboundTrack>,
 
     // Data plane streams
     inbound_uni: HashMap<StreamId, InboundUniState>,

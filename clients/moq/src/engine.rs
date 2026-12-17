@@ -219,6 +219,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         let catalog = CatalogSelection::new(setup_timeout);
         let fetches = Fetches::new(setup_timeout);
         let driver = QuicMoqConnectionDriver::new_client(
+            now,
             conn,
             params.authority,
             params.transport_path,
@@ -300,6 +301,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.subscribe_setup_completed
             && self.protocol_failure.is_none()
             && self.ingest.catalog().is_some()
+            && !self.catalog.has_missing_selection()
             && !self.catalog.interrupted()
             && !self.fetches.pending()
             && self
@@ -316,6 +318,45 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
+    fn pull_deadline(&self) -> Option<(Instant, &'static str)> {
+        if self.closed_event_emitted || self.protocol_failure.is_some() {
+            return None;
+        }
+        self.catalog
+            .deadline()
+            .map(|at| (at, "SUBSCRIBE response timeout"))
+            .into_iter()
+            .chain(
+                self.fetches
+                    .deadline()
+                    .map(|at| (at, "FETCH response timeout")),
+            )
+            .min_by_key(|&(at, _)| at)
+    }
+
+    fn next_deadline(&self, transport: Option<Instant>) -> Option<Instant> {
+        transport
+            .into_iter()
+            .chain(self.publisher.handoff_deadline())
+            .chain(self.pull_deadline().map(|(at, _)| at))
+            .min()
+    }
+
+    /// Settle the earliest due operation before any packet or control can
+    /// replace its request, refresh it with progress, or claim a clean EOF.
+    fn check_pull_deadlines(&mut self, now: Instant) -> bool {
+        if let Some((deadline, reason)) = self.pull_deadline()
+            && now >= deadline
+        {
+            self.cancel_all_fetches();
+            if let Some(moqt) = self.driver.moqt_mut() {
+                self.catalog.cancel(moqt);
+            }
+            self.fail_protocol(reason);
+        }
+        !self.closed_event_emitted && self.protocol_failure.is_none()
+    }
+
     pub fn underlay_kind(&self) -> Option<MoqUnderlayKind> {
         self.driver.underlay_kind()
     }
@@ -330,6 +371,9 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Feed an inbound UDP datagram received on `local_addr` from `remote`.
     pub fn handle_datagram(&mut self, now: Instant, remote: SocketAddr, data: BytesMut) {
+        if !self.check_pull_deadlines(now) {
+            return;
+        }
         self.resp_buf.clear();
         match self.ep.handle(
             now,
@@ -341,7 +385,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         ) {
             Some(DatagramEvent::ConnectionEvent(ch, cev)) => {
                 if ch == self.ch {
-                    self.driver.handle_connection_event(cev);
+                    self.driver.handle_connection_event(now, cev);
                 }
             }
             Some(DatagramEvent::Response(transmit)) => {
@@ -357,7 +401,9 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Advance QUIC and MOQT timers at `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
-        self.driver.handle_timeout(now);
+        if self.check_pull_deadlines(now) {
+            self.driver.handle_timeout(now);
+        }
         self.drive(now);
     }
 
@@ -367,6 +413,9 @@ impl<T: WireTap> MoqClientEngine<T> {
         now: Instant,
         buf: &mut Vec<u8>,
     ) -> Option<(SocketAddr, usize)> {
+        if !self.check_pull_deadlines(now) && !self.closed_event_emitted {
+            return None;
+        }
         if let Some((dst, raw)) = self.ep_transmits.pop_front() {
             buf.clear();
             buf.extend_from_slice(&raw);
@@ -380,14 +429,8 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     pub fn next_timeout(&mut self, now: Instant) -> Option<Instant> {
         if self.pending_events.is_empty() {
-            let active = !self.closed_event_emitted && self.protocol_failure.is_none();
-            self.driver
-                .next_timeout()
-                .into_iter()
-                .chain(self.publisher.handoff_deadline())
-                .chain(active.then(|| self.catalog.deadline()).flatten())
-                .chain(active.then(|| self.fetches.deadline()).flatten())
-                .min()
+            let transport = self.driver.next_timeout();
+            self.next_deadline(transport)
         } else {
             Some(now)
         }
@@ -403,6 +446,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         if self.closed_event_emitted {
             return;
         }
+        self.check_pull_deadlines(now);
         if let Some(moqt) = self.driver.moqt_mut() {
             moqt.close_session(reason);
         } else {
@@ -413,6 +457,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Advance all internal Sans-I/O state machines until quiescent and return the earliest timer deadline.
     pub fn drive(&mut self, now: Instant) -> Option<Instant> {
+        self.check_pull_deadlines(now);
         let mut next_timeout;
         loop {
             let poll = self.driver.drive(now);
@@ -451,7 +496,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             let mut needs_redrive = false;
             for ep_ev in poll.endpoint_events {
                 if let Some(rev) = self.ep.handle_event(self.ch, ep_ev) {
-                    self.driver.handle_connection_event(rev);
+                    self.driver.handle_connection_event(now, rev);
                     needs_redrive = true;
                 }
             }
@@ -459,6 +504,9 @@ impl<T: WireTap> MoqClientEngine<T> {
             if !poll.moqt_events.is_empty() {
                 needs_redrive = true;
                 for ev in poll.moqt_events {
+                    if self.protocol_failure.is_some() {
+                        break;
+                    }
                     self.process_moqt_event(now, ev);
                 }
             }
@@ -544,22 +592,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 break;
             }
         }
-        let catalog_deadline = self.catalog.deadline();
-        if !self.closed_event_emitted && catalog_deadline.is_some_and(|deadline| now >= deadline) {
-            self.fail_protocol("SUBSCRIBE response timeout");
-        }
-        let fetch_deadline = self.fetches.deadline();
-        if !self.closed_event_emitted && fetch_deadline.is_some_and(|deadline| now >= deadline) {
-            self.cancel_all_fetches();
-            self.fail_protocol("FETCH response timeout");
-        }
-        let active = !self.closed_event_emitted && self.protocol_failure.is_none();
-        next_timeout
-            .into_iter()
-            .chain(self.publisher.handoff_deadline())
-            .chain(active.then(|| self.catalog.deadline()).flatten())
-            .chain(active.then(|| self.fetches.deadline()).flatten())
-            .min()
+        self.next_deadline(next_timeout)
     }
 
     fn auth_params(&self) -> Vec<MessageParameter> {
@@ -622,6 +655,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
             }
             MoqtSessionEvent::InboundObject {
+                request_id,
                 track,
                 track_alias,
                 group_id,
@@ -632,6 +666,14 @@ impl<T: WireTap> MoqClientEngine<T> {
                 payload,
                 from_datagram,
             } => {
+                // An earlier catalog event in the same transport batch may have
+                // withdrawn this subscription, even when the name was reused.
+                if !self
+                    .catalog
+                    .accepts_object(&track.name, request_id, track_alias)
+                {
+                    return;
+                }
                 self.on_inbound_object(
                     now,
                     track,

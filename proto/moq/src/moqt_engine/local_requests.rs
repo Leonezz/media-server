@@ -28,7 +28,7 @@ use crate::underlay_engine::MoqEndpointRole;
 /// credit is available, so a pending open must itself be cancellable.
 #[derive(Debug)]
 pub(super) struct LocalRequests {
-    next: RequestId,
+    pub(super) next: RequestId,
     pub(super) limit: RequestId,
     by_id: HashMap<RequestId, LocalRequest>,
     by_stream: HashMap<StreamId, RequestId>,
@@ -193,14 +193,19 @@ impl MoqtSessionEngine {
 
     /// Returns `true` while any locally initiated `SUBSCRIBE` has not yet received `SUBSCRIBE_OK`.
     pub fn has_pending_subscribe_accept(&self) -> bool {
-        self.local.by_id.values().any(|req| {
-            matches!(
-                req.state,
-                RequestState::Subscribe {
-                    accepted: false,
-                    ..
-                }
-            )
+        self.has_pending_subscribe_before(self.local.next)
+    }
+
+    pub(super) fn has_pending_subscribe_before(&self, end: RequestId) -> bool {
+        self.local.by_id.iter().any(|(&id, req)| {
+            id < end
+                && matches!(
+                    req.state,
+                    RequestState::Subscribe {
+                        accepted: false,
+                        ..
+                    }
+                )
         })
     }
 
@@ -353,6 +358,16 @@ impl MoqtSessionEngine {
         if self.inbound_fetches.remove(&request_id).is_some() {
             self.evict_inbound_fetch_streams(request_id);
         }
+        // A peer may FIN the successful response before the last data arrives.
+        // Revoke the media binding even if the request stream is already gone.
+        if let Some((&alias, binding)) = self
+            .inbound_alias_to_track
+            .iter_mut()
+            .find(|(_, binding)| binding.request_id == Some(request_id))
+        {
+            binding.request_id = None;
+            self.evict_subgroups(Some(alias));
+        }
         self.finish_local_request(request_id);
     }
 
@@ -386,11 +401,8 @@ impl MoqtSessionEngine {
                 !matches!(a, MoqtTransportAction::OpenBiRequestStream { request_id, .. } if *request_id == id)
             });
         }
-        if was_pending_subscribe
-            && self.role == MoqEndpointRole::Client
-            && !self.has_pending_subscribe_accept()
-        {
-            self.evict_unresolved_inbound_subgroups();
+        if was_pending_subscribe && self.role == MoqEndpointRole::Client {
+            self.evict_subgroups(None);
         }
     }
 
@@ -456,7 +468,7 @@ impl MoqtSessionEngine {
                     RequestState::Subscribe { track, accepted },
                 ) if !*accepted => {
                     if let Some(prev) = self.inbound_alias_to_track.get(&ok.track_alias)
-                        && prev != track
+                        && prev.track != *track
                     {
                         return self.fail_session(
                             SessionErrorCode::DuplicateTrackAlias,
@@ -464,8 +476,13 @@ impl MoqtSessionEngine {
                         );
                     }
                     *accepted = true;
-                    self.inbound_alias_to_track
-                        .insert(ok.track_alias, track.clone());
+                    self.inbound_alias_to_track.insert(
+                        ok.track_alias,
+                        super::InboundTrack {
+                            track: track.clone(),
+                            request_id: Some(id),
+                        },
+                    );
                     self.pending_events
                         .push(MoqtSessionEvent::ServerSubscribeAccepted {
                             request_id: id,
@@ -473,9 +490,8 @@ impl MoqtSessionEngine {
                             track_alias: ok.track_alias,
                         });
                     self.replay_pending_uni_streams_for_alias(ok.track_alias);
-                    if self.role == MoqEndpointRole::Client && !self.has_pending_subscribe_accept()
-                    {
-                        self.evict_unresolved_inbound_subgroups();
+                    if self.role == MoqEndpointRole::Client {
+                        self.evict_subgroups(None);
                     }
                 }
                 (RequestStreamMessage::FetchOk(ok), state @ RequestState::Fetching) => {

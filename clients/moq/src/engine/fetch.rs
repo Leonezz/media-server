@@ -169,6 +169,9 @@ impl<T: WireTap> MoqClientEngine<T> {
         mode: FetchMode,
         group_order: GroupOrder,
     ) -> Option<RequestId> {
+        if !self.check_pull_deadlines(now) {
+            return None;
+        }
         if let FetchMode::Standalone { track, .. } = &mode
             && track.namespace != self.namespace
         {

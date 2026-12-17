@@ -72,13 +72,6 @@ struct PendingUniOpen {
     fin: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SetupTimer {
-    Unarmed,
-    Armed(Instant),
-    Completed,
-}
-
 /// Only a peer application close with the agreed success code and reason
 /// denotes a completed subscription. Other close paths remain failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,18 +197,19 @@ pub struct QuicMoqConnectionDriver {
     pending_bi_opens: VecDeque<PendingBiOpen>,
     pending_uni_opens: VecDeque<PendingUniOpen>,
 
-    setup_timer: SetupTimer,
+    setup_deadline: Option<Instant>,
     close_reason: Option<ConnectionClose>,
 }
 
 impl QuicMoqConnectionDriver {
     /// Construct a server-role connection driver.
     pub fn new(
+        now: Instant,
         conn: Connection,
         wt_path_prefix: impl Into<String>,
         moqt_cfg: MoqtEngineConfig,
     ) -> Self {
-        Self {
+        let mut driver = Self {
             role: MoqEndpointRole::Server,
             conn,
             wt_path_prefix: wt_path_prefix.into(),
@@ -223,6 +217,7 @@ impl QuicMoqConnectionDriver {
             client_path: String::new(),
             client_setup_auth: None,
             record_wire_traces: false,
+            setup_deadline: now.checked_add(moqt_cfg.setup_timeout),
             moqt_cfg,
             underlay: None,
             moqt: None,
@@ -235,13 +230,21 @@ impl QuicMoqConnectionDriver {
             pending_client_wt_connect_bi: None,
             pending_bi_opens: VecDeque::new(),
             pending_uni_opens: VecDeque::new(),
-            setup_timer: SetupTimer::Unarmed,
             close_reason: None,
+        };
+        if driver.setup_deadline.is_none() {
+            driver.close(
+                now,
+                SessionErrorCode::InternalError.to_code(),
+                "invalid MoQ setup timeout",
+            );
         }
+        driver
     }
 
     /// Construct a client-role connection driver.
     pub fn new_client(
+        now: Instant,
         conn: Connection,
         authority: impl Into<String>,
         path: impl Into<String>,
@@ -251,26 +254,11 @@ impl QuicMoqConnectionDriver {
     ) -> Self {
         Self {
             role: MoqEndpointRole::Client,
-            conn,
-            wt_path_prefix: String::new(),
             client_authority: authority.into(),
             client_path: path.into(),
             client_setup_auth: setup_auth_token,
             record_wire_traces,
-            moqt_cfg,
-            underlay: None,
-            moqt: None,
-            alpn_string: String::new(),
-            reads: ReadQueue::default(),
-            send_buffers: HashMap::new(),
-            in_flight_fin_streams: HashSet::new(),
-            subgroups: SubgroupWrites::default(),
-            pending_h3_ctrl_uni: None,
-            pending_client_wt_connect_bi: None,
-            pending_bi_opens: VecDeque::new(),
-            pending_uni_opens: VecDeque::new(),
-            setup_timer: SetupTimer::Unarmed,
-            close_reason: None,
+            ..Self::new(now, conn, String::new(), moqt_cfg)
         }
     }
 
@@ -374,7 +362,7 @@ impl QuicMoqConnectionDriver {
     }
 
     pub fn close(&mut self, now: Instant, code: u64, reason: &str) {
-        self.setup_timer = SetupTimer::Completed;
+        self.setup_deadline = None;
         if self.close_reason.is_some() {
             return;
         }
@@ -386,48 +374,14 @@ impl QuicMoqConnectionDriver {
         self.close_reason = Some(ConnectionClose::Local);
     }
 
-    fn arm_setup_timer(&mut self, now: Instant) {
-        if self.close_reason.is_some()
-            || self
-                .moqt
-                .as_ref()
-                .is_some_and(MoqtSessionEngine::is_setup_completed)
-        {
-            self.setup_timer = SetupTimer::Completed;
-            return;
-        }
-        if matches!(self.setup_timer, SetupTimer::Unarmed) {
-            match now.checked_add(self.moqt_cfg.setup_timeout) {
-                Some(deadline) => self.setup_timer = SetupTimer::Armed(deadline),
-                None => self.close(
-                    now,
-                    SessionErrorCode::InternalError.to_code(),
-                    "invalid MoQ setup timeout",
-                ),
-            }
-        }
-    }
-
-    pub fn handle_connection_event(&mut self, ev: quinn_proto::ConnectionEvent) {
-        self.conn.handle_event(ev);
-    }
-
-    pub fn handle_timeout(&mut self, now: Instant) {
-        self.arm_setup_timer(now);
-        self.conn.handle_timeout(now);
-        if let Some(moqt) = &mut self.moqt {
-            moqt.handle_timeout(now);
-        }
-        self.pump_moqt_actions(now);
-        if let SetupTimer::Armed(deadline) = self.setup_timer {
-            if self.close_reason.is_some()
-                || self
-                    .moqt
-                    .as_ref()
-                    .is_some_and(MoqtSessionEngine::is_setup_completed)
-            {
-                self.setup_timer = SetupTimer::Completed;
-            } else if now >= deadline {
+    // The absolute clock starts at connection creation and includes TLS and
+    // Extended CONNECT. Never let a late readable SETUP disarm it.
+    fn check_setup(&mut self, now: Instant) -> bool {
+        if self.setup_deadline.is_some_and(|deadline| now >= deadline) {
+            // An explicit local close already queued by the owning session wins.
+            if self.moqt.as_ref().is_some_and(MoqtSessionEngine::is_closed) {
+                self.pump_moqt_actions(now);
+            } else {
                 self.close(
                     now,
                     SessionErrorCode::ControlMessageTimeout.to_code(),
@@ -435,6 +389,24 @@ impl QuicMoqConnectionDriver {
                 );
             }
         }
+        self.close_reason.is_none()
+    }
+
+    pub fn handle_connection_event(&mut self, now: Instant, ev: quinn_proto::ConnectionEvent) {
+        if self.check_setup(now) {
+            self.conn.handle_event(ev);
+        }
+    }
+
+    pub fn handle_timeout(&mut self, now: Instant) {
+        if !self.check_setup(now) {
+            return;
+        }
+        self.conn.handle_timeout(now);
+        if let Some(moqt) = &mut self.moqt {
+            moqt.handle_timeout(now);
+        }
+        self.pump_moqt_actions(now);
     }
 
     /// Poll next outgoing UDP datagram transmit from `quinn_proto::Connection`.
@@ -444,7 +416,7 @@ impl QuicMoqConnectionDriver {
         max_datagrams: usize,
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
-        self.arm_setup_timer(now);
+        self.check_setup(now);
         buf.clear();
         self.conn.poll_transmit(now, max_datagrams, buf)
     }
@@ -452,7 +424,13 @@ impl QuicMoqConnectionDriver {
     /// Advance all Sans-I/O state machines (`Connection` -> `Underlay` -> `MoqtSessionEngine` -> `Connection`)
     /// until quiescence and return high-level [`MoqtSessionEvent`]s and the earliest timer deadline.
     pub fn drive(&mut self, now: Instant) -> DriverPoll {
-        self.arm_setup_timer(now);
+        if !self.check_setup(now) {
+            return DriverPoll {
+                close_reason: self.close_reason,
+                endpoint_events: std::iter::from_fn(|| self.conn.poll_endpoint_events()).collect(),
+                ..DriverPoll::default()
+            };
+        }
         // Credit may arrive after the application cancelled a request. Drop its
         // queued open before handling StreamEvent::Available or sending any bytes.
         if let Some(engine) = &self.moqt {
@@ -576,7 +554,7 @@ impl QuicMoqConnectionDriver {
                 .as_ref()
                 .is_some_and(MoqtSessionEngine::is_setup_completed)
         {
-            self.setup_timer = SetupTimer::Completed;
+            self.setup_deadline = None;
         }
 
         // 5. Compute earliest next timeout across QUIC and MOQT engines
@@ -591,13 +569,9 @@ impl QuicMoqConnectionDriver {
     pub fn next_timeout(&mut self) -> Option<Instant> {
         let quic = self.conn.poll_timeout();
         let moqt = self.moqt.as_ref().and_then(MoqtSessionEngine::next_timeout);
-        let setup = match self.setup_timer {
-            SetupTimer::Armed(deadline) if self.close_reason.is_none() => Some(deadline),
-            _ => None,
-        };
         quic.into_iter()
             .chain(moqt)
-            .chain(setup)
+            .chain(self.setup_deadline)
             .chain(self.reads.resume_at)
             .min()
     }
@@ -709,7 +683,7 @@ impl QuicMoqConnectionDriver {
             if self
                 .underlay
                 .as_mut()
-                .is_some_and(|ul| ul.reset_stream(sid))
+                .is_some_and(|ul| ul.release_stream(sid))
             {
                 self.close(
                     now,
@@ -718,9 +692,11 @@ impl QuicMoqConnectionDriver {
                 );
             } else if let Some(moqt) = &mut self.moqt {
                 moqt.handle_stream_reset(sid, StreamResetErrorCode::from_code(code.into_inner()));
-                self.pump_moqt_actions(now);
             }
         }
+        // Process the complete read batch before acknowledging STOP_SENDING.
+        // Buffered tail chunks from this turn must still see the retired ID.
+        self.pump_moqt_actions(now);
     }
 
     fn on_raw_datagram(&mut self, now: Instant, dgram: Bytes) {
@@ -838,8 +814,6 @@ impl QuicMoqConnectionDriver {
                 }
             }
         }
-
-        self.pump_moqt_actions(now);
     }
 
     fn pump_moqt_actions(&mut self, now: Instant) {
@@ -914,6 +888,13 @@ impl QuicMoqConnectionDriver {
                             .conn
                             .recv_stream(stream_id)
                             .stop(VarInt::from_u64(code.to_code()).unwrap_or(VarInt::MAX));
+                        // Quinn consumes subsequent FIN/RESET internally once stopped.
+                        if let Some(ul) = &mut self.underlay {
+                            ul.release_stream(stream_id);
+                        }
+                        if let Some(moqt) = &mut self.moqt {
+                            moqt.notify_inbound_stopped(stream_id);
+                        }
                     }
                     MoqtTransportAction::SendDatagram { bytes } => {
                         if let Some(ul) = &self.underlay
@@ -923,12 +904,7 @@ impl QuicMoqConnectionDriver {
                         }
                     }
                     MoqtTransportAction::CloseSession { code, reason } => {
-                        self.conn.close(
-                            now,
-                            VarInt::from_u64(code.to_code()).unwrap_or(VarInt::MAX),
-                            Bytes::copy_from_slice(reason.as_bytes()),
-                        );
-                        self.close_reason.get_or_insert(ConnectionClose::Local);
+                        self.close(now, code.to_code(), &reason);
                         return;
                     }
                 }

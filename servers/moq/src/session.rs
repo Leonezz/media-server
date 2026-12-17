@@ -58,6 +58,7 @@ pub struct MoqSessionTask {
 impl MoqSessionTask {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        now: Instant,
         handle: ConnectionHandle,
         peer_addr: SocketAddr,
         conn: Connection,
@@ -76,7 +77,7 @@ impl MoqSessionTask {
             handle,
             udp_v4,
             udp_v6,
-            driver: QuicMoqConnectionDriver::new(conn, wt_path_prefix, moqt_cfg),
+            driver: QuicMoqConnectionDriver::new(now, conn, wt_path_prefix, moqt_cfg),
             rx,
             control,
             ep_tx,
@@ -154,7 +155,7 @@ impl MoqSessionTask {
                         close_reason = "server_shutdown";
                         break;
                     };
-                    self.driver.handle_connection_event(event);
+                    self.driver.handle_connection_event(Instant::now(), event);
                 }
                 result = self.admissions.next() => {
                     if let Some(moqt)=self.driver.moqt_mut(){
@@ -164,13 +165,13 @@ impl MoqSessionTask {
                 maybe_in = self.rx.recv() => {
                     match maybe_in {
                         Some(SessionInput::ConnectionEvent(ev)) => {
-                            self.driver.handle_connection_event(*ev);
+                            self.driver.handle_connection_event(Instant::now(), *ev);
                             for _ in 0..32 {
                                 let Ok(SessionInput::ConnectionEvent(next_ev)) = self.rx.try_recv()
                                 else {
                                     break;
                                 };
-                                self.driver.handle_connection_event(*next_ev);
+                                self.driver.handle_connection_event(Instant::now(), *next_ev);
                             }
                         }
                         None => {

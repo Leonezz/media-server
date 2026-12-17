@@ -126,13 +126,23 @@ impl CatalogSelection {
         self.subscriptions.values().any(|track| track.interrupted)
     }
 
+    pub(super) fn accepts_object(&self, name: &str, id: RequestId, alias: TrackAlias) -> bool {
+        if name == FullTrackName::CATALOG_TRACK_NAME {
+            return self.request_id == Some(id) && !self.awaiting_catalog_accept();
+        }
+        self.subscriptions
+            .get(name)
+            .is_some_and(|track| track.id == id && track.alias == Some(alias))
+    }
+
     pub(super) fn interrupt(
         &mut self,
-        subgroup: Option<(FullTrackName, TrackAlias, GroupId)>,
+        subgroup: Option<(FullTrackName, TrackAlias, GroupId, RequestId)>,
     ) -> Option<bool> {
-        if let Some((name, alias, group)) = subgroup {
+        if let Some((name, alias, group, id)) = subgroup {
             let track = self.subscriptions.get_mut(&name.name)?;
-            return (track.alias == Some(alias)).then(|| track.interrupt(Some(group)));
+            return (track.id == id && track.alias == Some(alias))
+                .then(|| track.interrupt(Some(group)));
         }
         // QUIC may discard the header entirely. Require a fresh independent
         // boundary for every active track before declaring a clean live EOF.
@@ -162,6 +172,10 @@ impl CatalogSelection {
 
     pub(super) fn cancel(&mut self, moqt: &mut MoqtSessionEngine) {
         self.catalog_response_by = None;
+        self.missing_selection_by = None;
+        for (_, track) in self.subscriptions.drain() {
+            moqt.cancel_request(track.id);
+        }
         if let Some(id) = self.request_id.take() {
             moqt.cancel_request(id);
         }
@@ -354,6 +368,9 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Request an immediate keyframe on all active video subscriptions.
     pub fn request_keyframe(&mut self, now: Instant) -> bool {
+        if !self.check_pull_deadlines(now) {
+            return false;
+        }
         let mut sent = false;
         if let Some(moqt) = self.driver.moqt_mut() {
             for id in self.catalog.video_requests() {
@@ -368,7 +385,14 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Switch the video rendition and emit its configuration before media starts.
     pub fn select_video_track(&mut self, now: Instant, target_track_name: impl Into<String>) {
-        self.catalog.preferred_video = Some(target_track_name.into());
+        if !self.check_pull_deadlines(now) {
+            return;
+        }
+        let target = target_track_name.into();
+        if self.catalog.preferred_video.as_ref() == Some(&target) {
+            return;
+        }
+        self.catalog.preferred_video = Some(target);
         self.catalog.missing_selection_by = None;
         if self.setup_completed && self.ingest.catalog().is_some() {
             self.catalog_updated(now, None);

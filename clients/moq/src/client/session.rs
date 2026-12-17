@@ -175,6 +175,7 @@ impl<T: WireTap> Session<'_, T> {
     }
 
     async fn flush(&mut self) -> MoqClientResult<Option<Instant>> {
+        self.check_setup(clock_now())?;
         let Some(mode) = self.engine.pending_setup() else {
             return self.flush_datagrams().await;
         };
