@@ -1,244 +1,176 @@
+//! Inspect the subscription once before writing an immutable track table.
+//! Discovery owns every frame it reads until the selected muxer takes over.
 use std::{collections::VecDeque, time::Duration};
 
-use tokio_util::sync::CancellationToken;
+use tokio::time::Instant;
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use server_utils::auth::Grant;
-use stream_center::{errors::StreamCenterError, events::Subscription, gop::MediaFrame};
+use mp4_adapter::track::{supports_audio_codec, supports_video_codec};
+use stream_center::{
+    errors::StreamCenterError,
+    events::{Subscription, TryRecvError},
+    gop::MediaFrame,
+};
+use stream_types::PlaybackOptions;
 
-pub(crate) const DEFAULT_LOOKAHEAD_MAX_FRAMES: usize = 32;
-pub(crate) const DEFAULT_LOOKAHEAD_MAX_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const COMPANION_LOOKAHEAD_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_FRAMES: usize = 32;
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+const COMPANION_WAIT: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
-pub(crate) enum LookaheadError {
+pub(super) enum LookaheadError {
     StreamCenter(StreamCenterError),
     RequestTooLarge,
-    Forbidden,
-    Cancelled,
-}
-
-impl From<StreamCenterError> for LookaheadError {
-    fn from(value: StreamCenterError) -> Self {
-        Self::StreamCenter(value)
-    }
+    Interrupted,
 }
 
 #[derive(Debug)]
-pub(crate) enum InitialCodecLookaheadError {
-    StreamCenter(StreamCenterError),
+pub(super) enum InitialCodecError {
+    Probe(LookaheadError),
     EmptyEof,
     InitTimeout,
-    RequestTooLarge,
-    Forbidden,
-    Cancelled,
+    NoCompatibleTracks,
 }
 
-impl From<StreamCenterError> for InitialCodecLookaheadError {
-    fn from(value: StreamCenterError) -> Self {
-        Self::StreamCenter(value)
-    }
+pub(super) struct CodecLookahead {
+    pub want_audio: bool,
+    pub want_video: bool,
+    pub audio: Option<AudioCodecCommon>,
+    pub video: Option<VideoCodecCommon>,
+    pub pending: VecDeque<MediaFrame>,
+    bytes: usize,
 }
 
-/// Bounded initial-frame lookahead to resolve missing audio/video codecs before
-/// emitting an immutable stream header (`FLV`, `moov`, CMAF init), preserving every read frame.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_codecs_lookahead(
-    subscription: &mut Subscription,
-    has_audio: bool,
-    has_video: bool,
-    audio: &mut Option<AudioCodecCommon>,
-    video: &mut Option<VideoCodecCommon>,
-    timeout: Duration,
-    max_frames: usize,
-    max_bytes: usize,
-    stop: Option<&CancellationToken>,
-    grant: Option<&Grant>,
-) -> Result<VecDeque<MediaFrame>, LookaheadError> {
-    if grant.is_some_and(Grant::is_expired) {
-        return Err(LookaheadError::Forbidden);
-    }
-    let mut pending = VecDeque::new();
-    let mut pending_bytes = 0usize;
-    let deadline = tokio::time::Instant::now().checked_add(timeout);
-
-    while pending.len() < max_frames
-        && ((has_audio && audio.is_none()) || (has_video && video.is_none()))
-    {
-        let stop_cancelled = async {
-            match stop {
-                Some(tok) => tok.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
-        let grant_expired = async {
-            match grant {
-                Some(g) => g.expired().await,
-                None => std::future::pending().await,
-            }
-        };
-        let recv_fut = async {
-            match deadline {
-                Some(dl) => tokio::time::timeout_at(dl, subscription.recv()).await,
-                None => Ok(subscription.recv().await),
-            }
-        };
-        let next = tokio::select! {
-            biased;
-            _ = stop_cancelled => return Err(LookaheadError::Cancelled),
-            _ = grant_expired => return Err(LookaheadError::Forbidden),
-            res = recv_fut => res,
-        };
-
-        let Ok(received) = next else { break };
-        let Some(frame) = received? else { break };
-        match &frame {
-            MediaFrame::AudioConfig { config, .. } => *audio = Some(config.as_ref().into()),
-            MediaFrame::Audio { frame_info, .. } => *audio = Some(frame_info.codec_id),
-            MediaFrame::VideoConfig { config, .. } => *video = Some(config.as_ref().into()),
-            MediaFrame::Video { frame_info, .. } => *video = Some(frame_info.codec_id),
-            MediaFrame::Metadata { .. } => {}
+impl CodecLookahead {
+    pub fn new(subscription: &Subscription, options: &PlaybackOptions) -> Self {
+        Self {
+            want_audio: options.tracks().audio() && subscription.has_audio(),
+            want_video: options.tracks().video() && subscription.has_video(),
+            audio: subscription.snapshot().audio.codec(),
+            video: subscription.snapshot().video.codec(),
+            pending: VecDeque::new(),
+            bytes: 0,
         }
-        pending_bytes += frame.retained_bytes();
-        if pending_bytes > max_bytes {
+    }
+
+    fn unresolved(&self) -> bool {
+        (self.want_audio && self.audio.is_none()) || (self.want_video && self.video.is_none())
+    }
+
+    fn primary_known(&self, require_video: bool) -> bool {
+        (self.want_video && self.video.is_some())
+            || (!require_video && self.want_audio && self.audio.is_some())
+    }
+
+    fn push(&mut self, frame: MediaFrame) -> Result<(), LookaheadError> {
+        self.bytes = self.bytes.saturating_add(frame.retained_bytes());
+        if self.bytes > MAX_BYTES {
             return Err(LookaheadError::RequestTooLarge);
         }
-        pending.push_back(frame);
-    }
-
-    if grant.is_some_and(Grant::is_expired) {
-        return Err(LookaheadError::Forbidden);
-    }
-    Ok(pending)
-}
-
-/// Two-phase codec lookahead for formats with an immutable track list (`moov`/`mvex`, CMAF init):
-/// 1. When requested tracks are still `TrackState::Unknown` and no primary requested track codec
-///    is known yet, wait up to `init_timeout` for the first requested track's codec/frame.
-///    - Clean EOF (`Ok(None)`) before any requested track codec is observed returns `EmptyEof`.
-///    - Expiration of `init_timeout` before any requested track codec is observed returns `InitTimeout`.
-/// 2. Once at least one primary requested track codec is known, bound any remaining companion
-///    `TrackState::Unknown` track wait to `companion_timeout` (capped by the initial deadline).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_initial_and_companion_codecs(
-    subscription: &mut Subscription,
-    want_audio: bool,
-    want_video: bool,
-    require_video: bool,
-    audio: &mut Option<AudioCodecCommon>,
-    video: &mut Option<VideoCodecCommon>,
-    init_timeout: Duration,
-    companion_timeout: Duration,
-    max_frames: usize,
-    max_bytes: usize,
-    stop: Option<&CancellationToken>,
-    grant: Option<&Grant>,
-) -> Result<VecDeque<MediaFrame>, InitialCodecLookaheadError> {
-    if grant.is_some_and(Grant::is_expired) {
-        return Err(InitialCodecLookaheadError::Forbidden);
-    }
-    if (!want_audio && !want_video) || (require_video && !want_video) {
-        return Ok(VecDeque::new());
-    }
-
-    let primary_known = |a: Option<AudioCodecCommon>, v: Option<VideoCodecCommon>| -> bool {
-        if require_video {
-            want_video && v.is_some()
-        } else {
-            (want_audio && a.is_some()) || (want_video && v.is_some())
-        }
-    };
-    let any_unknown = |a: Option<AudioCodecCommon>, v: Option<VideoCodecCommon>| -> bool {
-        (want_audio && a.is_none()) || (want_video && v.is_none())
-    };
-
-    let mut pending = VecDeque::new();
-    let mut pending_bytes = 0usize;
-    let now = tokio::time::Instant::now();
-    let init_deadline = now.checked_add(init_timeout);
-    let mut companion_deadline = primary_known(*audio, *video).then(|| {
-        let dl = now.checked_add(companion_timeout);
-        match (dl, init_deadline) {
-            (Some(c), Some(i)) => Some(c.min(i)),
-            (c, i) => c.or(i),
-        }
-    });
-
-    while any_unknown(*audio, *video) {
-        if pending.len() >= max_frames {
-            if primary_known(*audio, *video) {
-                break;
-            }
-            return Err(InitialCodecLookaheadError::RequestTooLarge);
-        }
-
-        let active_deadline = match companion_deadline {
-            Some(dl) => dl,
-            None => init_deadline,
-        };
-
-        let stop_cancelled = async {
-            match stop {
-                Some(tok) => tok.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
-        let grant_expired = async {
-            match grant {
-                Some(g) => g.expired().await,
-                None => std::future::pending().await,
-            }
-        };
-        let recv_fut = async {
-            match active_deadline {
-                Some(dl) => tokio::time::timeout_at(dl, subscription.recv()).await,
-                None => Ok(subscription.recv().await),
-            }
-        };
-        let next = tokio::select! {
-            biased;
-            _ = stop_cancelled => return Err(InitialCodecLookaheadError::Cancelled),
-            _ = grant_expired => return Err(InitialCodecLookaheadError::Forbidden),
-            res = recv_fut => res,
-        };
-
-        let Ok(received) = next else {
-            if primary_known(*audio, *video) {
-                break;
-            }
-            return Err(InitialCodecLookaheadError::InitTimeout);
-        };
-        let Some(frame) = received? else {
-            if primary_known(*audio, *video) {
-                break;
-            }
-            return Err(InitialCodecLookaheadError::EmptyEof);
-        };
-
         match &frame {
-            MediaFrame::AudioConfig { config, .. } => *audio = Some(config.as_ref().into()),
-            MediaFrame::Audio { frame_info, .. } => *audio = Some(frame_info.codec_id),
-            MediaFrame::VideoConfig { config, .. } => *video = Some(config.as_ref().into()),
-            MediaFrame::Video { frame_info, .. } => *video = Some(frame_info.codec_id),
+            MediaFrame::AudioConfig { config, .. } => self.audio = Some(config.as_ref().into()),
+            MediaFrame::Audio { frame_info, .. } => self.audio = Some(frame_info.codec_id),
+            MediaFrame::VideoConfig { config, .. } => self.video = Some(config.as_ref().into()),
+            MediaFrame::Video { frame_info, .. } => self.video = Some(frame_info.codec_id),
             MediaFrame::Metadata { .. } => {}
         }
-        pending_bytes += frame.retained_bytes();
-        if pending_bytes > max_bytes {
-            return Err(InitialCodecLookaheadError::RequestTooLarge);
-        }
-        pending.push_back(frame);
-
-        if companion_deadline.is_none() && primary_known(*audio, *video) {
-            let dl = tokio::time::Instant::now().checked_add(companion_timeout);
-            companion_deadline = Some(match (dl, init_deadline) {
-                (Some(c), Some(i)) => Some(c.min(i)),
-                (c, i) => c.or(i),
-            });
-        }
+        self.pending.push_back(frame);
+        Ok(())
     }
 
-    if grant.is_some_and(Grant::is_expired) {
-        return Err(InitialCodecLookaheadError::Forbidden);
+    /// Standard FLV and the optional MP4 companion use a best-effort window.
+    /// Without a window, still consume already queued tracks before committing.
+    pub async fn complete(
+        &mut self,
+        subscription: &mut Subscription,
+        until: Option<Instant>,
+        interrupted: impl Future<Output = ()>,
+    ) -> Result<(), LookaheadError> {
+        tokio::pin!(interrupted);
+        while self.pending.len() < MAX_FRAMES && self.unresolved() {
+            let next = match until {
+                Some(deadline) => tokio::select! {
+                    biased;
+                    _ = &mut interrupted => return Err(LookaheadError::Interrupted),
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    frame = subscription.recv() => frame.map_err(LookaheadError::StreamCenter)?,
+                },
+                None => match subscription.try_recv() {
+                    Ok(frame) => frame,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Failed(err)) => {
+                        return Err(LookaheadError::StreamCenter(err));
+                    }
+                },
+            };
+            let Some(frame) = next else { break };
+            self.push(frame)?;
+        }
+        Ok(())
     }
-    Ok(pending)
+}
+
+pub(super) struct InitialTracks {
+    pub has_audio: bool,
+    pub has_video: bool,
+    pub pending: VecDeque<MediaFrame>,
+}
+
+/// CMAF and continuous fMP4 select the same tracks for the same publication.
+/// Only the requested primary track can spend the entire initialization budget.
+pub(super) async fn resolve_fmp4_tracks(
+    subscription: &mut Subscription,
+    options: &PlaybackOptions,
+    deadline: Instant,
+    interrupted: impl Future<Output = ()>,
+) -> Result<InitialTracks, InitialCodecError> {
+    use InitialCodecError::*;
+
+    let mut probe = CodecLookahead::new(subscription, options);
+    let require_video = options.preferred_layer().is_some();
+    if (!probe.want_audio && !probe.want_video) || (require_video && !probe.want_video) {
+        return Err(NoCompatibleTracks);
+    }
+    if probe.want_video
+        && probe.video.is_none_or(supports_video_codec)
+        && let Err(error) = subscription.request_keyframe()
+    {
+        tracing::debug!(%error, "fMP4 keyframe request was not delivered");
+    }
+
+    tokio::pin!(interrupted);
+    while !probe.primary_known(require_video) {
+        if probe.pending.len() == MAX_FRAMES {
+            return Err(Probe(LookaheadError::RequestTooLarge));
+        }
+        let next = tokio::select! {
+            biased;
+            _ = &mut interrupted => return Err(Probe(LookaheadError::Interrupted)),
+            _ = tokio::time::sleep_until(deadline) => return Err(InitTimeout),
+            frame = subscription.recv() => frame.map_err(|e| Probe(LookaheadError::StreamCenter(e)))?,
+        };
+        probe.push(next.ok_or(EmptyEof)?).map_err(Probe)?;
+    }
+
+    // A clipped optional wait would race the playlist reader's timeout. If
+    // there isn't a whole window left, use queued frames without blocking.
+    let companion = Instant::now() + COMPANION_WAIT;
+    probe
+        .complete(
+            subscription,
+            (companion < deadline).then_some(companion),
+            interrupted,
+        )
+        .await
+        .map_err(Probe)?;
+    let has_audio = probe.want_audio && probe.audio.is_some_and(supports_audio_codec);
+    let has_video = probe.want_video && probe.video.is_some_and(supports_video_codec);
+    options
+        .negotiate(has_audio, has_video)
+        .map_err(|_| NoCompatibleTracks)?;
+    Ok(InitialTracks {
+        has_audio,
+        has_video,
+        pending: probe.pending,
+    })
 }

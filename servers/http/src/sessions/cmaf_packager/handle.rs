@@ -28,6 +28,7 @@ use super::{
 #[derive(Debug, Clone)]
 pub(super) enum TerminalReason {
     StreamNotFound,
+    InitTimeout,
     NoCompatibleTracks,
     InvalidLayer(String),
     Busy,
@@ -66,6 +67,7 @@ impl TerminalReason {
     pub(super) fn to_error(&self) -> CmafPackagerError {
         match self {
             Self::StreamNotFound => CmafPackagerError::NotFound,
+            Self::InitTimeout => CmafPackagerError::InitTimeout,
             Self::NoCompatibleTracks => CmafPackagerError::NoCompatibleTracks,
             Self::InvalidLayer(layer) => {
                 CmafPackagerError::StreamCenterError(StreamCenterError::InvalidLayer(layer.clone()))
@@ -249,6 +251,10 @@ impl CmafPackagerHandle {
             )
     }
 
+    pub(super) fn init_deadline(&self) -> tokio::time::Instant {
+        self.created_at + self.config.init_timeout()
+    }
+
     async fn wait_for_initial_data(
         &self,
         grant: &Grant,
@@ -259,7 +265,7 @@ impl CmafPackagerHandle {
         }
         self.touch();
         let mut rx = self.watch_tx.subscribe();
-        let deadline = tokio::time::Instant::now().checked_add(self.config.init_timeout());
+        let deadline = self.init_deadline();
         loop {
             let _ = rx.borrow_and_update();
             let c = self.window.read().unwrap_or_else(|e| e.into_inner()).cursor;
@@ -275,10 +281,14 @@ impl CmafPackagerHandle {
             if c.closed {
                 return Err(self.terminal_or_closed());
             }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CmafPackagerError::InitTimeout);
+            }
             tokio::select! {
                 biased;
                 _ = grant.expired() => return Err(CmafPackagerError::Forbidden),
-                _ = sleep_until_optional(deadline) => return Err(CmafPackagerError::InitTimeout),
+                // Recheck the published cursor if notification and timeout raced.
+                _ = tokio::time::sleep_until(deadline) => {},
                 changed = rx.changed() => {
                     if changed.is_err() {
                         return Err(self.terminal_or_default());

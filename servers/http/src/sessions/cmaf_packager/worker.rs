@@ -7,10 +7,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use mp4_adapter::{
-    cmaf::{CmafEvent, CmafSegmenter},
-    track::{supports_audio_codec, supports_video_codec},
-};
+use mp4_adapter::cmaf::{CmafEvent, CmafSegmenter};
 use stream_center::{
     errors::StreamCenterError,
     events::{PublicationKey, SubscribeRequest},
@@ -20,8 +17,7 @@ use stream_center::{
 use stream_types::{EndpointInfo, PlaybackOptions};
 
 use crate::sessions::lookahead::{
-    COMPANION_LOOKAHEAD_TIMEOUT, DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES,
-    InitialCodecLookaheadError, resolve_initial_and_companion_codecs,
+    InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks,
 };
 
 use super::{
@@ -105,92 +101,59 @@ pub(super) async fn run_packager_loop(
         }
     };
 
-    let mut has_audio = options.tracks().audio() && subscription.has_audio();
-    let mut has_video = options.tracks().video() && subscription.has_video();
-    let mut audio = subscription.snapshot().audio.codec();
-    let mut video = subscription.snapshot().video.codec();
-
-    if has_video
-        && video.is_none_or(supports_video_codec)
-        && let Err(error) = subscription.request_keyframe()
-    {
-        tracing::debug!(%error, "CMAF packager keyframe request was not delivered");
-    }
-
-    let init_timeout = guard.handle.config().init_timeout();
     let idle_timeout = guard.handle.config().idle_timeout();
-    let initial_wait = init_timeout.min(idle_timeout);
-    let mut pending = match resolve_initial_and_companion_codecs(
-        &mut subscription,
+    let init_deadline = guard.handle.init_deadline();
+    let idle_deadline = tokio::time::Instant::now() + idle_timeout;
+    let InitialTracks {
         has_audio,
         has_video,
-        options.preferred_layer().is_some(),
-        &mut audio,
-        &mut video,
-        initial_wait,
-        COMPANION_LOOKAHEAD_TIMEOUT,
-        DEFAULT_LOOKAHEAD_MAX_FRAMES,
-        DEFAULT_LOOKAHEAD_MAX_BYTES,
-        Some(&stop),
-        None,
+        pending,
+    } = match resolve_fmp4_tracks(
+        &mut subscription,
+        &options,
+        init_deadline.min(idle_deadline),
+        stop.cancelled(),
     )
     .await
     {
-        Ok(frames) => frames,
-        Err(InitialCodecLookaheadError::Cancelled | InitialCodecLookaheadError::Forbidden) => {
+        Ok(tracks) if !stop.is_cancelled() => tracks,
+        Ok(_) | Err(InitialCodecError::Probe(LookaheadError::Interrupted)) => {
             guard.handle.set_failed(TerminalReason::Closed);
             guard.close_reason = "shutdown";
             return;
         }
-        Err(InitialCodecLookaheadError::EmptyEof) => {
+        Err(InitialCodecError::EmptyEof) => {
             guard.handle.set_failed(TerminalReason::StreamNotFound);
             guard.close_reason = "stream_not_found";
             return;
         }
-        Err(InitialCodecLookaheadError::InitTimeout) => {
-            if idle_timeout < init_timeout {
-                guard.close_reason = "idle_timeout";
-                return;
-            }
-            let extra = init_timeout
-                .saturating_sub(guard.handle.last_accessed_age())
-                .min(Duration::from_millis(50));
-            if !extra.is_zero() {
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => {
-                        guard.handle.set_failed(TerminalReason::Closed);
-                        guard.close_reason = "shutdown";
-                        return;
-                    }
-                    _ = tokio::time::sleep(extra) => {}
-                }
-            }
-            tokio::task::yield_now().await;
-            guard.close_reason = "init_timeout";
+        Err(InitialCodecError::InitTimeout) => {
+            guard.handle.set_failed(TerminalReason::InitTimeout);
+            guard.close_reason = if idle_deadline < init_deadline {
+                "idle_timeout"
+            } else {
+                "init_timeout"
+            };
             return;
         }
-        Err(InitialCodecLookaheadError::StreamCenter(err)) => {
+        Err(InitialCodecError::Probe(LookaheadError::StreamCenter(err))) => {
             guard
                 .handle
                 .set_failed(TerminalReason::from_stream_center(err));
             guard.close_reason = "stream_error";
             return;
         }
-        Err(InitialCodecLookaheadError::RequestTooLarge) => {
+        Err(InitialCodecError::Probe(LookaheadError::RequestTooLarge)) => {
             guard.handle.set_failed(TerminalReason::LookaheadOverflow);
             guard.close_reason = "lookahead_overflow";
             return;
         }
+        Err(InitialCodecError::NoCompatibleTracks) => {
+            guard.handle.set_failed(TerminalReason::NoCompatibleTracks);
+            guard.close_reason = "no_compatible_tracks";
+            return;
+        }
     };
-
-    has_audio &= audio.is_some_and(supports_audio_codec);
-    has_video &= video.is_some_and(supports_video_codec);
-    if options.negotiate(has_audio, has_video).is_err() {
-        guard.handle.set_failed(TerminalReason::NoCompatibleTracks);
-        guard.close_reason = "no_compatible_tracks";
-        return;
-    }
 
     let mut seg_cfg = guard.handle.config().segmenter();
     seg_cfg.expect_video = has_video;
@@ -213,7 +176,7 @@ pub(super) async fn run_packager_loop(
 
     let mut last_keyframe_req = tokio::time::Instant::now();
 
-    for frame in pending.drain(..) {
+    for frame in pending {
         match segmenter.push_frame(&frame) {
             Ok(events) => {
                 let _ = apply_events(&guard.handle, &guard.obs, events);
@@ -229,7 +192,6 @@ pub(super) async fn run_packager_loop(
     }
 
     guard.handle.touch();
-    let idle_timeout = guard.handle.config().idle_timeout();
     let tick_period = (idle_timeout / 2).clamp(Duration::from_millis(20), Duration::from_secs(1));
     let mut idle_tick = tokio::time::interval(tick_period);
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

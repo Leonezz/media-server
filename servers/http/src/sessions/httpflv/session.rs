@@ -25,10 +25,7 @@ use stream_center::{
 };
 use stream_types::EndpointInfo;
 
-use crate::sessions::lookahead::{
-    DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES, LookaheadError,
-    resolve_codecs_lookahead,
-};
+use crate::sessions::lookahead::{CodecLookahead, LookaheadError};
 
 use super::{
     engine::{FlvStreamMuxConfig, FlvStreamMuxEngine, supports_audio, supports_video},
@@ -90,37 +87,22 @@ impl HttpFlvSession {
             }
         };
         let stream_key = subscription.publication().stream_id.to_string();
-        let mut has_audio = options.tracks().audio() && subscription.has_audio();
-        let mut has_video = options.tracks().video() && subscription.has_video();
         let mode = self.config.mode;
-        let mut audio = subscription.snapshot().audio.codec();
-        let mut video = subscription.snapshot().video.codec();
-        if has_video
-            && video.is_none_or(|codec| supports_video(mode, codec))
+        let mut probe = CodecLookahead::new(&subscription, &options);
+        if probe.want_video
+            && probe.video.is_none_or(|codec| supports_video(mode, codec))
             && let Err(error) = subscription.request_keyframe()
         {
             tracing::debug!(%error, "HTTP-FLV keyframe request was not delivered");
         }
-        let mut pending = VecDeque::new();
-        if self.config.mode == FlvMode::Standard {
-            // Standard FLV cannot mux enhanced codecs. Resolve unknown codecs
-            // before writing its immutable header, preserving every read frame.
-            pending = match resolve_codecs_lookahead(
-                &mut subscription,
-                has_audio,
-                has_video,
-                &mut audio,
-                &mut video,
-                Duration::from_millis(150),
-                DEFAULT_LOOKAHEAD_MAX_FRAMES,
-                DEFAULT_LOOKAHEAD_MAX_BYTES,
-                None,
-                Some(&grant),
-            )
-            .await
+        if mode == FlvMode::Standard {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+            match probe
+                .complete(&mut subscription, Some(deadline), grant.expired())
+                .await
             {
-                Ok(frames) => frames,
-                Err(LookaheadError::Forbidden) => {
+                Ok(()) => {}
+                Err(LookaheadError::Interrupted) => {
                     self.obs.close(&stream_key, "grant_expired");
                     return Err(HttpFlvSessionError::Forbidden);
                 }
@@ -128,21 +110,27 @@ impl HttpFlvSession {
                     self.obs.close(&stream_key, "lookahead_failed");
                     return Err(HttpFlvSessionError::from(e));
                 }
-                Err(LookaheadError::RequestTooLarge | LookaheadError::Cancelled) => {
+                Err(LookaheadError::RequestTooLarge) => {
                     self.obs.close(&stream_key, "lookahead_overflow");
                     return Err(stream_center::errors::StreamCenterError::Busy.into());
                 }
-            };
+            }
         }
         if grant.is_expired() {
             self.obs.close(&stream_key, "grant_expired");
             return Err(HttpFlvSessionError::Forbidden);
         }
         // Enhanced FLV can start on a quiet stream before the first headers.
-        // Standard FLV must first establish a compatible output track.
         let allow_unknown = mode != FlvMode::Standard;
-        has_audio &= audio.map_or(allow_unknown, |codec| supports_audio(mode, codec));
-        has_video &= video.map_or(allow_unknown, |codec| supports_video(mode, codec));
+        let has_audio = probe.want_audio
+            && probe
+                .audio
+                .map_or(allow_unknown, |codec| supports_audio(mode, codec));
+        let has_video = probe.want_video
+            && probe
+                .video
+                .map_or(allow_unknown, |codec| supports_video(mode, codec));
+        let pending = probe.pending;
         if options.negotiate(has_audio, has_video).is_err() {
             self.obs.close(&stream_key, "no_compatible_tracks");
             return Err(HttpFlvSessionError::NoCompatibleTracks);

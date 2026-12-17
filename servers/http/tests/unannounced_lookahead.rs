@@ -97,15 +97,24 @@ fn vp8_frame(ts_ns: u64, is_key: bool) -> MediaFrame {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn slow_unannounced_rtmp_publisher_past_200ms_succeeds_for_cmaf_and_httpfmp4() {
+    check_late_first_track(Duration::from_secs(3)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_usable_first_track_does_not_time_out_while_waiting_for_optional_audio() {
+    check_late_first_track(Duration::from_millis(450)).await;
+}
+
+async fn check_late_first_track(init_timeout: Duration) {
     let mut center = StreamCenter::new();
     let handle = center.handle();
     let center_task = tokio::spawn(async move { center.run().await.unwrap() });
 
     let packager = CmafPackagerManager::new(
         CmafPackagerConfig::builder()
-            .init_timeout(Duration::from_secs(3))
+            .init_timeout(init_timeout)
             .segmenter(CmafSegmenterConfig {
                 min_segment_duration_ns: 200_000_000,
                 target_segment_duration_ns: 500_000_000,
@@ -116,7 +125,7 @@ async fn slow_unannounced_rtmp_publisher_past_200ms_succeeds_for_cmaf_and_httpfm
             .unwrap(),
     );
     let fmp4_cfg = HttpFmp4SessionConfig::default()
-        .with_init_timeout(Duration::from_secs(3))
+        .with_init_timeout(init_timeout)
         .unwrap();
     let app = build_test_app(&handle, packager.clone(), fmp4_cfg);
 
@@ -128,11 +137,19 @@ async fn slow_unannounced_rtmp_publisher_past_200ms_succeeds_for_cmaf_and_httpfm
         .unwrap();
     pub_handle.ignore_control();
 
-    // Start HLS playlist and HTTP-fMP4 requests immediately while tracks are Unknown.
+    // Both manifest readers share the packager while the direct stream negotiates independently.
     let hls_fut = tokio::spawn({
         let app = app.clone();
         async move {
             app.oneshot(get_req("/hls/v1/live/slow_rtmp/index.m3u8"))
+                .await
+                .unwrap()
+        }
+    });
+    let dash_fut = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.oneshot(get_req("/dash/v1/live/slow_rtmp/manifest.mpd"))
                 .await
                 .unwrap()
         }
@@ -161,9 +178,12 @@ async fn slow_unannounced_rtmp_publisher_past_200ms_succeeds_for_cmaf_and_httpfm
     }
 
     let hls_resp = hls_fut.await.unwrap();
-    assert_eq!(hls_resp.status(), StatusCode::OK);
+    let dash_resp = dash_fut.await.unwrap();
     let fmp4_resp = fmp4_fut.await.unwrap();
-    assert_eq!(fmp4_resp.status(), StatusCode::OK);
+    assert_eq!(
+        (hls_resp.status(), dash_resp.status(), fmp4_resp.status()),
+        (StatusCode::OK, StatusCode::OK, StatusCode::OK)
+    );
 
     // Close publisher and verify HTTP-fMP4 stream demuxes cleanly.
     pub_handle.close().await.unwrap();

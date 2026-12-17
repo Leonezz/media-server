@@ -11,12 +11,9 @@ use futures::Stream;
 use thiserror::Error;
 use tokio_util::bytes::Bytes;
 
-use mp4_adapter::{
-    live::{
-        Fmp4EmittedChunk, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode,
-        combine_emitted_chunks,
-    },
-    track::{supports_audio_codec, supports_video_codec},
+use mp4_adapter::live::{
+    Fmp4EmittedChunk, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode,
+    combine_emitted_chunks,
 };
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
 use stream_center::{
@@ -30,10 +27,7 @@ use stream_types::EndpointInfo;
 
 use crate::sessions::{
     cmaf_packager::MAX_CMAF_INIT_TIMEOUT,
-    lookahead::{
-        COMPANION_LOOKAHEAD_TIMEOUT, DEFAULT_LOOKAHEAD_MAX_BYTES, DEFAULT_LOOKAHEAD_MAX_FRAMES,
-        InitialCodecLookaheadError, resolve_initial_and_companion_codecs,
-    },
+    lookahead::{InitialCodecError, InitialTracks, LookaheadError, resolve_fmp4_tracks},
 };
 
 use super::{
@@ -170,72 +164,45 @@ impl HttpFmp4Session {
             }
         };
         let stream_key = subscription.publication().stream_id.to_string();
-        let mut has_audio = options.tracks().audio() && subscription.has_audio();
-        let mut has_video = options.tracks().video() && subscription.has_video();
-        let mut audio = subscription.snapshot().audio.codec();
-        let mut video = subscription.snapshot().video.codec();
-
-        if has_video
-            && video.is_none_or(supports_video_codec)
-            && let Err(error) = subscription.request_keyframe()
-        {
-            tracing::debug!(%error, "HTTP-fMP4 keyframe request was not delivered");
-        }
-
-        // Resolve initial codec presence before emitting immutable moov/mvex init segment.
-        let pending = match resolve_initial_and_companion_codecs(
-            &mut subscription,
+        let InitialTracks {
             has_audio,
             has_video,
-            options.preferred_layer().is_some(),
-            &mut audio,
-            &mut video,
-            self.config.init_timeout(),
-            COMPANION_LOOKAHEAD_TIMEOUT,
-            DEFAULT_LOOKAHEAD_MAX_FRAMES,
-            DEFAULT_LOOKAHEAD_MAX_BYTES,
-            None,
-            Some(&grant),
+            pending,
+        } = match resolve_fmp4_tracks(
+            &mut subscription,
+            &options,
+            tokio::time::Instant::now() + self.config.init_timeout(),
+            grant.expired(),
         )
         .await
         {
-            Ok(frames) => frames,
-            Err(InitialCodecLookaheadError::Forbidden) => {
+            Ok(tracks) if !grant.is_expired() => tracks,
+            Ok(_) | Err(InitialCodecError::Probe(LookaheadError::Interrupted)) => {
                 self.obs.close(&stream_key, "grant_expired");
                 return Err(HttpFmp4SessionError::Forbidden);
             }
-            Err(InitialCodecLookaheadError::EmptyEof) => {
+            Err(InitialCodecError::EmptyEof) => {
                 let sid = subscription.publication().stream_id.clone();
                 self.obs.close(&stream_key, "stream_not_found");
                 return Err(StreamCenterError::StreamNotFound(sid).into());
             }
-            Err(InitialCodecLookaheadError::InitTimeout) => {
+            Err(InitialCodecError::InitTimeout) => {
                 self.obs.close(&stream_key, "init_timeout");
                 return Err(HttpFmp4SessionError::InitTimeout);
             }
-            Err(InitialCodecLookaheadError::StreamCenter(e)) => {
+            Err(InitialCodecError::Probe(LookaheadError::StreamCenter(e))) => {
                 self.obs.close(&stream_key, "lookahead_failed");
                 return Err(HttpFmp4SessionError::from(e));
             }
-            Err(
-                InitialCodecLookaheadError::RequestTooLarge | InitialCodecLookaheadError::Cancelled,
-            ) => {
+            Err(InitialCodecError::Probe(LookaheadError::RequestTooLarge)) => {
                 self.obs.close(&stream_key, "lookahead_overflow");
                 return Err(HttpFmp4SessionError::LookaheadOverflow);
             }
+            Err(InitialCodecError::NoCompatibleTracks) => {
+                self.obs.close(&stream_key, "no_compatible_tracks");
+                return Err(HttpFmp4SessionError::NoCompatibleTracks);
+            }
         };
-
-        if grant.is_expired() {
-            self.obs.close(&stream_key, "grant_expired");
-            return Err(HttpFmp4SessionError::Forbidden);
-        }
-
-        has_audio &= audio.is_some_and(supports_audio_codec);
-        has_video &= video.is_some_and(supports_video_codec);
-        if options.negotiate(has_audio, has_video).is_err() {
-            self.obs.close(&stream_key, "no_compatible_tracks");
-            return Err(HttpFmp4SessionError::NoCompatibleTracks);
-        }
 
         let engine = match Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
             expect_video: has_video,

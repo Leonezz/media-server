@@ -87,6 +87,75 @@ fn center() -> (StreamCenterHandle, StreamIdentifier) {
 }
 
 #[test]
+fn a_one_track_burst_releases_only_its_oldest_prefix_after_the_sync_window() {
+    let now = Instant::now();
+    let skew = Duration::from_millis(80);
+    let idle = Duration::from_millis(500);
+    for audio_only in [false, true] {
+        let mut queue = MixQueue::new(100, 50)
+            .with_av_sync_tolerance(skew)
+            .with_drain_timeout(idle);
+        for ms in [0, 150, 300] {
+            queue
+                .push(
+                    if audio_only {
+                        audio(ms)
+                    } else {
+                        video(ms, 320, ms == 0)
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        assert!(queue.drain_ready(now).is_empty());
+        assert_eq!(queue.poll_timeout(), Some(now + skew));
+        let ready = queue.drain_ready(now + skew);
+        assert_eq!(
+            ready
+                .iter()
+                .map(MediaFrame::get_decode_timestamp_ms)
+                .collect::<Vec<_>>(),
+            [0, 150]
+        );
+        assert_eq!(queue.poll_timeout(), Some(now + idle));
+        assert_eq!(
+            queue.drain_ready(now + idle)[0].get_decode_timestamp_ms(),
+            300
+        );
+        assert!(queue.is_empty());
+    }
+}
+
+#[test]
+fn audio_arriving_inside_the_sync_window_interleaves_with_the_video_burst() {
+    let now = Instant::now();
+    let skew = Duration::from_millis(80);
+    let mut queue = MixQueue::new(100, 50)
+        .with_av_sync_tolerance(skew)
+        .with_drain_timeout(Duration::from_millis(500));
+    for ms in [0, 150, 300] {
+        queue.push(video(ms, 320, ms == 0), now).unwrap();
+    }
+    assert!(queue.drain_ready(now + skew / 2).is_empty());
+    queue.push(audio(20), now + skew / 2).unwrap();
+    let mut frames = queue.drain_ready(now + skew / 2);
+    assert_eq!(frames.len(), 2);
+    assert!(frames[0].is_video_key_frame() && frames[1].is_audio());
+    assert_eq!(queue.poll_timeout(), Some(now + skew));
+    frames.extend(queue.drain_ready(now + skew));
+    assert_eq!(frames.len(), 3);
+    frames.extend(queue.flush());
+    assert_eq!(
+        frames
+            .iter()
+            .map(MediaFrame::get_decode_timestamp_ms)
+            .collect::<Vec<_>>(),
+        [0, 20, 150, 300]
+    );
+    assert!(queue.poll_timeout().is_none());
+}
+
+#[test]
 fn deadlines_use_arrival_order_and_skewed_frames_are_delivered_once() {
     let now = Instant::now();
     let delay = Duration::from_millis(500);
