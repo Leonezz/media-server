@@ -1,3 +1,5 @@
+mod reference_lane;
+
 use analyzer_app::{AppCommand, ScrollTarget, TimelineCurveOverlay, TimelineDimension};
 use analyzer_app::{TimelineItem, TimelineItemCategory};
 use gpui::{
@@ -119,6 +121,7 @@ fn timeline_navigation(
 pub struct TimelinePanel {
     services: AppServices,
     layouts: PanelCache<Option<std::rc::Rc<TimelineLayout>>>,
+    reference_lane: reference_lane::ReferenceLane,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -129,6 +132,7 @@ impl TimelinePanel {
         Self {
             services,
             layouts: PanelCache::default(),
+            reference_lane: Default::default(),
             _subscriptions: vec![sub_engine, sub_vp],
         }
     }
@@ -136,6 +140,9 @@ impl TimelinePanel {
 
 impl Render for TimelinePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(lane) = self.reference_lane.render(&self.services, cx) {
+            return lane;
+        }
         let engine = &self.services.engine.read(cx).engine;
         let tab = engine.active_tab();
         let cache = self.layouts.active(engine);

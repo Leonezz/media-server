@@ -1,6 +1,8 @@
 //! Platform-independent blocking work for analyzer frontends. Call the work
 //! functions on a background executor and deliver their results on the UI thread.
 pub mod decode;
+pub mod dependencies;
+pub mod reference_scan;
 pub mod thumbnails;
 
 use std::{
@@ -59,6 +61,7 @@ pub fn initial_sessions(paths: Vec<PathBuf>) -> FileBatch {
 pub enum Export {
     Slice(ExportRange),
     Report,
+    Dependencies(Arc<analyzer_core::dependencies::DependencyGraph>),
     Audio {
         context: Arc<AudioContext>,
         samples: Range<usize>,
@@ -85,6 +88,14 @@ impl Export {
                 &wave_bytes(&context.pcm, samples.clone())?,
                 open_recordings,
             ),
+            Self::Dependencies(graph) => {
+                if !graph.belongs_to(session) {
+                    return Err(analyzer_core::AnalyzerError::InspectionUnavailable(
+                        "Dependency snapshot no longer belongs to this recording".into(),
+                    ));
+                }
+                write_export(path, &graph.json()?, open_recordings)
+            }
             Self::Report => {
                 let report = if path
                     .extension()

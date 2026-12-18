@@ -52,6 +52,8 @@ pub struct Picture {
     /// Reference status within this temporal sub-layer. A higher temporal
     /// sub-layer can still reference a sub-layer non-reference picture.
     pub is_reference: bool,
+    /// The prior decoded reference buffer was cleared before RPS resolution.
+    pub reset: bool,
     pub skipped_rasl: bool,
     pub rps: Vec<Reference>,
     /// One result for each VCL NAL, including dependent segments.
@@ -107,6 +109,12 @@ pub struct PictureTracker {
 }
 
 impl PictureTracker {
+    /// Retained picture IDs and long-term flags in the decoded buffer. Skipped
+    /// RASLs only advance a separate list-resolution history.
+    pub fn retained_references(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.dpb.entries()
+    }
+
     /// No partial update is published on a broken access unit. Restart at
     /// the next IRAP instead of resolving POCs against stale captures.
     pub fn push(
@@ -275,6 +283,7 @@ impl PictureTracker {
             poc,
             temporal_id: tid,
             is_reference: !ty.is_slnr(),
+            reset,
             skipped_rasl,
             rps,
             slices,
@@ -460,6 +469,7 @@ mod tests {
         let pic = push(&mut t, 14, long_term(2, Some(1)));
         assert_eq!(pic.rps[0].target, ReferenceTarget::LongTerm(0));
         assert_eq!(pic.slices[0].lists[0], [Some(10)]);
+        assert!(t.retained_references().any(|e| e == (10, true)));
         // Short-term lookup must not silently demote a long-term picture.
         let next = push(&mut t, 15, segment(TrailR, 3, &[(-19, true)]));
         assert_eq!(next.slices[0].lists[0], [None]);
@@ -502,6 +512,7 @@ mod tests {
         let mut t = PictureTracker::default();
         push(&mut t, 0, segment(IdrNLp, 0, &[]));
         assert!(!push(&mut t, 1, segment(TrailN, 1, &[])).is_reference);
+        assert_eq!(t.retained_references().collect::<Vec<_>>(), [(1, false)]);
         let mut next = segment(TrailR, 2, &[(-1, true)]);
         assert!(t.clone().push(2, [Ok(next.clone())]).is_err());
         next.temporal_id = 1;

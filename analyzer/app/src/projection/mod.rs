@@ -1,8 +1,25 @@
 use analyzer_core::{EntityAnchor, LayerRole};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+mod dependencies;
+mod filters;
+mod prediction;
+mod reconstruction;
+mod reference_usage;
 mod stage;
 mod timeline;
+pub use dependencies::{DependencyGroup, DependencyReport, DependencyRow, project_dependencies};
+pub use filters::{FilterMatrix, FilterReport, FilterStep, project_filters};
+pub use prediction::{
+    DecisionGroup, DecisionLink, DecisionRow, PredictionReport, project_prediction,
+};
+pub use reconstruction::{
+    BlockMatrix, MatrixStage, ReconstructionReport, ReconstructionSelection, project_reconstruction,
+};
+pub use reference_usage::{
+    ReferenceCoverage, ReferencePoint, ReferenceRegion, ReferenceSlot, ReferenceUsage,
+    project_reference_point,
+};
 pub use stage::*;
 pub use timeline::*;
 

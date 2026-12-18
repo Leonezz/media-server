@@ -6,8 +6,8 @@ use std::{
     },
 };
 
-use analyzer_app::{DecodeGen, DecodeSummary, SessionId};
-use analyzer_core::{AnalysisSession, FrameId, SourceId};
+use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
+use analyzer_core::{AnalysisSession, FrameId, SourceId, prediction::PredictionTrace};
 use analyzer_decode::{
     AudioAnalysis, AudioDecoder, ChannelView, DecodeState, HybridVideoDecoder, SessionAudioDecoder,
     YuvHistogram,
@@ -39,6 +39,43 @@ pub struct DecodedPicture {
     decoded_for: DecodeKey,
     pub state: Arc<DecodeState>,
     pub histogram: Option<Arc<YuvHistogram>>,
+    /// Shared with the decoded planes across channel changes and verified appends.
+    pub reference_usage: Option<Arc<ReferenceUsage>>,
+}
+
+impl DecodedPicture {
+    /// Run on a background executor. A single-location replay shares the
+    /// displayed planes for verification, never the foreground decoder cursor.
+    pub fn trace_prediction(
+        &self,
+        session: &AnalysisSession,
+        point: (u32, u32),
+        cancelled: impl Fn() -> bool,
+    ) -> Result<PredictionTrace, String> {
+        self.trace_prediction_with(&mut HybridVideoDecoder::new(), session, point, cancelled)
+    }
+
+    /// A workbench may keep one auxiliary cursor while the same picture
+    /// remains selected. It never borrows the primary playback decoder.
+    pub fn trace_prediction_with(
+        &self,
+        decoder: &mut HybridVideoDecoder,
+        session: &AnalysisSession,
+        point: (u32, u32),
+        cancelled: impl Fn() -> bool,
+    ) -> Result<PredictionTrace, String> {
+        if self.source != session.source_id
+            || (session.revision != self.revision && !session.extends_revision(self.revision))
+        {
+            return Err("The source changed after this picture was decoded".into());
+        }
+        let id = self.decoded_for.frame_id;
+        let DecodeState::Ready(frame) = &*self.state else {
+            return Err("Prediction requires an undamaged picture".into());
+        };
+        crate::reference_scan::replay_picture(session, id).map_err(|s| s.label().to_string())?;
+        decoder.trace_prediction(session, id, frame, point, cancelled)
+    }
 }
 
 pub struct RenderedPicture {
@@ -92,6 +129,7 @@ pub struct DecodeJob {
     request: Request,
     decoders: SessionDecoders,
     cancelled: Arc<AtomicBool>,
+    reference_only: bool,
 }
 
 pub struct Completion {
@@ -123,7 +161,7 @@ impl DecodeJob {
                     .map_err(|err| err.to_string());
                 return Some(DecodeOutput::Audio(AnalyzedAudio { key, analysis }));
             };
-            let picture = if let Some(mut picture) = cached {
+            let mut picture = if let Some(mut picture) = cached {
                 // Advance the validated prefix for the next channel change.
                 picture.revision = session.revision;
                 picture
@@ -135,15 +173,41 @@ impl DecodeJob {
                 if cancelled() {
                     return None;
                 }
-                let histogram = state.frame().map(|frame| Arc::new(frame.yuv_histogram()));
                 DecodedPicture {
                     source: session.source_id,
                     revision: session.revision,
                     decoded_for: key,
                     state: Arc::new(state),
-                    histogram,
+                    histogram: None,
+                    reference_usage: None,
                 }
             };
+            // A paired preview needs the decoded map for its crop geometry, but
+            // only the primary inspector consumes the two full-picture scans.
+            if !self.reference_only
+                && picture.histogram.is_none()
+                && let Some(frame) = picture.state.frame()
+            {
+                // A best-effort preview can still have pixels. Only a verified map
+                // can distinguish an unused candidate from missing observations.
+                if matches!(&*picture.state, DecodeState::Ready(_))
+                    && let Some(map) = &frame.blocks
+                    && let Some(refs) = session.picture_references(key.frame_id)
+                {
+                    picture.reference_usage = ReferenceUsage::analyze(
+                        refs,
+                        frame.width,
+                        frame.height,
+                        |x, y| map.prediction_at(x, y),
+                        cancelled,
+                    )
+                    .map(Arc::new);
+                }
+                if cancelled() {
+                    return None;
+                }
+                picture.histogram = Some(Arc::new(frame.yuv_histogram()));
+            }
             if cancelled() {
                 return None;
             }
@@ -217,7 +281,19 @@ impl DecodeQueue {
             request,
             decoders: self.idle.remove(&id).unwrap_or_default(),
             cancelled,
+            reference_only: false,
         })
+    }
+
+    /// Auxiliary replay has one foreground target across all tabs. Wait for
+    /// even a cancelled job to return before starting its replacement.
+    pub fn next_reference_job(&mut self) -> Option<DecodeJob> {
+        if !self.running.is_empty() {
+            return None;
+        }
+        let mut job = self.next_job(self.pending.front()?.key.session_id)?;
+        job.reference_only = true;
+        Some(job)
     }
 
     /// Recheck cancellation here too: the user may have moved while a worker's
@@ -258,6 +334,7 @@ impl Drop for DecodeQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analyzer_app::{ReferenceRegion, ReferenceSlot, project_reference_point};
     use analyzer_core::{
         ByteSource, FrameKind, InputFormat, SessionBuilder, SessionOrigin, ingest,
     };
@@ -411,6 +488,264 @@ mod tests {
         }
     }
 
+    fn render_annex_b(bytes: &'static [u8], format: InputFormat, picture: usize) -> DecodedPicture {
+        let source = ByteSource::from_bytes("test", bytes.into());
+        let session = AnalysisSession::from_source(source, format).unwrap();
+        let frame_id = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .nth(picture)
+            .unwrap()
+            .id;
+        let key = DecodeKey {
+            session_id: SessionId(1),
+            frame_id,
+            decode_gen: DecodeGen(1),
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        let mut queue = DecodeQueue::default();
+        queue.enqueue(key, Arc::new(session), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        finish_video(&mut queue, done).picture
+    }
+
+    #[test]
+    fn prediction_replay_checks_source_and_cancellation_and_keeps_the_primary_cursor() {
+        let bytes = include_bytes!("../../decode/tests/translation.h265");
+        let session = || {
+            let source = ByteSource::from_bytes("test.h265", bytes.as_slice().into());
+            AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap()
+        };
+        let input = Arc::new(session());
+        let mut primary = DecodeQueue::default();
+        let key = DecodeKey {
+            session_id: SessionId(1),
+            frame_id: FrameId(4),
+            decode_gen: DecodeGen(1),
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        primary.enqueue(key, input.clone(), None);
+        let done = primary.next_job(key.session_id).unwrap().run();
+        let picture = finish_video(&mut primary, done).picture;
+        let point = (32, 32);
+        assert!(
+            picture
+                .trace_prediction(&session(), point, || false)
+                .is_err()
+        );
+        assert!(picture.trace_prediction(&input, point, || true).is_err());
+        let trace = picture.trace_prediction(&input, point, || false).unwrap();
+        assert_eq!(trace.frame, key.frame_id);
+        assert_eq!(trace.unit.motion[0].unwrap().dx, -16);
+        let report = analyzer_app::project_prediction(&input, &trace).unwrap();
+        assert_eq!(report.title, "HEVC · Skip · Merge");
+        let reconstruction = analyzer_app::project_reconstruction(
+            &trace.reconstruction,
+            trace.coded,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            reconstruction.samples.stage,
+            analyzer_app::MatrixStage::PreFilter
+        );
+        assert!(reconstruction.coefficients.is_err());
+        let filters = analyzer_app::project_filters(&trace, Default::default()).unwrap();
+        assert_eq!(filters.choices.len(), 3);
+        assert_eq!(filters.changed, 0);
+        assert_eq!(filters.adjacent_changes, None);
+        assert_eq!(filters.selected, filters.locked);
+        assert_eq!(filters.sample, "Coded Y (32, 32)");
+        assert_eq!(filters.matrices[0].values, filters.matrices[1].values);
+        assert!(filters.matrices[2].values.iter().all(|&v| v == 0));
+        let cb = analyzer_app::ReconstructionSelection::default()
+            .component(analyzer_core::reconstruction::Component::Cb);
+        let chroma = analyzer_app::project_filters(&trace, cb).unwrap();
+        assert_eq!(chroma.sample, "Coded Cb (16, 16)");
+        assert!(chroma.locked_settings.contains("SAO Off"));
+        let mut missing = trace.clone();
+        missing.filters = Err("Incomplete filter window");
+        assert_eq!(
+            analyzer_app::project_filters(&missing, cb).err(),
+            Some("Incomplete filter window")
+        );
+        assert!(analyzer_app::project_prediction(&input, &missing).is_some());
+        assert!(
+            reconstruction
+                .samples
+                .fields
+                .iter()
+                .any(|(name, value)| { *name == "Residual" && value == "+0" })
+        );
+        let Some(analyzer_app::DecisionLink::Pair(slot, target)) =
+            report.motion.unwrap().rows[0].link
+        else {
+            panic!("the selected vector should open a pair")
+        };
+        assert_eq!(
+            slot,
+            ReferenceSlot {
+                slice: 0,
+                list: 0,
+                index: 0
+            }
+        );
+        assert_eq!(target, FrameId(3));
+        let merge = &report.groups[0].rows;
+        assert_eq!(merge.iter().filter(|row| row.selected).count(), 1);
+        assert!(merge.iter().all(|row| row.link.is_none()));
+        assert!(!merge.iter().any(|row| row.label == "MVD"));
+        let mut wrong_owner = trace;
+        wrong_owner.block.slice_index += 1;
+        assert!(analyzer_app::project_prediction(&input, &wrong_owner).is_none());
+        assert!(primary.idle.contains_key(&key.session_id));
+    }
+
+    #[test]
+    fn unused_temporal_inputs_can_open_their_owner_but_cannot_be_paired() {
+        use analyzer_app::{DecisionLink, project_prediction};
+        use analyzer_decode::VideoDecoder;
+
+        let bytes = include_bytes!("../../decode/tests/tmvp.h265");
+        let source = ByteSource::from_bytes("tmvp.h265", bytes.as_slice().into());
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let current = FrameId(5);
+        let state = HybridVideoDecoder::new().decode_frame(&session, current);
+        let frame = state.frame().unwrap();
+        let trace = HybridVideoDecoder::new()
+            .trace_prediction(&session, current, frame, (32, 32), || false)
+            .unwrap();
+        let report = project_prediction(&session, &trace).unwrap();
+        let motion = report.motion.unwrap();
+        assert_eq!(motion.rows.len(), 1);
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 0,
+        };
+        assert_eq!(
+            motion.rows[0].link,
+            Some(DecisionLink::Pair(slot, FrameId(3)))
+        );
+        let sources: Vec<_> = report
+            .groups
+            .iter()
+            .flat_map(|group| group.rows.iter().filter_map(|r| r.link))
+            .collect();
+        assert_eq!(sources, [DecisionLink::Collocated(FrameId(4)); 2]);
+    }
+
+    #[test]
+    fn paired_replay_preserves_the_primary_cursor_and_projects_only_selected_motion() {
+        let bytes = include_bytes!("../../decode/tests/translation.h265");
+        let source = ByteSource::from_bytes("translation.h265", bytes.as_slice().into());
+        let session =
+            Arc::new(AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap());
+        let mut primary = DecodeQueue::default();
+        let mut replay = DecodeQueue::default();
+        let slot = ReferenceSlot {
+            slice: 0,
+            list: 0,
+            index: 0,
+        };
+        for (current, target) in [(4, 3), (5, 4)] {
+            let key = DecodeKey {
+                session_id: SessionId(1),
+                frame_id: FrameId(current),
+                decode_gen: DecodeGen(u64::from(current)),
+                mode: DecodeMode::Video(ChannelView::Rgb),
+            };
+            primary.enqueue(key, session.clone(), None);
+            let done = primary.next_job(key.session_id).unwrap().run();
+            let picture = finish_video(&mut primary, done).picture;
+            let refs = session.picture_references(key.frame_id).unwrap();
+            let frame_id = slot.target(refs).unwrap();
+            assert_eq!(frame_id, FrameId(target));
+            replay.enqueue(DecodeKey { frame_id, ..key }, session.clone(), None);
+            let done = replay.next_reference_job().unwrap().run();
+            let other = finish_video(&mut replay, done).picture;
+            assert!(primary.idle.contains_key(&key.session_id));
+            assert!(other.histogram.is_none() && other.reference_usage.is_none());
+            let (DecodeState::Ready(a), DecodeState::Ready(b)) = (&*picture.state, &*other.state)
+            else {
+                panic!("expected verified previews for #{current} and #{target}");
+            };
+            let map = a.blocks.as_ref().unwrap();
+            let cell = map.prediction_at(32, 32).unwrap();
+            let point = slot.motion(cell).and_then(|mv| {
+                project_reference_point(
+                    (32, 32),
+                    mv,
+                    map.picture_geometry(),
+                    b.blocks.as_ref().unwrap().picture_geometry(),
+                )
+            });
+            if current == 4 {
+                let point = point.unwrap();
+                assert_eq!((point.x_quarters, point.y_quarters), (28 * 4, 30 * 4));
+                assert_eq!(point.region, ReferenceRegion::Visible);
+                assert_eq!(a.y_plane[32 * 64 + 32], b.y_plane[30 * 64 + 28]);
+            } else {
+                // #5 lists #4, but this cell uses L0[1] (#3).
+                assert_eq!(ReferenceSlot::preferred(refs, cell).unwrap().index, 1);
+                assert!(point.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn serial_replay_waits_for_cancelled_tab_and_rejects_late_delivery() {
+        let (session, key) = fixture();
+        let mut queue = DecodeQueue::default();
+        queue.enqueue(key, session.clone(), None);
+        let late = queue.next_reference_job().unwrap().run();
+        queue.close(key.session_id);
+        let other = DecodeKey {
+            session_id: SessionId(2),
+            ..key
+        };
+        queue.enqueue(other, session, None);
+        assert!(queue.next_reference_job().is_none());
+        assert!(queue.finish(late).is_none());
+        let done = queue.next_reference_job().unwrap().run();
+        assert_eq!(finish_video(&mut queue, done).key, other);
+    }
+
+    #[test]
+    fn hevc_skip_uses_the_second_slot_across_the_entire_picture() {
+        let bytes = include_bytes!("../../decode/tests/translation.h265");
+        let picture = render_annex_b(bytes, InputFormat::AnnexBHevc, 2);
+        let usage = picture.reference_usage.unwrap();
+        for (slot, id, used) in [(0, FrameId(4), 0), (1, FrameId(3), 64 * 64)] {
+            let coverage = usage.slot(0, 0, slot).unwrap();
+            assert_eq!((coverage.used, coverage.total), (used, 64 * 64));
+            let target = usage.target(id).unwrap();
+            assert_eq!((target.used, target.total), (used, 64 * 64));
+        }
+    }
+
+    #[test]
+    fn avc_coverage_distinguishes_unused_bipredicted_and_unavailable() {
+        let bytes = include_bytes!("../../decode/tests/avc_cabac.h264");
+        let p = render_annex_b(bytes, InputFormat::AnnexBH264, 1);
+        let coverage = p.reference_usage.unwrap().slot(0, 0, 0).unwrap();
+        assert_eq!((coverage.used, coverage.total), (0, 62 * 46));
+
+        // B-skip uses both lists, even with zero displacement. Ignore coded padding.
+        let b = render_annex_b(bytes, InputFormat::AnnexBH264, 2);
+        let usage = b.reference_usage.unwrap();
+        for list in 0..2 {
+            let coverage = usage.slot(0, list, 0).unwrap();
+            assert_eq!((coverage.used, coverage.total), (62 * 46, 62 * 46));
+        }
+
+        let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");
+        let multi = render_annex_b(bytes, InputFormat::AnnexBH264, 2);
+        assert!(matches!(&*multi.state, DecodeState::Ready(frame) if frame.blocks.is_none()));
+        assert!(multi.reference_usage.is_none());
+    }
+
     #[test]
     fn cached_hevc_planes_follow_stable_appends_but_not_late_damage_replay() {
         let stream = include_bytes!("../../decode/tests/open_gop.h265");
@@ -434,12 +769,23 @@ mod tests {
         let mut picture = render(snapshot, ChannelView::Rgb, None).picture;
         assert!(matches!(&*picture.state, DecodeState::Ready(_)));
         let original = picture.state.clone();
+        let usage = picture.reference_usage.clone().unwrap();
+        for (index, height) in [32, 30].into_iter().enumerate() {
+            let coverage = usage.slot(index, 0, 0).unwrap();
+            assert_eq!((coverage.used, coverage.total), (94 * height, 94 * height));
+        }
+        let target = usage.target(FrameId(3)).unwrap();
+        assert_eq!((target.used, target.total), (94 * 62, 94 * 62));
         for view in [ChannelView::LumaY, ChannelView::ChromaV] {
             // The decoder may not be polled at every publication.
             builder.snapshot_appended(source.clone(), &mut draft);
             let snapshot = builder.snapshot_appended(source.clone(), &mut draft);
             picture = render(snapshot, view, Some(picture)).picture;
             assert!(Arc::ptr_eq(&original, &picture.state));
+            assert!(Arc::ptr_eq(
+                &usage,
+                picture.reference_usage.as_ref().unwrap()
+            ));
         }
 
         // A late report damages the IDR referenced by the selected delta picture.
@@ -454,6 +800,7 @@ mod tests {
         assert!(damaged.summary().corrupted);
         assert!(damaged.bgra.is_none());
         assert!(damaged.picture.histogram.is_none());
+        assert!(damaged.picture.reference_usage.is_none());
     }
 
     #[test]

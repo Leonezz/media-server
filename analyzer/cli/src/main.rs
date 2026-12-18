@@ -301,6 +301,7 @@ fn render_inspect_report(
         .map_or("Video", |frame| frame.codec.short_name());
     if let Some(picture) = session.picture_references(frame_id) {
         out.push_str(&format!("{codec} picture: {picture}\n"));
+        out.push_str(&format!("  {}\n", picture.dpb));
         let dependents = session.reference_dependents(frame_id);
         if !dependents.is_empty() {
             use std::fmt::Write as _;
@@ -365,6 +366,7 @@ mod tests {
         )
         .unwrap();
         let key = render_inspect_report(&session, FrameId(2), None, 0).unwrap();
+        assert!(key.contains("Reference DPB 0 → 1 · IDR reset · + #2 ST 0"));
         assert!(key.contains("Listed as a candidate by (1) #3\n"));
         let p = render_inspect_report(&session, FrameId(3), None, 0).unwrap();
         assert_eq!(p.matches("L0 [#2]").count(), 2);

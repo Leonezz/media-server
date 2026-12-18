@@ -3,18 +3,24 @@ mod avc;
 mod blocks;
 mod context;
 pub mod demo;
+mod dependencies;
 #[cfg(test)]
 mod diagnostic;
 pub mod errors;
+mod filters;
 pub mod frame;
 mod hevc;
 mod opus;
+mod prediction;
+mod reconstruction;
 mod spectrum;
 pub mod traits;
 mod video;
 
 pub use aac::AacDecoder;
-pub use analyzer_core::model::{BlockRect, MotionVector, Prediction};
+pub use analyzer_core::model::{
+    AvcLuma, AvcSample, BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, Prediction,
+};
 pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::{BlockDetails, VideoBlock, VideoBlockMap};
 pub use context::{AudioContext, AudioSpan, analyze_audio_context};

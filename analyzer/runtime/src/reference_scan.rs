@@ -1,0 +1,774 @@
+//! Opt-in reference measurements for a bounded range on one video track.
+//! The replay cursor, pixels and maps live only for the duration of the job.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+use analyzer_app::{ReferenceCoverage, ReferenceSlot, ReferenceUsage, project_reference_point};
+use analyzer_core::{
+    AnalysisSession, FrameId, FrameKind, PictureDetails, PictureReferences, SubUnitId,
+    model::{BlockRect, PictureGeometry, PredictionCell},
+};
+use analyzer_decode::{DecodeState, HybridVideoDecoder};
+
+pub const MAX_PICTURES: usize = 128;
+// A cold seek may start before the selected window, e.g. for leading RASLs.
+// Also bound the number of non-picture records visited on a sparse track.
+const MAX_TRACK_RECORDS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanStatus {
+    Unscanned,
+    Verified,
+    NoReferences,
+    MissingReferences,
+    Damaged,
+    Unavailable,
+    ReplayLimit,
+}
+
+impl ScanStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unscanned => "Unscanned",
+            Self::Verified => "Verified",
+            Self::NoReferences => "No references",
+            Self::MissingReferences => "Missing references",
+            Self::Damaged => "Damaged",
+            Self::Unavailable => "Unavailable",
+            Self::ReplayLimit => "Replay limit",
+        }
+    }
+
+    pub fn is_verified(self) -> bool {
+        matches!(self, Self::Verified | Self::NoReferences)
+    }
+}
+
+#[derive(Debug)]
+pub struct ScanEdge {
+    pub target: FrameId,
+    /// None means the candidate is unverified. Zero is a complete measurement.
+    pub coverage: Option<ReferenceCoverage>,
+    /// First slice with confirmed use of this target.
+    pub slice: Option<SubUnitId>,
+    /// Estimated number of distinct predicting samples whose projected centers
+    /// land in the requested anchor rectangle. Does not measure filter taps.
+    pub overlap: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct ScanFrame {
+    pub id: FrameId,
+    pub status: ScanStatus,
+    /// One entry per resolved candidate, including targets outside this range.
+    pub edges: Vec<ScanEdge>,
+}
+
+#[derive(Debug)]
+pub struct ReferenceScan {
+    pub anchor: FrameId,
+    pub region: Option<BlockRect>,
+    /// In decoding order, including the untouched suffix after cancellation.
+    pub frames: Vec<ScanFrame>,
+    pub cancelled: bool,
+    pub truncated: bool,
+    users: BTreeMap<FrameId, Vec<FrameId>>,
+}
+
+impl ReferenceScan {
+    pub fn frame(&self, id: FrameId) -> Option<&ScanFrame> {
+        let i = self.frames.binary_search_by_key(&id, |f| f.id).ok()?;
+        self.frames.get(i)
+    }
+
+    pub fn edge(&self, user: FrameId, target: FrameId) -> Option<&ScanEdge> {
+        self.frame(user)?.edges.iter().find(|e| e.target == target)
+    }
+
+    /// Direct, verified users in decode order. Absence says nothing about
+    /// unscanned or unavailable pictures, or users beyond the requested GOPs.
+    pub fn users(&self, target: FrameId) -> &[FrameId] {
+        self.users.get(&target).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Prioritize later users of the anchor. Fill any remaining budget from the
+/// start of the current GOP, stopping at a key picture in this track only.
+fn window(session: &AnalysisSession, anchor: FrameId) -> (Vec<FrameId>, bool) {
+    let mut frames = Vec::new();
+    let Some(selected) = session.frame(anchor) else {
+        return (frames, false);
+    };
+    if !matches!(selected.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+        return (frames, false);
+    }
+    let track = session.track_frames(selected.track_id);
+    let pivot = track.partition_point(|&id| id < anchor);
+    let mut truncated = false;
+    let mut next_gop = false;
+    for (offset, &id) in track.range(pivot..).enumerate() {
+        if offset == MAX_TRACK_RECORDS {
+            truncated = true;
+            break;
+        }
+        match session.frames[id.0 as usize].kind {
+            FrameKind::VideoKey
+                if id != anchor
+                    && (next_gop
+                        || session
+                            .picture_references(id)
+                            .is_some_and(|p| p.dpb.marking.is_random_access_reset())) =>
+            {
+                break;
+            }
+            FrameKind::VideoKey => next_gop = id != anchor,
+            FrameKind::VideoDelta => {}
+            _ => continue,
+        }
+        if frames.len() == MAX_PICTURES {
+            truncated = true;
+            break;
+        }
+        frames.push(id);
+    }
+    if selected.kind != FrameKind::VideoKey {
+        for (offset, &id) in track.range(..pivot).rev().enumerate() {
+            if offset == MAX_TRACK_RECORDS {
+                truncated = true;
+                break;
+            }
+            let kind = session.frames[id.0 as usize].kind;
+            if !matches!(kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
+                continue;
+            }
+            if frames.len() == MAX_PICTURES {
+                truncated = true;
+                break;
+            }
+            frames.push(id);
+            if kind == FrameKind::VideoKey {
+                break;
+            }
+        }
+        frames.sort_unstable();
+    }
+    (frames, truncated)
+}
+
+struct Region {
+    anchor: FrameId,
+    geometry: PictureGeometry,
+    x: Range<i64>,
+    y: Range<i64>,
+}
+
+impl Region {
+    fn new(anchor: FrameId, rect: BlockRect, geometry: PictureGeometry) -> Option<Self> {
+        // A half-open rectangle in quarter-samples, clipped to visible sample
+        // centers just like the point marker in the paired viewer.
+        let axis = |origin: u32, size: u32, extent: u32| {
+            let end = origin.checked_add(size)?;
+            if size == 0 || end > extent {
+                return None;
+            }
+            Some(i64::from(origin) * 4..(i64::from(end) * 4).min(i64::from(extent - 1) * 4 + 1))
+        };
+        Some(Self {
+            anchor,
+            geometry,
+            x: axis(rect.x, rect.width, geometry.crop.width)?,
+            y: axis(rect.y, rect.height, geometry.crop.height)?,
+        })
+    }
+
+    fn hits(
+        &self,
+        picture: &PictureReferences,
+        source: PictureGeometry,
+        cell: PredictionCell,
+    ) -> u64 {
+        let rect = cell.cell;
+        if !(1..=4).contains(&rect.width) || !(1..=4).contains(&rect.height) {
+            return 0;
+        }
+        let mut mask = 0_u16;
+        for (list, motion) in cell.motion.into_iter().enumerate() {
+            let Some(mv) = motion else { continue };
+            let slot = ReferenceSlot {
+                slice: cell.slice_index,
+                list,
+                index: usize::from(mv.ref_idx),
+            };
+            if slot.target(picture) != Some(self.anchor) {
+                continue;
+            }
+            let Some(p) = project_reference_point((rect.x, rect.y), mv, source, self.geometry)
+            else {
+                continue;
+            };
+            // Reject distant cells before enumerating any samples. A cropped
+            // first point can still have visible neighbors in the same cell.
+            let intersects = |q, len: u32, axis: &Range<i64>| {
+                q < axis.end && q + (i64::from(len) - 1) * 4 >= axis.start
+            };
+            if !intersects(p.x_quarters, rect.width, &self.x)
+                || !intersects(p.y_quarters, rect.height, &self.y)
+            {
+                continue;
+            }
+            // The same 4×4 source cell may select this picture in both lists,
+            // possibly at different displacements. Union by source position.
+            for y in 0..rect.height {
+                if self.y.contains(&(p.y_quarters + 4 * i64::from(y))) {
+                    for x in 0..rect.width {
+                        if self.x.contains(&(p.x_quarters + 4 * i64::from(x))) {
+                            mask |= 1 << (y * 4 + x);
+                        }
+                    }
+                }
+            }
+        }
+        u64::from(mask.count_ones())
+    }
+}
+
+fn candidates(session: &AnalysisSession, id: FrameId) -> ScanFrame {
+    let targets: BTreeSet<_> = session
+        .picture_references(id)
+        .into_iter()
+        .flat_map(|p| &p.slices)
+        .flat_map(|s| s.lists.iter().flatten().flatten().copied())
+        .collect();
+    ScanFrame {
+        id,
+        status: ScanStatus::Unscanned,
+        edges: targets
+            .into_iter()
+            .map(|target| ScanEdge {
+                target,
+                coverage: None,
+                slice: None,
+                overlap: None,
+            })
+            .collect(),
+    }
+}
+
+/// Validate the worst-case cold seek even when the preceding request is
+/// expected to leave a reusable decoder cursor.
+pub(crate) fn replay_picture(
+    session: &AnalysisSession,
+    id: FrameId,
+) -> Result<(&PictureReferences, FrameId), ScanStatus> {
+    let frame = session.frame(id).ok_or(ScanStatus::Unavailable)?;
+    if frame.is_corrupted || frame.is_error_propagated {
+        return Err(ScanStatus::Damaged);
+    }
+    let picture = session
+        .picture_references(id)
+        .ok_or(ScanStatus::Unavailable)?;
+    let start = match picture.details {
+        PictureDetails::Avc { .. } => session.nearest_keyframe_before(id),
+        PictureDetails::Hevc { decode_start, .. } => decode_start,
+    }
+    .ok_or(ScanStatus::MissingReferences)?;
+    let track = session.track_frames(frame.track_id);
+    let from = track.partition_point(|&f| f < start);
+    let to = track.partition_point(|&f| f < id);
+    if start > id || track.get(from) != Some(&start) {
+        return Err(ScanStatus::MissingReferences);
+    }
+    if to.saturating_sub(from) >= MAX_TRACK_RECORDS {
+        return Err(ScanStatus::ReplayLimit);
+    }
+    Ok((picture, start))
+}
+
+/// A target can first appear as an unused candidate in an earlier segment.
+/// Reverse navigation should open the first slice that actually selected it.
+fn first_used_slice(
+    picture: &PictureReferences,
+    usage: &ReferenceUsage,
+    target: FrameId,
+) -> Option<SubUnitId> {
+    picture.slices.iter().enumerate().find_map(|(i, slice)| {
+        let used = slice.lists.iter().enumerate().any(|(list, slots)| {
+            slots.iter().enumerate().any(|(index, &id)| {
+                id == Some(target) && usage.slot(i, list, index).is_some_and(|c| c.used > 0)
+            })
+        });
+        used.then_some(slice.sub_unit_id)
+    })
+}
+
+/// Blocking work for a background executor. Cancellation retains only complete
+/// measurements and never assigns zero coverage to the unexamined suffix.
+pub fn scan_references(
+    session: &AnalysisSession,
+    anchor: FrameId,
+    region: Option<BlockRect>,
+    cancelled: impl Fn() -> bool,
+) -> ReferenceScan {
+    let mut decoder = HybridVideoDecoder::new();
+    scan_with(session, anchor, region, &cancelled, |id| {
+        decoder.decode_for_scan(session, id, &cancelled)
+    })
+}
+
+fn scan_with(
+    session: &AnalysisSession,
+    anchor: FrameId,
+    region: Option<BlockRect>,
+    cancelled: impl Fn() -> bool,
+    mut decode: impl FnMut(FrameId) -> (DecodeState, Option<FrameId>),
+) -> ReferenceScan {
+    let (ids, truncated) = window(session, anchor);
+    let mut scan = ReferenceScan {
+        anchor,
+        region,
+        truncated,
+        cancelled: false,
+        frames: ids.into_iter().map(|id| candidates(session, id)).collect(),
+        users: BTreeMap::new(),
+    };
+    let mut area = None;
+    // Cold seeks from a CRA skip leading RASLs. Their own replay may
+    // still start at the previous IRAP, so keep the two paths separate.
+    let mut blocked = BTreeMap::new();
+    for row in &mut scan.frames {
+        if cancelled() {
+            scan.cancelled = true;
+            break;
+        }
+        let (picture, start) = match replay_picture(session, row.id) {
+            Ok(p) => p,
+            Err(status) => {
+                row.status = status;
+                scan.truncated |= status == ScanStatus::ReplayLimit;
+                continue;
+            }
+        };
+        let unavailable = if picture.missing_slot_count() != 0 {
+            ScanStatus::MissingReferences
+        } else {
+            ScanStatus::Unavailable
+        };
+        if blocked.get(&start).is_some_and(|&id| id < row.id) {
+            row.status = unavailable;
+            continue;
+        }
+        let (state, prerequisite) = decode(row.id);
+        if cancelled() {
+            scan.cancelled = true;
+            break;
+        }
+        if let Some(id) = prerequisite {
+            blocked.insert(start, id);
+        }
+        let DecodeState::Ready(preview) = state else {
+            row.status = unavailable;
+            continue;
+        };
+        if row.id == anchor {
+            area = preview
+                .blocks
+                .as_ref()
+                .and_then(|map| Region::new(anchor, region?, map.picture_geometry()));
+        }
+        if row.edges.is_empty() {
+            row.status = if unavailable == ScanStatus::MissingReferences {
+                ScanStatus::MissingReferences
+            } else {
+                ScanStatus::NoReferences
+            };
+            continue;
+        }
+        let Some(map) = preview.blocks.as_ref() else {
+            row.status = unavailable;
+            continue;
+        };
+        let geometry = map.picture_geometry();
+        let region = area
+            .as_ref()
+            .filter(|_| row.edges.iter().any(|e| e.target == anchor));
+        let mut hits = 0;
+        let usage = ReferenceUsage::analyze(
+            picture,
+            preview.width,
+            preview.height,
+            |x, y| {
+                let cell = map.prediction_at(x, y)?;
+                if let Some(area) = region {
+                    hits += area.hits(picture, geometry, cell);
+                }
+                Some(cell)
+            },
+            &cancelled,
+        );
+        if cancelled() {
+            scan.cancelled = true;
+            break;
+        }
+        let Some(usage) = usage else {
+            row.status = unavailable;
+            continue;
+        };
+        row.status = ScanStatus::Verified;
+        for edge in &mut row.edges {
+            edge.coverage = usage.target(edge.target);
+            if edge.target == anchor && region.is_some() {
+                edge.overlap = Some(hits);
+            }
+            if edge.coverage.is_some_and(|c| c.used > 0) {
+                edge.slice = first_used_slice(picture, &usage, edge.target);
+                scan.users.entry(edge.target).or_default().push(row.id);
+            }
+        }
+    }
+    scan
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use analyzer_core::{
+        ByteSource, InputFormat,
+        model::{MotionVector, Prediction},
+    };
+
+    use super::*;
+
+    const OPEN_GOP: &[u8] = include_bytes!("../../decode/tests/open_gop.h265");
+    const TRANSLATION: &[u8] = include_bytes!("../../decode/tests/translation.h265");
+
+    fn stream(bytes: &'static [u8], format: InputFormat) -> AnalysisSession {
+        AnalysisSession::from_source(ByteSource::from_bytes("sample", bytes.into()), format)
+            .unwrap()
+    }
+
+    #[test]
+    fn unused_candidate_is_absent_from_reverse_index() {
+        let session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let region = BlockRect {
+            x: 32,
+            y: 32,
+            width: 4,
+            height: 4,
+        };
+        let scan = scan_references(&session, FrameId(3), Some(region), || false);
+        assert!(!scan.truncated && !scan.cancelled);
+        assert_eq!(scan.frames.len(), 3);
+        assert_eq!(scan.frames[0].status, ScanStatus::NoReferences);
+        assert_eq!(scan.users(FrameId(3)), &[FrameId(4), FrameId(5)]);
+        assert!(scan.users(FrameId(4)).is_empty());
+        let actual = scan.edge(FrameId(5), FrameId(3)).unwrap();
+        assert_eq!(actual.overlap, Some(16));
+        assert_eq!(actual.coverage.unwrap().used, 4096);
+        assert_eq!(
+            actual.slice,
+            Some(session.picture_references(FrameId(5)).unwrap().slices[0].sub_unit_id)
+        );
+        let unused = scan.edge(FrameId(5), FrameId(4)).unwrap();
+        assert_eq!(unused.coverage.unwrap().used, 0);
+        assert_eq!(unused.slice, None);
+        assert_eq!(unused.overlap, None);
+        let scan = scan_references(&session, FrameId(4), Some(region), || false);
+        assert_eq!(scan.edge(FrameId(5), FrameId(4)).unwrap().overlap, Some(0));
+    }
+
+    #[test]
+    fn open_gop_keeps_reordered_users_and_targets_outside_the_window() {
+        let session = stream(OPEN_GOP, InputFormat::AnnexBHevc);
+        let scan = scan_references(&session, FrameId(4), None, || false);
+        let pocs: Vec<_> = scan
+            .frames
+            .iter()
+            .map(|f| session.picture_references(f.id).unwrap().poc)
+            .collect();
+        assert_eq!(pocs, [0, 4, 2, 1, 3, 8, 6, 5, 7, 9]);
+        assert!(scan.frames.iter().all(|f| f.status.is_verified()));
+        let cra = scan.frames[5].id;
+        let rasl = scan.frames[6].id;
+        let prior = scan.frames[1].id;
+        let tail = scan_references(&session, cra, None, || false);
+        assert_eq!(tail.frames.len(), 5);
+        assert!(tail.frame(prior).is_none());
+        for result in [&scan, &tail] {
+            let users = result.users(prior);
+            assert_eq!(users.iter().filter(|&&id| id == rasl).count(), 1);
+            assert_eq!(
+                result.edge(rasl, prior).unwrap().coverage.unwrap().used,
+                94 * 62
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_link_uses_the_first_predicting_slice() {
+        let session = stream(OPEN_GOP, InputFormat::AnnexBHevc);
+        let picture = session.picture_references(FrameId(4)).unwrap();
+        // Both P slices list #3. Simulate an intra cell in the first one.
+        let usage = ReferenceUsage::analyze(
+            picture,
+            4,
+            8,
+            |x, y| {
+                let mv = MotionVector {
+                    dx: 0,
+                    dy: 0,
+                    ref_idx: 0,
+                };
+                Some(PredictionCell {
+                    cell: BlockRect {
+                        x,
+                        y,
+                        width: 4,
+                        height: 4,
+                    },
+                    slice_index: usize::from(y != 0),
+                    mode: if y == 0 {
+                        Prediction::Intra
+                    } else {
+                        Prediction::Inter
+                    },
+                    motion: [(y != 0).then_some(mv), None],
+                })
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            first_used_slice(picture, &usage, FrameId(3)),
+            Some(picture.slices[1].sub_unit_id)
+        );
+    }
+
+    #[test]
+    fn avc_b_skip_counts_visible_samples_of_both_references() {
+        let session = stream(
+            include_bytes!("../../decode/tests/avc_cabac.h264"),
+            InputFormat::AnnexBH264,
+        );
+        let corner = BlockRect {
+            x: 60,
+            y: 44,
+            width: 2,
+            height: 2,
+        };
+        let scan = scan_references(&session, FrameId(2), Some(corner), || false);
+        for target in [FrameId(2), FrameId(3)] {
+            assert_eq!(scan.users(target), &[FrameId(4)]);
+            let edge = scan.edge(FrameId(4), target).unwrap();
+            assert_eq!(edge.coverage.unwrap().used, 62 * 46);
+            assert_eq!(edge.overlap, (target == FrameId(2)).then_some(4));
+        }
+    }
+
+    #[test]
+    fn projected_overlap_unions_both_lists_after_crop_and_fractional_motion() {
+        let session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let mut picture = session.picture_references(FrameId(4)).unwrap().clone();
+        picture.slices[0].lists[1] = vec![Some(FrameId(3))];
+        let rect = BlockRect {
+            x: 2,
+            y: 2,
+            width: 4,
+            height: 4,
+        };
+        let source = PictureGeometry {
+            crop: rect,
+            coded_width: 8,
+            coded_height: 8,
+        };
+        let target = PictureGeometry {
+            crop: BlockRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            ..source
+        };
+        let region = Region::new(FrameId(3), rect, target).unwrap();
+        let mv = |dx| {
+            Some(MotionVector {
+                dx,
+                dy: 0,
+                ref_idx: 0,
+            })
+        };
+        let mut cell = PredictionCell {
+            cell: BlockRect { x: 0, y: 0, ..rect },
+            slice_index: 0,
+            mode: Prediction::Inter,
+            motion: [mv(-1), None],
+        };
+        assert_eq!(region.hits(&picture, source, cell), 12);
+        cell.motion[1] = mv(5);
+        assert_eq!(region.hits(&picture, source, cell), 16);
+        cell.cell.height = 5;
+        assert_eq!(region.hits(&picture, source, cell), 0);
+    }
+
+    #[test]
+    fn a_failed_prerequisite_blocks_only_the_same_replay_start() {
+        let mut session = stream(OPEN_GOP, InputFormat::AnnexBHevc);
+        let ids = window(&session, FrameId(4)).0;
+        let slice = session.picture_references(ids[1]).unwrap().slices[0].sub_unit_id;
+        let range = &mut session.sub_units[slice.0 as usize].byte_range;
+        range.end = range.start + 1;
+        let mut calls = Vec::new();
+        let mut decoder = HybridVideoDecoder::new();
+        let scan = scan_with(
+            &session,
+            ids[0],
+            None,
+            || false,
+            |id| {
+                let result = decoder.decode_for_scan(&session, id, || false);
+                calls.push((id, result.1));
+                result
+            },
+        );
+        // The first target failure needs confirmation as a prerequisite.
+        // CRA and trailing pictures can restart independently, RASLs cannot.
+        assert_eq!(
+            calls,
+            [
+                (ids[0], None),
+                (ids[1], None),
+                (ids[2], Some(ids[1])),
+                (ids[5], None),
+                (ids[9], None)
+            ]
+        );
+        for (i, row) in scan.frames.iter().enumerate() {
+            assert_eq!(row.status.is_verified(), matches!(i, 0 | 5 | 9));
+            if !row.status.is_verified() {
+                assert!(row.edges.iter().all(|e| e.coverage.is_none()));
+            }
+        }
+        let mut cancelled = HybridVideoDecoder::new();
+        let mut polls = 0;
+        let (_, blocked) = cancelled.decode_for_scan(&session, ids[2], || {
+            polls += 1;
+            polls == 2
+        });
+        assert_eq!(blocked, None);
+    }
+
+    #[test]
+    fn avc_closed_gop_preserves_its_budget_and_multi_slice_idr_has_no_references() {
+        let bytes = include_bytes!("../../decode/tests/avc_cavlc.h264");
+        let session = stream(bytes, InputFormat::AnnexBH264);
+        let ids: Vec<_> = session
+            .frames
+            .iter()
+            .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(window(&session, ids[1]), (ids[..2].to_vec(), false));
+        let id = ids[2];
+        assert_eq!(session.picture_references(id).unwrap().slices.len(), 2);
+        let scan = scan_references(&session, id, None, || false);
+        assert_eq!(scan.frame(id).unwrap().status, ScanStatus::NoReferences);
+    }
+
+    #[test]
+    fn avc_target_only_failures_do_not_poison_the_rest_of_the_gop() {
+        let mut session = stream(
+            include_bytes!("../../decode/tests/avc_cabac.h264"),
+            InputFormat::AnnexBH264,
+        );
+        let ids = window(&session, FrameId(2)).0;
+        let mut decoder = HybridVideoDecoder::new();
+        let sub = session.frames[ids[1].0 as usize].sub_units[0];
+        session.frames[ids[1].0 as usize].sub_units.clear();
+        let (result, failure) = decoder.decode_for_scan(&session, ids[1], || false);
+        assert!(matches!(result, DecodeState::Undecodable { .. }));
+        assert_eq!(failure, None);
+        session.frames[ids[1].0 as usize].sub_units.push(sub);
+        let end = session.source.len();
+        session.sub_units[sub.0 as usize].byte_range = end..end + 1;
+        let (result, failure) = decoder.decode_for_scan(&session, ids[2], || false);
+        assert!(matches!(result, DecodeState::Undecodable { .. }));
+        assert_eq!(failure, Some(ids[1]));
+    }
+
+    #[test]
+    fn cancellation_retains_a_verified_prefix_and_unknown_candidates() {
+        let session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let count = Cell::new(0);
+        let run = |limit| {
+            count.set(0);
+            scan_references(&session, FrameId(3), None, || {
+                count.set(count.get() + 1);
+                count.get() >= limit
+            })
+        };
+        let complete = run(usize::MAX);
+        assert!(!complete.cancelled);
+        let partial = run(count.get() - 1);
+        assert!(partial.cancelled);
+        assert_eq!(partial.users(FrameId(3)), &[FrameId(4)]);
+        assert_eq!(partial.frames[2].status, ScanStatus::Unscanned);
+        assert!(
+            partial
+                .edge(FrameId(5), FrameId(4))
+                .unwrap()
+                .coverage
+                .is_none()
+        );
+        let empty = run(0);
+        assert!(empty.cancelled);
+        assert!(
+            empty
+                .frames
+                .iter()
+                .all(|f| f.status == ScanStatus::Unscanned)
+        );
+    }
+
+    #[test]
+    fn gaps_and_damage_do_not_produce_measured_zeroes() {
+        let session = stream(&OPEN_GOP[260..], InputFormat::AnnexBHevc);
+        let scan = scan_references(&session, FrameId(3), None, || false);
+        assert!(
+            scan.frames[1..4]
+                .iter()
+                .all(|f| f.status == ScanStatus::MissingReferences)
+        );
+        let mut session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        session.frames[5].is_corrupted = true;
+        let scan = scan_references(&session, FrameId(3), None, || false);
+        assert_eq!(scan.frames[2].status, ScanStatus::Damaged);
+        assert!(
+            scan.edge(FrameId(5), FrameId(4))
+                .unwrap()
+                .coverage
+                .is_none()
+        );
+        assert_eq!(scan.users(FrameId(3)), &[FrameId(4)]);
+    }
+
+    #[test]
+    fn oversized_gop_keeps_the_requested_anchor_and_reports_truncation() {
+        let mut bytes = TRANSLATION.to_vec();
+        let session = stream(TRANSLATION, InputFormat::AnnexBHevc);
+        let last = &TRANSLATION[session.frames[5].byte_range.clone()];
+        for _ in 0..MAX_PICTURES {
+            bytes.extend_from_slice(last);
+        }
+        let source = ByteSource::from_bytes("long.h265", bytes.into());
+        let session = AnalysisSession::from_source(source, InputFormat::AnnexBHevc).unwrap();
+        let last = session.frames.last().unwrap().id;
+        let (ids, truncated) = window(&session, last);
+        assert!(truncated);
+        assert_eq!(ids.len(), MAX_PICTURES);
+        assert_eq!(ids.last(), Some(&last));
+    }
+}

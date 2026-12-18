@@ -1,13 +1,18 @@
 //! Retain only the selected picture's block metadata. No reconstructed planes,
 //! reference picture handles or decoder scratch buffers escape into this map.
 
-use analyzer_core::model::{BlockRect, MotionVector, Prediction};
+use analyzer_core::model::{
+    BlockRect, HevcDeblock, HevcFilters, HevcSao, MotionVector, PictureGeometry, Prediction,
+    PredictionCell,
+};
 use rusty_h265::{
     decoder::{CurrentPicture, RefLists},
     intra::MODE_DC,
-    pic::{Cell as DecodedCell, Motion, PRED_INTER, PRED_INTRA, PRED_SKIP},
+    pic::{Cell as DecodedCell, Motion, PRED_INTER, PRED_INTRA, PRED_SKIP, SaoParams},
     ps::Sps,
 };
+
+use crate::blocks::{motion_vectors, visible_square};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HevcBlock {
@@ -32,6 +37,8 @@ pub struct HevcBlock {
     /// Whether the containing luma transform block carries coded coefficients.
     /// False for skip, unknown for possible PCM. Does not describe chroma.
     pub luma_cbf: Option<bool>,
+    /// The coded 4×4 cell's boundaries and its CTU's effective filter settings.
+    pub filters: HevcFilters,
     /// L0 and L1 use at the queried position. Motion can vary within one CU.
     pub motion: [Option<MotionVector>; 2],
 }
@@ -41,6 +48,51 @@ struct Ctu {
     tile_id: u32,
     slice_index: u16,
     slice_qp_y: i8,
+    deblock_offsets_div2: Option<[i8; 2]>,
+    sao: [HevcSao; 3],
+}
+
+// The decoder has already resolved SAO merges, signs and offset scaling.
+fn sao(params: SaoParams) -> HevcSao {
+    match params.type_idx {
+        1 => HevcSao::Band {
+            start: params.aux,
+            offsets: params.offset,
+        },
+        2 => HevcSao::Edge {
+            class: params.aux,
+            offsets: params.offset,
+        },
+        _ => HevcSao::Off,
+    }
+}
+
+// Two bits per boundary strength (0..=2) and one bypass bit per 4×4 cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CellFilters(u8);
+
+impl CellFilters {
+    const BYPASS: u8 = 1 << 4;
+
+    fn new(left: u8, top: u8, bypass: bool) -> Self {
+        debug_assert!(left <= 2 && top <= 2);
+        Self(left | (top << 2) | if bypass { Self::BYPASS } else { 0 })
+    }
+
+    fn resolve(self, ctu: &Ctu) -> HevcFilters {
+        HevcFilters {
+            bypass: self.0 & Self::BYPASS != 0,
+            deblock: ctu
+                .deblock_offsets_div2
+                .map(|[beta_offset_div2, tc_offset_div2]| HevcDeblock {
+                    left_bs: self.0 & 3,
+                    top_bs: (self.0 >> 2) & 3,
+                    beta_offset_div2,
+                    tc_offset_div2,
+                }),
+            sao: ctu.sao,
+        }
+    }
 }
 
 // The mode (0..=34) and coded-block flag fit in the padding of a Cell.
@@ -86,6 +138,7 @@ struct Cell {
     qp_y: i8,
     mode: Prediction,
     luma: Luma,
+    filters: CellFilters,
     // The decoder uses -1 for an unused list. Keep this compact form until
     // the query so a pair of Option discriminants isn't stored for every cell.
     ref_idx: [i8; 2],
@@ -94,7 +147,7 @@ struct Cell {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HevcBlockMap {
-    crop: BlockRect,
+    geometry: PictureGeometry,
     ctu_size: u32,
     ctu_stride: u32,
     cell_stride: u32,
@@ -120,10 +173,14 @@ impl HevcBlockMap {
                 .headers
                 .get(usize::from(slice_index))
                 .ok_or("Missing CTU slice header")?;
+            let filter = st.ctb_filter[address];
             ctus.push(Ctu {
                 tile_id: st.tile_id[address],
                 slice_index,
                 slice_qp_y: i8::try_from(header.slice_qp).map_err(|_| "Invalid HEVC slice QP")?,
+                deblock_offsets_div2: (!filter.deblock_disabled)
+                    .then_some([filter.beta_offset_div2, filter.tc_offset_div2]),
+                sao: st.sao[address].map(sao),
             });
         }
         let mut cells = Vec::with_capacity(st.cell.len());
@@ -151,16 +208,22 @@ impl HevcBlockMap {
                 qp_y: cell.qp_y,
                 mode,
                 luma: Luma::from_cell(cell, &cur.sps),
+                filters: CellFilters::new(st.bs_v[i], st.bs_h[i], cell.filter_bypass != 0),
                 ref_idx,
                 mv: motion.mv,
             });
         }
         Ok(Self {
-            crop: BlockRect {
-                x: x as u32,
-                y: y as u32,
-                width: width as u32,
-                height: height as u32,
+            geometry: PictureGeometry {
+                crop: BlockRect {
+                    x: x as u32,
+                    y: y as u32,
+                    width: width as u32,
+                    height: height as u32,
+                },
+                // Edge CTUs can extend beyond the coded picture.
+                coded_width: cur.sps.width,
+                coded_height: cur.sps.height,
             },
             ctu_size: cur.sps.ctb_size,
             ctu_stride: st.ctb_w as u32,
@@ -170,57 +233,65 @@ impl HevcBlockMap {
         })
     }
 
+    pub(crate) fn picture_geometry(&self) -> PictureGeometry {
+        self.geometry
+    }
+
     pub fn width(&self) -> u32 {
-        self.crop.width
+        self.geometry.crop.width
     }
 
     pub fn height(&self) -> u32 {
-        self.crop.height
+        self.geometry.crop.height
+    }
+
+    fn lookup(&self, x: u32, y: u32) -> Option<(PredictionCell, u32, &Cell)> {
+        if x >= self.width() || y >= self.height() {
+            return None;
+        }
+        let crop = self.geometry.crop;
+        let x = x + crop.x;
+        let y = y + crop.y;
+        let address = (y / self.ctu_size) * self.ctu_stride + x / self.ctu_size;
+        let ctu = &self.ctus[address as usize];
+        let cell = &self.cells[((y / 4) * self.cell_stride + x / 4) as usize];
+        let prediction = PredictionCell {
+            cell: visible_square(crop, x, y, 4),
+            slice_index: usize::from(ctu.slice_index),
+            mode: cell.mode,
+            motion: motion_vectors(cell.ref_idx, cell.mv),
+        };
+        Some((prediction, address, cell))
+    }
+
+    pub(crate) fn prediction_at(&self, x: u32, y: u32) -> Option<PredictionCell> {
+        Some(self.lookup(x, y)?.0)
     }
 
     /// Look up a displayed pixel on the original coded grid. Both grids start
     /// at the coded origin, even when cropping cuts through a coding unit.
     pub fn at(&self, x: u32, y: u32) -> Option<HevcBlock> {
-        if x >= self.width() || y >= self.height() {
-            return None;
-        }
-        let x = x + self.crop.x;
-        let y = y + self.crop.y;
-        let address = (y / self.ctu_size) * self.ctu_stride + x / self.ctu_size;
-        let ctu = self.ctus[address as usize];
-        let cell = self.cells[((y / 4) * self.cell_stride + x / 4) as usize];
-        let visible = |size: u32| {
-            let left = x / size * size;
-            let top = y / size * size;
-            let x = left.saturating_sub(self.crop.x);
-            let y = top.saturating_sub(self.crop.y);
-            BlockRect {
-                x,
-                y,
-                width: (left + size - self.crop.x).min(self.width()) - x,
-                height: (top + size - self.crop.y).min(self.height()) - y,
-            }
-        };
+        let (prediction, address, cell) = self.lookup(x, y)?;
+        let ctu = &self.ctus[address as usize];
+        let crop = self.geometry.crop;
+        let visible = |size| visible_square(crop, x + crop.x, y + crop.y, size);
         let cu_size = u32::from(cell.cu_size);
         Some(HevcBlock {
             ctu: visible(self.ctu_size),
             cu: visible(cu_size),
-            cell: visible(4),
+            cell: prediction.cell,
             ctu_size: self.ctu_size,
             cu_size,
             ctu_address: address,
             tile_id: ctu.tile_id,
-            slice_index: usize::from(ctu.slice_index),
+            slice_index: prediction.slice_index,
             qp_y: cell.qp_y,
             slice_qp_y: ctu.slice_qp_y,
             mode: cell.mode,
             intra_mode: cell.luma.intra_mode(cell.mode),
             luma_cbf: cell.luma.cbf(),
-            motion: std::array::from_fn(|i| {
-                let ref_idx = u8::try_from(cell.ref_idx[i]).ok()?;
-                let [dx, dy] = cell.mv[i];
-                Some(MotionVector { dx, dy, ref_idx })
-            }),
+            filters: cell.filters.resolve(ctu),
+            motion: prediction.motion,
         })
     }
 }
@@ -249,23 +320,18 @@ mod tests {
     use super::*;
     use rusty_h265::{Picture, decoder::RefPic};
 
-    #[test]
-    fn crop_clips_both_grids_and_preserves_motion_inside_a_cu() {
+    fn cropped_map() -> HevcBlockMap {
         let intra = Cell {
             cu_size: 8,
             mode: Prediction::Intra,
             luma: Luma(MODE_DC),
+            filters: CellFilters::default(),
             qp_y: -3,
             ref_idx: [-1; 2],
             mv: [[0; 2]; 2],
         };
         let mut cells = vec![intra; 16 * 8];
         cells[1].luma = Luma(26 | Luma::CODED);
-        let mv = MotionVector {
-            dx: -7,
-            dy: 3,
-            ref_idx: 0,
-        };
         cells[8..10].fill(Cell {
             mode: Prediction::Inter,
             ref_idx: [0, -1],
@@ -277,13 +343,19 @@ mod tests {
             tile_id: 0,
             slice_index: 0,
             slice_qp_y: 5,
+            deblock_offsets_div2: None,
+            sao: [HevcSao::Off; 3],
         };
-        let map = HevcBlockMap {
-            crop: BlockRect {
-                x: 2,
-                y: 2,
-                width: 60,
-                height: 28,
+        HevcBlockMap {
+            geometry: PictureGeometry {
+                crop: BlockRect {
+                    x: 2,
+                    y: 2,
+                    width: 60,
+                    height: 28,
+                },
+                coded_width: 64,
+                coded_height: 32,
             },
             ctu_size: 32,
             ctu_stride: 2,
@@ -297,6 +369,16 @@ mod tests {
                 },
             ]),
             cells: cells.into_boxed_slice(),
+        }
+    }
+
+    #[test]
+    fn crop_clips_both_grids_and_preserves_motion_inside_a_cu() {
+        let map = cropped_map();
+        let mv = MotionVector {
+            dx: -7,
+            dy: 3,
+            ref_idx: 0,
         };
         let top = map.at(0, 0).unwrap();
         assert_eq!((top.cu.width, top.cu.height), (6, 6));
@@ -333,6 +415,69 @@ mod tests {
         assert_eq!((last.cell.width, last.cell.height), (2, 2));
         assert!(map.at(60, 0).is_none());
         assert!(map.at(0, 28).is_none());
+        crate::VideoBlockMap::Hevc(map).assert_prediction_grid(60, 28);
+    }
+
+    #[test]
+    fn crop_keeps_coded_boundary_strengths_and_ctu_filters_on_bypassed_cells() {
+        let mut map = cropped_map();
+        // Coded (32, 8) is visible at (30, 6), in the second CTU.
+        map.cells[2 * 16 + 8].filters = CellFilters::new(1, 2, true);
+        map.ctus[1].deblock_offsets_div2 = Some([2, -3]);
+        map.ctus[1].sao = [
+            SaoParams {
+                type_idx: 1,
+                aux: 30,
+                offset: [-2, 1, 0, 3],
+            },
+            SaoParams {
+                type_idx: 2,
+                aux: 3,
+                offset: [8, 4, -4, -8],
+            },
+            SaoParams {
+                type_idx: 2,
+                aux: 3,
+                offset: [0, 2, -1, -3],
+            },
+        ]
+        .map(sao);
+
+        assert_eq!(map.at(29, 6).unwrap().filters, HevcFilters::default());
+        let filters = map.at(30, 6).unwrap().filters;
+        assert!(filters.bypass);
+        assert_eq!(
+            filters.deblock,
+            Some(HevcDeblock {
+                left_bs: 1,
+                top_bs: 2,
+                beta_offset_div2: 2,
+                tc_offset_div2: -3,
+            })
+        );
+        assert_eq!(
+            filters.sao,
+            [
+                HevcSao::Band {
+                    start: 30,
+                    offsets: [-2, 1, 0, 3]
+                },
+                HevcSao::Edge {
+                    class: 3,
+                    offsets: [8, 4, -4, -8]
+                },
+                HevcSao::Edge {
+                    class: 3,
+                    offsets: [0, 2, -1, -3]
+                },
+            ]
+        );
+        assert_eq!(map.at(33, 9).unwrap().filters, filters);
+        let adjacent = map.at(34, 6).unwrap().filters;
+        assert!(!adjacent.bypass);
+        assert_eq!(adjacent.sao, filters.sao);
+        assert_eq!(adjacent.deblock.unwrap().left_bs, 0);
+        assert_eq!(adjacent.deblock.unwrap().top_bs, 0);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::{
     sps::Sps,
 };
 use dpb::Dpb;
+pub use dpb::Slot as ReferenceSlot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
@@ -25,6 +26,8 @@ pub struct Picture {
     /// PicOrderCnt after decoded reference picture marking.
     pub poc: i64,
     pub is_reference: bool,
+    /// Applied once for the whole picture, after construction of every list.
+    pub marking: RefMarking,
     /// In NAL order. Two slices of a picture may reorder their lists differently.
     pub slices: Vec<SliceReferences>,
 }
@@ -76,6 +79,12 @@ pub struct PictureTracker {
 }
 
 impl PictureTracker {
+    /// Retained frame IDs and their stored FrameNum or LongTermFrameIdx.
+    /// Iteration order is independent of the active reference lists.
+    pub fn retained_references(&self) -> impl Iterator<Item = (u32, ReferenceSlot)> + '_ {
+        self.dpb.entries()
+    }
+
     /// Consume the slices of one picture. An incomplete or unsupported
     /// AU invalidates the chain rather than attributing later slots to stale IDs.
     pub fn push<'a>(
@@ -121,17 +130,11 @@ impl PictureTracker {
             }
         }
         let (prediction_poc, poc) = self.order.next(&first, sps)?;
-        let mut picture = Picture {
-            frame_num: first.frame_num,
-            prediction_poc,
-            poc,
-            is_reference: first.nal_ref_idc != 0,
-            slices: Vec::new(),
-        };
+        let mut lists = Vec::new();
         let mut has_origin = false;
         let mut add = |slice: &SliceHeader| -> H264CodecResult<()> {
             has_origin |= slice.redundant_pic_cnt == 0 && slice.first_mb_in_slice == 0;
-            picture.slices.push(SliceReferences {
+            lists.push(SliceReferences {
                 slice_type: slice.slice_type,
                 lists: self.dpb.lists(slice, sps, prediction_poc)?,
             });
@@ -153,7 +156,14 @@ impl PictureTracker {
         }
         // Every slice must see the same pre-picture DPB. Apply MMCO only once.
         self.dpb.mark(&first, sps, poc, id)?;
-        Ok(picture)
+        Ok(Picture {
+            frame_num: first.frame_num,
+            prediction_poc,
+            poc,
+            is_reference: first.nal_ref_idc != 0,
+            marking: first.marking,
+            slices: lists,
+        })
     }
 }
 
@@ -393,6 +403,38 @@ mod tests {
         tracker.push(4, [sets.parse_slice(IDR)]).unwrap();
         let p = tracker.push(5, [sets.parse_slice(P)]).unwrap();
         assert_eq!(p.slices[0].lists[0], [Some(4)]);
+    }
+
+    #[test]
+    fn retained_references_report_a_promotion_after_list_construction() {
+        let (mut h, mut sps) = fixture();
+        sps.max_num_ref_frames = 3;
+        let mut tracker = PictureTracker::default();
+        tracker.push(10, [Ok((h.clone(), &sps))]).unwrap();
+        assert_eq!(
+            tracker.retained_references().collect::<Vec<_>>(),
+            [(10, ReferenceSlot::Short(0))]
+        );
+        h.idr_pic_id = None;
+        h.frame_num = 1;
+        h.slice_type = SliceType::P;
+        h.active_refs = [1, 0];
+        h.pic_order_cnt_lsb = Some(2);
+        h.marking = RefMarking::Adaptive(vec![
+            Mmco::SetMaxLongPlusOne(3),
+            Mmco::AssignLong {
+                difference: 1,
+                index: 1,
+            },
+        ]);
+        let picture = tracker.push(11, [Ok((h, &sps))]).unwrap();
+        assert_eq!(picture.slices[0].lists[0], [Some(10)]);
+        let mut retained = tracker.retained_references().collect::<Vec<_>>();
+        retained.sort_unstable_by_key(|&(id, _)| id);
+        assert_eq!(
+            retained,
+            [(10, ReferenceSlot::Long(1)), (11, ReferenceSlot::Short(1))]
+        );
     }
 
     #[test]

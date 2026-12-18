@@ -1,0 +1,204 @@
+//! Native filter snapshots for one manual replay. Center a small window
+//! across edges, even when the selected transform ends exactly at the edge.
+
+use analyzer_core::{
+    model::{BlockRect, HevcSao},
+    reconstruction::{
+        Component, FilterRegion, FilterSettings, FilterTrace, Reconstruction, SaoMerge,
+    },
+};
+
+use crate::{DecodedVideoFrame, VideoBlockMap, reconstruction::samples};
+
+pub(crate) struct FilterCapture {
+    regions: [FilterRegion; 3],
+    pub settings: Option<FilterSettings>,
+    pub sao_merge: Option<SaoMerge>,
+}
+
+impl FilterCapture {
+    pub fn new(point: (u32, u32), crop: BlockRect) -> Self {
+        let regions = Component::ALL.map(|component| {
+            let (x, y) = component.point(point);
+            let (left, top) = component.point((crop.x, crop.y));
+            let (width, height) = component.point((crop.width, crop.height));
+            let n = width.min(height).min(8);
+            let origin = |pos: u32, min, size| pos.saturating_sub(n / 2).clamp(min, min + size - n);
+            FilterRegion {
+                rect: BlockRect {
+                    x: origin(x, left, width),
+                    y: origin(y, top, height),
+                    width: n,
+                    height: n,
+                },
+                pre_filter: Vec::new(),
+                deblocked: Vec::new(),
+                after_sao: None,
+            }
+        });
+        Self {
+            regions,
+            settings: None,
+            sao_merge: None,
+        }
+    }
+
+    pub fn pre_filter<T: Copy + Into<u16>>(&mut self, c: usize, plane: &[T], stride: usize) {
+        let region = &mut self.regions[c];
+        region.pre_filter = samples(plane, stride, region.rect);
+    }
+
+    pub fn deblocked<T: Copy + Into<u16>>(&mut self, c: usize, plane: &[T], stride: usize) {
+        let region = &mut self.regions[c];
+        region.deblocked = samples(plane, stride, region.rect);
+    }
+
+    pub fn after_sao(&mut self, c: usize, plane: &[u16], stride: usize) {
+        let region = &mut self.regions[c];
+        region.after_sao = Some(samples(plane, stride, region.rect));
+    }
+
+    pub fn finish(
+        self,
+        map: &VideoBlockMap,
+        frame: &DecodedVideoFrame,
+        reconstruction: &Reconstruction,
+    ) -> Result<Box<FilterTrace>, &'static str> {
+        let settings = self.settings.ok_or("Missing loop filter settings")?;
+        let crop = map.picture_geometry().crop;
+        let depth = reconstruction.bit_depth;
+        if !(8..=12).contains(&depth) || frame.source_bit_depth != depth {
+            return Err("Unexpected filter sample depth");
+        }
+        let (deblock, sao) = match (map, settings) {
+            (VideoBlockMap::Avc(_), FilterSettings::Avc { disable_idc, .. }) => {
+                (disable_idc != 1, false)
+            }
+            (
+                VideoBlockMap::Hevc(_),
+                FilterSettings::Hevc {
+                    picture_deblock,
+                    picture_sao,
+                    ..
+                },
+            ) => (picture_deblock, picture_sao),
+            _ => return Err("Loop filters disagree with the picture codec"),
+        };
+        for (c, region) in self.regions.iter().enumerate() {
+            let area = region.rect;
+            let n = area.width as usize;
+            let valid = |v: &[u16]| v.len() == n * n && v.iter().all(|&v| v < 1 << depth);
+            if n == 0
+                || area.width != area.height
+                || !valid(&region.pre_filter)
+                || !valid(&region.deblocked)
+                || region.after_sao.is_some() != matches!(map, VideoBlockMap::Hevc(_))
+                || !valid(region.output())
+            {
+                return Err("Incomplete or out-of-range loop filter samples");
+            }
+            let shift = u32::from(c != 0);
+            for (i, &output) in region.output().iter().enumerate() {
+                let x = area.x + (i % n) as u32;
+                let y = area.y + (i / n) as u32;
+                let before = region.pre_filter[i];
+                let middle = region.deblocked[i];
+                // The region can cross a CTU, a transform or a bypass boundary.
+                // Never apply the locked point's settings to its neighbors.
+                if let Ok(block) = &reconstruction.planes[c] {
+                    let dx = x.wrapping_sub(block.rect.x);
+                    let dy = y.wrapping_sub(block.rect.y);
+                    if dx < block.rect.width
+                        && dy < block.rect.height
+                        && block.pre_filter[(dy * block.rect.width + dx) as usize] != before
+                    {
+                        return Err("Filter input disagrees with the reconstructed block");
+                    }
+                }
+                let u = (x << shift)
+                    .checked_sub(crop.x)
+                    .ok_or("Filter column outside the preview")?;
+                let v = (y << shift)
+                    .checked_sub(crop.y)
+                    .ok_or("Filter row outside the preview")?;
+                let (bypass, sao_off) = if let VideoBlockMap::Hevc(map) = map {
+                    let site = map.at(u, v).ok_or("Missing HEVC filter cell")?.filters;
+                    (site.bypass, site.sao[c] == HevcSao::Off)
+                } else {
+                    (false, true)
+                };
+                if ((!deblock || bypass) && before != middle)
+                    || ((!sao || bypass || sao_off) && middle != output)
+                {
+                    return Err("A disabled or bypassed filter changed a sample");
+                }
+                let shown = frame
+                    .yuv_at(u, v)
+                    .ok_or("Filter output outside the preview")?[c];
+                if output >> (depth - 8) != u16::from(shown) {
+                    return Err("Filtered sample disagrees with the displayed picture");
+                }
+            }
+        }
+        Ok(Box::new(FilterTrace {
+            settings,
+            planes: self.regions,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use analyzer_core::{AnalysisSession, ByteSource, FrameId, InputFormat};
+
+    use super::*;
+    use crate::{HybridVideoDecoder, VideoDecoder, prediction::rect};
+
+    #[test]
+    fn tiny_crops_keep_the_last_visible_luma_and_chroma_samples() {
+        let capture = FilterCapture::new((13, 9), rect(8, 6, 6, 4));
+        assert_eq!(capture.regions[0].rect, rect(10, 6, 4, 4));
+        assert_eq!(capture.regions[0].index_at((13, 9)), Some(15));
+        for area in &capture.regions[1..] {
+            assert_eq!(area.rect, rect(5, 3, 2, 2));
+            assert_eq!(area.index_at((6, 4)), Some(3));
+            assert_eq!(area.index_at((4, 4)), None);
+        }
+    }
+
+    #[test]
+    fn reject_partial_or_inconsistent_observations_even_when_the_lock_matches() {
+        let bytes = include_bytes!("../tests/translation.h265");
+        let input = ByteSource::from_bytes("test.h265", bytes.as_slice().into());
+        let session = AnalysisSession::from_source(input, InputFormat::AnnexBHevc).unwrap();
+        let id = FrameId(4);
+        let state = HybridVideoDecoder::new().decode_frame(&session, id);
+        let frame = state.frame().unwrap();
+        let trace = HybridVideoDecoder::new()
+            .trace_prediction(&session, id, frame, (32, 32), || false)
+            .unwrap();
+        let map = frame.blocks.as_ref().unwrap();
+        let valid = trace.filters.unwrap();
+        let check = |change: fn(&mut FilterRegion)| {
+            let mut capture = FilterCapture::new(trace.coded, map.picture_geometry().crop);
+            capture.settings = Some(valid.settings);
+            capture.regions = valid.planes.clone();
+            change(&mut capture.regions[1]);
+            capture.finish(map, frame, &trace.reconstruction)
+        };
+        assert_eq!(check(|_| {}).unwrap(), valid);
+        assert!(check(|r| r.after_sao = None).is_err());
+        assert!(check(|r| r.pre_filter.clear()).is_err());
+        assert!(check(|r| r.deblocked[0] = 256).is_err());
+        assert!(check(|r| r.deblocked[0] ^= 1).is_err());
+        assert!(check(|r| r.after_sao.as_mut().unwrap()[0] ^= 1).is_err());
+        assert!(
+            check(|r| {
+                r.pre_filter[0] ^= 1;
+                r.deblocked[0] ^= 1;
+                r.after_sao.as_mut().unwrap()[0] ^= 1;
+            })
+            .is_err()
+        );
+    }
+}

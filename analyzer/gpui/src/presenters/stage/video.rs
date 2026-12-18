@@ -1,4 +1,10 @@
 mod blocks;
+mod dependencies;
+mod filters;
+mod matrix;
+mod paired;
+mod prediction;
+mod reconstruction;
 mod references;
 
 use analyzer_app::AppCommand;
@@ -102,15 +108,12 @@ fn render_video_stage(
     cx: &App,
 ) -> AnyElement {
     let vp = services.viewport.read(cx);
-    let active_channel = services.engine.read(cx).active_channel_view();
+    let store = services.engine.read(cx);
+    let active_channel = store.active_channel_view();
     let show_hist = vp.show_histogram;
     let zoom = vp.video.zoom;
 
-    let decoded = services
-        .engine
-        .read(cx)
-        .active_decode_state()
-        .and_then(DecodeState::frame);
+    let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let dim_str = decoded
         .map(|f| (f.width, f.height))
         .or(meta.dimensions)
@@ -131,19 +134,22 @@ fn render_video_stage(
     let vp_reset = services.viewport.clone();
     let vp_actual = services.viewport.clone();
 
-    let StageDataKind::Video { frame_id, .. } = services.engine.read(cx).active_tab().stage_data
-    else {
+    let tab = store.active_tab();
+    let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
         return div().into_any_element();
     };
-    let tab = services.engine.read(cx).active_tab();
+    if let Some(view) = store.active_prediction() {
+        return prediction::render(services, view, contributions, cx);
+    }
     let graph = project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack);
+    let usage = store.active_reference_usage();
     if let Some(graph) = &graph
         && let Some(view) = vp
             .video
             .reference_graph
             .filter(|view| view.source == tab.session.source_id)
     {
-        return references::render_graph(services, tab, graph, view, contributions);
+        return references::render_graph(services, tab, graph, usage, view, contributions, cx);
     }
     let (track_id, nalu_chips) = {
         let track_id = tab.session.frame(frame_id).map(|f| f.track_id);
@@ -215,7 +221,7 @@ fn render_video_stage(
         );
     }
     if let Some(graph) = &graph {
-        body = body.child(references::render_strip(services, tab, graph));
+        body = body.child(references::render_strip(services, tab, graph, usage, cx));
     } else if let Some(reason) = tab.session.reference_error(frame_id) {
         let label = format!("References unavailable · {reason}");
         body = body.child(
@@ -335,7 +341,11 @@ fn render_video_stage(
         );
     if let Some(frame) = decoded {
         if frame.blocks.is_some() {
-            shell = shell.header_left(blocks::buttons(services, vp.video.blocks));
+            shell = shell.header_left(blocks::buttons(
+                services,
+                &vp.video,
+                vp.compact_overlay.get(),
+            ));
         } else if let Some(reason) = frame.block_error.clone() {
             shell = shell.header_left(
                 div()
@@ -429,7 +439,8 @@ fn render_viewport_content(services: &AppServices, cx: &App) -> AnyElement {
                 .child(render_image_frame(services, cx))
                 .into_any_element()
         }
-        Some(DecodeState::Ready(_)) => render_image_frame(services, cx).into_any_element(),
+        Some(DecodeState::Ready(frame)) => paired::render(services, frame, cx)
+            .unwrap_or_else(|| render_image_frame(services, cx).into_any_element()),
         None => div()
             .text_xs()
             .text_color(colors::text_muted())
@@ -458,6 +469,8 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
     let decoded = store.active_decode_state().and_then(DecodeState::frame);
     let dims = decoded.map(|f| (f.width, f.height)).unwrap_or_default();
     let blocks = decoded.and_then(|frame| Some((frame.blocks.clone()?, frame.source_bit_depth)));
+    let paired = store.active_reference().is_some();
+    let svc_release = services.clone();
     let vp = &services.viewport;
     let engine = services.engine.clone();
     let vp_layout = vp.clone();
@@ -521,7 +534,13 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
             }
         })
         .on_mouse_up(MouseButton::Left, move |ev, _w, cx| {
-            update_video(&vp_release, cx, |video| video.release(Some(ev.position)));
+            let previous = vp_release.read(cx).video.locked;
+            update_video(&vp_release, cx, |video| {
+                video.release_probe(Some(ev.position), paired)
+            });
+            if paired && previous != vp_release.read(cx).video.locked {
+                paired::follow_lock(&svc_release, cx);
+            }
         })
         .on_mouse_up_out(MouseButton::Left, move |_ev, _w, cx| {
             update_video(&vp_out, cx, |video| video.release(None));
@@ -545,7 +564,7 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                     let overview = store
                         .active_decode_state()
                         .and_then(DecodeState::frame)
-                        .and_then(|frame| blocks::qp_overview(store, &video, frame));
+                        .and_then(|frame| blocks::overview(store, &video, frame));
                     (video, overview)
                 },
                 move |bounds, (video, overview), window, _cx| {
@@ -564,6 +583,16 @@ fn render_image_frame(services: &AppServices, cx: &App) -> impl IntoElement {
                     );
                     if let Some((map, depth)) = blocks {
                         blocks::paint(window, bounds, &video, &image, &map, depth, overview);
+                        if paired
+                            && let Some((x, y)) = video.locked
+                            && let Some(cell) = map.prediction_at(x, y)
+                        {
+                            window.paint_quad(outline(
+                                image.block_bounds(cell.cell),
+                                colors::warn_amber(),
+                                BorderStyle::Solid,
+                            ));
+                        }
                     }
                     if let Some(center) = video.probe().and_then(|p| image.pixel_center(p))
                         && bounds.contains(&center)
@@ -603,6 +632,11 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
         None
     };
     let locked = vp.video.locked.is_some();
+    let trace_point = vp.video.locked.filter(|_| {
+        store.engine.secondary_tab().is_none()
+            && matches!(store.active_decode_state(), Some(DecodeState::Ready(frame)) if frame.blocks.is_some())
+    });
+    let engine = services.engine.clone();
     let vp_unlock = services.viewport.clone();
     let vp_center = services.viewport.clone();
 
@@ -618,8 +652,11 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
         .gap_1()
         .child(
             div()
+                .id("video-probe-controls")
                 .w_full()
                 .h(px(24.))
+                .flex_none()
+                .overflow_x_scroll()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -653,7 +690,7 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                         div()
                             .id("probe-values")
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(76.))
                             .truncate()
                             .text_color(colors::text_secondary())
                             .child(values.clone())
@@ -674,9 +711,26 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                             ),
                     )
                 })
+                .when_some(trace_point, |el, point| {
+                    el.child(
+                        Button::new("trace-prediction")
+                            .flex_none()
+                            .label("Trace pixel")
+                            .tooltip(
+                                "Inspect prediction, reconstruction, loop filters and sample dependencies",
+                            )
+                            .xsmall()
+                            .outline()
+                            .disabled(store.prediction_busy())
+                            .on_click(move |_, _, cx| {
+                                engine.update(cx, |store, cx| store.start_prediction(point, cx));
+                            }),
+                    )
+                })
                 .when(locked && vp.video.can_pan(), |el| {
                     el.child(
                         Button::new("probe-center")
+                            .flex_none()
                             .label("Center")
                             .tooltip("Bring the locked pixel into view")
                             .xsmall()
@@ -689,6 +743,7 @@ fn render_probe_and_histogram(services: &AppServices, cx: &App) -> impl IntoElem
                 .when(locked, |el| {
                     el.child(
                         Button::new("probe-unlock")
+                            .flex_none()
                             .label("Unlock")
                             .tooltip("Resume sampling under the pointer")
                             .xsmall()

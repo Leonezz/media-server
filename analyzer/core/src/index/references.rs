@@ -1,6 +1,10 @@
 //! Project codec-owned picture state into stable session IDs in decoding
 //! order. Appended snapshots share completed pictures and fork each track's DPB.
 
+mod dpb;
+
+pub use dpb::{DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition};
+
 use std::{fmt, sync::Arc};
 
 use codec_h264::{errors::H264CodecError, nalu_type::NALUType, picture as avc};
@@ -23,6 +27,7 @@ pub struct PictureReferences {
     pub details: PictureDetails,
     /// For HEVC this is relative to the picture's temporal sub-layer.
     pub is_reference: bool,
+    pub dpb: DpbTransition,
     pub slices: Vec<SliceReferences>,
 }
 
@@ -177,8 +182,8 @@ impl fmt::Display for SliceReferences {
 
 #[derive(Debug, Clone)]
 enum Tracker {
-    Avc(avc::PictureTracker),
-    Hevc(hevc::PictureTracker),
+    Avc(avc::PictureTracker, Arc<[DpbEntry]>),
+    Hevc(hevc::PictureTracker, Arc<[DpbEntry]>),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -224,8 +229,8 @@ impl ReferenceIndex {
                     let config = parameters.map(|p| p.at(unit.byte_range.start));
                     if !matches!(
                         (self.tracks.get(&track), config),
-                        (Some(Tracker::Avc(_)), Some(VideoParameters::Avc(_)))
-                            | (Some(Tracker::Hevc(_)), Some(VideoParameters::Hevc(_)))
+                        (Some(Tracker::Avc(..)), Some(VideoParameters::Avc(_)))
+                            | (Some(Tracker::Hevc(..)), Some(VideoParameters::Hevc(_)))
                     ) {
                         self.tracks.remove(&track);
                     }
@@ -266,6 +271,9 @@ impl ReferenceIndex {
                 .entry(track)
                 .or_insert_with(|| Tracker::new(&frame.codec));
             let result = tracker.push(frame, &slices, source, parameters);
+            if result.is_err() {
+                self.tracks.remove(&track);
+            }
             if let Ok(picture) = &result
                 && !picture.skipped_rasl()
             {
@@ -290,9 +298,9 @@ impl ReferenceIndex {
 impl Tracker {
     fn new(codec: &CodecKind) -> Self {
         if *codec == CodecKind::Hevc {
-            Self::Hevc(hevc::PictureTracker::default())
+            Self::Hevc(hevc::PictureTracker::default(), Arc::default())
         } else {
-            Self::Avc(avc::PictureTracker::default())
+            Self::Avc(avc::PictureTracker::default(), Arc::default())
         }
     }
 
@@ -303,7 +311,7 @@ impl Tracker {
         source: &ByteSource,
         parameters: Option<&ParameterTimeline>,
     ) -> Result<PictureReferences, String> {
-        if matches!(self, Self::Hevc(_)) != (frame.codec == CodecKind::Hevc) {
+        if matches!(self, Self::Hevc(..)) != (frame.codec == CodecKind::Hevc) {
             *self = Self::new(&frame.codec);
         }
         let data = units.iter().map(|unit| {
@@ -314,7 +322,7 @@ impl Tracker {
         });
         let ids = units.iter().map(|unit| unit.id);
         match self {
-            Self::Avc(tracker) => {
+            Self::Avc(tracker, previous) => {
                 use codec_h264::slice::SliceType;
                 let headers = data.map(|(params, bytes)| {
                     let bytes = bytes.map_err(|e| H264CodecError::SyntaxError(e.to_string()))?;
@@ -345,6 +353,18 @@ impl Tracker {
                     .collect();
                 Ok(PictureReferences {
                     poc: picture.poc,
+                    dpb: DpbTransition::capture(
+                        previous,
+                        DpbMarking::Avc(picture.marking),
+                        tracker.retained_references().map(|(id, slot)| DpbEntry {
+                            frame: FrameId(id),
+                            slot: match slot {
+                                avc::ReferenceSlot::Short(n) => DpbSlot::AvcShort(n),
+                                // Validated against max_num_ref_frames (at most 16).
+                                avc::ReferenceSlot::Long(n) => DpbSlot::AvcLong(n as u8),
+                            },
+                        }),
+                    ),
                     details: PictureDetails::Avc {
                         frame_num: picture.frame_num,
                         prediction_poc: picture.prediction_poc,
@@ -353,7 +373,7 @@ impl Tracker {
                     slices,
                 })
             }
-            Self::Hevc(tracker) => {
+            Self::Hevc(tracker, previous) => {
                 use codec_hevc::slice::SliceType;
                 let headers = data.map(|(params, bytes)| {
                     let bytes = bytes.map_err(|e| WireCodecError::Malformed(e.to_string()))?;
@@ -391,6 +411,26 @@ impl Tracker {
                     .collect();
                 Ok(PictureReferences {
                     poc: picture.poc,
+                    dpb: DpbTransition::capture(
+                        previous,
+                        if picture.skipped_rasl {
+                            DpbMarking::SkippedRasl
+                        } else if picture.reset {
+                            DpbMarking::HevcReset
+                        } else {
+                            DpbMarking::HevcRps
+                        },
+                        tracker
+                            .retained_references()
+                            .map(|(id, long_term)| DpbEntry {
+                                frame: FrameId(id),
+                                slot: if long_term {
+                                    DpbSlot::HevcLong
+                                } else {
+                                    DpbSlot::HevcShort
+                                },
+                            }),
+                    ),
                     details: PictureDetails::Hevc {
                         pps_id: picture.pps_id,
                         decode_start: picture.decode_start.map(FrameId),
@@ -628,6 +668,12 @@ mod tests {
             }
         );
         assert_eq!(picture.slices[0].lists[0], [Some(FrameId(2))]);
+        assert_eq!(
+            picture.dpb.to_string(),
+            "Reference DPB 1 → 1 · Adaptive · MMCO 5 reset · − #2 ST 0 · + #3 ST 0"
+        );
+        let prior = session.picture_references(FrameId(2)).unwrap();
+        assert!(Arc::ptr_eq(&prior.dpb.after, &picture.dpb.before));
     }
 
     #[test]
@@ -701,6 +747,14 @@ mod tests {
             [f(3), f(4), f(2)]
         );
         assert!(rps.iter().all(|r| !r.used));
+        assert_eq!(pic(9).dpb.marking, DpbMarking::HevcRps);
+        assert_eq!(pic(9).dpb.after.len(), 4);
+        assert!(
+            pic(9)
+                .dpb
+                .changes()
+                .any(|c| { c.entry.frame == FrameId(3) && c.kind == DpbAction::Retained })
+        );
         assert!(
             pic(9)
                 .rps_summary()
@@ -764,6 +818,14 @@ mod tests {
         assert_eq!(pic(6).poc, 12);
         assert_eq!(pic(6).slices[0].lists[0], [f(2)]);
         assert_eq!(pic(3).missing_slot_count(), 3);
+        assert_eq!(pic(2).dpb.marking, DpbMarking::HevcReset);
+        for id in 3..=5 {
+            let dpb = &pic(id).dpb;
+            assert_eq!(dpb.marking, DpbMarking::SkippedRasl);
+            assert!(Arc::ptr_eq(&dpb.before, &dpb.after));
+            assert!(Arc::ptr_eq(&dpb.after, &pic(2).dpb.after));
+            assert_eq!(dpb.after.len(), 1);
+        }
         assert!(!missing.matches(&partial.frames[3], &partial));
         assert!(
             partial
@@ -802,6 +864,16 @@ mod tests {
             .finish(bytes.clone(), draft.clone());
         for (i, idr, p) in [(8, 2, 6), (9, 5, 7)] {
             let picture = appended.picture_references(FrameId(i)).unwrap();
+            assert!(Arc::ptr_eq(&picture.dpb.before, &picture.dpb.after));
+            assert_eq!(
+                picture
+                    .dpb
+                    .before
+                    .iter()
+                    .map(|e| e.frame.0)
+                    .collect::<Vec<_>>(),
+                [idr, p]
+            );
             assert_eq!(
                 picture.slices[0].lists,
                 [vec![Some(FrameId(idr))], vec![Some(FrameId(p))]]
@@ -853,6 +925,8 @@ mod tests {
             );
             let picture = session.picture_references(last).unwrap();
             assert_eq!(picture.slices[0].lists[0], [Some(FrameId(last.0 - 1))]);
+            let recovered = session.picture_references(FrameId(last.0 - 1)).unwrap();
+            assert!(recovered.dpb.before.is_empty());
         }
     }
 }

@@ -1,4 +1,6 @@
-use analyzer_app::{AppCommand, SessionState, StageDataKind, SyncLink, SyncMode};
+use analyzer_app::{
+    AppCommand, SessionState, StageDataKind, SyncLink, SyncMode, project_reference_graph,
+};
 use analyzer_decode::DecodeState;
 use gpui::{
     Anchor, App, Context, EventEmitter, FocusHandle, Focusable, IntoElement, ObjectFit,
@@ -6,7 +8,7 @@ use gpui::{
     img, prelude::FluentBuilder, px,
 };
 use gpui_kit::component::{
-    Sizable as _,
+    ElementExt as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     dock::{BasePanel, Panel as DockPanel, PanelEvent},
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -68,12 +70,32 @@ impl StagePanel {
         let mut source = video_source(services.engine.read(cx).active_tab());
         let sub_engine = cx.observe(&services.engine, move |this, store, cx| {
             // Keep a probe across frame steps, never across video tracks or tabs.
-            let active = video_source(store.read(cx).active_tab());
+            let tab = store.read(cx).active_tab();
+            let active = video_source(tab);
             if source != active {
                 source = active;
                 this.services
                     .viewport
                     .update(cx, |vp, _| vp.video = Default::default());
+            } else if let Some(view) = this.services.viewport.read(cx).video.reference_graph
+                && let StageDataKind::Video { frame_id, .. } = tab.stage_data
+            {
+                // Commit each selection transition, even if no graph is rendered
+                // between two rapid jumps back to the same picture.
+                let next = (view.source == tab.session.source_id).then(|| {
+                    let slice = project_reference_graph(
+                        &tab.session,
+                        frame_id,
+                        &tab.selection.lineage_stack,
+                    )
+                    .and_then(|graph| graph.slice().map(|s| s.sub_unit_id));
+                    view.follow(frame_id, slice)
+                });
+                if next != Some(view) {
+                    this.services
+                        .viewport
+                        .update(cx, |vp, _| vp.video.reference_graph = next);
+                }
             }
             cx.notify();
         });
@@ -393,11 +415,19 @@ impl Render for StagePanel {
             }
         };
 
+        let compact = self.services.viewport.read(cx).compact_overlay.clone();
         div()
             .size_full()
             .min_w(px(280.))
             .bg(colors::bg_canvas())
             .child(content)
+            .on_prepaint(move |bounds, window, _| {
+                let width = bounds.size.width;
+                let next = width > px(0.) && width < px(580.);
+                if compact.replace(next) != next {
+                    window.request_animation_frame();
+                }
+            })
             .into_any_element()
     }
 }

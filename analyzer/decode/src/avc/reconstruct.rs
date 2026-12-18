@@ -63,7 +63,12 @@ pub(super) struct Reconstructor {
     dpb: Dpb,
     // Preserve picture identity for temporal direct prediction. The backend
     // retains only POCs and may fall back to slot zero on a failed lookup.
-    slots: BTreeMap<i64, [Vec<Option<u32>>; 2]>,
+    slots: BTreeMap<i64, ReferenceInfo>,
+}
+
+pub(super) struct ReferenceInfo {
+    pub lists: [Vec<Option<u32>>; 2],
+    pub crop: BlockRect,
 }
 
 struct ParsedSlice<'a> {
@@ -154,7 +159,10 @@ impl Reconstructor {
         unit: AccessUnit<'_>,
         preview: Preview<'_>,
         capture_map: bool,
+        capture: Option<&mut crate::prediction::Capture>,
+        mut cancelled: impl FnMut() -> bool,
     ) -> ReconstructionResult<Option<AvcBlockMap>> {
+        let tracing = capture.is_some();
         let nal = NalUnit::parse(unit.nal)?;
         let ParsedSlice {
             sps,
@@ -183,6 +191,9 @@ impl Reconstructor {
             u8::MAX,
         );
         state.cur_poc = poc;
+        let mut probe = capture.map(|capture| {
+            super::trace::Probe::new(capture, pps.entropy_coding_mode_flag, &self.slots)
+        });
         if pps.entropy_coding_mode_flag {
             while !reader.is_byte_aligned() {
                 if !reader.read_bit("cabac_alignment_one_bit")? {
@@ -195,29 +206,63 @@ impl Reconstructor {
                 sh.cabac_init_idc,
                 sh.slice_qp_y,
             )?;
-            decode_cabac_slice(
-                &mut decoder,
-                &sps,
-                &pps,
-                &sh,
-                &self.dpb,
-                &l0,
-                &l1,
-                &mut frame,
-                &mut state,
-            )?;
+            if let Some(probe) = probe.as_mut() {
+                super::trace::cabac_mb::decode_cabac_slice(
+                    &mut decoder,
+                    &sps,
+                    &pps,
+                    &sh,
+                    &self.dpb,
+                    &l0,
+                    &l1,
+                    &mut frame,
+                    &mut super::trace::mb::PictureState {
+                        inner: &mut state,
+                        probe,
+                    },
+                )?;
+            } else {
+                decode_cabac_slice(
+                    &mut decoder,
+                    &sps,
+                    &pps,
+                    &sh,
+                    &self.dpb,
+                    &l0,
+                    &l1,
+                    &mut frame,
+                    &mut state,
+                )?;
+            }
         } else {
-            decode_cavlc_slice(
-                &mut reader,
-                &sps,
-                &pps,
-                &sh,
-                &self.dpb,
-                &l0,
-                &l1,
-                &mut frame,
-                &mut state,
-            )?;
+            if let Some(probe) = probe.as_mut() {
+                super::trace::mb::decode_cavlc_slice(
+                    &mut reader,
+                    &sps,
+                    &pps,
+                    &sh,
+                    &self.dpb,
+                    &l0,
+                    &l1,
+                    &mut frame,
+                    &mut super::trace::mb::PictureState {
+                        inner: &mut state,
+                        probe,
+                    },
+                )?;
+            } else {
+                decode_cavlc_slice(
+                    &mut reader,
+                    &sps,
+                    &pps,
+                    &sh,
+                    &self.dpb,
+                    &l0,
+                    &l1,
+                    &mut frame,
+                    &mut state,
+                )?;
+            }
             if reader.more_rbsp_data() || !reader.read_bit("rbsp_stop_one_bit")? {
                 return Err(Invalid("invalid CAVLC slice ending"));
             }
@@ -243,11 +288,23 @@ impl Reconstructor {
                 &state,
                 sps.direct_8x8_inference_flag,
                 [&col.ref_idx_l0, &col.ref_idx_l1],
-                slots,
+                &slots.lists,
                 &unit.lists[0],
             )?;
         }
-        deblock_picture(&mut frame, &state, &pps, &sh);
+        if let Some(probe) = probe.as_mut() {
+            if cancelled() {
+                return Err(Invalid("AVC seek cancelled"));
+            }
+            probe.pre_filter(&frame, &state);
+            super::deblock::observe(&mut frame, &state, &pps, &sh, &mut probe.capture.inputs);
+        } else {
+            deblock_picture(&mut frame, &state, &pps, &sh);
+        }
+        if let Some(mut probe) = probe {
+            probe.deblocked(&frame, &sh);
+            probe.finish(&sh, &pps, &state, &self.dpb, [&l0, &l1]);
+        }
         let crop = BlockRect {
             x: sps.crop.left,
             y: sps.crop.top,
@@ -263,14 +320,13 @@ impl Reconstructor {
                     .map(|&i| self.dpb.get(i).map(|pic| pic.poc))
                     .collect::<Vec<_>>()
             });
-            Some(
-                AvcBlockMap::capture(&state, crop, &sh, pps.entropy_coding_mode_flag, pocs)
-                    .map_err(Invalid)?,
-            )
+            Some(AvcBlockMap::capture(&mut state, crop, &sh, &pps, pocs).map_err(Invalid)?)
         } else {
             None
         };
-        if sh.nal_ref_idc != 0 {
+        // A probe reads the pre-picture DPB. Keeping it unchanged lets the
+        // next probe of this same picture rerun just its selected slice.
+        if !tracing && sh.nal_ref_idc != 0 {
             let reference = DpbPicture {
                 frame,
                 poc,
@@ -289,7 +345,13 @@ impl Reconstructor {
             if self.dpb.get(16).is_some() {
                 return Err(Invalid("AVC reference buffer exceeded 16 pictures"));
             }
-            self.slots.insert(i64::from(unit.id), unit.lists);
+            self.slots.insert(
+                i64::from(unit.id),
+                ReferenceInfo {
+                    lists: unit.lists,
+                    crop,
+                },
+            );
             self.slots.retain(|&id, _| {
                 (0..16).any(|i| self.dpb.get(i).is_some_and(|p| p.frame.pts == id))
             });
@@ -477,7 +539,7 @@ mod tests {
             strides: [64, 32, 32],
         };
         let error = Reconstructor::default()
-            .decode(partial, preview, false)
+            .decode(partial, preview, false, None, || false)
             .unwrap_err();
         assert!(
             error
@@ -517,7 +579,7 @@ mod tests {
                 strides: [64, 32, 32],
                 planes: [&[16; 64 * 46], &[128; 32 * 23], &chroma],
             };
-            let result = decoder.decode(input(), preview, false);
+            let result = decoder.decode(input(), preview, false, None, || false);
             if mismatch {
                 assert!(
                     result

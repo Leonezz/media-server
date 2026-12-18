@@ -1,6 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use analyzer_app::TimelineItemCategory;
+use analyzer_app::{ReferencePoint, ReferenceRegion, TimelineItemCategory};
 use analyzer_core::{FrameId, SourceId, SubUnitId};
 use analyzer_decode::BlockRect;
 use gpui::{Bounds, Pixels, Point, point, px, size};
@@ -29,14 +29,37 @@ pub fn append_timeline_item(spans: &mut Vec<(f32, f32)>, category: TimelineItemC
     right + TIMELINE_PAD_X
 }
 
-/// Follow jumps within one recording. Paging belongs to a particular slice,
-/// including when a live snapshot adds more reverse links to a pinned frame.
+/// The left column follows the active slice. The right column follows the picture.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ReferenceViewport {
     pub source: SourceId,
     pub frame: FrameId,
     pub slice: Option<SubUnitId>,
     pub pages: [usize; 2],
+    pub show_all_candidates: bool,
+}
+
+impl ReferenceViewport {
+    pub(crate) fn new(source: SourceId, frame: FrameId, slice: Option<SubUnitId>) -> Self {
+        Self {
+            source,
+            frame,
+            slice,
+            pages: [0, 0],
+            show_all_candidates: false,
+        }
+    }
+
+    pub(crate) fn follow(mut self, frame: FrameId, slice: Option<SubUnitId>) -> Self {
+        if self.frame != frame {
+            return Self::new(self.source, frame, slice);
+        }
+        if self.slice != slice {
+            self.slice = slice;
+            self.pages[0] = 0;
+        }
+        self
+    }
 }
 
 /// Ephemeral, high-frequency UI/viewport state local to the GPUI frontend.
@@ -45,6 +68,8 @@ pub struct ReferenceViewport {
 /// scroll only repaint the active stage/timeline panel and never leak UI ephemera into headless state.
 pub struct ViewportStore {
     pub video: VideoViewport,
+    /// Measure the entire stage, even when the paired pictures split its canvas.
+    pub compact_overlay: Rc<Cell<bool>>,
     pub show_histogram: bool,
     pub show_audio_spectrum: bool,
     pub last_consumed_scroll_seq: u64,
@@ -63,6 +88,7 @@ impl Default for ViewportStore {
     fn default() -> Self {
         Self {
             video: VideoViewport::default(),
+            compact_overlay: Rc::default(),
             show_histogram: false,
             show_audio_spectrum: false,
             last_consumed_scroll_seq: 0,
@@ -191,6 +217,8 @@ pub(crate) enum BlockOverlay {
     Off,
     Grid,
     Qp,
+    References,
+    Prediction,
 }
 
 /// Zoom is expressed in device pixels per source pixel. None continuously fits
@@ -232,6 +260,13 @@ impl VideoViewport {
         self.device_scale = device_scale;
         self.drag = None;
         self.clamp_pan();
+        // Entering a split view can put a previously visible probe off screen.
+        if let Some(zoom) = self.zoom
+            && let Some(center) = self.locked.and_then(|p| self.geometry()?.pixel_center(p))
+            && !viewport.contains(&center)
+        {
+            self.zoom_to(zoom, None);
+        }
     }
 
     fn fit_scale(&self) -> Option<f32> {
@@ -269,6 +304,32 @@ impl VideoViewport {
 
     pub fn visible_pixels(&self) -> Option<BlockRect> {
         self.geometry()?.visible_pixels(self.viewport)
+    }
+
+    /// Fit each pane independently. With explicit magnification, follow the
+    /// selected sample without changing the main viewport or rounding motion.
+    pub(crate) fn reference_geometry(
+        &self,
+        viewport: Bounds<Pixels>,
+        dims: (u32, u32),
+        device_scale: f32,
+        projection: Option<ReferencePoint>,
+    ) -> Option<VideoGeometry> {
+        let mut other = Self {
+            viewport,
+            dims,
+            device_scale,
+            zoom: self.zoom,
+            pan: self.pan,
+            ..Self::default()
+        };
+        if self.zoom.is_some()
+            && let Some(center) = projection.and_then(|p| other.geometry()?.reference_center(p))
+        {
+            other.pan += viewport.center() - center;
+        }
+        other.clamp_pan();
+        other.geometry()
     }
 
     fn clamp_pan(&mut self) {
@@ -385,6 +446,10 @@ impl VideoViewport {
     }
 
     pub fn release(&mut self, pos: Option<Point<Pixels>>) {
+        self.release_probe(pos, false);
+    }
+
+    pub(crate) fn release_probe(&mut self, pos: Option<Point<Pixels>>, paired: bool) {
         if let Some(pos) = pos {
             self.drag_to(pos);
         } else {
@@ -394,7 +459,8 @@ impl VideoViewport {
             && !drag.moved
             && let Some(pixel) = pos.and_then(|p| self.pixel_at(p))
         {
-            self.locked = self.locked.is_none().then_some(pixel);
+            self.locked =
+                (self.locked.is_none() || paired && self.locked != Some(pixel)).then_some(pixel);
         }
     }
 }
@@ -406,6 +472,36 @@ pub(crate) struct VideoGeometry {
 }
 
 impl VideoGeometry {
+    /// Center the visible coding unit in the prediction detail without
+    /// moving the primary picture or changing its zoom.
+    pub(crate) fn fit_block(
+        viewport: Bounds<Pixels>,
+        dims: (u32, u32),
+        block: BlockRect,
+    ) -> Option<Self> {
+        if viewport.is_empty()
+            || dims.0 == 0
+            || dims.1 == 0
+            || block.width == 0
+            || block.height == 0
+        {
+            return None;
+        }
+        let scale = (f32::from(viewport.size.width) / block.width as f32)
+            .min(f32::from(viewport.size.height) / block.height as f32)
+            * 0.8;
+        let edge = |n| px(n as f32 * scale);
+        let offset = point(
+            edge(block.x) + edge(block.width) / 2.,
+            edge(block.y) + edge(block.height) / 2.,
+        );
+        Some(Self {
+            bounds: Bounds::new(viewport.center() - offset, size(edge(dims.0), edge(dims.1))),
+            scale,
+            dims,
+        })
+    }
+
     /// Block edges and pixel centers share the same snapped image origin.
     pub fn block_bounds(&self, rect: BlockRect) -> Bounds<Pixels> {
         let edge = |n| px(n as f32 * self.scale);
@@ -441,6 +537,13 @@ impl VideoGeometry {
         let offset = |n| px((n as f32 + 0.5) * self.scale);
         Some(self.bounds.origin + point(offset(x), offset(y)))
     }
+
+    pub(crate) fn reference_center(&self, p: ReferencePoint) -> Option<Point<Pixels>> {
+        (p.region == ReferenceRegion::Visible).then(|| {
+            let offset = |q: i64| px((q as f32 / 4. + 0.5) * self.scale);
+            self.bounds.origin + point(offset(p.x_quarters), offset(p.y_quarters))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -455,6 +558,70 @@ mod tests {
             dpr,
         );
         view
+    }
+
+    #[test]
+    fn slice_steps_preserve_reverse_links_and_picture_steps_forget_both_pages() {
+        use analyzer_core::{AnalysisSession, ByteSource, InputFormat};
+        let bytes = include_bytes!("../../../decode/tests/translation.h265");
+        let session = AnalysisSession::from_source(
+            ByteSource::from_bytes("translation.h265", bytes.as_slice().into()),
+            InputFormat::AnnexBHevc,
+        )
+        .unwrap();
+        let first = Some(SubUnitId(3));
+        let mut view = ReferenceViewport::new(session.source_id, FrameId(3), first);
+        view.pages = [1, 2];
+        view.show_all_candidates = true;
+        assert!(view.follow(FrameId(3), first) == view);
+        for slice in [Some(SubUnitId(4)), None, first] {
+            view = view.follow(FrameId(3), slice);
+            assert_eq!(view.pages, [0, 2]);
+            assert!(view.show_all_candidates);
+        }
+        view.pages[0] = 1;
+        view = view.follow(FrameId(4), None).follow(FrameId(3), first);
+        assert_eq!(view.pages, [0, 0]);
+        assert!(!view.show_all_candidates);
+    }
+
+    #[test]
+    fn prediction_detail_centers_the_visible_unit_and_keeps_an_edge_sample_in_view() {
+        let viewport = Bounds::new(point(px(20.), px(80.)), size(px(144.), px(100.)));
+        let parent = BlockRect {
+            x: 48,
+            y: 32,
+            width: 14,
+            height: 14,
+        };
+        let fit = VideoGeometry::fit_block;
+        assert!(fit(Bounds::default(), (62, 46), parent).is_none());
+        for dims in [(0, 46), (62, 0)] {
+            assert!(fit(viewport, dims, parent).is_none());
+        }
+        for block in [
+            BlockRect { width: 0, ..parent },
+            BlockRect {
+                height: 0,
+                ..parent
+            },
+        ] {
+            assert!(fit(viewport, (62, 46), block).is_none());
+        }
+        let geometry = fit(viewport, (62, 46), parent).unwrap();
+        let coding = geometry.block_bounds(parent);
+        assert!((f32::from(coding.center().x - viewport.center().x)).abs() < 0.001);
+        assert!((f32::from(coding.center().y - viewport.center().y)).abs() < 0.001);
+        let sample = geometry.pixel_center((61, 45)).unwrap();
+        assert!(viewport.contains(&sample));
+        let partition = geometry.block_bounds(BlockRect {
+            x: 56,
+            y: 40,
+            width: 6,
+            height: 6,
+        });
+        assert!(partition.contains(&sample));
+        assert!(!partition.contains(&geometry.pixel_center((55, 40)).unwrap()));
     }
 
     #[test]
@@ -547,6 +714,59 @@ mod tests {
             image.block_bounds(corner).bottom_right(),
             view.viewport.bottom_right()
         );
+    }
+
+    #[test]
+    fn paired_click_moves_the_probe_and_drag_keeps_the_previous_lock() {
+        let mut view = preview((640, 480), 1.);
+        let center = view.viewport.center();
+        let next = center + point(px(8.), px(6.));
+        view.press(center);
+        view.release_probe(Some(center), true);
+        assert_eq!(view.locked, Some((320, 240)));
+        view.press(next);
+        view.release_probe(Some(next), true);
+        assert_eq!(view.locked, Some((328, 246)));
+        view.press(next);
+        view.release_probe(Some(center), true);
+        assert_eq!(view.locked, Some((328, 246)));
+        view.press(next);
+        view.release_probe(Some(next), true);
+        assert_eq!(view.locked, None);
+    }
+
+    #[test]
+    fn paired_view_keeps_zoom_and_tracks_only_visible_quarter_samples() {
+        let mut view = preview((640, 480), 2.);
+        view.locked = Some((570, 240));
+        view.zoom_by(2., None);
+        let pane = Bounds::new(point(px(0.), px(0.)), size(px(240.), px(220.)));
+        view.layout(pane, (640, 480), 2.);
+        assert!(pane.contains(&view.geometry().unwrap().pixel_center((570, 240)).unwrap()));
+        let before = view;
+        let p = ReferencePoint {
+            x_quarters: 401,
+            y_quarters: 402,
+            region: ReferenceRegion::Visible,
+        };
+        let image = view
+            .reference_geometry(pane, (512, 512), 2., Some(p))
+            .unwrap();
+        assert_eq!(image.scale, view.geometry().unwrap().scale);
+        assert_eq!(image.reference_center(p), Some(pane.center()));
+        let pixel = image.pixel_center((100, 100)).unwrap();
+        assert_eq!(pane.center() - pixel, point(px(0.5), px(1.)));
+        for region in [ReferenceRegion::Cropped, ReferenceRegion::Extended] {
+            assert!(
+                image
+                    .reference_center(ReferencePoint { region, ..p })
+                    .is_none()
+            );
+        }
+        assert!(view == before);
+        view.fit();
+        let image = view.reference_geometry(pane, (100, 200), 2., None).unwrap();
+        assert_eq!(image.bounds.size, size(px(110.), px(220.)));
     }
 
     #[test]

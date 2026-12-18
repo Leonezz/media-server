@@ -1,0 +1,562 @@
+//! Sample positions and coefficient positions have independent cursors. The
+//! transform mixes a whole block, so a clicked pixel cannot select a frequency.
+
+use analyzer_core::reconstruction::{
+    Component, Reconstruction, ReconstructionBlock, ResidualSource, Scan, Transform, TransformKind,
+};
+
+use super::FilterStep;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixStage {
+    Prediction,
+    Inverse,
+    Residual,
+    PreFilter,
+    Levels,
+    Dequant,
+    DcLevels,
+    Hadamard,
+    DcOutput,
+}
+
+impl MatrixStage {
+    pub fn is_sample(self) -> bool {
+        matches!(
+            self,
+            Self::Prediction | Self::Inverse | Self::Residual | Self::PreFilter
+        )
+    }
+
+    pub fn is_dc_output(self) -> bool {
+        matches!(self, Self::Hadamard | Self::DcOutput)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prediction => "Predictor",
+            Self::Inverse => "Inverse",
+            Self::Residual => "Residual",
+            Self::PreFilter => "Pre-filter",
+            Self::Levels => "Levels",
+            Self::Dequant => "Dequant",
+            Self::DcLevels => "DC",
+            Self::Hadamard => "Hadamard",
+            Self::DcOutput => "DC out",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconstructionSelection {
+    pub component: Component,
+    samples: Option<MatrixStage>,
+    coefficients: Option<MatrixStage>,
+    sample: Option<usize>,
+    coefficient: Option<usize>,
+    dc_level: Option<usize>,
+    dc_output: Option<usize>,
+    pub zoom_samples: bool,
+    pub zoom_coefficients: bool,
+    /// The filter window can extend beyond the transform block.
+    pub filter_cell: Option<usize>,
+    pub filter_step: Option<FilterStep>,
+}
+
+impl ReconstructionSelection {
+    pub fn component(self, component: Component) -> Self {
+        if self.component == component {
+            return self;
+        }
+        Self {
+            component,
+            filter_step: self.filter_step,
+            ..Self::default()
+        }
+    }
+
+    pub fn stage(mut self, stage: MatrixStage) -> Self {
+        if stage.is_sample() {
+            self.samples = Some(stage);
+        } else {
+            self.coefficients = Some(stage);
+        }
+        self
+    }
+
+    pub fn cell(self, stage: MatrixStage, index: usize) -> Self {
+        let mut next = self.stage(stage);
+        if stage.is_sample() {
+            next.sample = Some(index);
+        } else if stage == MatrixStage::DcLevels {
+            next.dc_level = Some(index);
+        } else if stage.is_dc_output() {
+            next.dc_output = Some(index);
+        } else {
+            next.coefficient = Some(index);
+        }
+        next
+    }
+}
+
+pub struct ReconstructionReport {
+    pub summary: String,
+    pub samples: BlockMatrix,
+    pub coefficients: Result<BlockMatrix, &'static str>,
+}
+
+pub struct BlockMatrix {
+    pub stage: MatrixStage,
+    pub choices: Vec<MatrixStage>,
+    pub side: usize,
+    pub values: Vec<i32>,
+    pub selected: usize,
+    /// Previous and next raster positions in sample or logical scan order.
+    pub adjacent: [usize; 2],
+    /// Locked sample, or the DC output feeding the selected block.
+    pub marker: Option<usize>,
+    /// The first level cell belongs to the separate DC group.
+    pub separate_dc: bool,
+    pub heading: String,
+    pub fields: Vec<(&'static str, String)>,
+    pub note: String,
+}
+
+fn transform_name(t: &Transform) -> &'static str {
+    match t.kind {
+        TransformKind::Avc4x4 | TransformKind::Avc8x8 => "AVC integer transform",
+        TransformKind::Dct => "DCT",
+        TransformKind::Dst => "DST",
+        TransformKind::TransformSkip => "Transform skip",
+        TransformKind::TransquantBypass => "Transquant bypass",
+    }
+}
+
+pub fn project_reconstruction(
+    data: &Reconstruction,
+    coded: (u32, u32),
+    selection: ReconstructionSelection,
+) -> Result<ReconstructionReport, &'static str> {
+    let block = data.planes[selection.component as usize]
+        .as_ref()
+        .map_err(|&e| e)?;
+    let area = block.rect;
+    let (px, py) = selection.component.point(coded);
+    let (x, y) = (px.wrapping_sub(area.x), py.wrapping_sub(area.y));
+    if x >= area.width || y >= area.height {
+        return Err("Locked sample outside its reconstruction block");
+    }
+    let locked = (y * area.width + x) as usize;
+    let (kind, transform, reason) = match &block.source {
+        ResidualSource::Coded(t) => (transform_name(t), Some(t.as_ref()), ""),
+        ResidualSource::Uncoded => (
+            "Uncoded block",
+            None,
+            "The decoder used the prediction directly. This block has zero residual.",
+        ),
+        ResidualSource::Skip => (
+            "Skipped coding unit",
+            None,
+            "Skip uses the motion-compensated prediction for the entire coding unit. No transform was decoded.",
+        ),
+        ResidualSource::NoTransformTree => (
+            "No transform tree",
+            None,
+            "The root coded block flag is zero. The whole coding unit uses prediction without a residual.",
+        ),
+        ResidualSource::Pcm => (
+            "PCM",
+            None,
+            "The bitstream supplies raw samples. PCM has no predictor, residual or transform.",
+        ),
+    };
+    let qp = transform
+        .and_then(|t| t.qp)
+        .map(|q| format!(" · QP′ {q}"))
+        .unwrap_or_default();
+    let summary = format!(
+        "{}-bit · {}×{} {kind} · coded origin ({}, {}){qp}",
+        data.bit_depth, area.width, area.height, area.x, area.y
+    );
+    let samples = sample_matrix(block, transform, locked, selection);
+    let coefficients = coefficient_matrix(block, transform, selection).ok_or(reason);
+    Ok(ReconstructionReport {
+        summary,
+        samples,
+        coefficients,
+    })
+}
+
+fn sample_matrix(
+    block: &ReconstructionBlock,
+    transform: Option<&Transform>,
+    locked: usize,
+    selection: ReconstructionSelection,
+) -> BlockMatrix {
+    use MatrixStage::*;
+    let side = block.rect.width as usize;
+    let i = selection
+        .sample
+        .filter(|&i| i < side * side)
+        .unwrap_or(locked);
+    let x = block.rect.x as usize + i % side;
+    let y = block.rect.y as usize + i / side;
+    let inverse = transform.and_then(|t| t.before_modification.as_ref());
+    let mut choices = Vec::new();
+    let mut fields = Vec::new();
+    let pre = block.pre_filter[i];
+    let mut note = "Before in-loop filtering".to_owned();
+    if block.source != ResidualSource::Pcm {
+        choices.push(Prediction);
+        let pred = block.predictor[i];
+        let delta = block.residual[i];
+        let sum = i64::from(pred) + i64::from(delta);
+        fields.push(("Predictor", pred.to_string()));
+        if let Some(values) = inverse {
+            choices.push(Inverse);
+            fields.push(("Inverse", values[i].to_string()));
+        }
+        choices.push(Residual);
+        fields.push(("Residual", format!("{delta:+}")));
+        if sum != i64::from(pre) {
+            fields.push(("Sum", sum.to_string()));
+            note = format!("Clipped from {sum} to {pre}");
+        }
+    }
+    choices.push(PreFilter);
+    fields.push(("Pre-filter", pre.to_string()));
+    let default = if transform.is_some() {
+        Residual
+    } else {
+        PreFilter
+    };
+    let stage = selection
+        .samples
+        .filter(|s| choices.contains(s))
+        .unwrap_or(default);
+    let unsigned = |v: &[u16]| v.iter().copied().map(i32::from).collect();
+    let values = match stage {
+        Prediction => unsigned(&block.predictor),
+        Inverse => inverse.unwrap().clone(),
+        Residual => block.residual.clone(),
+        _ => unsigned(&block.pre_filter),
+    };
+    BlockMatrix {
+        stage,
+        choices,
+        side,
+        values,
+        selected: i,
+        marker: Some(locked),
+        adjacent: raster_neighbors(i, side * side),
+        separate_dc: false,
+        heading: format!("Sample ({x}, {y})"),
+        fields,
+        note,
+    }
+}
+
+fn raster_neighbors(index: usize, len: usize) -> [usize; 2] {
+    [(index + len - 1) % len, (index + 1) % len]
+}
+
+fn scan_neighbors(scan: &[u16], index: usize) -> [usize; 2] {
+    let n = scan.len();
+    scan.iter()
+        .position(|&p| usize::from(p) == index)
+        .map_or([n - 1, 0], |pos| raster_neighbors(pos, n))
+        .map(|p| usize::from(scan[p]))
+}
+
+fn selected_level(selection: Option<usize>, scan: &[u16], levels: &[i32]) -> usize {
+    selection
+        .filter(|&i| i < levels.len())
+        .or_else(|| {
+            scan.iter()
+                .map(|&p| usize::from(p))
+                .find(|&i| levels[i] != 0)
+        })
+        .unwrap_or(0)
+}
+
+fn coefficient_matrix(
+    block: &ReconstructionBlock,
+    transform: Option<&Transform>,
+    selection: ReconstructionSelection,
+) -> Option<BlockMatrix> {
+    use MatrixStage::*;
+    let mut choices = Vec::new();
+    if let Some(t) = transform {
+        choices.push(Levels);
+        if t.dequantized.is_some() {
+            choices.push(Dequant);
+        }
+    }
+    if block.dc.is_some() {
+        choices.extend([DcLevels, Hadamard, DcOutput]);
+    }
+    let default = *choices.first()?;
+    let stage = selection
+        .coefficients
+        .filter(|s| choices.contains(s))
+        .unwrap_or(default);
+    // Hadamard mixes every input. Only its outputs are indexed by 4×4 block.
+    if stage == DcLevels {
+        let dc = block.dc.as_ref()?;
+        let side = dc.levels.len().isqrt();
+        let i = selected_level(selection.dc_level, &dc.scan_to_raster, &dc.levels);
+        let scan = dc
+            .scan_to_raster
+            .iter()
+            .position(|&p| usize::from(p) == i)?;
+        return Some(BlockMatrix {
+            stage,
+            choices,
+            side,
+            values: dc.levels.clone(),
+            selected: i,
+            marker: None,
+            adjacent: scan_neighbors(&dc.scan_to_raster, i),
+            separate_dc: false,
+            heading: format!("DC level ({}, {})", i % side, i / side),
+            fields: vec![
+                ("Scan index", scan.to_string()),
+                ("Level", dc.levels[i].to_string()),
+            ],
+            note: "Each DC output combines all input levels".to_owned(),
+        });
+    }
+    if stage.is_dc_output() {
+        let dc = block.dc.as_ref()?;
+        let side = dc.levels.len().isqrt();
+        let i = selection
+            .dc_output
+            .filter(|&i| i < dc.levels.len())
+            .unwrap_or(dc.selected);
+        return Some(BlockMatrix {
+            stage,
+            choices,
+            side,
+            values: if stage == Hadamard {
+                dc.hadamard.clone()
+            } else {
+                dc.dequantized.clone()
+            },
+            selected: i,
+            marker: Some(dc.selected),
+            adjacent: raster_neighbors(i, dc.levels.len()),
+            separate_dc: false,
+            heading: format!("DC output ({}, {})", i % side, i / side),
+            fields: vec![
+                ("Hadamard", dc.hadamard[i].to_string()),
+                ("Dequant", dc.dequantized[i].to_string()),
+            ],
+            note: format!(
+                "Block DC ({}, {}) = {}",
+                dc.selected % side,
+                dc.selected / side,
+                dc.dequantized[dc.selected]
+            ),
+        });
+    }
+    let t = transform?;
+    let side = block.rect.width as usize;
+    let i = selected_level(selection.coefficient, &t.scan_to_raster, &t.levels);
+    let mut fields = Vec::new();
+    if let Some(dc) = block.dc.as_ref().filter(|_| i == 0) {
+        let n = dc.levels.len().isqrt();
+        fields.push((
+            "DC group",
+            format!("({}, {})", dc.selected % n, dc.selected / n),
+        ));
+        fields.push(("Hadamard", dc.hadamard[dc.selected].to_string()));
+    } else {
+        let scan = t.scan_to_raster.iter().position(|&p| usize::from(p) == i)?;
+        if t.scan == Scan::Interleaved {
+            fields.push(("List / index", format!("{} / {}", scan / 16, scan % 16)));
+        } else {
+            fields.push(("Scan index", scan.to_string()));
+        }
+        fields.push(("Level", t.levels[i].to_string()));
+    }
+    if let Some(dq) = &t.dequantized {
+        fields.push(("Dequant", dq[i].to_string()));
+    }
+    let scan = match t.scan {
+        Scan::Zigzag => "Zigzag",
+        Scan::Interleaved => "4 lists",
+        Scan::Diagonal => "Diagonal",
+        Scan::Horizontal => "Horizontal",
+        Scan::Vertical => "Vertical",
+    };
+    let nz = t.levels.iter().filter(|&&v| v != 0).count();
+    let domain = if block.dc.is_some() { " AC" } else { "" };
+    let note = format!("{scan} · {nz}/{}{domain} nonzero", t.scan_to_raster.len());
+    Some(BlockMatrix {
+        stage,
+        choices,
+        side,
+        selected: i,
+        marker: None,
+        adjacent: scan_neighbors(&t.scan_to_raster, i),
+        separate_dc: stage == Levels && block.dc.is_some(),
+        values: if stage == Dequant {
+            t.dequantized.clone()?
+        } else {
+            t.levels.clone()
+        },
+        heading: format!("Coefficient ({}, {})", i % side, i / side),
+        fields,
+        note,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use analyzer_core::{model::BlockRect, reconstruction::DcGroup};
+
+    fn chroma() -> Reconstruction {
+        let mut levels = vec![0; 16];
+        levels[1] = -4;
+        let mut dq = vec![0; 16];
+        dq[0] = -768;
+        dq[1] = -640;
+        let block = ReconstructionBlock {
+            rect: BlockRect {
+                x: 4,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            source: ResidualSource::Coded(Box::new(Transform {
+                kind: TransformKind::Avc4x4,
+                qp: Some(22),
+                scan: Scan::Zigzag,
+                scan_to_raster: vec![1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15],
+                levels,
+                dequantized: Some(dq),
+                before_modification: None,
+            })),
+            dc: Some(DcGroup {
+                scan_to_raster: vec![0, 1, 2, 3],
+                levels: vec![-28, -16, 0, 0],
+                hadamard: vec![-44, -12, -44, -12],
+                dequantized: vec![-2816, -768, -2816, -768],
+                selected: 1,
+            }),
+            predictor: vec![128; 16],
+            residual: [-22, -17, -7, -2].repeat(4),
+            pre_filter: [106, 111, 121, 126].repeat(4),
+        };
+        Reconstruction {
+            bit_depth: 8,
+            planes: [Err("Missing Y"), Ok(block), Err("Missing Cr")],
+        }
+    }
+
+    #[test]
+    fn chroma_subsampling_and_independent_sample_and_scan_positions() {
+        let data = chroma();
+        let at = |s| project_reconstruction(&data, (15, 5), s).unwrap();
+        let initial = ReconstructionSelection::default().component(Component::Cb);
+        let report = at(initial);
+        assert_eq!(report.samples.heading, "Sample (7, 2)");
+        assert_eq!(report.samples.marker, Some(11));
+        assert_eq!(report.samples.selected, 11);
+        let coeff = report.coefficients.unwrap();
+        assert_eq!(coeff.selected, 1);
+        assert_eq!(coeff.adjacent, [15, 4]);
+        assert!(coeff.separate_dc);
+        let moved = initial
+            .cell(MatrixStage::PreFilter, 2)
+            .cell(MatrixStage::Levels, 4)
+            .stage(MatrixStage::Dequant);
+        let report = at(moved);
+        assert_eq!(report.samples.selected, 2);
+        assert_eq!(report.samples.values[2], 121);
+        assert_eq!(report.samples.marker, Some(11));
+        let coeff = report.coefficients.unwrap();
+        assert_eq!(coeff.selected, 4);
+        assert_eq!(coeff.fields[0], ("Scan index", "1".to_owned()));
+        assert_eq!(coeff.values[0], -768);
+        let input = at(moved.stage(MatrixStage::DcLevels)).coefficients.unwrap();
+        assert_eq!((input.marker, input.selected), (None, 0));
+        assert_eq!(input.fields.len(), 2);
+        assert_eq!(input.fields[1], ("Level", "-28".to_owned()));
+        let selected_input = moved.cell(MatrixStage::DcLevels, 3);
+        let dc = at(selected_input.stage(MatrixStage::DcOutput))
+            .coefficients
+            .unwrap();
+        assert_eq!((dc.side, dc.marker, dc.selected), (2, Some(1), 1));
+        assert_eq!(dc.values[dc.selected], coeff.values[0]);
+        assert_eq!(dc.fields.len(), 2);
+        assert_eq!(dc.fields[0], ("Hadamard", "-12".to_owned()));
+        let selected_output = selected_input.cell(MatrixStage::Hadamard, 2);
+        for (stage, index) in [
+            (MatrixStage::DcOutput, 2),
+            (MatrixStage::DcLevels, 3),
+            (MatrixStage::Levels, 4),
+        ] {
+            let matrix = at(selected_output.stage(stage)).coefficients.unwrap();
+            assert_eq!(matrix.selected, index);
+        }
+        assert!(matches!(
+            project_reconstruction(&data, (15, 5), moved.component(Component::Cr)),
+            Err("Missing Cr")
+        ));
+        assert!(project_reconstruction(&data, (7, 5), initial).is_err());
+    }
+
+    #[test]
+    fn luma_dc_inputs_follow_the_scan_but_outputs_follow_the_blocks() {
+        let mut data = chroma();
+        let block = data.planes[1].as_ref().unwrap();
+        let mut luma = block.clone();
+        let dc = luma.dc.as_mut().unwrap();
+        dc.scan_to_raster = vec![0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+        dc.levels = vec![0; 16];
+        dc.levels[1] = 12;
+        dc.hadamard = [12, -12, -12, 12].repeat(4);
+        dc.dequantized = [768, -768, -768, 768].repeat(4);
+        data.planes[0] = Ok(luma);
+        let at = |stage| {
+            project_reconstruction(
+                &data,
+                (4, 0),
+                ReconstructionSelection::default().stage(stage),
+            )
+            .unwrap()
+            .coefficients
+            .unwrap()
+        };
+        let input = at(MatrixStage::DcLevels);
+        assert_eq!((input.selected, input.adjacent), (1, [0, 4]));
+        for stage in [MatrixStage::Hadamard, MatrixStage::DcOutput] {
+            let output = at(stage);
+            assert_eq!((output.selected, output.adjacent), (1, [0, 2]));
+        }
+    }
+
+    #[test]
+    fn clipped_samples_expose_the_signed_sum_and_pcm_has_no_derived_fields() {
+        let mut data = chroma();
+        let selection = ReconstructionSelection::default().component(Component::Cb);
+        let block = data.planes[1].as_mut().unwrap();
+        block.residual[0] = -130;
+        block.pre_filter[0] = 0;
+        let report = project_reconstruction(&data, (8, 0), selection).unwrap();
+        assert_eq!(report.samples.note, "Clipped from -2 to 0");
+        assert_eq!(report.samples.values[0], -130);
+        let block = data.planes[1].as_mut().unwrap();
+        block.source = ResidualSource::Pcm;
+        block.dc = None;
+        block.predictor.clear();
+        block.residual.clear();
+        let report =
+            project_reconstruction(&data, (8, 0), selection.stage(MatrixStage::Residual)).unwrap();
+        assert_eq!(report.samples.choices, [MatrixStage::PreFilter]);
+        assert_eq!(report.samples.fields.len(), 1);
+        assert!(report.coefficients.is_err());
+    }
+}

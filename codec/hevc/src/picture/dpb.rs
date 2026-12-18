@@ -37,6 +37,10 @@ impl ReferenceTarget {
 }
 
 impl Dpb {
+    pub(super) fn entries(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.0.iter().map(|entry| (entry.id, entry.long_term))
+    }
+
     pub(super) fn pocs(&self) -> impl Iterator<Item = i64> + '_ {
         self.0.iter().map(|entry| entry.poc)
     }

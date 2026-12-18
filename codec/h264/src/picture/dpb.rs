@@ -11,7 +11,7 @@ use crate::{
 use super::{invalid, max_frame_num};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
+pub enum Slot {
     Short(u16), // FrameNum, wrapped relative to each new picture
     Long(u64),  // LongTermFrameIdx
 }
@@ -40,6 +40,10 @@ fn pic_num(frame_num: u16, current: u16, max: u32) -> i64 {
 }
 
 impl Dpb {
+    pub(super) fn entries(&self) -> impl Iterator<Item = (u32, Slot)> + '_ {
+        self.refs.iter().map(|entry| (entry.id, entry.slot))
+    }
+
     pub(super) fn lists(
         &self,
         header: &SliceHeader,
