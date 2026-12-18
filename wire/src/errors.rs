@@ -26,7 +26,7 @@ pub enum WireCodecError {
     InvalidBitCount { count: u32, max: u32 },
 
     #[error("invalid utf-8 string: {0}")]
-    InvalidUtf8(#[from] std::string::FromUtf8Error),
+    InvalidUtf8(#[from] std::str::Utf8Error),
 
     #[error("invalid wire data: {0}")]
     InvalidData(&'static str),
@@ -75,7 +75,9 @@ impl Diagnostic for WireCodecError {
             Self::LengthOverflow { value, max } => reason!("wire.length_overflow", value, max),
             Self::InvalidBitCount { count, max } => reason!("wire.invalid_bit_count", count, max),
             Self::VarIntOverflow(_) => reason!("wire.varint_overflow"),
-            Self::InvalidUtf8(_) => reason!("wire.invalid_utf8"),
+            Self::InvalidUtf8(error) => {
+                reason!("wire.invalid_utf8", byte_offset = error.valid_up_to())
+            }
             Self::InvalidData(_) => reason!("wire.invalid_data"),
             Self::Malformed(_) => reason!("wire.malformed"),
             Self::Io(_) => reason!("wire.io"),

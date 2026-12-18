@@ -378,7 +378,9 @@ impl WireInspect for EsDescriptor {
         let url = if url_flag {
             let url_len = usize::from(c.u8(f.url_length)?);
             let url_bytes = c.bytes(f.url, url_len)?;
-            let url_str = String::from_utf8(url_bytes.to_vec()).map_err(WireCodecError::from)?;
+            let url_str = std::str::from_utf8(&url_bytes)
+                .map_err(WireCodecError::from)?
+                .to_owned();
             c.annotate_field(f.url, || {
                 (SyntaxValue::Text(Cow::Owned(url_str.clone())), None)
             });

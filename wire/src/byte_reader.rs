@@ -364,6 +364,6 @@ impl<B: Buf + Clone> ByteReader<B> {
 
     pub fn read_utf8(&mut self, len: usize) -> WireCodecResult<String> {
         let bytes = self.read_bytes(len)?;
-        Ok(String::from_utf8(bytes.to_vec())?)
+        Ok(std::str::from_utf8(&bytes)?.to_owned())
     }
 }
