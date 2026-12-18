@@ -10,7 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
-yams-diagnostics = { workspace = true }
+yams-diagnostics = { workspace = true, features = ["macros"] }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -25,3 +25,7 @@ codec-vp8 = { workspace = true }
 media-core = { workspace = true }
 mp4-formats = { workspace = true }
 wire-codec = { workspace = true }
+
+[dev-dependencies]
+yams-diagnostics = { workspace = true, features = ["test-support"] }
+tracing-subscriber = { workspace = true }

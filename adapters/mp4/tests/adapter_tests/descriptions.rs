@@ -199,6 +199,10 @@ fn mp4_rejects_cross_codec_updates_and_roundtrips_description_changes() {
 // Entry one uses four-byte AVC lengths and stereo AAC. Entry two uses
 // two-byte lengths, a different AVC level and mono AAC.
 fn description_init(default_index: u32) -> Vec<u8> {
+    edit_init(default_index, |_| {})
+}
+
+fn edit_init(default_index: u32, edit: impl FnOnce(&mut MovieBox)) -> Vec<u8> {
     let frames = build_h264_and_opus_test_frames();
     let mut file = Vec::new();
     let mut mux = Fmp4Muxer::new(&mut file, Fmp4MuxConfig::default());
@@ -251,11 +255,122 @@ fn description_init(default_index: u32) -> Vec<u8> {
         trex.default_sample_description_index = default_index;
         trex.default_sample_duration = if trex.track_id == 1 { 3_000 } else { 1_024 };
     }
+    edit(&mut movie);
     [
         encode_raw_box(FourCC::FTYP, &ftyp).unwrap(),
         encode_box(FourCC::MOOV, &movie).unwrap(),
     ]
     .concat()
+}
+
+fn break_second_avcc(movie: &mut MovieBox) {
+    let SampleEntry::Avc { avcc, .. } = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[1] else {
+        unreachable!()
+    };
+    *avcc = Bytes::from_static(b"\x07PRIVATE");
+}
+
+#[test]
+fn selection_retains_first_failing_description_and_never_logs_a_propagated_error() {
+    use codec_h264::errors::H264CodecError;
+    use mp4_adapter::errors::Mp4AdapterError;
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let invalid = edit_init(1, |movie| {
+        break_second_avcc(movie);
+        movie.tracks[1].mdia.minf.stbl.stsd.entries.clear();
+    });
+    let explicit = Mp4DemuxConfig {
+        video_track_id: Some(1),
+        ..Default::default()
+    };
+    let automatic = Mp4Demuxer::open(Cursor::new(&invalid), Mp4DemuxConfig::default())
+        .err()
+        .unwrap();
+    let requested = Mp4Demuxer::open(Cursor::new(edit_init(1, break_second_avcc)), explicit)
+        .err()
+        .unwrap();
+    for (error, explicit) in [(automatic, false), (requested, true)] {
+        assert!(matches!(error, Mp4AdapterError::DecodeTrack(_)));
+        assert!(matches!(
+            find_source::<H264CodecError>(&error),
+            Some(H264CodecError::UnknownAvcDecoderConfigurationVersion(7))
+        ));
+        let report = DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "mp4.h264");
+        assert_eq!(report.frames().len(), 2);
+        assert!(
+            report.frames()[0]
+                .location()
+                .file()
+                .ends_with("demux/tracks.rs")
+        );
+        let detail = report.to_string();
+        assert!(
+            detail.contains(&format!("track_id=1 handler=video explicit={explicit}")),
+            "{detail}"
+        );
+        assert!(detail.contains("description_index=2"));
+        assert!(!detail.contains("PRIVATE"));
+    }
+    let audio = Mp4DemuxConfig {
+        include_video: false,
+        ..Default::default()
+    };
+    let error = Mp4Demuxer::open(Cursor::new(&invalid), audio)
+        .err()
+        .unwrap();
+    assert_eq!(
+        DiagnosticReport::capture(&error).code(),
+        "mp4.invalid_sample_table"
+    );
+    let none = Mp4DemuxConfig {
+        include_video: false,
+        include_audio: false,
+        ..Default::default()
+    };
+    assert!(matches!(
+        Mp4Demuxer::open(Cursor::new(&invalid), none),
+        Err(Mp4AdapterError::NoSupportedTracks)
+    ));
+    assert!(!logs.contents().contains("mp4.select_tracks"));
+}
+
+#[test]
+fn automatic_selection_tries_each_bad_track_once_then_uses_a_disabled_fallback() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let init = edit_init(1, |movie| {
+        let mut fallback = movie.tracks[0].clone();
+        fallback.tkhd.track_id = 3;
+        fallback.tkhd.full_header.flags &= !mp4_formats::boxes::TrackHeaderFlags::ENABLED;
+        movie.tracks.push(fallback);
+        break_second_avcc(movie);
+    });
+    let demux = Mp4Demuxer::open(Cursor::new(&init), Mp4DemuxConfig::default()).unwrap();
+    assert_eq!(demux.file_info().video_track_id, Some(3));
+    assert_eq!(demux.file_info().audio_track_id, Some(2));
+    let output = logs.contents();
+    assert_eq!(output.matches("mp4.select_tracks").count(), 1, "{output}");
+    assert!(
+        output.contains("mp4.h264") && output.contains("skipped=1"),
+        "{output}"
+    );
+    assert!(!output.contains("PRIVATE"));
 }
 
 fn two_byte_idr() -> Vec<u8> {
