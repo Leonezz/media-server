@@ -124,8 +124,11 @@ impl RtmpClientEngine {
             RtmpUserMessageBody::Video { payload } => (FLVTagType::Video, payload),
             RtmpUserMessageBody::MetaData { payload } => (FLVTagType::Script, payload),
             RtmpUserMessageBody::Aggregate { payload } => {
-                for tag in flv_adapter::aggregate_tags(timestamp, payload) {
-                    let (kind, timestamp, body) = tag?;
+                for (index, tag) in flv_adapter::aggregate_tags(timestamp, payload).enumerate() {
+                    let (kind, timestamp, body) = tag.ctx(RtmpClientError::FlvFormat, |_| {
+                        frame!("rtmp.aggregate", index, timestamp_ms = timestamp)
+                            .with_reason(yams_diagnostics::reason!("rtmp.invalid_aggregate"))
+                    })?;
                     self.handle_inbound_media_tag(now, kind, timestamp, body, units, tap)?;
                 }
                 return Ok(());

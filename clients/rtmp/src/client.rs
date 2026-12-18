@@ -6,10 +6,11 @@ use std::{
 };
 
 use client_utils::{
-    dial::{
-        ConnectedStream, Dialer, PendingWrite, TransportStream, wait_protocol_timer, write_step,
+    dial::{ConnectedStream, Dialer, PendingWrite, wait_protocol_timer, write_step},
+    errors::ClientUtilsError,
+    sink::{
+        ClientControl, DeliveryDriver, DeliveryProgress, FrameSink, SessionOptions, settle_delivery,
     },
-    sink::{ClientControl, DeliveryDriver, DeliveryProgress, FrameSink},
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
 };
@@ -19,6 +20,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
 };
+use yams_diagnostics::{Diagnostic, log_failure};
 
 use crate::{
     engine::{
@@ -32,7 +34,7 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct RtmpClientConfig {
-    pub session: client_utils::sink::SessionOptions,
+    pub session: SessionOptions,
     pub connect_timeout: Duration,
     pub play_buffer_length_ms: u32,
     pub publishing_type: String,
@@ -163,147 +165,128 @@ impl<T: WireTap> RtmpClient<T> {
         let mut reconnect_tc_url = None;
         let mut rx_scratch = vec![0u8; 16 * 1024];
         let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
-        let mut drain = true;
-
-        // Keep at most one unsubmitted frame. Resume decoding buffered
-        // chunks before issuing a new socket read.
-        let mut pending = None;
-        loop {
-            if session.cancellation.is_cancelled() {
-                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
-            }
-            if pending
-                .as_ref()
-                .is_some_and(|item| delivery.can_accept(item))
-            {
-                delivery.offer(pending.take().unwrap())?;
-            }
-            if pending.is_none() {
-                let now = Instant::now();
-                let mut stream_ended = false;
-                while let Some(ev) = engine.step(
-                    now,
-                    current_epoch_ms(),
-                    &c1_entropy,
-                    &c2_entropy,
-                    &mut self.tap,
-                )? {
-                    match ev {
-                        RtmpClientEvent::HandshakeCompleted { mode } => {
-                            handshake_mode = Some(mode);
-                        }
-                        RtmpClientEvent::PlayStarted { stream_id } => {
-                            active_stream_id = Some(stream_id);
-                        }
-                        RtmpClientEvent::MediaFrame(item) => {
-                            if matches!(&item.frame, MediaFrame::Metadata { metadata, .. } if metadata.video_codec.is_some())
-                            {
-                                delivery.set_video_track(true);
-                            }
-                            if !delivery.can_accept(&item) {
-                                pending = Some(item);
-                                break;
-                            }
-                            delivery.offer(item)?;
-                        }
-                        RtmpClientEvent::ReconnectRequested { tc_url } => {
-                            reconnect_tc_url = tc_url;
-                        }
-                        RtmpClientEvent::StreamEnded { .. } => {
-                            stream_ended = true;
-                        }
-                        RtmpClientEvent::Connected | RtmpClientEvent::PublishStarted { .. } => {}
-                    }
-                }
-                if stream_ended || engine.phase() == RtmpClientPhase::Closed {
-                    break;
-                }
-            }
-            let deadline = engine.poll_timeout();
-            let setup = (!engine.is_playing()).then_some(setup_deadline);
-            tokio::select! {
-                _ = flush.stalled(write_timeout), if flush.is_pending() && !engine.has_pending_outbound() => {
-                    return Err(RtmpClientError::WriteStallTimeout(write_timeout));
-                }
-                _=session.cancellation.cancelled()=> {
-                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
-                }
-                maybe_ctrl = recv_control(&mut control_rx) => {
-                    if let Some(ClientControl::Stop) = maybe_ctrl {
-                        engine.initiate_close(Instant::now(), &mut self.tap)?;
-                        if let Err(
-                            err @ RtmpClientError::ClientUtils(
-                                client_utils::errors::ClientUtilsError::Cancelled,
-                            ),
-                        ) = session.until_cancelled(finish(&mut engine, &mut transport)).await
-                        {
-                            return Err(err);
-                        }
-                        drain = false;
-                        break;
-                    }
-                }
-                result = write_step(&mut transport, engine.out_buf()), if engine.has_pending_outbound() || flush.is_pending() => {
-                    let written = result?;
-                    flush.complete();
-                    if let Some(n) = written {
-                        engine.on_outbound_written(Instant::now(), n);
-                        flush.start();
-                    }
-                }
-                result=delivery.progress()=>{
-                    if result?==DeliveryProgress::ConsumerClosed {
-                        engine.initiate_close(Instant::now(),&mut self.tap)?;
-                        if let Err(
-                            err @ RtmpClientError::ClientUtils(
-                                client_utils::errors::ClientUtilsError::Cancelled,
-                            ),
-                        ) = session.until_cancelled(finish(&mut engine, &mut transport)).await
-                        {
-                            return Err(err);
-                        }
-                        drain=false;
-                        break;
-                    }
-                }
-                timer = wait_protocol_timer(deadline, setup) => {
-                    timer?;
-                    if let Some(kind) = engine.handle_timeout(Instant::now()) {
-                        return Err(match kind {
-                            RtmpClientTimeout::ReadIdle => {
-                                RtmpClientError::ReadIdleTimeout(self.config.engine.read_timeout)
-                            }
-                            RtmpClientTimeout::WriteStall => {
-                                RtmpClientError::WriteStallTimeout(self.config.engine.write_timeout)
-                            }
-                        });
-                    }
-                }
-                read_res = reader.read(&mut rx_scratch), if pending.is_none() => {
-                    let n = read_res?;
-                    if n == 0 {
-                        engine.finish_play_input()?;
-                        break;
-                    }
-                    let now = Instant::now();
-                    engine.feed_inbound(now, &rx_scratch[..n]);
-                }
-            }
+        enum PlayEnd {
+            Eof,
+            Stopped,
         }
-
-        if drain {
-            let finish_media = delivery.drain(false);
-            tokio::pin!(finish_media);
+        let input: RtmpClientResult<PlayEnd> = async {
+            // Keep at most one unsubmitted frame. Resume decoding buffered
+            // chunks before issuing a new socket read.
+            let mut pending = None;
             loop {
+                if session.cancellation.is_cancelled() {
+                    return Err(ClientUtilsError::Cancelled.into());
+                }
+                if pending
+                    .as_ref()
+                    .is_some_and(|item| delivery.can_accept(item))
+                {
+                    delivery.offer(pending.take().unwrap())?;
+                }
+                if pending.is_none() {
+                    let now = Instant::now();
+                    let mut stream_ended = false;
+                    while let Some(ev) = engine.step(
+                        now,
+                        current_epoch_ms(),
+                        &c1_entropy,
+                        &c2_entropy,
+                        &mut self.tap,
+                    )? {
+                        match ev {
+                            RtmpClientEvent::HandshakeCompleted { mode } => {
+                                handshake_mode = Some(mode);
+                            }
+                            RtmpClientEvent::PlayStarted { stream_id } => {
+                                active_stream_id = Some(stream_id);
+                            }
+                            RtmpClientEvent::MediaFrame(item) => {
+                                if matches!(&item.frame, MediaFrame::Metadata { metadata, .. } if metadata.video_codec.is_some())
+                                {
+                                    delivery.set_video_track(true);
+                                }
+                                if !delivery.can_accept(&item) {
+                                    pending = Some(item);
+                                    break;
+                                }
+                                delivery.offer(item)?;
+                            }
+                            RtmpClientEvent::ReconnectRequested { tc_url } => {
+                                reconnect_tc_url = tc_url;
+                            }
+                            RtmpClientEvent::StreamEnded { .. } => {
+                                stream_ended = true;
+                            }
+                            RtmpClientEvent::Connected | RtmpClientEvent::PublishStarted { .. } => {}
+                        }
+                    }
+                    if stream_ended || engine.phase() == RtmpClientPhase::Closed {
+                        break;
+                    }
+                }
+                let deadline = engine.poll_timeout();
+                let setup = (!engine.is_playing()).then_some(setup_deadline);
                 tokio::select! {
-                    biased;
-                    _=session.cancellation.cancelled()=>{
-                        return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
-                    },
-                    ctrl=recv_control(&mut control_rx)=>if ctrl==Some(ClientControl::Stop){break},
-                    result=&mut finish_media=>{result?;break}
+                    _ = flush.stalled(write_timeout), if flush.is_pending() && !engine.has_pending_outbound() => {
+                        return Err(RtmpClientError::WriteStallTimeout(write_timeout));
+                    }
+                    _ = session.cancellation.cancelled() => {
+                        return Err(ClientUtilsError::Cancelled.into());
+                    }
+                    maybe_ctrl = recv_control(&mut control_rx) => {
+                        if let Some(ClientControl::Stop) = maybe_ctrl {
+                            return Ok(PlayEnd::Stopped);
+                        }
+                    }
+                    result = write_step(&mut transport, engine.out_buf()), if engine.has_pending_outbound() || flush.is_pending() => {
+                        let written = result?;
+                        flush.complete();
+                        if let Some(n) = written {
+                            engine.on_outbound_written(Instant::now(), n);
+                            flush.start();
+                        }
+                    }
+                    result = delivery.progress() => {
+                        if result? == DeliveryProgress::ConsumerClosed {
+                            return Ok(PlayEnd::Stopped);
+                        }
+                    }
+                    timer = wait_protocol_timer(deadline, setup) => {
+                        timer?;
+                        if let Some(kind) = engine.handle_timeout(Instant::now()) {
+                            return Err(match kind {
+                                RtmpClientTimeout::ReadIdle => {
+                                    RtmpClientError::ReadIdleTimeout(self.config.engine.read_timeout)
+                                }
+                                RtmpClientTimeout::WriteStall => {
+                                    RtmpClientError::WriteStallTimeout(self.config.engine.write_timeout)
+                                }
+                            });
+                        }
+                    }
+                    read_res = reader.read(&mut rx_scratch), if pending.is_none() => {
+                        let n = read_res?;
+                        if n == 0 {
+                            engine.finish_play_input()?;
+                            break;
+                        }
+                        let now = Instant::now();
+                        engine.feed_inbound(now, &rx_scratch[..n]);
+                    }
                 }
             }
+
+            Ok(PlayEnd::Eof)
+        }
+        .await;
+
+        if matches!(input, Ok(PlayEnd::Stopped)) {
+            stop(session, &mut engine, &mut transport, &mut self.tap).await?;
+        } else {
+            let drained = session
+                .until_stopped(&mut control_rx, delivery.drain(false))
+                .await;
+            settle_delivery("rtmp.drain", input.map(drop), drained)?;
         }
         Ok(RtmpSessionReport {
             is_tls: engine.target().is_tls,
@@ -382,7 +365,7 @@ impl<T: WireTap> RtmpClient<T> {
 
         loop {
             if session.cancellation.is_cancelled() {
-                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                return Err(ClientUtilsError::Cancelled.into());
             }
             let deadline = engine.poll_timeout();
             let setup = (!engine.is_publishing()).then_some(setup_deadline);
@@ -392,19 +375,11 @@ impl<T: WireTap> RtmpClient<T> {
                     return Err(RtmpClientError::WriteStallTimeout(write_timeout));
                 }
                 _ = session.cancellation.cancelled() => {
-                    return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
+                    return Err(ClientUtilsError::Cancelled.into());
                 }
                 maybe_ctrl = recv_control(&mut control_rx) => {
                     if let Some(ClientControl::Stop) = maybe_ctrl {
-                        engine.initiate_close(Instant::now(), &mut self.tap)?;
-                        if let Err(
-                            err @ RtmpClientError::ClientUtils(
-                                client_utils::errors::ClientUtilsError::Cancelled,
-                            ),
-                        ) = session.until_cancelled(finish(&mut engine, &mut transport)).await
-                        {
-                            return Err(err);
-                        }
+                        stop(session, &mut engine, &mut transport, &mut self.tap).await?;
                         break;
                     }
                 }
@@ -499,39 +474,49 @@ impl<T: WireTap> RtmpClient<T> {
 }
 
 async fn drain_outbound_until_stopped(
-    session: &client_utils::sink::SessionOptions,
+    session: &SessionOptions,
     control_rx: &mut Option<&mut mpsc::Receiver<ClientControl>>,
     engine: &mut RtmpClientEngine,
     transport: &mut (impl tokio::io::AsyncWrite + Unpin),
     idle: Duration,
 ) -> RtmpClientResult<()> {
-    let draining = drain_outbound(engine, transport, idle);
-    tokio::pin!(draining);
-    loop {
-        tokio::select! {
-            biased;
-            _ = session.cancellation.cancelled() => {
-                return Err(client_utils::errors::ClientUtilsError::Cancelled.into());
-            }
-            ctrl = recv_control(control_rx) => {
-                if ctrl == Some(ClientControl::Stop) {
-                    return Ok(());
-                }
-            }
-            res = &mut draining => return res,
-        }
-    }
+    session
+        .until_stopped(control_rx, drain_outbound(engine, transport, idle))
+        .await
+        .map(drop)
 }
 
-async fn finish(
+async fn stop(
+    session: &SessionOptions,
     engine: &mut RtmpClientEngine,
-    transport: &mut tokio::io::WriteHalf<TransportStream>,
+    transport: &mut (impl tokio::io::AsyncWrite + Unpin),
+    tap: &mut impl WireTap,
 ) -> RtmpClientResult<()> {
+    engine.initiate_close(Instant::now(), tap)?;
     // Explicit Stop is bounded even if the peer is making slow progress.
     let limit = Duration::from_secs(2);
-    tokio::time::timeout(limit, drain_outbound(engine, transport, limit))
-        .await
-        .map_err(|_| RtmpClientError::WriteStallTimeout(limit))?
+    let result = session
+        .until_cancelled(async {
+            tokio::time::timeout(limit, drain_outbound(engine, transport, limit))
+                .await
+                .map_err(|_| RtmpClientError::WriteStallTimeout(limit))?
+        })
+        .await;
+    match result {
+        Err(error @ RtmpClientError::ClientUtils(ClientUtilsError::Cancelled)) => Err(error),
+        Err(error) => {
+            log_failure!(
+                WARN,
+                "rtmp.stop",
+                &error,
+                error.diagnostic_or("rtmp.stop"),
+                "failed to flush RTMP teardown after Stop",
+                pending_bytes = engine.out_buf().len()
+            );
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 async fn drain_outbound(
@@ -597,6 +582,140 @@ async fn recv_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn accepted_audio_survives_tcp_truncation_and_a_malformed_sibling_tag() {
+        use amf_formats::Version;
+        use client_utils::sink::SequencedMediaFrame;
+        use rtmp_formats::chunk::writer::Writer;
+        use tokio_util::bytes::Bytes;
+
+        for aggregate in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("rtmp://{}/live/test", listener.local_addr().unwrap());
+            let peer = async {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut intro = [0; crate::handshake::RTMP_C0C1_LEN];
+                tcp.read_exact(&mut intro).await.unwrap();
+                let mut response = vec![0; crate::handshake::RTMP_S0S1S2_LEN];
+                response[0] = 3;
+                let mut writer = Writer::new();
+                writer
+                    .write_connect_response(
+                        true,
+                        1.0,
+                        "test",
+                        31.0,
+                        "NetConnection.Connect.Success",
+                        "status",
+                        "ok",
+                        Version::Amf0,
+                    )
+                    .unwrap();
+                writer
+                    .write_create_stream_response(true, 2.0, None, 1.0)
+                    .unwrap();
+                writer
+                    .write_on_status_response(
+                        "status",
+                        "NetStream.Play.Start",
+                        "ok",
+                        Version::Amf0,
+                        None,
+                    )
+                    .unwrap();
+                if aggregate {
+                    response.extend_from_slice(writer.buffer());
+                    // Type 22: an AAC config followed by a one-byte FLV tag header.
+                    response.extend_from_slice(&[4, 0, 0, 0, 0, 0, 20, 22, 1, 0, 0, 0]);
+                    response.extend_from_slice(&[
+                        8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0xaf, 0, 0x12, 8, 0, 0, 0, 15, 9,
+                    ]);
+                } else {
+                    writer
+                        .write_audio_on_stream(1, Bytes::from_static(&[0xaf, 0, 0x12, 8]), 0)
+                        .unwrap();
+                    response.extend_from_slice(writer.buffer());
+                    response.extend_from_slice(&[3, 0]); // incomplete next chunk
+                }
+                tcp.write_all(&response).await.unwrap();
+                tcp.shutdown().await.unwrap();
+                let _ = tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await;
+            };
+            let client = RtmpClient::new(RtmpClientConfig {
+                session: SessionOptions::ordered(),
+                ..Default::default()
+            });
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut sink = Box::pin(futures::sink::unfold(
+                tx,
+                |tx, item: SequencedMediaFrame| async move {
+                    tokio::task::yield_now().await;
+                    tx.send(item.frame_seq).await.unwrap();
+                    Ok::<_, ClientUtilsError>(tx)
+                },
+            ));
+            let ((), result) = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(peer, client.pull_into_sink(&url, &mut sink))
+            })
+            .await
+            .unwrap();
+            if aggregate {
+                assert!(
+                    matches!(result, Err(RtmpClientError::FlvFormat(_))),
+                    "{result:?}"
+                );
+                let report =
+                    yams_diagnostics::DiagnosticReport::capture(result.as_ref().unwrap_err());
+                assert!(report.to_string().contains("index=1"), "{report}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(RtmpClientError::UnexpectedEof("partial chunk or message"))
+                    ),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(rx.try_recv().unwrap(), 0);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_reports_a_failed_close_once_without_changing_the_stop_result() {
+        let logs = yams_diagnostics::testing::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut engine = RtmpClientEngine::new(
+            RtmpTargetUrl::parse("rtmp://localhost/live/PRIVATE").unwrap(),
+            RtmpClientMode::publish_live(),
+            Default::default(),
+            Instant::now(),
+        );
+        engine
+            .step(Instant::now(), 0, &[0; 1528], &[0; 1528], &mut NoopTap)
+            .unwrap();
+        let (mut writer, peer) = tokio::io::duplex(8);
+        drop(peer);
+        stop(
+            &SessionOptions::default(),
+            &mut engine,
+            &mut writer,
+            &mut NoopTap,
+        )
+        .await
+        .unwrap();
+        let output = logs.contents();
+        assert_eq!(output.matches("rtmp.stop").count(), 1, "{output}");
+        assert!(output.contains("io.broken_pipe"), "{output}");
+        assert!(!output.contains("PRIVATE"), "{output}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn final_write_renews_on_partial_progress_and_fails_on_a_stall() {
         for stalled in [false, true] {
@@ -653,7 +772,7 @@ mod tests {
                 .step(Instant::now(), 0, &[0; 1528], &[0; 1528], &mut NoopTap)
                 .unwrap();
             let (mut writer, _stalled_peer) = tokio::io::duplex(64);
-            let session = client_utils::sink::SessionOptions::default();
+            let session = SessionOptions::default();
             let cancel = session.cancellation.clone();
             let start = tokio::time::Instant::now();
             tokio::spawn(async move {
@@ -672,7 +791,7 @@ mod tests {
             .expect_err("CancellationToken must return Err(Cancelled)");
             assert!(matches!(
                 err,
-                RtmpClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
+                RtmpClientError::ClientUtils(ClientUtilsError::Cancelled)
             ));
             assert_eq!(start.elapsed(), Duration::from_millis(25));
         }
@@ -689,7 +808,7 @@ mod tests {
                 .step(Instant::now(), 0, &[0; 1528], &[0; 1528], &mut NoopTap)
                 .unwrap();
             let (mut writer, _stalled_peer) = tokio::io::duplex(64);
-            let session = client_utils::sink::SessionOptions::default();
+            let session = SessionOptions::default();
             let (ctrl_tx, mut ctrl_rx) = mpsc::channel(2);
             let start = tokio::time::Instant::now();
             tokio::spawn(async move {
