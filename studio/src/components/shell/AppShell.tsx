@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { Button, Popover, PopoverContent, PopoverTrigger } from '@/components/ui/primitives';
 import { resolveEndpoints } from '@/core/api-client';
-import { validHttpBase } from '@/core/media/media-request';
+import { currentStreamRoute, streamHref, validHttpBase } from '@/core/media/media-request';
 import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { CommandPalette } from './CommandPalette';
@@ -70,7 +70,7 @@ export function AppShell() {
 
   const defaultStreamHref =
     activeStreams.length > 0
-      ? `/streams/${activeStreams[0].snapshot.app}/${activeStreams[0].snapshot.stream_name}`
+      ? streamHref(activeStreams[0].snapshot.app, activeStreams[0].snapshot.stream_name)
       : '/streams/live/camera_01';
 
   return (
@@ -242,15 +242,7 @@ export function AppShell() {
             variant="primary"
             size="sm"
             onClick={() => {
-              const match = location.pathname.match(/^\/streams\/([^/]+)\/([^/]+)/);
-              if (match) {
-                openDrawer({
-                  app: decodeURIComponent(match[1]),
-                  stream: decodeURIComponent(match[2]),
-                });
-              } else {
-                openDrawer();
-              }
+              openDrawer(currentStreamRoute(location.pathname) ?? undefined);
             }}
           >
             <Plus className="w-3.5 h-3.5" />
@@ -287,9 +279,9 @@ export function AppShell() {
             {!collapsed && activeStreams.length > 0 && (
               <div className="ml-4 pl-2.5 border-l border-zinc-800 space-y-0.5 py-1">
                 {activeStreams.map((st) => {
-                  const href = `/streams/${st.snapshot.app}/${st.snapshot.stream_name}`;
+                  const href = streamHref(st.snapshot.app, st.snapshot.stream_name);
                   const isCur = location.pathname === href;
-                  const stalling = st.snapshot.ingest_stall.current_freeze_ms > 0;
+                  const stalling = (st.snapshot.ingest_stall?.current_freeze_ms ?? 0) > 0;
                   return (
                     <button
                       key={st.meta.key}
@@ -305,7 +297,7 @@ export function AppShell() {
                       <span
                         className={cn(
                           'w-1.5 h-1.5 rounded-full shrink-0',
-                          stalling ? 'bg-rose-500' : 'bg-emerald-400',
+                          stalling ? 'bg-rose-500' : st.snapshot.ingest_stall ? 'bg-emerald-400' : 'bg-zinc-500',
                         )}
                       />
                     </button>

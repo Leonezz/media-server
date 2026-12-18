@@ -32,6 +32,7 @@ export interface MonitoringEndpointsInfo {
 export interface ServerProtocolsInfo {
   version: string;
   http: ProtocolEndpointInfo;
+  http_media?: { playback: string[]; publish: string[] };
   rtmp: ProtocolEndpointInfo;
   rtsp: ProtocolEndpointInfo;
   webrtc_udp: ProtocolEndpointInfo;
@@ -40,7 +41,27 @@ export interface ServerProtocolsInfo {
   monitoring?: MonitoringEndpointsInfo;
 }
 
+export interface DeliverySnapshot {
+  requests: number;
+  requests_per_sec: number;
+  request_errors: number;
+  cancelled_before_headers: number;
+  active_bodies: number;
+  body_bytes: number;
+  body_kbps: number;
+  first_byte: LatencyStats;
+  completed: number;
+  failed: number;
+  dropped: number;
+  grant_expired: number;
+  shutdown: number;
+  timed_out: number;
+}
+
+export type HttpOutputs = Record<'httpflv' | 'httpfmp4' | 'hls' | 'dash', DeliverySnapshot>;
+
 export interface OverviewReport {
+  http_delivery?: HttpOutputs;
   uptime_ms: number;
   active_nodes_by_kind: Record<string, number>;
   closed_archived_nodes: number;

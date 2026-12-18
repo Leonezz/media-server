@@ -4,7 +4,11 @@ import { ArrowRight, LayoutGrid, List, Play, Plus, Search } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { InteractiveSeriesChart, Sparkline } from '@/components/shared/TelemetryWidgets';
 import { ringSeriesStore } from '@/core/ring-series';
+import { parseStreamKey, streamHref } from '@/core/media/media-request';
 import { useStudioStore } from '@/core/store';
+import { summarizeSessions } from '@/domains/telemetry';
+import { subscriptionCounts } from '@/domains/association';
+import { DeliveryTable } from '@/domains/cmaf-inspector';
 import {
   cn,
   formatDurationMs,
@@ -17,6 +21,7 @@ export function OverviewPage() {
   const navigate = useNavigate();
   const overview = useStudioStore((s) => s.overview);
   const streams = useStudioStore((s) => s.streams);
+  const sessions = useStudioStore((s) => s.sessions);
   const events = useStudioStore((s) => s.events);
   const openDrawer = useStudioStore((s) => s.openDrawer);
   const requestStreamPlay = useStudioStore((s) => s.requestStreamPlay);
@@ -50,8 +55,8 @@ export function OverviewPage() {
       if (selectedApp !== 'all' && st.snapshot.app !== selectedApp) return false;
       if (
         onlyStall &&
-        st.snapshot.ingest_stall.current_freeze_ms === 0 &&
-        st.snapshot.ingest_stall.stall_ratio_60s < 0.01
+        (!st.snapshot.ingest_stall || (st.snapshot.ingest_stall.current_freeze_ms === 0 &&
+        st.snapshot.ingest_stall.stall_ratio_60s < 0.01))
       ) {
         return false;
       }
@@ -69,43 +74,46 @@ export function OverviewPage() {
     [activeStreams],
   );
 
-  const activeSessionCount = useMemo(() => {
-    if (!overview) return 0;
-    return Object.entries(overview.active_nodes_by_kind)
-      .filter(([k]) => k !== 'stream' && k !== 'stun_server')
-      .reduce((acc, [, v]) => acc + v, 0);
-  }, [overview]);
+  const { sessionCount, distribution, windows, outKbps } = useMemo(
+    () => summarizeSessions(overview, sessions), [overview, sessions],
+  );
+  const sampled = !overview || activeStreams.length < (overview.active_nodes_by_kind.stream ?? 0)
+    || sessions.filter(n => n.lifecycle.state === 'active').length <
+      Object.entries(overview.active_nodes_by_kind).reduce((n, [k,v]) => n + (k === 'stream' ? 0 : v), 0);
+  const scope = !overview ? '当前可见范围' : sampled ? '部分采样' : '全服';
+  const delivery = overview?.http_delivery;
+  const activeBodies = delivery && Object.values(delivery).reduce((sum, d) => sum + d.active_bodies, 0);
 
   return (
-    <div className="h-full flex flex-col p-4 gap-3.5 overflow-hidden">
+    <div className="h-full flex flex-col p-4 gap-3.5 overflow-y-auto">
       {/* ==================== 1. KPI Strip ==================== */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 shrink-0">
         <KpiCard
           label="服务运行时长"
           value={overview ? formatDurationMs(overview.uptime_ms) : '-'}
-          sub="yam_server 在线"
+          sub={overview ? "yam_server 在线" : "全服概览不可用"}
         />
         <KpiCard
           label="活跃流"
-          value={String(activeStreams.length)}
+          value={String(overview?.active_nodes_by_kind.stream ?? activeStreams.length)}
           sub={`命名空间: ${appNamespaces.length || 0}`}
           valueClass="text-sky-400"
         />
         <KpiCard
-          label="活跃协议会话"
-          value={String(activeSessionCount)}
-          sub={`WebRTC ${overview?.active_nodes_by_kind.webrtc_session ?? 0} · RTMP ${overview?.active_nodes_by_kind.rtmp_session ?? 0} · RTSP ${overview?.active_nodes_by_kind.rtsp_session ?? 0} · FLV ${overview?.active_nodes_by_kind.httpflv_session ?? 0}`}
+          label={overview ? '活跃协议会话' : '当前可见会话'}
+          value={String(sessionCount)}
+          sub={`另有 ${windows} 个共享打包器`}
         />
         <KpiCard
-          label="全服入站总码率"
+          label={scope + "入站码率"}
           value={formatKbps(totalIngestKbps)}
           sub="音视频聚合吞吐"
           valueClass="text-emerald-400"
         />
         <KpiCard
           label="近期告警 / 错误"
-          value={`${overview?.recent_warn_events ?? 0} / ${overview?.recent_error_events ?? 0}`}
-          sub={`总事件: ${overview?.total_events_emitted ?? 0}`}
+          value={overview ? `${overview.recent_warn_events} / ${overview.recent_error_events}` : "—"}
+          sub={overview ? `累计 ${overview.total_events_emitted} 条事件` : "无全局事件统计"}
           valueClass={
             (overview?.recent_error_events ?? 0) > 0
               ? 'text-rose-400'
@@ -119,12 +127,12 @@ export function OverviewPage() {
           value={
             overview?.cpu
               ? `${overview.cpu.total_cpu_pct.toFixed(1)}%`
-              : `${overview?.closed_archived_nodes ?? 0}`
+              : "—"
           }
           sub={
             overview?.cpu
               ? `U ${overview.cpu.user_cpu_pct.toFixed(1)}% · S ${overview.cpu.system_cpu_pct.toFixed(1)}% · RSS ${(overview.cpu.rss_bytes / 1048576).toFixed(0)}M`
-              : `归档节点: ${overview?.closed_archived_nodes ?? 0} (点此看剖析)`
+              : "暂无进程采样"
           }
           valueClass={overview?.cpu ? 'text-amber-300' : 'text-zinc-100'}
           onClick={() => navigate('/history?tab=cpu')}
@@ -135,25 +143,11 @@ export function OverviewPage() {
       {(() => {
         const gRing = ringSeriesStore.get('overview:global');
         const gExp = gRing ? gRing.exportSeries(300) : { timestamps: [], metrics: {} };
-        const byKind = overview?.active_nodes_by_kind ?? {};
-        const protoCounts = [
-          { label: 'WebRTC', count: byKind.webrtc_session ?? 0, color: '#38bdf8' },
-          { label: 'RTMP', count: byKind.rtmp_session ?? 0, color: '#fb923c' },
-          { label: 'RTSP', count: byKind.rtsp_session ?? 0, color: '#a78bfa' },
-          { label: 'HTTP-FLV', count: byKind.httpflv_session ?? 0, color: '#2dd4bf' },
-          {
-            label: 'TURN',
-            count: (byKind.turn_allocation ?? 0) + (byKind.turn_client ?? 0),
-            color: '#e879f9',
-          },
-        ];
-        const totalProto = Math.max(1, protoCounts.reduce((a, b) => a + b.count, 0));
-
         return (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 shrink-0">
             <div className="lg:col-span-8">
               <InteractiveSeriesChart
-                title="全服上下行实时吞吐曲线 (拖拽框选缩放 / 单击标签筛选)"
+                title={scope + "实时吞吐 · 出站 " + formatKbps(outKbps)}
                 timestamps={gExp.timestamps}
                 height={92}
                 series={[
@@ -180,20 +174,20 @@ export function OverviewPage() {
             <div className="lg:col-span-4 p-3 rounded-lg bg-[#111114] border border-zinc-800/90 flex flex-col justify-between text-xs">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-zinc-200">活跃协议会话分布</span>
-                <span className="text-[11px] text-zinc-500 mono-num">共 {activeSessionCount} 路</span>
+                <span className="text-[11px] text-zinc-500 mono-num">共 {sessionCount} 路</span>
               </div>
 
               {/* Stacked Distribution Bar */}
               <div className="h-3 rounded-full bg-zinc-900 border border-zinc-800 overflow-hidden flex my-2">
-                {activeSessionCount === 0 ? (
+                {sessionCount === 0 ? (
                   <div className="w-full bg-zinc-800/40" />
                 ) : (
-                  protoCounts.map((p) =>
+                  distribution.map((p) =>
                     p.count > 0 ? (
                       <div
-                        key={p.label}
+                        key={p.kind}
                         style={{
-                          width: `${(p.count / totalProto) * 100}%`,
+                          width: `${(p.count / sessionCount) * 100}%`,
                           backgroundColor: p.color,
                         }}
                         title={`${p.label}: ${p.count}`}
@@ -204,9 +198,10 @@ export function OverviewPage() {
                 )}
               </div>
 
-              <div className="grid grid-cols-3 gap-y-1.5 gap-x-2 mono-num text-[11px]">
-                {protoCounts.map((p) => (
-                  <div key={p.label} className="flex items-center justify-between gap-1">
+              <div className="grid grid-cols-2 gap-y-1.5 gap-x-3 mono-num text-[11px]">
+                {sessionCount === 0 && <span className="text-zinc-500">暂无活跃媒体会话</span>}
+                {distribution.map((p) => (
+                  <div key={p.kind} className="flex items-center justify-between gap-1">
                     <span className="flex items-center gap-1 text-zinc-400 truncate">
                       <span
                         className="w-2 h-2 rounded-full shrink-0"
@@ -222,6 +217,19 @@ export function OverviewPage() {
           </div>
         );
       })()}
+
+      {delivery && (
+        <details className="shrink-0 rounded-lg border border-zinc-800 bg-[#111114] px-3 py-2 text-xs">
+          <summary className="cursor-pointer text-zinc-300">
+            <span className="font-medium">HTTP 媒体交付</span>
+            <span className="ml-3 text-zinc-400 mono-num">
+              {activeBodies} 个响应传输中 · HTTP-fMP4 {formatKbps(delivery.httpfmp4.body_kbps)}
+              {' · '}HLS {formatKbps(delivery.hls.body_kbps)} · DASH {formatKbps(delivery.dash.body_kbps)}
+            </span>
+          </summary>
+          <DeliveryTable outputs={delivery} />
+        </details>
+      )}
 
       {/* ==================== 2. Filter & Action Bar ==================== */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 shrink-0">
@@ -323,13 +331,14 @@ export function OverviewPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {filteredStreams.map((st) => {
                 const s = st.snapshot;
+                const { players, windows: packages } = subscriptionCounts(s.topology.subscribers);
                 const vc = s.video_config;
                 const ac = s.audio_config;
-                const freezeMs = s.ingest_stall.current_freeze_ms;
+                const freezeMs = s.ingest_stall?.current_freeze_ms ?? 0;
                 const spark =
-                  ringSeriesStore.get(`stream:${st.meta.key}`)?.latestValues('video_bitrate_kbps', 36) ??
+                  ringSeriesStore.get(`stream:${st.meta.key}`, st.meta.instance_id)?.latestValues('video_bitrate_kbps', 36) ??
                   [];
-                const href = `/streams/${encodeURIComponent(s.app)}/${encodeURIComponent(s.stream_name)}`;
+                const href = streamHref(s.app, s.stream_name);
 
                 return (
                   <div
@@ -356,7 +365,9 @@ export function OverviewPage() {
                           </span>
                         </div>
 
-                        {freezeMs > 0 ? (
+                        {!s.ingest_stall ? (
+                          <span className="text-[11px] text-zinc-400">暂无视频样本</span>
+                        ) : freezeMs > 0 ? (
                           <span className="px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 text-[11px] mono-num">
                             冻结 {freezeMs}ms
                           </span>
@@ -394,7 +405,7 @@ export function OverviewPage() {
 
                     <div className="pt-2.5 border-t border-zinc-800/80 flex items-center justify-between text-xs mono-num">
                       <span className="text-zinc-400">
-                        1 推流 → <b className="text-zinc-200">{s.topology.subscribers.length}</b> 拉流
+                        <b className="text-zinc-200">{players}</b> 直连拉流 · {packages} 打包器
                       </span>
                       <div className="flex items-center gap-2">
                         <button
@@ -430,17 +441,18 @@ export function OverviewPage() {
                     <th className="px-3.5 py-2.5">编码规格</th>
                     <th className="px-3.5 py-2.5">帧率</th>
                     <th className="px-3.5 py-2.5">码率</th>
-                    <th className="px-3.5 py-2.5">拉流数</th>
+                    <th className="px-3.5 py-2.5">直连拉流 / 打包器</th>
                     <th className="px-3.5 py-2.5">状态</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-900">
                   {filteredStreams.map((st) => {
                     const s = st.snapshot;
+                    const counts = subscriptionCounts(s.topology.subscribers);
                     return (
                       <tr
                         key={st.meta.key}
-                        onClick={() => navigate(`/streams/${encodeURIComponent(s.app)}/${encodeURIComponent(s.stream_name)}`)}
+                        onClick={() => navigate(streamHref(s.app, s.stream_name))}
                         className="hover:bg-zinc-900/60 cursor-pointer"
                       >
                         <td className="px-3.5 py-2.5 font-semibold text-zinc-100">{st.meta.key}</td>
@@ -456,9 +468,11 @@ export function OverviewPage() {
                         <td className="px-3.5 py-2.5 text-sky-300">
                           {formatKbps(s.video_bitrate_kbps)}
                         </td>
-                        <td className="px-3.5 py-2.5">{s.topology.subscribers.length}</td>
+                        <td className="px-3.5 py-2.5">{counts.players} / {counts.windows}</td>
                         <td className="px-3.5 py-2.5">
-                          {s.ingest_stall.current_freeze_ms > 0 ? (
+                          {!s.ingest_stall ? (
+                            <span className="text-zinc-400">暂无视频样本</span>
+                          ) : s.ingest_stall.current_freeze_ms > 0 ? (
                             <span className="text-rose-400">
                               冻结 {s.ingest_stall.current_freeze_ms}ms
                             </span>
@@ -490,10 +504,8 @@ export function OverviewPage() {
                 <div
                   key={ev.seq}
                   onClick={() => {
-                    if (ev.stream && ev.stream.includes('/')) {
-                      const [app, sname] = ev.stream.split('/');
-                      navigate(`/streams/${app}/${sname}`);
-                    }
+                    const route = ev.stream && parseStreamKey(ev.stream);
+                    if (route) navigate(streamHref(route.app, route.stream));
                   }}
                   className={cn(
                     'p-2 rounded-md bg-zinc-950/80 border border-zinc-800/80 space-y-0.5',

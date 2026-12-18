@@ -1,4 +1,4 @@
-import type { LatencyStats, StallStats } from './common';
+import type { HttpOutputs, LatencyStats, StallStats } from './common';
 
 // ============================================================================
 // Shared RTP Track Snapshots
@@ -165,7 +165,7 @@ export type WebRtcMediaModeSnapshot =
       tx_bitrate_kbps: number;
       pipeline_latency: LatencyStats;
       pli_freeze_recovery: LatencyStats;
-      delivery_stall: StallStats;
+      delivery_stall?: StallStats;
       available_layers?: string[];
       active_layer?: string;
       target_layer?: string;
@@ -254,7 +254,7 @@ export type RtspTrackDirectionSnapshot =
       direction: 'play';
       rtp?: RtpOutboundTrackSnapshot;
       pipeline_latency: LatencyStats;
-      delivery_stall: StallStats;
+      delivery_stall?: StallStats;
     };
 
 export interface RtspTrackSnapshot {
@@ -319,7 +319,7 @@ export type RtmpModeSnapshot =
       video_fps_tx: number;
       audio_fps_tx: number;
       pipeline_latency: LatencyStats;
-      delivery_stall: StallStats;
+      delivery_stall?: StallStats;
     };
 
 export interface RtmpSessionSnapshot {
@@ -336,6 +336,7 @@ export interface RtmpSessionSnapshot {
 // HTTP-FLV (`kind = "httpflv_session"`)
 // ============================================================================
 export interface HttpFlvSessionSnapshot {
+  publication_id?: string;
   stream_id: string;
   subscribe_id?: string;
   chunk_size: number;
@@ -353,7 +354,7 @@ export interface HttpFlvSessionSnapshot {
   audio_tags: number;
   script_tags: number;
   pipeline_latency: LatencyStats;
-  delivery_stall: StallStats;
+  delivery_stall?: StallStats;
   channel_closed_errors: number;
 }
 
@@ -474,6 +475,58 @@ export interface MoqSessionSnapshot {
   control: MoqControlSnapshot;
   bitrate_kbps: number;
   pipeline_latency: LatencyStats;
-  delivery_stall: StallStats;
+  delivery_stall?: StallStats;
   tracks: MoqTrackSnapshot[];
+}
+
+interface CmafTrackSnapshot {
+  stream_id: string;
+  publication_id?: string;
+  video_codec?: string;
+  audio_codec?: string;
+  video_frames: number;
+  audio_frames: number;
+}
+
+export interface CmafIngestSessionSnapshot extends CmafTrackSnapshot {
+  rx_bitrate_kbps: number;
+  rx_bytes_total: number;
+}
+
+export interface HttpFmp4SessionSnapshot extends CmafTrackSnapshot {
+  subscribe_id?: string;
+  has_video: boolean;
+  has_audio: boolean;
+  init_sent: boolean;
+  tx_bitrate_kbps: number;
+  tx_bytes_total: number;
+  chunks_sent: number;
+  pipeline_latency: LatencyStats;
+  delivery_stall?: StallStats;
+  channel_closed_errors: number;
+}
+
+export interface CmafPackagerSnapshot {
+  stream_id: string;
+  instance_id: string;
+  publication_id: string;
+  subscribe_id?: string;
+  layer?: string;
+  selected_layer?: string;
+  tracks: 'auto' | 'audio' | 'video';
+  has_video?: boolean;
+  has_audio?: boolean;
+  init_ready: boolean;
+  first_msn?: number;
+  current_msn: number;
+  latest_msn?: number;
+  latest_part?: { msn: number; part_index: number };
+  segments_produced: number;
+  parts_produced: number;
+  bytes_produced: number;
+  ended: boolean;
+  failed: boolean;
+  closed: boolean;
+  failure_reason?: string;
+  delivery: Pick<HttpOutputs, 'hls' | 'dash'>;
 }

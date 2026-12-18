@@ -1,36 +1,68 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NodeInspector } from '@/components/stream/NodeInspector';
+import { AccessError, type YamsApiClient } from '@/core/api-client';
+import { useStudioStore } from '@/core/store';
 import { cn, formatDurationMs, formatTimeClock, protocolBadgeStyle } from '@/lib/utils';
 import type { NodeReport } from '@/types/observability';
+import { selectArchive } from './diagnostics';
 
-export function ClosedArchiveTab({ closedNodes }: { closedNodes: NodeReport[] }) {
-  const [selectedClosedId, setSelectedClosedId] = useState<string | null>(null);
+export function ClosedArchiveTab({ closedNodes, client, instance, onSelect }: {
+  closedNodes: NodeReport[];
+  client: YamsApiClient | null;
+  instance: string | null;
+  onSelect: (instance: string) => void;
+}) {
+  const local = selectArchive(closedNodes, instance);
+  const missing = local ? null : instance;
+  const [lookup, setLookup] = useState<{
+    instance: string;
+    report: NodeReport | null;
+    error?: string;
+  } | null>(null);
 
-  const selectedNode = useMemo(
-    () =>
-      closedNodes.find((n) => `${n.meta.kind}:${n.meta.key}:${n.meta.id}` === selectedClosedId) ??
-      closedNodes[0] ??
-      null,
-    [closedNodes, selectedClosedId],
-  );
+  useEffect(() => {
+    setLookup(null);
+    if (!client || missing === null) return;
+    const controller = new AbortController();
+    const { generation } = useStudioStore.getState();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+    void client.fetchArchivedInstance(missing, signal)
+      .then(report => {
+        if (!controller.signal.aborted) setLookup({ instance: missing, report });
+      })
+      .catch(error => {
+        if (controller.signal.aborted) return;
+        if (error instanceof AccessError && error.status === 401) {
+          useStudioStore.getState().revokeAccess(generation, 401);
+          return;
+        }
+        setLookup({ instance: missing, report: null,
+          error: error instanceof AccessError ? '无权查看该归档实例' : '归档实例加载失败，请重试' });
+      });
+    return () => controller.abort();
+  }, [client, missing]);
+
+  const result = lookup?.instance === missing ? lookup : null;
+  const selectedNode = local ?? result?.report ?? null;
+  const rows = result?.report ? [result.report, ...closedNodes] : closedNodes;
+  const hint = !client ? '无权查看归档' : missing === null ? '选择左侧已关闭记录复盘断开前状态'
+    : !result ? '正在查询归档实例…' : result.error ?? '该归档实例不存在或已过期';
 
   return (
     <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3.5 min-h-0">
       <div className="lg:col-span-4 rounded-xl bg-[#111114] border border-zinc-800/90 overflow-y-auto p-2.5 space-y-2">
-        {closedNodes.length === 0 ? (
+        {rows.length === 0 ? (
           <div className="p-8 text-center text-xs text-zinc-500">当前暂无已关闭归档节点</div>
         ) : (
-          closedNodes.map((node) => {
-            const uid = `${node.meta.kind}:${node.meta.key}:${node.meta.id}`;
-            const isSel =
-              selectedNode &&
-              `${selectedNode.meta.kind}:${selectedNode.meta.key}:${selectedNode.meta.id}` === uid;
+          rows.map((node) => {
+            const uid = node.meta.instance_id;
+            const isSel = selectedNode?.meta.instance_id === uid;
             const closedLife = node.lifecycle.state === 'closed' ? node.lifecycle : null;
 
             return (
               <div
                 key={uid}
-                onClick={() => setSelectedClosedId(uid)}
+                onClick={() => onSelect(uid)}
                 className={cn(
                   'p-3 rounded-lg border cursor-pointer space-y-1 text-xs mono-num',
                   isSel
@@ -63,7 +95,7 @@ export function ClosedArchiveTab({ closedNodes }: { closedNodes: NodeReport[] })
       </div>
 
       <div className="lg:col-span-8 min-h-0">
-        <NodeInspector report={selectedNode} emptyHint="选择左侧已关闭记录复盘断开前状态" />
+        <NodeInspector key={selectedNode?.meta.instance_id} report={selectedNode} emptyHint={hint} />
       </div>
     </div>
   );

@@ -1,33 +1,49 @@
-import { moqNamespace, type StreamTarget, type TrackSelection } from './media-request';
+import { moqNamespace, type StreamTarget, type TrackSelection } from './media-request.ts';
 import {
   MSG_REQUEST_ERROR,
   MSG_SUBSCRIBE_OK,
   MoqStreamReader,
+  TRACK_DOES_NOT_EXIST,
   base64ToBytes,
-  connectMoqSession,
   decodeUtf8,
   encodeSubscribeRequest,
+  requestMoqTrack,
+  startMoqSession,
   tryDecodeVarInt,
+  type MoqSession,
   type MsfCatalogSnapshot,
-} from './moq-wire';
+} from './moq-wire.ts';
 
 export interface MoqPlayerHandle {
   stream: MediaStream;
   stop: () => Promise<void>;
 }
 
-export async function startMoqPlay(
-  opts: StreamTarget & { tracks?: TrackSelection },
-): Promise<MoqPlayerHandle> {
-  const receiveVideo = opts.tracks !== 'audio';
-  const receiveAudio = opts.tracks !== 'video';
+interface MoqPlayOptions extends StreamTarget {
+  tracks?: TrackSelection;
+  signal?: AbortSignal;
+  onDecoded?: (kind: 'video' | 'audio') => void;
+  onError?: (message: string) => void;
+}
+
+export function startMoqPlay(opts: MoqPlayOptions): Promise<MoqPlayerHandle> {
+  return startMoqSession(opts, session => preparePlayer(opts, session));
+}
+
+async function preparePlayer(opts: MoqPlayOptions, session: MoqSession) {
+  const { signal } = session;
+  const auto = (opts.tracks ?? 'auto') === 'auto';
+  const wantVideo = opts.tracks !== 'audio';
+  let receiveVideo = wantVideo;
+  const receiveAudio = opts.tracks !== 'video' && typeof AudioDecoder !== 'undefined';
   if (receiveVideo && typeof VideoDecoder === 'undefined') {
     throw new Error('当前浏览器不支持 WebCodecs VideoDecoder API');
   }
+  if (!receiveVideo && !receiveAudio) throw new Error('当前浏览器不支持 WebCodecs AudioDecoder API');
 
   const namespace = moqNamespace(opts);
-  const { wt } = await connectMoqSession(opts.httpBaseUrl);
-  let stopped = false;
+  const wt = await session.connect();
+  signal.throwIfAborted();
 
   const canvas = document.createElement('canvas');
   canvas.width = 1280;
@@ -40,6 +56,16 @@ export async function startMoqPlay(
   let audioCtx: AudioContext | null = null;
   let audioDest: MediaStreamAudioDestinationNode | null = null;
   let nextAudioPlayTime = 0;
+  const decoders: { video: VideoDecoder | null; audio: AudioDecoder | null } = {
+    video: null, audio: null,
+  };
+  signal.addEventListener('abort', () => {
+    for (const decoder of Object.values(decoders)) {
+      if (decoder && decoder.state !== 'closed') decoder.close();
+    }
+    void audioCtx?.close().catch(() => {});
+    for (const track of outStream.getTracks()) track.stop();
+  }, { once: true });
 
   if (receiveAudio) {
     try {
@@ -49,7 +75,7 @@ export async function startMoqPlay(
         outStream.addTrack(at);
       }
     } catch {
-      // AudioContext unavailable
+      if (!receiveVideo) throw new Error('无法创建 MoQ 音频输出');
     }
   }
 
@@ -78,11 +104,12 @@ export async function startMoqPlay(
     }
     aliasWaiters.clear();
   };
+  signal.addEventListener('abort', finishSubscriptions, { once: true });
 
   const resolveRole = (alias: number): Promise<TrackRole | undefined> => {
     const existing = aliasToRole.get(alias);
     if (existing !== undefined) return Promise.resolve(existing);
-    if (subscriptionsSettled || stopped) return Promise.resolve(undefined);
+    if (subscriptionsSettled || signal.aborted) return Promise.resolve(undefined);
     return new Promise((resolve) => {
       const list = aliasWaiters.get(alias) ?? [];
       list.push(resolve);
@@ -90,9 +117,41 @@ export async function startMoqPlay(
     });
   };
 
-  const decoders: { video: VideoDecoder | null; audio: AudioDecoder | null } = {
-    video: null,
-    audio: null,
+  // YAMS can accept a standard track name before it has any samples. A complete
+  // catalog and individual SUBSCRIBE responses both constrain the selection.
+  const available = new Set<TrackRole>();
+  if (wantVideo) available.add('video');
+  if (audioDest) available.add('audio');
+  const declared = new Set<TrackRole>(available);
+  let catalogGroup = -1;
+  let decoded = false;
+  const selectTracks = () => {
+    const video = available.has('video') && declared.has('video');
+    if (!video && !(available.has('audio') && declared.has('audio'))) {
+      session.fail('MoQ 没有可播放的轨道');
+      return;
+    }
+    if (video === receiveVideo) return;
+    receiveVideo = video;
+    if (!subscriptionsSettled) decoded = false;
+    if (video) {
+      for (const track of canvas.captureStream(60).getVideoTracks()) outStream.addTrack(track);
+    } else {
+      for (const track of outStream.getVideoTracks()) {
+        outStream.removeTrack(track);
+        track.stop();
+      }
+    }
+  };
+
+  // The selected decoder owns both first output and the progress deadline.
+  // Neither a blank canvas nor optional audio can mask a stalled video track.
+  const onOutput = (kind: 'video' | 'audio') => {
+    if (signal.aborted || kind !== (receiveVideo ? 'video' : 'audio')) return;
+    session.progress();
+    if (decoded) return;
+    decoded = true;
+    if (subscriptionsSettled) opts.onDecoded?.(kind);
   };
   let waitingForVideoKey = true;
   let activeVideoSig = '';
@@ -104,21 +163,22 @@ export async function startMoqPlay(
     if (!decoders.video || decoders.video.state === 'closed') {
       decoders.video = new VideoDecoder({
         output: (frame) => {
-          if (stopped) {
-            frame.close();
+          try {
+            if (signal.aborted || !receiveVideo) return;
+            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+              canvas.width = frame.displayWidth || 1280;
+              canvas.height = frame.displayHeight || 720;
+            }
+            ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          } catch {
+            session.fail('MoQ 视频帧输出失败');
             return;
+          } finally {
+            frame.close();
           }
-          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-            canvas.width = frame.displayWidth || 1280;
-            canvas.height = frame.displayHeight || 720;
-          }
-          ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
-          frame.close();
+          onOutput('video');
         },
-        error: (err) => {
-          console.error('MoQ VideoDecoder error:', err);
-          waitingForVideoKey = true;
-        },
+        error: () => { if (receiveVideo) session.fail('MoQ 视频解码失败'); },
       });
     }
 
@@ -133,8 +193,8 @@ export async function startMoqPlay(
       decoders.video.configure(cfg);
       activeVideoSig = sig;
       waitingForVideoKey = true;
-    } catch (err) {
-      console.error(`MoQ VideoDecoder configure(${codec}) failed:`, err);
+    } catch {
+      session.fail('无法配置 MoQ 视频解码器');
     }
   };
 
@@ -150,32 +210,34 @@ export async function startMoqPlay(
     if (!decoders.audio || decoders.audio.state === 'closed') {
       decoders.audio = new AudioDecoder({
         output: (audioData) => {
-          if (stopped || !audioCtx || !audioDest) {
-            audioData.close();
+          try {
+            if (signal.aborted || !audioCtx || !audioDest) return;
+            const numCh = audioData.numberOfChannels;
+            const numFrames = audioData.numberOfFrames;
+            const audioBuf = audioCtx.createBuffer(numCh, numFrames, audioData.sampleRate);
+            for (let ch = 0; ch < numCh; ch++) {
+              const chData = new Float32Array(numFrames);
+              audioData.copyTo(chData, { planeIndex: ch, format: 'f32-planar' });
+              audioBuf.copyToChannel(chData, ch);
+            }
+            const src = audioCtx.createBufferSource();
+            src.buffer = audioBuf;
+            src.connect(audioDest);
+            const now = audioCtx.currentTime;
+            if (nextAudioPlayTime < now || nextAudioPlayTime > now + 0.35) {
+              nextAudioPlayTime = now + 0.02;
+            }
+            src.start(nextAudioPlayTime);
+            nextAudioPlayTime += audioBuf.duration;
+          } catch {
+            if (!receiveVideo) session.fail('MoQ 音频样本输出失败');
             return;
+          } finally {
+            audioData.close();
           }
-          const numCh = audioData.numberOfChannels;
-          const numFrames = audioData.numberOfFrames;
-          const sr = audioData.sampleRate;
-          const audioBuf = audioCtx.createBuffer(numCh, numFrames, sr);
-          for (let ch = 0; ch < numCh; ch++) {
-            const chData = new Float32Array(numFrames);
-            audioData.copyTo(chData, { planeIndex: ch, format: 'f32-planar' });
-            audioBuf.copyToChannel(chData, ch);
-          }
-          audioData.close();
-
-          const src = audioCtx.createBufferSource();
-          src.buffer = audioBuf;
-          src.connect(audioDest);
-          const now = audioCtx.currentTime;
-          if (nextAudioPlayTime < now || nextAudioPlayTime > now + 0.35) {
-            nextAudioPlayTime = now + 0.02;
-          }
-          src.start(nextAudioPlayTime);
-          nextAudioPlayTime += audioBuf.duration;
+          onOutput('audio');
         },
-        error: (err) => console.error('MoQ AudioDecoder error:', err),
+        error: () => { if (!receiveVideo) session.fail('MoQ 音频解码失败'); },
       });
     }
 
@@ -190,8 +252,8 @@ export async function startMoqPlay(
     try {
       decoders.audio.configure(acfg);
       activeAudioSig = sig;
-    } catch (err) {
-      console.error(`MoQ AudioDecoder configure(${codec}) failed:`, err);
+    } catch {
+      if (!receiveVideo) session.fail('无法配置 MoQ 音频解码器');
     }
   };
 
@@ -201,77 +263,75 @@ export async function startMoqPlay(
     role: TrackRole,
     priority: number,
   ) => {
-    const reqStream = await wt.createBidirectionalStream();
-    const w = reqStream.writable.getWriter();
-    await w.write(
-      encodeSubscribeRequest({
-        requestId: reqId,
-        namespace,
-        trackName,
-        priority,
-      }),
-    );
-    w.releaseLock();
-
-    const r = new MoqStreamReader(reqStream.readable);
-    const resp = await r.readControlFrame();
+    const resp = await requestMoqTrack(wt, signal, reqId, encodeSubscribeRequest({
+      requestId: reqId, namespace, trackName, priority,
+    }));
     if (!resp) {
       throw new Error(`SUBSCRIBE '${trackName}' 未收到服务端响应`);
     }
     if (resp.msgType === MSG_REQUEST_ERROR) {
-      const idVi = tryDecodeVarInt(resp.payload, 0);
-      const codeVi = idVi ? tryDecodeVarInt(resp.payload, idVi.bytesRead) : null;
+      const codeVi = tryDecodeVarInt(resp.payload);
+      if (auto && role !== 'catalog' && codeVi?.value === TRACK_DOES_NOT_EXIST &&
+          available.has(role === 'video' ? 'audio' : 'video')) {
+        available.delete(role);
+        selectTracks();
+        return;
+      }
       throw new Error(`SUBSCRIBE '${role}' 被拒绝 (code=${codeVi?.value ?? -1})`);
     }
     if (resp.msgType !== MSG_SUBSCRIBE_OK) {
       throw new Error(`SUBSCRIBE '${trackName}' 非预期响应 (${resp.msgType})`);
     }
-    const idVi = tryDecodeVarInt(resp.payload, 0);
-    const aliasVi = idVi ? tryDecodeVarInt(resp.payload, idVi.bytesRead) : null;
-    if (aliasVi) {
-      registerAliasRole(Number(aliasVi.value), role);
-    }
+    const aliasVi = tryDecodeVarInt(resp.payload);
+    if (!aliasVi) throw new Error(`SUBSCRIBE '${trackName}' 响应缺少轨道别名`);
+    registerAliasRole(Number(aliasVi.value), role);
   };
 
   // Start background unidirectional Subgroup stream reader BEFORE sending SUBSCRIBE
   const uniStreamsReader = wt.incomingUnidirectionalStreams.getReader();
+  const subgroups = new Set<MoqStreamReader>();
+  signal.addEventListener('abort', () => {
+    void uniStreamsReader.cancel().catch(() => {});
+    for (const reader of subgroups) void reader.cancel();
+  }, { once: true });
   void (async () => {
     try {
-      while (!stopped) {
+      while (!signal.aborted) {
         const { value: uniReadable, done } = await uniStreamsReader.read();
-        if (done || !uniReadable) break;
+        if (done || !uniReadable || signal.aborted) break;
         void (async () => {
           const sr = new MoqStreamReader(uniReadable);
+          subgroups.add(sr);
           try {
             const hdr = await sr.readSubgroupHeader();
-            if (!hdr) return;
+            if (!hdr || signal.aborted) return;
             const role = await resolveRole(hdr.trackAlias);
-            if (!role) return;
-            for (;;) {
+            if (!role || signal.aborted) return;
+            while (!signal.aborted) {
               const obj = await sr.readSubgroupObject(hdr.hasProperties);
-              if (!obj || stopped) break;
+              if (!obj || signal.aborted) break;
               if (obj.payload.length === 0) continue;
 
               if (role === 'catalog') {
                 const snap = JSON.parse(decodeUtf8(obj.payload)) as MsfCatalogSnapshot;
-                for (const tr of snap.tracks ?? []) {
-                  if ((tr.role === 'video' || tr.name === 'video') && tr.codec && receiveVideo) {
-                    ensureVideoDecoder(tr.codec, tr.initData);
-                  } else if (
-                    (tr.role === 'audio' || tr.name === 'audio') &&
-                    tr.codec &&
-                    receiveAudio
-                  ) {
-                    ensureAudioDecoder(
-                      tr.codec,
-                      tr.samplerate ?? 48000,
-                      Number(tr.channelConfig ?? '2') || 2,
-                      tr.initData,
-                    );
-                  }
+                if (hdr.groupId < catalogGroup || !Array.isArray(snap.tracks)) continue;
+                catalogGroup = hdr.groupId;
+                const video = snap.tracks.find(tr => tr.role === 'video' || tr.name === 'video');
+                const audio = snap.tracks.find(tr => tr.role === 'audio' || tr.name === 'audio');
+                if (snap.isComplete === true) declared.clear();
+                if (video) declared.add('video');
+                if (audio) declared.add('audio');
+                selectTracks();
+                if (signal.aborted) return;
+                if (video?.codec && receiveVideo) ensureVideoDecoder(video.codec, video.initData);
+                if (audio?.codec && available.has('audio') && !signal.aborted) {
+                  ensureAudioDecoder(
+                    audio.codec, audio.samplerate ?? 48000, Number(audio.channelConfig ?? '2') || 2, audio.initData,
+                  );
                 }
               } else if (
                 role === 'video' &&
+                receiveVideo &&
                 decoders.video &&
                 decoders.video.state === 'configured'
               ) {
@@ -305,54 +365,24 @@ export async function startMoqPlay(
                 );
               }
             }
-          } catch (err) {
+          } catch {
             // Subgroup reset (e.g. intentional stale GOP drop!) -> wait cleanly for next keyframe
             waitingForVideoKey = true;
-            if (!stopped) {
-              console.debug('MoQ subgroup stream ended/reset:', err);
-            }
+          } finally {
+            subgroups.delete(sr);
           }
         })();
       }
     } catch {
-      // session closed
+      session.fail('MoQ 接收流已关闭');
     }
   })();
 
-  try {
-    await subscribeTrack(0, 'catalog', 'catalog', 0);
-    if (receiveVideo) {
-      await subscribeTrack(2, 'video', 'video', 64);
-    }
-    if (receiveAudio) {
-      await subscribeTrack(4, 'audio', 'audio', 32).catch(() => {});
-    }
-  } finally {
-    finishSubscriptions();
-  }
-
-  return {
-    stream: outStream,
-    stop: async () => {
-      if (stopped) return;
-      stopped = true;
-      finishSubscriptions();
-      await uniStreamsReader.cancel().catch(() => {});
-      try {
-        if (decoders.video && decoders.video.state !== 'closed') decoders.video.close();
-      } catch {
-        // ignore
-      }
-      try {
-        if (decoders.audio && decoders.audio.state !== 'closed') decoders.audio.close();
-      } catch {
-        // ignore
-      }
-      await audioCtx?.close().catch(() => {});
-      for (const tr of outStream.getTracks()) {
-        tr.stop();
-      }
-      wt.close({ closeCode: 0, reason: 'player stopped' });
-    },
-  };
+  await subscribeTrack(0, 'catalog', 'catalog', 0);
+  if (wantVideo) await subscribeTrack(2, 'video', 'video', 64);
+  if (receiveAudio && audioDest) await subscribeTrack(4, 'audio', 'audio', 32);
+  signal.throwIfAborted();
+  finishSubscriptions();
+  if (decoded) opts.onDecoded?.(receiveVideo ? 'video' : 'audio');
+  return { stream: outStream };
 }

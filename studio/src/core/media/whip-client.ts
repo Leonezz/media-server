@@ -25,6 +25,7 @@ export async function startWhipPublish(opts: {
   simulcast?: boolean;
   videoCodec?: WebRtcVideoCodecKind;
   audioMode?: WebRtcAudioMode;
+  signal?: AbortSignal;
   onStateChange?: (state: string) => void;
   onStats?: (stats: LocalWhipStatsSnapshot) => void;
 }): Promise<WhipSessionHandle> {
@@ -97,7 +98,7 @@ export async function startWhipPublish(opts: {
       pc.localDescription?.sdp ?? tunedOfferSdp ?? offer.sdp ?? '',
       audioMode,
     );
-  }, 'whip');
+  }, 'whip', opts.signal);
 
   const applyVideoMaxBitrate = async (kbps: number) => {
     configuredMaxKbps = kbps;

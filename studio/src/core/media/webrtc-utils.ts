@@ -133,12 +133,13 @@ class SignalingError extends Error {}
 
 // A redirect could forward the SDP or repeat a mutation outside the configured origin.
 export async function signalingRequest(url: URL, init: RequestInit): Promise<Response> {
+  const timeout = AbortSignal.timeout(init.method === 'DELETE' ? 3000 : 12000);
   const response = await fetch(url, {
     ...init,
     redirect: 'error',
     credentials: 'omit',
     referrerPolicy: 'no-referrer',
-    signal: AbortSignal.timeout(init.method === 'DELETE' ? 3000 : 12000),
+    signal: init.signal ? AbortSignal.any([timeout, init.signal]) : timeout,
   }).catch(() => {
     throw new SignalingError('WebRTC 信令请求失败');
   });
@@ -173,6 +174,7 @@ export async function openWebRtcResource(
   endpoint: string,
   prepareOffer: () => Promise<string>,
   role: 'whep' | 'whip',
+  signal?: AbortSignal,
 ) {
   const initial = new URL(endpoint);
   let resource: URL | undefined;
@@ -193,10 +195,13 @@ export async function openWebRtcResource(
   };
 
   try {
+    signal?.throwIfAborted();
+    const offer = await prepareOffer();
+    signal?.throwIfAborted();
     const response = await signalingRequest(initial, {
-      method: 'POST',
+      method: 'POST', signal,
       headers: { 'Content-Type': 'application/sdp' },
-      body: await prepareOffer(),
+      body: offer,
     });
     const base = scopedUrl(response.url || endpoint, initial, initial.origin);
     const location = response.headers.get('Location');
@@ -214,9 +219,12 @@ export async function openWebRtcResource(
       }
       proof = value;
     }
+    signal?.throwIfAborted();
     const layerUrl = layerLink(response.headers, base, initial.origin);
     const sdp = await response.text();
+    signal?.throwIfAborted();
     await pc.setRemoteDescription({ type: 'answer', sdp });
+    signal?.throwIfAborted();
     const transportCc = sdp.includes('transport-cc')
       || sdp.includes('draft-holmer-rmcat-transport-wide-cc-extensions-01');
     const requestLayer = async (init: RequestInit) => {

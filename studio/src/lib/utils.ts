@@ -53,6 +53,15 @@ export function protocolBadgeStyle(proto: string): string {
   if (p.includes('rtsp')) {
     return 'bg-violet-500/15 text-violet-300 border-violet-500/30';
   }
+  if (p.includes('fmp4') || p.includes('packager')) {
+    return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+  }
+  if (p.includes('cmaf')) {
+    return 'bg-pink-500/15 text-pink-300 border-pink-500/30';
+  }
+  if (p.includes('moq')) {
+    return 'bg-lime-500/15 text-lime-300 border-lime-500/30';
+  }
   if (p.includes('flv')) {
     return 'bg-teal-500/15 text-teal-300 border-teal-500/30';
   }

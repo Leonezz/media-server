@@ -1,8 +1,9 @@
-import type { NodeReport, StreamSnapshot } from '@/types/observability';
+import type { NodeReport, StreamSnapshot, SubscriberEndpointSnapshot } from '@/types/observability';
 import { formatKbps, protocolBadgeStyle, shortId, cn } from '@/lib/utils';
 import { InteractiveSeriesChart, StallBar } from '@/components/shared/TelemetryWidgets';
 import { ringSeriesStore } from '@/core/ring-series';
 import { useStudioStore } from '@/core/store';
+import { isPackager, nodeKey, subscriberFor, subscriptionCounts } from './association';
 
 export function StreamCenterInspector({ report }: { report: NodeReport<StreamSnapshot> }) {
   const s = report.snapshot;
@@ -28,12 +29,10 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
     ((s.metadata.width && vc.width > 0 && s.metadata.width !== vc.width) ||
       (s.metadata.height && vc.height > 0 && s.metadata.height !== vc.height));
 
-  const jumpToSession = (sessionId?: string) => {
-    if (!sessionId) return;
-    const found = sessions.find((n) => n.meta.key === sessionId);
-    if (found) {
-      setSelectedNodeKey(`${found.meta.kind}:${found.meta.key}`);
-    }
+  const { players, windows } = subscriptionCounts(s.topology.subscribers);
+  const jumpToSession = (sub: SubscriberEndpointSnapshot) => {
+    const found = sessions.find((node) => subscriberFor(node, report) === sub);
+    if (found) setSelectedNodeKey(nodeKey(found));
   };
 
   return (
@@ -154,12 +153,12 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
             </div>
           </div>
         </div>
-        <StallBar label="推流节拍" stall={s.ingest_stall} />
+        <StallBar label="视频推流节拍" stall={s.ingest_stall} />
       </div>
 
       {/* 2.5 Interactive Ingest Bitrate & FPS Chart */}
       {(() => {
-        const ring = ringSeriesStore.get(`stream:${report.meta.key}`);
+        const ring = ringSeriesStore.get(nodeKey(report), report.meta.instance_id);
         const exp = ring ? ring.exportSeries(300) : { timestamps: [], metrics: {} };
         return (
           <InteractiveSeriesChart
@@ -331,7 +330,7 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
       <div className="rounded-lg bg-zinc-950/90 border border-zinc-800/90 overflow-hidden">
         <div className="px-3 py-2 border-b border-zinc-800/80 flex items-center justify-between">
           <span className="font-semibold text-zinc-200">
-            下游拉流订阅 ({s.topology.subscribers.length})
+            下游订阅 · 拉流 {players} · CMAF 窗口 {windows}
           </span>
           <span className="text-[11px] text-zinc-500 mono-num">
             推流端: {s.topology.publisher.protocol.toUpperCase()}{' '}
@@ -339,13 +338,13 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
           </span>
         </div>
         {s.topology.subscribers.length === 0 ? (
-          <div className="p-3 text-zinc-500 text-center">当前暂无拉流订阅者</div>
+          <div className="p-3 text-zinc-500 text-center">当前暂无下游订阅</div>
         ) : (
           <div className="divide-y divide-zinc-900 mono-num">
             {s.topology.subscribers.map((sub) => (
               <div
                 key={sub.subscribe_id}
-                onClick={() => jumpToSession(sub.session_id)}
+                onClick={() => jumpToSession(sub)}
                 className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 hover:bg-zinc-900/60 cursor-pointer"
               >
                 <div className="flex items-center gap-2 min-w-0">
@@ -355,7 +354,7 @@ export function StreamCenterInspector({ report }: { report: NodeReport<StreamSna
                       protocolBadgeStyle(sub.protocol),
                     )}
                   >
-                    {sub.protocol}
+                    {isPackager(sub) ? 'CMAF 窗口' : sub.protocol}
                   </span>
                   <span className="text-sky-400">#{shortId(sub.session_id ?? sub.subscribe_id)}</span>
                   <span className="text-zinc-500 truncate">{sub.peer_addr ?? ''}</span>

@@ -1,28 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { cn } from '@/lib/utils';
-import { mediaUrl, playbackQuery, streamPath, type PlaybackOptions } from '@/core/media/media-request';
+import type { PlaybackOptions } from '@/core/media/media-request';
+import {
+  buildMediaCommand, httpPlaybackCommands, type CliAudioSpec, type CliKind, type CliProfile,
+  type CliResolution, type CliSourceKind, type CliVideoCodec,
+} from '@/core/media/commands';
 import { ConnectionSteps } from './ConnectionSteps';
-
-type CliKind =
-  | 'rtmp_pub'
-  | 'rtsp_tcp'
-  | 'rtsp_udp'
-  | 'obs'
-  | 'rtsp_play'
-  | 'rtmp_play'
-  | 'httpflv_play';
-type CliSourceKind = 'lavfi' | 'mp4' | 'camera';
-type CliResolution = '1920x1080' | '1280x720' | '960x540' | '640x360';
-type CliVideoCodec = 'h264' | 'hevc' | 'vp8' | 'vp9' | 'av1';
-type CliProfile = 'baseline' | 'main' | 'high';
-type CliAudioSpec =
-  | 'aac_128k'
-  | 'aac_64k_mono'
-  | 'opus_128k'
-  | 'opus_64k_mono'
-  | 'none';
 
 const CLI_PRESETS: Array<{
   label: string;
@@ -68,131 +53,15 @@ export function CliCommandsTab({
   const [cliAudio, setCliAudio] = useState<CliAudioSpec>('aac_128k');
   const [cliPlayLowDelay, setCliPlayLowDelay] = useState(true);
   const [copied, setCopied] = useState(false);
-  const [listenSinceMs, setListenSinceMs] = useState(() => Date.now());
 
   const isPublishCli =
-    cliKind === 'rtmp_pub' || cliKind === 'rtsp_tcp' || cliKind === 'rtsp_udp';
-  const isPlayCli =
-    cliKind === 'rtsp_play' || cliKind === 'rtmp_play' || cliKind === 'httpflv_play';
+    cliKind === 'cmaf_pub' || cliKind === 'rtmp_pub' || cliKind === 'rtsp_tcp' || cliKind === 'rtsp_udp';
+  const isPlayCli = cliKind.endsWith('_play');
 
-  const cliText = useMemo(() => {
-    if ((cliKind.startsWith('rtmp') || cliKind === 'obs') && !endpoints.rtmpPort) return 'RTMP 服务不可用';
-    if (cliKind.startsWith('rtsp') && !endpoints.rtspPort) return 'RTSP 服务不可用';
-    const target = { httpBaseUrl: endpoints.httpBaseUrl, app, stream };
-    const path = streamPath(app, stream);
-    const gopFrames = cliFps * cliGopSec;
-    const bufKbps = cliKbps * 2;
-    const [resW, resH] = cliRes.split('x');
-
-    let inputClause = '';
-    if (cliSource === 'lavfi') {
-      const videoIn = `-re -f lavfi -i "testsrc2=size=${cliRes}:rate=${cliFps}"`;
-      const audioIn =
-        cliAudio === 'none'
-          ? ''
-          : ` \\\n  -re -f lavfi -i "sine=frequency=1000:sample_rate=48000"`;
-      inputClause = `${videoIn}${audioIn}`;
-    } else if (cliSource === 'mp4') {
-      const safePath = cliFilePath.trim() || './sample.mp4';
-      inputClause = `-re -stream_loop -1 -i "${safePath}" \\\n  -vf "scale=${resW}:${resH},fps=${cliFps}"`;
-    } else {
-      const devSpec = cliAudio === 'none' ? '0:none' : '0:0';
-      inputClause = `-f avfoundation -framerate ${cliFps} -video_size ${cliRes} -i "${devSpec}"`;
-    }
-
-    let videoEnc: string;
-    switch (cliVideoCodec) {
-      case 'hevc':
-        videoEnc = `-c:v libx265 -pix_fmt yuv420p -preset ultrafast -tune zerolatency \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -x265-params "keyint=${gopFrames}:min-keyint=${gopFrames}:bframes=0:repeat-headers=1"`;
-        break;
-      case 'vp8':
-        videoEnc = `-c:v libvpx -pix_fmt yuv420p -deadline realtime -cpu-used 5 \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -keyint_min ${gopFrames}`;
-        break;
-      case 'vp9':
-        videoEnc = `-c:v libvpx-vp9 -pix_fmt yuv420p -deadline realtime -cpu-used 6 -row-mt 1 \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -keyint_min ${gopFrames}`;
-        break;
-      case 'av1':
-        videoEnc = `-c:v libsvtav1 -pix_fmt yuv420p -preset 10 -svtav1-params "lp=2:pred-struct=1" \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames}`;
-        break;
-      default:
-        videoEnc = `-c:v libx264 -pix_fmt yuv420p -preset ultrafast -profile:v ${cliProfile} -tune zerolatency \\\n  -b:v ${cliKbps}k -maxrate ${cliKbps}k -bufsize ${bufKbps}k -g ${gopFrames} -keyint_min ${gopFrames} -sc_threshold 0`;
-        break;
-    }
-
-    const audioEnc =
-      cliAudio === 'none'
-        ? '-an'
-        : cliAudio === 'aac_64k_mono'
-          ? '-c:a aac -ar 44100 -ac 1 -b:a 64k'
-          : cliAudio === 'opus_128k'
-            ? '-c:a libopus -ar 48000 -ac 2 -b:a 128k -application lowdelay'
-            : cliAudio === 'opus_64k_mono'
-              ? '-c:a libopus -ar 48000 -ac 1 -b:a 64k -application lowdelay'
-              : '-c:a aac -ar 48000 -ac 2 -b:a 128k';
-
-    const playFlags = cliPlayLowDelay ? '-fflags nobuffer -flags low_delay -framedrop ' : '';
-
-    switch (cliKind) {
-      case 'rtmp_pub':
-        return [
-          `ffmpeg ${inputClause} \\`,
-          `  ${videoEnc} \\`,
-          `  ${audioEnc} \\`,
-          `  -f flv "rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}"`,
-        ].join('\n');
-      case 'rtsp_tcp':
-        return [
-          `ffmpeg ${inputClause} \\`,
-          `  ${videoEnc} \\`,
-          `  ${audioEnc} \\`,
-          `  -f rtsp -rtsp_transport tcp "rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}"`,
-        ].join('\n');
-      case 'rtsp_udp':
-        return [
-          `ffmpeg ${inputClause} \\`,
-          `  ${videoEnc} \\`,
-          `  ${audioEnc} \\`,
-          `  -f rtsp -rtsp_transport udp "rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}"`,
-        ].join('\n');
-      case 'obs':
-        return [
-          `[OBS -> 设置 -> 直播 (Enhanced RTMP v2 — 支持 H.264 / HEVC / AV1 / Opus / AAC)]`,
-          `服务      : 自定义`,
-          `服务器    : rtmp://${endpoints.host}:${endpoints.rtmpPort}/${encodeURIComponent(app)}`,
-          `串流密钥  : ${encodeURIComponent(stream)}`,
-          ``,
-          `[OBS -> 设置 -> 直播 (WHIP 超低延迟 — 支持 H.264 / HEVC / VP8 / VP9 / AV1 + Opus)]`,
-          `服务      : WHIP`,
-          `服务器    : ${mediaUrl('whip', target)}`,
-          ``,
-          `[推荐编码参数 (${cliRes.replace('x', '×')} @ ${cliFps}fps)]`,
-          `视频编码  : ${cliVideoCodec.toUpperCase()} | 码率控制: CBR ${cliKbps} Kbps | 关键帧间隔: ${cliGopSec} s`,
-          `低延迟建议: B帧=0${cliVideoCodec === 'h264' ? ` | Profile: ${cliProfile} | Tune: zerolatency` : ''}`,
-        ].join('\n');
-      case 'rtsp_play':
-        return `ffplay -rtsp_transport tcp ${playFlags}"rtsp://${endpoints.host}:${endpoints.rtspPort}/${path}?${playbackQuery(playback)}"`;
-      case 'rtmp_play':
-        return `ffplay ${playFlags}"rtmp://${endpoints.host}:${endpoints.rtmpPort}/${path}?${playbackQuery(playback)}"`;
-      case 'httpflv_play':
-        return `ffplay ${playFlags}"${mediaUrl('httpflv', target, playback)}"`;
-    }
-  }, [
-    app,
-    cliAudio,
-    cliFilePath,
-    cliFps,
-    cliGopSec,
-    cliKbps,
-    cliKind,
-    cliPlayLowDelay,
-    cliProfile,
-    cliRes,
-    cliSource,
-    cliVideoCodec,
-    endpoints,
-    playback,
-    stream,
-  ]);
+  const cliText = buildMediaCommand({
+    app, stream, endpoints, cliKind, cliSource, cliFilePath, cliRes, cliFps, cliKbps,
+    cliVideoCodec, cliProfile, cliGopSec, cliAudio, cliPlayLowDelay, playback,
+  });
 
   return (
     <div className="p-4 space-y-3.5">
@@ -202,18 +71,22 @@ export function CliCommandsTab({
           <select
             value={cliKind}
             onChange={(e) => {
-              setCliKind(e.target.value as CliKind);
-              setListenSinceMs(Date.now());
+              const next = e.target.value as CliKind;
+              if (next === 'cmaf_pub' && cliVideoCodec === 'vp8') setCliVideoCodec('h264');
+              setCliKind(next);
             }}
             className="w-full h-8 px-2 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 mono-num"
           >
+            <option value="cmaf_pub">CMAF 推流 (FFmpeg · POST)</option>
             <option value="rtmp_pub">RTMP 推流 (FFmpeg)</option>
             <option value="rtsp_tcp">RTSP 推流 · TCP Interleaved</option>
             <option value="rtsp_udp">RTSP 推流 · UDP</option>
             <option value="obs">OBS Studio 配置</option>
             <option value="rtsp_play">RTSP 拉流 (ffplay)</option>
             <option value="rtmp_play">RTMP 拉流 (ffplay)</option>
-            <option value="httpflv_play">HTTP-FLV 拉流 (ffplay)</option>
+            {httpPlaybackCommands.map(({ id, label }) => (
+              <option key={id} value={id}>{label} 拉流 (ffplay)</option>
+            ))}
           </select>
         </div>
 
@@ -337,7 +210,9 @@ export function CliCommandsTab({
                 <option value="hevc">HEVC / H.265 (libx265)</option>
                 <option value="av1">AV1 (libsvtav1)</option>
                 <option value="vp9">VP9 (libvpx-vp9)</option>
-                <option value="vp8">VP8 (libvpx)</option>
+                <option value="vp8" disabled={cliKind === 'cmaf_pub'}>
+                  {cliKind === 'cmaf_pub' ? 'VP8（FFmpeg MP4 不支持）' : 'VP8 (libvpx)'}
+                </option>
               </select>
             </div>
 
@@ -415,7 +290,6 @@ export function CliCommandsTab({
             variant="outline"
             onClick={() => {
               void navigator.clipboard.writeText(cliText);
-              setListenSinceMs(Date.now());
               setCopied(true);
               window.setTimeout(() => setCopied(false), 1500);
             }}
@@ -433,7 +307,6 @@ export function CliCommandsTab({
         app={app}
         stream={stream}
         protocolHint={cliKind}
-        sinceMs={listenSinceMs}
         onOpenStream={onOpenStream}
       />
     </div>

@@ -1,370 +1,251 @@
-import {
-  createAudioLevelMeter,
-  startHttpFlvPlay,
-  startMoqPlay,
-  startWhepPlay,
-  type HttpFlvPlayerHandle,
-  type MoqPlayerHandle,
-  type WhepPlayerHandle,
-} from '@/core/media-clients';
-
+import { createAudioLevelMeter } from '@/core/media/audio-meter';
+import { PLAYERS, type PlayerHandle } from '@/core/media/playback';
 import type { PlaybackOptions, PlayProto } from '@/core/media/media-request';
+import { useStudioStore } from '@/core/store';
 
 export interface ViewportSnapshot {
   playing: boolean;
   connecting: boolean;
   error: string | null;
+  sessionId: string | null;
   ttffMs: number | null;
+  startLabel: string;
   resLabel: string;
-  renderFps: number;
-  bufferMs: number;
-  dropped: number;
+  renderFps: number | null;
+  bufferMs: number | null;
+  dropped: number | null;
   vu: [number, number];
   simulcastLayers: string[];
   selectedLayer: string | null;
   activeLayer: string | null;
 }
 
-export interface PersistentPlayerSession {
+function idle(): ViewportSnapshot {
+  return {
+    playing: false, connecting: false, error: null, sessionId: null, ttffMs: null, startLabel: '',
+    resLabel: '-', renderFps: null, bufferMs: null, dropped: null, vu: [-60, -60],
+    simulcastLayers: [], selectedLayer: null, activeLayer: null,
+  };
+}
+
+interface PlayerSession {
   key: string;
+  httpBaseUrl: string;
   protocol: PlayProto;
   app: string;
   stream: string;
   videoEl: HTMLVideoElement;
-  whepHandle: WhepPlayerHandle | null;
-  moqHandle: MoqPlayerHandle | null;
-  flvHandle: HttpFlvPlayerHandle | null;
-  meterCleanup: (() => void) | null;
-  statsTimer: number | null;
-  attempt: number;
-  lastPlayNonce: number;
+  handle: PlayerHandle | null;
+  attempt: AbortController | null;
   state: ViewportSnapshot;
   listeners: Set<() => void>;
 }
 
-const persistentSessions = new Map<string, PersistentPlayerSession>();
+const persistentSessions = new Map<string, PlayerSession>();
 let parkingContainer: HTMLDivElement | null = null;
 
-export function getParkingContainer(): HTMLDivElement {
-  if (parkingContainer && document.body.contains(parkingContainer)) {
-    return parkingContainer;
-  }
-  const el = document.createElement('div');
-  el.id = 'yams-player-parking';
-  el.setAttribute('aria-hidden', 'true');
-  el.style.cssText =
-    'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;z-index:-1;';
-  document.body.appendChild(el);
-  parkingContainer = el;
-  return el;
-}
-
-export function getOrCreateSession(
-  httpBaseUrl: string,
-  protocol: PlayProto,
-  app: string,
-  stream: string,
-): PersistentPlayerSession {
-  const key = JSON.stringify([httpBaseUrl, protocol, app, stream]);
-  const existing = persistentSessions.get(key);
-  if (existing) return existing;
-
-  const videoEl = document.createElement('video');
+export function createPlayerSession(
+  httpBaseUrl: string, protocol: PlayProto, app: string, stream: string, videoEl: HTMLVideoElement,
+): PlayerSession {
   videoEl.autoplay = true;
   videoEl.playsInline = true;
   videoEl.muted = true;
-  videoEl.className = 'w-full h-full object-contain';
-  getParkingContainer().appendChild(videoEl);
-
-  const created: PersistentPlayerSession = {
-    key,
-    protocol,
-    app,
-    stream,
-    videoEl,
-    whepHandle: null,
-    moqHandle: null,
-    flvHandle: null,
-    meterCleanup: null,
-    statsTimer: null,
-    attempt: 0,
-    lastPlayNonce: 0,
-    state: {
-      playing: false,
-      connecting: false,
-      error: null,
-      ttffMs: null,
-      resLabel: '-',
-      renderFps: 0,
-      bufferMs: 0,
-      dropped: 0,
-      vu: [-60, -60],
-      simulcastLayers: [],
-      selectedLayer: null,
-      activeLayer: null,
-    },
-    listeners: new Set(),
+  return {
+    key: JSON.stringify([httpBaseUrl, protocol, app, stream]),
+    httpBaseUrl, protocol, app, stream, videoEl, handle: null, attempt: null,
+    state: idle(), listeners: new Set(),
   };
-  persistentSessions.set(key, created);
-  return created;
 }
 
-function notifySession(sess: PersistentPlayerSession) {
-  for (const fn of sess.listeners) {
-    fn();
-  }
+export function getOrCreateSession(httpBaseUrl: string, protocol: PlayProto, app: string, stream: string) {
+  const key = JSON.stringify([httpBaseUrl, protocol, app, stream]);
+  const existing = persistentSessions.get(key);
+  if (existing) return existing;
+  const video = document.createElement('video');
+  video.className = 'w-full h-full object-contain';
+  return createPlayerSession(httpBaseUrl, protocol, app, stream, video);
 }
 
-function startStatsLoop(sess: PersistentPlayerSession) {
-  if (sess.statsTimer !== null) {
-    window.clearInterval(sess.statsTimer);
+/** Only open players survive navigation. Idle previews never accumulate in the DOM. */
+export function mountPreview(sess: PlayerSession, slot: HTMLElement, sync: () => void) {
+  persistentSessions.set(sess.key, sess);
+  sess.listeners.add(sync);
+  slot.appendChild(sess.videoEl);
+  sync();
+  if (sess.state.playing && sess.videoEl.paused) void sess.videoEl.play().catch(() => {});
+  return () => {
+    sess.listeners.delete(sync);
+    if (sess.listeners.size || persistentSessions.get(sess.key) !== sess) return;
+    if (!sess.attempt) {
+      releaseIdlePreview(sess);
+      return;
+    }
+    if (!parkingContainer) {
+      parkingContainer = document.createElement('div');
+      parkingContainer.id = 'yams-player-parking';
+      parkingContainer.setAttribute('aria-hidden', 'true');
+      parkingContainer.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;overflow:hidden;pointer-events:none';
+      document.body.appendChild(parkingContainer);
+    }
+    parkingContainer.appendChild(sess.videoEl);
+  };
+}
+
+function releaseIdlePreview(sess: PlayerSession) {
+  if (sess.listeners.size || sess.attempt || persistentSessions.get(sess.key) !== sess) return;
+  persistentSessions.delete(sess.key);
+  sess.videoEl.remove();
+}
+
+// A new target, auth scope or server epoch cannot inherit an earlier player.
+useStudioStore.subscribe((next, previous) => {
+  if (next.generation === previous.generation && next.discoveryRevision === previous.discoveryRevision) return;
+  const old = [...persistentSessions.values()];
+  persistentSessions.clear();
+  for (const sess of old) {
+    void stopPersistentSession(sess);
+    sess.videoEl.remove();
   }
-  let prevFrames = 0;
-  let prevTime = performance.now();
+});
 
-  sess.statsTimer = window.setInterval(() => {
-    if (!sess.state.playing) return;
-    const v = sess.videoEl;
-    const w = v.videoWidth;
-    const h = v.videoHeight;
-    const rStr = w > 0 ? `${w}×${h}` : sess.state.resLabel;
+function update(sess: PlayerSession, patch: Partial<ViewportSnapshot>) {
+  sess.state = { ...sess.state, ...patch };
+  for (const fn of sess.listeners) fn();
+}
 
-    let fps = sess.state.renderFps;
-    let dropped = sess.state.dropped;
-    if (typeof v.getVideoPlaybackQuality === 'function') {
-      const q = v.getVideoPlaybackQuality();
-      const now = performance.now();
-      const dt = (now - prevTime) / 1000;
-      if (dt > 0 && prevFrames > 0) {
-        fps = Math.max(0, (q.totalVideoFrames - prevFrames) / dt);
+function startStatsLoop(sess: PlayerSession, signal: AbortSignal) {
+  const video = sess.videoEl;
+  let previous = video.getVideoPlaybackQuality?.().totalVideoFrames;
+  let last = performance.now();
+  const timer = window.setInterval(() => {
+    if (signal.aborted) return;
+    const now = performance.now();
+    const quality = video.getVideoPlaybackQuality?.();
+    const hasVideo = video.videoWidth > 0;
+    let bufferMs = null;
+    for (let i = 0; i < video.buffered.length; i++) {
+      const end = video.buffered.end(i);
+      if (video.buffered.start(i) <= video.currentTime && end >= video.currentTime && Number.isFinite(end)) {
+        bufferMs = Math.round((end - video.currentTime) * 1000);
+        break;
       }
-      prevFrames = q.totalVideoFrames;
-      prevTime = now;
-      dropped = q.droppedVideoFrames;
     }
-
-    let bufferMs = sess.protocol === 'whep' ? 35 : sess.protocol === 'moq' ? 40 : 0;
-    if (v.buffered && v.buffered.length > 0) {
-      const end = v.buffered.end(v.buffered.length - 1);
-      bufferMs = Math.max(0, Math.round((end - v.currentTime) * 1000));
-    }
-
-    sess.state = {
-      ...sess.state,
-      resLabel: rStr,
-      renderFps: fps,
-      dropped,
+    update(sess, {
+      resLabel: hasVideo ? `${video.videoWidth}×${video.videoHeight}` : '音频',
+      renderFps: hasVideo && quality && previous !== undefined && now > last
+        ? Math.max(0, (quality.totalVideoFrames - previous) * 1000 / (now - last)) : null,
+      dropped: hasVideo ? quality?.droppedVideoFrames ?? null : null,
       bufferMs,
-    };
-    notifySession(sess);
+    });
+    previous = quality?.totalVideoFrames;
+    last = now;
   }, 500);
+  signal.addEventListener('abort', () => window.clearInterval(timer), { once: true });
 }
 
-export async function stopPersistentSession(sess: PersistentPlayerSession) {
-  const attempt = ++sess.attempt;
-  if (sess.statsTimer !== null) {
-    window.clearInterval(sess.statsTimer);
-    sess.statsTimer = null;
-  }
-  sess.meterCleanup?.();
-  sess.meterCleanup = null;
-
-  if (sess.whepHandle) {
-    const h = sess.whepHandle;
-    sess.whepHandle = null;
-    await h.stop().catch(() => {});
-    if (attempt !== sess.attempt) return;
-  }
-  if (sess.moqHandle) {
-    const h = sess.moqHandle;
-    sess.moqHandle = null;
-    await h.stop().catch(() => {});
-    if (attempt !== sess.attempt) return;
-  }
-  if (sess.flvHandle) {
-    const h = sess.flvHandle;
-    sess.flvHandle = null;
-    h.stop();
-  }
-  sess.videoEl.srcObject = null;
-  sess.videoEl.removeAttribute('src');
-  sess.state = {
-    playing: false,
-    connecting: false,
-    error: null,
-    ttffMs: null,
-    resLabel: '-',
-    renderFps: 0,
-    bufferMs: 0,
-    dropped: 0,
-    vu: [-60, -60],
-    simulcastLayers: [],
-    selectedLayer: null,
-    activeLayer: null,
-  };
-  notifySession(sess);
+async function close(handle: PlayerHandle | null) {
+  try { await handle?.stop(); } catch { /* A retired transport cannot affect its successor. */ }
 }
 
-export async function selectPersistentWhepLayer(
-  sess: PersistentPlayerSession,
-  layer: string | null,
-) {
-  const handle = sess.whepHandle;
+export async function stopPersistentSession(sess: PlayerSession, error: string | null = null) {
+  const { handle, attempt, videoEl } = sess;
+  sess.attempt = null;
+  sess.handle = null;
+  attempt?.abort();
+  const closing = close(handle);
+  if (attempt || handle) {
+    videoEl.pause();
+    videoEl.srcObject = null;
+    videoEl.removeAttribute('src');
+    videoEl.load();
+  }
+  update(sess, { ...idle(), error });
+  releaseIdlePreview(sess);
+  await closing;
+}
+
+export async function selectPersistentWhepLayer(sess: PlayerSession, layer: string | null) {
+  const handle = sess.handle?.whep;
   if (!handle) return;
   try {
     const info = await handle.selectLayer(layer);
-    if (info && handle === sess.whepHandle) {
-      sess.state = {
-        ...sess.state,
-        simulcastLayers: info.available_layers ?? sess.state.simulcastLayers,
-        activeLayer: info.active_layer ?? sess.state.activeLayer,
-        selectedLayer: info.target_layer ?? null,
-      };
-      notifySession(sess);
-    }
-  } catch (err) {
-    if (handle !== sess.whepHandle) return;
-    sess.state = {
-      ...sess.state,
-      error: err instanceof Error ? err.message : String(err),
-    };
-    notifySession(sess);
+    if (info && handle === sess.handle?.whep) update(sess, {
+      simulcastLayers: info.available_layers ?? sess.state.simulcastLayers,
+      activeLayer: info.active_layer ?? sess.state.activeLayer,
+      selectedLayer: info.target_layer ?? null,
+    });
+  } catch {
+    if (handle === sess.handle?.whep) update(sess, { error: 'WHEP 切层失败' });
   }
 }
 
 export async function startPersistentSession(
-  sess: PersistentPlayerSession,
-  opts: {
-    httpBaseUrl: string;
-    playback?: PlaybackOptions;
-    preferredVideoCodec?: string;
-  },
+  sess: PlayerSession, opts: { playback?: PlaybackOptions; preferredVideoCodec?: string } = {},
 ) {
   const stopping = stopPersistentSession(sess);
-  const myAttempt = sess.attempt;
+  const attempt = sess.attempt = new AbortController();
+  const { signal } = attempt;
+  const { videoEl: video, protocol, httpBaseUrl, app, stream } = sess;
+  update(sess, { connecting: true, selectedLayer: opts.playback?.layer ?? null });
   await stopping;
-  if (sess.attempt !== myAttempt) return;
-  sess.state = {
-    ...sess.state,
-    connecting: true,
-    error: null,
-    ttffMs: null,
-  };
-  notifySession(sess);
+  if (signal.aborted) return;
 
-  const vEl = sess.videoEl;
-  const t0 = performance.now();
-  const onFirstFrame = () => {
-    if (sess.attempt !== myAttempt) return;
-    if (vEl.videoWidth > 0 || vEl.readyState >= 2) {
-      if (sess.state.ttffMs === null) {
-        sess.state = {
-          ...sess.state,
-          ttffMs: Math.round(performance.now() - t0),
-          resLabel: vEl.videoWidth > 0 ? `${vEl.videoWidth}×${vEl.videoHeight}` : sess.state.resLabel,
-        };
-        notifySession(sess);
-      }
-    }
+  const fail = (error: string) => {
+    if (!signal.aborted) void stopPersistentSession(sess, error);
   };
-  vEl.addEventListener('loadeddata', onFirstFrame);
-  vEl.addEventListener('playing', onFirstFrame);
-  vEl.addEventListener('timeupdate', onFirstFrame);
+  const t0 = performance.now();
+  const deadline = window.setTimeout(() => fail('等待媒体超时，请检查流和编码支持'), 30000);
+  signal.addEventListener('abort', () => window.clearTimeout(deadline), { once: true });
+  const first = (startLabel: string) => {
+    if (signal.aborted || sess.state.playing) return;
+    window.clearTimeout(deadline);
+    update(sess, {
+      playing: true, connecting: false, startLabel, ttffMs: Math.round(performance.now() - t0),
+      resLabel: video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : '音频',
+    });
+    startStatsLoop(sess, signal);
+  };
+  // A canvas capture can play black frames before any MoQ object has decoded.
+  // For native video register before attaching the source, including low-FPS streams.
+  if (protocol !== 'moq') {
+    const frames = typeof video.requestVideoFrameCallback === 'function';
+    if (frames && opts.playback?.tracks !== 'audio') {
+      const id = video.requestVideoFrameCallback(() => first('首帧'));
+      signal.addEventListener('abort', () => video.cancelVideoFrameCallback(id), { once: true });
+    }
+    video.addEventListener('playing', () => {
+      if (opts.playback?.tracks === 'audio') first('音频起播');
+      else if (!frames || (opts.playback?.tracks !== 'video' && !video.videoWidth)) first('起播');
+    }, { once: true, signal });
+  }
+  video.addEventListener('error', () => fail('浏览器无法解码此媒体'), { signal });
+  video.addEventListener('ended', () => {
+    if (!signal.aborted) void stopPersistentSession(sess);
+  }, { signal });
 
   try {
-    if (sess.protocol === 'whep') {
-      const handle = await startWhepPlay({
-        httpBaseUrl: opts.httpBaseUrl,
-        app: sess.app,
-        stream: sess.stream,
-        ...opts.playback,
-        preferredVideoCodec: opts.preferredVideoCodec,
-      });
-      if (sess.attempt !== myAttempt) {
-        await handle.stop().catch(() => {});
-        return;
+    const handle = await PLAYERS[protocol]({
+      protocol, httpBaseUrl, app, stream, options: opts.playback ?? {},
+    }, {
+      video, signal, preferredVideoCodec: opts.preferredVideoCodec,
+      onSession: (sessionId) => { if (!signal.aborted) update(sess, { sessionId }); },
+      onError: fail,
+      onDecoded: (kind) => first(kind === 'video' ? '首帧解码' : '音频解码'),
+    });
+    if (signal.aborted) return close(handle);
+    sess.handle = handle;
+    if (handle.stream) {
+      video.srcObject = handle.stream;
+      void video.play().catch(() => fail('无法自动播放，请检查浏览器播放权限'));
+      if (handle.whep && handle.stream.getAudioTracks().length) {
+        const cleanup = createAudioLevelMeter(handle.stream, (l, r) => {
+          if (!signal.aborted) update(sess, { vu: [l, r] });
+        });
+        signal.addEventListener('abort', cleanup, { once: true });
       }
-      sess.whepHandle = handle;
-      vEl.srcObject = handle.stream;
-      await vEl.play().catch(() => {});
-      if (sess.attempt !== myAttempt) return;
-      sess.state = {
-        ...sess.state,
-        playing: true,
-        connecting: false,
-        selectedLayer: opts.playback?.layer ?? null,
-      };
-      startStatsLoop(sess);
-      notifySession(sess);
-
-      window.setTimeout(() => {
-        if (sess.attempt !== myAttempt) return;
-        if (handle.stream.getAudioTracks().length > 0) {
-          sess.meterCleanup = createAudioLevelMeter(handle.stream, (l, r) => {
-            sess.state = { ...sess.state, vu: [l, r] };
-            notifySession(sess);
-          });
-        }
-      }, 350);
-    } else if (sess.protocol === 'moq') {
-      const handle = await startMoqPlay({
-        tracks: opts.playback?.tracks,
-        httpBaseUrl: opts.httpBaseUrl,
-        app: sess.app,
-        stream: sess.stream,
-      });
-      if (sess.attempt !== myAttempt) {
-        await handle.stop().catch(() => {});
-        return;
-      }
-      sess.moqHandle = handle;
-      vEl.srcObject = handle.stream;
-      void vEl.play().catch(() => {});
-      sess.state = { ...sess.state, playing: true, connecting: false };
-      startStatsLoop(sess);
-      notifySession(sess);
-
-      window.setTimeout(() => {
-        if (sess.attempt !== myAttempt) return;
-        if (handle.stream.getAudioTracks().length > 0) {
-          sess.meterCleanup = createAudioLevelMeter(handle.stream, (l, r) => {
-            sess.state = { ...sess.state, vu: [l, r] };
-            notifySession(sess);
-          });
-        }
-      }, 350);
-    } else {
-      const handle = startHttpFlvPlay({
-        httpBaseUrl: opts.httpBaseUrl,
-        app: sess.app,
-        stream: sess.stream,
-        videoElement: vEl,
-        ...opts.playback,
-        onError: (e) => {
-          if (sess.attempt === myAttempt) {
-            sess.state = { ...sess.state, error: e };
-            notifySession(sess);
-          }
-        },
-      });
-      if (sess.attempt !== myAttempt) {
-        handle.stop();
-        return;
-      }
-      sess.flvHandle = handle;
-      sess.state = { ...sess.state, playing: true, connecting: false };
-      startStatsLoop(sess);
-      notifySession(sess);
     }
-  } catch (err) {
-    if (sess.attempt === myAttempt) {
-      sess.state = {
-        ...sess.state,
-        playing: false,
-        connecting: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-      notifySession(sess);
-    }
+  } catch (error) {
+    fail(error instanceof Error && !/https?:|token=|v=0/i.test(error.message)
+      ? error.message : '媒体连接失败，请检查协议支持与服务状态');
   }
 }

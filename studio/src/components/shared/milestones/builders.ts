@@ -1,4 +1,6 @@
-import { shortId } from '@/lib/utils';
+import { shortId } from '../../../lib/utils.ts';
+import { isPackager, subscriptionCounts } from '../../../domains/association.ts';
+import { buildFragmentedMilestones } from './fragmented.ts';
 import type {
   EventRecord,
   NodeReport,
@@ -13,7 +15,7 @@ import {
   buildRtmpMilestones,
   buildRtspMilestones,
   buildWebRtcMilestones,
-} from './protocol-builders';
+} from './protocol-builders.ts';
 
 export interface MilestoneStep {
   id: string;
@@ -65,12 +67,12 @@ export function mergeEntityEvents(
   const bySeq = new Map<string, EventRecord>();
   const instance = report.meta.instance_id;
   for (const ev of [...report.recent_events, ...globalEvents, ...(parentStream?.recent_events ?? [])]) {
+    if (!instance.startsWith(ev.runtime_id + '.')) continue;
     const direct = ev.instance_id === instance;
     const linked = ev.fields.session_id === report.meta.key &&
       ev.instance_id !== undefined && ev.instance_id === parentStream?.meta.instance_id;
     // HTTP signaling can precede registration. Its session key is a business UUID.
-    const signaling = ev.kind.startsWith('signaling.') && ev.node === report.meta.key &&
-      instance.startsWith(ev.runtime_id + '.');
+    const signaling = !ev.instance_id && ev.kind.startsWith('signaling.') && ev.node === report.meta.key;
     if (direct || linked || signaling) bySeq.set(ev.runtime_id + '.' + ev.seq, ev);
   }
   return Array.from(bySeq.values()).sort(eventOrder);
@@ -176,8 +178,13 @@ export function buildMilestoneSteps(params: {
       return buildRtspMilestones(ctx);
     case 'httpflv_session':
       return buildHttpFlvMilestones(ctx);
+    case 'httpfmp4_session':
+    case 'cmaf_ingest_session':
+    case 'cmaf_packager_session':
+      return buildFragmentedMilestones(ctx);
     case 'stream': {
       const s = report.snapshot as StreamSnapshot;
+      const { players, windows } = subscriptionCounts(s.topology.subscribers);
       const pubEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.published');
       const vCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.video_config_updated');
       const aCfgEv = findFirstEvent(mergedEvents, (e) => e.kind === 'stream.audio_config_updated');
@@ -244,16 +251,16 @@ export function buildMilestoneSteps(params: {
         },
         {
           id: 'subs',
-          title: `下游拉流订阅分发 (${s.topology.subscribers.length} 路在线)`,
+          title: `下游订阅 · 拉流 ${players} · CMAF 窗口 ${windows}`,
           detail:
             s.topology.subscribers.length > 0
               ? s.topology.subscribers
                   .map(
                     (sub) =>
-                      `${sub.protocol.toUpperCase()}(队列${sub.queue_backlog ?? 0}/${sub.queue_capacity ?? 256})`,
+                      `${isPackager(sub) ? 'CMAF 打包' : sub.protocol.toUpperCase()}(队列${sub.queue_backlog ?? 0}/${sub.queue_capacity ?? 256})`,
                   )
                   .join(' · ')
-              : '等待拉流消费者接入',
+              : '等待下游订阅',
           status: s.topology.subscribers.length > 0 ? 'done' : 'pending',
           atUnixMs: subEv?.timestamp_unix_ms,
           relMs: subEv ? subEv.timestamp_unix_ms - t0 : undefined,

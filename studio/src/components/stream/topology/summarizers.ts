@@ -1,6 +1,11 @@
-import { formatKbps } from '@/lib/utils';
+import { formatBytes, formatKbps } from '../../../lib/utils.ts';
+import { isPackager } from '../../../domains/association.ts';
+import { deliveryFailures, projectNode } from '../../../domains/telemetry.ts';
 import type {
+  CmafIngestSessionSnapshot,
+  CmafPackagerSnapshot,
   HttpFlvSessionSnapshot,
+  HttpFmp4SessionSnapshot,
   MoqSessionSnapshot,
   NodeReport,
   RtmpSessionSnapshot,
@@ -9,13 +14,18 @@ import type {
   SubscriberEndpointSnapshot,
   WebRtcSessionSnapshot,
 } from '@/types/observability';
-import type { MetricCell } from './types';
+import type { CardNodeData, MetricCell } from './types';
 
-export function formatStallShort(stall: {
+type DownstreamSummary = Pick<CardNodeData,
+  'badge' | 'subtitle' | 'cells' | 'footerLeft' | 'footerRight' | 'status'
+> & { freeze: boolean; peerAddr?: string };
+
+export function formatStallShort(stall: undefined | {
   current_freeze_ms: number;
   stall_ratio_60s: number;
   stall_count: number;
 }): { text: string; tone: MetricCell['tone'] } {
+  if (!stall) return { text: '暂无样本', tone: 'default' };
   if (stall.current_freeze_ms > 0) {
     return { text: `冻结 ${stall.current_freeze_ms}ms (${stall.stall_count}次)`, tone: 'err' };
   }
@@ -23,7 +33,7 @@ export function formatStallShort(stall: {
   if (pct >= 2) {
     return { text: `${pct.toFixed(1)}% · ${stall.stall_count}次`, tone: 'warn' };
   }
-  return { text: `0.0% (${stall.stall_count}次)`, tone: 'ok' };
+  return { text: `${pct.toFixed(1)}% (${stall.stall_count}次)`, tone: 'ok' };
 }
 
 export function summarizePublisher(
@@ -44,9 +54,8 @@ export function summarizePublisher(
 
   if (pubSess?.meta.kind === 'webrtc_session') {
     const w = pubSess.snapshot as WebRtcSessionSnapshot;
-    const vTrack = w.media.mode === 'whip_publish' ? w.media.tracks[0] : undefined;
-    const lossPct = (vTrack?.fraction_lost ?? 0) * 100;
-    const jitter = vTrack?.jitter_ms ?? 0;
+    const { lossPct, metrics } = projectNode(pubSess);
+    const jitter = metrics.jitter_ms;
     const trTag =
       w.ice.selected_transport && w.ice.selected_transport !== 'udp'
         ? ` · ${w.ice.selected_transport === 'turn_relay' ? 'TURN' : w.ice.selected_transport.toUpperCase()}`
@@ -54,8 +63,14 @@ export function summarizePublisher(
           ? ' · Full-ICE'
           : '';
     subtitle = `${w.ice.peer_addr ?? 'ICE'}${trTag} · ${w.signaling.transport_cc ? 'TWCC' : 'REMB'}`;
-    protoExtra = `丢包 ${lossPct.toFixed(1)}% · 抖动 ${jitter.toFixed(1)}ms`;
-    protoExtraTone = lossPct >= 2 ? 'warn' : 'ok';
+    protoExtra = [
+      lossPct !== undefined && `丢包 ${lossPct.toFixed(1)}%`,
+      jitter != null && `抖动 ${jitter.toFixed(1)}ms`,
+    ].filter(Boolean).join(' · ') || '暂无样本';
+    protoExtraTone = lossPct === undefined ? 'default' : lossPct >= 2 ? 'warn' : 'ok';
+  } else if (pubSess?.meta.kind === 'cmaf_ingest_session') {
+    const source = pubSess.snapshot as CmafIngestSessionSnapshot;
+    subtitle = `CMAF · HTTP 接收 ${formatKbps(source.rx_bitrate_kbps)} · ${formatBytes(source.rx_bytes_total)}`;
   } else if (pubSess?.meta.kind === 'rtmp_session') {
     const r = pubSess.snapshot as RtmpSessionSnapshot;
     subtitle = `${r.peer_addr ?? 'RTMP'} · Chunk ${r.chunk.in_chunk_size}B`;
@@ -114,9 +129,45 @@ export function summarizePublisher(
     footerRight: pubSess?.meta.kind === 'webrtc_session' ? `入站队列 ${qLen}/${qCap}` : undefined,
     status: (streamClosed
       ? 'closed'
-      : streamSnap.ingest_stall.current_freeze_ms > 0
+      : (streamSnap.ingest_stall?.current_freeze_ms ?? 0) > 0
         ? 'err'
         : 'ok') as 'ok' | 'warn' | 'err' | 'closed',
+  };
+}
+
+export function summarizeWindow(node: NodeReport, sub?: SubscriberEndpointSnapshot): DownstreamSummary {
+  const w = node.snapshot as CmafPackagerSnapshot;
+  const { hls, dash } = w.delivery;
+  const failed = w.failed || (sub?.send_failures ?? 0) > 0;
+  const hasErrors = [hls, dash].some((d) => d.request_errors > 0 || deliveryFailures(d) > 0);
+  const state = w.failed ? `失败 · ${w.failure_reason ?? '打包错误'}`
+    : w.closed ? '已关闭' : w.ended ? '已结束' : w.init_ready ? '初始化完成' : '等待初始化';
+  const cells: MetricCell[] = [
+    {
+      label: '窗口范围 (MSN) / 当前序号',
+      value: `${w.first_msn ?? '–'}…${w.latest_msn ?? '–'} / ${w.current_msn}`,
+    },
+    { label: '已生成分片 / 部分分片', value: `${w.segments_produced} / ${w.parts_produced}` },
+  ];
+  for (const protocol of ['hls', 'dash'] as const) {
+    const delivery = w.delivery[protocol];
+    const errors = deliveryFailures(delivery);
+    cells.push({
+      label: `${protocol.toUpperCase()} 请求 / 正文速率`,
+      value: `${delivery.requests} · ${formatKbps(delivery.body_kbps)}`,
+      tone: errors || delivery.request_errors ? 'warn' : 'default',
+    });
+  }
+  return {
+    badge: 'CMAF 打包窗口',
+    subtitle: `${state} · 轨道 ${w.tracks} · 层 ${w.selected_layer ?? w.layer ?? '自动'}`,
+    cells,
+    footerLeft: `产量 ${formatBytes(w.bytes_produced)} · 正文失败 HLS ${deliveryFailures(hls)} / DASH ${deliveryFailures(dash)}`,
+    footerRight: sub ? `队列 ${sub.queue_backlog ?? '–'}/${sub.queue_capacity ?? '–'}` : '未绑定订阅',
+    status: failed ? 'err' : w.closed || w.ended ? 'closed'
+      : !w.init_ready || hasErrors ? 'warn' : 'ok',
+    freeze: failed || w.closed || w.ended,
+    peerAddr: undefined,
   };
 }
 
@@ -124,8 +175,7 @@ export function summarizePlaySession(
   sub: SubscriberEndpointSnapshot,
   node: NodeReport | undefined,
   fallbackProto: string,
-  streamFps: number,
-) {
+): DownstreamSummary {
   const qBacklog = sub.queue_backlog ?? 0;
   const qCap = sub.queue_capacity ?? 256;
   const qStr = `${qBacklog}/${qCap} 帧${sub.send_failures > 0 ? ` · 失败${sub.send_failures}` : ''}`;
@@ -140,19 +190,31 @@ export function summarizePlaySession(
       ? firstParts.join(' · ')
       : `已发 V:${sub.video_frames_sent} A:${sub.audio_frames_sent}`;
 
+  if (isPackager(sub)) {
+    if (node) return summarizeWindow(node, sub);
+    return {
+      badge: 'CMAF 打包窗口',
+      subtitle: '未取得窗口快照',
+      cells: [{ label: '打包输入队列', value: qStr, tone: qTone }],
+      footerLeft: firstStr,
+      footerRight: undefined,
+      status: 'warn',
+      freeze: false,
+      peerAddr: undefined,
+    };
+  }
+
   if (!node) {
     return {
       badge: fallbackProto,
-      subtitle: sub.peer_addr ?? '订阅连接中',
+      subtitle: sub.peer_addr ?? '未取得会话快照',
       cells: [
         { label: '已发媒体帧', value: `V:${sub.video_frames_sent} · A:${sub.audio_frames_sent}` },
-        { label: '估算帧率', value: `${streamFps.toFixed(1)} fps`, tone: 'ok' as const },
         { label: '下行队列堆积', value: qStr, tone: qTone },
-        { label: '状态', value: '活跃分发', tone: 'ok' as const },
       ],
       footerLeft: firstStr,
       footerRight: undefined,
-      status: 'ok' as const,
+      status: 'warn',
       freeze: false,
       peerAddr: sub.peer_addr,
     };
@@ -163,232 +225,141 @@ export function summarizePlaySession(
       badge: fallbackProto,
       subtitle: `已关闭 (${node.lifecycle.reason})`,
       cells: [
-        { label: '下行码率', value: '0 kbps' },
         { label: '状态', value: '已断开', tone: 'warn' as const },
       ],
       footerLeft: firstStr,
       footerRight: undefined,
-      status: 'closed' as const,
+      status: 'closed',
       freeze: true,
       peerAddr: undefined,
     };
   }
 
+  const { stall, latency, lossPct, outKbps, sendFailures, metrics } = projectNode(node);
+  const freezeMs = stall?.current_freeze_ms;
+  const stalled = (freezeMs ?? 0) > 0;
+  const failed = (sendFailures ?? 0) > 0 || sub.send_failures > 0;
+  const stallInfo = formatStallShort(stall);
+  const status = failed || stalled || (lossPct ?? 0) >= 5 ? 'err'
+    : (lossPct ?? 0) >= 1 ? 'warn' : 'ok';
+  const playback = { footerLeft: firstStr, status, freeze: stalled || failed } as const;
+  const rate = outKbps === undefined ? '暂无样本' : formatKbps(outKbps);
+  const { fps, avg_latency_ms: avg, latency_ms: p95 } = metrics;
+  const rtsp = node.meta.kind === 'rtsp_session';
+  const warnMs = node.meta.kind === 'webrtc_session' || node.meta.kind === 'moq_session' ? 250 : 500;
+  const cells = (quality: MetricCell): MetricCell[] => [
+    {
+      label: fps == null ? '下行码率' : '下行码率 / 帧率',
+      value: fps == null ? rate : `${rate} · ${fps.toFixed(1)}fps`,
+      tone: 'accent',
+    },
+    {
+      label: rtsp ? '各轨最高延迟 (均 / P95)' : '转发延迟 (均 / P95)',
+      value: avg == null || p95 == null ? '暂无样本' : `${avg.toFixed(1)} / ${p95.toFixed(1)} ms`,
+      tone: p95 == null ? 'default' : p95 > warnMs ? 'warn' : 'ok',
+    },
+    quality,
+    { label: '下行队列堆积', value: qStr, tone: qTone },
+  ];
+  const progress: MetricCell = { label: '视频停顿 (60s)', value: stallInfo.text, tone: stallInfo.tone };
+
   switch (node.meta.kind) {
     case 'webrtc_session': {
       const w = node.snapshot as WebRtcSessionSnapshot;
-      const playMedia = w.media.mode === 'whep_play' ? w.media : null;
-      const fz = playMedia ? playMedia.delivery_stall.current_freeze_ms : 0;
-      const stallInfo = playMedia
-        ? formatStallShort(playMedia.delivery_stall)
-        : { text: '-', tone: 'default' as const };
-      const loss = playMedia
-        ? Math.max(0, ...playMedia.tracks.map((t) => (t.peer_reported_fraction_lost ?? 0) * 100))
-        : 0;
-      const rtt =
-        (playMedia ? playMedia.tracks[0]?.rtt_ms : undefined) ??
-        (w.ice.stun_rtt && w.ice.stun_rtt.count > 0 ? w.ice.stun_rtt.avg_ms : undefined);
-      const avgLat = playMedia ? playMedia.pipeline_latency.avg_ms : 0;
-      const p95Lat = playMedia ? playMedia.pipeline_latency.p95_ms : 0;
+      const rtt = metrics.rtt_ms;
       const trTag =
         w.ice.selected_transport && w.ice.selected_transport !== 'udp'
           ? ` (${w.ice.selected_transport === 'turn_relay' ? 'TURN' : w.ice.selected_transport.toUpperCase()})`
           : '';
 
       return {
+        ...playback,
         badge: 'WHEP 拉流',
-        subtitle: `${w.ice.peer_addr ?? 'ICE 协商中'}${trTag}${rtt !== undefined ? ` · RTT ${rtt.toFixed(1)}ms` : ''}`,
-        cells: [
-          {
-            label: '下行码率 / 帧率',
-            value: `${playMedia ? formatKbps(playMedia.tx_bitrate_kbps) : '0 kbps'} · ${streamFps.toFixed(1)}fps`,
-            tone: 'accent' as const,
-          },
-          {
-            label: '转发延迟 (均 / P95)',
-            value: `${avgLat.toFixed(1)} / ${p95Lat.toFixed(1)} ms`,
-            tone: p95Lat > 250 ? ('warn' as const) : ('ok' as const),
-          },
-          {
-            label: '拉流卡顿 / 丢包',
-            value: `${stallInfo.text} · 丢${loss.toFixed(1)}%`,
-            tone: fz > 0 || loss >= 5 ? ('err' as const) : loss >= 1 ? ('warn' as const) : stallInfo.tone,
-          },
-          {
-            label: '下行队列堆积',
-            value: qStr,
-            tone: qTone,
-          },
-        ],
-        footerLeft: firstStr,
+        subtitle: `${w.ice.peer_addr ?? 'ICE 协商中'}${trTag}${rtt != null ? ` · RTT ${rtt.toFixed(1)}ms` : ''}`,
+        cells: cells({
+          label: '视频停顿 / 丢包',
+          value: lossPct === undefined ? stallInfo.text : `${stallInfo.text} · 丢包 ${lossPct.toFixed(1)}%`,
+          tone: status === 'ok' ? stallInfo.tone : status,
+        }),
         footerRight: `V:${sub.video_frames_sent} A:${sub.audio_frames_sent}`,
-        status: (fz > 0 || loss >= 5 ? 'err' : loss >= 1 ? 'warn' : 'ok') as 'ok' | 'warn' | 'err',
-        freeze: fz > 0,
         peerAddr: w.ice.peer_addr,
+      };
+    }
+    case 'httpfmp4_session': {
+      const f = node.snapshot as HttpFmp4SessionSnapshot;
+      const output: MetricCell[] = [
+        { label: '输出速率 / 块数', value: `${rate} · ${f.chunks_sent}` },
+        {
+          label: '入站到输出 P95',
+          value: latency ? `${latency.p95_ms.toFixed(1)} ms` : '暂无样本',
+        },
+        {
+          label: '视频输出停顿',
+          value: freezeMs !== undefined ? `${freezeMs} ms` : f.has_video ? '暂无样本' : '无视频轨',
+          tone: stalled ? 'err' : 'default',
+        },
+        { label: '输入队列', value: qStr, tone: qTone },
+      ];
+      return {
+        ...playback,
+        badge: 'HTTP-fMP4',
+        subtitle: `${f.init_sent ? '初始化段已输出' : '等待初始化段'} · ${[f.video_codec, f.audio_codec].filter(Boolean).join(' / ') || '等待编码配置'}`,
+        cells: output,
+        footerRight: `通道关闭错误 ${f.channel_closed_errors}`,
+        status: status === 'ok' && !f.init_sent ? 'warn' : status,
+        peerAddr: sub.peer_addr,
       };
     }
     case 'httpflv_session': {
       const f = node.snapshot as HttpFlvSessionSnapshot;
-      const fz = f.delivery_stall.current_freeze_ms;
-      const stallInfo = formatStallShort(f.delivery_stall);
       return {
+        ...playback,
         badge: 'HTTP-FLV',
         subtitle: `序列头 V${f.video_sh_sent ? '✓' : '✗'} A${f.audio_sh_sent ? '✓' : '✗'} · Chunk ${f.chunk_size}B`,
-        cells: [
-          {
-            label: '下行码率 / 帧率',
-            value: `${formatKbps(f.tx_bitrate_kbps)} · ${streamFps.toFixed(1)}fps`,
-            tone: 'accent' as const,
-          },
-          {
-            label: '转发延迟 (均 / P95)',
-            value: `${f.pipeline_latency.avg_ms.toFixed(1)} / ${f.pipeline_latency.p95_ms.toFixed(1)} ms`,
-            tone: f.pipeline_latency.p95_ms > 500 ? ('warn' as const) : ('ok' as const),
-          },
-          {
-            label: '拉流卡顿 (60s)',
-            value: stallInfo.text,
-            tone: stallInfo.tone,
-          },
-          {
-            label: '下行队列堆积',
-            value: qStr,
-            tone: qTone,
-          },
-        ],
-        footerLeft: firstStr,
+        cells: cells(f.has_video ? progress : { ...progress, value: '无视频轨' }),
         footerRight: `Tag V:${f.video_tags} A:${f.audio_tags}`,
-        status: (fz > 0 ? 'err' : 'ok') as 'ok' | 'err',
-        freeze: fz > 0,
-        peerAddr: undefined,
+        peerAddr: sub.peer_addr,
       };
     }
     case 'rtsp_session': {
       const r = node.snapshot as RtspSessionSnapshot;
-      const tr = r.tracks[0];
-      const modeStr =
-        tr?.transport.transport === 'tcp_interleaved'
-          ? `TCP $${tr.transport.rtp_channel}/$${tr.transport.rtcp_channel}`
-          : 'UDP';
-      const avgLat = tr?.media.direction === 'play' ? tr.media.pipeline_latency.avg_ms : 0;
-      const p95 = tr?.media.direction === 'play' ? tr.media.pipeline_latency.p95_ms : 0;
-      const fz = tr?.media.direction === 'play' ? tr.media.delivery_stall.current_freeze_ms : 0;
-      const stallInfo =
-        tr?.media.direction === 'play'
-          ? formatStallShort(tr.media.delivery_stall)
-          : { text: '0.0%', tone: 'ok' as const };
-      const totalKbps = r.tracks.reduce(
-        (acc, t) => acc + (t.media.direction === 'play' ? (t.media.rtp?.bitrate_kbps ?? 0) : 0),
-        0,
-      );
+      const play = r.tracks.filter(t => t.media.direction === 'play');
+      const modes = new Set(play.map(({ transport }) => transport.transport === 'tcp_interleaved'
+        ? `TCP $${transport.rtp_channel}/$${transport.rtcp_channel}` : 'UDP'));
+      const hasVideo = play.some(t => t.media_type.toLowerCase() === 'video');
       return {
+        ...playback,
         badge: 'RTSP 拉流',
-        subtitle: `${r.peer_addr} · ${r.state.toUpperCase()} (${modeStr})`,
-        cells: [
-          {
-            label: '下行码率 / 帧率',
-            value: `${formatKbps(totalKbps)} · ${streamFps.toFixed(1)}fps`,
-            tone: 'accent' as const,
-          },
-          {
-            label: '转发延迟 (均 / P95)',
-            value: `${avgLat.toFixed(1)} / ${p95.toFixed(1)} ms`,
-            tone: p95 > 500 ? ('warn' as const) : ('ok' as const),
-          },
-          {
-            label: '拉流卡顿 (60s)',
-            value: stallInfo.text,
-            tone: stallInfo.tone,
-          },
-          {
-            label: '下行队列堆积',
-            value: qStr,
-            tone: qTone,
-          },
-        ],
-        footerLeft: firstStr,
-        footerRight: `轨道:${r.tracks.length}`,
-        status: (fz > 0 ? 'err' : 'ok') as 'ok' | 'err',
-        freeze: fz > 0,
+        subtitle: `${r.peer_addr} · ${r.state.toUpperCase()} (${[...modes].join(' · ') || '等待轨道'})`,
+        cells: cells(!play.length || hasVideo ? progress : { ...progress, value: '无视频轨' }),
+        footerRight: `轨道:${play.length}`,
         peerAddr: r.peer_addr,
       };
     }
     case 'rtmp_session': {
       const m = node.snapshot as RtmpSessionSnapshot;
-      const playMode = m.mode.mode === 'play' ? m.mode : null;
-      const fz = playMode ? playMode.delivery_stall.current_freeze_ms : 0;
-      const stallInfo = playMode
-        ? formatStallShort(playMode.delivery_stall)
-        : { text: '0.0%', tone: 'ok' as const };
-      const avgLat = playMode ? playMode.pipeline_latency.avg_ms : 0;
-      const p95 = playMode ? playMode.pipeline_latency.p95_ms : 0;
-      const fps = playMode ? playMode.video_fps_tx : streamFps;
       return {
+        ...playback,
         badge: 'RTMP 拉流',
         subtitle: `${m.peer_addr ?? 'RTMP TCP'} · Chunk ${m.chunk.out_chunk_size}B`,
-        cells: [
-          {
-            label: '下行码率 / 帧率',
-            value: `${formatKbps(m.io_tx_kbps)} · ${fps.toFixed(1)}fps`,
-            tone: 'accent' as const,
-          },
-          {
-            label: '转发延迟 (均 / P95)',
-            value: `${avgLat.toFixed(1)} / ${p95.toFixed(1)} ms`,
-            tone: p95 > 500 ? ('warn' as const) : ('ok' as const),
-          },
-          {
-            label: '拉流卡顿 (60s)',
-            value: stallInfo.text,
-            tone: stallInfo.tone,
-          },
-          {
-            label: '下行队列堆积',
-            value: qStr,
-            tone: qTone,
-          },
-        ],
-        footerLeft: firstStr,
+        cells: cells(progress),
         footerRight: `V:${sub.video_frames_sent} A:${sub.audio_frames_sent}`,
-        status: (fz > 0 ? 'err' : 'ok') as 'ok' | 'err',
-        freeze: fz > 0,
         peerAddr: m.peer_addr,
       };
     }
     case 'moq_session': {
       const m = node.snapshot as MoqSessionSnapshot;
-      const fz = m.delivery_stall.current_freeze_ms;
-      const stallInfo = formatStallShort(m.delivery_stall);
       const underlayLabel = m.transport.underlay === 'webtransport' ? 'WT/H3' : 'QUIC';
       return {
+        ...playback,
         badge: 'MoQ 拉流',
         subtitle: `${m.transport.peer_addr} · ${underlayLabel} · RTT ${m.transport.rtt_ms.toFixed(1)}ms`,
-        cells: [
-          {
-            label: '下行码率 / 帧率',
-            value: `${formatKbps(m.bitrate_kbps)} · ${streamFps.toFixed(1)}fps`,
-            tone: 'accent' as const,
-          },
-          {
-            label: '转发延迟 (均 / P95)',
-            value: `${m.pipeline_latency.avg_ms.toFixed(1)} / ${m.pipeline_latency.p95_ms.toFixed(1)} ms`,
-            tone: m.pipeline_latency.p95_ms > 250 ? ('warn' as const) : ('ok' as const),
-          },
-          {
-            label: '拉流卡顿 · RESET_STREAM',
-            value: `${stallInfo.text} · 弃组${m.control.groups_reset_dropped}`,
-            tone: m.control.groups_reset_dropped > 0 ? ('warn' as const) : stallInfo.tone,
-          },
-          {
-            label: '下行队列堆积',
-            value: qStr,
-            tone: qTone,
-          },
-        ],
-        footerLeft: firstStr,
+        cells: cells({
+          label: '视频停顿 · RESET_STREAM',
+          value: `${stallInfo.text} · 弃组${m.control.groups_reset_dropped}`,
+          tone: !stalled && m.control.groups_reset_dropped > 0 ? 'warn' : stallInfo.tone,
+        }),
         footerRight: `轨道:${m.tracks.length} · V:${sub.video_frames_sent}`,
-        status: (fz > 0 ? 'err' : 'ok') as 'ok' | 'err',
-        freeze: fz > 0,
         peerAddr: m.transport.peer_addr,
       };
     }
@@ -402,7 +373,7 @@ export function summarizePlaySession(
         ],
         footerLeft: firstStr,
         footerRight: undefined,
-        status: 'ok' as const,
+        status: 'warn',
         freeze: false,
         peerAddr: undefined,
       };

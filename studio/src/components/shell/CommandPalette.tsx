@@ -2,8 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Search, ArrowRight } from 'lucide-react';
 import { Dialog, DialogContent } from '@/components/ui/primitives';
+import { parseStreamKey, streamHref } from '@/core/media/media-request';
+import { sessionStreamKey } from '@/domains/association';
+import { domainFor } from '@/domains/telemetry';
+import { archiveHref } from '@/pages/history/diagnostics';
 import { useStudioStore } from '@/core/store';
-import { protocolBadgeStyle, cn } from '@/lib/utils';
+import { protocolBadgeStyle, cn, formatTimeClock } from '@/lib/utils';
 
 export function CommandPalette() {
   const open = useStudioStore((s) => s.commandOpen);
@@ -28,7 +32,9 @@ export function CommandPalette() {
   }, [setOpen]);
 
   const items = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    if (!open) return [];
+    const raw = query.trim();
+    const q = raw.toLowerCase();
     const list: {
       id: string;
       category: string;
@@ -72,28 +78,34 @@ export function CommandPalette() {
 
     for (const st of streams) {
       list.push({
-        id: `stream-${st.meta.key}-${st.lifecycle.state}`,
+        id: `stream-${st.meta.instance_id}`,
         category: '媒体流',
         label: st.meta.key,
-        sub: st.lifecycle.state === 'active' ? `${st.snapshot.video_fps.toFixed(1)} fps` : '已关闭',
+        sub: st.lifecycle.state === 'active' ? `${st.snapshot.video_fps.toFixed(1)} fps`
+          : `已关闭 ${formatTimeClock(st.lifecycle.closed_unix_ms)} · ${st.meta.instance_id}`,
         badge: st.snapshot.topology.publisher.protocol || 'stream',
-        action: () => navigate(`/streams/${st.snapshot.app}/${st.snapshot.stream_name}`),
+        action: () => navigate(archiveHref(st) ?? streamHref(st.snapshot.app, st.snapshot.stream_name)),
       });
     }
 
-    for (const sess of sessions.slice(0, 60)) {
-      const streamRef = sess.meta.labels?.stream || (sess.snapshot as any)?.stream_id;
+    for (const sess of sessions) {
+      const streamRef = sessionStreamKey(sess);
+      const value = streamRef && parseStreamKey(streamRef);
+      const descriptor = domainFor(sess.meta.kind);
       list.push({
-        id: `sess-${sess.meta.kind}-${sess.meta.key}`,
-        category: '协议会话',
+        id: `sess-${sess.meta.instance_id}`,
+        category: descriptor?.category === 'packager' ? '共享打包窗口' : '协议会话',
         label: sess.meta.key,
-        sub: streamRef ? `流: ${streamRef}` : sess.lifecycle.state,
-        badge: sess.meta.kind.replace('_session', ''),
+        sub: sess.lifecycle.state === 'closed'
+          ? `已关闭 ${formatTimeClock(sess.lifecycle.closed_unix_ms)} · ${streamRef ?? ''} ${sess.meta.instance_id}`
+          : streamRef ?? '活动中',
+        badge: descriptor?.label ?? sess.meta.kind,
         action: () => {
+          const archive = archiveHref(sess);
+          if (archive) return navigate(archive);
           setSelectedNodeKey(`${sess.meta.kind}:${sess.meta.key}`);
-          if (streamRef && typeof streamRef === 'string' && streamRef.includes('/')) {
-            const [app, sname] = streamRef.split('/');
-            navigate(`/streams/${app}/${sname}`);
+          if (value) {
+            navigate(streamHref(value.app, value.stream));
           } else if (sess.meta.kind === 'turn_allocation') {
             navigate('/turn');
           } else {
@@ -104,18 +116,14 @@ export function CommandPalette() {
     }
 
     // Allow jumping directly to an arbitrary typed `app/stream` room even if not yet published!
-    if (q.includes('/') && !streams.some((s) => s.meta.key.toLowerCase() === q)) {
-      const [app, stream] = q.split('/');
-      if (app && stream) {
-        list.unshift({
-          id: `custom-${q}`,
-          category: '进入待命流房间',
-          label: `${app}/${stream}`,
-          sub: '打开空流详情页并准备推流',
-          badge: 'NEW',
-          action: () => navigate(`/streams/${app}/${stream}`),
-        });
-      }
+    const custom = parseStreamKey(raw);
+    if (custom && !streams.some((s) => s.meta.key === raw)) {
+      list.unshift({
+        id: `custom-${raw}`,
+        category: '进入待命流房间', label: raw,
+        sub: '打开空流详情页并准备推流', badge: 'NEW',
+        action: () => navigate(streamHref(custom.app, custom.stream)),
+      });
     }
 
     if (!q) return list.slice(0, 18);
@@ -124,10 +132,11 @@ export function CommandPalette() {
         (it) =>
           it.label.toLowerCase().includes(q) ||
           it.category.toLowerCase().includes(q) ||
+          it.badge?.toLowerCase().includes(q) ||
           (it.sub && it.sub.toLowerCase().includes(q)),
       )
       .slice(0, 20);
-  }, [navigate, openDrawer, query, sessions, setSelectedNodeKey, streams]);
+  }, [navigate, open, openDrawer, query, sessions, setSelectedNodeKey, streams]);
 
   const runItem = (fn: () => void) => {
     setOpen(false);

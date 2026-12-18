@@ -49,6 +49,13 @@ export function CpuProfilerPanel() {
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const fxIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const captureRef = useRef<AbortController | null>(null);
+  const stopPopup = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => {
+    captureRef.current?.abort();
+    stopPopup.current?.();
+  }, []);
 
   useEffect(() => {
     return ringSeriesStore.subscribe(() => setRingTick((v) => v + 1));
@@ -89,7 +96,8 @@ export function CpuProfilerPanel() {
     if (!report?.firefox_profile) return;
     const popup = window.open(FIREFOX_PROFILER_EMBED_URL, '_blank');
     if (popup) {
-      injectFirefoxProfileToWindow(popup, report.firefox_profile);
+      stopPopup.current?.();
+      stopPopup.current = injectFirefoxProfileToWindow(popup, report.firefox_profile);
     }
   }, [report?.firefox_profile]);
 
@@ -118,15 +126,22 @@ export function CpuProfilerPanel() {
   }, [globalSeries]);
 
   const runCapture = async () => {
+    if (!cpuProfEnabled || captureRef.current) return;
+    const controller = new AbortController();
+    captureRef.current = controller;
+    const { signal } = controller;
     setCapturing(true);
     setProfileErr(null);
     setRemainSec(durationSec);
     const countdown = window.setInterval(() => {
       setRemainSec((s) => Math.max(0, s - 1));
     }, 1000);
+    const stopCountdown = () => window.clearInterval(countdown);
+    signal.addEventListener('abort', stopCountdown, { once: true });
 
     try {
-      const res = await client.captureCpuProfile(durationSec, freqHz);
+      const res = await client.captureCpuProfile(durationSec, freqHz, signal);
+      if (signal.aborted) return;
       setReport(res);
       setFxIframeNonce((n) => n + 1);
       if (res.idle) {
@@ -135,11 +150,14 @@ export function CpuProfilerPanel() {
         setSubView('flamegraph');
       }
     } catch (err) {
-      setProfileErr(err instanceof Error ? err.message : String(err));
+      if (!signal.aborted) setProfileErr(err instanceof Error ? err.message : String(err));
     } finally {
-      window.clearInterval(countdown);
-      setCapturing(false);
-      setRemainSec(0);
+      stopCountdown();
+      captureRef.current = null;
+      if (!signal.aborted) {
+        setCapturing(false);
+        setRemainSec(0);
+      }
     }
   };
 

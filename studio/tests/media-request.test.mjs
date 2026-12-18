@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { useStudioStore } from '../src/core/store.ts';
-import { mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
+import { PLAYBACK, availablePlayback, mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 
 const target = { httpBaseUrl: 'https://media.example/prefix/', app: '中文 +', stream: '%2F.flv' };
@@ -20,6 +20,33 @@ test('each protocol encodes the same stream and playback intent exactly once', (
   assert.equal(playbackQuery({ replayGops: 100, layer: 'auto' }).get('layer'), 'auto');
 });
 
+test('manifest, continuous MP4 and CMAF ingest share the encoded path but not their query parameters', () => {
+  const path = streamPath(target.app, target.stream);
+  const opts = { tracks: 'video', replayGops: 0, layer: 'Auto+%2F', flv: 'standard' };
+  for (const [proto, expected] of [
+    ['cmaf', `cmaf/v1/${path}`],
+    ['httpfmp4', `fmp4/v1/${path}.mp4?tracks=video&replayGops=0&layer=Auto%2B%252F`],
+    ['hls', `hls/v1/${path}/master.m3u8?tracks=video&layer=Auto%2B%252F`],
+    ['dash', `dash/v1/${path}/manifest.mpd?tracks=video&layer=Auto%2B%252F`],
+  ]) {
+    assert.equal(mediaUrl(proto, target, opts), target.httpBaseUrl + expected);
+    assert.throws(() => mediaUrl(proto, { ...target, httpBaseUrl: 'https://x?token=PRIVATE' }));
+  }
+  for (const proto of ['dash', 'hls']) {
+    assert.equal(new URL(mediaUrl(proto, target, { replayGops: NaN })).search, '?tracks=auto');
+    assert.throws(() => mediaUrl(proto, target, { layer: 'low', tracks: 'audio' }));
+  }
+  assert.throws(() => mediaUrl('httpfmp4', target, { replayGops: 200 }));
+  assert.throws(() => mediaUrl('unknown', target));
+});
+
+test('discovery controls advertised players independently from HTTP and MoQ transport', () => {
+  const info = { http_media: { playback: ['hls', 'httpfmp4'], publish: ['cmaf'] }, moq: { enabled: false } };
+  assert.deepEqual(Object.keys(PLAYBACK).filter((k) => availablePlayback(k, info)).sort(), ['hls', 'httpfmp4']);
+  assert.equal(availablePlayback('dash', null), true);
+  assert.equal(availablePlayback('moq', { ...info, moq: { enabled: true } }), true);
+});
+
 test('reject invalid path segments, credentials, conflicting tracks and invalid replay', () => {
   for (const name of ['', '.', '..', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\u0000b']) {
     assert.throws(() => streamPath('live', name));
@@ -30,7 +57,7 @@ test('reject invalid path segments, credentials, conflicting tracks and invalid 
     assert.throws(() => mediaUrl('whip', { ...target, httpBaseUrl }), (error) => !String(error).includes('PRIVATE'));
   }
   for (const replayGops of [-1, 1.1, 101, NaN]) assert.throws(() => playbackQuery({ replayGops }));
-  for (const layer of ['', ' low', 'high\u007f']) assert.throws(() => playbackQuery({ layer }));
+  for (const layer of ['', '.', '..', ' low', 'high\u007f', '流'.repeat(86)]) assert.throws(() => playbackQuery({ layer }));
   assert.throws(() => playbackQuery({ tracks: 'audio', layer: 'l' }));
 });
 

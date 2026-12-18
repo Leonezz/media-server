@@ -46,8 +46,8 @@ export function WebRtcSessionInspector({
     s.role === 'whip_publish' &&
     pubState.active &&
     pubState.localStats !== null &&
-    (pubState.sessionId === report.meta.key ||
-      `${pubState.app}/${pubState.stream}` === s.stream_id);
+    report.lifecycle.state === 'active' &&
+    pubState.sessionId === report.meta.key;
 
   return (
     <div className="space-y-3.5 text-xs">
@@ -380,9 +380,9 @@ export function WebRtcSessionInspector({
             </div>
           )}
           {(() => {
-            const sRing = ringSeriesStore.get(`webrtc_session:${report.meta.key}`);
+            const sRing = ringSeriesStore.get(`webrtc_session:${report.meta.key}`, report.meta.instance_id);
             const sExp = sRing ? sRing.exportSeries(300) : { timestamps: [], metrics: {} };
-            const lRing = ringSeriesStore.get(`local_whip:${s.stream_id}`);
+            const lRing = ringSeriesStore.get(`local_whip:${s.stream_id}`, report.meta.key);
             const lExp = lRing ? lRing.exportSeries(300) : { timestamps: [], metrics: {} };
             const ts = sExp.timestamps;
             let j = 0;
@@ -506,7 +506,7 @@ export function WebRtcSessionInspector({
             </div>
           )}
           {(() => {
-            const sRing = ringSeriesStore.get(`webrtc_session:${report.meta.key}`);
+            const sRing = ringSeriesStore.get(`webrtc_session:${report.meta.key}`, report.meta.instance_id);
             const sExp = sRing ? sRing.exportSeries(300) : { timestamps: [], metrics: {} };
             return (
               <InteractiveSeriesChart

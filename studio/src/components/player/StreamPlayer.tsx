@@ -6,7 +6,7 @@ import { useStudioStore } from '@/core/store';
 import { cn } from '@/lib/utils';
 import { PlayerViewport } from './PlayerViewport';
 import type { ViewportSnapshot } from './player-registry';
-import type { PlayProto } from '@/core/media/media-request';
+import { availablePlayback, PLAY_PROTOCOLS, PLAYBACK, type PlayProto } from '@/core/media/media-request';
 
 export function StreamPlayer({
   app,
@@ -21,6 +21,7 @@ export function StreamPlayer({
   const activeTargetId = useStudioStore((s) => s.activeTargetId);
   const serverInfo = useStudioStore((s) => s.serverInfo);
   const streams = useStudioStore((s) => s.streams);
+  const reachable = useStudioStore((s) => s.serverReachable);
   const activePlayerRequest = useStudioStore((s) => s.activePlayerRequest);
   const openDrawer = useStudioStore((s) => s.openDrawer);
 
@@ -44,11 +45,7 @@ export function StreamPlayer({
   const [collapsed, setCollapsed] = useState(false);
   const [showHud, setShowHud] = useState(true);
   const [muted, setMuted] = useState(true);
-  const [statusMap, setStatusMap] = useState<Record<PlayProto, ViewportSnapshot | null>>({
-    whep: null,
-    moq: null,
-    httpflv: null,
-  });
+  const [statusMap, setStatusMap] = useState<Partial<Record<PlayProto, ViewportSnapshot>>>({});
 
   const activeTarget = useMemo(
     () => targets.find((t) => t.id === activeTargetId) ?? targets[0],
@@ -75,25 +72,12 @@ export function StreamPlayer({
     setStatusMap((prev) => ({ ...prev, [proto]: s }));
   }, []);
 
-  const anyPlaying = Boolean(
-    statusMap.whep?.playing || statusMap.moq?.playing || statusMap.httpflv?.playing,
-  );
-  const whepPlaying = Boolean(statusMap.whep?.playing);
-  const moqPlaying = Boolean(statusMap.moq?.playing);
-
-  const collapsedSummary = useMemo(() => {
-    const parts: string[] = [];
-    if (statusMap.whep?.playing) {
-      parts.push(`WHEP ${statusMap.whep.resLabel} @ ${statusMap.whep.renderFps.toFixed(1)}fps`);
-    }
-    if (statusMap.moq?.playing) {
-      parts.push(`MoQ ${statusMap.moq.resLabel} @ ${statusMap.moq.renderFps.toFixed(1)}fps`);
-    }
-    if (statusMap.httpflv?.playing) {
-      parts.push(`FLV ${statusMap.httpflv.resLabel} @ ${statusMap.httpflv.renderFps.toFixed(1)}fps`);
-    }
-    return parts.length > 0 ? parts.join(' · ') : '未播放';
-  }, [statusMap]);
+  const playing = PLAY_PROTOCOLS.filter((proto) => statusMap[proto]?.playing);
+  const anyStarted = playing.length > 0 || PLAY_PROTOCOLS.some((p) => statusMap[p]?.connecting);
+  const collapsedSummary = playing.map((proto) => {
+    const state = statusMap[proto]!;
+    return `${PLAYBACK[proto].label} ${state.resLabel}${state.renderFps == null ? '' : ' @ ' + state.renderFps.toFixed(1) + ' fps'}`;
+  }).join(' · ') || '未播放';
 
   return (
     <div className="rounded-lg bg-[#111114] border border-zinc-800/90 shrink-0">
@@ -101,7 +85,7 @@ export function StreamPlayer({
         <div className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 mono-num">
             <span className="font-sans font-semibold text-zinc-200">画面预览</span>
-            <span className={anyPlaying ? 'text-emerald-400' : 'text-zinc-400'}>
+            <span className={playing.length ? 'text-emerald-400' : 'text-zinc-400'}>
               {collapsedSummary}
             </span>
           </div>
@@ -117,7 +101,7 @@ export function StreamPlayer({
           <div className="flex items-center gap-2">
             <span className="font-semibold text-zinc-200">画面预览</span>
             <span className="text-[11px] text-zinc-500">
-              WHEP + MoQ + HTTP-FLV 同框对比 · 切换页面保持后台不断流
+              多协议同框对比 · 切换页面保持播放
             </span>
           </div>
 
@@ -152,10 +136,10 @@ export function StreamPlayer({
           </div>
         </div>
 
-        {!streamActive && !anyPlaying ? (
+        {reachable && !streamActive && !anyStarted && !request ? (
           <div className="rounded-md border border-dashed border-zinc-800 bg-zinc-950/60 p-4 text-center space-y-2">
             <div className="text-xs text-zinc-300 font-medium">
-              当前流 <span className="mono-num text-sky-300">{app}/{stream}</span> 尚未推流
+              当前流 <span className="mono-num text-sky-300">{app}/{stream}</span> 暂无活动发布
             </div>
             <div className="flex justify-center gap-2">
               <Button
@@ -176,39 +160,22 @@ export function StreamPlayer({
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-            <PlayerViewport
-              httpBaseUrl={endpoints.httpBaseUrl}
-              app={app}
-              stream={stream}
-              protocol="whep"
-              preferredVideoCodec={activeVideoCodec}
-              showHud={showHud}
-              muted={muted}
-              {...playbackProps('whep')}
-              onStateChange={handleViewportState}
-            />
-            <PlayerViewport
-              httpBaseUrl={endpoints.httpBaseUrl}
-              app={app}
-              stream={stream}
-              protocol="moq"
-              showHud={showHud}
-              muted={whepPlaying ? true : muted}
-              {...playbackProps('moq')}
-              onStateChange={handleViewportState}
-            />
-            <PlayerViewport
-              httpBaseUrl={endpoints.httpBaseUrl}
-              app={app}
-              stream={stream}
-              protocol="httpflv"
-              unsupportedHint={request?.protocol === 'httpflv' && request.options.tracks === 'audio'
-                ? undefined : flvUnsupportedHint}
-              showHud={showHud}
-              muted={whepPlaying || moqPlaying ? true : muted}
-              {...playbackProps('httpflv')}
-              onStateChange={handleViewportState}
-            />
+            {PLAY_PROTOCOLS.map((protocol) => (
+              <PlayerViewport
+                key={protocol}
+                httpBaseUrl={endpoints.httpBaseUrl}
+                app={app}
+                stream={stream}
+                protocol={protocol}
+                preferredVideoCodec={activeVideoCodec}
+                unsupportedHint={!availablePlayback(protocol, serverInfo) ? '当前服务未启用该协议'
+                  : protocol === 'httpflv' && playbackProps(protocol).playback?.tracks !== 'audio' ? flvUnsupportedHint : undefined}
+                showHud={showHud}
+                muted={muted || (playing.length > 0 && playing[0] !== protocol)}
+                {...playbackProps(protocol)}
+                onStateChange={handleViewportState}
+              />
+            ))}
           </div>
         )}
       </div>

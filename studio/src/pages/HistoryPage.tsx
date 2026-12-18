@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/primitives';
 import { useBrowserPublishStore } from '@/components/drawer/browser-publish-store';
 import { CpuProfilerPanel } from '@/components/shared/CpuProfilerPanel';
+import { downloadBlob } from '@/components/shared/profiler/firefox-bridge';
 import { resolveEndpoints } from '@/core/api-client';
 import { useStudioStore } from '@/core/store';
 import { useActiveApiClient } from '@/core/telemetry-poller';
@@ -10,9 +11,18 @@ import { ClosedArchiveTab } from './history/ClosedArchiveTab';
 import { GrafanaTab } from './history/GrafanaTab';
 import { OpenTelemetryTab } from './history/OpenTelemetryTab';
 import { PrometheusTab } from './history/PrometheusTab';
+import { diagnosticsSnapshot } from './history/diagnostics';
 import { parsePrometheusText } from './history/prom-utils';
 
 export function HistoryPage() {
+  const generation = useStudioStore((s) => s.generation);
+  const revision = useStudioStore((s) => s.discoveryRevision);
+  // A token change or server restart may keep the same URL. Drop all local
+  // reports, chart selections and pending captures before showing this scope.
+  return <HistoryView key={`${generation}:${revision}`} />;
+}
+
+function HistoryView() {
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab') || 'cpu';
   const activeTab = rawTab === 'external' ? 'grafana' : rawTab;
@@ -23,7 +33,7 @@ export function HistoryPage() {
   const activeTargetId = useStudioStore((s) => s.activeTargetId);
   const serverInfo = useStudioStore((s) => s.serverInfo);
   const client = useActiveApiClient();
-  const pubState = useBrowserPublishStore();
+  const accessDenied = useStudioStore((s) => s.accessDenied);
 
   const activeTarget = useMemo(
     () => targets.find((t) => t.id === activeTargetId) ?? targets[0],
@@ -37,6 +47,7 @@ export function HistoryPage() {
   const [promText, setPromText] = useState<string>('');
   const [promFilter, setPromFilter] = useState('');
   const [promLoading, setPromLoading] = useState(false);
+  const [promRefresh, setPromRefresh] = useState(0);
   const [savedFlag, setSavedFlag] = useState(false);
 
   const [extPromUrl, setExtPromUrl] = useState(
@@ -99,22 +110,19 @@ export function HistoryPage() {
     });
   }, [sessions, streams]);
 
-  const loadPrometheus = async () => {
-    setPromLoading(true);
-    try {
-      const txt = await client.fetchPrometheusText();
-      setPromText(txt);
-    } catch (err) {
-      setPromText(`# 无法拉取 /metrics: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setPromLoading(false);
-    }
-  };
-
   useEffect(() => {
-    void loadPrometheus();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client]);
+    if (accessDenied) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setPromLoading(true);
+    void client.fetchPrometheusText(signal)
+      .then(txt => { if (!signal.aborted) setPromText(txt); })
+      .catch(err => {
+        if (!signal.aborted) setPromText(`# 无法拉取 /metrics: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => { if (!signal.aborted) setPromLoading(false); });
+    return () => controller.abort();
+  }, [client, accessDenied, promRefresh]);
 
   const parsedFamilies = useMemo(() => {
     const all = parsePrometheusText(promText);
@@ -137,22 +145,14 @@ export function HistoryPage() {
     window.setTimeout(() => setSavedFlag(false), 1500);
   };
 
-  const exportRtcStatsDump = () => {
+  const exportDiagnostics = () => {
     const dump = {
-      format: 'yams-studio-webrtc-diagnostics-v1',
+      format: 'yams-studio-diagnostics-v1',
       exportedAt: new Date().toISOString(),
       server: endpoints.httpBaseUrl,
-      localWhipPublisher: pubState.localStats,
-      activeStreams: streams,
-      activeSessions: sessions,
+      ...diagnosticsSnapshot(useStudioStore.getState(), useBrowserPublishStore.getState()),
     };
-    const blob = new Blob([JSON.stringify(dump, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `yams-webrtc-diagnostics-${Date.now()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(`yams-diagnostics-${Date.now()}.json`, JSON.stringify(dump, null, 2), 'application/json');
   };
 
   return (
@@ -212,8 +212,8 @@ export function HistoryPage() {
           promFilter={promFilter}
           setPromFilter={setPromFilter}
           promLoading={promLoading}
-          onReloadPrometheus={() => void loadPrometheus()}
-          onExportDiagnostics={exportRtcStatsDump}
+          onReloadPrometheus={() => setPromRefresh(n => n + 1)}
+          onExportDiagnostics={exportDiagnostics}
           extPromUrl={extPromUrl}
           setExtPromUrl={setExtPromUrl}
           onSaveUrls={saveExternalUrls}
@@ -222,7 +222,12 @@ export function HistoryPage() {
       </TabsContent>
 
       <TabsContent value="closed" className="flex-1 flex flex-col min-h-0 focus:outline-none">
-        <ClosedArchiveTab closedNodes={closedNodes} />
+        <ClosedArchiveTab
+          closedNodes={closedNodes}
+          client={accessDenied ? null : client}
+          instance={searchParams.get('instance')}
+          onSelect={(instance) => setSearchParams({ tab: 'closed', instance }, { replace: true })}
+        />
       </TabsContent>
     </Tabs>
   );

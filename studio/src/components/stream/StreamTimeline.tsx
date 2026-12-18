@@ -5,13 +5,16 @@ import { Button } from '@/components/ui/primitives';
 import { ringSeriesStore } from '@/core/ring-series';
 import { useStudioStore } from '@/core/store';
 import { cn, formatTimeClock, shortId } from '@/lib/utils';
-import type { EventRecord, NodeReport } from '@/types/observability';
+import { eventOwner, nodeKey } from '@/domains/association';
+import { domainFor } from '@/domains/telemetry';
+import type { EventRecord, NodeReport, StreamSnapshot } from '@/types/observability';
 import {
   buildTimelineBundle,
   computeStats,
   computeXBounds,
   measureChartHost,
   summarizeEventTag,
+  timelineSessions,
   type TimelineLens,
 } from './timeline/timeline-series';
 import {
@@ -23,10 +26,12 @@ import {
 
 export function StreamTimeline({
   streamKey,
+  streamReport,
   selectedNodeKey,
   streamSessions,
 }: {
   streamKey: string;
+  streamReport: NodeReport<StreamSnapshot> | null;
   selectedNodeKey: string | null;
   streamSessions: NodeReport[];
 }) {
@@ -34,7 +39,7 @@ export function StreamTimeline({
   const serverInfo = useStudioStore((s) => s.serverInfo);
   const setSelectedNodeKey = useStudioStore((s) => s.setSelectedNodeKey);
 
-  const [lens, setLens] = useState<TimelineLens>('overview');
+  const [requestedLens, setLens] = useState<TimelineLens>('overview');
   const [liveFollow, setLiveFollow] = useState(true);
   const [windowSec, setWindowSec] = useState<60 | 300 | 900>(300);
   const [zoomRange, setZoomRange] = useState<[number, number] | null>(null);
@@ -54,52 +59,43 @@ export function StreamTimeline({
     return ringSeriesStore.subscribe(() => setTick((v) => v + 1));
   }, [liveFollow, zoomRange]);
 
-  const activeSessionKey = useMemo(() => {
-    if (selectedNodeKey && !selectedNodeKey.startsWith('stream:')) {
-      return selectedNodeKey;
-    }
-    const firstPlay = streamSessions.find(
-      (n) =>
-        n.lifecycle.state === 'active' &&
-        !(n.meta.kind === 'webrtc_session' && (n.snapshot as any)?.role === 'whip_publish'),
-    );
-    const fallback = firstPlay ?? streamSessions.find((n) => n.lifecycle.state === 'active');
-    return fallback ? `${fallback.meta.kind}:${fallback.meta.key}` : null;
-  }, [selectedNodeKey, streamSessions]);
-
-  const whipSessionKey = useMemo(() => {
-    const pub = streamSessions.find(
-      (n) =>
-        n.meta.kind === 'webrtc_session' && (n.snapshot as any)?.role === 'whip_publish',
-    );
-    return pub ? `${pub.meta.kind}:${pub.meta.key}` : null;
-  }, [streamSessions]);
-
-  const bundle = useMemo(
-    () =>
-      buildTimelineBundle({
-        streamKey,
-        windowSec,
-        lens,
-        activeSessionKey,
-        whipSessionKey,
-      }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeSessionKey, lens, streamKey, tick, whipSessionKey, windowSec],
+  const { session, whip } = useMemo(
+    () => timelineSessions(streamSessions, selectedNodeKey, streamReport?.snapshot.topology.publisher.session_id),
+    [selectedNodeKey, streamReport, streamSessions],
   );
+  const descriptor = session ? domainFor(session.meta.kind) : undefined;
+  const lens = requestedLens === 'protocol' && !descriptor?.timeline ? 'overview' : requestedLens;
+  const protocolKind = lens === 'protocol' ? session?.meta.kind : undefined;
+  const bundle = useMemo(
+    () => buildTimelineBundle({ stream: streamReport, windowSec, lens, session, whip }),
+    // Keep a paused chart stable across polls of the same instances.
+    [streamReport?.meta.instance_id, session?.meta.instance_id, whip?.meta.instance_id, lens, tick, windowSec],
+  );
+
+  useEffect(() => {
+    setHoveredEvent(null);
+    setHoverInfo(null);
+  }, [session?.meta.instance_id, lens]);
 
   const visibleSpan = useMemo(() => {
     const [minSec, maxSec] = computeXBounds(bundle.ts, zoomRange);
     return { minSec, maxSec, span: Math.max(0.5, maxSec - minSec) };
   }, [bundle.ts, zoomRange]);
 
+  const ownerOf = useMemo(
+    () => eventOwner(streamReport, lens === 'protocol' && session ? [session] : streamSessions),
+    [streamReport, streamSessions, lens, session],
+  );
   const streamEvents = useMemo(() => {
     const { minSec, maxSec, span } = visibleSpan;
-    return events
-      .filter((e) => {
-        const s = e.last_seen_unix_ms / 1000;
-        return e.stream === streamKey && s >= minSec && s <= maxSec + 0.5;
-      })
+    const visible = new Map<string, EventRecord>();
+    for (const ev of [...(streamReport?.recent_events ?? []), ...(session?.recent_events ?? []), ...events]) {
+      const sec = ev.last_seen_unix_ms / 1000;
+      if (sec < minSec || sec > maxSec + 0.5 || !ownerOf(ev)) continue;
+      visible.set(`${ev.runtime_id}.${ev.seq}`, ev);
+    }
+    return Array.from(visible.values())
+      .sort((a, b) => b.last_seen_unix_ms - a.last_seen_unix_ms)
       .slice(0, 48)
       .map((ev) => ({
         ev,
@@ -107,7 +103,7 @@ export function StreamTimeline({
         tag: summarizeEventTag(ev),
         pct: Math.max(1, Math.min(99, ((ev.last_seen_unix_ms / 1000 - minSec) / span) * 100)),
       }));
-  }, [events, streamKey, visibleSpan]);
+  }, [events, ownerOf, session, streamReport, visibleSpan]);
 
   const latestDataRef = useRef<TimelineLatestState>({
     bundle,
@@ -185,7 +181,7 @@ export function StreamTimeline({
       plot.destroy();
       plotRef.current = null;
     };
-  }, [lens]);
+  }, [lens, protocolKind]);
 
   useEffect(() => {
     const u = plotRef.current;
@@ -222,6 +218,8 @@ export function StreamTimeline({
   const exportTimelineJson = () => {
     const payload = {
       stream: streamKey,
+      streamInstance: streamReport?.meta.instance_id,
+      sessionInstance: session?.meta.instance_id,
       exportedAt: new Date().toISOString(),
       lens,
       zoomRange,
@@ -266,6 +264,7 @@ export function StreamTimeline({
                 ['throughput', '码率与帧率'],
                 ['transport', '延迟·抖动·丢包'],
                 ['queues', '队列堆积'],
+                ...(descriptor?.timeline ? [['protocol', descriptor.label] as const] : []),
               ] as const
             ).map(([k, title]) => (
               <button
@@ -421,9 +420,9 @@ export function StreamTimeline({
           })}
         </div>
 
-        {activeSessionKey && (
+        {session && (
           <span className="text-[11px] text-amber-300 mono-num">
-            当前对比会话: #{shortId(activeSessionKey.split(':')[1])}
+            {descriptor?.label ?? session.meta.kind} #{shortId(session.meta.key)}
           </span>
         )}
       </div>
@@ -436,15 +435,13 @@ export function StreamTimeline({
         </span>
         {streamEvents.map(({ ev, pct }) => (
           <button
-            key={ev.seq}
+            key={`${ev.runtime_id}.${ev.seq}`}
             style={{ left: `${pct}%` }}
             onMouseEnter={() => setHoveredEvent(ev)}
             onMouseLeave={() => setHoveredEvent(null)}
             onClick={() => {
-              if (ev.node) {
-                const matched = streamSessions.find((s) => s.meta.key === ev.node);
-                if (matched) setSelectedNodeKey(`${matched.meta.kind}:${matched.meta.key}`);
-              }
+              const matched = ownerOf(ev);
+              if (matched) setSelectedNodeKey(nodeKey(matched));
             }}
             className={cn(
               'absolute -translate-x-1/2 w-2.5 h-2.5 rounded-full border border-zinc-950 cursor-pointer transition hover:scale-125',
@@ -466,7 +463,7 @@ export function StreamTimeline({
       >
         {bundle.ts.length === 0 && (
           <div className="absolute inset-0 flex items-center justify-center text-xs text-zinc-500 pointer-events-none">
-            流上线后将从当前时刻开始累积多轨同步时序曲线（支持拖拽框选与滚轮缩放）
+            当前实例暂无可用时序样本
           </div>
         )}
 

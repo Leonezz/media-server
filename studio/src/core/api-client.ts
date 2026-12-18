@@ -124,9 +124,24 @@ export class YamsApiClient {
     }
   }
 
+  // The REST registry caps pages at 200. Bound a poll and de-duplicate by
+  // registration in case churn moved a record across the offset boundary.
+  private async nodePages<T>(path: string, includeClosed: boolean, kind?: string, signal?: AbortSignal) {
+    const query = new URLSearchParams({ include_closed: String(includeClosed), limit: '200' });
+    if (kind) query.set('kind', kind);
+    const reports = new Map<string, NodeReport<T>>();
+    for (let offset = 0; offset < 1000; offset += 200) {
+      signal?.throwIfAborted();
+      query.set('offset', String(offset));
+      const page = await this.getJson<NodeReport<T>[]>(this.baseUrl + path + '?' + query, signal);
+      for (const node of page) reports.set(node.meta.instance_id, node);
+      if (page.length < 200) break;
+    }
+    return [...reports.values()];
+  }
+
   fetchStreams(includeClosed = false, signal?: AbortSignal): Promise<NodeReport<StreamSnapshot>[]> {
-    const q = includeClosed ? '?include_closed=true' : '';
-    return this.getJson<NodeReport<StreamSnapshot>[]>(`${this.baseUrl}/rest/v1/streams${q}`, signal);
+    return this.nodePages<StreamSnapshot>('/rest/v1/streams', includeClosed, undefined, signal);
   }
 
   fetchStream(
@@ -143,10 +158,7 @@ export class YamsApiClient {
   }
 
   fetchSessions(includeClosed = true, kind?: string, signal?: AbortSignal): Promise<NodeReport[]> {
-    const params = new URLSearchParams();
-    params.set('include_closed', String(includeClosed));
-    if (kind) params.set('kind', kind);
-    return this.getJson<NodeReport[]>(`${this.baseUrl}/rest/v1/sessions?${params.toString()}`, signal);
+    return this.nodePages<unknown>('/rest/v1/sessions', includeClosed, kind, signal);
   }
 
   fetchSession(sessionId: string, signal?: AbortSignal): Promise<NodeReport> {
@@ -154,6 +166,20 @@ export class YamsApiClient {
       `${this.baseUrl}/rest/v1/sessions/${encodeURIComponent(sessionId)}?include_closed=true`,
       signal,
     );
+  }
+
+  // An instance ID is unique across both registries. A name lookup can return
+  // a replacement publication and the regular poll is deliberately paginated.
+  async fetchArchivedInstance(instanceId: string, signal: AbortSignal): Promise<NodeReport | null> {
+    if (!instanceId) return null;
+    const query = new URLSearchParams({ instance_id: instanceId, include_closed: 'true' });
+    for (const registry of ['sessions', 'streams']) {
+      signal.throwIfAborted();
+      const rows = await this.getJson<NodeReport[]>(`${this.baseUrl}/rest/v1/${registry}?${query}`, signal);
+      const report = rows.find(row => row.meta.instance_id === instanceId);
+      if (report) return report.lifecycle.state === 'closed' && report.snapshot ? report : null;
+    }
+    return null;
   }
 
   async subscribeEvents(cursor: string | null, signal: AbortSignal, apply: (page: EventPage) => void) {

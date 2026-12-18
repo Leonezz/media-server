@@ -1,7 +1,9 @@
-import { ringSeriesStore } from '@/core/ring-series';
-import type { EventRecord } from '@/types/observability';
+import { ringSeriesStore } from '../../../core/ring-series.ts';
+import { nodeKey } from '../../../domains/association.ts';
+import { domainFor, projectNode } from '../../../domains/telemetry.ts';
+import type { EventRecord, NodeReport, StreamSnapshot } from '@/types/observability';
 
-export type TimelineLens = 'overview' | 'throughput' | 'transport' | 'queues';
+export type TimelineLens = 'overview' | 'throughput' | 'transport' | 'queues' | 'protocol';
 
 export interface SeriesSpec {
   key: string;
@@ -47,6 +49,26 @@ export function alignToTimestamps(
 
 export function summarizeEventTag(ev: EventRecord): { text: string; color: string } | null {
   switch (ev.kind) {
+    case 'cmaf.connected':
+      return { text: 'CMAF 推流', color: '#f472b6' };
+    case 'httpfmp4.connected':
+      return { text: 'fMP4 订阅', color: '#fbbf24' };
+    case 'cmaf_packager.connected':
+      return { text: '窗口建立', color: '#a78bfa' };
+    case 'cmaf_packager.init_ready':
+      return { text: '初始化段就绪', color: '#38bdf8' };
+    case 'cmaf_packager.segment_produced':
+      return { text: `分片 ${ev.fields.latest_msn ?? '已生成'}`, color: '#4ade80' };
+    case 'cmaf_packager.ended':
+      return { text: '窗口完结', color: '#94a3b8' };
+    case 'cmaf_packager.failed':
+      return { text: '打包失败', color: '#fb7185' };
+    case 'cmaf_packager.disconnected':
+      return { text: '窗口关闭', color: '#94a3b8' };
+    case 'httpfmp4.disconnected':
+      return { text: 'fMP4 结束', color: '#94a3b8' };
+    case 'cmaf.disconnected':
+      return { text: 'CMAF 停推', color: '#94a3b8' };
     case 'stream.video_config_updated': {
       const w = ev.fields.width;
       const h = ev.fields.height;
@@ -68,7 +90,7 @@ export function summarizeEventTag(ev: EventRecord): { text: string; color: strin
     case 'stream.subscriber_joined':
       return { text: `+${String(ev.fields.protocol ?? 'sub').toUpperCase()}`, color: '#34d399' };
     case 'stream.subscriber_left':
-      return { text: '-拉流离开', color: '#a1a1aa' };
+      return { text: '订阅结束', color: '#a1a1aa' };
     case 'rtcp.pli_sent':
       return { text: 'PLI→推流', color: '#f59e0b' };
     case 'dtls.fingerprint_mismatch':
@@ -130,42 +152,73 @@ export function measureChartHost(host: HTMLElement): { width: number; height: nu
   };
 }
 
+export function timelineSessions(
+  sessions: readonly NodeReport[],
+  selectedNodeKey: string | null,
+  publisherId?: string,
+) {
+  const active = sessions.filter((n) => n.lifecycle.state === 'active');
+  const selected = sessions.find((n) => nodeKey(n) === selectedNodeKey);
+  const publisher = active.find((n) => n.meta.key === publisherId);
+  // A packager can have traffic without any individual playback session.
+  const session = selected ?? active.find((n) => {
+    const role = projectNode(n).role;
+    return role === 'play' || role === 'bidirectional';
+  }) ?? active.find((n) => domainFor(n.meta.kind)?.category === 'packager') ?? publisher;
+  return { session, whip: publisher?.meta.kind === 'webrtc_session' ? publisher : undefined };
+}
+
+function seriesFor(report: NodeReport | null | undefined, windowSec: number) {
+  if (!report) return undefined;
+  return ringSeriesStore.get(nodeKey(report), report.meta.instance_id)?.exportSeries(windowSec);
+}
+
 export function buildTimelineBundle(opts: {
-  streamKey: string;
+  stream: NodeReport<StreamSnapshot> | null;
   windowSec: number;
   lens: TimelineLens;
-  activeSessionKey: string | null;
-  whipSessionKey: string | null;
+  session?: NodeReport;
+  whip?: NodeReport;
 }): TimelineBundle {
-  const { streamKey, windowSec, lens, activeSessionKey, whipSessionKey } = opts;
-  const streamRing = ringSeriesStore.get(`stream:${streamKey}`);
-  const base = streamRing
-    ? streamRing.exportSeries(windowSec)
-    : { timestamps: [], metrics: {} };
+  const { stream, windowSec, lens, session, whip } = opts;
+  const base = seriesFor(stream, windowSec);
+  const sessionSeries = seriesFor(session, windowSec);
+  const ts = (lens === 'protocol' ? sessionSeries : base ?? sessionSeries)?.timestamps ?? [];
+  const none = ts.map(() => null);
+  const metrics = base?.metrics;
+  const inFreeze = metrics?.freeze_ms ?? none;
+  if (lens === 'protocol') {
+    const series = session && domainFor(session.meta.kind)?.timeline;
+    return {
+      ts,
+      inFreeze: none,
+      specs: (series ?? []).map(({ key, label, unit, color }) => ({
+        key, label, unit, stroke: color, scale: unit === 'kbps' ? 'kbps' : 'count',
+        values: sessionSeries?.metrics[key] ?? none,
+      })),
+    };
+  }
+  const inVideoKbps = metrics?.video_bitrate_kbps ?? none;
+  const inAudioKbps = metrics?.audio_bitrate_kbps ?? none;
+  const inFps = metrics?.video_fps ?? none;
+  const avSkew = metrics?.av_skew_ms ?? none;
+  const inQueueLen = metrics?.ingest_queue_len ?? none;
+  const mixQueueLen = metrics?.mix_queue_len ?? none;
+  const subQueueMax = metrics?.sub_queue_max ?? none;
 
-  const ts = base.timestamps;
-  const inVideoKbps = base.metrics.video_bitrate_kbps ?? [];
-  const inAudioKbps = base.metrics.audio_bitrate_kbps ?? [];
-  const inFps = base.metrics.video_fps ?? [];
-  const avSkew = base.metrics.av_skew_ms ?? [];
-  const inFreeze = base.metrics.freeze_ms ?? [];
-  const inQueueLen = base.metrics.ingest_queue_len ?? [];
-  const mixQueueLen = base.metrics.mix_queue_len ?? [];
-  const subQueueMax = base.metrics.sub_queue_max ?? [];
-
-  const sRing = activeSessionKey ? ringSeriesStore.get(activeSessionKey) : undefined;
-  const sExp = sRing ? sRing.exportSeries(windowSec) : { timestamps: [], metrics: {} };
+  const sExp = sessionSeries ?? { timestamps: [], metrics: {} };
   const sessBitrate = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.bitrate_kbps);
   const sessP95 = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.latency_ms);
   const sessAvgLat = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.avg_latency_ms);
   const sessRtt = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.rtt_ms);
   const sessLoss = alignToTimestamps(ts, sExp.timestamps, sExp.metrics.loss_pct);
 
-  const wRing = whipSessionKey ? ringSeriesStore.get(whipSessionKey) : undefined;
-  const wExp = wRing ? wRing.exportSeries(windowSec) : { timestamps: [], metrics: {} };
+  const wExp = seriesFor(whip, windowSec) ?? { timestamps: [], metrics: {} };
   const pubJitter = alignToTimestamps(ts, wExp.timestamps, wExp.metrics.jitter_ms);
 
-  const lRing = ringSeriesStore.get(`local_whip:${streamKey}`);
+  const lRing = whip && stream
+    ? ringSeriesStore.get(`local_whip:${stream.meta.key}`, whip.meta.key)
+    : undefined;
   const lExp = lRing ? lRing.exportSeries(windowSec) : { timestamps: [], metrics: {} };
   const localTargetKbps = alignToTimestamps(ts, lExp.timestamps, lExp.metrics.target_kbps);
   const localBweKbps = alignToTimestamps(ts, lExp.timestamps, lExp.metrics.bwe_kbps);

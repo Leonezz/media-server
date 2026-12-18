@@ -4,9 +4,9 @@
  * byte-for-byte aligned with YAMS `formats/moq`.
  */
 
-import { moqDiscovery } from '../api-client';
-import { useStudioStore } from '../store';
-import { resolveMoqEndpoint, validHttpBase } from './media-request';
+import { moqDiscovery } from '../api-client.ts';
+import { useStudioStore } from '../store.ts';
+import { resolveMoqEndpoint, validHttpBase } from './media-request.ts';
 
 export const MSG_SUBSCRIBE = 0x03;
 export const MSG_SUBSCRIBE_OK = 0x04;
@@ -16,6 +16,7 @@ export const MSG_REQUEST_OK = 0x07;
 export const MSG_PUBLISH = 0x1d;
 export const MSG_PUBLISH_OK = 0x1e;
 export const MSG_SETUP = 0x2f00;
+export const TRACK_DOES_NOT_EXIST = 0x04n;
 
 export const LOC_PROP_TIMESCALE = 0x08;
 export const LOC_PROP_VIDEO_FRAME_MARKING = 0x09;
@@ -507,29 +508,117 @@ export function encodeUtf8(s: string): Uint8Array {
   return utf8Enc.encode(s);
 }
 
-/**
- * Connect to YAMS MoQ server over WebTransport (`https://<host>:<moqPort>/moq`)
- * using dynamic SHA-256 certificate hashes from `/rest/v1/moq-endpoint` and complete MOQT `SETUP`.
- */
-export async function connectMoqSession(
-  httpBaseUrl: string,
-): Promise<{
-  wt: WebTransportSession;
-  controlStream: WebTransportBidiStream;
-  controlReader: MoqStreamReader;
-}> {
+export interface MoqSession {
+  signal: AbortSignal;
+  connect: () => Promise<WebTransportSession>;
+  progress: () => void;
+  fail: (message: string) => void;
+}
+
+const SETUP_TIMEOUT_MS = 12_000;
+const MEDIA_TIMEOUT_MS = 30_000;
+
+// The same owner covers discovery, SETUP, every track request and live I/O.
+// A late WebTransport promise must not delay cancellation or publish a handle.
+export async function startMoqSession<T extends object>(
+  opts: { httpBaseUrl: string; signal?: AbortSignal; onError?: (message: string) => void },
+  prepare: (session: MoqSession) => Promise<T>,
+) {
+  opts.signal?.throwIfAborted();
+  const controller = new AbortController();
+  const { signal } = controller;
+  let live = false;
+  const fail = (message: string) => {
+    if (signal.aborted) return;
+    controller.abort(new Error(message));
+    if (live) opts.onError?.(message);
+  };
+  const cancel = () => controller.abort(opts.signal?.reason);
+  opts.signal?.addEventListener('abort', cancel, { once: true });
+  let timer = setTimeout(() => fail('MoQ 协商超时'), SETUP_TIMEOUT_MS);
+  let lastMedia = 0;
+  const checkMedia = () => {
+    const remaining = MEDIA_TIMEOUT_MS - (performance.now() - lastMedia);
+    if (remaining <= 0) fail('MoQ 媒体进度超时');
+    else timer = setTimeout(checkMedia, remaining);
+  };
+  const interrupted = new Promise<never>((_, reject) => {
+    signal.addEventListener('abort', () => {
+      opts.signal?.removeEventListener('abort', cancel);
+      clearTimeout(timer);
+      reject(signal.reason);
+    }, { once: true });
+  });
+  const connect = async () => {
+    signal.throwIfAborted();
+    const wt = await connectMoqSession(opts.httpBaseUrl, signal);
+    const disconnected = () => fail('MoQ 连接已关闭');
+    void wt.closed.then(disconnected, disconnected);
+    signal.throwIfAborted();
+    return wt;
+  };
+  const progress = () => { lastMedia = performance.now(); };
+  try {
+    const handle = await Promise.race([prepare({ signal, connect, progress, fail }), interrupted]);
+    signal.throwIfAborted();
+    clearTimeout(timer);
+    live = true;
+    progress();
+    timer = setTimeout(checkMedia, MEDIA_TIMEOUT_MS);
+    return { ...handle, stop: async () => { controller.abort(); } };
+  } catch (error) {
+    controller.abort();
+    throw error;
+  }
+}
+
+async function exchangeControl(wt: WebTransportSession, signal: AbortSignal, request: Uint8Array) {
+  signal.throwIfAborted();
+  const stream = await wt.createBidirectionalStream();
+  signal.throwIfAborted();
+  const writer = stream.writable.getWriter();
+  try {
+    await writer.write(request);
+  } finally {
+    writer.releaseLock();
+  }
+  signal.throwIfAborted();
+  const reader = new MoqStreamReader(stream.readable);
+  const cancel = () => { void reader.cancel(); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    const response = await reader.readControlFrame();
+    signal.throwIfAborted();
+    return response;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
+export async function requestMoqTrack(
+  wt: WebTransportSession, signal: AbortSignal, requestId: number, request: Uint8Array,
+) {
+  const response = await exchangeControl(wt, signal, request);
+  signal.throwIfAborted();
+  if (!response) return null;
+  const id = tryDecodeVarInt(response.payload);
+  if (!id || id.value !== BigInt(requestId)) throw new Error('MoQ 轨道响应的请求 ID 不匹配');
+  return { msgType: response.msgType, payload: response.payload.subarray(id.bytesRead) };
+}
+
+async function connectMoqSession(httpBaseUrl: string, signal: AbortSignal) {
   const WTCtor = (globalThis as unknown as { WebTransport?: WebTransportCtor }).WebTransport;
   if (!WTCtor) {
     throw new Error('当前浏览器环境不支持 WebTransport API（请使用 Chrome / Edge / Firefox HTTPS 或 localhost）');
   }
 
   if (!validHttpBase(httpBaseUrl)) throw new Error('HTTP 服务地址无效');
-  const signal = AbortSignal.timeout(12000);
   const { targets, activeTargetId, managementToken } = useStudioStore.getState();
   const target = targets.find((entry) => entry.id === activeTargetId) ?? targets[0];
   const { api, host } = moqDiscovery(httpBaseUrl, target, managementToken);
   for (let attempt = 0; ; attempt++) {
     const endpoint = resolveMoqEndpoint(host, await api.fetchMoqEndpoint(signal));
+    signal.throwIfAborted();
     if (!endpoint) throw new Error('MoQ 服务不可用或端点配置无效');
     const hashes = endpoint.hashes.map((hash) => ({
       algorithm: 'sha-256' as const,
@@ -537,31 +626,23 @@ export async function connectMoqSession(
     }));
     const wt = new WTCtor(endpoint.url.href, hashes.length ? { serverCertificateHashes: hashes } : undefined);
     void wt.closed.catch(() => {});
-    const abort = () => wt.close({ closeCode: 1, reason: 'connection deadline' });
+    const abort = () => wt.close({ closeCode: 0, reason: 'session stopped' });
     signal.addEventListener('abort', abort, { once: true });
     let ready = false;
     try {
       signal.throwIfAborted();
       await wt.ready;
+      signal.throwIfAborted();
       ready = true;
-      const controlStream = await wt.createBidirectionalStream();
-      const writer = controlStream.writable.getWriter();
-      try {
-        await writer.write(encodeSetupMessage(endpoint.url.pathname));
-      } finally {
-        writer.releaseLock();
-      }
-      const controlReader = new MoqStreamReader(controlStream.readable);
-      const setup = await controlReader.readControlFrame();
+      const setup = await exchangeControl(wt, signal, encodeSetupMessage(endpoint.url.pathname));
       if (setup?.msgType !== MSG_SETUP) throw new Error('MOQT SETUP 握手响应异常');
-      return { wt, controlStream, controlReader };
+      return wt;
     } catch (error) {
-      wt.close({ closeCode: 3, reason: 'handshake failed' });
+      signal.removeEventListener('abort', abort);
+      if (!signal.aborted) wt.close({ closeCode: 3, reason: 'handshake failed' });
       // Only rediscover before sending application data. A new snapshot may
       // contain the next pin after certificate rotation.
       if (ready || attempt > 0 || signal.aborted) throw error;
-    } finally {
-      signal.removeEventListener('abort', abort);
     }
   }
 }

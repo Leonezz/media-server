@@ -5,28 +5,32 @@ import { cn } from '@/lib/utils';
 export function LatencyCard({
   title = '转发延迟',
   stats,
-  warnMs = 15,
-  dangerMs = 50,
+  warnMs,
+  dangerMs,
 }: {
   title?: string;
   stats: LatencyStats;
   warnMs?: number;
   dangerMs?: number;
 }) {
-  const p95Color =
-    stats.count === 0
-      ? 'text-zinc-400'
-      : stats.p95_ms >= dangerMs
-        ? 'text-rose-400'
-        : stats.p95_ms >= warnMs
-          ? 'text-amber-300'
-          : 'text-emerald-400';
+  if (!stats.count) return <p className="text-xs text-zinc-400">{title} · 暂无样本</p>;
+  // A GOP flush, RTP send, ICE probe and PLI recovery have different budgets.
+  // Use a neutral scale unless this call site supplies an actual threshold.
+  const level = dangerMs !== undefined && stats.p95_ms >= dangerMs ? 'danger'
+    : warnMs !== undefined && stats.p95_ms >= warnMs ? 'warn'
+    : warnMs !== undefined || dangerMs !== undefined ? 'ok' : 'measured';
+  const colors = {
+    danger: ['text-rose-400', 'bg-rose-500/40', 'bg-rose-400'],
+    warn: ['text-amber-300', 'bg-amber-400/40', 'bg-amber-300'],
+    ok: ['text-emerald-400', 'bg-emerald-500/40', 'bg-emerald-400'],
+    measured: ['text-sky-300', 'bg-sky-600/30', 'bg-sky-200'],
+  }[level];
 
-  const scaleMax = Math.max(stats.max_ms, dangerMs * 1.25, 1);
+  const scaleMax = Math.max(stats.max_ms, (dangerMs ?? warnMs ?? 0) * 1.25, 1);
   const minPct = Math.max(0, Math.min(98, (stats.min_ms / scaleMax) * 100));
   const avgPct = Math.max(minPct, Math.min(99, (stats.avg_ms / scaleMax) * 100));
   const p95Pct = Math.max(avgPct, Math.min(100, (stats.p95_ms / scaleMax) * 100));
-  const warnPct = Math.min(100, (warnMs / scaleMax) * 100);
+  const warnPct = warnMs === undefined ? null : Math.min(100, (warnMs / scaleMax) * 100);
 
   return (
     <div className="p-3 rounded-lg bg-zinc-950/90 border border-zinc-800/90 space-y-2.5">
@@ -39,46 +43,34 @@ export function LatencyCard({
 
       <div className="space-y-1">
         <div className="relative h-2.5 rounded-full bg-zinc-900 border border-zinc-800/90 overflow-hidden">
-          <div
+          {warnPct !== null && <div
             style={{ left: `${warnPct}%` }}
             title={`告警阈值 ${warnMs}ms`}
             className="absolute inset-y-0 w-px bg-amber-500/40"
+          />}
+          <div
+            style={{
+              left: `${minPct}%`,
+              width: `${Math.max(2, p95Pct - minPct)}%`,
+            }}
+            className={cn(
+              'absolute inset-y-0 rounded-full',
+              colors[1],
+            )}
           />
-          {stats.count > 0 && (
-            <>
-              <div
-                style={{
-                  left: `${minPct}%`,
-                  width: `${Math.max(2, p95Pct - minPct)}%`,
-                }}
-                className={cn(
-                  'absolute inset-y-0 rounded-full',
-                  stats.p95_ms >= dangerMs
-                    ? 'bg-rose-500/40'
-                    : stats.p95_ms >= warnMs
-                      ? 'bg-amber-400/40'
-                      : 'bg-emerald-500/40',
-                )}
-              />
-              <div
-                style={{ left: `${avgPct}%` }}
-                title={`均值 ${stats.avg_ms.toFixed(1)} ms`}
-                className="absolute inset-y-0 w-1 bg-sky-400 rounded-full -translate-x-1/2"
-              />
-              <div
-                style={{ left: `${p95Pct}%` }}
-                title={`P95 ${stats.p95_ms.toFixed(1)} ms`}
-                className={cn(
-                  'absolute inset-y-0 w-1.5 rounded-full -translate-x-1/2',
-                  stats.p95_ms >= dangerMs
-                    ? 'bg-rose-400'
-                    : stats.p95_ms >= warnMs
-                      ? 'bg-amber-300'
-                      : 'bg-emerald-400',
-                )}
-              />
-            </>
-          )}
+          <div
+            style={{ left: `${avgPct}%` }}
+            title={`均值 ${stats.avg_ms.toFixed(1)} ms`}
+            className="absolute inset-y-0 w-1 bg-sky-400 rounded-full -translate-x-1/2"
+          />
+          <div
+            style={{ left: `${p95Pct}%` }}
+            title={`P95 ${stats.p95_ms.toFixed(1)} ms`}
+            className={cn(
+              'absolute inset-y-0 w-1.5 rounded-full -translate-x-1/2',
+              colors[2],
+            )}
+          />
         </div>
       </div>
 
@@ -93,7 +85,7 @@ export function LatencyCard({
         </div>
         <div>
           <div className="text-[11px] text-zinc-500">P95</div>
-          <div className={cn('font-semibold mt-0.5', p95Color)}>{stats.p95_ms.toFixed(1)} ms</div>
+          <div className={cn('font-semibold mt-0.5', colors[0])}>{stats.p95_ms.toFixed(1)} ms</div>
         </div>
         <div>
           <div className="text-[11px] text-zinc-500">峰值</div>
@@ -109,8 +101,9 @@ export function StallBar({
   stall,
 }: {
   label?: string;
-  stall: StallStats;
+  stall?: StallStats;
 }) {
+  if (!stall) return <p className="text-xs text-zinc-400">{label} · 暂无视频节奏样本</p>;
   const isFreezing = stall.current_freeze_ms > 0;
   const ratioPct = (stall.stall_ratio_60s * 100).toFixed(1);
   const isWarn = !isFreezing && stall.stall_ratio_60s >= 0.01;
