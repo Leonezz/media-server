@@ -4,7 +4,9 @@ use flv_adapter::errors::FlvAdapterError;
 use flv_formats::errors::FLVError;
 use stream_center::errors::StreamCenterError;
 use thiserror::Error;
+use yams_diagnostics::with_context;
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum HttpFlvSessionError {
     #[error("authorization expired or out of scope")]
@@ -15,10 +17,12 @@ pub enum HttpFlvSessionError {
     Io(#[from] io::Error),
     #[error("stream center process event failed: {0:?}")]
     StreamCenterError(#[from] StreamCenterError),
-    #[error("process flv tag bytes failed: {0:?}")]
-    FlvError(#[from] FLVError),
-    #[error("flv adapter error: {0}")]
-    FlvAdapterError(#[from] FlvAdapterError),
+    #[context(from = FLVError)]
+    #[error("HTTP-FLV tag encoding failed")]
+    FlvError,
+    #[context(from = FlvAdapterError)]
+    #[error("HTTP-FLV media conversion failed")]
+    FlvAdapterError,
 }
 
 pub type HttpFlvSessionResult<T> = Result<T, HttpFlvSessionError>;

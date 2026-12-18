@@ -450,9 +450,11 @@ impl HttpServer {
                 }
             })
             .await
-            .map_err(|err| HttpServerError::InternalError(format!("HTTP serve failed: {err}")));
+            .map_err(HttpServerError::from);
         shutdown_bridge.abort();
-        let _ = shutdown_bridge.await;
+        if let Err(error) = shutdown_bridge.await {
+            yams_diagnostics::log_task_exit!("http.shutdown_bridge", &error);
+        }
         packager.shutdown_and_wait().await;
         serve_result
     }

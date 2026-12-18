@@ -100,8 +100,7 @@ impl<F: FnMut(Fact)> Drop for ObservedBody<F> {
 }
 
 fn body_failure(error: &axum::Error) -> Outcome {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(err) = source {
+    for err in yams_diagnostics::causes(error) {
         if err.is::<super::InterruptedDashSegment>() {
             return Outcome::Shutdown;
         }
@@ -112,7 +111,6 @@ fn body_failure(error: &axum::Error) -> Outcome {
                 _ => Outcome::Failed,
             };
         }
-        source = err.source();
     }
     Outcome::Failed
 }

@@ -173,10 +173,19 @@ pub(crate) async fn serve_cpu_profile(
                 "error": "another CPU profile capture is currently running"
             }),
         ),
-        Err(err) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            serde_json::json!({ "error": err.to_string() }),
-        ),
+        Err(err) => {
+            yams_diagnostics::log_failure!(
+                ERROR,
+                "http.cpu_profile",
+                &err,
+                yams_diagnostics::reason!("profile.capture_failed"),
+                "CPU profile capture failed"
+            );
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": "CPU profile capture failed" }),
+            )
+        }
     }
 }
 

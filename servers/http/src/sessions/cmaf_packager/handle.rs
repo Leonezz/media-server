@@ -4,7 +4,7 @@
 use std::{future::Future, pin::Pin, sync::Mutex};
 use std::{
     sync::{
-        RwLock,
+        Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -13,6 +13,7 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::bytes::Bytes;
 use uuid::Uuid;
+use yams_diagnostics::{ContextError, Diagnostic, frame, log_failure, reason};
 
 use hls_formats::playlist::MediaPlaylist;
 use mp4_adapter::{cmaf::CmafInitSegment, errors::Mp4AdapterError};
@@ -45,12 +46,12 @@ pub(super) enum TerminalReason {
     Closed,
     LookaheadOverflow,
     UnsupportedCodec(String),
-    Mp4AdapterInternal(String),
-    StreamCenterInternal,
+    Worker(Arc<ContextError>),
 }
 
 impl TerminalReason {
-    pub(super) fn from_stream_center(err: StreamCenterError) -> Self {
+    #[track_caller]
+    pub(super) fn from_stream_center(err: StreamCenterError, stage: &'static str) -> Self {
         match err {
             StreamCenterError::StreamNotFound(_) | StreamCenterError::PublicationChanged => {
                 Self::StreamNotFound
@@ -62,15 +63,28 @@ impl TerminalReason {
             StreamCenterError::ReplayTooLarge | StreamCenterError::RequestTooLarge => {
                 Self::LookaheadOverflow
             }
-            _ => Self::StreamCenterInternal,
+            other => {
+                let cause = other.reason();
+                Self::Worker(Arc::new(ContextError::with_frame(
+                    other,
+                    frame!("cmaf.stream", stage).with_reason(cause),
+                )))
+            }
         }
     }
 
-    pub(super) fn from_mp4_adapter(err: Mp4AdapterError) -> Self {
+    #[track_caller]
+    pub(super) fn from_mp4_adapter(err: Mp4AdapterError, stage: &'static str) -> Self {
         match err {
             Mp4AdapterError::UnsupportedCodec(msg) => Self::UnsupportedCodec(msg),
             Mp4AdapterError::NoSupportedTracks => Self::NoCompatibleTracks,
-            other => Self::Mp4AdapterInternal(other.to_string()),
+            other => {
+                let cause = other.diagnostic();
+                Self::Worker(Arc::new(ContextError::with_frame(
+                    other,
+                    frame!("cmaf.package", stage).with_reason(cause),
+                )))
+            }
         }
     }
 
@@ -88,12 +102,7 @@ impl TerminalReason {
             Self::UnsupportedCodec(msg) => {
                 CmafPackagerError::Mp4AdapterError(Mp4AdapterError::UnsupportedCodec(msg.clone()))
             }
-            Self::Mp4AdapterInternal(msg) => {
-                CmafPackagerError::Mp4AdapterError(Mp4AdapterError::InvalidFragment(msg.clone()))
-            }
-            Self::StreamCenterInternal => {
-                CmafPackagerError::StreamCenterError(StreamCenterError::SourceFailed)
-            }
+            Self::Worker(source) => CmafPackagerError::Worker(Arc::clone(source)),
         }
     }
 }
@@ -219,6 +228,16 @@ impl CmafPackagerHandle {
     }
 
     pub(super) fn set_failed(&self, reason: TerminalReason) {
+        if let TerminalReason::Worker(source) = &reason {
+            log_failure!(
+                ERROR,
+                "cmaf.worker",
+                source.as_ref(),
+                reason!("cmaf.worker"),
+                "CMAF packaging stopped unexpectedly",
+                instance_id = self.instance_id()
+            );
+        }
         *self
             .terminal_error
             .write()
@@ -508,5 +527,44 @@ pub(super) async fn sleep_until_optional(deadline: Option<tokio::time::Instant>)
     match deadline {
         Some(dl) => tokio::time::sleep_until(dl).await,
         None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, response::IntoResponse};
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    #[test]
+    fn waiting_readers_share_the_original_worker_failure_and_stage() {
+        let handle = CmafPackagerHandle::new(CmafPackagerConfig::default());
+        let cause = Mp4AdapterError::SampleOutOfBounds {
+            track_id: 2,
+            sample_index: 47,
+            offset: 1234,
+            size: 5,
+            file_len: 1236,
+        };
+        handle.set_failed(TerminalReason::from_mp4_adapter(cause, "eof"));
+        let first = handle.terminal_or_default();
+        let second = handle.terminal_or_closed();
+        let one = find_source::<Mp4AdapterError>(&first).unwrap();
+        let two = find_source::<Mp4AdapterError>(&second).unwrap();
+        assert!(std::ptr::eq(one, two));
+        assert!(matches!(
+            one,
+            Mp4AdapterError::SampleOutOfBounds {
+                sample_index: 47,
+                ..
+            }
+        ));
+        let report = DiagnosticReport::capture(&first);
+        assert_eq!(report.code(), "mp4.sample_out_of_bounds");
+        assert!(report.to_string().contains("stage=eof"));
+        for error in [first, second] {
+            let response = crate::errors::HttpServerError::from(error).into_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
 }

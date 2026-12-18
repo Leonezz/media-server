@@ -5,6 +5,9 @@ use stream_center::errors::StreamCenterError;
 
 #[derive(Error, Debug)]
 pub enum CmafPackagerError {
+    /// A single worker failure can wake several waiting playlist and segment readers.
+    #[error("CMAF packaging failed")]
+    Worker(#[source] std::sync::Arc<yams_diagnostics::ContextError>),
     #[error("forbidden")]
     Forbidden,
     #[error("stream center error: {0}")]

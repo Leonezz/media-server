@@ -11,6 +11,7 @@ use futures::Stream;
 use thiserror::Error;
 use tokio_util::bytes::Bytes;
 use uuid::Uuid;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use mp4_adapter::live::{
     Fmp4EmittedChunk, Fmp4StreamMuxConfig, Fmp4StreamMuxEngine, FragmentMode,
@@ -191,7 +192,6 @@ impl HttpFmp4Session {
                 return Err(err.into());
             }
         };
-        let stream_key = subscription.publication().stream_id.to_string();
         let InitialTracks {
             has_audio,
             has_video,
@@ -263,7 +263,6 @@ impl HttpFmp4Session {
             engine,
             subscription: Some(subscription),
             pending,
-            stream_key,
             obs: self.obs,
         })
     }
@@ -277,7 +276,6 @@ pub struct HttpFmp4BodyStream {
     engine: Fmp4StreamMuxEngine,
     subscription: Option<Subscription>,
     pending: VecDeque<MediaFrame>,
-    stream_key: String,
     obs: HttpFmp4SessionObs,
 }
 
@@ -348,6 +346,13 @@ impl Stream for HttpFmp4BodyStream {
                 match this
                     .engine
                     .poll_timeout_traced()
+                    .ctx(HttpFmp4SessionError::Mux, |error| {
+                        frame!(
+                            "http.fmp4_flush",
+                            pending_samples = this.engine.pending_samples()
+                        )
+                        .with_reason(error.diagnostic())
+                    })
                     .map(|chunks| this.emit(&chunks))
                 {
                     Ok(Some(chunk)) => {
@@ -362,7 +367,7 @@ impl Stream for HttpFmp4BodyStream {
                     }
                     Err(err) => {
                         this.teardown("mux_error");
-                        return Poll::Ready(Some(Err(err.into())));
+                        return Poll::Ready(Some(Err(err)));
                     }
                 }
             }
@@ -378,7 +383,17 @@ impl Stream for HttpFmp4BodyStream {
             };
             match next {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(Some(frame))) => match this.engine.push_frame_traced(&frame) {
+                Poll::Ready(Ok(Some(frame))) => match this.engine.push_frame_traced(&frame).ctx(
+                    HttpFmp4SessionError::Mux,
+                    |error| {
+                        frame!(
+                            "http.fmp4_mux",
+                            dts_ns = frame.get_decode_timestamp_ns(),
+                            payload_bytes = frame.payload_bytes_len()
+                        )
+                        .with_reason(error.diagnostic())
+                    },
+                ) {
                     Ok(trace) => {
                         if trace.accepted {
                             this.obs.on_frame_observed(&frame);
@@ -399,13 +414,8 @@ impl Stream for HttpFmp4BodyStream {
                         continue;
                     }
                     Err(err) => {
-                        tracing::error!(
-                            stream = %this.stream_key,
-                            "http-fmp4 mux engine error: {}",
-                            err
-                        );
                         this.teardown("mux_error");
-                        return Poll::Ready(Some(Err(err.into())));
+                        return Poll::Ready(Some(Err(err)));
                     }
                 },
                 Poll::Ready(Err(err)) => {
@@ -415,11 +425,20 @@ impl Stream for HttpFmp4BodyStream {
                 Poll::Ready(Ok(None)) => {
                     this.flush_due = None;
                     this.first_buffered_at = None;
-                    let trailing = match this.engine.finish_eof_traced() {
+                    let trailing = match this.engine.finish_eof_traced().ctx(
+                        HttpFmp4SessionError::Mux,
+                        |error| {
+                            frame!(
+                                "http.fmp4_eof",
+                                pending_samples = this.engine.pending_samples()
+                            )
+                            .with_reason(error.diagnostic())
+                        },
+                    ) {
                         Ok(chunks) => this.emit(&chunks),
                         Err(err) => {
                             this.teardown("mux_error");
-                            return Poll::Ready(Some(Err(err.into())));
+                            return Poll::Ready(Some(Err(err)));
                         }
                     };
                     if let Some(chunk) = trailing {

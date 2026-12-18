@@ -3,6 +3,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, find_source, log_failure, reason, with_context};
 
 use mp4_adapter::errors::Mp4AdapterError;
 use server_utils::{auth::AuthError, params::ParamError};
@@ -14,16 +15,33 @@ use crate::sessions::{
     httpflv::errors::HttpFlvSessionError, httpfmp4::errors::HttpFmp4SessionError,
 };
 
-#[derive(Error, Debug)]
+#[with_context]
+#[derive(Error)]
 pub enum HttpServerError {
-    #[error("HTTP server error: {0}")]
-    InternalError(String),
+    #[context(from = std::io::Error)]
+    #[error("HTTP listener failed")]
+    Serve,
+    #[error("HTTP-FLV session failed")]
+    Flv(#[from] HttpFlvSessionError),
+    #[error("HTTP-fMP4 session failed")]
+    Fmp4(#[from] HttpFmp4SessionError),
+    #[error("CMAF ingest failed")]
+    Ingest(#[from] CmafIngestSessionError),
+    #[error("CMAF packaging failed")]
+    Packager(#[from] CmafPackagerError),
+    #[error("WebRTC signaling failed")]
+    Signaling(#[from] WebRtcSignalingError),
     #[error("HTTP request failed ({0})")]
     Request(StatusCode),
     #[error("authentication required")]
     Unauthorized(HeaderValue),
-    #[error("signaling outcome unknown")]
-    OutcomeUnknown,
+}
+
+// Header values, signaling messages and origin errors are not public output.
+impl std::fmt::Debug for HttpServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 pub type HttpServerResult<T> = Result<T, HttpServerError>;
@@ -55,117 +73,87 @@ impl From<ParamError> for HttpServerError {
     }
 }
 
-impl From<HttpFlvSessionError> for HttpServerError {
-    fn from(value: HttpFlvSessionError) -> Self {
-        use HttpFlvSessionError::{NoCompatibleTracks, StreamCenterError as Center};
-        match value {
-            HttpFlvSessionError::Forbidden => StatusCode::FORBIDDEN,
-            Center(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
-            Center(
-                StreamCenterError::Busy
-                | StreamCenterError::Closed
-                | StreamCenterError::Delivery(_),
-            ) => StatusCode::SERVICE_UNAVAILABLE,
-            Center(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
-            NoCompatibleTracks | Center(StreamCenterError::TrackUnavailable) => {
-                StatusCode::NOT_ACCEPTABLE
-            }
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
+fn flv_status(value: &HttpFlvSessionError) -> StatusCode {
+    use HttpFlvSessionError::{NoCompatibleTracks, StreamCenterError as Center};
+    match value {
+        HttpFlvSessionError::Forbidden => StatusCode::FORBIDDEN,
+        Center(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
+        Center(
+            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+        ) => StatusCode::SERVICE_UNAVAILABLE,
+        Center(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
+        NoCompatibleTracks | Center(StreamCenterError::TrackUnavailable) => {
+            StatusCode::NOT_ACCEPTABLE
         }
-        .into()
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
-impl From<HttpFmp4SessionError> for HttpServerError {
-    fn from(value: HttpFmp4SessionError) -> Self {
-        use HttpFmp4SessionError as E;
-        match value {
-            E::Forbidden => StatusCode::FORBIDDEN,
-            E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
-            E::StreamCenterError(
-                StreamCenterError::Busy
-                | StreamCenterError::Closed
-                | StreamCenterError::Delivery(_),
-            )
-            | E::LookaheadOverflow
-            | E::InitTimeout => StatusCode::SERVICE_UNAVAILABLE,
-            E::StreamCenterError(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
-            E::NoCompatibleTracks
-            | E::StreamCenterError(StreamCenterError::TrackUnavailable)
-            | E::Mp4AdapterError(
-                Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks,
-            ) => StatusCode::NOT_ACCEPTABLE,
-            E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
-                StatusCode::PAYLOAD_TOO_LARGE
-            }
-            E::Mp4AdapterError(_) | E::Io(_) | E::StreamCenterError(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+fn fmp4_status(value: &HttpFmp4SessionError) -> StatusCode {
+    use HttpFmp4SessionError as E;
+    match value {
+        E::Forbidden => StatusCode::FORBIDDEN,
+        E::StreamCenterError(StreamCenterError::StreamNotFound(_)) => StatusCode::NOT_FOUND,
+        E::StreamCenterError(
+            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+        )
+        | E::LookaheadOverflow
+        | E::InitTimeout => StatusCode::SERVICE_UNAVAILABLE,
+        E::StreamCenterError(StreamCenterError::InvalidLayer(_)) => StatusCode::BAD_REQUEST,
+        E::NoCompatibleTracks
+        | E::StreamCenterError(StreamCenterError::TrackUnavailable)
+        | E::Mp4AdapterError(
+            Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks,
+        ) => StatusCode::NOT_ACCEPTABLE,
+        E::StreamCenterError(StreamCenterError::RequestTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
+        E::Mux(_) | E::Mp4AdapterError(_) | E::Io(_) | E::StreamCenterError(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
         }
-        .into()
     }
 }
 
-impl From<CmafIngestSessionError> for HttpServerError {
-    fn from(value: CmafIngestSessionError) -> Self {
-        use CmafIngestSessionError as E;
-        match value {
-            E::Forbidden => StatusCode::FORBIDDEN,
-            E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => StatusCode::CONFLICT,
-            E::StreamCenterError(
-                StreamCenterError::Busy
-                | StreamCenterError::Closed
-                | StreamCenterError::Delivery(_),
-            )
-            | E::PublishClosed(_) => StatusCode::SERVICE_UNAVAILABLE,
-            E::InvalidStream(_) | E::Mp4AdapterError(_) | E::BodyRead(_) => StatusCode::BAD_REQUEST,
-            E::StreamCenterError(StreamCenterError::RequestTooLarge) | E::FrameTooLarge(_) => {
-                StatusCode::PAYLOAD_TOO_LARGE
-            }
-            E::InitTimeout | E::ReadIdleTimeout => StatusCode::REQUEST_TIMEOUT,
-            E::Io(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+fn ingest_status(value: &CmafIngestSessionError) -> StatusCode {
+    use CmafIngestSessionError as E;
+    match value {
+        E::Forbidden => StatusCode::FORBIDDEN,
+        E::StreamCenterError(StreamCenterError::DuplicateStream(_)) => StatusCode::CONFLICT,
+        E::StreamCenterError(
+            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+        )
+        | E::PublishClosed
+        | E::PublishFull => StatusCode::SERVICE_UNAVAILABLE,
+        E::InvalidStream(_) | E::Mp4AdapterError(_) | E::BodyRead(_) => StatusCode::BAD_REQUEST,
+        E::StreamCenterError(StreamCenterError::RequestTooLarge) | E::FrameTooLarge(_) => {
+            StatusCode::PAYLOAD_TOO_LARGE
         }
-        .into()
+        E::InitTimeout | E::ReadIdleTimeout => StatusCode::REQUEST_TIMEOUT,
+        E::Io(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
-impl From<CmafPackagerError> for HttpServerError {
-    fn from(value: CmafPackagerError) -> Self {
-        use CmafPackagerError as E;
-        match value {
-            E::Forbidden => StatusCode::FORBIDDEN,
-            E::StreamCenterError(
-                StreamCenterError::StreamNotFound(_) | StreamCenterError::InvalidLayer(_),
-            )
-            | E::NotFound => StatusCode::NOT_FOUND,
-            E::StreamCenterError(
-                StreamCenterError::Busy
-                | StreamCenterError::Closed
-                | StreamCenterError::Delivery(_),
-            )
-            | E::LookaheadOverflow
-            | E::InitTimeout
-            | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
-            E::BadRequest(_) => StatusCode::BAD_REQUEST,
-            E::NoCompatibleTracks
-            | E::StreamCenterError(StreamCenterError::TrackUnavailable)
-            | E::Mp4AdapterError(
-                Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks,
-            ) => StatusCode::NOT_ACCEPTABLE,
-            E::StreamCenterError(StreamCenterError::RequestTooLarge) => {
-                StatusCode::PAYLOAD_TOO_LARGE
-            }
-            E::Mp4AdapterError(_) | E::StreamCenterError(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-        .into()
-    }
-}
-
-impl From<WebRtcSignalingError> for HttpServerError {
-    fn from(error: WebRtcSignalingError) -> Self {
-        match error {
-            WebRtcSignalingError::OutcomeUnknown => Self::OutcomeUnknown,
-            other => Self::Request(signaling_status(&other)),
+fn packager_status(value: &CmafPackagerError) -> StatusCode {
+    use CmafPackagerError as E;
+    match value {
+        E::Forbidden => StatusCode::FORBIDDEN,
+        E::StreamCenterError(
+            StreamCenterError::StreamNotFound(_) | StreamCenterError::InvalidLayer(_),
+        )
+        | E::NotFound => StatusCode::NOT_FOUND,
+        E::StreamCenterError(
+            StreamCenterError::Busy | StreamCenterError::Closed | StreamCenterError::Delivery(_),
+        )
+        | E::LookaheadOverflow
+        | E::InitTimeout
+        | E::BlockTimeout => StatusCode::SERVICE_UNAVAILABLE,
+        E::BadRequest(_) => StatusCode::BAD_REQUEST,
+        E::NoCompatibleTracks
+        | E::StreamCenterError(StreamCenterError::TrackUnavailable)
+        | E::Mp4AdapterError(
+            Mp4AdapterError::UnsupportedCodec(_) | Mp4AdapterError::NoSupportedTracks,
+        ) => StatusCode::NOT_ACCEPTABLE,
+        E::StreamCenterError(StreamCenterError::RequestTooLarge) => StatusCode::PAYLOAD_TOO_LARGE,
+        E::Worker(_) | E::Mp4AdapterError(_) | E::StreamCenterError(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
         }
     }
 }
@@ -184,21 +172,96 @@ pub(crate) fn signaling_status(error: &WebRtcSignalingError) -> StatusCode {
     }
 }
 
+impl HttpServerError {
+    pub(crate) fn status(&self) -> StatusCode {
+        match self {
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Serve(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Request(status) => *status,
+            Self::Flv(error) => flv_status(error),
+            Self::Fmp4(error) => fmp4_status(error),
+            Self::Ingest(error) => ingest_status(error),
+            Self::Packager(error) => packager_status(error),
+            Self::Signaling(error) => signaling_status(error),
+        }
+    }
+
+    pub(crate) fn reason(&self) -> Reason {
+        if let Some(error) = find_source::<StreamCenterError>(self) {
+            return error.reason();
+        }
+        if let Some(reason) = find_source::<Mp4AdapterError>(self).and_then(Diagnostic::diagnostic)
+        {
+            return reason;
+        }
+        match self {
+            Self::Flv(_) => reason!("http.flv"),
+            Self::Fmp4(_) => reason!("http.fmp4"),
+            Self::Ingest(CmafIngestSessionError::BodyRead(_)) => reason!("cmaf.read_body"),
+            Self::Ingest(CmafIngestSessionError::PublishClosed) => reason!("publication.closed"),
+            Self::Ingest(CmafIngestSessionError::PublishFull) => reason!("publication.full"),
+            Self::Ingest(CmafIngestSessionError::FrameTooLarge(bytes)) => {
+                reason!("publication.frame_too_large", bytes = *bytes)
+            }
+            Self::Ingest(_) => reason!("cmaf.ingest"),
+            Self::Packager(_) => reason!("cmaf.package"),
+            Self::Signaling(WebRtcSignalingError::OutcomeUnknown) => {
+                reason!("signaling.outcome_unknown")
+            }
+            Self::Signaling(_) => reason!("signaling.failure"),
+            Self::Serve(_) => reason!("http.serve"),
+            Self::Request(status) => reason!("http.request", status = status.as_u16()),
+            Self::Unauthorized(_) => reason!("http.unauthorized"),
+        }
+    }
+}
+
 impl IntoResponse for HttpServerError {
     fn into_response(self) -> Response {
+        let status = self.status();
         match self {
-            Self::Unauthorized(challenge) => (
-                StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, challenge)],
-            )
-                .into_response(),
-            Self::OutcomeUnknown => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({"code": "outcome_unknown"})),
-            )
-                .into_response(),
-            Self::Request(status) => status.into_response(),
-            Self::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Self::Unauthorized(challenge) => {
+                (status, [(header::WWW_AUTHENTICATE, challenge)]).into_response()
+            }
+            Self::Signaling(WebRtcSignalingError::OutcomeUnknown) => {
+                log_failure!(
+                    WARN,
+                    "http.signaling",
+                    &self,
+                    self.reason(),
+                    "Signaling mutation outcome is unknown",
+                    status = status.as_u16()
+                );
+                (
+                    status,
+                    axum::Json(serde_json::json!({"code": "outcome_unknown"})),
+                )
+                    .into_response()
+            }
+            // The worker already reported this instance. All its waiting readers wake together.
+            Self::Packager(CmafPackagerError::Worker(_)) => status.into_response(),
+            _ => {
+                if status == StatusCode::INTERNAL_SERVER_ERROR {
+                    log_failure!(
+                        ERROR,
+                        "http.respond",
+                        &self,
+                        self.reason(),
+                        "HTTP request failed",
+                        status = status.as_u16()
+                    );
+                } else if !matches!(self, Self::Request(_)) {
+                    log_failure!(
+                        DEBUG,
+                        "http.respond",
+                        &self,
+                        self.reason(),
+                        "HTTP request rejected",
+                        status = status.as_u16()
+                    );
+                }
+                status.into_response()
+            }
         }
     }
 }

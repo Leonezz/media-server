@@ -6,6 +6,7 @@
 //! dependencies or internal clock syscalls.
 
 use std::time::Instant;
+use yams_diagnostics::{ResultExt, frame};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use flv_formats::{
@@ -195,10 +196,25 @@ impl FlvStreamMuxEngine {
     fn write_flv_tag(&mut self, frame: &MediaFrame) -> HttpFlvSessionResult<()> {
         let tag = self
             .flv_mux
-            .mux(frame, self.config.mode == FlvMode::EnhancedModex)?;
+            .mux(frame, self.config.mode == FlvMode::EnhancedModex)
+            .ctx(super::errors::HttpFlvSessionError::FlvAdapterError, |_| {
+                frame!(
+                    "http.flv_mux",
+                    dts_ns = frame.get_decode_timestamp_ns(),
+                    payload_bytes = frame.payload_bytes_len()
+                )
+            })?;
         let mut writer = ByteWriter::new(&mut self.buf);
         let tag_start = writer.len();
-        tag.encode(&mut writer)?;
+        tag.encode(&mut writer)
+            .ctx(super::errors::HttpFlvSessionError::FlvError, |_| {
+                frame!(
+                    "http.flv_tag",
+                    tag_type = u8::from(tag.tag_header.tag_type),
+                    timestamp_ms = tag.tag_header.timestamp,
+                    buffered_bytes = tag_start
+                )
+            })?;
         let prev_tag_size = (writer.len() - tag_start) as u32;
         writer.write_u32_be(prev_tag_size);
         Ok(())
