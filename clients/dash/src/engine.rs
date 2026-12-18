@@ -9,7 +9,7 @@ use client_utils::{http::CredentialScope, tap::TapSequencer};
 use dash_formats::{mpd::Mpd, parser::parse_mpd, types::MpdType};
 use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
-    segmented::{MediaProgress, SegmentContinuation, TrackInput},
+    segmented::{LayerFailures, MediaProgress, SegmentContinuation, TrackInput},
 };
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
@@ -155,6 +155,7 @@ pub struct DashPullEngine {
     mode: DashPullMode,
     preferred_layer: Option<String>,
     pending_layer: Option<switch::PendingLayer>,
+    layer_failures: LayerFailures,
     http_scope: Option<CredentialScope>,
     require_complete: bool,
     static_manifest_required: bool,
@@ -194,6 +195,7 @@ impl DashPullEngine {
             mode,
             preferred_layer,
             pending_layer: None,
+            layer_failures: LayerFailures::default(),
             http_scope: None,
             require_complete: false,
             static_manifest_required: false,
@@ -345,7 +347,9 @@ impl DashPullEngine {
                 ManifestError::DynamicRecording,
             ));
         }
-        if !self.try_pending_layer(fetched_url, &mpd, now_unix_ms)? {
+        if let switch::LayerUpdate::Retain(rejection) =
+            self.try_pending_layer(fetched_url, &mpd, now_unix_ms)?
+        {
             let refresh =
                 self.validate_mpd_for_layer(&mpd, now_unix_ms, self.preferred_layer.as_deref())?;
             self.validate_layer_urls(fetched_url, &mpd, self.preferred_layer.as_deref())?;
@@ -354,6 +358,11 @@ impl DashPullEngine {
                 self.manifest_url = Some(fetched_url.clone());
             }
             self.schedule_mpd(fetched_url, &mpd, now_unix_ms)?;
+            // Only a successful fallback consumes the candidate error. Otherwise
+            // the caller already has the failure for the active representation.
+            if let Some(error) = rejection {
+                self.layer_failures.record("dash.refresh", &error);
+            }
         }
         self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
         Ok(())
@@ -443,7 +452,7 @@ impl DashPullEngine {
             track.schedule.mark_segment_consumed(number);
         }
         if role == DashTrackRole::Primary {
-            self.retry_layer_after_progress();
+            self.retry_layer_after_progress()?;
         }
         Ok(())
     }

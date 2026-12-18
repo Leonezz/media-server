@@ -194,9 +194,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         let result: DashClientResult<()> = async {
             while driver.running()? {
                 if let Some(layer) = driver.take_pending_layer() {
-                    // SelectLayer is a best-effort control with no reply channel.
-                    // Its candidate is isolated; rejection leaves this session playable.
-                    let _ = engine.set_preferred_layer(layer);
+                    engine.apply_layer_control(layer)?;
                 }
                 let (role, url, number, chunked) = match engine.next_action()? {
                     DashAction::Finished => {
@@ -253,8 +251,8 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                     .await?;
                 match (number, response) {
                     (_, SegmentStreamOutcome::Stopped) => break,
-                    (_, SegmentStreamOutcome::ProbeRejected) => {
-                        engine.reject_uncommitted_probe()?;
+                    (_, SegmentStreamOutcome::ProbeRejected(error)) => {
+                        engine.reject_probe_response(kind, error)?;
                     }
                     (Some(n), SegmentStreamOutcome::Completed) => {
                         engine.note_segment_fetched(role, n)?

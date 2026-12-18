@@ -12,6 +12,7 @@ use client_utils::{
     },
 };
 use tokio::sync::mpsc::{self, error::TryRecvError};
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
 
 mod driver;
 mod source;
@@ -21,6 +22,31 @@ pub use driver::{
 };
 pub use source::{ResourceBody, ResourceKind, ResourceRequest, ResourceResponse, SegmentSource};
 pub use track::{AccessPointProbe, MediaProgress, SegmentContinuation, TrackInput};
+
+/// Failures of optional layer changes that the owner has decided to absorb.
+/// Never pass a candidate URL, representation ID or layer preference here.
+#[derive(Default)]
+pub struct LayerFailures(FailureCount);
+
+impl LayerFailures {
+    pub fn record<E: std::error::Error + Diagnostic + 'static>(
+        &mut self,
+        stage: &'static str,
+        error: &E,
+    ) {
+        if let Some(count) = self.0.record() {
+            log_failure!(
+                WARN,
+                "segmented.layer_fallback",
+                error,
+                error.diagnostic_or("segmented.candidate"),
+                "layer change failed, retaining current playback",
+                stage = stage,
+                count = count
+            );
+        }
+    }
+}
 
 /// Maximum byte slice fed into [`crate::engine::HttpFmp4DemuxEngine`] in one synchronous step.
 pub const DEMUX_CHUNK_STEP_BYTES: usize = 16 * 1024;

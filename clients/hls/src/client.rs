@@ -297,7 +297,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     SegmentStreamOutcome::Stopped => break,
                     SegmentStreamOutcome::Completed => false,
                     SegmentStreamOutcome::Missing => true,
-                    SegmentStreamOutcome::ProbeRejected => {
+                    SegmentStreamOutcome::ProbeRejected(_) => {
                         unreachable!("HLS probes playlists only")
                     }
                 };

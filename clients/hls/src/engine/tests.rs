@@ -9,6 +9,46 @@ fn init_at(url: &Url, discontinuity_sequence: u64) -> HlsInit {
 }
 
 #[test]
+fn rejected_layer_resolution_keeps_the_queue_and_samples_safe_reasons() {
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut engine = HlsPullEngine::new(
+        HlsPullMode::StandardSegments,
+        Some("low".into()),
+        Default::default(),
+    );
+    let url = Url::parse("https://example.org/live/master.m3u8?sig=PRIVATE").unwrap();
+    let master = "#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=100\n\
+        layers/low/index.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=200\n\
+        https://PRIVATE:invalid/layers/high/index.m3u8?sig=PRIVATE\n";
+    engine
+        .schedule_playlist_for(HlsTrackRole::Primary, &url, master)
+        .unwrap();
+    for _ in 0..5 {
+        assert!(!engine.set_preferred_layer(Some("high".into())));
+    }
+    assert!(matches!(engine.next_action(), HlsAction::FetchPlaylist {
+        role: HlsTrackRole::Primary, url
+    } if url.path() == "/live/layers/low/index.m3u8"));
+    let output = logs.contents();
+    assert_eq!(
+        output.matches("segmented.layer_fallback").count(),
+        3,
+        "{output}"
+    );
+    assert!(output.contains("count=4") && output.contains("hls.resolve"));
+    assert!(output.contains("hls.invalid_url") && !output.contains("PRIVATE"));
+}
+
+#[test]
 fn hls_engine_selects_layer_preserves_query_tokens_and_prunes_consumed_window() {
     let mut engine = HlsPullEngine::new(
         HlsPullMode::AutoLowLatency,

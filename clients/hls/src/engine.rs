@@ -11,7 +11,10 @@ use hls_formats::{
     playlist::{HlsPlaylist, MasterPlaylist, MediaPlaylist},
     types::ByteRange,
 };
-use httpfmp4_client::{engine::HttpFmp4DemuxEngine, segmented::MediaProgress};
+use httpfmp4_client::{
+    engine::HttpFmp4DemuxEngine,
+    segmented::{LayerFailures, MediaProgress},
+};
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -458,6 +461,7 @@ pub struct HlsPullEngine {
     audio: Option<HlsTrackState>,
     last_reloaded_role: Option<HlsTrackRole>,
     pending_variant: Option<PendingVariant>,
+    layer_failures: LayerFailures,
     queue: VecDeque<Step>,
 
     playlists_fetched: u64,
@@ -486,6 +490,7 @@ impl HlsPullEngine {
             audio: None,
             last_reloaded_role: None,
             pending_variant: None,
+            layer_failures: LayerFailures::default(),
             queue: VecDeque::new(),
             playlists_fetched: 0,
             segments_fetched: 0,

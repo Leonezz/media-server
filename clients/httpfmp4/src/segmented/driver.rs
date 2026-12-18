@@ -50,12 +50,13 @@ pub enum SegmentKind {
     Media,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SegmentStreamOutcome {
     Completed,
     Missing,
-    /// A speculative response was superseded or has no usable access point.
-    ProbeRejected,
+    /// Only a failed response has a cause. Superseded, missing or dependent
+    /// probes need no warning. The owner must restore playback before reporting.
+    ProbeRejected(Option<HttpFmp4ClientError>),
     Stopped,
 }
 
@@ -262,10 +263,11 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         match self.read_segment(url, byte_range, kind, &mut input).await {
             // The active decoder is still usable until the candidate has
             // emitted its first access point. Never absorb a Sink failure.
-            Err(SegmentFailure::Response(_)) | Ok(SegmentStreamOutcome::Missing)
-                if !input.continuation.active() =>
-            {
-                Ok(SegmentStreamOutcome::ProbeRejected)
+            Err(SegmentFailure::Response(err)) if !input.continuation.active() => {
+                Ok(SegmentStreamOutcome::ProbeRejected(Some(err)))
+            }
+            Ok(SegmentStreamOutcome::Missing) if !input.continuation.active() => {
+                Ok(SegmentStreamOutcome::ProbeRejected(None))
             }
             Err(SegmentFailure::Response(err) | SegmentFailure::Session(err)) => Err(err),
             Ok(outcome) => Ok(outcome),
@@ -318,7 +320,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         .await?
         {
             Wait::Done(response) => response,
-            Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected),
+            Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected(None)),
             Wait::Stopped => return Ok(SegmentStreamOutcome::Stopped),
         };
         // A source may return an entire object or exactly the requested
@@ -364,7 +366,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             {
                 Wait::Done(Some(chunk)) => chunk,
                 Wait::Done(None) => break,
-                Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected),
+                Wait::LayerSwitch => return Ok(SegmentStreamOutcome::ProbeRejected(None)),
                 Wait::Stopped => return Ok(SegmentStreamOutcome::Stopped),
             };
             if chunk.is_empty() {
@@ -408,7 +410,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
                         return Ok(SegmentStreamOutcome::Stopped);
                     }
                     if self.state.has_pending_layer() {
-                        return Ok(SegmentStreamOutcome::ProbeRejected);
+                        return Ok(SegmentStreamOutcome::ProbeRejected(None));
                     }
                 }
                 let decoded = input.push(
@@ -418,8 +420,9 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
                     &mut self.batch,
                 );
                 if !input.continuation.active() {
-                    if input.continuation.rejected() || decoded.is_err() {
-                        return Ok(SegmentStreamOutcome::ProbeRejected);
+                    decoded?;
+                    if input.continuation.rejected() {
+                        return Ok(SegmentStreamOutcome::ProbeRejected(None));
                     }
                     continue;
                 }
@@ -508,13 +511,16 @@ enum SegmentFailure {
 
 impl From<HttpFmp4ClientError> for SegmentFailure {
     fn from(error: HttpFmp4ClientError) -> Self {
-        Self::Response(error)
+        match error {
+            HttpFmp4ClientError::ClientUtils(ClientUtilsError::Cancelled) => Self::Session(error),
+            _ => Self::Response(error),
+        }
     }
 }
 
 impl From<ClientUtilsError> for SegmentFailure {
     fn from(error: ClientUtilsError) -> Self {
-        Self::Response(error.into())
+        Self::from(HttpFmp4ClientError::from(error))
     }
 }
 
@@ -706,6 +712,23 @@ mod tests {
             network,
             Err(SegmentFailure::Response(HttpFmp4ClientError::ClientUtils(
                 ClientUtilsError::Io(_)
+            )))
+        ));
+
+        // Backends can also signal cancellation directly from a body read.
+        let cancelled = wait_segment_io(
+            async { Err::<(), _>(ClientUtilsError::Cancelled) },
+            &input,
+            &config,
+            &mut delivery,
+            &mut control,
+            &mut state,
+        )
+        .await;
+        assert!(matches!(
+            cancelled,
+            Err(SegmentFailure::Session(HttpFmp4ClientError::ClientUtils(
+                ClientUtilsError::Cancelled
             )))
         ));
 
