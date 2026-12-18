@@ -84,9 +84,7 @@ impl<T: WireTap> Session<'_, T> {
                     MoqClientEngineEvent::RequestRejected { code, .. } => {
                         MoqClientError::RequestRejected { code }
                     }
-                    MoqClientEngineEvent::ProtocolError(reason) => {
-                        moq_proto::errors::MoqProtoError::Protocol(reason).into()
-                    }
+                    MoqClientEngineEvent::ProtocolError(error) => MoqClientError::Proto(error),
                     MoqClientEngineEvent::Closed(reason) => {
                         if reason == ConnectionClose::UpstreamEnded
                             && self.engine.can_accept_clean_upstream_eof()

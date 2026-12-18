@@ -49,7 +49,7 @@ pub enum MoqClientError {
     Adapter(#[from] moq_adapter::errors::MoqAdapterError),
 
     #[error("moq protocol error: {0}")]
-    Proto(#[from] moq_proto::errors::MoqProtoError),
+    Proto(#[source] Arc<moq_proto::errors::MoqProtoError>),
 
     #[error("too many pending MoQ FETCH controls")]
     ControlQueueFull,
@@ -68,6 +68,12 @@ pub enum MoqClientError {
 
     #[error("MoQ connection closed ({0:?})")]
     ConnectionClosed(ConnectionClose),
+}
+
+impl From<moq_proto::errors::MoqProtoError> for MoqClientError {
+    fn from(error: moq_proto::errors::MoqProtoError) -> Self {
+        Self::Proto(Arc::new(error))
+    }
 }
 
 pub type MoqClientResult<T> = Result<T, MoqClientError>;

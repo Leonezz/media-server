@@ -15,6 +15,8 @@ use tokio_util::bytes::{Buf, Bytes, BytesMut};
 use utils::net::BrowserOrigins;
 use wire_codec::{ByteReader, ByteWriter};
 
+use crate::errors::MoqProtoError;
+
 /// Endpoint role in a Media over QUIC connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,8 +86,22 @@ pub enum UnderlayEvent {
 
 #[derive(Debug, Default)]
 pub struct UnderlayPoll {
+    pub failure: Option<MoqProtoError>,
     pub actions: Vec<UnderlayAction>,
     pub events: Vec<UnderlayEvent>,
+}
+
+impl UnderlayPoll {
+    #[track_caller]
+    fn malformed(&mut self, code: u64, error: MoqFormatError) {
+        if self.failure.is_none() {
+            self.failure = Some(MoqProtoError::decode(error, "moq.webtransport"));
+            self.actions.push(UnderlayAction::CloseConnection {
+                code,
+                reason: "malformed WebTransport message".into(),
+            });
+        }
+    }
 }
 
 const MAX_PRE_CONNECT_STREAMS: usize = 16;
@@ -242,10 +258,7 @@ impl UnderlayFramingEngine {
                             .push(UnderlayAction::OpenClientWtConnectBi { initial_bytes });
                     }
                     Err(e) => {
-                        poll.actions.push(UnderlayAction::CloseConnection {
-                            code: 0x0101,
-                            reason: e.to_string(),
-                        });
+                        poll.malformed(0x0101, e);
                     }
                 }
             }
@@ -308,10 +321,7 @@ impl UnderlayFramingEngine {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    poll.actions.push(UnderlayAction::CloseConnection {
-                        code: 0x0108, // H3_FRAME_ERROR
-                        reason: e.to_string(),
-                    });
+                    poll.malformed(0x0108, e);
                 }
             },
         }
@@ -398,10 +408,7 @@ impl UnderlayFramingEngine {
             }
             self.peer_control_buf.extend_from_slice(data);
             if let Err(e) = self.drain_peer_h3_control() {
-                poll.actions.push(UnderlayAction::CloseConnection {
-                    code: 0x0109, // H3_SETTINGS_ERROR / FRAME_ERROR
-                    reason: e.to_string(),
-                });
+                poll.malformed(0x0109, e);
             }
             return;
         }
@@ -457,10 +464,7 @@ impl UnderlayFramingEngine {
                 self.peer_h3_control_stream = Some(stream_id);
                 self.peer_control_buf.extend_from_slice(&rest);
                 if let Err(e) = self.drain_peer_h3_control() {
-                    poll.actions.push(UnderlayAction::CloseConnection {
-                        code: 0x0109,
-                        reason: e.to_string(),
-                    });
+                    poll.malformed(0x0109, e);
                 }
             }
             H3UniStreamType::QpackEncoder
@@ -702,10 +706,7 @@ impl UnderlayFramingEngine {
                         }
                     }
                     Err(e) => {
-                        poll.actions.push(UnderlayAction::CloseConnection {
-                            code: 0x010B, // H3_MESSAGE_ERROR
-                            reason: e.to_string(),
-                        });
+                        poll.malformed(0x010B, e);
                     }
                 }
             }
@@ -720,10 +721,7 @@ impl UnderlayFramingEngine {
             }
             Err(e) => {
                 self.pending_bi.remove(&stream_id);
-                poll.actions.push(UnderlayAction::CloseConnection {
-                    code: 0x0108,
-                    reason: e.to_string(),
-                });
+                poll.malformed(0x0108, e);
             }
         }
     }
@@ -763,10 +761,8 @@ impl UnderlayFramingEngine {
                             break;
                         }
                         Ok(resp) => {
-                            let reason = format!(
-                                "WebTransport Extended CONNECT rejected with HTTP status {}",
-                                resp.status
-                            );
+                            poll.failure = Some(MoqProtoError::ConnectRejected(resp.status));
+                            let reason = "WebTransport Extended CONNECT rejected".to_owned();
                             poll.events.push(UnderlayEvent::SessionClosed {
                                 reason: reason.clone(),
                             });
@@ -777,10 +773,7 @@ impl UnderlayFramingEngine {
                             return;
                         }
                         Err(e) => {
-                            poll.actions.push(UnderlayAction::CloseConnection {
-                                code: 0x010B,
-                                reason: e.to_string(),
-                            });
+                            poll.malformed(0x010B, e);
                             return;
                         }
                     }
@@ -788,10 +781,7 @@ impl UnderlayFramingEngine {
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(e) => {
-                    poll.actions.push(UnderlayAction::CloseConnection {
-                        code: 0x0108,
-                        reason: e.to_string(),
-                    });
+                    poll.malformed(0x0108, e);
                     return;
                 }
             }
@@ -869,10 +859,7 @@ fn parse_alpn_kind_and_version(alpn: &[u8]) -> MoqFormatResult<(MoqUnderlayKind,
     {
         Ok((MoqUnderlayKind::RawQuic, MoqtVersion::Draft(n)))
     } else {
-        Err(MoqFormatError::ProtocolViolation(format!(
-            "unsupported ALPN {:?}",
-            String::from_utf8_lossy(alpn)
-        )))
+        Err(MoqFormatError::ProtocolViolation("unsupported ALPN".into()))
     }
 }
 
@@ -893,6 +880,19 @@ mod tests {
     use quinn_proto::Side;
 
     use super::*;
+
+    #[test]
+    fn malformed_webtransport_data_and_unknown_alpn_are_safe() {
+        let error = parse_alpn_kind_and_version(b"PRIVATE").unwrap_err();
+        assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        let mut engine = UnderlayFramingEngine::from_alpn(ALPN_H3, "/moq").unwrap();
+        let poll = engine.handle_datagram(Bytes::new());
+        assert!(
+            matches!(poll.actions.as_slice(), [UnderlayAction::CloseConnection {code: 0x0108, reason}] if reason == "malformed WebTransport message")
+        );
+        let cause = poll.failure.unwrap();
+        assert!(yams_diagnostics::find_source::<MoqFormatError>(&cause).is_some());
+    }
 
     #[test]
     fn webtransport_rejects_untrusted_origins_before_ready_or_accept() {

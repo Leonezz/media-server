@@ -28,8 +28,8 @@ impl<T: WireTap> Session<'_, T> {
                     MoqClientEngineEvent::RequestRejected { code, .. } => {
                         return Err(MoqClientError::RequestRejected { code });
                     }
-                    MoqClientEngineEvent::ProtocolError(reason) => {
-                        return Err(moq_proto::errors::MoqProtoError::Protocol(reason).into());
+                    MoqClientEngineEvent::ProtocolError(error) => {
+                        return Err(MoqClientError::Proto(error));
                     }
                     MoqClientEngineEvent::Closed(reason) => {
                         return Err(MoqClientError::ConnectionClosed(reason));

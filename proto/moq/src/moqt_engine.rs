@@ -6,6 +6,7 @@ use std::{
 
 use moq_adapter::egress::MoqStandardTrackKind;
 use moq_formats::{
+    errors::MoqFormatError,
     loc::LocProperty,
     primitives::{
         FullTrackName, GroupId, Location, MoqtVersion, ObjectId, PublisherPriority, RequestId,
@@ -25,6 +26,7 @@ use quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::WireEncode;
 
+use crate::errors::MoqProtoError;
 use crate::underlay_engine::{MoqEndpointRole, MoqUnderlayKind};
 
 mod auth;
@@ -164,7 +166,7 @@ pub enum MoqtSessionEvent {
     RequestRejected {
         request_id: RequestId,
         error_code: RequestErrorCode,
-        reason: String,
+        reason_bytes: usize,
     },
     /// QUIC can discard all stream bytes on reset, including the header.
     /// A known FETCH reset is reported as RequestRejected instead.
@@ -212,6 +214,8 @@ pub enum MoqtSessionEvent {
 
 #[derive(Debug, Default)]
 pub struct MoqtEnginePoll {
+    /// Local cause of a terminal action, consumed once and never sent to the peer.
+    pub failure: Option<MoqProtoError>,
     pub actions: Vec<MoqtTransportAction>,
     pub events: Vec<MoqtSessionEvent>,
     pub next_timeout: Option<Instant>,
@@ -328,6 +332,7 @@ pub struct MoqtSessionEngine {
 
     pending_actions: Vec<MoqtTransportAction>,
     pending_events: Vec<MoqtSessionEvent>,
+    failure: Option<MoqProtoError>,
     closed: bool,
 }
 
@@ -425,6 +430,7 @@ impl MoqtSessionEngine {
             wire_traces: Vec::new(),
             pending_actions: Vec::new(),
             pending_events: Vec::new(),
+            failure: None,
             closed: false,
         };
 
@@ -614,10 +620,15 @@ impl MoqtSessionEngine {
     /// Drain all queued transport actions, session events, and next timer deadline.
     pub fn poll(&mut self) -> MoqtEnginePoll {
         MoqtEnginePoll {
+            failure: self.take_failure(),
             actions: self.drain_actions(),
             events: self.drain_events(),
             next_timeout: self.next_timeout(),
         }
+    }
+
+    pub(crate) fn take_failure(&mut self) -> Option<MoqProtoError> {
+        self.failure.take()
     }
 
     pub(crate) fn drain_actions(&mut self) -> Vec<MoqtTransportAction> {
@@ -764,10 +775,19 @@ impl MoqtSessionEngine {
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    self.fail_session(e.session_error_code(), e.to_string());
+                    self.fail_decode(e, "moq.control");
                     return;
                 }
             }
+        }
+    }
+
+    #[track_caller]
+    fn fail_decode(&mut self, error: MoqFormatError, operation: &'static str) {
+        if !self.closed {
+            let code = error.session_error_code();
+            self.failure = Some(MoqProtoError::decode(error, operation));
+            self.fail_session(code, "malformed MOQT message");
         }
     }
 
@@ -806,14 +826,12 @@ fn decode_request_messages(
     fin: bool,
     stream_id: StreamId,
     mut traces: Option<&mut Vec<MoqtControlTrace>>,
-) -> Result<Vec<RequestStreamMessage>, (SessionErrorCode, String)> {
+) -> Result<Vec<RequestStreamMessage>, MoqFormatError> {
     buf.extend_from_slice(data);
     let mut messages = Vec::new();
     loop {
         let snapshot = traces.as_ref().map(|_| buf.clone());
-        let Some(msg) = RequestStreamMessage::try_decode(buf)
-            .map_err(|err| (err.session_error_code(), err.to_string()))?
-        else {
+        let Some(msg) = RequestStreamMessage::try_decode(buf)? else {
             break;
         };
         if let (Some(traces), Some(mut raw)) = (&mut traces, snapshot) {
@@ -827,8 +845,7 @@ fn decode_request_messages(
         messages.push(msg);
     }
     if fin && !buf.is_empty() {
-        return Err((
-            SessionErrorCode::ProtocolViolation,
+        return Err(MoqFormatError::ProtocolViolation(
             "truncated request stream".into(),
         ));
     }

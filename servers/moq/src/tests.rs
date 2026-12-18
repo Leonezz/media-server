@@ -544,7 +544,7 @@ async fn exercise_dual_underlay(delay_setup: bool) {
                     let poll = drv.drive(late);
                     assert_eq!(
                         poll.close_reason,
-                        Some(crate::engine::connection_driver::ConnectionClose::Local)
+                        Some(crate::engine::connection_driver::ConnectionClose::SetupTimeout)
                     );
                     assert!(poll.moqt_events.is_empty());
                     assert!(!drv.moqt().is_some_and(|moqt| moqt.is_setup_completed()));
@@ -798,7 +798,7 @@ async fn webtransport_h3_client_stalling_before_extended_connect_times_out_at_se
     raw_client_conn.handle_timeout(t);
     server_driver.as_mut().unwrap().1.handle_timeout(t);
     let poll = server_driver.as_mut().unwrap().1.drive(t);
-    assert_eq!(poll.close_reason, Some(ConnectionClose::Local));
+    assert_eq!(poll.close_reason, Some(ConnectionClose::SetupTimeout));
     exchange(
         t,
         &mut raw_client_conn,

@@ -151,6 +151,17 @@ impl Ingest {
             }
             if let Err(error) = self.publication.try_send(item.into_stream_frame()) {
                 use stream_center::events::PublishError;
+                log_failure!(
+                    WARN,
+                    "moq.publish_frame",
+                    &error,
+                    error.reason(),
+                    "MoQ publication rejected a frame",
+                    publication_id = tracing::field::display(self.publication.id()),
+                    alias = alias.0,
+                    group_id = group_id.0,
+                    object_id = object_id.0
+                );
                 moqt.close_session(match error {
                     PublishError::Full(_) => "publication congested",
                     PublishError::Closed(_) => "publication closed",

@@ -207,7 +207,7 @@ impl MoqtSessionEngine {
                 match UniStreamHeader::try_decode(&mut state.buf) {
                     Ok(Some(hdr)) => state.header = Some(hdr),
                     Ok(None) => {}
-                    Err(e) => protocol_err = Some((e.session_error_code(), e.to_string())),
+                    Err(e) => protocol_err = Some(e),
                 }
             }
 
@@ -263,8 +263,7 @@ impl MoqtSessionEngine {
                                     }
                                     Ok(None) => break,
                                     Err(e) => {
-                                        protocol_err =
-                                            Some((e.session_error_code(), e.to_string()));
+                                        protocol_err = Some(e);
                                         break;
                                     }
                                 }
@@ -275,8 +274,7 @@ impl MoqtSessionEngine {
                                 waiting_for_alias = true;
                             }
                             None => {
-                                protocol_err = Some((
-                                    SessionErrorCode::ProtocolViolation,
+                                protocol_err = Some(MoqFormatError::ProtocolViolation(
                                     "unresolved track alias buffer full".into(),
                                 ));
                             }
@@ -310,7 +308,7 @@ impl MoqtSessionEngine {
                             }
                             Ok(None) => break,
                             Err(e) => {
-                                protocol_err = Some((e.session_error_code(), e.to_string()));
+                                protocol_err = Some(e);
                                 break;
                             }
                         }
@@ -330,8 +328,7 @@ impl MoqtSessionEngine {
                 || unresolved_bytes > super::MAX_UNRESOLVED_ALIAS_TOTAL_BYTES
             {
                 waiting_for_alias = false;
-                protocol_err = Some((
-                    SessionErrorCode::ProtocolViolation,
+                protocol_err = Some(MoqFormatError::ProtocolViolation(
                     "unresolved track alias buffer limit exceeded".into(),
                 ));
             }
@@ -342,8 +339,7 @@ impl MoqtSessionEngine {
         if effective_fin && !waiting_for_alias {
             self.inbound_uni.remove(&stream_id);
             if protocol_err.is_none() && truncated_at_fin {
-                protocol_err = Some((
-                    SessionErrorCode::ProtocolViolation,
+                protocol_err = Some(MoqFormatError::ProtocolViolation(
                     "truncated unidirectional data stream".into(),
                 ));
             }
@@ -360,8 +356,8 @@ impl MoqtSessionEngine {
         // Even if the final record was truncated, preceding complete records
         // remain part of an ordered consumer's committed prefix.
         self.pending_events.extend(emitted);
-        if let Some((code, reason)) = protocol_err {
-            self.fail_session(code, reason);
+        if let Some(error) = protocol_err {
+            self.fail_decode(error, "moq.uni_stream");
         }
     }
 
@@ -390,7 +386,7 @@ impl MoqtSessionEngine {
                     });
                 }
             }
-            Err(e) => self.fail_session(e.session_error_code(), e.to_string()),
+            Err(e) => self.fail_decode(e, "moq.datagram"),
         }
     }
 

@@ -356,7 +356,10 @@ impl PreparedMoqServer {
                                 DEBUG,
                                 "moq.accept",
                                 &err.cause,
-                                reason!("moq.quic_accept"),
+                                moq_proto::connection_driver::ConnectionClose::from_error(
+                                    &err.cause
+                                )
+                                .reason(),
                                 "QUIC connection not accepted",
                                 count = count
                             );
