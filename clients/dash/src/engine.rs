@@ -13,8 +13,9 @@ use httpfmp4_client::{
 };
 use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 use url::Url;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use crate::errors::{DashClientError, DashClientResult};
+use crate::errors::{DashClientError, DashClientResult, ManifestError};
 
 mod period;
 mod plan;
@@ -331,10 +332,17 @@ impl DashPullEngine {
         now_unix_ms: i64,
     ) -> DashClientResult<()> {
         self.manifests_fetched += 1;
-        let mpd = parse_mpd(body)?;
+        let mpd = parse_mpd(body).ctx(DashClientError::DashFormat, |e| {
+            frame!(
+                "dash.parse_mpd",
+                fetch = self.manifests_fetched,
+                bytes = body.len()
+            )
+            .with_reason(e.diagnostic())
+        })?;
         if self.static_manifest_required && mpd.mpd_type == MpdType::Dynamic {
             return Err(DashClientError::InvalidManifest(
-                "dynamic MPD requires a live URL. Open a static MPD for offline analysis",
+                ManifestError::DynamicRecording,
             ));
         }
         if !self.try_pending_layer(fetched_url, &mpd, now_unix_ms)? {

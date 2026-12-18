@@ -14,6 +14,7 @@ default = ["hyper-client"]
 hyper-client = ["client-utils/hyper-client"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time", "macros", "rt"] }
 tokio-util = { workspace = true }

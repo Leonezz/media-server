@@ -1,8 +1,9 @@
 //! Choose the effective Representation and validate its template before building any requests.
 use dash_formats::types::{AdaptationSet, ContentType, Period, Representation, SegmentTemplate};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::DashPullMode;
-use crate::errors::{DashClientError, DashClientResult};
+use crate::errors::{DashClientError, DashClientResult, ManifestError};
 
 #[derive(Clone)]
 pub(super) struct Selection<'a> {
@@ -31,7 +32,7 @@ impl<'a> Selection<'a> {
                 .is_none_or(|media| media.trim().is_empty())
         {
             return Err(DashClientError::InvalidManifest(
-                "media segment template has no URL",
+                ManifestError::MissingMediaUrl,
             ));
         }
         Ok(Self {
@@ -50,12 +51,30 @@ impl<'a> Selection<'a> {
             && self.template.availability_time_complete == Some(false)
     }
 
+    pub(super) fn initialization(&self) -> DashClientResult<Option<String>> {
+        self.template
+            .resolve_initialization(&self.rep.id, Some(self.rep.bandwidth))
+            .ctx(DashClientError::DashFormat, |e| {
+                frame!("dash.initialization_url", bandwidth = self.rep.bandwidth)
+                    .with_reason(e.diagnostic())
+            })
+    }
+
     pub(super) fn media(&self, number: u64, time: u64) -> DashClientResult<String> {
         self.template
-            .resolve_media(&self.rep.id, Some(self.rep.bandwidth), number, Some(time))?
+            .resolve_media(&self.rep.id, Some(self.rep.bandwidth), number, Some(time))
+            .ctx(DashClientError::DashFormat, |e| {
+                frame!(
+                    "dash.media_url",
+                    bandwidth = self.rep.bandwidth,
+                    number,
+                    time
+                )
+                .with_reason(e.diagnostic())
+            })?
             .filter(|url| !url.trim().is_empty())
             .ok_or(DashClientError::InvalidManifest(
-                "media segment template has no URL",
+                ManifestError::MissingMediaUrl,
             ))
     }
 }

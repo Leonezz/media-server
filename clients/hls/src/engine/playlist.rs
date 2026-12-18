@@ -3,7 +3,7 @@ use super::{
     HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MIN_RELOAD_DELAY, PendingReload,
     PlaylistProgress, Step, segments::SegmentPlan, strip_hls_query, with_ll_hls_query,
 };
-use crate::errors::{HlsClientError, HlsClientResult};
+use crate::errors::{HlsClientError, HlsClientResult, PlaylistError};
 use hls_formats::{playlist::MediaPlaylist, types::PreloadHintType};
 use httpfmp4_client::segmented::reload_duration;
 use url::Url;
@@ -79,7 +79,7 @@ impl HlsTrackState {
         let use_ll = mode == HlsPullMode::AutoLowLatency
             && (!media.trailing_parts.is_empty()
                 || media.segments.iter().any(|s| !s.parts.is_empty()));
-        let too_long = || HlsClientError::InvalidPlaylist("reload delay exceeds the timer range");
+        let too_long = || HlsClientError::InvalidPlaylist(PlaylistError::ReloadOverflow);
         let target = reload_duration(media.target_duration.max(1) as f64).ok_or_else(too_long)?;
         let part =
             reload_duration(media.part_inf.map_or(0.5, |p| p.part_target)).ok_or_else(too_long)?;
@@ -145,7 +145,7 @@ impl HlsTrackState {
             {
                 if self.reloaded_for_skip {
                     return Err(HlsClientError::InvalidPlaylist(
-                        "full playlist required to resolve EXT-X-SKIP",
+                        PlaylistError::MissingDeltaBase,
                     ));
                 }
                 self.reloaded_for_skip = true;

@@ -1,6 +1,6 @@
 //! Resolve maps, byte ranges, and media requests in playback order.
 use super::{HlsInit, HlsTrackRole, HlsTrackState, Step, resolve_hls_url};
-use crate::errors::{HlsClientError, HlsClientResult};
+use crate::errors::{HlsClientError, HlsClientResult, PlaylistError};
 use hls_formats::{
     playlist::MediaPlaylist,
     types::{ByteRange, InitMap},
@@ -13,7 +13,7 @@ fn resolve_init_map(base_url: &Url, map: &InitMap) -> HlsClientResult<(Url, Opti
         Some(br) => {
             if br.length == 0 {
                 return Err(HlsClientError::InvalidPlaylist(
-                    "EXT-X-MAP BYTERANGE length must be non-zero",
+                    PlaylistError::EmptyMapRange,
                 ));
             }
             Some(ByteRange {
@@ -36,9 +36,7 @@ fn resolve_subrange(
         return Ok(None);
     };
     if br.length == 0 {
-        return Err(HlsClientError::InvalidPlaylist(
-            "HLS BYTERANGE length must be non-zero",
-        ));
+        return Err(HlsClientError::InvalidPlaylist(PlaylistError::EmptyRange));
     }
     let start = match br.offset {
         Some(off) => off,
@@ -46,14 +44,16 @@ fn resolve_subrange(
             Some((prev_uri, next_off)) if prev_uri == uri => *next_off,
             _ => {
                 return Err(HlsClientError::InvalidPlaylist(
-                    "HLS BYTERANGE missing explicit offset without preceding sub-range on same URI",
+                    PlaylistError::MissingRangeOffset,
                 ));
             }
         },
     };
     let next_end = start
         .checked_add(br.length)
-        .ok_or(HlsClientError::InvalidPlaylist("HLS BYTERANGE overflow"))?;
+        .ok_or(HlsClientError::InvalidPlaylist(
+            PlaylistError::RangeOverflow,
+        ))?;
     *cursor = Some((uri.to_owned(), next_end));
     Ok(Some(ByteRange {
         length: br.length,
@@ -117,7 +117,7 @@ impl<'a> SegmentPlan<'a> {
     ) -> HlsClientResult<()> {
         if discontinuity {
             self.discontinuity_sequence = self.discontinuity_sequence.checked_add(1).ok_or(
-                HlsClientError::InvalidPlaylist("discontinuity sequence overflow"),
+                HlsClientError::InvalidPlaylist(PlaylistError::DiscontinuityOverflow),
             )?;
         }
         if let Some(map) = map {

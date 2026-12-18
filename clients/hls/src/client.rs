@@ -4,6 +4,7 @@ use std::{fmt, marker::PhantomData, time::Duration};
 
 use tokio::sync::mpsc;
 use url::Url;
+use yams_diagnostics::{ResultExt, frame, reason};
 
 use client_utils::{
     http::{
@@ -346,13 +347,27 @@ fn to_byte_slice_range(br: ByteRange) -> ByteSliceRange {
 }
 
 fn playlist_text(body: &[u8]) -> HlsClientResult<&str> {
-    std::str::from_utf8(body)
-        .map_err(|_| HlsClientError::InvalidPlaylist("playlist response is not valid UTF-8"))
+    std::str::from_utf8(body).ctx(HlsClientError::InvalidUtf8, |e| {
+        frame!("hls.decode_playlist", bytes = body.len())
+            .with_reason(reason!("hls.invalid_utf8", byte_offset = e.valid_up_to()))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_playlist_encoding_keeps_utf8_offset_without_the_response() {
+        let error = playlist_text(b"PRIVATE\xff").unwrap_err();
+        assert!(matches!(error, HlsClientError::InvalidUtf8(_)));
+        let cause = yams_diagnostics::find_source::<std::str::Utf8Error>(&error).unwrap();
+        assert_eq!(cause.valid_up_to(), 7);
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "hls.invalid_utf8");
+        assert!(report.to_string().contains("byte_offset=7"));
+        assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+    }
 
     #[test]
     fn hls_pull_report_debug_redacts_signed_and_credentialed_url() {
