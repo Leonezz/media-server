@@ -1,6 +1,7 @@
 //! Error types and result alias for `dash-formats`.
 
 use thiserror::Error;
+use wire_codec::xml::XmlError;
 
 #[derive(Debug, Error)]
 pub enum DashFormatError {
@@ -9,9 +10,15 @@ pub enum DashFormatError {
     #[error("format error: {0}")]
     Fmt(#[from] std::fmt::Error),
     #[error("invalid XML in MPD: {0}")]
-    InvalidXml(String),
+    InvalidXml(#[source] XmlError),
+    #[error("illegal XML character in {context}")]
+    InvalidXmlValue { context: &'static str },
     #[error("XML element nesting depth exceeds maximum ({max})")]
-    NestingTooDeep { max: usize },
+    NestingTooDeep {
+        max: usize,
+        #[source]
+        source: XmlError,
+    },
     #[error("missing root <MPD> element")]
     MissingRootMpd,
     #[error("unexpected XML tag `{found}`, expected `{expected}`")]
@@ -19,8 +26,11 @@ pub enum DashFormatError {
         expected: &'static str,
         found: String,
     },
-    #[error("mismatched closing tag `</{found}>`, expected `</{expected}>`")]
-    MismatchedClosingTag { expected: String, found: String },
+    #[error("mismatched XML closing tag in MPD")]
+    MismatchedClosingTag {
+        #[source]
+        source: XmlError,
+    },
     #[error("missing required attribute `{name}` on <{element}>")]
     MissingAttribute {
         element: &'static str,
@@ -41,15 +51,12 @@ pub enum DashFormatError {
 
 pub type DashFormatResult<T> = Result<T, DashFormatError>;
 
-impl From<wire_codec::xml::XmlError> for DashFormatError {
-    fn from(error: wire_codec::xml::XmlError) -> Self {
-        use wire_codec::xml::XmlError;
-        match error {
-            XmlError::NestingTooDeep { max } => Self::NestingTooDeep { max },
-            XmlError::MismatchedClosingTag { expected, found } => {
-                Self::MismatchedClosingTag { expected, found }
-            }
-            XmlError::Invalid(detail) => Self::InvalidXml(detail),
+impl From<XmlError> for DashFormatError {
+    fn from(source: XmlError) -> Self {
+        match source {
+            XmlError::NestingTooDeep { max } => Self::NestingTooDeep { max, source },
+            XmlError::MismatchedClosingTag(_) => Self::MismatchedClosingTag { source },
+            other => Self::InvalidXml(other),
         }
     }
 }

@@ -66,7 +66,7 @@ jobs:
           check_deps yams-diagnostics 'tokio|tracing|observability|stream-center|wire-codec'
           check_deps yams-diagnostics 'yams-diagnostics-macros|tokio|tracing|observability|stream-center|wire-codec' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p yams-diagnostics --no-default-features
-          check_deps wire-codec 'tokio|tokio-util|stream-center|quick-xml' --no-default-features
+          check_deps wire-codec 'yams-diagnostics-macros|tokio|tokio-util|stream-center|quick-xml' --no-default-features
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features
           check_deps wire-codec 'tokio|tokio-util|stream-center' --no-default-features --features xml
           cargo test --target-dir "$MIN_TARGET" -p wire-codec --no-default-features --features xml

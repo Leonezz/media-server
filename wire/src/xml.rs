@@ -10,23 +10,55 @@ use quick_xml::{
     events::{BytesStart, Event},
 };
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, ResultExt, frame, reason, with_context};
 
 use crate::{FieldSpec, ScopeTarget, TextCursor, WireCodecError, subslice_byte_range};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum XmlError {
     #[error("XML nesting exceeds the limit of {max}")]
     NestingTooDeep { max: usize },
-    #[error("expected </{expected}>, found </{found}>")]
-    MismatchedClosingTag { expected: String, found: String },
+    #[context]
+    #[error("mismatched XML closing tag")]
+    MismatchedClosingTag,
+    #[context]
+    #[error("invalid XML token")]
+    Read,
+    #[context]
+    #[error("invalid XML start tag")]
+    StartTag,
+    #[context(from = quick_xml::events::attributes::AttrError)]
+    #[error("malformed XML attribute")]
+    Attribute,
+    #[context(from = quick_xml::escape::EscapeError)]
+    #[error("invalid XML escape")]
+    Escape,
+    #[error("invalid XML cursor")]
+    Cursor(#[from] WireCodecError),
     #[error("invalid XML: {0}")]
-    Invalid(String),
+    Invalid(&'static str),
+}
+
+impl Diagnostic for XmlError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match *self {
+            Self::NestingTooDeep { max } => reason!("xml.nesting_too_deep", max),
+            Self::MismatchedClosingTag(_) => reason!("xml.mismatched_closing_tag"),
+            Self::Read(_) => reason!("xml.read"),
+            Self::StartTag(_) => reason!("xml.start_tag"),
+            Self::Attribute(_) => reason!("xml.attribute"),
+            Self::Escape(_) => reason!("xml.escape"),
+            Self::Cursor(ref err) => return err.diagnostic(),
+            Self::Invalid(_) => reason!("xml.invalid"),
+        })
+    }
 }
 
 type Result<T> = std::result::Result<T, XmlError>;
 
-fn invalid(error: impl fmt::Display) -> XmlError {
-    XmlError::Invalid(error.to_string())
+fn invalid(detail: &'static str) -> XmlError {
+    XmlError::Invalid(detail)
 }
 
 pub struct Attribute<'a> {
@@ -51,7 +83,7 @@ impl StartTag<'_> {
 }
 
 pub fn unescape(raw: &str) -> Result<Cow<'_, str>> {
-    let text = quick_xml::escape::unescape(raw).map_err(invalid)?;
+    let text = quick_xml::escape::unescape(raw)?;
     if !text.chars().all(is_valid_xml_char) {
         return Err(invalid("illegal XML 1.0 character"));
     }
@@ -129,7 +161,7 @@ fn start_tag<'a>(event: BytesStart<'_>, raw: &'a str, self_closing: bool) -> Res
     let mut seen = HashSet::new();
     // Check uniqueness with a set rather than comparing every attribute pair.
     for item in event.attributes().with_checks(false) {
-        let attr = item.map_err(invalid)?;
+        let attr = item?;
         let range = subslice_byte_range(raw.as_bytes(), attr.key.as_ref())
             .ok_or_else(|| invalid("attribute outside its source range"))?;
         let pos = range.start;
@@ -264,12 +296,21 @@ impl<'a> XmlReader<'a> {
         event: quick_xml::Result<Event<'a>>,
         raw: &'a str,
     ) -> Result<Option<Token<'a>>> {
-        let event = event.map_err(|err| match err {
-            quick_xml::Error::IllFormed(IllFormedError::MismatchedEndTag { expected, found }) => {
-                XmlError::MismatchedClosingTag { expected, found }
+        let token = || {
+            frame!(
+                "xml.read",
+                byte_offset = c.byte_offset_of(raw).unwrap_or(self.position),
+                depth = self.depth
+            )
+        };
+        let event = match event {
+            Err(error @ quick_xml::Error::IllFormed(IllFormedError::MismatchedEndTag { .. })) => {
+                return Err(error).ctx(XmlError::MismatchedClosingTag, |_| {
+                    token().with_reason(reason!("xml.mismatched_closing_tag"))
+                });
             }
-            other => invalid(other),
-        })?;
+            other => other.ctx(XmlError::Read, |_| token().with_reason(reason!("xml.read")))?,
+        };
         if !raw.chars().all(is_valid_xml_char) {
             return Err(invalid("illegal XML 1.0 character"));
         }
@@ -281,7 +322,8 @@ impl<'a> XmlReader<'a> {
                         max: self.max_depth,
                     });
                 }
-                let tag = start_tag(tag, raw, empty)?;
+                let tag = start_tag(tag, raw, empty)
+                    .ctx(XmlError::StartTag, |e| token().with_reason(e.diagnostic()))?;
                 self.depth += usize::from(!empty);
                 Token::Start(tag)
             }
@@ -303,7 +345,9 @@ impl<'a> XmlReader<'a> {
             }
             Event::Text(_) => Token::Text(Cow::Borrowed(raw)),
             Event::CData(text) => Token::Text(Cow::Borrowed(source_slice(raw, &text)?)),
-            Event::GeneralRef(_) => Token::Text(unescape(raw)?),
+            Event::GeneralRef(_) => Token::Text(
+                unescape(raw).ctx(XmlError::Read, |e| token().with_reason(e.diagnostic()))?,
+            ),
             Event::Comment(_) => {
                 c.record_str_indexed(self.comment, self.comment_idx, raw);
                 self.comment_idx += 1;
@@ -362,7 +406,7 @@ impl<'a> XmlReader<'a> {
         tag: &StartTag<'a>,
         field: FieldSpec,
     ) -> Result<&'a str> {
-        let start = self.current_start(tag).map_err(invalid)?;
+        let start = self.current_start(tag)?;
         if !tag.self_closing {
             let depth = self.depth;
             while self.depth >= depth {
@@ -441,6 +485,50 @@ mod tests {
         );
         assert!(xml.skip(&mut cursor, &child, field).is_err());
         assert_eq!(xml.remaining(), "<end/></root>");
+    }
+
+    #[test]
+    fn malformed_xml_keeps_typed_causes_and_never_echoes_document_tokens() {
+        use yams_diagnostics::{DiagnosticReport, find_source};
+
+        let field = XmlTest::F.token;
+        for (token, code) in [
+            ("</PRIVATE>", "xml.mismatched_closing_tag"),
+            ("<child a='&PRIVATE;'/>", "xml.escape"),
+            ("<child a=PRIVATE/>", "xml.attribute"),
+        ] {
+            let prefix = "\u{feff}<root><!-- 中文 -->";
+            let input = format!("{prefix}{token}");
+            let mut xml = XmlReader::new(&input, 3, field, field);
+            let mut cursor = PlainTextReader::new(&input);
+            xml.next_child(&mut cursor, field).unwrap().unwrap();
+            let Err(error) = xml.next_child(&mut cursor, field) else {
+                panic!("accepted {token}")
+            };
+            assert_eq!(xml.remaining(), token);
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), code);
+            assert!(
+                report
+                    .to_string()
+                    .contains(&format!("byte_offset={}", prefix.len()))
+            );
+            assert!(!format!("{error} {error:?} {report}").contains("PRIVATE"));
+            match code {
+                "xml.escape" => {
+                    assert!(find_source::<quick_xml::escape::EscapeError>(&error).is_some())
+                }
+                "xml.attribute" => assert!(
+                    find_source::<quick_xml::events::attributes::AttrError>(&error).is_some()
+                ),
+                _ => assert!(matches!(
+                    find_source::<quick_xml::Error>(&error),
+                    Some(quick_xml::Error::IllFormed(
+                        IllFormedError::MismatchedEndTag { .. }
+                    ))
+                )),
+            }
+        }
     }
 
     #[test]

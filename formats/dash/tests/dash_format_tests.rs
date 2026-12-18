@@ -621,13 +621,19 @@ fn xml_element_nesting_depth_enforces_max_across_parse_and_inspect() {
     let parse_err = Mpd::parse(&too_deep_xml).expect_err("MAX_XML_DEPTH + 1 must be rejected");
     assert!(matches!(
         parse_err,
-        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+        DashFormatError::NestingTooDeep {
+            max: MAX_XML_DEPTH,
+            ..
+        }
     ));
     let decode_err = Mpd::decode_exact(bytes::Bytes::copy_from_slice(too_deep_xml.as_bytes()))
         .expect_err("decode_exact must reject MAX_XML_DEPTH + 1");
     assert!(matches!(
         decode_err,
-        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+        DashFormatError::NestingTooDeep {
+            max: MAX_XML_DEPTH,
+            ..
+        }
     ));
     assert_eq!(parse_err.to_string(), decode_err.to_string());
 
@@ -643,11 +649,17 @@ fn xml_element_nesting_depth_enforces_max_across_parse_and_inspect() {
 
     assert!(matches!(
         plain_err,
-        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+        DashFormatError::NestingTooDeep {
+            max: MAX_XML_DEPTH,
+            ..
+        }
     ));
     assert!(matches!(
         inspect_err,
-        DashFormatError::NestingTooDeep { max: MAX_XML_DEPTH }
+        DashFormatError::NestingTooDeep {
+            max: MAX_XML_DEPTH,
+            ..
+        }
     ));
     assert_eq!(plain_err.to_string(), inspect_err.to_string());
     assert_eq!(

@@ -15,9 +15,7 @@ use crate::{
 
 fn check_xml_str(context: &'static str, s: &str) -> DashFormatResult<()> {
     if !s.chars().all(is_valid_xml_char) {
-        return Err(DashFormatError::InvalidXml(format!(
-            "illegal XML 1.0 control character in `{context}`"
-        )));
+        return Err(DashFormatError::InvalidXmlValue { context });
     }
     Ok(())
 }
