@@ -18,6 +18,8 @@ use url::Url;
 use webrtc_client::client::{IceTransportPolicy, WhepSignalingMode};
 use webrtc_proto::types::IceServerConfig;
 
+use yams_diagnostics::{ResultExt, frame, reason};
+
 use crate::{
     cli::{
         GlobalOpts, IcePolicyChoice, MoqUnderlayChoice, ProtocolChoice, RtspTransportMode,
@@ -95,9 +97,7 @@ pub fn redact_url_str(raw: &str) -> String {
 pub fn validate_protocol_direction(
     kind: ProtocolKind,
     direction: Direction,
-    raw_url: &str,
 ) -> ClientResult<ProtocolKind> {
-    let safe_url = redact_url_str(raw_url);
     match (direction, kind) {
         (
             Direction::Push,
@@ -107,11 +107,11 @@ pub fn validate_protocol_direction(
             | ProtocolKind::Dash
             | ProtocolKind::Whep,
         ) => Err(ClientError::InvalidArgument(format!(
-            "protocol {kind:?} is playback/egress-only and cannot be used for push target '{safe_url}'"
+            "protocol {kind:?} is playback/egress-only and cannot be used for push target"
         ))),
         (Direction::Pull, ProtocolKind::Cmaf | ProtocolKind::Whip) => {
             Err(ClientError::InvalidArgument(format!(
-                "protocol {kind:?} is ingest-only and cannot be used as pull source '{safe_url}'"
+                "protocol {kind:?} is ingest-only and cannot be used as pull source"
             )))
         }
         _ => Ok(kind),
@@ -124,7 +124,7 @@ pub fn detect_protocol(
     direction: Direction,
 ) -> ClientResult<ProtocolKind> {
     if let Some(kind) = override_kind {
-        return validate_protocol_direction(kind.into(), direction, raw_url);
+        return validate_protocol_direction(kind.into(), direction);
     }
     let url = Url::parse(raw_url)?;
     let detected = match url.scheme() {
@@ -146,25 +146,18 @@ pub fn detect_protocol(
             Some(HttpMediaRoute::MoqWebTransport) => ProtocolKind::MoqWebTransport,
             None => {
                 return match direction {
-                    Direction::Push => Err(ClientError::InvalidArgument(format!(
-                        "cannot infer push protocol from '{}'; pass --protocol whip, --protocol cmaf, or --protocol moq-wt",
-                        redact_url_str(raw_url)
-                    ))),
-                    Direction::Pull => Err(ClientError::InvalidArgument(format!(
-                        "cannot infer pull protocol from '{}'; pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol dash, --protocol whep, or --protocol moq-wt",
-                        redact_url_str(raw_url)
-                    ))),
+                    Direction::Push => Err(ClientError::InvalidArgument("cannot infer push protocol, pass --protocol whip, --protocol cmaf, or --protocol moq-wt".into())),
+                    Direction::Pull => Err(ClientError::InvalidArgument("cannot infer pull protocol, pass --protocol httpflv, --protocol httpfmp4, --protocol hls, --protocol dash, --protocol whep, or --protocol moq-wt".into())),
                 };
             }
         },
-        other => {
-            return Err(ClientError::InvalidArgument(format!(
-                "unsupported URL scheme '{other}' in '{}'",
-                redact_url_str(raw_url)
-            )));
+        _ => {
+            return Err(ClientError::InvalidArgument(
+                "unsupported URL scheme".into(),
+            ));
         }
     };
-    validate_protocol_direction(detected, direction, raw_url)
+    validate_protocol_direction(detected, direction)
 }
 
 pub fn build_client_auth(global: &GlobalOpts) -> ClientResult<Option<ClientAuth>> {
@@ -187,14 +180,18 @@ pub fn build_client_auth(global: &GlobalOpts) -> ClientResult<Option<ClientAuth>
 
 pub fn parse_headers(raw_headers: &[String]) -> ClientResult<Vec<(String, String)>> {
     let mut out = Vec::with_capacity(raw_headers.len());
-    for item in raw_headers {
+    for (index, item) in raw_headers.iter().enumerate() {
         let (k, v) = item.split_once(':').ok_or_else(|| {
-            ClientError::InvalidArgument(format!("invalid --header '{item}': expected Key:Value"))
+            ClientError::InvalidArgument(format!(
+                "invalid --header #{}: expected Key:Value",
+                index + 1
+            ))
         })?;
         let key = k.trim();
         if key.is_empty() {
             return Err(ClientError::InvalidArgument(format!(
-                "invalid --header '{item}': header name cannot be empty"
+                "invalid --header #{}: header name cannot be empty",
+                index + 1
             )));
         }
         out.push((key.to_owned(), v.trim().to_owned()));
@@ -226,24 +223,14 @@ pub fn load_root_cert_store(ca_cert: Option<&Path>) -> ClientResult<Arc<RootCert
         let _ = roots.add(cert.clone());
     }
     if let Some(path) = ca_cert {
-        let iter = CertificateDer::pem_file_iter(path).map_err(|e| {
-            ClientError::InvalidArgument(format!(
-                "failed to read --ca-cert '{}': {e}",
-                path.display()
-            ))
-        })?;
-        for item in iter {
-            let cert = item.map_err(|e| {
-                ClientError::InvalidArgument(format!(
-                    "invalid PEM certificate in '{}': {e}",
-                    path.display()
-                ))
+        let iter = CertificateDer::pem_file_iter(path)
+            .ctx(ClientError::Certificate, |_| frame!("client.read_ca_cert"))?;
+        for (index, item) in iter.enumerate() {
+            let cert = item.ctx(ClientError::Certificate, |_| {
+                frame!("client.parse_ca_cert", entry = index + 1)
             })?;
-            roots.add(cert).map_err(|e| {
-                ClientError::InvalidArgument(format!(
-                    "failed to add CA cert from '{}': {e}",
-                    path.display()
-                ))
+            roots.add(cert).ctx(ClientError::Certificate, |_| {
+                frame!("client.add_ca_cert", entry = index + 1)
             })?;
         }
     }
@@ -291,9 +278,9 @@ pub fn build_moq_cert_verification(
 
 pub fn parse_ice_servers(raw: &[String]) -> ClientResult<Vec<IceServerConfig>> {
     let mut out = Vec::with_capacity(raw.len());
-    for entry in raw {
+    for (index, entry) in raw.iter().enumerate() {
         let parsed = IceServerConfig::parse_entry(entry).ok_or_else(|| {
-            ClientError::InvalidArgument(format!("invalid --ice-server '{entry}'"))
+            ClientError::InvalidArgument(format!("invalid --ice-server #{}", index + 1))
         })?;
         out.push(parsed);
     }
@@ -396,12 +383,17 @@ pub async fn http_get_json(
         .await?;
     let body = conn.collect_body(2 * 1024 * 1024).await?;
     if head.status < 200 || head.status >= 300 {
-        return Err(ClientError::Discovery(format!(
-            "GET {url_str} returned HTTP {}",
-            head.status
-        )));
+        return Err(ClientError::DiscoveryStatus {
+            status: head.status,
+        });
     }
-    Ok(serde_json::from_slice(&body)?)
+    serde_json::from_slice(&body).ctx(ClientError::DiscoveryJson, |err| {
+        frame!("client.decode_discovery", response_bytes = body.len()).with_reason(reason!(
+            "client.invalid_json",
+            line = err.line(),
+            column = err.column()
+        ))
+    })
 }
 
 pub async fn fetch_server_info(
@@ -415,8 +407,9 @@ pub async fn fetch_server_info(
         format!("{trimmed}/rest/v1/server-info")
     };
     let val = http_get_json(&url, cfg).await?;
-    serde_json::from_value(val)
-        .map_err(|e| ClientError::Discovery(format!("invalid server-info JSON: {e}")))
+    serde_json::from_value(val).ctx(ClientError::DiscoveryJson, |_| {
+        frame!("client.parse_server_info")
+    })
 }
 
 pub async fn discover_moq_hashes(global: &GlobalOpts) -> ClientResult<Vec<String>> {
@@ -431,6 +424,17 @@ pub async fn discover_moq_hashes(global: &GlobalOpts) -> ClientResult<Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_options_identify_the_entry_without_printing_credentials() {
+        for bad in ["PRIVATE_TOKEN", ": PRIVATE_HEADER"] {
+            let err = parse_headers(&["Accept: */*".into(), bad.into()]).unwrap_err();
+            assert!(!format!("{err:?} {err}").contains("PRIVATE_"));
+            assert!(err.to_string().contains("--header #2"));
+        }
+        let err = parse_ice_servers(&["stun:localhost".into(), " ".into()]).unwrap_err();
+        assert!(err.to_string().contains("--ice-server #2"));
+    }
 
     #[test]
     fn detects_protocols_from_urls_and_overrides() {

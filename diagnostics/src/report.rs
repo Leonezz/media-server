@@ -32,9 +32,17 @@ fn downcast<'a, E: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<
         .or_else(|| error.downcast_ref::<Arc<E>>().map(Arc::as_ref))
 }
 
+/// Iterate over every matching cause, including nested variants of one error
+/// enum. This also recognizes concrete types behind Box and Arc.
+pub fn typed_causes<'a, E: Error + 'static>(
+    error: &'a (dyn Error + 'static),
+) -> impl Iterator<Item = &'a E> {
+    causes(error).filter_map(downcast::<E>)
+}
+
 /// Find the first matching concrete cause without formatting the chain.
 pub fn find_source<'a, E: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a E> {
-    causes(error).find_map(downcast::<E>)
+    typed_causes::<E>(error).next()
 }
 
 /// An owned snapshot suitable for a logging or telemetry boundary. It contains

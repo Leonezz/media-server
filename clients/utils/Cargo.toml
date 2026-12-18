@@ -22,6 +22,7 @@ hyper-client = [
 ]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 base64 = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true, optional = true }

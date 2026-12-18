@@ -1,7 +1,11 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::{Reason, reason, with_context};
 
+use crate::dial::DialStage;
+
+#[with_context]
 #[derive(Debug, Error)]
 pub enum ClientUtilsError {
     #[error("io error: {0}")]
@@ -12,6 +16,15 @@ pub enum ClientUtilsError {
     UrlParse(#[from] url::ParseError),
     #[error("tls error: {0}")]
     Tls(String),
+    #[context]
+    #[error("invalid TLS server name")]
+    ServerName,
+    #[context]
+    #[error("TLS initialization failed")]
+    TlsInit,
+    #[context]
+    #[error("TLS handshake failed")]
+    TlsHandshake,
     #[error("http protocol error: {0}")]
     HttpProtocol(String),
     #[error("unexpected http status {status}: {reason}")]
@@ -40,6 +53,38 @@ pub enum ClientUtilsError {
         #[source]
         source: Box<Self>,
     },
+}
+
+impl ClientUtilsError {
+    pub fn reason(&self) -> Reason {
+        let stage = |value: &DialStage| match value {
+            DialStage::Resolve => "resolve",
+            DialStage::Connect => "connect",
+            DialStage::Configure => "configure",
+            DialStage::Tls => "tls",
+            DialStage::Protocol => "protocol",
+        };
+        match self {
+            Self::Io(_) => reason!("client.io"),
+            Self::InvalidUrl(_) | Self::UrlParse(_) => reason!("client.invalid_url"),
+            Self::Tls(_) | Self::TlsInit(_) | Self::TlsHandshake(_) | Self::ServerName(_) => {
+                reason!("client.tls")
+            }
+            Self::HttpProtocol(_) => reason!("http.protocol"),
+            Self::HttpStatus { status, .. } => reason!("http.status", status = *status),
+            Self::RedirectLimitExceeded(limit) => reason!("http.redirect_limit", limit = *limit),
+            Self::AuthChallenge(_) => reason!("http.auth_challenge"),
+            #[cfg(feature = "media-sink")]
+            Self::Delivery(_) => reason!("client.delivery"),
+            #[cfg(feature = "media-sink")]
+            Self::Limits(_) => reason!("client.invalid_budget"),
+            Self::Cancelled => reason!("client.cancelled"),
+            Self::DeliveryTimeout => reason!("client.delivery_timeout"),
+            Self::SinkClosed => reason!("client.sink_closed"),
+            Self::DialTimeout(at) => reason!("client.dial_timeout", stage = stage(at)),
+            Self::Dial { stage: at, .. } => reason!("client.dial", stage = stage(at)),
+        }
+    }
 }
 
 pub type ClientUtilsResult<T> = Result<T, ClientUtilsError>;

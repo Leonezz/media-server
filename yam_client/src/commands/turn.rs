@@ -5,6 +5,8 @@ use tokio::{net::UdpSocket, time::timeout};
 use turn_client::{engine::TurnClientConfig, session::TurnClientSession};
 use url::Url;
 
+use yams_diagnostics::{ResultExt, frame};
+
 use crate::{
     cli::{GlobalOpts, OutputFormat, TurnArgs},
     errors::{ClientError, ClientResult},
@@ -23,22 +25,32 @@ pub struct TurnReport {
 }
 
 fn parse_turn_addr(raw: &str) -> ClientResult<SocketAddr> {
-    if let Ok(addr) = raw.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    if raw.contains("://") {
-        let u = Url::parse(raw)?;
-        let host = u
-            .host_str()
-            .ok_or_else(|| ClientError::InvalidArgument(format!("missing host in '{raw}'")))?;
-        let port = u.port().unwrap_or(3478);
-        return format!("{host}:{port}")
+    if !raw.contains("://") {
+        return raw
             .parse::<SocketAddr>()
-            .map_err(|e| ClientError::InvalidArgument(format!("invalid TURN addr '{raw}': {e}")));
+            .ctx(ClientError::TurnAddress, |_| frame!("turn.parse_address"));
     }
-    Err(ClientError::InvalidArgument(format!(
-        "invalid TURN server '{raw}': expected host:port or turn://host:port"
-    )))
+    let url = Url::parse(raw)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| ClientError::InvalidArgument("missing TURN server host".into()))?;
+    let port = url.port().unwrap_or(3478);
+    format!("{host}:{port}")
+        .parse::<SocketAddr>()
+        .ctx(ClientError::TurnAddress, |_| {
+            frame!("turn.parse_host", port)
+        })
+}
+
+#[test]
+fn malformed_addresses_never_echo_userinfo_or_queries() {
+    for input in [
+        "turn://user:PRIVATE_PASS@example.test:3478?token=PRIVATE_QUERY",
+        "PRIVATE_ADDR",
+    ] {
+        let err = parse_turn_addr(input).unwrap_err();
+        assert!(!format!("{err} {err:?}").contains("PRIVATE_"));
+    }
 }
 
 pub async fn execute(args: TurnArgs) -> ClientResult<TurnReport> {

@@ -198,7 +198,7 @@ async fn run_ingest_group(
                         ingest,
                         egress,
                         Instant::now(),
-                        e.to_string(),
+                        e.public_message(),
                     )
                 })
                 .collect();
@@ -314,7 +314,7 @@ async fn run_ingest_group(
                     None => (None, Some("missing stats snapshot".into())),
                 }
             }
-            Err(e) => (None, Some(format!("pull error: {e}"))),
+            Err(e) => (None, Some(format!("pull error: {}", e.public_message()))),
         };
 
         results.push(MatrixCaseResult {
@@ -335,23 +335,15 @@ async fn run_ingest_group(
     let cleaned_up =
         wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
 
-    let push_err = match push_res {
-        Ok(Ok(_)) => None,
-        Ok(Err(e)) => Some(format!("push error: {e}")),
-        Err(e) => Some(format!("push join error: {e}")),
-    };
+    let push_err = publisher_error(push_res);
 
     for res in &mut results {
         res.cleaned_up = cleaned_up;
-        if res.error.is_none() {
-            if let Some(pe) = &push_err {
-                res.error = Some(pe.clone());
-                res.passed = false;
-            } else if !cleaned_up {
-                res.error = Some("stream was not cleaned up after publisher stopped".into());
-                res.passed = false;
-            }
+        res.error = case_error(res.error.take(), push_err.clone());
+        if !cleaned_up && res.error.is_none() {
+            res.error = Some("stream was not cleaned up after publisher stopped".into());
         }
+        res.passed = res.error.is_none();
     }
 
     results
@@ -395,7 +387,7 @@ async fn run_simulcast_case(
                 introspected: false,
                 cleaned_up: false,
                 stats: None,
-                error: Some(e.to_string()),
+                error: Some(e.public_message()),
                 elapsed_ms: started.elapsed().as_millis() as u64,
             };
         }
@@ -464,7 +456,7 @@ async fn run_simulcast_case(
             Err(e) => Err(e),
         };
     push_cancel.cancel();
-    let _ = push_task.await;
+    let push_err = publisher_error(push_task.await);
     let cleaned_up =
         wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
 
@@ -481,8 +473,9 @@ async fn run_simulcast_case(
                 },
             )
         }
-        Err(e) => (None, Some(e.to_string())),
+        Err(e) => (None, Some(e.public_message())),
     };
+    let err = case_error(err, push_err);
 
     MatrixCaseResult {
         name: "Advanced:SimulcastSwitch".into(),
@@ -565,7 +558,7 @@ async fn run_whep_control_advanced_case(
                 introspected: false,
                 cleaned_up: false,
                 stats: None,
-                error: Some(e.to_string()),
+                error: Some(e.public_message()),
                 elapsed_ms: started.elapsed().as_millis() as u64,
             };
         }
@@ -623,7 +616,7 @@ async fn run_whep_control_advanced_case(
             Err(e) => Err(e),
         };
     push_cancel.cancel();
-    let _ = push_task.await;
+    let push_err = publisher_error(push_task.await);
     let cleaned_up =
         wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
 
@@ -643,8 +636,9 @@ async fn run_whep_control_advanced_case(
             };
             (s, msg)
         }
-        Err(e) => (None, Some(e.to_string())),
+        Err(e) => (None, Some(e.public_message())),
     };
+    let err = case_error(err, push_err);
 
     MatrixCaseResult {
         name: name.into(),
@@ -685,7 +679,7 @@ async fn run_moq_fetch_case(
                 introspected: false,
                 cleaned_up: false,
                 stats: None,
-                error: Some(e.to_string()),
+                error: Some(e.public_message()),
                 elapsed_ms: started.elapsed().as_millis() as u64,
             };
         }
@@ -751,7 +745,7 @@ async fn run_moq_fetch_case(
             Err(e) => Err(e),
         };
     push_cancel.cancel();
-    let _ = push_task.await;
+    let push_err = publisher_error(push_task.await);
     let cleaned_up =
         wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
 
@@ -768,8 +762,9 @@ async fn run_moq_fetch_case(
                 },
             )
         }
-        Err(e) => (None, Some(e.to_string())),
+        Err(e) => (None, Some(e.public_message())),
     };
+    let err = case_error(err, push_err);
 
     MatrixCaseResult {
         name: "Advanced:MoqFetch".into(),
@@ -782,6 +777,32 @@ async fn run_moq_fetch_case(
         error: err,
         elapsed_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+fn case_error(pull: Option<String>, push: Option<String>) -> Option<String> {
+    match (pull, push) {
+        (Some(first), Some(second)) => Some(format!("{first}. {second}")),
+        (first, second) => first.or(second),
+    }
+}
+
+#[test]
+fn publisher_failures_are_visible_even_when_the_pull_also_failed() {
+    let cancelled = client_utils::errors::ClientUtilsError::Cancelled.into();
+    assert!(publisher_error::<()>(Ok(Err(cancelled))).is_none());
+    let failed = publisher_error::<()>(Ok(Err(ClientError::Timeout("draining"))));
+    let message = case_error(Some("pull failed".into()), failed).unwrap();
+    assert!(message.contains("pull failed") && message.contains("draining"));
+}
+
+fn publisher_error<T>(result: Result<ClientResult<T>, tokio::task::JoinError>) -> Option<String> {
+    let error = match result {
+        Ok(Ok(_)) => return None,
+        Ok(Err(error)) if error.is_cancelled() => return None,
+        Ok(Err(error)) => error,
+        Err(join) => ClientError::task_failure(join),
+    };
+    Some(format!("push error: {}", error.public_message()))
 }
 
 fn failed_case(

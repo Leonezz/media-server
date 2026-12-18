@@ -66,7 +66,7 @@ pub use context::{
 };
 pub use fields::{ContextFrame, Diagnostic, Field, MAX_FIELDS, Reason, Value};
 pub use report::{
-    DiagnosticReport, FailureCount, FailureSink, MAX_CHAIN_DEPTH, causes, find_source,
+    DiagnosticReport, FailureCount, FailureSink, MAX_CHAIN_DEPTH, causes, find_source, typed_causes,
 };
 
 #[cfg(feature = "macros")]

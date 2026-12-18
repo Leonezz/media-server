@@ -13,9 +13,11 @@ use tempfile::{NamedTempFile, TempDir, TempPath};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use yams_diagnostics::{ResultExt, frame};
+
 use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
-    errors::{ClientError, ClientResult},
+    errors::{ClientError, ClientResult, RollbackFailure},
     pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
     tap::ClientTap,
 };
@@ -91,9 +93,9 @@ fn validate_targets<'a>(
     }
 
     let mut seen = HashSet::new();
-    for path in paths {
+    for (index, path) in paths.into_iter().enumerate() {
         let invalid =
-            |why: &str| ClientError::InvalidArgument(format!("output '{}': {why}", path.display()));
+            |why: &str| ClientError::InvalidArgument(format!("output #{}: {why}", index + 1));
         let key = if path == Path::new("-") {
             Target::Stdout
         } else {
@@ -102,7 +104,9 @@ fn validate_targets<'a>(
                 .ok_or_else(|| invalid("expected a file name"))?;
             let dir = parent(path)
                 .canonicalize()
-                .map_err(|e| invalid(&e.to_string()))?;
+                .ctx(ClientError::OutputDirectory, |_| {
+                    frame!("recording.resolve_directory", output = index + 1)
+                })?;
             if !dir.is_dir() {
                 return Err(invalid("parent is not a directory"));
             }
@@ -177,24 +181,26 @@ impl Replacement {
         })
     }
 
-    fn restore(self) -> io::Result<()> {
-        // Never undo a replacement made by a different writer.
-        let ours = Handle::from_path(&self.target).is_ok_and(|current| current == self.new_file);
-        match self.original {
-            Some(dir) => {
-                if ours && fs::rename(dir.path().join("original"), &self.target).is_ok() {
-                    return Ok(());
-                }
-                Err(io::Error::other(format!(
-                    "prior recording retained at {}",
-                    dir.keep().join("original").display()
-                )))
+    fn restore(self) -> Result<(), RollbackFailure> {
+        // Never undo a replacement made by a different writer. A failed
+        // identity check must also preserve the original backup.
+        let ours = Handle::from_path(&self.target).and_then(|current| {
+            if current == self.new_file {
+                Ok(())
+            } else {
+                Err(io::Error::other("output changed during rollback"))
             }
-            None if ours => fs::remove_file(&self.target),
-            None => Err(io::Error::other(format!(
-                "output changed during rollback: {}",
-                self.target.display()
-            ))),
+        });
+        match self.original {
+            Some(dir) => ours
+                .and_then(|()| fs::rename(dir.path().join("original"), &self.target))
+                .map_err(|source| RollbackFailure::Retained {
+                    backup: dir.keep().join("original"),
+                    source,
+                }),
+            None => ours
+                .and_then(|()| fs::remove_file(&self.target))
+                .map_err(RollbackFailure::Remove),
         }
     }
 }
@@ -235,7 +241,6 @@ fn install(files: Vec<PreparedRecording>, mut undo: Vec<Replacement>) -> ClientR
                 .into_iter()
                 .rev()
                 .filter_map(|r| r.restore().err())
-                .map(|e| e.to_string())
                 .collect::<Vec<_>>();
             if failures.is_empty() {
                 return Err(err.error.into());
@@ -288,6 +293,30 @@ pub(super) fn spawn_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_preserves_the_cause_and_backup_when_a_different_writer_takes_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("capture.flv");
+        fs::write(&target, b"original").unwrap();
+        let file = PreparedRecording {
+            target: target.clone(),
+            temporary: NamedTempFile::new_in(dir.path()).unwrap().into_temp_path(),
+        };
+        let replacement = Replacement::prepare(&file).unwrap();
+        file.temporary.persist(&target).unwrap();
+        let other = NamedTempFile::new_in(dir.path()).unwrap().into_temp_path();
+        fs::write(&other, b"other").unwrap();
+        other.persist(&target).unwrap();
+
+        let failure = replacement.restore().unwrap_err();
+        let RollbackFailure::Retained { backup, source } = failure else {
+            panic!()
+        };
+        assert_eq!(source.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read(&target).unwrap(), b"other");
+        assert_eq!(fs::read(backup).unwrap(), b"original");
+    }
 
     #[test]
     fn late_rename_failure_restores_prior_files_and_removes_fresh_outputs() {
