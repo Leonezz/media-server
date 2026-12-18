@@ -91,6 +91,10 @@ pub enum ClientError {
     #[error("flv adapter error: {0}")]
     FlvAdapter(#[from] flv_adapter::errors::FlvAdapterError),
 
+    #[context]
+    #[error("local MP4 input failed")]
+    Mp4Input,
+
     #[error("mp4 adapter error: {0}")]
     Mp4Adapter(#[from] mp4_adapter::errors::Mp4AdapterError),
 
@@ -232,6 +236,7 @@ impl ClientError {
             | Self::VideoEncoder(_)
             | Self::AudioEncoder(_) => reason!("client.codec"),
             Self::FlvInput(_) | Self::FlvAdapter(_) | Self::FlvFormat(_) => reason!("client.flv"),
+            Self::Mp4Input(_) => reason!("mp4.input"),
             Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),
             Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),
