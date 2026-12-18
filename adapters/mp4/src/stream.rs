@@ -134,6 +134,10 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     Mp4AdapterError::InvalidFragment("open-ended moof box in stream".into())
                 })?;
                 let bytes = read_box_payload(&mut self.reader, FourCC::MOOF, len)?;
+                crate::fragment::precheck_moof_sample_limit(
+                    &bytes,
+                    crate::fragment::MAX_FILE_FRAGMENT_SAMPLES,
+                )?;
                 let moof = MovieFragmentBox::decode_exact(bytes)?;
                 let pending = self.tracks.prepare_fragment(&moof, box_start)?;
                 if !pending.has_payload() {
@@ -175,7 +179,13 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     }
                 };
                 let mut frames = Vec::new();
-                self.tracks = pending.decode_mdat(payload_start, mdat_bytes, &mut frames)?;
+                self.tracks = pending.decode_mdat(
+                    payload_start,
+                    mdat_bytes,
+                    &mut frames,
+                    &mut self.file_info,
+                    None,
+                )?;
                 self.queued = frames.into();
                 return Ok(());
             } else if header.box_type == FourCC::MOOF {

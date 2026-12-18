@@ -71,6 +71,8 @@ fn info_to_detail(info: Option<&Mp4FileInfo>) -> serde_json::Value {
             "sample_rate": info.sample_rate,
             "channels": info.channels,
             "has_b_frames": info.has_b_frames,
+            "total_video_samples": info.total_video_samples,
+            "total_audio_samples": info.total_audio_samples,
         }),
         None => serde_json::json!({}),
     }
@@ -149,6 +151,14 @@ pub fn spawn_mp4_source(
                             }
                         }
                     }
+                    if loop_idx == 0
+                        && demux.file_info().is_fragmented
+                        && raw_tx
+                            .blocking_send(Ok(Mp4StreamEvent::Info(demux.file_info().clone())))
+                            .is_err()
+                    {
+                        return;
+                    }
                     if !loop_input || reader_cancel.is_cancelled() {
                         break;
                     }
@@ -194,6 +204,7 @@ pub fn spawn_mp4_source(
                         }
                     }
                 }
+                let _ = raw_tx.blocking_send(Ok(Mp4StreamEvent::Info(stream.file_info().clone())));
                 let _ = raw_tx.blocking_send(Ok(Mp4StreamEvent::BytesRead(stream.bytes_read())));
             }
         });

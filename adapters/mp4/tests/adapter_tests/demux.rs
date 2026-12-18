@@ -233,6 +233,24 @@ fn unknown_movie_duration_uses_edited_presentation_end_instead_of_decode_order()
 }
 
 #[test]
+fn indexed_samples_must_be_inside_mdat_even_if_they_fit_in_the_file() {
+    let mut file = interleaved_avc_aac_file(1024);
+    let marker = file.windows(4).position(|b| b == b"mdat").unwrap();
+    file[marker..marker + 4].copy_from_slice(b"free");
+    let mut demux = Mp4Demuxer::open(Cursor::new(&file), Mp4DemuxConfig::default()).unwrap();
+    for _ in 0..3 {
+        demux.next_frame().unwrap().unwrap();
+    }
+    assert!(
+        demux
+            .next_frame()
+            .unwrap_err()
+            .to_string()
+            .contains("outside mdat")
+    );
+}
+
+#[test]
 fn h264_aac_mdat_before_moov_with_ctts_v1_elst_interleaving_and_rewind() {
     let file_bytes = interleaved_avc_aac_file(1024);
     let mut demux = Mp4Demuxer::open(Cursor::new(file_bytes), Mp4DemuxConfig::default()).unwrap();
@@ -525,11 +543,17 @@ fn traced_demux_reports_exact_frames_per_box_and_codec_support_helpers() {
 
     let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
     let mut decoded = Vec::new();
+    let mut sources = Vec::new();
     let mut box_events: Vec<(mp4_formats::fourcc::FourCC, usize)> = Vec::new();
     demux
-        .push_bytes_traced(&stream_bytes, &mut decoded, |fourcc, _raw, box_frames| {
-            box_events.push((fourcc, box_frames.len()));
-        })
+        .push_bytes_with_sources(
+            &stream_bytes,
+            &mut decoded,
+            Some(&mut sources),
+            |fourcc, _raw, box_frames| {
+                box_events.push((fourcc, box_frames.len()));
+            },
+        )
         .unwrap();
     demux.finish_eof().unwrap();
 
@@ -551,6 +575,53 @@ fn traced_demux_reports_exact_frames_per_box_and_codec_support_helpers() {
     let total_box_frames: usize = box_events.iter().map(|(_, count)| *count).sum();
     assert!(mdat_frames > 0);
     assert_eq!(total_box_frames, decoded.len());
+    assert_eq!(sources.len(), decoded.len());
+    assert_eq!(sources[0], None);
+    assert!(sources[1..].iter().all(Option::is_some));
+    let mut file = Mp4Demuxer::open(Cursor::new(&stream_bytes), Mp4DemuxConfig::default()).unwrap();
+    let mut count = 0;
+    while let Some(located) = file.next_frame_with_source().unwrap() {
+        assert_eq!(located.source, sources[count]);
+        count += 1;
+        if let Some(source) = located.source {
+            use media_core::sample::SamplePayload;
+            let (index, span) = match source.payload {
+                SamplePayload::Data { span, clock } => {
+                    assert_eq!(
+                        file.boxes()[located.fragment_box.unwrap()].box_type,
+                        FourCC::MOOF
+                    );
+                    assert!(clock.duration > 0);
+                    (located.media_box.unwrap(), span)
+                }
+                SamplePayload::Description(span) => (located.init_box, span),
+                _ => panic!("unexpected in-band update"),
+            };
+            let b = file.boxes()[index];
+            let start = b.start + span.offset;
+            let end = start + u64::from(span.size);
+            assert!(b.payload_start <= start && start < end && end <= b.end);
+            if let MediaFrame::Audio { payload, .. } = located.frame {
+                assert_eq!(
+                    &stream_bytes[start as usize..end as usize],
+                    payload.as_ref()
+                );
+            }
+        }
+    }
+    assert_eq!(count, decoded.len());
+    let info = file.file_info();
+    let live_info = demux.file_info().unwrap();
+    assert_eq!(
+        info.total_audio_samples + info.total_video_samples,
+        mdat_frames
+    );
+    assert_eq!(info.total_audio_samples, live_info.total_audio_samples);
+    assert_eq!(info.total_video_samples, live_info.total_video_samples);
+    assert!(info.duration_ns > 0);
+    assert_eq!(info.duration_ns, live_info.duration_ns);
+    file.rewind().unwrap();
+    assert_eq!(file.file_info().total_audio_samples, 0);
 }
 
 #[test]

@@ -225,6 +225,16 @@ pub enum TapTransportKind {
     },
 }
 
+/// A container frame's original location. The initialization unit scopes
+/// track IDs across independent representations and repeated initializations.
+/// Data spans are relative to the last unit in FrameLineage::units.
+#[cfg(feature = "media-sink")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapSampleSource {
+    pub init: TapUnitId,
+    pub sample: media_core::sample::SampleSource,
+}
+
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapQosEvent {
@@ -245,6 +255,8 @@ pub enum TapQosEvent {
     },
     FrameLineage {
         frame_seq: u64,
+        #[cfg(feature = "media-sink")]
+        source: Option<TapSampleSource>,
         units: SmallVec<[TapUnitId; 4]>,
         missing_fragments: u16,
         is_keyframe: bool,

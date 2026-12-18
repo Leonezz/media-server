@@ -79,6 +79,7 @@ impl RtmpClientEngine {
             tap.on_event(
                 now,
                 TapEvent::Qos(TapQosEvent::FrameLineage {
+                    source: None,
                     frame_seq,
                     units: tx_units,
                     missing_fragments: 0,
@@ -143,6 +144,7 @@ impl RtmpClientEngine {
                 tap.on_event(
                     now,
                     TapEvent::Qos(TapQosEvent::FrameLineage {
+                        source: None,
                         frame_seq,
                         units: assembled_units.clone(),
                         missing_fragments: 0,

@@ -393,8 +393,15 @@ fn avc3_pps_only_update_uses_declared_sps_and_resets_with_description() {
         .pic_init_qp_minus26;
     for _ in 0..2 {
         let mut configs = vec![];
-        while let Some(frame) = reader.next_frame().unwrap() {
-            if let MediaFrame::VideoConfig { config, .. } = frame {
+        while let Some(located) = reader.next_frame_with_source().unwrap() {
+            if let MediaFrame::VideoConfig { config, .. } = located.frame {
+                let src = located.source.unwrap();
+                assert_eq!(src.generation, configs.len() as u64);
+                assert_eq!(src.description_index, [2, 2, 1, 2][configs.len()]);
+                assert_eq!(
+                    matches!(src.payload, media_core::sample::SamplePayload::InBand),
+                    configs.len() == 1
+                );
                 config.validate_parameter_sets().unwrap();
                 let VideoConfig::H264(c) = *config else {
                     panic!()

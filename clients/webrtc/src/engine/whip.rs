@@ -158,6 +158,7 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             self.tap.on_event(
                 now,
                 TapEvent::Qos(TapQosEvent::FrameLineage {
+                    source: None,
                     frame_seq,
                     units: frame.units,
                     missing_fragments: 0,

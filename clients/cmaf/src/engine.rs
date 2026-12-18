@@ -164,6 +164,7 @@ impl CmafIngestMuxEngine {
                 tap.on_event(
                     now,
                     TapEvent::Qos(TapQosEvent::FrameLineage {
+                        source: None,
                         frame_seq,
                         units: units.clone(),
                         missing_fragments: 0,

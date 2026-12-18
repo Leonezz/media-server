@@ -1168,6 +1168,7 @@ mod tests {
     fn lineage(seq: u64, units: &[u64], missing: u16) -> TapEvent {
         TapEvent::Qos(TapQosEvent::FrameLineage {
             frame_seq: seq,
+            source: None,
             units: units.iter().copied().map(TapUnitId).collect(),
             missing_fragments: missing,
             is_keyframe: true,

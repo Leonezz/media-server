@@ -486,57 +486,42 @@ impl WireInspect for CompactSampleSizeBox {
         c.advance(f.reserved, 3)?;
         let field_size = c.u8(f.field_size)?;
         let sample_count = c.u32_be(f.sample_count)? as usize;
-        let mut sample_sizes = Vec::with_capacity(sample_count);
-        match field_size {
-            4 => {
-                let byte_len = sample_count.div_ceil(2);
-                if c.remaining() < byte_len {
-                    return Err(Mp4FormatError::BoxTruncated {
-                        box_type: FourCC::STZ2,
-                        expected: byte_len as u64,
-                        actual: c.remaining() as u64,
-                    });
-                }
-                for pair_idx in 0..byte_len {
-                    let b = c.u8_indexed(f.sample_sizes, pair_idx as u32)?;
-                    sample_sizes.push(u16::from(b >> 4));
-                    if pair_idx * 2 + 1 < sample_count {
-                        sample_sizes.push(u16::from(b & 0x0F));
-                    }
-                }
-            }
-            8 => {
-                if c.remaining() < sample_count {
-                    return Err(Mp4FormatError::BoxTruncated {
-                        box_type: FourCC::STZ2,
-                        expected: sample_count as u64,
-                        actual: c.remaining() as u64,
-                    });
-                }
-                for idx in 0..sample_count {
-                    sample_sizes.push(u16::from(c.u8_indexed(f.sample_sizes, idx as u32)?));
-                }
-            }
-            16 => {
-                let byte_len = sample_count
-                    .checked_mul(2)
-                    .ok_or(Mp4FormatError::SizeOverflow("stz2 16-bit table"))?;
-                if c.remaining() < byte_len {
-                    return Err(Mp4FormatError::BoxTruncated {
-                        box_type: FourCC::STZ2,
-                        expected: byte_len as u64,
-                        actual: c.remaining() as u64,
-                    });
-                }
-                for idx in 0..sample_count {
-                    sample_sizes.push(c.u16_be_indexed(f.sample_sizes, idx as u32)?);
-                }
-            }
+        let byte_len = match field_size {
+            4 => sample_count.div_ceil(2),
+            8 => sample_count,
+            16 => sample_count
+                .checked_mul(2)
+                .ok_or(Mp4FormatError::SizeOverflow("stz2 16-bit table"))?,
             other => {
                 return Err(Mp4FormatError::InvalidField {
                     box_type: FourCC::STZ2,
                     field: "field_size",
                     reason: format!("unsupported stz2 field_size {other} (expected 4, 8, or 16)"),
+                });
+            }
+        };
+        if c.remaining() < byte_len {
+            return Err(Mp4FormatError::BoxTruncated {
+                box_type: FourCC::STZ2,
+                expected: byte_len as u64,
+                actual: c.remaining() as u64,
+            });
+        }
+        let mut sample_sizes = Vec::with_capacity(sample_count);
+        if field_size == 4 {
+            for pair_idx in 0..byte_len {
+                let b = c.u8_indexed(f.sample_sizes, pair_idx as u32)?;
+                sample_sizes.push(u16::from(b >> 4));
+                if sample_sizes.len() < sample_count {
+                    sample_sizes.push(u16::from(b & 0xf));
+                }
+            }
+        } else {
+            for idx in 0..sample_count {
+                sample_sizes.push(if field_size == 8 {
+                    u16::from(c.u8_indexed(f.sample_sizes, idx as u32)?)
+                } else {
+                    c.u16_be_indexed(f.sample_sizes, idx as u32)?
                 });
             }
         }
