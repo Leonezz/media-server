@@ -126,7 +126,10 @@ impl MoqServer {
         };
         Instant::now()
             .checked_add(self.config.setup_timeout)
-            .ok_or_else(|| MoqServerError::QuicConfig("setup timeout overflow".into()))?;
+            .ok_or(moq_proto::errors::MoqProtoError::TimeoutOverflow("setup"))
+            .ctx(MoqServerError::QuicConfig, |_| {
+                frame!("moq.setup").with_reason(reason!("moq.setup_overflow"))
+            })?;
         let sockets = bind_dual_stack_udp(self.config.address, self.config.port).ctx(
             MoqServerError::Bind,
             |error| {

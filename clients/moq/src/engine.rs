@@ -47,7 +47,7 @@ use quinn_proto::{
 use smallvec::smallvec;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::ByteWriter;
-use yams_diagnostics::{FailureCount, log_failure};
+use yams_diagnostics::{FailureCount, ResultExt, frame, log_failure, reason};
 
 use self::{catalog::CatalogSelection, egress::Publisher, fetch::Fetches};
 pub use crate::errors::PublishFailure;
@@ -211,10 +211,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                 params.remote_addr,
                 &params.server_name,
             )
-            .map_err(|e| {
-                MoqClientError::Proto(moq_proto::errors::MoqProtoError::QuicConfig(format!(
-                    "QUIC connect failed: {e}"
-                )))
+            .ctx(moq_proto::errors::MoqProtoError::Connect, |_| {
+                frame!(
+                    "moq.quic.connect",
+                    ipv6 = params.remote_addr.is_ipv6(),
+                    port = params.remote_addr.port()
+                )
+                .with_reason(reason!("moq.connect"))
             })?;
 
         let setup_timeout = params.moqt_cfg.setup_timeout;

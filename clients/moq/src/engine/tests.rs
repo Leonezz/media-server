@@ -596,6 +596,51 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
 }
 
 #[test]
+fn connect_keeps_the_quinn_error_without_exporting_the_authority_or_stream() {
+    assert!(matches!(
+        build_quic_client_config(
+            &[ALPN_MOQT.to_vec()],
+            MoqCertVerification::PinnedSha256Hex(Vec::new()),
+            Duration::from_secs(30),
+            None,
+        ),
+        Err(moq_proto::errors::MoqProtoError::EmptyPins)
+    ));
+    let config = build_quic_client_config(
+        &[ALPN_MOQT.to_vec()],
+        MoqCertVerification::SkipVerification,
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap();
+    let error = MoqClientEngine::connect(
+        Instant::now(),
+        config,
+        MoqClientEngineParams {
+            local_addr: (Ipv4Addr::LOCALHOST, 5000).into(),
+            remote_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+            server_name: "PRIVATE.example".into(),
+            authority: "PRIVATE.example".into(),
+            transport_path: "/moq".into(),
+            namespace: TrackNamespace::from_yams_stream("live", "PRIVATE"),
+            mode: MoqSessionMode::Push {
+                publish_mode: MoqPublishMode::PublishTracks,
+                audio_over_datagram: false,
+            },
+            auth: None,
+            moqt_cfg: MoqtEngineConfig::default(),
+        },
+        MemoryTap::new(),
+    )
+    .err()
+    .unwrap();
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "moq.connect");
+    assert!(yams_diagnostics::find_source::<quinn_proto::ConnectError>(&error).is_some());
+    assert!(!format!("{error:?} {error} {report}").contains("PRIVATE"));
+}
+
+#[test]
 fn invalid_quic_idle_timeout_is_not_silently_ignored() {
     assert!(matches!(
         build_quic_client_config(

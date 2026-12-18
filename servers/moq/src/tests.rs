@@ -224,7 +224,21 @@ async fn preparation_owns_the_actual_port_and_releases_it_on_drop_or_cancellatio
     .prepare(&stop)
     .await;
     assert!(matches!(&result, Err(MoqServerError::Tls(_))));
-    assert!(!format!("{:?}", result.err()).contains("SECRET"));
+    let error = result.err().unwrap();
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "io.not_found");
+    let open = &report.frames()[0];
+    assert_eq!(open.operation(), "moq.pem.open");
+    assert_eq!(open.variant(), Some("MoqServerError::Tls"));
+    assert!(matches!(
+        open.fields(),
+        [yams_diagnostics::Field {
+            key: "role",
+            value: yams_diagnostics::Value::Label("certificate" | "private_key"),
+        }]
+    ));
+    assert!(yams_diagnostics::find_source::<std::io::Error>(&error).is_some());
+    assert!(!format!("{error} {error:?} {report}").contains("SECRET"));
     stop.cancel();
     assert!(matches!(
         MoqServer::new(

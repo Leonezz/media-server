@@ -1,7 +1,7 @@
 use std::io;
 
 use thiserror::Error;
-use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
+use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -14,21 +14,43 @@ pub enum MoqServerError {
     #[context]
     #[error("MoQ UDP receive failed")]
     Receive,
-    #[error("moq format error: {0}")]
-    Format(#[from] moq_formats::errors::MoqFormatError),
-    #[error("moq adapter error: {0}")]
-    Adapter(#[from] moq_adapter::errors::MoqAdapterError),
-    #[error("stream center error: {0}")]
-    StreamCenter(#[from] stream_center::errors::StreamCenterError),
-    #[error("certificate or TLS configuration error: {0}")]
-    Tls(String),
-    #[error("quic configuration error: {0}")]
-    QuicConfig(String),
-    #[error("session closed: {0}")]
-    SessionClosed(String),
+    #[context]
+    #[error("certificate or TLS configuration error")]
+    Tls,
+    #[context]
+    #[error("QUIC configuration error")]
+    QuicConfig,
 }
 
 pub type MoqServerResult<T> = Result<T, MoqServerError>;
+
+#[derive(Debug, Clone, Copy, Error)]
+pub(crate) enum CertificateIssue {
+    #[error("PEM exceeds size limit")]
+    Oversized { role: &'static str, limit: u64 },
+    #[error("empty PEM certificate chain")]
+    EmptyChain,
+    #[error("certificate is not yet valid")]
+    NotYetValid,
+    #[error("certificate has expired")]
+    Expired,
+}
+
+impl From<CertificateIssue> for MoqServerError {
+    #[track_caller]
+    fn from(issue: CertificateIssue) -> Self {
+        let reason = match issue {
+            CertificateIssue::Oversized { role, limit } => {
+                reason!("moq.pem_too_large", role, limit)
+            }
+            CertificateIssue::EmptyChain => reason!("moq.empty_chain"),
+            CertificateIssue::NotYetValid => reason!("moq.certificate_not_yet_valid"),
+            CertificateIssue::Expired => reason!("moq.certificate_expired"),
+        };
+        ContextError::with_frame(issue, frame!("moq.certificate").with_reason(reason))
+            .into_variant(Self::Tls)
+    }
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum DatagramError {
