@@ -149,6 +149,10 @@ pub enum ClientError {
     #[error("assertions failed: {}", .0.join("; "))]
     AssertionFailed(Vec<String>),
 
+    #[context]
+    #[error("matrix stream check failed")]
+    MatrixProbe,
+
     #[error("matrix test had {0} failing case(s)")]
     MatrixFailed(usize),
 }
@@ -257,6 +261,7 @@ impl ClientError {
             Self::InvalidArgument(_) => reason!("client.invalid_argument"),
             Self::InvalidUrl(_) => reason!("client.invalid_url"),
             Self::DiscoveryStatus { status } => reason!("http.status", status = *status),
+            Self::MatrixProbe(_) => reason!("matrix.stream_probe"),
             Self::MatrixFailed(count) => reason!("client.matrix", cases = *count),
             Self::AssertionFailed(items) => reason!("client.assertion", failures = items.len()),
             _ => reason!("client.failure"),

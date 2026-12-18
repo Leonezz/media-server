@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use url::Url;
+use yams_diagnostics::{ResultExt, frame};
 
 use crate::{
     cli::{
@@ -219,8 +220,9 @@ async fn run_ingest_group(
         keyframe_tx: push_src.keyframe_tx.clone(),
     };
     let push_sink = spawn_protocol_push_sink(push_cfg, ClientTap::default(), push_cancel.clone());
-    let total_budget =
-        case_duration.saturating_mul(egresses.len() as u32 + 2) + Duration::from_secs(10);
+    let total_budget = case_duration
+        .saturating_mul(egresses.len() as u32 + 2)
+        .saturating_add(Duration::from_secs(10));
     let mut push_handle = tokio::spawn(run_fanout_pump(
         push_src,
         vec![push_sink],
@@ -229,20 +231,21 @@ async fn run_ingest_group(
         push_cancel.clone(),
     ));
 
-    let introspected =
-        wait_for_stream_active(http_base, stream, global, Duration::from_secs(6)).await;
+    let activation = StreamCheck::Active
+        .wait(http_base, stream, global, Duration::from_secs(6))
+        .await;
 
     let mut results = Vec::with_capacity(egresses.len());
     for &egress in egresses {
         let started = Instant::now();
         let name = format!("{ingest:?}->{egress:?}");
-        if !introspected {
+        if let Err(error) = &activation {
             results.push(failed_case(
                 name,
                 ingest,
                 egress,
                 started,
-                "ingest stream did not become active in StreamCenter".into(),
+                error.public_message(),
             ));
             continue;
         }
@@ -322,7 +325,7 @@ async fn run_ingest_group(
             ingest: format!("{ingest:?}"),
             egress: format!("{egress:?}"),
             passed: err.is_none(),
-            introspected,
+            introspected: true,
             cleaned_up: false,
             stats,
             error: err,
@@ -332,17 +335,16 @@ async fn run_ingest_group(
 
     push_cancel.cancel();
     let push_res = (&mut push_handle).await;
-    let cleaned_up =
-        wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
+    let cleanup = StreamCheck::Removed
+        .wait(http_base, stream, global, Duration::from_secs(4))
+        .await;
 
     let push_err = publisher_error(push_res);
 
+    let cleanup_err = cleanup.err().map(|error| error.public_message());
     for res in &mut results {
-        res.cleaned_up = cleaned_up;
-        res.error = case_error(res.error.take(), push_err.clone());
-        if !cleaned_up && res.error.is_none() {
-            res.error = Some("stream was not cleaned up after publisher stopped".into());
-        }
+        res.cleaned_up = cleanup_err.is_none();
+        res.error = case_error([res.error.take(), push_err.clone(), cleanup_err.clone()]);
         res.passed = res.error.is_none();
     }
 
@@ -410,13 +412,14 @@ async fn run_simulcast_case(
     let push_task = tokio::spawn(run_fanout_pump(
         push_src,
         vec![push_sink],
-        Some(case_duration + Duration::from_secs(5)),
+        Some(case_duration.saturating_add(Duration::from_secs(5))),
         None,
         push_cancel.clone(),
     ));
 
-    let introspected =
-        wait_for_stream_active(http_base, stream, global, Duration::from_secs(6)).await;
+    let activation = StreamCheck::Active
+        .wait(http_base, stream, global, Duration::from_secs(6))
+        .await;
 
     let pull_cancel = CancellationToken::new();
     let pull_cfg = ProtocolPullConfig {
@@ -457,8 +460,9 @@ async fn run_simulcast_case(
         };
     push_cancel.cancel();
     let push_err = publisher_error(push_task.await);
-    let cleaned_up =
-        wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
+    let cleanup = StreamCheck::Removed
+        .wait(http_base, stream, global, Duration::from_secs(4))
+        .await;
 
     let (stats, err) = match pull_res {
         Ok(rep) => {
@@ -466,7 +470,7 @@ async fn run_simulcast_case(
             let ok = s.as_ref().is_some_and(|st| st.video_frames >= 5);
             (
                 s,
-                if ok && introspected && cleaned_up {
+                if ok {
                     None
                 } else {
                     Some("simulcast switch did not receive expected video frames".into())
@@ -475,15 +479,20 @@ async fn run_simulcast_case(
         }
         Err(e) => (None, Some(e.public_message())),
     };
-    let err = case_error(err, push_err);
+    let err = case_error([
+        activation.as_ref().err().map(ClientError::public_message),
+        err,
+        push_err,
+        cleanup.as_ref().err().map(ClientError::public_message),
+    ]);
 
     MatrixCaseResult {
         name: "Advanced:SimulcastSwitch".into(),
         ingest: "Whip(Simulcast)".into(),
         egress: "Whep(Switch l->h)".into(),
         passed: err.is_none(),
-        introspected,
-        cleaned_up,
+        introspected: activation.is_ok(),
+        cleaned_up: cleanup.is_ok(),
         stats,
         error: err,
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -581,12 +590,13 @@ async fn run_whep_control_advanced_case(
     let push_task = tokio::spawn(run_fanout_pump(
         push_src,
         vec![push_sink],
-        Some(duration + Duration::from_secs(5)),
+        Some(duration.saturating_add(Duration::from_secs(5))),
         None,
         push_cancel.clone(),
     ));
-    let introspected =
-        wait_for_stream_active(http_base, stream, global, Duration::from_secs(6)).await;
+    let activation = StreamCheck::Active
+        .wait(http_base, stream, global, Duration::from_secs(6))
+        .await;
 
     let pull_cancel = CancellationToken::new();
     let pull_cfg = ProtocolPullConfig {
@@ -617,8 +627,9 @@ async fn run_whep_control_advanced_case(
         };
     push_cancel.cancel();
     let push_err = publisher_error(push_task.await);
-    let cleaned_up =
-        wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
+    let cleanup = StreamCheck::Removed
+        .wait(http_base, stream, global, Duration::from_secs(4))
+        .await;
 
     let (stats, err) = match pull_res {
         Ok(rep) => {
@@ -626,11 +637,11 @@ async fn run_whep_control_advanced_case(
             let ok = s
                 .as_ref()
                 .is_some_and(|st| st.video_frames >= 5 && st.audio_frames >= 5);
-            let msg = if ok && introspected && cleaned_up {
+            let msg = if ok {
                 None
             } else {
                 Some(format!(
-                    "missing frames or cleanup (frames={:?}, intro={introspected}, clean={cleaned_up})",
+                    "missing audio or video frames (frames={:?})",
                     s.as_ref().map(|x| (x.video_frames, x.audio_frames))
                 ))
             };
@@ -638,15 +649,20 @@ async fn run_whep_control_advanced_case(
         }
         Err(e) => (None, Some(e.public_message())),
     };
-    let err = case_error(err, push_err);
+    let err = case_error([
+        activation.as_ref().err().map(ClientError::public_message),
+        err,
+        push_err,
+        cleanup.as_ref().err().map(ClientError::public_message),
+    ]);
 
     MatrixCaseResult {
         name: name.into(),
         ingest: ingest_label.into(),
         egress: egress_label.into(),
         passed: err.is_none(),
-        introspected,
-        cleaned_up,
+        introspected: activation.is_ok(),
+        cleaned_up: cleanup.is_ok(),
         stats,
         error: err,
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -706,8 +722,9 @@ async fn run_moq_fetch_case(
         None,
         push_cancel.clone(),
     ));
-    let introspected =
-        wait_for_stream_active(http_base, stream, global, Duration::from_secs(6)).await;
+    let activation = StreamCheck::Active
+        .wait(http_base, stream, global, Duration::from_secs(6))
+        .await;
     tokio::time::sleep(Duration::from_millis(800)).await;
 
     let pull_cancel = CancellationToken::new();
@@ -746,8 +763,9 @@ async fn run_moq_fetch_case(
         };
     push_cancel.cancel();
     let push_err = publisher_error(push_task.await);
-    let cleaned_up =
-        wait_for_stream_removed(http_base, stream, global, Duration::from_secs(4)).await;
+    let cleanup = StreamCheck::Removed
+        .wait(http_base, stream, global, Duration::from_secs(4))
+        .await;
 
     let (stats, err) = match pull_res {
         Ok(rep) => {
@@ -755,7 +773,7 @@ async fn run_moq_fetch_case(
             let ok = s.as_ref().is_some_and(|st| st.video_frames >= 1);
             (
                 s,
-                if ok && introspected && cleaned_up {
+                if ok {
                     None
                 } else {
                     Some("MoQ FETCH returned zero video frames".into())
@@ -764,26 +782,31 @@ async fn run_moq_fetch_case(
         }
         Err(e) => (None, Some(e.public_message())),
     };
-    let err = case_error(err, push_err);
+    let err = case_error([
+        activation.as_ref().err().map(ClientError::public_message),
+        err,
+        push_err,
+        cleanup.as_ref().err().map(ClientError::public_message),
+    ]);
 
     MatrixCaseResult {
         name: "Advanced:MoqFetch".into(),
         ingest: "MoqQuic".into(),
         egress: "MoqWt(StandaloneFetch)".into(),
         passed: err.is_none(),
-        introspected,
-        cleaned_up,
+        introspected: activation.is_ok(),
+        cleaned_up: cleanup.is_ok(),
         stats,
         error: err,
         elapsed_ms: started.elapsed().as_millis() as u64,
     }
 }
 
-fn case_error(pull: Option<String>, push: Option<String>) -> Option<String> {
-    match (pull, push) {
-        (Some(first), Some(second)) => Some(format!("{first}. {second}")),
-        (first, second) => first.or(second),
-    }
+fn case_error<const N: usize>(errors: [Option<String>; N]) -> Option<String> {
+    errors
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| format!("{a}. {b}"))
 }
 
 #[test]
@@ -791,7 +814,7 @@ fn publisher_failures_are_visible_even_when_the_pull_also_failed() {
     let cancelled = client_utils::errors::ClientUtilsError::Cancelled.into();
     assert!(publisher_error::<()>(Ok(Err(cancelled))).is_none());
     let failed = publisher_error::<()>(Ok(Err(ClientError::Timeout("draining"))));
-    let message = case_error(Some("pull failed".into()), failed).unwrap();
+    let message = case_error([Some("pull failed".into()), failed]).unwrap();
     assert!(message.contains("pull failed") && message.contains("draining"));
 }
 
@@ -955,53 +978,176 @@ fn egress_endpoint(
     }
 }
 
-async fn wait_for_stream_active(
-    http_base: &str,
-    stream: &str,
-    global: &GlobalOpts,
-    timeout: Duration,
-) -> bool {
-    let Ok(cfg) = build_http_config(global) else {
-        return false;
-    };
-    let deadline = Instant::now() + timeout;
-    let url = format!("{http_base}/rest/v1/streams/live/{stream}");
-    while Instant::now() < deadline {
-        if let Ok(v) = http_get_json(&url, &cfg).await {
-            let has_v = v["snapshot"]["video_frames_total"].as_u64().unwrap_or(0) > 0;
-            let has_a = v["snapshot"]["audio_frames_total"].as_u64().unwrap_or(0) > 0;
-            if has_v && has_a {
-                return true;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-    false
+#[derive(Clone, Copy)]
+enum StreamCheck {
+    Active,
+    Removed,
 }
 
-async fn wait_for_stream_removed(
-    http_base: &str,
-    stream: &str,
-    global: &GlobalOpts,
-    timeout: Duration,
-) -> bool {
-    let Ok(cfg) = build_http_config(global) else {
-        return false;
-    };
-    let deadline = Instant::now() + timeout;
-    let url = format!("{http_base}/rest/v1/streams");
-    let expected_key = format!("live/{stream}");
-    while Instant::now() < deadline {
-        if let Ok(serde_json::Value::Array(items)) = http_get_json(&url, &cfg).await
-            && !items
-                .iter()
-                .any(|item| item["meta"]["key"].as_str() == Some(expected_key.as_str()))
-        {
-            return true;
+impl StreamCheck {
+    fn satisfied(self, response: ClientResult<serde_json::Value>) -> ClientResult<bool> {
+        // The streams collection is paginated. Only a lookup of this key can
+        // confirm that it is gone. Other HTTP errors never count as removal.
+        let value = match response {
+            Err(ClientError::DiscoveryStatus { status: 404 }) if matches!(self, Self::Removed) => {
+                return Ok(true);
+            }
+            result => result?,
+        };
+        #[derive(Deserialize)]
+        struct Stream {
+            snapshot: Frames,
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        #[derive(Deserialize)]
+        struct Frames {
+            video_frames_total: u64,
+            audio_frames_total: u64,
+        }
+        let snapshot = serde_json::from_value::<Stream>(value)
+            .at(ClientError::DiscoveryJson)?
+            .snapshot;
+        Ok(matches!(self, Self::Active)
+            && snapshot.video_frames_total > 0
+            && snapshot.audio_frames_total > 0)
     }
-    false
+
+    async fn wait(
+        self,
+        http_base: &str,
+        stream: &str,
+        global: &GlobalOpts,
+        timeout: Duration,
+    ) -> ClientResult<()> {
+        let mut attempts = 0u32;
+        let result = async {
+            let cfg = build_http_config(global)?;
+            let mut url = Url::parse(http_base)?;
+            url.path_segments_mut()
+                .map_err(|()| {
+                    ClientError::InvalidArgument("matrix requires an HTTP base URL".into())
+                })?
+                .extend(["rest", "v1", "streams", "live", stream]);
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut failure = None;
+            while tokio::time::Instant::now() < deadline {
+                attempts += 1;
+                let request = http_get_json(url.as_str(), &cfg);
+                let response = tokio::time::timeout_at(deadline, request)
+                    .await
+                    .map_err(|_| ClientError::Timeout("checking stream state"))?;
+                // A valid pending snapshot supersedes a transient request error.
+                failure = match self.satisfied(response) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => None,
+                    Err(err) => Some(err),
+                };
+                let retry = tokio::time::Instant::now() + Duration::from_millis(30);
+                tokio::time::sleep_until(retry.min(deadline)).await;
+            }
+            Err(failure.unwrap_or(ClientError::Timeout("checking stream state")))
+        }
+        .await;
+        result.ctx(ClientError::MatrixProbe, |err| {
+            let stage = match self {
+                Self::Active => "active",
+                Self::Removed => "removed",
+            };
+            frame!(
+                "matrix.observe_stream",
+                stage,
+                attempts,
+                timeout_ms = timeout.as_millis() as u64
+            )
+            .with_reason(err.reason())
+        })
+    }
+}
+
+#[test]
+fn matrix_cleanup_requires_confirmed_absence_and_preserves_invalid_responses() {
+    let active =
+        serde_json::json!({"snapshot": {"video_frames_total": 8, "audio_frames_total": 2}});
+    assert!(StreamCheck::Active.satisfied(Ok(active.clone())).unwrap());
+    assert!(!StreamCheck::Removed.satisfied(Ok(active)).unwrap());
+    let status = |status| Err(ClientError::DiscoveryStatus { status });
+    assert!(StreamCheck::Removed.satisfied(status(404)).unwrap());
+    assert!(StreamCheck::Active.satisfied(status(404)).is_err());
+    let denied = StreamCheck::Removed.satisfied(status(403)).unwrap_err();
+    assert!(matches!(
+        denied,
+        ClientError::DiscoveryStatus { status: 403 }
+    ));
+    let bad = StreamCheck::Removed
+        .satisfied(Ok(serde_json::json!({
+            "snapshot": { "video_frames_total": "PRIVATE_URL", "audio_frames_total": 0 }
+        })))
+        .unwrap_err();
+    assert!(yams_diagnostics::find_source::<serde_json::Error>(&bad).is_some());
+    let combined = case_error([
+        Some(bad.public_message()),
+        Some("pull failed".into()),
+        Some("push failed".into()),
+        Some(denied.public_message()),
+    ])
+    .unwrap();
+    for detail in ["client.invalid_json", "pull failed", "push failed", "403"] {
+        assert!(combined.contains(detail), "{combined}");
+    }
+    assert!(!combined.contains("PRIVATE_"));
+}
+
+#[tokio::test]
+async fn matrix_probe_retries_transient_snapshots_and_bounds_a_stalled_exchange() {
+    use client_utils::http::serve_get_responses;
+    use tokio::{net::TcpListener, time::timeout};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let path = "/rest/v1/streams/live/PRIVATE%20STREAM";
+    let responses: &[(&str, &[u8])] = &[
+        (path, b"bad JSON"),
+        (
+            path,
+            br#"{"snapshot":{"video_frames_total":5,"audio_frames_total":0}}"#,
+        ),
+        (
+            path,
+            br#"{"snapshot":{"video_frames_total":5,"audio_frames_total":1}}"#,
+        ),
+    ];
+    let opts = GlobalOpts::default();
+    let result = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            serve_get_responses(listener, responses),
+            StreamCheck::Active.wait(&base, "PRIVATE STREAM", &opts, Duration::from_secs(3))
+        )
+        .1
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+
+    // The listening socket never replies. Its I/O timeouts exceed the check's budget.
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", stalled.local_addr().unwrap());
+    let error = timeout(
+        Duration::from_secs(2),
+        StreamCheck::Removed.wait(&base, "PRIVATE", &opts, Duration::from_millis(50)),
+    )
+    .await
+    .expect("stream probe must bound an in-flight GET")
+    .unwrap_err();
+    let message = error.public_message();
+    for field in [
+        "matrix.observe_stream",
+        "stage=removed",
+        "attempts=1",
+        "client.timeout",
+        "timeout_ms=50",
+    ] {
+        assert!(message.contains(field), "{message}");
+    }
+    assert!(!message.contains("PRIVATE"));
 }
 
 pub async fn run(global: GlobalOpts, args: MatrixArgs) -> ClientResult<()> {
