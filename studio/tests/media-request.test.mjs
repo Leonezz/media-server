@@ -1,10 +1,34 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { useStudioStore } from '../src/core/store.ts';
+import { isLocalServerInfo, localServerOrigin } from '../src/core/hosted.ts';
 import { PLAYBACK, availablePlayback, mediaUrl, moqNamespace, moqTransportUrl, resolveMoqEndpoint, playbackQuery, streamPath } from '../src/core/media/media-request.ts';
 import { openWebRtcResource } from '../src/core/media/webrtc-utils.ts';
 
 const target = { httpBaseUrl: 'https://media.example/prefix/', app: '中文 +', stream: '%2F.flv' };
+
+test('hosted Studio accepts only explicit loopback origins and a YAMS discovery response', () => {
+  assert.equal(localServerOrigin(' http://127.0.0.1:8000/ '), 'http://127.0.0.1:8000');
+  assert.equal(localServerOrigin('https://[::1]:443'), 'https://[::1]');
+  assert.equal(localServerOrigin('http://localhost:9999'), 'http://localhost:9999');
+  for (const value of [
+    'http://127.0.0.1:0', 'http://localhost:65536', 'http://0.0.0.0', 'http://192.168.0.1',
+    'http://user:pass@localhost:8000', 'http://localhost.evil.example', 'http://localhost/?token=abc',
+    'http://0x7f000001', 'http://127.1', 'ftp://localhost', 'http://localhost#', 'http://localhost/abc',
+  ]) assert.equal(localServerOrigin(value), null, value);
+  const endpoint = { enabled: true, port: 8000 };
+  const info = { version: '0.1.0', http: endpoint, rtmp: endpoint, rtsp: endpoint, webrtc_udp: endpoint };
+  assert.equal(isLocalServerInfo(info), true);
+  assert.equal(isLocalServerInfo({ ...info, rtsp: { enabled: false, port: 0 } }), true);
+  assert.equal(isLocalServerInfo({ ...info, http_media: { playback: ['hls'], publish: [] } }), true);
+  for (const other of [
+    null, {}, { version: '1.0' }, { ...info, http: { enabled: false } }, { ...info, rtmp: null },
+    { ...info, http: { enabled: true, port: 65536 } }, { ...info, http_media: { playback: 'hls' } },
+    { ...info, http_media: { playback: [], publish: [true] } },
+  ]) {
+    assert.equal(isLocalServerInfo(other), false);
+  }
+});
 
 test('each protocol encodes the same stream and playback intent exactly once', () => {
   const path = '%E4%B8%AD%E6%96%87%20%2B/%252F.flv';
@@ -99,6 +123,24 @@ test('relative resources use the response base, concurrent stops delete only onc
   assert.equal(resource.layerUrl.href, 'https://media.example/webrtc/v1/resource/id/layer');
   await Promise.all([resource.close(), resource.close()]);
   assert.deepEqual(requests, [['POST', endpoint], ['DELETE', 'https://media.example/webrtc/v1/resource/id']]);
+});
+
+test('end WebRTC signaling before closing DTLS, even for concurrent or failed deletes', async (t) => {
+  const log = [];
+  let reject;
+  const pc = { close() { log.push('close'); }, async setRemoteDescription() {} };
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    if (init.method === 'POST') return new Response('answer', { status: 201, headers: { Location: '/resource/x' } });
+    log.push(init.method);
+    return new Promise((_, fail) => { reject = fail; });
+  });
+  const resource = await openWebRtcResource(pc, endpoint, async () => 'offer', 'whep');
+  const first = resource.close();
+  const second = resource.close();
+  assert.deepEqual(log, ['DELETE']);
+  reject(new Error('network failure'));
+  await Promise.all([first, second]);
+  assert.deepEqual(log, ['DELETE', 'close']);
 });
 
 for (const Location of ['https://peer.example/id', 'http://media.example/id',

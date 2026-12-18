@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import uPlot from 'uplot';
 import { Download, ExternalLink, RotateCcw, Tag, ZoomIn } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
+import { hosted } from '@/core/hosted';
 import { ringSeriesStore } from '@/core/ring-series';
 import { useStudioStore } from '@/core/store';
 import { cn, formatTimeClock, shortId } from '@/lib/utils';
@@ -237,7 +238,7 @@ export function StreamTimeline({
   };
 
   const grafanaBaseUrl =
-    localStorage.getItem('yams_ext_grafana_url') || serverInfo?.monitoring?.grafana_url || '';
+    hosted ? '' : localStorage.getItem('yams_ext_grafana_url') || serverInfo?.monitoring?.grafana_url || '';
   const grafanaLink = useMemo(() => {
     if (!grafanaBaseUrl) return null;
     const fromMs = Math.round(visibleSpan.minSec * 1000);

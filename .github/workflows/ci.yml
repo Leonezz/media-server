@@ -23,7 +23,7 @@ jobs:
           cache-dependency-path: studio/package-lock.json
       - run: npm ci
         working-directory: studio
-      - run: npm test && npm run build
+      - run: npm test && npm run build && npm run build:pages
         working-directory: studio
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
@@ -37,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
-          npm --prefix studio run test:browser
+          npm --prefix studio run test:browser -- --pages
 
   check:
     name: Check

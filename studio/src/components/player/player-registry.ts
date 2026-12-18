@@ -42,7 +42,14 @@ interface PlayerSession {
 }
 
 const persistentSessions = new Map<string, PlayerSession>();
+// Active WHEP readers include independent comparison slots, which are never
+// parked in persistentSessions. The attempt owns membership until it aborts.
+const whepReaders = new Set<PlayerSession>();
 let parkingContainer: HTMLDivElement | null = null;
+
+export async function stopWhepReaders() {
+  await Promise.allSettled([...whepReaders].map(session => stopPersistentSession(session)));
+}
 
 export function createPlayerSession(
   httpBaseUrl: string, protocol: PlayProto, app: string, stream: string, videoEl: HTMLVideoElement,
@@ -234,6 +241,10 @@ export async function startPersistentSession(
     });
     if (signal.aborted) return close(handle);
     sess.handle = handle;
+    if (handle.whep) {
+      whepReaders.add(sess);
+      signal.addEventListener('abort', () => whepReaders.delete(sess), { once: true });
+    }
     if (handle.stream) {
       video.srcObject = handle.stream;
       void video.play().catch(() => fail('无法自动播放，请检查浏览器播放权限'));

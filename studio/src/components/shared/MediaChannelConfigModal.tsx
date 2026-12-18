@@ -454,6 +454,7 @@ export function MediaChannelConfigModal({
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
     >
       <div
+        role="dialog" aria-modal="true" aria-label="音频、视频、信道与队列详细配置"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-4xl max-h-[88vh] rounded-xl bg-[#111115] border border-zinc-700/90 shadow-2xl flex flex-col overflow-hidden"
       >

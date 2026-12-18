@@ -186,13 +186,20 @@ export async function openWebRtcResource(
     if (proof) headers.set('Authorization', 'Bearer ' + proof);
     return signalingRequest(url, { ...init, headers });
   };
-  const close = async () => {
+  let closing: Promise<void> | undefined;
+  const closeOnce = async () => {
     const url = resource;
     resource = undefined;
-    pc.close();
-    if (url) await control(url, { method: 'DELETE' }).catch(() => {});
-    proof = null;
+    // Closing DTLS first can retire the server's resource before DELETE
+    // reaches it. Signaling has its own bounded timeout, including on abort.
+    try {
+      if (url) await control(url, { method: 'DELETE' }).catch(() => {});
+    } finally {
+      proof = null;
+      pc.close();
+    }
   };
+  const close = () => (closing ??= closeOnce());
 
   try {
     signal?.throwIfAborted();

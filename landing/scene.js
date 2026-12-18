@@ -3,9 +3,8 @@ function createWiring(svg, sources, sinks) {
   function bank(buttons, incoming) {
     const x = incoming ? 105 : 574;
     return buttons.map((button, i) => {
-      const fraction = i / (buttons.length - 1);
-      const y = 111 + 264 * fraction;
-      button.style.top = y / 560 * 100 + '%';
+      const offset = i - (buttons.length - 1) / 2;
+      let y;
       const group = document.createElementNS(svg.namespaceURI, 'g');
       group.classList.add(incoming ? 'incoming' : 'outgoing');
       group.style.setProperty('--delay', -i * .52 + 's');
@@ -13,8 +12,16 @@ function createWiring(svg, sources, sinks) {
         '<circle class="terminal-dot" r="4"/>';
       const [wire, pulse, dot] = group.children;
       dot.setAttribute('cx', x);
-      dot.setAttribute('cy', y);
       svg.append(group);
+
+      function layout(scale) {
+        // Keep adjacent touch targets separate on narrow diagrams. SVG paths
+        // and HTML buttons must move together when the diagram changes size.
+        const spacing = Math.max(incoming ? 66 : 44, 25 * scale);
+        y = 244 + offset * spacing;
+        button.style.top = y / 560 * 100 + '%';
+        dot.setAttribute('cy', y);
+      }
 
       function position([endX, endY]) {
         const from = incoming ? x : endX, to = incoming ? endX : x;
@@ -25,7 +32,7 @@ function createWiring(svg, sources, sinks) {
         wire.setAttribute('d', path);
         pulse.setAttribute('d', path);
       }
-      return { button, group, position };
+      return { button, group, layout, position };
     });
   }
 
@@ -42,6 +49,10 @@ function createWiring(svg, sources, sinks) {
   });
 
   return {
+    resize() {
+      const scale = 700 / (svg.getBoundingClientRect().width || 700);
+      for (const port of [...inputs, ...outputs]) port.layout(scale);
+    },
     select(source, sink) {
       for (const { group, button } of [...inputs, ...outputs]) {
         group.classList.toggle('selected', button === source || button === sink);

@@ -11,6 +11,7 @@ import type {
 } from '@/types/observability';
 import type { ServerTarget } from './api-client';
 import { ringSeriesStore } from './ring-series.ts';
+import { hosted } from './hosted.ts';
 
 const STORAGE_KEY = 'yams_studio_targets_v1';
 
@@ -21,6 +22,7 @@ const DEFAULT_TARGET: ServerTarget = {
 };
 
 function loadSavedTargets(): { targets: ServerTarget[]; activeId: string } {
+  if (hosted) return { targets: [DEFAULT_TARGET], activeId: DEFAULT_TARGET.id };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { targets: [DEFAULT_TARGET], activeId: DEFAULT_TARGET.id };
@@ -39,6 +41,7 @@ function loadSavedTargets(): { targets: ServerTarget[]; activeId: string } {
 }
 
 function saveTargets(targets: ServerTarget[], activeId: string) {
+  if (hosted) return;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ targets, activeId }));
   } catch {

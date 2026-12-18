@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { preview } from 'vite';
+import { pagesOrigin, testHostedStudio } from './hosted-studio.browser.mjs';
 
 const sleepUntil = async (read, label, timeout = 20000) => {
   const end = Date.now() + timeout;
@@ -49,8 +50,11 @@ try {
   const ports = await unusedPorts(kinds.length);
   const base = `http://127.0.0.1:${ports[0]}`;
   const api = async key => (await fetch(`${base}/rest/v1/${key}`)).json();
+  site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
+  const studio = `http://127.0.0.1:${site.httpServer.address().port}`;
   const server = start(resolve(process.env.YAM_SERVER ?? '../target/debug/yam_server'), [
     '-c', resolve('../config/config.example.ini'), '--log-level', 'warn', '--log-dir', temp,
+    '--local-browser-origins', `${studio},${pagesOrigin}`,
     '--otlp-enable', 'false', ...kinds.flatMap((kind, index) => [`--${kind}-port`, String(ports[index])]),
   ]);
   const info = await sleepUntil(() => {
@@ -75,8 +79,6 @@ try {
     return (await api('sessions')).some(n => n.meta.kind === 'cmaf_ingest_session' && n.snapshot.video_frames >= 40);
   }, 'CMAF video frames');
 
-  site = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
-  const studio = `http://127.0.0.1:${site.httpServer.address().port}`;
   browser = await chromium.launch({ executablePath: process.env.STUDIO_CHROME, channel: process.env.STUDIO_CHROME_CHANNEL });
   page = await browser.newPage({ viewport: { width: 1500, height: 960 } });
   await page.addInitScript((httpBaseUrl) => {
@@ -234,6 +236,9 @@ try {
   assert.equal(await page.getByText(uploaded.snapshot.publication_id, { exact: true }).count(), 0);
   console.log('Exact archive and expired instance passed');
   assert.deepEqual(errors, []);
+  await page.close();
+  page = undefined;
+  if (process.argv.includes('--pages')) await testHostedStudio(browser, base, api, sleepUntil);
 } catch (err) {
   if (page) {
     console.error('Page errors', errors.slice(0, 4));

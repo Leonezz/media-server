@@ -35,7 +35,7 @@ export interface ActiveBrowserPublishState {
   setMaxBitrateFn: ((kbps: number) => Promise<void>) | null;
   stopFn: (() => Promise<void>) | null;
   setPublish: (next: Partial<ActiveBrowserPublishState>) => void;
-  stopCurrent: () => Promise<void>;
+  stopCurrent: (readersStopped?: Promise<void>) => Promise<void>;
 }
 
 export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set, get) => ({
@@ -51,7 +51,7 @@ export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set, ge
   setMaxBitrateFn: null,
   stopFn: null,
   setPublish: (next) => set((s) => ({ ...s, ...next })),
-  stopCurrent: async () => {
+  stopCurrent: async (readersStopped) => {
     const fn = get().stopFn;
     const old = activeAttempt;
     activeAttempt = null;
@@ -67,7 +67,12 @@ export const useBrowserPublishStore = create<ActiveBrowserPublishState>((set, ge
       setMaxBitrateFn: null,
       stopFn: null,
     });
-    if (fn) await fn();
+    if (fn) {
+      // Capture is already stopped. Closing the publication first would make
+      // the server reap its WHEP subscribers before their DELETE arrives.
+      try { if (readersStopped) await readersStopped; }
+      finally { await fn(); }
+    }
   },
 }));
 

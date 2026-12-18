@@ -138,17 +138,41 @@ test('the subscriber page budget is per poll, with registration de-duplication a
   assert.equal(rows[199].snapshot.page, 1);
 });
 
-test('stop during a pending publish releases capture immediately and retires late handles', async (t) => {
+function fakeCamera(t, stop) {
   const old = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
-  let released = 0;
-  let stopped = 0;
-  const capture = { getTracks: () => [{ stop: () => ++released }] };
+  const capture = { getTracks: () => [{ stop }] };
   Object.defineProperty(globalThis, 'navigator', { configurable: true,
     value: { mediaDevices: { getUserMedia: async () => capture } } });
   t.after(() => {
     if (old) Object.defineProperty(globalThis, 'navigator', old);
     else delete globalThis.navigator;
   });
+}
+
+test('disconnect stops capture immediately and closes only the old publisher after readers settle', async (t) => {
+  const log = [];
+  fakeCamera(t, () => log.push('capture'));
+  const start = label => publishFromBrowser({
+    ...target, sourceKind: 'camera', label, width: 640, height: 360, fps: 30,
+  }, async () => ({ stop: async () => { log.push(label); } }));
+  const readers = Promise.withResolvers();
+  await start('old');
+  const closing = useBrowserPublishStore.getState().stopCurrent(readers.promise);
+  assert.deepEqual(log, ['capture']);
+  assert.equal(useBrowserPublishStore.getState().active, false);
+  await start('new');
+  readers.resolve();
+  await closing;
+  assert.deepEqual(log, ['capture', 'old']);
+  assert.equal(useBrowserPublishStore.getState().active, true);
+  await useBrowserPublishStore.getState().stopCurrent();
+  assert.deepEqual(log, ['capture', 'old', 'capture', 'new']);
+});
+
+test('stop during a pending publish releases capture immediately and retires late handles', async (t) => {
+  let released = 0;
+  let stopped = 0;
+  fakeCamera(t, () => ++released);
   const started = Promise.withResolvers();
   const ready = Promise.withResolvers();
   const pending = publishFromBrowser({

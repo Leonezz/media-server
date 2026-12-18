@@ -1,7 +1,12 @@
-import { lazy, Suspense } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { BrowserRouter, HashRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { useBrowserPublishStore } from '@/components/drawer/browser-publish-store';
+import { stopWhepReaders } from '@/components/player/player-registry';
 import { AppShell } from '@/components/shell/AppShell';
+import { hosted } from '@/core/hosted';
+import { useStudioStore } from '@/core/store';
 import { useTelemetryCoordinator } from '@/core/telemetry-poller';
+import { ConnectPage } from '@/pages/ConnectPage';
 
 const OverviewPage = lazy(() =>
   import('@/pages/OverviewPage').then((m) => ({ default: m.OverviewPage })),
@@ -27,12 +32,12 @@ function RouteFallback() {
   );
 }
 
-function StudioCoordinatorRoot() {
+function StudioCoordinatorRoot({ onDisconnect }: { onDisconnect?: () => void }) {
   useTelemetryCoordinator();
 
   return (
     <Routes>
-      <Route element={<AppShell />}>
+      <Route element={<AppShell onDisconnect={onDisconnect} />}>
         <Route index element={<Navigate to="/overview" replace />} />
         <Route
           path="/overview"
@@ -80,10 +85,29 @@ function StudioCoordinatorRoot() {
   );
 }
 
+function HostedStudio() {
+  const [connected, setConnected] = useState(false);
+  const disconnect = useCallback(() => {
+    // Detach both sides synchronously, then finish the bounded reader DELETEs
+    // before retiring the captured publisher. A reconnect owns fresh handles.
+    void useBrowserPublishStore.getState().stopCurrent(stopWhepReaders()).catch(() => {});
+    setConnected(false);
+    const view = useStudioStore.getState();
+    view.setActiveTarget(view.activeTargetId);
+  }, []);
+  useEffect(() => {
+    if (!connected) return;
+    window.addEventListener('pagehide', disconnect);
+    return () => window.removeEventListener('pagehide', disconnect);
+  }, [connected, disconnect]);
+
+  // Route effects, telemetry and media must not mount until the user confirms the target.
+  return connected
+    ? <HashRouter><StudioCoordinatorRoot onDisconnect={disconnect} /></HashRouter>
+    : <ConnectPage onConnect={() => setConnected(true)} />;
+}
+
 export function App() {
-  return (
-    <BrowserRouter>
-      <StudioCoordinatorRoot />
-    </BrowserRouter>
-  );
+  if (hosted) return <HostedStudio />;
+  return <BrowserRouter><StudioCoordinatorRoot /></BrowserRouter>;
 }

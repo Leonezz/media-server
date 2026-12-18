@@ -5,6 +5,7 @@ import { useBrowserPublishStore } from '@/components/drawer/browser-publish-stor
 import { CpuProfilerPanel } from '@/components/shared/CpuProfilerPanel';
 import { downloadBlob } from '@/components/shared/profiler/firefox-bridge';
 import { resolveEndpoints } from '@/core/api-client';
+import { hosted } from '@/core/hosted';
 import { useStudioStore } from '@/core/store';
 import { useActiveApiClient } from '@/core/telemetry-poller';
 import { ClosedArchiveTab } from './history/ClosedArchiveTab';
@@ -25,7 +26,10 @@ export function HistoryPage() {
 function HistoryView() {
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab') || 'cpu';
-  const activeTab = rawTab === 'external' ? 'grafana' : rawTab;
+  // Hosted Studio has no development proxy or authority to open other local services.
+  const activeTab = hosted
+    ? (rawTab === 'closed' ? 'closed' : 'prometheus')
+    : (rawTab === 'external' ? 'grafana' : rawTab);
 
   const streams = useStudioStore((s) => s.streams);
   const sessions = useStudioStore((s) => s.sessions);
@@ -51,27 +55,27 @@ function HistoryView() {
   const [savedFlag, setSavedFlag] = useState(false);
 
   const [extPromUrl, setExtPromUrl] = useState(
-    () =>
+    () => hosted ? '' :
       localStorage.getItem('yams_ext_prom_url') ||
       serverInfo?.monitoring?.prometheus_url ||
       (import.meta as any).env?.VITE_PROMETHEUS_URL ||
       'http://127.0.0.1:9090',
   );
   const [extGrafanaUrl, setExtGrafanaUrl] = useState(
-    () =>
+    () => hosted ? '' :
       localStorage.getItem('yams_ext_grafana_url') ||
       serverInfo?.monitoring?.grafana_url ||
       (import.meta as any).env?.VITE_GRAFANA_URL ||
       'http://127.0.0.1:3000',
   );
   const [extGrafanaEmbedUrl, setExtGrafanaEmbedUrl] = useState(
-    () =>
+    () => hosted ? '' :
       localStorage.getItem('yams_ext_grafana_embed') ||
       serverInfo?.monitoring?.grafana_embed_url ||
       '',
   );
   const [extJaegerUrl, setExtJaegerUrl] = useState(
-    () =>
+    () => hosted ? '' :
       localStorage.getItem('yams_ext_jaeger_url') ||
       serverInfo?.monitoring?.jaeger_url ||
       (import.meta as any).env?.VITE_JAEGER_URL ||
@@ -83,7 +87,7 @@ function HistoryView() {
 
   useEffect(() => {
     const mon = serverInfo?.monitoring;
-    if (!mon) return;
+    if (hosted || !mon) return;
     if (!localStorage.getItem('yams_ext_prom_url') && mon.prometheus_url) {
       setExtPromUrl(mon.prometheus_url);
     }
@@ -164,16 +168,19 @@ function HistoryView() {
       <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
           <h1 className="text-sm font-semibold text-zinc-100">
-            深度剖析与外部可观测工作台
+            {hosted ? '本机服务指标与会话归档' : '深度剖析与外部可观测工作台'}
           </h1>
           <p className="text-xs text-zinc-400 mt-0.5">
-            独立页签切换 CPU 火焰图、Grafana 看板、OpenTelemetry 调用链、Prometheus 时序指标与已关闭会话复盘
+            {hosted ? '在线版直接读取 YAMS 的 /metrics。外部监控服务和性能剖析请使用本地 Studio。'
+              : '独立页签切换 CPU 火焰图、Grafana 看板、OpenTelemetry 调用链、Prometheus 时序指标与已关闭会话复盘'}
           </p>
         </div>
         <TabsList>
-          <TabsTrigger value="cpu">CPU 火焰图</TabsTrigger>
-          <TabsTrigger value="grafana">Grafana</TabsTrigger>
-          <TabsTrigger value="otel">OpenTelemetry</TabsTrigger>
+          {!hosted && <>
+            <TabsTrigger value="cpu">CPU 火焰图</TabsTrigger>
+            <TabsTrigger value="grafana">Grafana</TabsTrigger>
+            <TabsTrigger value="otel">OpenTelemetry</TabsTrigger>
+          </>}
           <TabsTrigger value="prometheus">Prometheus ({parsedFamilies.length})</TabsTrigger>
           <TabsTrigger value="closed">已关闭归档 ({closedNodes.length})</TabsTrigger>
         </TabsList>

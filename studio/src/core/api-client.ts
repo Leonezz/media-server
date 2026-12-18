@@ -96,7 +96,7 @@ export class YamsApiClient {
 
   private async request(url: string, signal?: AbortSignal): Promise<Response> {
     const headers = this.token ? { Authorization: 'Bearer ' + this.token } : undefined;
-    const res = await fetch(url, { signal, headers, cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
+    const res = await fetch(url, { signal, headers, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer' });
     if (res.status === 401 || res.status === 403) throw new AccessError(res.status);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return res;

@@ -21,7 +21,7 @@ import { cn } from '@/lib/utils';
 import { CommandPalette } from './CommandPalette';
 import { StreamDrawer } from '@/components/drawer/StreamDrawer';
 
-export function AppShell() {
+export function AppShell({ onDisconnect }: { onDisconnect?: () => void }) {
   const [collapsed, setCollapsed] = useState(false);
   const [newUrl, setNewUrl] = useState('http://127.0.0.1:8000');
   const [newName, setNewName] = useState('');
@@ -122,7 +122,16 @@ export function AppShell() {
 
         {/* Right Controls: Server Target Switcher + StreamDrawer Trigger */}
         <div className="flex items-center gap-2 shrink-0">
-          <Popover>
+          {onDisconnect ? (
+            <button type="button" onClick={onDisconnect}
+              className="flex items-center gap-2 px-2 py-1.5 text-xs rounded-md border border-zinc-800 bg-zinc-900 hover:border-zinc-600 cursor-pointer"
+              title={activeTarget.httpBaseUrl}>
+              <span className={cn('w-2 h-2 rounded-full', !serverReachable ? 'bg-rose-500' :
+                sseStatus === 'connected' ? 'bg-emerald-400' : 'bg-amber-400')} />
+              <span className="hidden sm:inline mono-num">{endpoints.host}:{endpoints.httpPort}</span>
+              <span className="text-zinc-400">{serverReachable ? '断开连接' : '更换地址'}</span>
+            </button>
+          ) : <Popover>
             <PopoverTrigger asChild>
               <button className="h-8 px-2.5 rounded-md bg-zinc-900/90 border border-zinc-800 hover:border-zinc-700 flex items-center gap-2 text-xs mono-num cursor-pointer">
                 <span
@@ -236,7 +245,7 @@ export function AppShell() {
                 </div>
               </div>
             </PopoverContent>
-          </Popover>
+          </Popover>}
 
           <Button
             variant="primary"
