@@ -76,13 +76,9 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 moov = Some(MovieBox::decode_exact(bytes)?);
                 break;
             } else if header.box_type == FourCC::MOOF {
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "encountered moof before initialization moov in stream".into(),
-                ));
+                return Err(Mp4AdapterError::MissingMoov);
             } else if header.box_type == FourCC::MDAT {
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "non-seekable stdin/stream cannot read mdat before moov (re-mux with -movflags empty_moov+frag_keyframe)".into(),
-                ));
+                return Err(Mp4AdapterError::MissingMoof);
             } else {
                 let is_open_ended = header.payload_size.is_none();
                 discard_box_payload(&mut reader, header.payload_size)?;

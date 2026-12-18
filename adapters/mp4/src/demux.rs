@@ -26,6 +26,18 @@ pub(crate) use tracks::{DemuxTracks, PendingFragment, SampleTrace};
 
 const MAX_IN_MEMORY_BOX_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Probe one complete top-level header, including a possible 64-bit size.
+/// Consumes the header only. Use a prefix or a separate reader.
+pub fn looks_like_mp4(mut reader: impl Read) -> bool {
+    let Ok(Some(header)) = BoxHeader::read_from_reader(&mut reader) else {
+        return false;
+    };
+    matches!(
+        &header.box_type.0,
+        b"ftyp" | b"styp" | b"moov" | b"moof" | b"mdat" | b"sidx" | b"free" | b"wide" | b"emsg"
+    )
+}
+
 /// Configuration controlling track selection in [`Mp4Demuxer`] and [`crate::stream::Fmp4StreamDemuxer`].
 #[derive(Debug, Clone)]
 pub struct Mp4DemuxConfig {

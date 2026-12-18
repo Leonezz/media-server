@@ -6,6 +6,7 @@ use std::{
 
 use media_core::MediaFrame;
 use mp4_adapter::{
+    Mp4FileKind,
     errors::Mp4AdapterError,
     mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4MuxStats, Mp4Muxer},
 };
@@ -42,15 +43,17 @@ pub fn detect_output_format(
         return Ok(fmt);
     }
 
-    if let Some(ext) = Path::new(target).extension().and_then(|e| e.to_str()) {
-        return match ext.to_ascii_lowercase().as_str() {
-            "m4s" | "fmp4" | "cmfv" | "cmfa" => Ok(FileOutputFormat::Fmp4),
-            "mp4" | "m4v" | "m4a" | "mov" => Ok(FileOutputFormat::Mp4),
-            _ => Ok(FileOutputFormat::Flv),
-        };
-    }
-
-    Ok(FileOutputFormat::Flv)
+    Ok(
+        match Path::new(target)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(Mp4FileKind::from_extension)
+        {
+            Some(Mp4FileKind::Fragmented) => FileOutputFormat::Fmp4,
+            Some(Mp4FileKind::Standard) => FileOutputFormat::Mp4,
+            None => FileOutputFormat::Flv,
+        },
+    )
 }
 
 fn write_frames(
@@ -171,10 +174,14 @@ mod tests {
             detect_output_format("/tmp/out.mp4", None).unwrap(),
             FileOutputFormat::Mp4
         );
-        assert_eq!(
-            detect_output_format("/tmp/out.m4s", None).unwrap(),
-            FileOutputFormat::Fmp4
-        );
+        for ext in ["m4s", "fmp4", "cmfv", "cmfa", "CMFS", "cmf"] {
+            let path = format!("/tmp/out.{ext}");
+            assert!(crate::pipeline::sources::mp4::is_mp4_file_path(&path));
+            assert_eq!(
+                detect_output_format(&path, None).unwrap(),
+                FileOutputFormat::Fmp4
+            );
+        }
         assert_eq!(
             detect_output_format("/tmp/out.bin", Some(FileOutputFormat::Fmp4)).unwrap(),
             FileOutputFormat::Fmp4

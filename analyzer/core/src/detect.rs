@@ -74,14 +74,7 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
 
     // A 32-bit box size can also look like an Annex B start code. Check the
     // first FourCC before trying to classify the payload as a raw bitstream.
-    if matches!(
-        bytes.get(4..8),
-        Some(
-            b"ftyp" | b"styp" | b"moov" | b"moof" | b"mdat" | b"sidx" | b"free" | b"wide" | b"emsg"
-        )
-    ) && mp4_formats::header::BoxHeader::read_from_reader(&mut &bytes[..])
-        .is_ok_and(|h| h.is_some())
-    {
+    if mp4_adapter::demux::looks_like_mp4(bytes) {
         return InputFormat::Mp4;
     }
 
@@ -100,9 +93,7 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> InputFormat {
     {
         match ext.as_str() {
             "flv" => return InputFormat::Flv,
-            "mp4" | "m4a" | "m4v" | "mov" | "fmp4" | "m4s" | "cmfv" | "cmfa" | "cmfs" | "cmf" => {
-                return InputFormat::Mp4;
-            }
+            e if mp4_adapter::Mp4FileKind::from_extension(e).is_some() => return InputFormat::Mp4,
             "h264" | "264" | "avc" => return InputFormat::AnnexBH264,
             "h265" | "265" | "hevc" => return InputFormat::AnnexBHevc,
             "ivf" => return InputFormat::Ivf,

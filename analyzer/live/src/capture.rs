@@ -7,7 +7,7 @@ use std::{
 use analyzer_core::{AnalysisSession, InputFormat};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
-    http::native::NativeHttp1Backend,
+    http::{HttpMediaRoute, native::NativeHttp1Backend},
     sink::{ClientControl, SequencedMediaFrame, SessionOptions},
     tap::{
         HttpBodyKind, ManifestKind, TapEvent, TapHandshakeEvent, TapQosEvent, TapSignalingEvent,
@@ -34,6 +34,7 @@ use httpfmp4_client::{
 use media_core::MediaFrame;
 use moq_client::client::{MoqClient, MoqClientConfig};
 use moq_client::errors::MoqClientError;
+use mp4_adapter::errors::Mp4AdapterError;
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
 use rtmp_client::errors::RtmpClientError;
 use rtsp_client::client::{RtspClient, RtspClientConfig};
@@ -69,30 +70,19 @@ impl LiveProtocol {
 
     pub fn from_url(raw: &str) -> LiveCaptureResult<(Self, InputFormat)> {
         let parsed = Url::parse(raw).map_err(|e| LiveCaptureError::InvalidUrl(e.to_string()))?;
-        let scheme = parsed.scheme().to_ascii_lowercase();
-        let path = parsed.path().to_ascii_lowercase();
-        match scheme.as_str() {
-            "http" | "https" => {
-                if scheme == "https" && (path == "/moq" || path.starts_with("/moq/")) {
-                    Ok((Self::Moq, InputFormat::Unknown))
-                } else if path.ends_with(".m3u8") || path.contains("/hls/") {
-                    Ok((Self::Hls, InputFormat::Mp4))
-                } else if path.ends_with(".mpd") || path.contains("/dash/") {
-                    Ok((Self::Dash, InputFormat::Mp4))
-                } else if path.contains("/fmp4/")
-                    || path.contains("/cmaf/")
-                    || path.ends_with("/cmaf")
-                    || path.ends_with(".mp4")
-                    || path.ends_with(".m4s")
-                    || path.ends_with(".fmp4")
-                    || path.ends_with(".cmfv")
-                    || path.ends_with(".cmfa")
-                {
+        match parsed.scheme() {
+            "http" | "https" => match HttpMediaRoute::from_url(&parsed) {
+                Some(HttpMediaRoute::MoqWebTransport) => Ok((Self::Moq, InputFormat::Unknown)),
+                Some(HttpMediaRoute::Hls) => Ok((Self::Hls, InputFormat::Mp4)),
+                Some(HttpMediaRoute::Dash) => Ok((Self::Dash, InputFormat::Mp4)),
+                Some(HttpMediaRoute::Cmaf | HttpMediaRoute::Fmp4) => {
                     Ok((Self::HttpFmp4, InputFormat::Mp4))
-                } else {
-                    Ok((Self::HttpFlv, InputFormat::Flv))
                 }
-            }
+                Some(HttpMediaRoute::Whip | HttpMediaRoute::Whep) => {
+                    Err(LiveCaptureError::UnsupportedWebRtc)
+                }
+                Some(HttpMediaRoute::Flv) | None => Ok((Self::HttpFlv, InputFormat::Flv)),
+            },
             "rtmp" | "rtmps" => Ok((Self::Rtmp, InputFormat::Unknown)),
             "rtsp" | "rtsps" => Ok((Self::Rtsp, InputFormat::Rtsp)),
             "moq" | "moqt" | "quic" | "wt" => Ok((Self::Moq, InputFormat::Unknown)),
@@ -627,6 +617,12 @@ impl LiveCaptureHandle {
                     .map(|_| ())
                     .or_else(|e| match e {
                         HttpFmp4ClientError::ClientUtils(ClientUtilsError::Cancelled) => Ok(()),
+                        HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::MissingMoov) => {
+                            Err(crate::errors::MISSING_INIT.to_owned())
+                        }
+                        HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::MissingMoof) => {
+                            Err(crate::errors::MISSING_FRAGMENT.to_owned())
+                        }
                         HttpFmp4ClientError::UnexpectedHttpStatus { status, .. }
                         | HttpFmp4ClientError::ClientUtils(ClientUtilsError::HttpStatus {
                             status,
@@ -1017,7 +1013,16 @@ mod tests {
             LiveProtocol::from_url("http://127.0.0.1:8000/live_stream/v1/live/demo.flv").unwrap(),
             (LiveProtocol::HttpFlv, InputFormat::Flv)
         );
-        for ext in [".fmp4", ".cmfv", ".cmfa"] {
+        assert_eq!(
+            LiveProtocol::from_url("https://host/live_stream/v1/hls/main.flv").unwrap(),
+            (LiveProtocol::HttpFlv, InputFormat::Flv)
+        );
+        assert_eq!(
+            LiveProtocol::from_url("https://host/dash/init.mp4?token=a.mpd").unwrap(),
+            (LiveProtocol::HttpFmp4, InputFormat::Mp4)
+        );
+        assert!(LiveProtocol::from_url("https://host/webrtc/v1/whep/live/s").is_err());
+        for ext in [".fmp4", ".cmfv", ".cmfa", ".cmf", ".cmfs"] {
             assert_eq!(
                 LiveProtocol::from_url(&format!("http://127.0.0.1:8000/live/demo{ext}")).unwrap(),
                 (LiveProtocol::HttpFmp4, InputFormat::Mp4)

@@ -68,6 +68,33 @@ fn chunked(bytes: &Bytes, split: Option<usize>, strip_transport: bool) -> Analys
 }
 
 #[test]
+fn direct_fragment_url_explains_the_required_input_without_echoing_the_url() {
+    let bytes = sample_fmp4();
+    let full = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    for (box_type, hint) in [
+        (*b"moof", crate::errors::MISSING_INIT),
+        (*b"mdat", crate::errors::MISSING_FRAGMENT),
+    ] {
+        let first = full
+            .packets
+            .iter()
+            .find(|p| full.mp4_box_type(p.id) == Some(box_type))
+            .unwrap();
+        let body = &bytes[first.byte_range.start..];
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let url = serve_http([header.as_bytes(), body].concat().into())
+            .replace("/secret-stream.flv?", "/hls/live/segment.m4s?");
+        let handle = LiveCaptureHandle::start(url).unwrap();
+        wait_for_eof(&handle);
+        assert_eq!(handle.status(), LiveStatus::Failed(hint.to_owned()));
+        assert!(handle.snapshot().frames.is_empty());
+    }
+}
+
+#[test]
 fn split_and_complete_mdat_expand_in_place_and_preserve_the_selected_sample() {
     let raw = sample_fmp4();
     let local = AnalysisSession::from_bytes("local.m4s", raw.clone(), None).unwrap();
@@ -235,6 +262,118 @@ fn timing_cells_select_the_requested_track_and_never_invent_timestamp_bytes() {
                 assert_eq!(node.span.effective_bits, 0);
             } else {
                 assert_ne!(node.span.effective_bits, 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn manifest_and_media_roles_survive_opaque_urls_and_ignored_ranges() {
+    let bytes = sample_fmp4();
+    let local = AnalysisSession::from_bytes("clip.m4s", bytes.clone(), None).unwrap();
+    let boundary = local
+        .packets
+        .iter()
+        .find(|p| local.mp4_box_type(p.id) == Some(*b"moof"))
+        .unwrap()
+        .byte_range
+        .start;
+    // This origin serves the entire file for both Range requests. The media
+    // view must contain each box once even with both copies on the wire.
+    let hls = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:VOD\n\
+         #EXT-X-MAP:URI=\"object\",BYTERANGE=\"{boundary}@0\"\n#EXTINF:2,\n\
+         #EXT-X-BYTERANGE:{}@{boundary}\nobject\n#EXT-X-ENDLIST\n",
+        bytes.len() - boundary
+    );
+    let dash = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT2S">
+        <Period id="0"><AdaptationSet id="0" contentType="video" mimeType="video/mp4">
+        <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init" media="$Number$"/>
+        <Representation id="v0" bandwidth="1000000"/>
+        </AdaptationSet></Period></MPD>"#;
+    for (path, manifest, target, init, media) in [
+        (
+            "/hls/live",
+            hls.as_str(),
+            InspectTarget::HlsPlaylist,
+            ("/hls/object", &bytes[..]),
+            ("/hls/object", &bytes[..]),
+        ),
+        (
+            "/dash/live",
+            dash,
+            InspectTarget::DashMpd,
+            ("/dash/init", &bytes[..boundary]),
+            ("/dash/1", &bytes[boundary..]),
+        ),
+    ] {
+        for strip_transport in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let capture = LiveCaptureHandle::start_with_options(
+                url,
+                CaptureOptions {
+                    strip_transport,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let responses = [(path, manifest.as_bytes()), init, media];
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    client_utils::http::serve_get_responses(listener, &responses),
+                    async {
+                        while !capture.status().is_terminal() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                );
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path} {:?}", capture.status()));
+            assert!(
+                matches!(capture.status(), LiveStatus::Stopped { .. }),
+                "{:?}",
+                capture.status()
+            );
+            let session = capture.snapshot();
+            assert_eq!(session.signaling.len(), 1);
+            let event = &session.signaling[0];
+            assert_eq!(event.inspect_target, target);
+            assert_eq!(session.signaling_text(event.id).unwrap(), manifest);
+            let stack = session.resolve_lineage(EntityAnchor::Signaling(event.id));
+            let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+            assert!(view.error_message.is_none(), "{:?}", view.error_message);
+            assert_eq!(session.transport.is_empty(), strip_transport);
+            assert_eq!(session.packets.len(), local.packets.len());
+            assert_eq!(session.frames.len(), local.frames.len());
+            for (p, expected) in session.packets.iter().zip(local.packets.iter()) {
+                assert_eq!(
+                    session.source.slice_bytes(p.byte_range.clone()).unwrap(),
+                    bytes.slice(expected.byte_range.clone())
+                );
+                let spans = session.http_media_spans(p.byte_range.clone());
+                if strip_transport {
+                    assert!(spans.is_empty());
+                } else {
+                    let rx = session.http_stream(HttpDirection::Rx).unwrap();
+                    let mut pos = p.byte_range.start;
+                    for span in spans {
+                        assert_eq!(pos, span.media.start);
+                        assert_eq!(
+                            &rx.as_slice()[span.wire],
+                            &session.source.as_slice()[span.media.clone()]
+                        );
+                        pos = span.media.end;
+                    }
+                    assert_eq!(pos, p.byte_range.end);
+                }
+            }
+            for f in &session.frames {
+                let rec = session.mp4_record(f.id).unwrap();
+                let expected = local.mp4_record(f.id).unwrap();
+                assert_eq!((rec.dts_ns, rec.pts_ns), (expected.dts_ns, expected.pts_ns));
+                assert_eq!(rec.init, expected.init);
             }
         }
     }

@@ -5,6 +5,57 @@ use url::Url;
 
 use crate::errors::{ClientUtilsError, ClientUtilsResult};
 
+/// The protocol suggested by an HTTP entry point. Child requests use the
+/// manifest's resource role, never extension-based detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMediaRoute {
+    Flv,
+    Fmp4,
+    /// A generic MP4/CMAF resource can be an upload or a download.
+    Cmaf,
+    Hls,
+    Dash,
+    Whip,
+    Whep,
+    MoqWebTransport,
+}
+
+impl HttpMediaRoute {
+    pub fn from_url(url: &Url) -> Option<Self> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let path = url.path().to_ascii_lowercase();
+        if url.scheme() == "https" && (path == "/moq" || path.starts_with("/moq/")) {
+            return Some(Self::MoqWebTransport);
+        }
+        if path.starts_with("/webrtc/v1/whip/") {
+            return Some(Self::Whip);
+        }
+        if path.starts_with("/webrtc/v1/whep/") {
+            return Some(Self::Whep);
+        }
+        // A concrete resource wins over directory names such as /hls/ or
+        // /dash/. The YAMS /fmp4/ endpoint is always egress-only.
+        Some(match path.rsplit_once('.').map(|(_, ext)| ext) {
+            Some("flv") => Self::Flv,
+            Some("m3u8") => Self::Hls,
+            Some("mpd") => Self::Dash,
+            _ if path.contains("/fmp4/") => Self::Fmp4,
+            Some(
+                "mp4" | "m4s" | "fmp4" | "cmfa" | "cmfv" | "cmfs" | "cmf" | "m4a" | "m4v" | "mov",
+            ) => Self::Cmaf,
+            _ if path.contains("/live_stream/") => Self::Flv,
+            _ if path.contains("/hls/") || path.ends_with("/hls") => Self::Hls,
+            _ if path.contains("/dash/") || path.ends_with("/dash") => Self::Dash,
+            _ if path.contains("/cmaf/") || path.ends_with("/cmaf") => Self::Cmaf,
+            _ if path.contains("/whip/") || path.ends_with("/whip") => Self::Whip,
+            _ if path.contains("/whep/") || path.ends_with("/whep") => Self::Whep,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
     Get,
@@ -245,6 +296,35 @@ pub fn redact_url_for_debug(url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_route_distinguishes_entry_points_from_files_and_ignores_secrets() {
+        use HttpMediaRoute::*;
+        for (path, expected) in [
+            ("/hls/live", Hls),
+            ("/dash", Dash),
+            ("/hls/v1/s/INIT.MP4", Cmaf),
+            ("/dash/v1/s/seg_1.m4s", Cmaf),
+            ("/dash/s.cmfs", Cmaf),
+            ("/fmp4/v1/live/s.mp4", Fmp4),
+            ("/cmaf/v1/live/s", Cmaf),
+            ("/cmaf/live/index.m3u8", Hls),
+            ("/hls/live/index.mpd", Dash),
+            ("/live_stream/v1/hls/s.flv", Flv),
+            ("/moq/live/s.mp4", MoqWebTransport),
+            ("/webrtc/v1/whip/hls/s.mp4", Whip),
+            ("/webrtc/v1/whep/dash/s", Whep),
+        ] {
+            let url = Url::parse(&format!("https://example.test{path}?name=a.flv#/dash/")).unwrap();
+            assert_eq!(HttpMediaRoute::from_url(&url), Some(expected), "{path}");
+        }
+        for url in [
+            "https://example.test/file?x=foo.mpd",
+            "rtsp://host/hls/s.mp4",
+        ] {
+            assert_eq!(HttpMediaRoute::from_url(&Url::parse(url).unwrap()), None);
+        }
+    }
 
     #[test]
     fn debug_omits_raw_targets_headers_and_payloads() {

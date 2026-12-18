@@ -321,9 +321,7 @@ impl Fmp4StreamDemuxEngine {
         if box_type == FourCC::MOOF {
             self.allow_optional_empty_mdat = false;
             if self.file_info.is_none() {
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "encountered moof before initialization moov in stream".into(),
-                ));
+                return Err(Mp4AdapterError::MissingMoov);
             }
             if self.pending_moof.is_some() {
                 return Err(Mp4AdapterError::InvalidFragment(
@@ -353,9 +351,7 @@ impl Fmp4StreamDemuxEngine {
                     self.allow_optional_empty_mdat = false;
                     return Ok(());
                 }
-                return Err(Mp4AdapterError::InvalidFragment(
-                    "encountered mdat before initialization moov / moof".into(),
-                ));
+                return Err(Mp4AdapterError::MissingMoof);
             };
             let info = self
                 .file_info

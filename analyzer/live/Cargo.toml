@@ -24,6 +24,7 @@ rtmp-client.workspace = true
 rtsp-client.workspace = true
 moq-client.workspace = true
 media-core.workspace = true
+mp4-adapter.workspace = true
 codec-common.workspace = true
 codec-opus.workspace = true
 wire-codec.workspace = true
@@ -32,5 +33,4 @@ wire-codec.workspace = true
 analyzer-app.workspace = true
 tempfile.workspace = true
 client-utils = { workspace = true, features = ["test-support"] }
-mp4-adapter.workspace = true
 analyzer-decode.workspace = true

@@ -465,7 +465,12 @@ impl Mp4Indexer {
                     id,
                     kind,
                     codec: codec.clone(),
-                    label: format!("{} · Track {}", codec.short_name(), source.track_id),
+                    label: format!(
+                        "{} · Track {} · moov #{}",
+                        codec.short_name(),
+                        source.track_id,
+                        init.0
+                    ),
                     timescale: 0,
                     decoder_config: None,
                     width: None,

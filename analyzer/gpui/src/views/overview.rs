@@ -289,7 +289,10 @@ fn source_strip(
 
 fn track_row(services: &AppServices, item: &OverviewTrack<'_>) -> impl IntoElement + use<> {
     let track = item.track;
-    let (icon, name, details) = track_type(track);
+    let (icon, name, mut details) = track_type(track);
+    if let Some(init) = item.initialization {
+        details.push_str(&format!("   ·   moov #{}", init.0));
+    }
     let color = match track.kind {
         TrackKind::Video => colors::field(),
         TrackKind::Audio => colors::audio(),

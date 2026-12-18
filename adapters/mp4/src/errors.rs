@@ -37,6 +37,11 @@ pub enum Mp4AdapterError {
     #[error("missing required moov box in MP4 file")]
     MissingMoov,
 
+    #[error(
+        "mdat without a preceding moof on a non-seekable input. Open a regular MP4 as a file or provide a fragmented stream"
+    )]
+    MissingMoof,
+
     #[error("invalid fragmented MP4 stream: {0}")]
     InvalidFragment(String),
 

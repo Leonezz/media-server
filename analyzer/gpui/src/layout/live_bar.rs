@@ -102,6 +102,15 @@ fn budget(usage: CaptureUsage) -> (u32, String) {
 // Never put free-form protocol errors (which may quote a signed URL or server
 // response) in a label or tooltip.
 fn failure_reason(error: &str) -> String {
+    match error {
+        analyzer_live::errors::MISSING_INIT => {
+            return "缺少 moov，请打开 HLS/DASH 清单或同时选择本地初始化段与媒体分片".into();
+        }
+        analyzer_live::errors::MISSING_FRAGMENT => {
+            return "缺少 moof，请在本地打开普通 MP4 或使用 fMP4 流".into();
+        }
+        _ => {}
+    }
     for prefix in [
         "HTTP-FLV request returned HTTP ",
         "HTTP-fMP4 request returned HTTP ",
@@ -739,6 +748,8 @@ mod tests {
         for invalid in ["", "not a URL", "ftp://example.org/private", "rtsp:///path"] {
             assert!(stream_protocol(invalid).is_none());
         }
+        assert!(failure_reason(analyzer_live::errors::MISSING_INIT).contains("moov"));
+        assert!(failure_reason(analyzer_live::errors::MISSING_FRAGMENT).contains("moof"));
         let error = failure_reason(&format!("Connection refused for {url}"));
         assert_eq!(error, "服务器拒绝连接");
         assert_eq!(

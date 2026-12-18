@@ -38,6 +38,8 @@ pub struct OverviewImages {
 
 pub struct OverviewTrack<'a> {
     pub track: &'a MediaTrack,
+    /// Distinguishes repeated MP4 track IDs across initialization segments.
+    pub initialization: Option<analyzer_core::PacketId>,
     pub records: usize,
     pub open: AppCommand,
 }
@@ -210,6 +212,11 @@ impl SessionState {
                 };
                 OverviewTrack {
                     track,
+                    initialization: records
+                        .first()
+                        .filter(|_| multiple)
+                        .and_then(|id| session.mp4_record(*id))
+                        .map(|r| r.init),
                     records: records.len(),
                     open,
                 }
