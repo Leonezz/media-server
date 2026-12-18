@@ -74,16 +74,12 @@ impl GenericFragmentComposer for RtpH264FragmentsBuffer {
                         && old.next_seq == header.sequence_number
                         && old.fragment[0] == nal_header
                 })
-                .ok_or_else(|| {
-                    RtpH264Error::SequenceFUPacketsFailed(
-                        "missing or discontinuous H.264 FU".into(),
-                    )
-                })?
+                .ok_or(RtpH264Error::FragmentGap)?
         };
         if state.fragment.len().saturating_add(payload.len()) > self.fragment_buffer_capacity {
-            return Err(RtpH264Error::SequenceFUPacketsFailed(
-                "H.264 FU exceeds reassembly capacity".into(),
-            ));
+            return Err(RtpH264Error::FragmentCapacity {
+                limit: self.fragment_buffer_capacity,
+            });
         }
         state.fragment.extend_from_slice(&payload);
         state.next_seq = header.sequence_number.wrapping_add(1);

@@ -16,6 +16,7 @@ use codec_common::audio::AudioCodecCommon;
 use tokio_util::bytes::{Bytes, BytesMut};
 use utils::random;
 use wire_codec::{ByteWriter, WireEncodeWith};
+use yams_diagnostics::{ContextError, Diagnostic, frame};
 
 #[derive(Debug)]
 pub struct RtpMpeg4GenericPacketPacketizer {
@@ -78,9 +79,7 @@ impl RtpMpeg4GenericPacketPacketizer {
         }
         let (Some(first), Some(last)) = (self.first_frame_timestamp, self.last_frame_timestamp)
         else {
-            return Err(RtpMpeg4Error::PacketizeToRtpFailed(
-                "missing frame timestamp".into(),
-            ));
+            return Err(RtpError::MissingTimestamp { codec: "aac" }.into());
         };
         let layout = AuHeaderLayout::try_from(&self.params)?;
         let mut header = self.rtp_header.clone();
@@ -157,7 +156,16 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
     fn build(&mut self) -> Result<Vec<RtpTrivialPacket>, RtpError> {
         let packets = self.build_packets().map_err(|error| match error {
             RtpMpeg4Error::RtpError(error) => error,
-            other => RtpError::Mpeg4PacketizationFailed(other.to_string()),
+            other => {
+                let frame = frame!(
+                    "rtp.mpeg4_packetize",
+                    mtu = self.mtu,
+                    units = self.access_units.len()
+                )
+                .with_reason(other.diagnostic());
+                ContextError::with_frame(other, frame)
+                    .into_variant(RtpError::Mpeg4PacketizationFailed)
+            }
         })?;
         if let Some(last) = packets.last() {
             self.rtp_header.sequence_number = last.header.sequence_number.wrapping_add(1);
@@ -170,25 +178,12 @@ impl RtpTrivialPacketPacketizer for RtpMpeg4GenericPacketPacketizer {
         &mut self,
         item: crate::packet::packetizer::RtpPacketizerItem,
     ) -> Result<(), RtpError> {
-        match item {
-            crate::packet::packetizer::RtpPacketizerItem::Audio(audio_item) => match audio_item {
-                crate::packet::packetizer::RtpPacketizerAudioItem::AAC(mpeg4_item) => {
-                    self.access_units.extend(mpeg4_item.access_units);
-                    Ok(())
-                }
-                crate::packet::packetizer::RtpPacketizerAudioItem::Opus(_) => {
-                    Err(RtpError::Mpeg4PacketizationFailed(
-                        "opus audio item is not supported by mpeg4-generic packetizer".to_string(),
-                    ))
-                }
-            },
-            _ => {
-                debug_assert!(false, "only mpeg4 audio item is supported");
-                Err(RtpError::Mpeg4PacketizationFailed(
-                    "only mpeg4 audio item is supported".to_string(),
-                ))
-            }
-        }
+        use crate::packet::packetizer::{RtpPacketizerAudioItem, RtpPacketizerItem};
+        let RtpPacketizerItem::Audio(RtpPacketizerAudioItem::AAC(item)) = item else {
+            return Err(RtpError::WrongPacketizer { expected: "aac" });
+        };
+        self.access_units.extend(item.access_units);
+        Ok(())
     }
 
     fn set_rtp_header(&mut self, mut header: RtpHeader) {
@@ -282,7 +277,14 @@ mod tests {
         assert_eq!(packets.len(), 3);
         let mut sequence = RtpMpeg4GenericSequencer::new(params.clone(), 22, 1);
         sequence.enqueue(packets[0].clone()).unwrap();
-        assert!(sequence.enqueue(packets[2].clone()).is_err());
+        let error = sequence.enqueue(packets[2].clone()).unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<RtpMpeg4Error>(&error),
+            Some(RtpMpeg4Error::InvalidFragment)
+        ));
+        let report = yams_diagnostics::DiagnosticReport::capture(&error);
+        assert_eq!(report.code(), "rtp.mpeg4_fragment");
+        assert_eq!(report.frames()[0].operation(), "rtp.mpeg4_sequence");
         assert!(sequence.try_dump().is_empty());
         let mut small = RtpMpeg4GenericSequencer::new(params, 21, 1);
         assert!(small.enqueue(packets[0].clone()).is_err());

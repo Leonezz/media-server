@@ -349,10 +349,7 @@ impl RtpIngestTrackEngine {
         rtpmap: &RtpMap,
         fmtp: Option<&FormatParameters>,
     ) -> RtpAdapterResult<(Box<dyn RtpBufferedSequencer + Send>, Option<MediaFrame>)> {
-        let codec = rtpmap
-            .encoding_name
-            .parse::<RtpCodec>()
-            .map_err(|_| RtpAdapterError::UnsupportedEncoding(rtpmap.encoding_name.clone()))?;
+        let codec = rtpmap.encoding_name.parse::<RtpCodec>()?;
         match codec {
             RtpCodec::Video(RtpVideoCodec::H264) => {
                 if !matches!(media_type, SDPMediaType::Video) {
@@ -648,10 +645,9 @@ impl RtpEgressTrackEngine {
                     | codec_common::audio::AudioCodecCommon::AAC
             )
         {
-            return Err(RtpAdapterError::UnsupportedEncoding(format!(
-                "{:?}",
-                frame_info.codec_id
-            )));
+            return Err(
+                rtp_formats::errors::RtpError::UnsupportedAudioCodec(frame_info.codec_id).into(),
+            );
         }
         let bytes = frame.payload_bytes_len();
         if bytes > MAX_SAMPLE_BYTES

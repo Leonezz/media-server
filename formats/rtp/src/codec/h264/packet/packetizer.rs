@@ -23,6 +23,7 @@ use codec_h264::nalu_type::NALUType;
 use num::ToPrimitive;
 use std::cmp;
 use utils::random::{random_u16, random_u32};
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 const DEFAULT_MTU: usize = 1455;
 
@@ -76,13 +77,12 @@ impl RtpH264PacketPacketizer {
         }
     }
 
-    pub fn packetization_mode(&mut self, mode: PacketizationMode) -> &mut Self {
+    pub fn packetization_mode(&mut self, mode: PacketizationMode) -> RtpH264Result<&mut Self> {
         if mode == PacketizationMode::Interleaved {
-            tracing::error!("Interleaved packetization mode is not supported");
-            return self;
+            return Err(RtpH264Error::UnsupportedPacketizationMode(mode));
         }
         self.packetization_mode = mode;
-        self
+        Ok(self)
     }
 
     pub fn mtu(&mut self, mtu: usize) -> &mut Self {
@@ -111,11 +111,10 @@ impl RtpH264PacketPacketizer {
             if let Ok(res) = self.packetize_single_nalu(item.clone()) {
                 result.push(res);
             } else if matches!(self.packetization_mode, PacketizationMode::SingleNalu) {
-                return Err(RtpH264Error::InvalidPacketizationMode(format!(
-                    "cannot packetize nalu {:?} of size {} in single nalu mode",
-                    item.header,
-                    item.encoded_len()
-                )));
+                return Err(RtpH264Error::ParameterSetTooLarge {
+                    bytes: item.encoded_len(),
+                    mtu: self.mtu,
+                });
             } else {
                 result.extend(self.packetize_fragmented_nalu(item)?);
             }
@@ -300,18 +299,20 @@ impl RtpH264PacketPacketizer {
 
 impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
     fn build(&mut self) -> Result<Vec<RtpTrivialPacket>, RtpError> {
+        let (Some(first), Some(last)) = (self.first_frame_timestamp, self.last_frame_timestamp)
+        else {
+            return Err(RtpError::MissingTimestamp { codec: "h264" });
+        };
         let packets = self
             .make_packets()
-            .map_err(|e| RtpError::H264PacketizationFailed(format!("{}", e)))?;
+            .ctx(RtpError::H264PacketizationFailed, |e| {
+                frame!("rtp.h264_packetize", mtu = self.mtu).with_reason(e.diagnostic())
+            })?;
         let packets_cnt = packets.len();
 
         let mut header = self.rtp_header().clone();
-        header.timestamp = rtp_timestamp_from_pts_ns(
-            self.last_frame_timestamp.unwrap(),
-            self.first_frame_timestamp.unwrap(),
-            self.rtp_timestamp_base,
-            self.rtp_clockrate,
-        );
+        header.timestamp =
+            rtp_timestamp_from_pts_ns(last, first, self.rtp_timestamp_base, self.rtp_clockrate);
         let mut result = vec![];
         for (idx, item) in packets.into_iter().enumerate() {
             header.marker = idx == packets_cnt - 1;
@@ -320,11 +321,8 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
                 payload: item,
             }
             .try_into()
-            .map_err(|err| {
-                RtpError::H264PacketizationFailed(format!(
-                    "convert to trivial packet failed: {}",
-                    err
-                ))
+            .ctx(RtpError::H264PacketizationFailed, |e: &RtpH264Error| {
+                frame!("rtp.h264_encode", idx).with_reason(e.diagnostic())
             })?;
             header.sequence_number = header.sequence_number.wrapping_add(1);
             result.push(trivial_packet);
@@ -361,12 +359,7 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
                 }
                 Ok(())
             }
-            _ => {
-                debug_assert!(false, "only h264 video item is supported");
-                Err(RtpError::H264PacketizationFailed(
-                    "only h264 video item is supported".to_string(),
-                ))
-            }
+            _ => Err(RtpError::WrongPacketizer { expected: "h264" }),
         }
     }
 
@@ -389,4 +382,27 @@ impl RtpTrivialPacketPacketizer for RtpH264PacketPacketizer {
     fn rtp_header(&self) -> &RtpHeader {
         &self.header
     }
+}
+
+#[test]
+fn invalid_mode_and_missing_timestamp_leave_packetizer_ready_to_retry() {
+    use wire_codec::WireDecode;
+    let mut packetizer = RtpH264PacketPacketizer::default();
+    assert!(matches!(
+        packetizer.packetization_mode(PacketizationMode::Interleaved),
+        Err(RtpH264Error::UnsupportedPacketizationMode(
+            PacketizationMode::Interleaved
+        ))
+    ));
+    assert_eq!(packetizer.packetization_mode, PacketizationMode::SingleNalu);
+    packetizer.nalu(NalUnit::decode_exact(&[0x61_u8, 0x80][..]).unwrap());
+    let seq = packetizer.rtp_header().sequence_number;
+    assert!(matches!(
+        packetizer.build(),
+        Err(RtpError::MissingTimestamp { codec: "h264" })
+    ));
+    packetizer.set_frame_timestamp_ns(0);
+    let packets = packetizer.build().unwrap();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].header.sequence_number, seq);
 }

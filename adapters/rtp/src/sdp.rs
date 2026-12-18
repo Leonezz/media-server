@@ -193,16 +193,11 @@ impl RtpTrackSpec {
         map: &RtpMap,
         fmtp: Option<&FormatParameters>,
     ) -> RtpAdapterResult<RtpCodec> {
-        let invalid = || {
-            RtpAdapterError::InvalidMediaConfiguration(format!(
-                "invalid RTP payload mapping for PT {} ({})",
-                map.payload_type, map.encoding_name
-            ))
+        let invalid = || RtpAdapterError::InvalidMapping {
+            payload_type: map.payload_type,
+            clock_rate: map.clock_rate,
         };
-        let codec = map
-            .encoding_name
-            .parse::<RtpCodec>()
-            .map_err(|_| RtpAdapterError::UnsupportedEncoding(map.encoding_name.clone()))?;
+        let codec = map.encoding_name.parse::<RtpCodec>()?;
         if map.payload_type > 127
             || map.clock_rate == 0
             || map.clock_rate > u64::from(u32::MAX)

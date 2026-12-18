@@ -567,6 +567,7 @@ pub struct RtpAv1Sequencer {
     current_tu: Option<InProgressAv1TemporalUnit>,
     cached_seq: Option<(Av1SequenceHeader, Av1Obu)>,
     budget: crate::packet::sequencer::ReassemblyBudget,
+    fragment_gaps: yams_diagnostics::FailureCount,
     ready: Vec<RtpBufferItem>,
 }
 
@@ -578,6 +579,7 @@ impl RtpAv1Sequencer {
             current_tu: None,
             cached_seq: None,
             budget: Default::default(),
+            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -589,6 +591,7 @@ impl RtpAv1Sequencer {
             current_tu: None,
             cached_seq: None,
             budget: Default::default(),
+            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -600,6 +603,7 @@ impl RtpAv1Sequencer {
             current_tu: None,
             cached_seq: None,
             budget: Default::default(),
+            fragment_gaps: Default::default(),
             ready: Vec::new(),
         }
     }
@@ -695,8 +699,11 @@ impl RtpAv1Sequencer {
                                 frag.buf.freeze(),
                             )?;
                         }
-                    } else {
+                    } else if let Some(count) = self.fragment_gaps.record() {
                         tracing::debug!(
+                            operation = "rtp.av1_sequence",
+                            code = "rtp.fragment_gap",
+                            count,
                             expected_seq = frag.last_seq.wrapping_add(1),
                             got_seq = pkt.header.sequence_number,
                             "dropping incomplete AV1 OBU fragment due to missing RTP sequence"

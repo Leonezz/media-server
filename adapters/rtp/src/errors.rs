@@ -19,8 +19,8 @@ pub enum RtpAdapterError {
     Sdp(#[from] SDPError),
     #[error("codec common error: {0}")]
     CodecCommon(#[from] CodecCommonError),
-    #[error("unsupported rtp encoding name: {0}")]
-    UnsupportedEncoding(String),
+    #[error("invalid RTP payload mapping for PT {payload_type} at {clock_rate} Hz")]
+    InvalidMapping { payload_type: u8, clock_rate: u64 },
     #[error("a previous RTP sample is still pending")]
     PendingSample,
     #[error("RTP sample exceeds packetization limits")]
@@ -36,10 +36,13 @@ impl Diagnostic for RtpAdapterError {
         Some(match self {
             Self::Rtp(e) => return e.diagnostic(),
             Self::H264Sdp(_) => reason!("rtp.fmtp", codec = "h264"),
-            Self::Mpeg4Sdp(_) => reason!("rtp.fmtp", codec = "mpeg4-generic"),
+            Self::Mpeg4Sdp(e) => return e.diagnostic(),
             Self::Sdp(e) => return e.diagnostic(),
             Self::CodecCommon(e) => return e.diagnostic(),
-            Self::UnsupportedEncoding(_) => reason!("rtp.unsupported_encoding"),
+            Self::InvalidMapping {
+                payload_type,
+                clock_rate,
+            } => reason!("rtp.mapping", pt = *payload_type, clock_rate = *clock_rate),
             Self::PendingSample => reason!("rtp.sample_pending"),
             Self::SampleTooLarge => reason!("rtp.sample_limit"),
             Self::BatchTooSmall(bytes) => reason!("rtp.batch_capacity", required = *bytes),

@@ -1,3 +1,5 @@
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame};
+
 use super::RtpH264Packet;
 use crate::codec::h264::aggregation::{AggregatedPayload, AggregationPacketType};
 use crate::codec::h264::packet::sequencer::fragments::RtpH264FragmentsBufferItem;
@@ -86,6 +88,7 @@ const DEFAULT_FRAGMENT_BUFFER_CAPACITY: usize =
 pub struct RtpH264Sequencer {
     budget: crate::packet::sequencer::ReassemblyBudget,
     buffer_capacity: usize,
+    evictions: FailureCount,
     decode_order_number_cycles: usize,
     packetization_mode: PacketizationMode,
     decoder_buffer: VecDeque<RtpH264BufferItem>,
@@ -103,14 +106,10 @@ impl RtpH264Sequencer {
         initial_sps: Option<Sps>,
         initial_pps: Option<Pps>,
     ) -> Self {
-        tracing::info!(
-            "creating h264 rtp sequencer with: {}, {:?}",
-            packetization_mode,
-            de_interleaving_parameters
-        );
         Self {
             budget: Default::default(),
             buffer_capacity: DEFAULT_BUFFER_CAPACITY,
+            evictions: FailureCount::default(),
             fragments_buffer: Some(RtpH264FragmentsBuffer::new(
                 DEFAULT_FRAGMENT_BUFFER_CAPACITY,
             )),
@@ -153,11 +152,16 @@ impl RtpH264Sequencer {
         }
 
         if self.decoder_buffer.len() >= self.buffer_capacity {
-            let dropped = self.decoder_buffer.pop_front();
-            tracing::warn!(
-                "dropped item from rtp h264 sequencer because of capacity exceed: {:?}",
-                dropped
-            );
+            self.decoder_buffer.pop_front();
+            if let Some(count) = self.evictions.record() {
+                tracing::warn!(
+                    operation = "rtp.h264_sequence",
+                    code = "rtp.decoder_capacity",
+                    capacity = self.buffer_capacity,
+                    count,
+                    "Discarding oldest buffered H.264 item"
+                );
+            }
         }
 
         self.decoder_buffer.push_back(item);
@@ -182,13 +186,6 @@ impl RtpH264Sequencer {
         rtp_header: RtpHeader,
         packet: AggregationNalUnits,
     ) -> RtpH264Result<()> {
-        let _span = tracing::debug_span!(
-            "on_aggregated_packet",
-            rtp_sequence_number = rtp_header.sequence_number,
-            rtp_timestamp = rtp_header.timestamp,
-            rtp_payload_type = rtp_header.payload_type(),
-        )
-        .entered();
         match packet.payload {
             AggregatedPayload::StapA(stap_a_packet) => {
                 let item = RtpH264BufferItem::new(
@@ -290,61 +287,25 @@ impl RtpH264Sequencer {
     }
 
     fn check_packet(&self, packet: &RtpH264Packet) -> RtpH264Result<()> {
-        match &packet.payload {
-            RtpH264NalUnit::SingleNalu(_) => {
-                if self.packetization_mode == PacketizationMode::Interleaved {
-                    return Err(RtpH264Error::UnexpectedPacketType(format!(
-                        "got single nalu packet while in Interleaved packetization mode, header: {:?}",
-                        packet.header
-                    )));
-                }
-            }
-            RtpH264NalUnit::Aggregated(aggregated) => match &aggregated.header.aggregate_type {
+        use PacketizationMode::{Interleaved, NonInterleaved, SingleNalu};
+        let mode = self.packetization_mode;
+        let (kind, allowed) = match &packet.payload {
+            RtpH264NalUnit::SingleNalu(_) => ("single", mode != Interleaved),
+            RtpH264NalUnit::Aggregated(packet) => match packet.header.aggregate_type {
                 AggregationPacketType::MTAP16 | AggregationPacketType::MTAP24 => {
-                    if self.packetization_mode != PacketizationMode::Interleaved {
-                        return Err(RtpH264Error::UnexpectedPacketType(format!(
-                            "got mtap packet while not in Interleaved packetization mode, mode: {}, header: {:?}",
-                            self.packetization_mode, packet.header
-                        )));
-                    }
+                    ("mtap", mode == Interleaved)
                 }
-                AggregationPacketType::STAPA => {
-                    if self.packetization_mode != PacketizationMode::NonInterleaved {
-                        return Err(RtpH264Error::UnexpectedPacketType(format!(
-                            "got stap-A packet while not in NonInterleaved mode, mode: {}, header: {:?}",
-                            self.packetization_mode, packet.header
-                        )));
-                    }
-                }
-                AggregationPacketType::STAPB => {
-                    if self.packetization_mode != PacketizationMode::Interleaved {
-                        return Err(RtpH264Error::UnexpectedPacketType(format!(
-                            "got stap-B packet while not in Interleaved mode, mode: {}, header: {:?}",
-                            self.packetization_mode, packet.header
-                        )));
-                    }
-                }
+                AggregationPacketType::STAPA => ("stap-a", mode == NonInterleaved),
+                AggregationPacketType::STAPB => ("stap-b", mode == Interleaved),
             },
-            RtpH264NalUnit::Fragmented(fragmented) => match &fragmented {
-                FragmentedUnit::FuA(_) => {
-                    if self.packetization_mode == PacketizationMode::SingleNalu {
-                        return Err(RtpH264Error::UnexpectedPacketType(format!(
-                            "got fu-A packet while in SingleNalu mode, header: {:?}",
-                            packet.header
-                        )));
-                    }
-                }
-                FragmentedUnit::FuB(_) => {
-                    if self.packetization_mode != PacketizationMode::Interleaved {
-                        return Err(RtpH264Error::UnexpectedPacketType(format!(
-                            "got fu-B packet while not in Interleaved mode, mode: {}, header: {:?}",
-                            self.packetization_mode, packet.header
-                        )));
-                    }
-                }
-            },
+            RtpH264NalUnit::Fragmented(FragmentedUnit::FuA(_)) => ("fu-a", mode != SingleNalu),
+            RtpH264NalUnit::Fragmented(FragmentedUnit::FuB(_)) => ("fu-b", mode == Interleaved),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(RtpH264Error::UnexpectedPacketType { kind, mode })
         }
-        Ok(())
     }
 
     pub fn on_packet(&mut self, packet: RtpH264Packet) -> RtpH264Result<()> {
@@ -384,13 +345,16 @@ impl RtpBufferedSequencer for RtpH264Sequencer {
             self.timestamp_grouper = Some(TimestampGrouper::new());
             return Err(error);
         }
+        let sequence = packet.header.sequence_number;
         let h264_packet: RtpH264Packet = packet
             .try_into()
-            .map_err(|err| RtpError::H264SequenceFailed(format!("{}", err)))?;
-
+            .ctx(RtpError::H264SequenceFailed, |e: &RtpH264Error| {
+                frame!("rtp.h264_decode", sequence).with_reason(e.diagnostic())
+            })?;
         self.on_packet(h264_packet)
-            .map_err(|err| RtpError::H264SequenceFailed(format!("{}", err)))?;
-        Ok(())
+            .ctx(RtpError::H264SequenceFailed, |e| {
+                frame!("rtp.h264_sequence", sequence).with_reason(e.diagnostic())
+            })
     }
 
     fn try_dump(&mut self) -> Vec<crate::packet::sequencer::RtpBufferItem> {
@@ -427,9 +391,19 @@ fn fu_gaps_and_source_changes_cannot_splice_frames() {
         None,
     );
     seq.enqueue(packet(1, 1, false)).unwrap();
-    assert!(seq.enqueue(packet(1, 3, true)).is_err());
+    let gap = seq.enqueue(packet(1, 3, true)).unwrap_err();
+    assert_eq!(gap.diagnostic().unwrap().code(), "rtp.sequence_gap");
     seq.enqueue(packet(1, 4, false)).unwrap();
-    assert!(seq.enqueue(packet(2, 5, true)).is_err());
+    // A source change starts a fresh access unit but cannot complete the old FU.
+    let error = seq.enqueue(packet(2, 5, true)).unwrap_err();
+    assert!(matches!(
+        yams_diagnostics::find_source::<RtpH264Error>(&error),
+        Some(RtpH264Error::FragmentGap)
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "rtp.h264_fragment_gap");
+    assert_eq!(report.frames()[0].operation(), "rtp.h264_sequence");
+    assert!(report.to_string().contains("sequence=5"));
     assert!(seq.try_dump().is_empty());
     seq.enqueue(packet(2, u16::MAX, false)).unwrap();
     seq.enqueue(packet(2, 0, true)).unwrap();

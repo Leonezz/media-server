@@ -111,9 +111,7 @@ impl GenericSequencer for DeInterleavingBuffer {
     type Error = RtpError;
     fn enqueue(&mut self, packet: Self::In) -> Result<(), Self::Error> {
         if packet.decode_order_number.is_none() {
-            return Err(RtpError::H264SequenceFailed(
-                "missing interleaved decoding order number".into(),
-            ));
+            return Err(RtpError::MissingDecodeOrderNumber);
         }
         let limit = self
             .parameters

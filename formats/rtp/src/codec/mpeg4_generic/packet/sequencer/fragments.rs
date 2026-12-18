@@ -34,8 +34,7 @@ impl GenericFragmentComposer for RtpMpeg4GenericFragmentationBuffer {
     type Out = RtpMpeg4GenericBufferItem;
     fn enqueue(&mut self, packet: Self::In) -> Result<Option<Self::Out>, Self::Error> {
         let (rtp_header, packet) = packet;
-        let reject =
-            || RtpMpeg4Error::UnexpectedFragmentPacket("invalid fragmented AAC access unit".into());
+        let reject = || RtpMpeg4Error::InvalidFragment;
         let previous = self.current.take();
         let declared = packet
             .header

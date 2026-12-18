@@ -14,6 +14,7 @@ use fragments::RtpMpeg4GenericFragmentationBuffer;
 use tokio_util::either::Either;
 use utils::traits::buffer::{GenericFragmentComposer, GenericSequencer};
 use wire_codec::WireDecodeWith;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 pub mod de_interleaving;
 pub mod fragments;
@@ -60,14 +61,7 @@ impl RtpMpeg4GenericSequencer {
                 self.on_access_units(packet.rtp_header, vec![packet.access_unit])?;
             }
         } else {
-            tracing::error!(
-                "got fragment packet while fragmentation is not enabled: {}",
-                self.params
-            );
-            return Err(RtpMpeg4Error::UnexpectedFragmentPacket(format!(
-                "got fragment packet while fragmentation is not enabled: {}",
-                self.params
-            )));
+            return Err(RtpMpeg4Error::FragmentationDisabled);
         }
 
         Ok(())
@@ -90,55 +84,51 @@ impl RtpMpeg4GenericSequencer {
         self.de_interleaving_buffer.enqueue(to_buffer_items())?;
         Ok(())
     }
+    fn process(&mut self, packet: RtpMpeg4GenericPacket) -> RtpMpeg4Result<()> {
+        let actual = packet
+            .au_header_section
+            .as_ref()
+            .map_or(0, |section| section.headers().len());
+        if actual == 0 {
+            return Err(RtpMpeg4Error::MissingAuHeaders);
+        }
+        match packet.au_section.access_units_or_fragment {
+            Either::Left(aus) => {
+                if aus.len() != actual {
+                    return Err(RtpMpeg4Error::AuHeaderCount {
+                        expected: aus.len(),
+                        actual,
+                    });
+                }
+                self.on_access_units(packet.header, aus)
+            }
+            Either::Right(frag) => {
+                if actual != 1 {
+                    return Err(RtpMpeg4Error::AuHeaderCount {
+                        expected: 1,
+                        actual,
+                    });
+                }
+                self.on_fragmented(packet.header, frag)
+            }
+        }
+    }
 }
 
 impl RtpBufferedSequencer for RtpMpeg4GenericSequencer {
-    fn enqueue(
-        &mut self,
-        packet: crate::packet::RtpTrivialPacket,
-    ) -> Result<(), crate::errors::RtpError> {
+    fn enqueue(&mut self, packet: crate::packet::RtpTrivialPacket) -> Result<(), RtpError> {
+        let sequence = packet.header.sequence_number;
         let packet = RtpMpeg4GenericPacket::decode_with_exact(
             packet.payload,
             (&self.params, &packet.header),
         )
-        .map_err(|err| RtpError::Mpeg4SequenceFailed(format!("{}", err)))?;
-
-        let au_headers = packet
-            .au_header_section
-            .as_ref()
-            .map(|item| item.headers())
-            .unwrap_or_default();
-        if au_headers.is_empty() {
-            return Err(RtpError::Mpeg4SequenceFailed(
-                "invalid mpeg4 rtp packet: no au header found".to_owned(),
-            ));
-        }
-
-        match packet.au_section.access_units_or_fragment {
-            Either::Left(aus) => {
-                if aus.len() != au_headers.len() {
-                    return Err(RtpError::Mpeg4SequenceFailed(format!(
-                        "au headers count {} and au count {} mismatch",
-                        au_headers.len(),
-                        aus.len()
-                    )));
-                }
-                self.on_access_units(packet.header, aus)
-                    .map_err(|err| RtpError::Mpeg4SequenceFailed(format!("{}", err)))?;
-            }
-            Either::Right(frag) => {
-                if au_headers.len() != 1 {
-                    return Err(RtpError::Mpeg4SequenceFailed(format!(
-                        "{} au headers found for fragment packet",
-                        au_headers.len()
-                    )));
-                }
-                self.on_fragmented(packet.header, frag)
-                    .map_err(|err| RtpError::Mpeg4SequenceFailed(format!("{}", err)))?;
-            }
-        }
-
-        Ok(())
+        .ctx(RtpError::Mpeg4SequenceFailed, |e| {
+            frame!("rtp.mpeg4_decode", sequence).with_reason(e.diagnostic())
+        })?;
+        self.process(packet)
+            .ctx(RtpError::Mpeg4SequenceFailed, |e| {
+                frame!("rtp.mpeg4_sequence", sequence).with_reason(e.diagnostic())
+            })
     }
 
     fn try_dump(&mut self) -> Vec<crate::packet::sequencer::RtpBufferItem> {
