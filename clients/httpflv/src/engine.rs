@@ -24,6 +24,7 @@ use flv_formats::{
 use smallvec::smallvec;
 use tokio_util::bytes::BytesMut;
 use wire_codec::{WireDecode, WireFrame};
+use yams_diagnostics::{ResultExt, frame, reason};
 
 use crate::errors::{HttpFlvClientError, HttpFlvClientResult};
 
@@ -211,7 +212,16 @@ impl FlvStreamDemuxEngine {
                 None
             };
 
-            let tag = FLVTag::decode_exact(raw_tag)?;
+            let tag = FLVTag::decode_exact(raw_tag).ctx(HttpFlvClientError::FlvFormat, |_| {
+                frame!(
+                    "httpflv.decode_tag",
+                    tag_number = self.tags_received + 1,
+                    data_size,
+                    tag_type = raw_tag_type,
+                    stream_id = raw_stream_id
+                )
+                .with_reason(reason!("flv.invalid_tag"))
+            })?;
             let timestamp_ms = tag.tag_header.timestamp;
             let unit_id = self.sequencer.next_unit_id();
             self.tags_received += 1;
@@ -234,7 +244,20 @@ impl FlvStreamDemuxEngine {
                 );
             }
 
-            let frames = flv_adapter::flv_tag_to_media_frames(tag, &mut self.adapter_state)?;
+            let frames = flv_adapter::flv_tag_to_media_frames(tag, &mut self.adapter_state).ctx(
+                HttpFlvClientError::FlvAdapter,
+                |_| {
+                    frame!(
+                        "httpflv.demux_tag",
+                        tag_number = self.tags_received,
+                        data_size,
+                        tag_type = raw_tag_type,
+                        stream_id = raw_stream_id,
+                        timestamp_ms
+                    )
+                    .with_reason(reason!("flv.demux"))
+                },
+            )?;
             for mut frame in frames {
                 frame.set_ingested_at(now);
                 let frame_seq = self.sequencer.next_frame_seq();
@@ -340,6 +363,81 @@ mod tests {
             writer.write_u32_be(prev);
         }
         buf.freeze()
+    }
+
+    #[test]
+    fn truncated_avc_reports_tag_track_byte_offset_and_concrete_cause() {
+        use wire_codec::WireCodecError;
+        use yams_diagnostics::{DiagnosticReport, Value, find_source};
+
+        for (track_id, dts_ms, prefix, width) in [(7, 42_000, 0xfc, 1), (9, 90_000, 0xfd, 2)] {
+            let config = [
+                0x96, 0, b'a', b'v', b'c', b'1', track_id, 1, 0x42, 0, 0x1e, prefix, 0xe0, 0,
+            ];
+            let mut video = vec![0x96, 3, b'a', b'v', b'c', b'1', track_id];
+            if width == 2 {
+                video.push(0);
+            }
+            video.extend([4, 0x65, 1, 2]); // Declared four bytes, only three available.
+            let mut wire = BytesMut::new();
+            let mut writer = ByteWriter::new(&mut wire);
+            FLVHeader::new(false, true).encode(&mut writer).unwrap();
+            writer.write_u32_be(0);
+            for (timestamp, payload) in [(0, config.as_slice()), (dts_ms, video.as_slice())] {
+                FLVTagHeader {
+                    tag_type: FLVTagType::Video,
+                    timestamp,
+                    data_size: payload.len() as u32,
+                    filter_enabled: false,
+                }
+                .encode(&mut writer)
+                .unwrap();
+                writer.write_slice(payload);
+                writer.write_u32_be(11 + payload.len() as u32);
+            }
+            let mut engine = FlvStreamDemuxEngine::default();
+            let mut out = Vec::new();
+            let error = engine
+                .push_bytes(&wire, Instant::now(), &mut NoopTap, &mut out)
+                .unwrap_err();
+            assert!(matches!(error, HttpFlvClientError::FlvAdapter(_)));
+            assert_eq!(
+                (engine.tags_received(), engine.frames_emitted(), out.len()),
+                (2, 1, 1)
+            );
+            assert!(matches!(
+                find_source::<WireCodecError>(&error),
+                Some(WireCodecError::UnexpectedEof {
+                    needed: 4,
+                    remaining: 3,
+                    ..
+                })
+            ));
+            let report = DiagnosticReport::capture(&error);
+            assert_eq!(report.code(), "wire.unexpected_eof");
+            assert!(report.reason().unwrap().origin().is_some());
+            let [tag, video, split] = report.frames() else {
+                panic!("{report}")
+            };
+            assert_eq!(tag.operation(), "httpflv.demux_tag");
+            assert_eq!(video.operation(), "flv.decode_video");
+            assert_eq!(split.operation(), "codec.split_nalus");
+            for (frame, key, expected) in [
+                (tag, "tag_number", 2),
+                (video, "track_id", u64::from(track_id)),
+                (video, "dts_ms", u64::from(dts_ms)),
+                (split, "len_bytes", width),
+                (split, "byte_offset", width),
+            ] {
+                assert!(
+                    frame
+                        .fields()
+                        .iter()
+                        .any(|field| field.key == key && field.value == Value::Unsigned(expected)),
+                    "{key} in {report}"
+                );
+            }
+        }
     }
 
     #[test]

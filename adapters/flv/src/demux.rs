@@ -14,6 +14,7 @@ use media_core::MediaFrame;
 use smallvec::{SmallVec, smallvec};
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecodeWith;
+use yams_diagnostics::{Diagnostic, ResultExt, find_source, frame};
 
 use crate::{
     errors::{FlvAdapterError, FlvAdapterResult},
@@ -97,7 +98,19 @@ impl FlvDemuxState {
             timestamp,
             filter_enabled: false,
         };
-        let body_with_filter = FLVTagBodyWithFilter::decode_with_exact(payload, &tag_header)?;
+        let body_with_filter = FLVTagBodyWithFilter::decode_with_exact(payload, &tag_header).ctx(
+            FlvAdapterError::DecodeBody,
+            |err| {
+                frame!(
+                    "flv.decode_body",
+                    timestamp_ms = timestamp,
+                    payload_bytes = tag_header.data_size
+                )
+                .with_reason(
+                    find_source::<wire_codec::WireCodecError>(err).and_then(Diagnostic::diagnostic),
+                )
+            },
+        )?;
         flv_tag_to_media_frames(
             FLVTag {
                 tag_header,

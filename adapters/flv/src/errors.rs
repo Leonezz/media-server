@@ -1,8 +1,25 @@
 use std::io;
 use thiserror::Error;
+use yams_diagnostics::with_context;
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum FlvAdapterError {
+    #[context]
+    #[error("invalid FLV tag body")]
+    DecodeBody,
+    #[context]
+    #[error("invalid FLV audio configuration")]
+    DecodeAudioConfig,
+    #[context]
+    #[error("invalid FLV video configuration")]
+    DecodeVideoConfig,
+    #[context]
+    #[error("invalid FLV video sample")]
+    DecodeVideo,
+    #[context]
+    #[error("video sample cannot be encoded as FLV")]
+    EncodeVideo,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("parse flv tag failed: {0}")]

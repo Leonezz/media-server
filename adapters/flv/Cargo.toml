@@ -10,11 +10,11 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 num = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
-tracing = { workspace = true }
 
 amf-formats = { workspace = true }
 codec-aac = { workspace = true }

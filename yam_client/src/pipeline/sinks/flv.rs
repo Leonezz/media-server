@@ -6,6 +6,7 @@ use flv_formats::header::FLVHeader;
 use media_core::MediaFrame;
 use tokio_util::sync::CancellationToken;
 use wire_codec::WireEncode;
+use yams_diagnostics::{DiagnosticReport, reason};
 
 use crate::{
     cli::FlvOutputMode,
@@ -27,6 +28,8 @@ pub fn spawn_flv_file_sink(
         let mut mux_state = FlvMuxState::default();
         let mut frames_consumed = 0u64;
         let mut bytes_written = 0u64;
+        let mut skipped = 0u64;
+        let mut first_skip = None;
         let emit_mod_ex = matches!(mode, FlvOutputMode::EnhancedModex);
 
         while let Some(frame) = rx.blocking_recv() {
@@ -35,7 +38,16 @@ pub fn spawn_flv_file_sink(
             }
             let tag = match mux_state.mux(&frame, emit_mod_ex) {
                 Ok(tag) => tag,
-                Err(FlvAdapterError::RemuxFailed(_)) => continue,
+                Err(err @ (FlvAdapterError::RemuxFailed(_) | FlvAdapterError::EncodeVideo(_))) => {
+                    skipped += 1;
+                    if first_skip.is_none() && tracing::enabled!(tracing::Level::WARN) {
+                        first_skip = Some(
+                            DiagnosticReport::capture(&err)
+                                .with_fallback(reason!("flv.incompatible_frame")),
+                        );
+                    }
+                    continue;
+                }
                 Err(err) => return Err(err.into()),
             };
             let tag_bytes = tag.encode_to_bytes()?;
@@ -96,8 +108,14 @@ pub fn spawn_flv_file_sink(
             );
         }
 
+        // Report degradation once. A zero-media recording already fails above.
+        if let Some(report) = first_skip {
+            tracing::warn!(operation = "recording.flv", skipped, frames_consumed, code = report.code(),
+                truncated = report.truncated(), error = %report, "skipped incompatible FLV frames");
+        }
         Ok(SinkReport {
             kind: "flv-file".into(),
+            detail: (skipped > 0).then(|| serde_json::json!({ "skipped_frames": skipped })),
             frames_consumed,
             bytes_sent: bytes_written,
             ..Default::default()
@@ -178,6 +196,62 @@ mod tests {
         assert_eq!(snap.audio_codec.as_deref(), Some("OPUS"));
         assert!(snap.video_frames > 0);
         assert!(snap.audio_frames > 0);
+    }
+
+    #[tokio::test]
+    async fn recording_skips_oversize_nalus_and_keeps_compatible_media() {
+        use crate::pipeline::SinkCompletion;
+        use flv_adapter::FlvDemuxState;
+        use flv_formats::tag::flv_tag_header::FLVTagType;
+
+        let mut demux = FlvDemuxState::default();
+        let mut decode = |payload: Vec<u8>| {
+            demux
+                .demux_body(FLVTagType::Video, 100, payload.into())
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let config = |width| {
+            vec![
+                0x17,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0x42,
+                0,
+                0x1e,
+                0xfc | (width - 1),
+                0xe0,
+                0,
+            ]
+        };
+        let narrow = decode(config(1u8));
+        // Input uses two-byte sizes, but the output declared one byte.
+        decode(config(2));
+        let mut oversize = vec![0x17, 1, 0, 0, 0, 1, 0, 0x65];
+        oversize.resize(7 + 256, 0x88);
+        let oversize = decode(oversize);
+        let valid = decode(vec![0x17, 1, 0, 0, 0, 0, 2, 0x65, 0x88]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recover.flv");
+        let sink = spawn_flv_file_sink(
+            path.clone(),
+            FlvOutputMode::Enhanced,
+            CancellationToken::new(),
+        );
+        for frame in [narrow, oversize.clone(), oversize, valid] {
+            sink.tx.send(frame).await.unwrap();
+        }
+        drop(sink.tx);
+        let SinkCompletion::Prepared(_, report) = sink.task.await.unwrap().unwrap() else {
+            panic!("compatible media should prepare a recording")
+        };
+        assert_eq!(report.frames_consumed, 1);
+        assert_eq!(report.detail.unwrap()["skipped_frames"], 2);
+        assert!(!path.exists(), "only the pump may publish the recording");
     }
 
     #[tokio::test]
