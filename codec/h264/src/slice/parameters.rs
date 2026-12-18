@@ -180,7 +180,7 @@ impl AvcParameterSets {
         ) {
             return false;
         }
-        NalUnit::decode_from_bytes(raw).is_ok_and(|n| self.observe(&n))
+        NalUnit::decode_exact(raw).is_ok_and(|n| self.observe(&n))
     }
 
     pub(crate) fn observe(&mut self, n: &NalUnit) -> bool {

@@ -141,7 +141,7 @@ impl HevcParameterSets {
     /// Observe a complete NAL (including its two-byte header, without framing).
     /// Returns true only when the encoded parameter set changes this snapshot.
     pub fn observe_bytes(&mut self, raw: Bytes) -> bool {
-        HevcNalUnit::decode_from_bytes(raw).is_ok_and(|nalu| self.observe(&nalu))
+        HevcNalUnit::decode_exact(raw).is_ok_and(|nalu| self.observe(&nalu))
     }
 
     pub(crate) fn observe(&mut self, nalu: &HevcNalUnit) -> bool {
@@ -805,7 +805,7 @@ mod tests {
         let traced = HevcNalUnit::inspect_bytes_with(raw.clone(), &sets);
         assert_eq!(
             traced.parsed.unwrap(),
-            HevcNalUnit::decode_from_bytes(raw).unwrap()
+            HevcNalUnit::decode_exact(raw).unwrap()
         );
         assert_eq!(
             traced

@@ -170,9 +170,12 @@ pub fn inspect_sei_with(
         let mut index = 0;
         let mut invalid = None;
         while (c.current_pos().byte as usize) < last_nonzero || (index == 0 && c.more_rbsp_data()) {
-            // Also bound aggregate expansion of repeated CPB lists and
-            // caption constructs, each of which can add hundreds of nodes.
-            if index == 4096 || c.node_count() >= 65_536 {
+            // Finish the current message before stopping optional inspection.
+            // The tree already reports the exhausted budget at this boundary.
+            if c.output_omitted() {
+                return invalid.map_or(Ok(()), Err);
+            }
+            if index == 4096 {
                 return Err(WireCodecError::InvalidData(
                     "SEI message inspection limit exceeded",
                 ));
@@ -746,13 +749,26 @@ mod tests {
         let mut rbsp = message.repeat(400);
         rbsp.push(0x80);
         let tree = inspect_sei(&rbsp);
+        let root = tree.root().unwrap();
+        let end = root.span.end.byte as usize;
+        assert_eq!(tree.diagnostics.len(), 1);
+        assert!(tree.diagnostics[0].message.contains("budget"));
+        assert_eq!(tree.diagnostics[0].node_id, root.id);
+        assert_eq!(tree.diagnostics[0].span.start, root.span.end);
+        assert_eq!(root.status, NodeStatus::Ok);
+        assert!((message.len()..rbsp.len() - 1).contains(&end));
+        assert_eq!(end % message.len(), 0);
+        assert_eq!(root.span.end, BitPos::from_byte(end));
+    }
+
+    #[test]
+    fn small_sei_messages_still_obey_the_count_limit() {
+        let mut rbsp = [42, 1, 0x55].repeat(4097);
+        rbsp.push(0x80);
+        let tree = inspect_sei(&rbsp);
         assert_eq!(tree.diagnostics.len(), 1);
         assert!(tree.diagnostics[0].message.contains("inspection limit"));
-        assert!((65_536..66_000).contains(&tree.nodes.len()));
-        assert_eq!(
-            tree.root().unwrap().span.end.byte as usize % message.len(),
-            0
-        );
+        assert_eq!(tree.root().unwrap().span.end, BitPos::from_byte(4096 * 3));
     }
 
     #[test]

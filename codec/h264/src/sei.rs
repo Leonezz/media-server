@@ -248,7 +248,7 @@ mod tests {
     }
 
     fn sps() -> Sps {
-        Sps::try_from(&NalUnit::decode_from_slice(SPS).unwrap()).unwrap()
+        Sps::try_from(&NalUnit::decode_exact(SPS).unwrap()).unwrap()
     }
 
     fn inspect_payload(sps: &Sps, kind: u8, mut payload: MsbBitWriter) -> SyntaxTree {

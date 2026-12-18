@@ -885,7 +885,7 @@ mod tests {
             },
         };
         assert_eq!(Input::Frame(frame(None)).cost(), (0, 1));
-        let config = || frame(Some(WireDecode::decode_from_slice(&raw).unwrap()));
+        let config = || frame(Some(WireDecode::decode_exact(raw.as_slice()).unwrap()));
         assert_eq!(Input::Frame(config()).cost(), (raw.len(), 2));
         for (max_bytes, max_records) in [(raw.len() - 1, 2), (raw.len(), 1)] {
             let feed = Feed::new(

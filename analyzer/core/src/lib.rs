@@ -435,7 +435,7 @@ mod tests {
             .decoder_config
             .clone()
             .unwrap();
-        let mut record = AvcDecoderConfigurationRecord::decode_from_bytes(bytes).unwrap();
+        let mut record = AvcDecoderConfigurationRecord::decode_exact(bytes).unwrap();
         let sps = &mut record.sequence_parameter_sets[0].parameter_set;
         let pps = &mut record.picture_parameter_sets[0].parameter_set;
         pps.more_data = None;
@@ -503,7 +503,7 @@ mod tests {
             .decoder_config
             .clone()
             .unwrap();
-        let mut config = AvcDecoderConfigurationRecord::decode_from_bytes(bytes).unwrap();
+        let mut config = AvcDecoderConfigurationRecord::decode_exact(bytes).unwrap();
         let sps = &mut config.sequence_parameter_sets[0].parameter_set;
         sps.log2_max_frame_num_minus4 = 0;
         sps.pic_order_cnt_type = 2;
@@ -717,7 +717,7 @@ mod tests {
             .map(|(_, range)| sample.slice(range))
             .collect();
         let sps =
-            HevcSps::from_nalu(&HevcNalUnit::decode_from_bytes(units[1].clone()).unwrap()).unwrap();
+            HevcSps::from_nalu(&HevcNalUnit::decode_exact(units[1].clone()).unwrap()).unwrap();
         let config = HevcDecoderConfigurationRecord::from_parameter_sets(
             vec![units[0].clone()],
             vec![units[1].clone()],

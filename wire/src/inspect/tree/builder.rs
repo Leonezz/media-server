@@ -238,8 +238,8 @@ impl SyntaxTreeBuilder {
     }
 
     #[inline]
-    pub(crate) fn node_count(&self) -> usize {
-        self.tree.nodes.len()
+    pub(in crate::inspect) fn output_omitted(&self) -> bool {
+        self.omitted
     }
 
     pub(crate) fn diagnostics_len(&self) -> usize {
@@ -470,6 +470,7 @@ mod tests {
         let root = ScopeSpec::from_static(&ROOT);
         for nodes in [true, false] {
             let mut builder = SyntaxTreeBuilder::with_root(root, BitOrder::Msb0);
+            assert!(!builder.output_omitted());
             let pos = BitPos::from_byte(12);
             if nodes {
                 for _ in 0..MAX_NODES + 2 {
@@ -490,6 +491,7 @@ mod tests {
                     "x".repeat(MAX_DIAGNOSTIC_BYTES + 1),
                 );
             }
+            assert!(builder.output_omitted());
             let omitted = builder.enter_scope(&ROOT, None, pos, BitOrder::Msb0);
             assert_eq!(omitted, OMITTED);
             builder.exit_scope(omitted, pos, 0, None);

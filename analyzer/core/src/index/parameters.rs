@@ -99,24 +99,20 @@ impl ParameterTimeline {
             _ => &VideoParameters::Missing,
         };
         let next = match unit.kind {
-            SubUnitKind::AvcDecoderConfig => {
-                AvcDecoderConfigurationRecord::decode_from_bytes(bytes)
-                    .map(|cfg| {
-                        let mut sets = prior_config().avc().clone();
-                        sets.update_from_avcc(&cfg);
-                        VideoParameters::Avc(Arc::new(sets))
-                    })
-                    .unwrap_or_default()
-            }
-            SubUnitKind::HevcDecoderConfig => {
-                HevcDecoderConfigurationRecord::decode_from_bytes(bytes)
-                    .map(|cfg| {
-                        let mut sets = prior_config().hevc().clone();
-                        sets.update_from_hvcc(&cfg);
-                        VideoParameters::Hevc(Arc::new(sets))
-                    })
-                    .unwrap_or_default()
-            }
+            SubUnitKind::AvcDecoderConfig => AvcDecoderConfigurationRecord::decode_exact(bytes)
+                .map(|cfg| {
+                    let mut sets = prior_config().avc().clone();
+                    sets.update_from_avcc(&cfg);
+                    VideoParameters::Avc(Arc::new(sets))
+                })
+                .unwrap_or_default(),
+            SubUnitKind::HevcDecoderConfig => HevcDecoderConfigurationRecord::decode_exact(bytes)
+                .map(|cfg| {
+                    let mut sets = prior_config().hevc().clone();
+                    sets.update_from_hvcc(&cfg);
+                    VideoParameters::Hevc(Arc::new(sets))
+                })
+                .unwrap_or_default(),
             SubUnitKind::H264Nalu { .. } => {
                 let mut sets = self.at(unit.byte_range.start).avc().clone();
                 if !sets.observe_bytes(bytes) {

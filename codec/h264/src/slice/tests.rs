@@ -19,10 +19,10 @@ const SPS: &[u8] = &[
 const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
 
 fn params() -> (Sps, Pps) {
-    let mut s = Sps::try_from(&NalUnit::decode_from_slice(SPS).unwrap()).unwrap();
+    let mut s = Sps::try_from(&NalUnit::decode_exact(SPS).unwrap()).unwrap();
     let mut p = Pps::try_from((
         ChromaFormatIdc::Chroma420,
-        &NalUnit::decode_from_slice(PPS).unwrap(),
+        &NalUnit::decode_exact(PPS).unwrap(),
     ))
     .unwrap();
     s.log2_max_frame_num_minus4 = 0;
@@ -38,9 +38,13 @@ fn params() -> (Sps, Pps) {
     (s, p)
 }
 
+fn avcc(sps: &Sps, pps: &Pps) -> AvcDecoderConfigurationRecord {
+    AvcDecoderConfigurationRecord::try_from((sps, pps)).unwrap()
+}
+
 fn sets() -> AvcParameterSets {
     let (s, p) = params();
-    AvcParameterSets::from_avcc(&AvcDecoderConfigurationRecord::from((&s, &p)))
+    AvcParameterSets::from_avcc(&avcc(&s, &p))
 }
 
 fn coded(kind: u64) -> (Bytes, usize) {
@@ -162,7 +166,7 @@ fn b_slice_retains_ordered_overrides_both_lists_and_mmco_operands() {
     s.max_num_ref_frames = 4;
     p.weighted_bipred_idc = 0;
     p.bottom_field_pic_order_in_frame_present_flag = true;
-    let sets = AvcParameterSets::from_avcc(&AvcDecoderConfigurationRecord::from((&s, &p)));
+    let sets = AvcParameterSets::from_avcc(&avcc(&s, &p));
     let build = |difference: u64, operations: Option<&[u64]>| {
         let mut w = MsbBitWriter::new();
         for value in [0, 1, 0] {
@@ -247,7 +251,7 @@ fn first_vcl_test_compares_picture_identity_not_macroblock_or_reference_priority
             .unwrap(),
     );
     p.bottom_field_pic_order_in_frame_present_flag = true;
-    let sets = AvcParameterSets::from_avcc(&AvcDecoderConfigurationRecord::from((&s, &p)));
+    let sets = AvcParameterSets::from_avcc(&avcc(&s, &p));
     let mut w = MsbBitWriter::new();
     for value in [0, 2, 0] {
         w.write_ue(value).unwrap();
@@ -363,14 +367,14 @@ fn in_band_config_updates_only_its_ids_and_invalidates_incompatible_pps() {
     let initial = active.clone();
     let (mut s, mut p) = params();
     p.pic_parameter_set_id = 9;
-    active.update_from_avcc(&AvcDecoderConfigurationRecord::from((&s, &p)));
+    active.update_from_avcc(&avcc(&s, &p));
     assert!(active.decoder_ebsp(0).is_some());
     assert!(active.decoder_ebsp(9).is_some());
     assert!(initial.decoder_ebsp(9).is_none());
 
     // A new SPS chroma format changes how scaling lists in the PPS are read.
     s.profile_idc_related.as_mut().unwrap().chroma_format_idc = ChromaFormatIdc::Chroma422;
-    active.update_from_avcc(&AvcDecoderConfigurationRecord::from((&s, &p)));
+    active.update_from_avcc(&avcc(&s, &p));
     assert!(active.decoder_ebsp(0).is_none());
     assert!(active.decoder_ebsp(9).is_some());
     assert!(initial.decoder_ebsp(0).is_some());
@@ -518,12 +522,15 @@ fn avcc_uses_the_referenced_sps_for_high_444_scaling_lists() {
 #[test]
 fn bad_or_missing_headers_do_not_change_plain_nal_decoding() {
     for raw in [&[][..], &[0x81], &[0xe5, 0x80]] {
-        assert!(NalUnit::decode_from_slice(raw).is_err());
+        assert!(NalUnit::decode_exact(raw).is_err());
         assert!(NalUnit::inspect_slice_with(raw, &sets()).parsed.is_err());
     }
     let slice = [0x65, 0x80];
     assert_eq!(
-        NalUnit::decode_from_slice(&slice).unwrap().body.as_ref(),
+        NalUnit::decode_exact(slice.as_slice())
+            .unwrap()
+            .body
+            .as_ref(),
         &slice[1..]
     );
     let report = NalUnit::inspect_slice_with(&slice, &sets());

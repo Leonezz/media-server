@@ -47,10 +47,11 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         self.source.logical_bits_read()
     }
 
-    /// Number of syntax nodes recorded so far, including scopes.
-    /// Use this to bound expansion of nested, variable-size lists.
-    pub fn node_count(&self) -> usize {
-        self.builder.node_count()
+    /// Whether the tree has started omitting output. Standalone inspectors
+    /// can stop optional work at a record boundary. Shared decoders must
+    /// still consume their input and produce the same result.
+    pub fn output_omitted(&self) -> bool {
+        self.builder.output_omitted()
     }
 
     /// Keep wire and logical offsets synchronized even if the read crosses an escape or fails.
