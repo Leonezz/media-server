@@ -145,11 +145,18 @@ impl Startup {
         acknowledgements: Vec<tokio::sync::oneshot::Receiver<()>>,
     ) -> AppResult<()> {
         for ack in acknowledgements {
+            let exit = app.next_exit();
+            tokio::pin!(exit);
             tokio::select! {
                 biased;
-                Some(exit)=app.center.join_next()=>return Err(unexpected_exit(exit)),
-                Some(exit)=app.protocols.join_next()=>return Err(unexpected_exit(exit)),
-                result=ack=>result.map_err(|_|AppError::UnexpectedExit("startup"))?,
+                error = &mut exit => return Err(error),
+                result = ack => {
+                    // The only sender belongs to a supervised task. On failure
+                    // it can drop before JoinSet publishes the task's result.
+                    if result.is_err() {
+                        return Err(exit.await);
+                    }
+                }
             }
         }
         Ok(())
@@ -365,11 +372,18 @@ impl Application {
         Ok(app)
     }
 
+    async fn next_exit(&mut self) -> AppError {
+        tokio::select! {
+            Some(exit) = self.protocols.join_next() => unexpected_exit(exit),
+            Some(exit) = self.center.join_next() => unexpected_exit(exit),
+            else => AppError::UnexpectedExit("all services"),
+        }
+    }
+
     async fn run_until(mut self, stop: impl Future<Output = io::Result<()>>) -> AppResult<()> {
         let mut result = tokio::select! {
             signal = stop => signal.at(AppError::Signal),
-            Some(exit) = self.protocols.join_next() => Err(unexpected_exit(exit)),
-            Some(exit) = self.center.join_next() => Err(unexpected_exit(exit)),
+            error = self.next_exit() => Err(error),
         };
 
         self.discovery.send_modify(withdraw);
@@ -415,8 +429,10 @@ async fn drain(
 ) {
     let joined = timeout(budget, async {
         while let Some(exit) = tasks.join_next().await {
-            if let Err(error) = exit.map_err(AppError::from).and_then(|out| out) {
-                record_shutdown_error(result, stage, error);
+            match exit {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => record_shutdown_error(result, stage, error),
+                Err(error) => record_shutdown_error(result, stage, error.into()),
             }
         }
     })
@@ -427,6 +443,7 @@ async fn drain(
     }
 }
 
+#[track_caller]
 fn unexpected_exit(exit: Result<AppResult<&'static str>, tokio::task::JoinError>) -> AppError {
     match exit {
         Err(err) => AppError::from(err),
@@ -513,19 +530,49 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn stalled_last_owner_blocks_discovery_and_driver_work() {
+    fn starting_app() -> (
+        Application,
+        watch::Receiver<ServerProtocolsInfo>,
+        ServerProtocolsInfo,
+    ) {
         let info = ServerProtocolsInfo::from_http_port(1234);
         let mut initial = info.clone();
         withdraw(&mut initial);
         let (discovery, read) = watch::channel(initial);
-        let mut app = Application {
+        let app = Application {
             protocols: JoinSet::new(),
             center: JoinSet::new(),
             stop_protocols: CancellationToken::new(),
             stop_center: CancellationToken::new(),
             discovery,
         };
+        (app, read, info)
+    }
+
+    #[tokio::test]
+    async fn panic_before_startup_ack_preserves_the_join_error_without_its_payload() {
+        let (mut app, read, info) = starting_app();
+        let mut startup = Startup::default();
+        startup.spawn(&mut app.center, "test", async {
+            panic!("PRIVATE_STARTUP_PANIC");
+            #[allow(unreachable_code)]
+            Ok::<(), io::Error>(())
+        });
+        let error = startup.release(&mut app, info).await.unwrap_err();
+        assert!(matches!(error, AppError::Task(_)));
+        assert!(
+            yams_diagnostics::find_source::<tokio::task::JoinError>(&error)
+                .unwrap()
+                .is_panic()
+        );
+        let output = error.public_message();
+        assert!(output.contains("task.panicked") && !output.contains("PRIVATE_"));
+        assert!(!read.borrow().http.enabled);
+    }
+
+    #[tokio::test]
+    async fn stalled_last_owner_blocks_discovery_and_driver_work() {
+        let (mut app, read, info) = starting_app();
         let mut startup = Startup::default();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         startup.spawn(&mut app.protocols, "test", async move {
@@ -549,23 +596,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_startup_ack_waits_for_the_owner_error() {
+        // Dropping the sender can wake the supervisor before JoinSet has
+        // published the failed task. Force this ordering for both owners.
+        for center in [false, true] {
+            let (mut app, read, info) = starting_app();
+            let mut startup = Startup::default();
+            let (notify, receiver) = tokio::sync::oneshot::channel();
+            startup.running.push(receiver);
+            let (finish, finishing) = tokio::sync::oneshot::channel();
+            let workers = if center {
+                &mut app.center
+            } else {
+                &mut app.protocols
+            };
+            workers.spawn(async move {
+                finishing.await.unwrap();
+                Err(AppError::service(
+                    "test",
+                    "run",
+                    io::Error::new(io::ErrorKind::PermissionDenied, "PRIVATE_STARTUP"),
+                ))
+            });
+            drop(notify);
+            let release = startup.release(&mut app, info);
+            tokio::pin!(release);
+            assert!(futures::poll!(&mut release).is_pending());
+            assert!(!read.borrow().http.enabled);
+            finish.send(()).unwrap();
+            let error = release.await.unwrap_err();
+            assert!(matches!(error, AppError::Service { name: "test", .. }));
+            let message = error.public_message();
+            assert!(message.contains("io.permission_denied") && !message.contains("PRIVATE_"));
+            assert!(!read.borrow().http.enabled);
+        }
+    }
+
+    #[tokio::test]
     async fn driver_failure_before_first_wait_never_publishes_discovery() {
-        let info = ServerProtocolsInfo::from_http_port(1234);
-        let mut initial = info.clone();
-        withdraw(&mut initial);
-        let (discovery, read) = watch::channel(initial);
-        let mut app = Application {
-            protocols: JoinSet::new(),
-            center: JoinSet::new(),
-            stop_protocols: CancellationToken::new(),
-            stop_center: CancellationToken::new(),
-            discovery,
-        };
+        let (mut app, read, info) = starting_app();
         let mut startup = Startup::default();
         startup.spawn(&mut app.protocols, "failed", async {
             Err(io::Error::other("startup failed"))
         });
-        assert!(startup.release(&mut app, info).await.is_err());
+        let error = startup.release(&mut app, info).await.unwrap_err();
+        assert!(matches!(error, AppError::Service { name: "failed", .. }));
+        assert!(yams_diagnostics::find_source::<io::Error>(&error).is_some());
         assert!(!read.borrow().http.enabled);
     }
 
