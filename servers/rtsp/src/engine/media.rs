@@ -18,7 +18,11 @@ use stream_center::gop::{CodedVideoTiming, MediaFrame};
 use wire_codec::WireEncode;
 
 use super::{RtspEngineEvent, RtspEngineMode, RtspServerEngine, RtspSetupPlan, egress::Completion};
-use crate::{SERVER_AGENT, errors::RtspServerResult, obs::RtspTrackObs};
+use crate::{
+    SERVER_AGENT,
+    errors::{Deadline, RtspServerError, RtspServerResult},
+    obs::RtspTrackObs,
+};
 
 // A receipt spans every packet in the sample, including earlier turns.
 pub(super) struct PendingSample {
@@ -209,9 +213,10 @@ impl RtspServerEngine {
         rtcp_jitter_factor: f64,
     ) -> RtspServerResult<()> {
         if self.idle_deadline.is_some_and(|due| now >= due) {
-            return Err(
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "RTSP session idle").into(),
-            );
+            return Err(RtspServerError::timeout(
+                Deadline,
+                yams_diagnostics::frame!("rtsp.idle"),
+            ));
         }
         let mut flushed_frames = Vec::new();
 

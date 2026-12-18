@@ -80,7 +80,7 @@ impl Diagnostic for WebRtcClientError {
             Self::InvalidIceRestartFragment(_) => reason!("webrtc.invalid_restart"),
             Self::RtpFormat(error) => error.diagnostic_or("webrtc.rtp_format"),
             Self::RtpSession(error) => error.diagnostic_or("webrtc.rtp_session"),
-            Self::RtpAdapter(_) => reason!("webrtc.rtp_adapter"),
+            Self::RtpAdapter(e) => e.diagnostic_or("webrtc.rtp_adapter"),
             Self::MissingLocationHeader => reason!("webrtc.missing_location"),
             Self::NoSupportedMediaTracks => reason!("webrtc.no_tracks"),
             Self::Protocol(_) => reason!("webrtc.protocol"),

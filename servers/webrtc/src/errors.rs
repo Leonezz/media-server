@@ -45,7 +45,7 @@ impl Diagnostic for WebRtcServerError {
             Self::StreamCenter(error) => error.reason(),
             Self::Forbidden => reason!("webrtc.forbidden"),
             Self::Sdp(error) => error.diagnostic_or("webrtc.sdp"),
-            Self::RtpAdapter(_) => reason!("webrtc.rtp_adapter"),
+            Self::RtpAdapter(e) => e.diagnostic_or("webrtc.rtp_adapter"),
             Self::RtpFormat(error) => error.diagnostic_or("webrtc.rtp_format"),
             Self::RtpSession(error) => error.diagnostic_or("webrtc.rtp_session"),
             Self::MediaParameters(_) => reason!("webrtc.rtp_parameters"),

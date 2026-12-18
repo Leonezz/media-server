@@ -5,6 +5,7 @@ use rtp_formats::{
 };
 use sdp_formats::errors::SDPError;
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum RtpAdapterError {
@@ -28,6 +29,23 @@ pub enum RtpAdapterError {
     BatchTooSmall(usize),
     #[error("invalid media configuration: {0}")]
     InvalidMediaConfiguration(String),
+}
+
+impl Diagnostic for RtpAdapterError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Rtp(e) => return e.diagnostic(),
+            Self::H264Sdp(_) => reason!("rtp.fmtp", codec = "h264"),
+            Self::Mpeg4Sdp(_) => reason!("rtp.fmtp", codec = "mpeg4-generic"),
+            Self::Sdp(e) => return e.diagnostic(),
+            Self::CodecCommon(e) => return e.diagnostic(),
+            Self::UnsupportedEncoding(_) => reason!("rtp.unsupported_encoding"),
+            Self::PendingSample => reason!("rtp.sample_pending"),
+            Self::SampleTooLarge => reason!("rtp.sample_limit"),
+            Self::BatchTooSmall(bytes) => reason!("rtp.batch_capacity", required = *bytes),
+            Self::InvalidMediaConfiguration(_) => reason!("rtp.configuration"),
+        })
+    }
 }
 
 pub type RtpAdapterResult<T> = Result<T, RtpAdapterError>;

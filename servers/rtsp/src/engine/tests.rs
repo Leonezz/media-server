@@ -521,6 +521,14 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
     engine
         .push_egress_frame(t0 + Duration::from_millis(31), kf.clone())
         .unwrap();
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let failed = engine.pop_outbound_udp().unwrap();
     engine.finish_udp(t0 + Duration::from_millis(32), failed, Ok(1));
     assert_eq!(
@@ -583,6 +591,12 @@ fn udp_play_egress_emits_rtp_and_periodic_rtcp_sr_datagrams() {
     let report = engine.pop_outbound_udp().unwrap();
     let bytes = report.payload.len();
     engine.finish_udp(retry, report, Ok(bytes));
+    let output = logs.contents();
+    assert_eq!(output.matches("rtsp.udp_send").count(), 2, "{output}");
+    assert!(output.contains("rtsp.udp_short"), "{output}");
+    assert!(output.contains("written=1"), "{output}");
+    assert!(output.contains("rtcp=true"), "{output}");
+    assert_eq!(engine.udp_drops.total(), 2);
     assert_eq!(
         engine.tracks[0]
             .rtp_engine

@@ -206,7 +206,6 @@ impl ClientError {
         use hls_client::errors::HlsClientError;
         use httpflv_client::errors::HttpFlvClientError;
         use httpfmp4_client::errors::HttpFmp4ClientError;
-        use rtsp_client::errors::RtspClientError;
 
         match self {
             Self::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status })
@@ -216,17 +215,10 @@ impl ClientError {
             | Self::Dash(DashClientError::UnexpectedHttpStatus { status }) => {
                 reason!("http.status", status = *status)
             }
-            Self::Rtsp(RtspClientError::UnexpectedStatus { status, method }) => {
-                reason!("rtsp.status", status = u16::from(*status), method = *method)
-            }
-            Self::Rtsp(RtspClientError::AuthenticationFailed { method, .. }) => {
-                reason!("rtsp.authentication", method = *method)
-            }
             Self::HttpFlv(HttpFlvClientError::ReadIdleTimeout(_))
             | Self::HttpFmp4(HttpFmp4ClientError::ReadIdleTimeout(_))
             | Self::Hls(HlsClientError::ReadIdleTimeout(_))
             | Self::Dash(DashClientError::ReadIdleTimeout(_))
-            | Self::Rtsp(RtspClientError::ReadIdleTimeout(_))
             | Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
             }
@@ -238,9 +230,7 @@ impl ClientError {
             Self::Cmaf(_) => reason!("client.cmaf"),
             Self::Hls(_) => reason!("client.hls"),
             Self::Dash(_) => reason!("client.dash"),
-            Self::Rtsp(RtspClientError::RtpFormat(e)) => e.diagnostic_or("rtsp.rtp_format"),
-            Self::Rtsp(RtspClientError::RtpSession(e)) => e.diagnostic_or("rtsp.rtp_session"),
-            Self::Rtsp(_) => reason!("client.rtsp"),
+            Self::Rtsp(error) => error.diagnostic_or("client.rtsp"),
             Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(_) => reason!("client.moq"),

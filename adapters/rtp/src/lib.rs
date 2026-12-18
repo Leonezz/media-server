@@ -148,18 +148,7 @@ pub fn media_frame_to_rtp_packetizer_item(
                 None
             }
         },
-        MediaFrame::AudioConfig {
-            timestamp_nano: _,
-            audio_format: _,
-            config: _,
-        } => {
-            tracing::debug!("audio config frame, ignore");
-            None
-        }
-        MediaFrame::Metadata { .. } => {
-            tracing::debug!("metadata frame, ignore");
-            None
-        }
+        MediaFrame::AudioConfig { .. } | MediaFrame::Metadata { .. } => None,
     })
 }
 

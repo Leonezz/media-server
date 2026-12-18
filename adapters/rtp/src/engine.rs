@@ -37,6 +37,8 @@ use sdp_formats::{
     session::SDPMediaType,
 };
 
+use yams_diagnostics::{Diagnostic, FailureCount, log_failure};
+
 use crate::{
     errors::{RtpAdapterError, RtpAdapterResult},
     extract_inband_video_config, frame_from_rtp, media_frame_to_rtp_packetizer_item,
@@ -77,6 +79,8 @@ struct IngestSourceConfig {
 /// deduplicated in-band `VideoConfig` extraction.
 pub struct RtpIngestTrackEngine {
     source_config: Box<IngestSourceConfig>,
+    rejected: FailureCount,
+    invalid_time: FailureCount,
     ssrc: Option<u32>,
     retired_source: Option<(u32, Instant)>,
     latest_pts_ns: u64,
@@ -128,6 +132,8 @@ impl RtpIngestTrackEngine {
                 max_gap_wait,
             }),
             ssrc: None,
+            rejected: FailureCount::default(),
+            invalid_time: FailureCount::default(),
             retired_source: None,
             latest_pts_ns: 0,
             pkt_sequencer: RtpTrivialSequencer::new_realtime(reorder_capacity.max(16)),
@@ -203,6 +209,9 @@ impl RtpIngestTrackEngine {
                 .checked_add(cfg.max_gap_wait)
                 .map(|until| (previous, until));
             next.timestamp_offset_ns = self.latest_pts_ns.max(self.timestamp_offset_ns);
+            // A source switch resets decoding state, not this track's log budget.
+            next.rejected = std::mem::take(&mut self.rejected);
+            next.invalid_time = std::mem::take(&mut self.invalid_time);
             *self = next;
         }
         self.ssrc = Some(ssrc);
@@ -251,7 +260,17 @@ impl RtpIngestTrackEngine {
         for pkt in packets {
             let sequence = pkt.header.sequence_number;
             if let Err(error) = self.depacketizer.enqueue(pkt) {
-                tracing::debug!(sequence, %error, "rtp depacketizer rejected packet");
+                if let Some(count) = self.rejected.record() {
+                    log_failure!(
+                        DEBUG,
+                        "rtp.depacketize",
+                        &error,
+                        error.diagnostic_or("rtp.rejected"),
+                        "RTP depacketizer rejected a packet",
+                        sequence = sequence,
+                        count = count
+                    );
+                }
                 out.rejected_packets.push((sequence, error));
             }
         }
@@ -281,7 +300,16 @@ impl RtpIngestTrackEngine {
         for item in ready_items {
             let item_rtp_ts = item.rtp_timestamp();
             let Some(pts_ns) = clock.presentation_ns(item_rtp_ts, self.clock_rate) else {
-                tracing::debug!(item_rtp_ts, "RTP presentation time outside media timeline");
+                if let Some(count) = self.invalid_time.record() {
+                    tracing::debug!(
+                        operation = "rtp.presentation_time",
+                        code = "rtp.time_range",
+                        item_rtp_ts,
+                        clock_rate = self.clock_rate,
+                        count,
+                        "RTP timestamp outside media timeline"
+                    );
+                }
                 continue;
             };
             self.latest_pts_ns = self.latest_pts_ns.max(pts_ns);

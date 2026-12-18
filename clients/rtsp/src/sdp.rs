@@ -97,13 +97,9 @@ pub fn parse_describe_presentation(
         ) {
             continue;
         }
-        let Some(RtpTrackSpec { map: rtpmap, fmtp }) =
-            RtpTrackSpec::select(media).ctx(RtspClientError::SelectTrack, |error| {
-                let cause = match error {
-                    rtp_adapter::errors::RtpAdapterError::Sdp(source) => source.diagnostic(),
-                    _ => None,
-                };
-                frame!("rtsp.select_track", media_index).with_reason(cause)
+        let Some(RtpTrackSpec { map: rtpmap, fmtp }) = RtpTrackSpec::select(media)
+            .ctx(RtspClientError::SelectTrack, |error| {
+                frame!("rtsp.select_track", media_index).with_reason(error.diagnostic())
             })?
         else {
             continue;
