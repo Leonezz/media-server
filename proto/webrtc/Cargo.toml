@@ -10,6 +10,7 @@ authors.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+yams-diagnostics = { workspace = true, features = ["macros"] }
 aes = { workspace = true }
 aes-gcm = { workspace = true }
 ctr = { workspace = true }

@@ -1,9 +1,21 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum WebRtcClientError {
+    #[context]
+    #[error("WebRTC transport write failed")]
+    Write,
+    #[context]
+    #[error("WebRTC candidate connection failed")]
+    Dial,
+    #[context]
+    #[error("WebRTC UDP socket failed")]
+    Socket,
+
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 
@@ -48,6 +60,42 @@ pub enum WebRtcClientError {
 
     #[error("webrtc client timed out waiting for {0}")]
     Timeout(&'static str),
+}
+
+impl Diagnostic for WebRtcClientError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::ClientUtils(error) => error.reason(),
+            Self::UnexpectedHttpStatus { status } => reason!("http.status", status = *status),
+            Self::Io(error) => error.diagnostic_or("webrtc.io"),
+            Self::Write(_) => reason!("webrtc.write"),
+            Self::Dial(_) => reason!("webrtc.dial"),
+            Self::Socket(_) => reason!("webrtc.socket"),
+            Self::Url(_) => reason!("webrtc.url"),
+            Self::Json(_) => reason!("webrtc.json"),
+            Self::Proto(_) => reason!("webrtc.transport"),
+            Self::InvalidRemoteSdp => reason!("webrtc.invalid_sdp"),
+            Self::InvalidIceRestartFragment => reason!("webrtc.invalid_restart"),
+            Self::RtpFormat(_) => reason!("webrtc.rtp_format"),
+            Self::RtpSession(_) => reason!("webrtc.rtp_session"),
+            Self::RtpAdapter(_) => reason!("webrtc.rtp_adapter"),
+            Self::MissingLocationHeader => reason!("webrtc.missing_location"),
+            Self::NoSupportedMediaTracks => reason!("webrtc.no_tracks"),
+            Self::Protocol(_) => reason!("webrtc.protocol"),
+            Self::Timeout(stage) => {
+                let phase = match *stage {
+                    "ICE establishment" => "ice_establish",
+                    "ICE consent expired" => "ice_consent",
+                    "DTLS handshake" => "dtls_handshake",
+                    "ICE restart" => "ice_restart",
+                    "layer selection" => "layer_selection",
+                    "signaling" => "signaling",
+                    _ => "unknown",
+                };
+                reason!("client.timeout", phase)
+            }
+        })
+    }
 }
 
 pub type WebRtcClientResult<T> = Result<T, WebRtcClientError>;

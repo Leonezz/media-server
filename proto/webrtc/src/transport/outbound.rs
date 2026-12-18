@@ -6,18 +6,29 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use rtp_formats::packet::RtpTrivialPacket;
 use tokio::{net::UdpSocket, sync::mpsc, time};
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{
+    Diagnostic, FailureCount, Reason, ResultExt, find_source, frame, log_failure, with_context,
+};
 
 use super::TransportId;
 
 /// Terminal failures are surfaced to the session instead of silently dropping
 /// a connectivity check, handshake flight or RTCP packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[with_context]
+#[derive(Debug, thiserror::Error)]
 #[error("{}", self.reason())]
 pub enum WriteError {
     Closed,
     Full,
+    DeadlineOverflow,
+    #[context]
     Timeout,
+    #[context]
     Datagram,
+    #[context]
+    Tcp,
+    #[context]
+    Worker,
 }
 
 impl WriteError {
@@ -25,9 +36,18 @@ impl WriteError {
         match self {
             Self::Closed => "tcp_writer_closed",
             Self::Full => "control_queue_full",
-            Self::Timeout => "transport_write_timeout",
-            Self::Datagram => "udp_write_failed",
+            Self::Timeout(_) | Self::DeadlineOverflow => "transport_write_timeout",
+            Self::Datagram(_) => "udp_write_failed",
+            Self::Tcp(_) | Self::Worker(_) => "tcp_writer_closed",
         }
+    }
+}
+
+impl Diagnostic for WriteError {
+    fn diagnostic(&self) -> Option<Reason> {
+        find_source::<io::Error>(self)
+            .and_then(Diagnostic::diagnostic)
+            .or_else(|| Some(Reason::new(self.reason())))
     }
 }
 
@@ -74,6 +94,10 @@ pub struct WriteQueue {
     pending: VecDeque<PendingWrite>,
     selected: Option<TransportId>,
     sent: Option<Box<RtpTrivialPacket>>,
+    udp_dropped: FailureCount,
+    tcp_dropped: FailureCount,
+    probe_dropped: FailureCount,
+    retired: FailureCount,
 }
 
 impl WriteQueue {
@@ -168,14 +192,29 @@ impl WriteQueue {
             }
         }
         if is_media {
+            if let Some(count) = self.tcp_dropped.record() {
+                tracing::warn!(
+                    operation = "webrtc.tcp.send",
+                    code = "queue.full",
+                    count,
+                    connection_id = id,
+                    bytes = bytes.len(),
+                    "TCP media dropped under backpressure"
+                );
+            }
             return Ok(false);
         }
         let target = Destination::Tcp(id, sender.clone());
         if !target.active(self.selected) && self.pending.len() >= MAX_PENDING / 2 {
-            tracing::debug!(
-                id,
-                "dropping blocked connectivity check on a non-selected path"
-            );
+            if let Some(count) = self.probe_dropped.record() {
+                tracing::debug!(
+                    operation = "webrtc.tcp.check",
+                    code = "queue.full",
+                    count,
+                    connection_id = id,
+                    "Discarding blocked connectivity check on an unselected path"
+                );
+            }
             return Ok(true);
         }
         self.defer(target, bytes, None)?;
@@ -203,13 +242,29 @@ impl WriteQueue {
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) => {
-                    tracing::warn!(%dst, %err, "UDP send failed");
-                    return Err(WriteError::Datagram);
+                    return Err(err).ctx(WriteError::Datagram, |e| {
+                        frame!(
+                            "webrtc.udp.send",
+                            bytes = bytes.len(),
+                            ipv6 = dst.is_ipv6(),
+                            is_media
+                        )
+                        .with_reason(e.diagnostic())
+                    });
                 }
             }
         }
         if is_media && self.pending.len() >= MAX_PENDING / 2 {
-            tracing::debug!(%dst, "UDP media packet dropped under backpressure");
+            if let Some(count) = self.udp_dropped.record() {
+                tracing::warn!(
+                    operation = "webrtc.udp.send",
+                    code = "queue.full",
+                    count,
+                    pending = self.pending.len(),
+                    bytes = bytes.len(),
+                    "UDP media dropped under backpressure"
+                );
+            }
             return Ok(());
         }
         self.defer(target, bytes, history)
@@ -229,7 +284,7 @@ impl WriteQueue {
             (_, limit) => Some(
                 time::Instant::now()
                     .checked_add(limit.unwrap_or(WRITE_TIMEOUT))
-                    .ok_or(WriteError::Timeout)?,
+                    .ok_or(WriteError::DeadlineOverflow)?,
             ),
         };
         self.pending.push_back(PendingWrite {
@@ -267,9 +322,17 @@ impl WriteQueue {
                                 permit.send(write.bytes.clone());
                             }
                             Destination::Udp(sock, dst) => {
-                                sock.send_to(&write.bytes, dst)
-                                    .await
-                                    .map_err(|_| WriteError::Datagram)?;
+                                sock.send_to(&write.bytes, dst).await.ctx(
+                                    WriteError::Datagram,
+                                    |e| {
+                                        frame!(
+                                            "webrtc.udp.flush",
+                                            bytes = write.bytes.len(),
+                                            ipv6 = dst.is_ipv6()
+                                        )
+                                        .with_reason(e.diagnostic())
+                                    },
+                                )?;
                             }
                         }
                         Ok(())
@@ -277,7 +340,14 @@ impl WriteQueue {
                     let result = match write.deadline {
                         Some(deadline) => time::timeout_at(deadline, send)
                             .await
-                            .unwrap_or(Err(WriteError::Timeout)),
+                            .ctx(WriteError::Timeout, |_| {
+                                frame!(
+                                    "webrtc.queue.flush",
+                                    bytes = write.bytes.len(),
+                                    tcp = matches!(write.destination, Destination::Tcp(..))
+                                )
+                            })
+                            .and_then(|result| result),
                         None => send.await,
                     };
                     (index, result)
@@ -292,7 +362,16 @@ impl WriteQueue {
             }
             self.pending
                 .retain(|w| !w.destination.same_path(&write.destination));
-            tracing::debug!(%error, "retiring blocked writes for an unselected path");
+            if let Some(count) = self.retired.record() {
+                log_failure!(
+                    DEBUG,
+                    "webrtc.retire_path",
+                    &error,
+                    error.diagnostic_or(error.reason()),
+                    "Retired blocked writes for an unselected path",
+                    count = count
+                );
+            }
         } else {
             self.sent = write.history;
         }
@@ -303,6 +382,35 @@ impl WriteQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn immediate_and_deferred_datagram_failures_keep_the_io_source_and_stage() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dst = socket.local_addr().unwrap();
+        let oversize = Bytes::from(vec![0u8; 65536]);
+        let mut queue = WriteQueue::default();
+        socket.writable().await.unwrap();
+        let immediate = queue
+            .send_udp(&socket, dst, oversize.clone(), false, None)
+            .unwrap_err();
+        queue
+            .defer(Destination::Udp(socket, dst), oversize, None)
+            .unwrap();
+        let deferred = queue.flush_one().await.unwrap_err();
+        for (error, stage) in [
+            (immediate, "webrtc.udp.send"),
+            (deferred, "webrtc.udp.flush"),
+        ] {
+            assert!(matches!(error, WriteError::Datagram(_)));
+            assert_eq!(error.reason(), "udp_write_failed");
+            assert!(find_source::<io::Error>(&error).is_some());
+            let report = yams_diagnostics::DiagnosticReport::capture(&error);
+            assert_eq!(report.frames()[0].operation(), stage);
+            assert!(report.to_string().contains("bytes=65536"));
+            assert!(!report.to_string().contains("127.0.0.1"));
+        }
+        assert!(queue.is_empty());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn finishing_drains_only_the_selected_tcp_writer() {
@@ -344,7 +452,9 @@ mod tests {
                 result = queue.flush_one() => panic!("writer not ready: {result:?}"),
             }
         }
-        assert_eq!(queue.flush_one().await, Err(WriteError::Timeout));
+        let timeout = queue.flush_one().await.unwrap_err();
+        assert!(matches!(timeout, WriteError::Timeout(_)));
+        assert!(find_source::<time::error::Elapsed>(&timeout).is_some());
         assert_eq!(start.elapsed(), WRITE_TIMEOUT);
         assert_eq!(rx.recv().await.unwrap(), data(2));
         assert!(rx.try_recv().is_err());
@@ -380,11 +490,11 @@ mod tests {
         for _ in 0..=MAX_PENDING {
             assert!(queue.send_tcp(1, &tx, Bytes::new(), false).unwrap());
         }
-        assert_eq!(
+        assert!(matches!(
             queue.send_tcp(1, &tx, Bytes::new(), false),
             Err(WriteError::Full)
-        );
+        ));
         drop(rx);
-        assert_eq!(queue.flush_one().await, Err(WriteError::Closed));
+        assert!(matches!(queue.flush_one().await, Err(WriteError::Closed)));
     }
 }

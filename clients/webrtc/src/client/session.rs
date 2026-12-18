@@ -11,6 +11,7 @@ use client_utils::{
     sink::ClientControl,
     tap::{TapDir, WireTap},
 };
+use futures::FutureExt;
 use media_core::MediaFrame;
 use rtp_session::clock::ClockAnchor;
 use tokio::{sync::mpsc, time};
@@ -24,7 +25,9 @@ use webrtc_proto::{
         WhipClientOfferParams, apply_client_offer_answer, build_whep_client_offer,
         build_whip_client_offer, negotiate_whep_server_offer_as_client,
     },
+    transport::WriteError,
 };
+use yams_diagnostics::{Diagnostic, log_failure};
 
 use super::{
     WebRtcClient, WebRtcControl, WhepSignalingMode, WhipPublishSpec,
@@ -274,51 +277,53 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
         reason: Option<&'static str>,
         playback: bool,
     ) -> WebRtcClientResult<()> {
-        match reason {
-            Some("dtls_close_notify") if playback => {
-                client
-                    .config
-                    .session
-                    .until_cancelled(self.media.finish())
-                    .await
-            }
-            Some("dtls_close_notify") => Err(WebRtcClientError::Protocol(
-                "peer closed WebRTC transport during publication".into(),
-            )),
-            Some("ice_establish_timeout") => {
-                if playback {
-                    let _ = client
-                        .config
-                        .session
-                        .until_cancelled(self.media.finish())
-                        .await;
-                }
-                Err(WebRtcClientError::Timeout("ICE establishment"))
-            }
-            Some("ice_consent_expired") => {
-                if playback {
-                    let _ = client
-                        .config
-                        .session
-                        .until_cancelled(self.media.finish())
-                        .await;
-                }
-                Err(WebRtcClientError::Timeout("ICE consent expired"))
-            }
-            other => {
-                if playback {
-                    let _ = client
-                        .config
-                        .session
-                        .until_cancelled(self.media.finish())
-                        .await;
-                }
-                Err(WebRtcClientError::Protocol(format!(
-                    "WebRTC transport closed ({})",
-                    other.unwrap_or("closed")
-                )))
-            }
+        if playback && reason == Some("dtls_close_notify") {
+            return client
+                .config
+                .session
+                .until_cancelled(self.media.finish())
+                .await;
         }
+        let failure = match reason {
+            Some("dtls_close_notify") => WebRtcClientError::Protocol(
+                "peer closed WebRTC transport during publication".into(),
+            ),
+            Some("ice_establish_timeout") => WebRtcClientError::Timeout("ICE establishment"),
+            Some("ice_consent_expired") => WebRtcClientError::Timeout("ICE consent expired"),
+            other => WebRtcClientError::Protocol(format!(
+                "WebRTC transport closed ({})",
+                other.unwrap_or("closed")
+            )),
+        };
+        self.finish_after_failure(client, playback, failure).await
+    }
+
+    async fn finish_after_failure<B: HttpClientBackend>(
+        &mut self,
+        client: &WebRtcClient<B, T>,
+        playback: bool,
+        primary: WebRtcClientError,
+    ) -> WebRtcClientResult<()> {
+        if playback
+            && let Err(error) = client
+                .config
+                .session
+                .until_cancelled(self.media.finish())
+                .await
+            && !matches!(
+                error,
+                WebRtcClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
+            )
+        {
+            log_failure!(
+                WARN,
+                "whep.drain",
+                &error,
+                error.diagnostic_or("whep.drain"),
+                "Sink drain also failed after transport shutdown"
+            );
+        }
+        Err(primary)
     }
 
     async fn drive<B: HttpClientBackend>(
@@ -361,7 +366,9 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         event => self.media.on_event(event)?,
                     }
                 }
-                self.transport.flush(&mut self.engine)?;
+                if let Err(error) = self.transport.flush(&mut self.engine) {
+                    return transport_failure(&mut self.controls, error);
+                }
                 if self.engine.is_closed() {
                     let reason = self.engine.close_reason();
                     return self.finish_on_engine_close(client, reason, playback).await;
@@ -379,20 +386,18 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                             let reason = self.engine.close_reason();
                             return self.finish_on_engine_close(client, reason, playback).await;
                         } else {
-                            if playback {
-                                let _ = client
-                                    .config
-                                    .session
-                                    .until_cancelled(self.media.finish())
-                                    .await;
-                            }
-                            return Err(WebRtcClientError::Timeout(
-                                if self.engine.ice().selected_pair().is_none() {
-                                    "ICE establishment"
-                                } else {
-                                    "DTLS handshake"
-                                },
-                            ));
+                            let stage = if self.engine.ice().selected_pair().is_none() {
+                                "ICE establishment"
+                            } else {
+                                "DTLS handshake"
+                            };
+                            return self
+                                .finish_after_failure(
+                                    client,
+                                    playback,
+                                    WebRtcClientError::Timeout(stage),
+                                )
+                                .await;
                         }
                     }
                 }
@@ -443,7 +448,11 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
                         }
                         break;
                     }
-                    result = self.transport.receive(&mut self.engine) => result?,
+                    result = self.transport.receive(&mut self.engine) => {
+                        if let Err(error) = result {
+                            return transport_failure(&mut self.controls, error);
+                        }
+                    },
                     () = std::future::ready(()), if continuing && writable => {
                         self.engine.advance_media(time::Instant::now().into_std())?;
                         tokio::task::yield_now().await;
@@ -460,6 +469,22 @@ impl<T: WireTap, M: Media, C: Into<WebRtcControl> + Send> Session<T, M, C> {
             }
         }
     }
+}
+
+/// A ready Stop can lose the session select! to a simultaneous remote EOF.
+/// Never wait for a future stop or mask a failed write, timeout or worker panic.
+fn transport_failure<C: Into<WebRtcControl> + Send>(
+    controls: &mut Inbox<C>,
+    error: WebRtcClientError,
+) -> WebRtcClientResult<()> {
+    if matches!(
+        yams_diagnostics::find_source::<WriteError>(&error),
+        Some(WriteError::Closed)
+    ) && controls.next().now_or_never() == Some(WebRtcControl::Client(ClientControl::Stop))
+    {
+        return Ok(());
+    }
+    Err(error)
 }
 
 /// At WHIP EOF the selected UDP queue or TCP writer owns the write deadline.
@@ -674,6 +699,21 @@ mod tests {
             controls: Inbox::new(None),
             media,
         }
+    }
+
+    #[tokio::test]
+    async fn only_an_already_queued_stop_wins_a_simultaneous_tcp_eof() {
+        let write = |error| WebRtcClientError::Write(yams_diagnostics::ContextError::new(error));
+        let (tx, rx) = mpsc::channel(2);
+        let mut inbox = Inbox::new(Some(rx));
+        assert!(transport_failure(&mut inbox, write(WriteError::Closed)).is_err());
+        tx.send(ClientControl::RequestKeyFrame).await.unwrap();
+        tx.send(ClientControl::Stop).await.unwrap();
+        assert!(transport_failure(&mut inbox, write(WriteError::Closed)).is_err());
+        assert!(transport_failure(&mut inbox, write(WriteError::Full)).is_err());
+        transport_failure(&mut inbox, write(WriteError::Closed)).unwrap();
+        drop(tx);
+        assert!(transport_failure(&mut inbox, write(WriteError::Closed)).is_err());
     }
 
     #[tokio::test(start_paused = true)]

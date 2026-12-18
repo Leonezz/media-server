@@ -207,15 +207,13 @@ impl ClientError {
         use httpflv_client::errors::HttpFlvClientError;
         use httpfmp4_client::errors::HttpFmp4ClientError;
         use rtsp_client::errors::RtspClientError;
-        use webrtc_client::errors::WebRtcClientError;
 
         match self {
             Self::HttpFlv(HttpFlvClientError::UnexpectedHttpStatus { status })
             | Self::HttpFmp4(HttpFmp4ClientError::UnexpectedHttpStatus { status })
             | Self::Cmaf(CmafClientError::UnexpectedHttpStatus { status })
             | Self::Hls(HlsClientError::UnexpectedHttpStatus { status })
-            | Self::Dash(DashClientError::UnexpectedHttpStatus { status })
-            | Self::WebRtc(WebRtcClientError::UnexpectedHttpStatus { status }) => {
+            | Self::Dash(DashClientError::UnexpectedHttpStatus { status }) => {
                 reason!("http.status", status = *status)
             }
             Self::Rtsp(RtspClientError::UnexpectedStatus { status, method }) => {
@@ -232,8 +230,7 @@ impl ClientError {
             | Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")
             }
-            Self::WebRtc(WebRtcClientError::Timeout(_))
-            | Self::Moq(moq_client::errors::MoqClientError::Timeout(_)) => {
+            Self::Moq(moq_client::errors::MoqClientError::Timeout(_)) => {
                 reason!("client.timeout")
             }
             Self::HttpFlv(_) => reason!("client.httpflv"),
@@ -243,7 +240,7 @@ impl ClientError {
             Self::Dash(_) => reason!("client.dash"),
             Self::Rtsp(_) => reason!("client.rtsp"),
             Self::Rtmp(_) => reason!("client.rtmp"),
-            Self::WebRtc(_) => reason!("client.webrtc"),
+            Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(_) => reason!("client.moq"),
             Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)
                 .and_then(Diagnostic::diagnostic)

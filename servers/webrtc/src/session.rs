@@ -14,7 +14,6 @@ use webrtc_signaling::{
 use dimpl::DtlsCertificate;
 use rtp_session::clock::ClockAnchor;
 use server_utils::auth::{AuthError, AuthorizedRequest, ResourceIntent};
-use socket2::{Domain, Protocol, Socket, Type};
 use stream_center::{
     control::StreamControl,
     errors::{StreamCenterError, StreamCenterResult},
@@ -561,15 +560,7 @@ fn bind_ephemeral_turn_udp(ipv6: bool) -> std::io::Result<UdpSocket> {
     } else {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
     };
-    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
-    sock.set_nonblocking(true)?;
-    if ipv6 {
-        sock.set_only_v6(true)?;
-    }
-    sock.bind(&addr.into())?;
-    UdpSocket::from_std(sock.into())
+    crate::transport::bind_udp_socket(addr)
 }
 
 async fn recv_turn(

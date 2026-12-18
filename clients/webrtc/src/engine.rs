@@ -38,6 +38,7 @@ use webrtc_proto::{
     transport::TransportId,
 };
 use wire_codec::WireEncode;
+use yams_diagnostics::{FailureCount, log_failure, reason};
 
 use crate::errors::{WebRtcClientError, WebRtcClientResult};
 
@@ -88,6 +89,8 @@ pub struct WebRtcClientEngine<T: WireTap = NoopTap> {
     tap: T,
     tap_seq: TapSequencer,
     events: VecDeque<WebRtcClientEvent>,
+    invalid_srtp: FailureCount,
+    invalid_rtp: FailureCount,
 }
 
 impl<T: WireTap> WebRtcClientEngine<T> {
@@ -135,6 +138,8 @@ impl<T: WireTap> WebRtcClientEngine<T> {
             tap,
             tap_seq: TapSequencer::new(),
             events: VecDeque::new(),
+            invalid_srtp: FailureCount::default(),
+            invalid_rtp: FailureCount::default(),
         };
 
         let candidates = engine.negotiated.remote_candidates.clone();
@@ -497,7 +502,17 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let plaintext = match plaintext {
             Ok(pt) => pt,
             Err(e) => {
-                tracing::debug!(%src_addr, is_rtcp, "dropping invalid or replayed SRTP/SRTCP packet: {e}");
+                if let Some(count) = self.invalid_srtp.record() {
+                    log_failure!(
+                        DEBUG,
+                        "webrtc.unprotect",
+                        &e,
+                        reason!("webrtc.srtp"),
+                        "Dropping invalid or replayed packet",
+                        is_rtcp = is_rtcp,
+                        count = count
+                    );
+                }
                 return Ok(());
             }
         };
@@ -520,11 +535,18 @@ impl<T: WireTap> WebRtcClientEngine<T> {
         let out = match self.mux_engine.on_incoming_packet(&plaintext, now) {
             Ok(out) => out,
             Err(e) => {
-                tracing::debug!(
-                    %src_addr,
-                    is_rtcp,
-                    "dropping malformed decrypted RTP/RTCP packet: {e}"
-                );
+                if let Some(count) = self.invalid_rtp.record() {
+                    log_failure!(
+                        DEBUG,
+                        "webrtc.demux",
+                        &e,
+                        reason!("webrtc.rtp"),
+                        "Dropping malformed decrypted packet",
+                        is_rtcp = is_rtcp,
+                        bytes = plaintext.len(),
+                        count = count
+                    );
+                }
                 return Ok(());
             }
         };

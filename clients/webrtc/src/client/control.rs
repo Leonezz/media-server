@@ -4,6 +4,7 @@ use std::{collections::VecDeque, future::pending};
 use client_utils::{http::HttpClientBackend, sink::ClientControl, tap::WireTap};
 use tokio::{sync::mpsc, time};
 use webrtc_formats::sdp_extension::rfc8445::Candidate;
+use yams_diagnostics::{Diagnostic, log_failure, reason};
 
 use super::{
     WebRtcClient, WebRtcControl,
@@ -182,11 +183,23 @@ impl Request {
                     .map(Some);
             }
             Some(Self::Trickle(body)) => {
-                if time::timeout(timeout, client.send_trickle_sdpfrag(resource, &body))
-                    .await
-                    .is_err()
-                {
-                    tracing::debug!("trickle ICE timed out, continuing session");
+                // Trickle updates can fail independently of a working pair.
+                match time::timeout(timeout, client.send_trickle_sdpfrag(resource, &body)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => log_failure!(
+                        DEBUG,
+                        "webrtc.trickle",
+                        &error,
+                        error.diagnostic_or("webrtc.trickle"),
+                        "ICE PATCH failed, continuing session"
+                    ),
+                    Err(error) => log_failure!(
+                        DEBUG,
+                        "webrtc.trickle",
+                        &error,
+                        reason!("client.timeout"),
+                        "ICE PATCH timed out, continuing session"
+                    ),
                 }
             }
             None => {}

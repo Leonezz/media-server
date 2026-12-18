@@ -19,6 +19,7 @@ use webrtc_proto::{
     negotiate::SessionRole,
     types::{IceServerConfig, find_link_uri_by_rel},
 };
+use yams_diagnostics::{log_failure, log_task_exit, reason};
 
 use super::{IceTransportPolicy, WebRtcClient};
 use crate::{
@@ -57,17 +58,36 @@ impl<B: HttpClientBackend, T: WireTap> Resource<B, T> {
             match time::timeout(http.config().connect_timeout, request).await {
                 Ok(Ok((_, head, _))) if (200..300).contains(&head.status) => {}
                 Ok(Ok((_, head, _))) => {
-                    tracing::debug!(status = head.status, "session DELETE rejected")
+                    tracing::debug!(
+                        operation = "webrtc.delete",
+                        code = "http.status",
+                        status = head.status,
+                        "Session DELETE rejected"
+                    )
                 }
-                Ok(Err(_)) => tracing::debug!("session DELETE failed"),
-                Err(_) => tracing::debug!("session DELETE timed out"),
+                Ok(Err(error)) => log_failure!(
+                    DEBUG,
+                    "webrtc.delete",
+                    &error,
+                    error.reason(),
+                    "Session DELETE failed"
+                ),
+                Err(error) => log_failure!(
+                    DEBUG,
+                    "webrtc.delete",
+                    &error,
+                    reason!("client.timeout"),
+                    "Session DELETE timed out"
+                ),
             }
         }))
     }
 
     pub(super) async fn close(mut self) {
-        if let Some(task) = self.start_delete() {
-            let _ = task.await;
+        if let Some(task) = self.start_delete()
+            && let Err(error) = task.await
+        {
+            log_task_exit!("webrtc.delete", &error);
         }
     }
 }
@@ -246,21 +266,20 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         Ok(())
     }
 
-    pub(super) async fn send_trickle_sdpfrag(&self, resource: &Resource<B, T>, sdpfrag: &str) {
+    pub(super) async fn send_trickle_sdpfrag(
+        &self,
+        resource: &Resource<B, T>,
+        sdpfrag: &str,
+    ) -> WebRtcClientResult<()> {
         self.emit_sdp_tap("trickle-ice-sdpfrag", TapDir::Tx, sdpfrag);
-        // Regular Trickle ICE updates are best effort. A failed restart or
-        // server-offer answer must instead be reported to the caller.
-        if let Err(WebRtcClientError::UnexpectedHttpStatus { status }) = self
-            .patch_resource(
-                resource,
-                MIME_APPLICATION_TRICKLE_ICE_SDPFRAG,
-                resource.etag.as_deref(),
-                sdpfrag,
-            )
-            .await
-        {
-            tracing::debug!(status, "Trickle ICE PATCH failed, continuing session");
-        }
+        self.patch_resource(
+            resource,
+            MIME_APPLICATION_TRICKLE_ICE_SDPFRAG,
+            resource.etag.as_deref(),
+            sdpfrag,
+        )
+        .await?;
+        Ok(())
     }
 
     pub(super) async fn exchange_ice_restart_http(
