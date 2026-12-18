@@ -41,6 +41,10 @@ pub enum ClientError {
     #[error("invalid URL: {0}")]
     InvalidUrl(#[from] url::ParseError),
 
+    #[context]
+    #[error("local FLV input failed")]
+    FlvInput,
+
     #[error("http-flv client error: {0}")]
     HttpFlv(#[from] httpflv_client::errors::HttpFlvClientError),
 
@@ -227,7 +231,7 @@ impl ClientError {
             | Self::CodecCommon(_)
             | Self::VideoEncoder(_)
             | Self::AudioEncoder(_) => reason!("client.codec"),
-            Self::FlvAdapter(_) | Self::FlvFormat(_) => reason!("client.flv"),
+            Self::FlvInput(_) | Self::FlvAdapter(_) | Self::FlvFormat(_) => reason!("client.flv"),
             Self::Mp4Adapter(error) => error.diagnostic_or("client.mp4"),
             Self::Certificate(_) => reason!("client.ca_certificate"),
             Self::DiscoveryJson(_) | Self::Json(_) => reason!("client.invalid_json"),

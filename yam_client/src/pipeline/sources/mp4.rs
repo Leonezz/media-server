@@ -108,7 +108,6 @@ pub fn spawn_mp4_source(
     let cancel = stop.clone();
     let task = tokio::spawn(async move {
         let started = Instant::now();
-        let mut total_emitted = 0u64;
         let mut pacer = LoopPacer::new();
         let mut info = initial_info;
         let mut bytes_received = initial_bytes;
@@ -210,18 +209,12 @@ pub fn spawn_mp4_source(
                 Mp4StreamEvent::BytesRead(bytes) => {
                     bytes_received = bytes;
                 }
-                Mp4StreamEvent::Frame(loop_idx, mut frame) => {
+                Mp4StreamEvent::Frame(loop_idx, frame) => {
                     if loop_idx > cur_loop_idx {
                         pacer.start_next_loop(33_333_333);
                         cur_loop_idx = loop_idx;
                     }
-                    if !pacer.pace_and_shift(&mut frame, cfg.pace, &cancel).await {
-                        break;
-                    }
-                    if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
-                        total_emitted += 1;
-                    }
-                    if tx.send(frame).await.is_err() {
+                    if !pacer.send(frame, cfg.pace, &cancel, &tx).await {
                         break;
                     }
                 }
@@ -233,7 +226,7 @@ pub fn spawn_mp4_source(
         Ok(SourceReport {
             kind: "mp4".into(),
             target: Some(cfg.input),
-            frames_emitted: total_emitted,
+            frames_emitted: pacer.frames_emitted(),
             bytes_received,
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail: Some(info_to_detail(info.as_ref())),

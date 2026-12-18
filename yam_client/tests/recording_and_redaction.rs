@@ -540,6 +540,101 @@ fn write_short_avc_movie(in_mp4: &Path) {
 }
 
 #[tokio::test]
+async fn local_flv_requires_a_complete_eof_before_looping_or_publishing_outputs() {
+    use std::time::Duration;
+
+    use httpflv_client::errors::HttpFlvClientError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let movie = dir.path().join("seed.mp4");
+    let input = dir.path().join("PRIVATE.flv");
+    let output = dir.path().join("recording.mp4");
+    let tap = dir.path().join("tap.jsonl");
+    write_short_avc_movie(&movie);
+    let seed = default_pipe_args(
+        movie.display().to_string(),
+        vec![input.display().to_string()],
+    );
+    let report = commands::pipe::execute(GlobalOpts::default(), seed)
+        .await
+        .unwrap();
+    assert_eq!(report.frames_forwarded, 30);
+    let mut bytes = fs::read(&input).unwrap();
+    let args = default_pipe_args(
+        input.display().to_string(),
+        vec![output.display().to_string()],
+    );
+    let report = commands::pipe::execute(GlobalOpts::default(), args.clone())
+        .await
+        .unwrap();
+    assert_eq!(report.frames_forwarded, 30);
+
+    // Stop a looping source with a full channel. An unaccepted frame must
+    // neither block shutdown nor count towards the source report.
+    let cancel = CancellationToken::new();
+    let mut source = yam_client::pipeline::sources::flv::spawn_flv_source(
+        args.input.clone(),
+        true,
+        PaceMode::Asap,
+        cancel.clone(),
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while source.rx.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        let report = source.task.await.unwrap().unwrap();
+        let mut accepted = 0;
+        while let Some(frame) = source.rx.recv().await {
+            accepted += u64::from(matches!(frame, MediaFrame::Video { .. }));
+        }
+        assert!(accepted > 30);
+        assert_eq!(report.frames_emitted, accepted);
+    })
+    .await
+    .expect("full source channel must be interruptible");
+
+    let tag_offset = bytes.len() as u64;
+    bytes.extend_from_slice(&[9, 0, 0]);
+    fs::write(&output, b"original movie").unwrap();
+    fs::write(&tap, b"original tap").unwrap();
+    for (payload, stage, offset, looping) in [
+        (&bytes[..], "tag", tag_offset, false),
+        (&bytes[..], "tag", tag_offset, true),
+        (&bytes[..3], "header", 0, false),
+    ] {
+        fs::write(&input, payload).unwrap();
+        let global = GlobalOpts {
+            tap_out: Some(tap.clone()),
+            ..Default::default()
+        };
+        let mut attempt = args.clone();
+        attempt.loop_input = looping;
+        // A loop must fail on the first truncated pass without reaching this limit.
+        attempt.max_frames = Some(45);
+        let err = commands::pipe::execute(global, attempt).await.unwrap_err();
+        assert!(
+            matches!(yams_diagnostics::find_source::<HttpFlvClientError>(&err),
+                Some(HttpFlvClientError::UnexpectedEof { stage: actual, offset: start, buffered: 3 })
+                    if *actual == stage && *start == offset
+            ),
+            "{err:?}"
+        );
+        let message = err.public_message();
+        assert!(
+            message.contains("flv.unexpected_eof") && message.contains("flv.finish_input"),
+            "{message}"
+        );
+        assert!(!message.contains("PRIVATE"));
+        assert_eq!(fs::read(&output).unwrap(), b"original movie");
+        assert_eq!(fs::read(&tap).unwrap(), b"original tap");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+        assert_no_temp_files(dir.path());
+    }
+}
+
+#[tokio::test]
 async fn short_input_eof_does_not_replace_protocol_setup_with_write_idle_timeout() {
     use std::time::Duration;
 

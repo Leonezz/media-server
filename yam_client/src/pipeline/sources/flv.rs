@@ -1,14 +1,14 @@
-use std::{path::PathBuf, time::Instant};
+use std::time::Instant;
 
 use client_utils::{sink::SequencedMediaFrame, tap::NoopTap};
 use httpflv_client::engine::{FlvStreamDemuxConfig, FlvStreamDemuxEngine};
-use media_core::MediaFrame;
 use tokio::{
     fs::File,
     io::{AsyncRead, AsyncReadExt},
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
     cli::PaceMode,
@@ -35,15 +35,20 @@ pub fn spawn_flv_source(
     let task = tokio::spawn(async move {
         let started = Instant::now();
         let mut total_bytes = 0u64;
-        let mut total_emitted = 0u64;
         let mut pacer = LoopPacer::new();
 
-        loop {
+        'input: loop {
             let mut reader: Box<dyn AsyncRead + Unpin + Send> = if is_stdin {
                 Box::new(tokio::io::stdin())
             } else {
-                let path = PathBuf::from(&input);
-                Box::new(File::open(&path).await?)
+                Box::new(
+                    File::open(&input)
+                        .await
+                        .ctx(ClientError::FlvInput, |error| {
+                            frame!("flv.open_input", bytes_read = total_bytes)
+                                .with_reason(error.diagnostic())
+                        })?,
+                )
             };
 
             let mut demux = FlvStreamDemuxEngine::new(FlvStreamDemuxConfig::default());
@@ -53,47 +58,39 @@ pub fn spawn_flv_source(
 
             loop {
                 let n = tokio::select! {
-                    _ = cancel.cancelled() => {
-                        return Ok(SourceReport {
-                            kind: "flv".into(),
-                            target: Some(input),
-                            frames_emitted: total_emitted,
-                            bytes_received: total_bytes,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            detail: None,
-                        });
-                    }
-                    res = reader.read(&mut buf) => res?,
+                    biased;
+                    _ = cancel.cancelled() => break 'input,
+                    res = reader.read(&mut buf) => res.ctx(ClientError::FlvInput, |error| {
+                        frame!("flv.read_input", stdin = is_stdin, bytes_read = total_bytes)
+                            .with_reason(error.diagnostic())
+                    })?,
                 };
                 if n == 0 {
+                    demux.finish_eof().ctx(ClientError::FlvInput, |error| {
+                        frame!(
+                            "flv.finish_input",
+                            stdin = is_stdin,
+                            bytes_read = total_bytes
+                        )
+                        .with_reason(error.diagnostic())
+                    })?;
                     break;
                 }
                 total_bytes += n as u64;
-                demux.push_bytes(&buf[..n], Instant::now(), &mut tap, &mut out)?;
+                demux
+                    .push_bytes(&buf[..n], Instant::now(), &mut tap, &mut out)
+                    .ctx(ClientError::FlvInput, |error| {
+                        frame!(
+                            "flv.decode_input",
+                            stdin = is_stdin,
+                            bytes_read = total_bytes
+                        )
+                        .with_reason(error.diagnostic())
+                    })?;
 
-                for SequencedMediaFrame { mut frame, .. } in out.drain(..) {
-                    if !pacer.pace_and_shift(&mut frame, pace, &cancel).await {
-                        return Ok(SourceReport {
-                            kind: "flv".into(),
-                            target: Some(input),
-                            frames_emitted: total_emitted,
-                            bytes_received: total_bytes,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            detail: None,
-                        });
-                    }
-                    if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
-                        total_emitted += 1;
-                    }
-                    if tx.send(frame).await.is_err() {
-                        return Ok(SourceReport {
-                            kind: "flv".into(),
-                            target: Some(input),
-                            frames_emitted: total_emitted,
-                            bytes_received: total_bytes,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            detail: None,
-                        });
+                for SequencedMediaFrame { frame, .. } in out.drain(..) {
+                    if !pacer.send(frame, pace, &cancel, &tx).await {
+                        break 'input;
                     }
                 }
             }
@@ -107,7 +104,7 @@ pub fn spawn_flv_source(
         Ok(SourceReport {
             kind: "flv".into(),
             target: Some(input),
-            frames_emitted: total_emitted,
+            frames_emitted: pacer.frames_emitted(),
             bytes_received: total_bytes,
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail: None,
