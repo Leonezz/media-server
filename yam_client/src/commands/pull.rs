@@ -2,7 +2,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::{GlobalOpts, OutputFormat, PullArgs},
-    commands::spawn_ctrl_c_cancel,
+    commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
         PipelineReport, run_with_tap,
@@ -57,7 +57,6 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
     if let Some(file) = file {
         sinks.push(file.spawn(args.flv_mode, cancel.clone()));
     }
-    let ctrl_c = spawn_ctrl_c_cancel(cancel.clone());
     let pipeline = run_with_tap(
         source,
         sinks,
@@ -66,9 +65,7 @@ pub async fn execute(global: GlobalOpts, args: PullArgs) -> ClientResult<Pipelin
         cancel.clone(),
         tap,
     );
-    let result = run_until_deadline(pipeline, args.timeout, &cancel).await;
-    ctrl_c.abort();
-    result
+    with_ctrl_c(&cancel, run_until_deadline(pipeline, args.timeout, &cancel)).await
 }
 
 async fn run_until_deadline<T>(
