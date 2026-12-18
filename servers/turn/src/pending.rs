@@ -21,6 +21,8 @@ use turn_formats::{
     error_codes,
 };
 
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
+
 use crate::{
     allocation::Allocation,
     errors::{TurnSessionError, TurnSessionResult},
@@ -148,7 +150,21 @@ impl Relay {
         udp.bind(&addr.into())?;
         let udp = UdpSocket::from_std(udp.into())?;
         let addr = udp.local_addr()?;
-        let icmp = Self::bind_icmp(addr).ok();
+        let icmp = match Self::bind_icmp(addr) {
+            Ok(socket) => Some(socket),
+            // Raw sockets often require privileges the server deliberately lacks.
+            Err(error) => {
+                log_failure!(
+                    DEBUG,
+                    "turn.icmp_bind",
+                    &error,
+                    error.diagnostic_or("turn.icmp"),
+                    "TURN relay will run without ICMP feedback",
+                    ipv6 = addr.is_ipv6()
+                );
+                None
+            }
+        };
         Ok(Self { addr, udp, icmp })
     }
 
@@ -188,8 +204,12 @@ impl PendingAllocations {
         // the very same address; a failed pair drops both candidate sockets.
         let mut fresh = |family, policy| {
             let addr = addresses.for_family(family);
-            for _ in 0..64 {
-                let first = bind(addr).map_err(|_| TurnSessionError::InsufficientCapacity)?;
+            let mut collision = None;
+            for attempt in 1u8..=64 {
+                let first = bind(addr).ctx(TurnSessionError::BindRelay, |error| {
+                    frame!("turn.bind_relay", ipv6 = addr.is_ipv6(), attempt)
+                        .with_reason(error.diagnostic())
+                })?;
                 if policy == PortPolicy::Any {
                     return Ok((first, None));
                 }
@@ -207,11 +227,24 @@ impl PendingAllocations {
                 );
                 match bind(next) {
                     Ok(second) => return Ok((first, Some(second))),
-                    Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
-                    Err(_) => break,
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                        collision = Some(error);
+                    }
+                    Err(error) => {
+                        return Err(error).ctx(TurnSessionError::BindRelay, |e| {
+                            frame!("turn.reserve_next", ipv6 = addr.is_ipv6(), attempt)
+                                .with_reason(e.diagnostic())
+                        });
+                    }
                 }
             }
-            Err(TurnSessionError::InsufficientCapacity)
+            match collision {
+                Some(error) => Err(error).ctx(TurnSessionError::BindRelay, |e| {
+                    frame!("turn.reserve_next", ipv6 = addr.is_ipv6(), attempts = 64u8)
+                        .with_reason(e.diagnostic())
+                }),
+                None => Err(TurnSessionError::InsufficientCapacity),
+            }
         };
 
         let relays = match plan.target {
@@ -228,7 +261,15 @@ impl PendingAllocations {
                 };
                 let v4 = fresh(IPv4::ADDRESS_FAMILY, ports);
                 let v6 = fresh(IPv6::ADDRESS_FAMILY, ports);
-                let failed = |family| {
+                let failed = |family: AddressFamily, error: TurnSessionError| {
+                    log_failure!(
+                        WARN,
+                        "turn.bind_relay",
+                        &error,
+                        error.diagnostic_or("turn.capacity"),
+                        "One TURN relay family is unavailable",
+                        family = family.inner()
+                    );
                     AddressErrorCode::new(
                         family,
                         error_codes::INSUFFICIENT_CAPACITY,
@@ -237,9 +278,19 @@ impl PendingAllocations {
                 };
                 match (v4, v6) {
                     (Ok((a, _)), Ok((b, _))) => Relays::Dual(a, Ok(b)),
-                    (Ok((a, _)), Err(_)) => Relays::Dual(a, Err(failed(IPv6::ADDRESS_FAMILY))),
-                    (Err(_), Ok((b, _))) => Relays::Dual(b, Err(failed(IPv4::ADDRESS_FAMILY))),
-                    (Err(_), Err(_)) => return Err(TurnSessionError::InsufficientCapacity),
+                    (Ok((a, _)), Err(e)) => Relays::Dual(a, Err(failed(IPv6::ADDRESS_FAMILY, e))),
+                    (Err(e), Ok((b, _))) => Relays::Dual(b, Err(failed(IPv4::ADDRESS_FAMILY, e))),
+                    (Err(first), Err(second)) => {
+                        log_failure!(
+                            WARN,
+                            "turn.bind_relay",
+                            &second,
+                            second.diagnostic_or("turn.capacity"),
+                            "Secondary TURN relay bind also failed",
+                            family = IPv6::ADDRESS_FAMILY.inner()
+                        );
+                        return Err(first);
+                    }
                 }
             }
         };

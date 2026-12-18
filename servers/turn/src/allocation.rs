@@ -22,11 +22,72 @@ use tokio::{
 };
 use tokio_util::bytes::BytesMut;
 use turn_formats::channel_data::ChannelData;
+use yams_diagnostics::{Diagnostic, FailureCount, ResultExt, frame, log_failure};
 
 use crate::{
-    allocation_engine::TurnAllocationEngine, errors::TurnSessionResult, five_tuple::FiveTuple,
+    allocation_engine::TurnAllocationEngine,
+    errors::{TurnSessionError, TurnSessionResult},
+    five_tuple::FiveTuple,
     obs::TurnAllocationObs,
 };
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Queued,
+    Dropped,
+    Closed,
+}
+
+/// Datagrams may be dropped under pressure. Control requests and their
+/// acknowledgements always use the reliable command path instead.
+pub(crate) fn try_datagram<T>(
+    sender: &mpsc::Sender<T>,
+    message: T,
+    dropped: &mut FailureCount,
+    operation: &'static str,
+) -> Delivery {
+    match sender.try_send(message) {
+        Ok(()) => Delivery::Queued,
+        Err(mpsc::error::TrySendError::Closed(_)) => Delivery::Closed,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            if let Some(count) = dropped.record() {
+                tracing::warn!(
+                    operation,
+                    code = "queue.full",
+                    count,
+                    capacity = sender.max_capacity(),
+                    "TURN datagram dropped"
+                );
+            }
+            Delivery::Dropped
+        }
+    }
+}
+
+fn reply<T>(
+    tx: oneshot::Sender<TurnSessionResult<T>>,
+    result: TurnSessionResult<T>,
+    operation: &'static str,
+) {
+    // The requester can shut down after the operation commits. Never replay it.
+    if let Err(abandoned) = tx.send(result) {
+        match abandoned {
+            Ok(_) => tracing::debug!(
+                operation,
+                code = "turn.reply_abandoned",
+                "TURN requester left after commit"
+            ),
+            Err(error) => log_failure!(
+                DEBUG,
+                "turn.reply",
+                &error,
+                error.diagnostic_or("turn.request"),
+                "TURN requester left before failure notification",
+                method = operation
+            ),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum AllocationCommond {
@@ -157,13 +218,28 @@ impl Allocation {
 
         #[cfg(unix)]
         #[allow(deprecated)]
-        let icmp_fd = self
-            .relay_icmp_endpoint
-            .take()
-            .and_then(|sock| tokio::io::unix::AsyncFd::new(sock).ok());
+        let mut icmp_fd =
+            self.relay_icmp_endpoint
+                .take()
+                .and_then(|socket| match tokio::io::unix::AsyncFd::new(socket) {
+                    Ok(fd) => Some(fd),
+                    Err(error) => {
+                        log_failure!(
+                            WARN,
+                            "turn.icmp_register",
+                            &error,
+                            error.diagnostic_or("turn.icmp"),
+                            "Continuing TURN allocation without ICMP feedback",
+                            ipv6 = is_ipv6
+                        );
+                        None
+                    }
+                });
 
         let mut icmp_buf = vec![MaybeUninit::uninit(); 1500];
         let mut recv_buf = vec![0u8; 65536];
+        let mut send_failures = FailureCount::default();
+        let mut dropped = FailureCount::default();
 
         loop {
             let now = Instant::now();
@@ -194,7 +270,7 @@ impl Allocation {
                                     self.engine.channel_bindings(),
                                 );
                             }
-                            let _ = result_tx.send(res);
+                            reply(result_tx, res, "turn.create_permission");
                         }
                         AllocationCommond::CreateChannelBinding {
                             channel_number,
@@ -210,7 +286,7 @@ impl Allocation {
                                     self.engine.channel_bindings(),
                                 );
                             }
-                            let _ = result_tx.send(res);
+                            reply(result_tx, res, "turn.channel_bind");
                         }
                         AllocationCommond::Send {
                             peer_addr,
@@ -221,15 +297,13 @@ impl Allocation {
                                 self.obs.on_unauthorized_peer(peer_addr);
                                 continue;
                             }
-                            self.obs.on_client_send_bytes(data.len());
-                            let _ = self.relay_endpoint.send_to(&data, peer_addr).await;
+                            self.relay_to_peer(peer_addr, &data, false, &mut send_failures).await;
                         }
                         AllocationCommond::ChannelData(cd) => {
                             let Some(peer_addr) = self.engine.resolve_outbound_channel(now, cd.channel_number) else {
                                 continue;
                             };
-                            self.obs.on_client_channel_bytes(cd.application_data.len());
-                            let _ = self.relay_endpoint.send_to(&cd.application_data, peer_addr).await;
+                            self.relay_to_peer(peer_addr, &cd.application_data, true, &mut send_failures).await;
                         }
                         AllocationCommond::Refresh {
                             lifetime,
@@ -238,7 +312,7 @@ impl Allocation {
                         } => {
                             let granted = self.engine.refresh(now, lifetime);
                             self.obs.on_refreshed(self.engine.expiry(), granted);
-                            let _ = result_tx.send(Ok(granted));
+                            reply(result_tx, Ok(granted), "turn.refresh");
                             if granted.is_zero() {
                                 break;
                             }
@@ -246,23 +320,21 @@ impl Allocation {
                     }
                 }
                 recv = self.relay_endpoint.recv_from(&mut recv_buf) => {
-                    let (n, peer_addr) = recv?;
+                    let (n, peer_addr) = recv.ctx(TurnSessionError::Io, |e|
+                        frame!("turn.relay_receive", ipv6 = is_ipv6).with_reason(e.diagnostic()))?;
                     let now = Instant::now();
                     let Some(chan_opt) = self.engine.classify_inbound_peer(now, peer_addr) else {
                         self.obs.on_unauthorized_peer(peer_addr);
                         continue;
                     };
-                    self.obs.on_peer_to_client_bytes(n);
-                    let data = BytesMut::from(&recv_buf[..n]);
-                    if let Err(mpsc::error::TrySendError::Closed(_))=event_tx
-                        .try_send(AllocationEvent::RelayedPacket {
-                            peer_addr,
-                            relay_addr: relayed_address,
-                            data,
-                            channel_number: chan_opt,
-                        })
-                    {
-                        break;
+                    let event = AllocationEvent::RelayedPacket {
+                        peer_addr, relay_addr: relayed_address,
+                        data: BytesMut::from(&recv_buf[..n]), channel_number: chan_opt,
+                    };
+                    match try_datagram(&event_tx, event, &mut dropped, "turn.relay_to_session") {
+                        Delivery::Queued => self.obs.on_peer_to_client_bytes(n),
+                        Delivery::Closed => break,
+                        Delivery::Dropped => {}
                     }
                 }
                 icmp_ready = async {
@@ -280,25 +352,39 @@ impl Allocation {
                     }
                 } => {
                     #[cfg(unix)]
-                    if let Ok(mut guard) = icmp_ready
-                        && let Ok(Ok((len, _))) = guard.try_io(|inner| inner.get_ref().recv_from(&mut icmp_buf))
                     {
+                        let result = match icmp_ready {
+                            Ok(mut guard) => match guard.try_io(|inner| inner.get_ref().recv_from(&mut icmp_buf)) {
+                                Ok(result) => result,
+                                Err(_) => continue, // stale readiness, wait for the next notification
+                            },
+                            Err(error) => Err(error),
+                        };
+                        let len = match result {
+                            Ok((len, _)) => len,
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(error) => {
+                                log_failure!(WARN, "turn.icmp_receive", &error, error.diagnostic_or("turn.icmp"),
+                                    "Disabling failed ICMP feedback socket", ipv6 = is_ipv6);
+                                icmp_fd = None;
+                                continue;
+                            }
+                        };
+                        // recv_from initialized the first len bytes.
                         let payload = unsafe {
                             std::slice::from_raw_parts(icmp_buf.as_ptr() as *const u8, len)
                         };
-                        if let Ok(Some((source_addr, destination_addr, icmp_type, icmp_code, mtu))) =
-                            Self::handle_icmp_packet(is_ipv6, payload)
+                        if let Some((source_addr, destination_addr, icmp_type, icmp_code, mtu)) =
+                            Self::handle_icmp_packet(is_ipv6, payload)?
                             && source_addr == relayed_address
                             && self.engine.is_peer_permitted(Instant::now(), destination_addr.ip())
                         {
-                            let _ = event_tx
-                                .try_send(AllocationEvent::ICMP {
-                                    source_addr,
-                                    destination_addr,
-                                    icmp_type,
-                                    icmp_code,
-                                    mtu,
-                                });
+                            let event = AllocationEvent::ICMP {
+                                source_addr, destination_addr, icmp_type, icmp_code, mtu,
+                            };
+                            if try_datagram(&event_tx, event, &mut dropped, "turn.relay_to_session") == Delivery::Closed {
+                                break;
+                            }
                         }
                     }
                 }
@@ -317,6 +403,34 @@ impl Allocation {
             }
         }
         Ok(())
+    }
+
+    async fn relay_to_peer(
+        &self,
+        peer: SocketAddr,
+        payload: &[u8],
+        channel: bool,
+        failures: &mut FailureCount,
+    ) {
+        match self.relay_endpoint.send_to(payload, peer).await {
+            Ok(bytes) if channel => self.obs.on_client_channel_bytes(bytes),
+            Ok(bytes) => self.obs.on_client_send_bytes(bytes),
+            Err(error) => {
+                if let Some(count) = failures.record() {
+                    log_failure!(
+                        WARN,
+                        "turn.relay_send",
+                        &error,
+                        error.diagnostic_or("turn.io"),
+                        "TURN relay datagram dropped",
+                        count = count,
+                        bytes = payload.len(),
+                        channel = channel,
+                        ipv6 = peer.is_ipv6()
+                    );
+                }
+            }
+        }
     }
 
     fn handle_icmp_packet(

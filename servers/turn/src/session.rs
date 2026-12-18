@@ -12,9 +12,12 @@ use stun_formats::{
 };
 use tokio::sync::{mpsc, oneshot};
 use turn_formats::{message::Message, methods};
+use yams_diagnostics::{
+    Diagnostic, FailureCount, ResultExt, frame, log_failure, log_task_exit, reason,
+};
 
 use crate::{
-    allocation::{Allocation, AllocationCommond, AllocationEvent},
+    allocation::{Allocation, AllocationCommond, AllocationEvent, Delivery, try_datagram},
     errors::{TurnSessionError, TurnSessionResult},
     five_tuple::FiveTuple,
     obs::TurnAllocationObs,
@@ -34,6 +37,30 @@ pub struct Session {
     workers: tokio::task::JoinSet<AddressFamily>,
     auth: SharedStunProvider,
     obs_hub: ObservabilityHub,
+    to_allocation_dropped: FailureCount,
+    to_client_dropped: FailureCount,
+    invalid_indications: FailureCount,
+}
+
+/// A failed reservation has no effect. If the reply is lost after enqueue,
+/// the request may have committed and must not be retried automatically.
+async fn allocation_call<T>(
+    sender: &mpsc::Sender<AllocationCommond>,
+    method: &'static str,
+    family: AddressFamily,
+    command: impl FnOnce(oneshot::Sender<TurnSessionResult<T>>) -> AllocationCommond,
+) -> TurnSessionResult<T> {
+    let permit = sender
+        .reserve()
+        .await
+        .ctx(TurnSessionError::CommandClosed, |_| {
+            frame!("turn.command", method, family = family.inner())
+        })?;
+    let (reply, result) = oneshot::channel();
+    permit.send(command(reply));
+    result.await.ctx(TurnSessionError::ReplyLost, |_| {
+        frame!("turn.reply", method, family = family.inner())
+    })?
 }
 
 impl Session {
@@ -58,6 +85,9 @@ impl Session {
             workers: tokio::task::JoinSet::new(),
             auth,
             obs_hub: ObservabilityHub::noop(),
+            to_allocation_dropped: FailureCount::default(),
+            to_client_dropped: FailureCount::default(),
+            invalid_indications: FailureCount::default(),
         }
     }
 
@@ -71,6 +101,19 @@ impl Session {
     }
 
     pub async fn run(mut self) -> TurnSessionResult<()> {
+        let result = self.drive().await;
+        self.workers.abort_all();
+        while let Some(joined) = self.workers.join_next().await {
+            if let Err(error) = joined
+                && !error.is_cancelled()
+            {
+                log_task_exit!("turn.allocation", &error);
+            }
+        }
+        result
+    }
+
+    async fn drive(&mut self) -> TurnSessionResult<()> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             tokio::select! {
@@ -85,7 +128,8 @@ impl Session {
                                 continue;
                             }
                             for tx in self.allocations.values() {
-                                let _ = tx.try_send(AllocationCommond::ChannelData(data.clone()));
+                                try_datagram(tx, AllocationCommond::ChannelData(data.clone()),
+                                    &mut self.to_allocation_dropped, "turn.to_allocation");
                             }
                         }
                         Message::Stun(stun) => {
@@ -123,10 +167,15 @@ impl Session {
                             mtu,
                         )?,
                     };
-                    if let Err(mpsc::error::TrySendError::Closed(_))=self.message_tx.try_send(response){break}
+                    if try_datagram(&self.message_tx, response, &mut self.to_client_dropped,
+                        "turn.to_client") == Delivery::Closed {
+                        break;
+                    }
                 }
                 Some(result) = self.workers.join_next() => {
-                    let Ok(exited_family)=result else{break};
+                    let exited_family = result.ctx(TurnSessionError::Worker, |e|
+                        frame!("turn.allocation", cancelled = e.is_cancelled(), panic = e.is_panic())
+                            .with_reason(if e.is_cancelled() { reason!("task.cancelled") } else { reason!("task.panicked") }))?;
                     self.allocations.remove(&exited_family);
                     if self.engine.on_allocation_exited(exited_family) {
                         break;
@@ -134,7 +183,6 @@ impl Session {
                 }
             }
         }
-        self.workers.shutdown().await;
         Ok(())
     }
 
@@ -147,7 +195,18 @@ impl Session {
         match (message.message_class(), method) {
             (MessageClass::Indication, methods::SEND) => {
                 // Indications never produce a response, even on malformed input.
-                let _ = self.process_send(message).await;
+                if let Err(error) = self.process_send(message)
+                    && let Some(count) = self.invalid_indications.record()
+                {
+                    log_failure!(
+                        DEBUG,
+                        "turn.indication",
+                        &error,
+                        error.diagnostic_or("turn.indication"),
+                        "Discarding malformed TURN indication",
+                        count = count
+                    );
+                }
                 return Ok(None);
             }
             (MessageClass::Request, methods::SEND) => return Ok(None),
@@ -215,20 +274,22 @@ impl Session {
             .verify_authenticated_request(message, req_username, auth_res)
     }
 
-    async fn process_send(
-        &mut self,
-        message: &StunMessage,
-    ) -> TurnSessionResult<Option<StunMessage>> {
+    fn process_send(&mut self, message: &StunMessage) -> TurnSessionResult<()> {
         if let Some(plan) = self.engine.prepare_send(message)?
             && let Some(tx) = self.allocations.get(&plan.family)
         {
-            let _ = tx.try_send(AllocationCommond::Send {
-                peer_addr: plan.peer_addr,
-                data: plan.data,
-                require_no_fragment: plan.dont_fragment,
-            });
+            try_datagram(
+                tx,
+                AllocationCommond::Send {
+                    peer_addr: plan.peer_addr,
+                    data: plan.data,
+                    require_no_fragment: plan.dont_fragment,
+                },
+                &mut self.to_allocation_dropped,
+                "turn.to_allocation",
+            );
         }
-        Ok(None)
+        Ok(())
     }
 
     async fn process_refresh(
@@ -240,19 +301,14 @@ impl Session {
         let mut granted = Duration::ZERO;
         for family in plan.target_families {
             if let Some(tx) = self.allocations.get(&family) {
-                let (result_tx, result_rx) = oneshot::channel();
-                tx.send(AllocationCommond::Refresh {
-                    lifetime: plan.lifetime,
-                    address_family: plan.address_family,
-                    result_tx,
+                granted = allocation_call(tx, "refresh", family, |result_tx| {
+                    AllocationCommond::Refresh {
+                        lifetime: plan.lifetime,
+                        address_family: plan.address_family,
+                        result_tx,
+                    }
                 })
-                .await
-                .map_err(|err| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
-                })?;
-                granted = result_rx.await.map_err(|err| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
-                })??;
+                .await?;
                 if granted.is_zero() {
                     self.engine.invalidate_allocate_reply();
                 }
@@ -274,17 +330,14 @@ impl Session {
         let Some(tx) = self.allocations.get(&plan.family) else {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(plan.family));
         };
-        let (result_tx, result_rx) = oneshot::channel();
-        tx.send(AllocationCommond::CreateChannelBinding {
-            channel_number: plan.channel_number,
-            peer_addr: plan.peer_addr,
-            result_tx,
+        allocation_call(tx, "channel_bind", plan.family, |result_tx| {
+            AllocationCommond::CreateChannelBinding {
+                channel_number: plan.channel_number,
+                peer_addr: plan.peer_addr,
+                result_tx,
+            }
         })
-        .await
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string()))?;
-        result_rx.await.map_err(|err| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
-        })??;
+        .await?;
         Ok(Some(
             self.engine.build_empty_response(message, signing_key)?,
         ))
@@ -299,16 +352,13 @@ impl Session {
         let Some(tx) = self.allocations.get(&plan.family) else {
             return Err(TurnSessionError::PeerAddressFamilyNotMatch(plan.family));
         };
-        let (result_tx, result_rx) = oneshot::channel();
-        tx.send(AllocationCommond::CreatePermission {
-            peer_ips: plan.peer_ips,
-            result_tx,
+        allocation_call(tx, "create_permission", plan.family, |result_tx| {
+            AllocationCommond::CreatePermission {
+                peer_ips: plan.peer_ips,
+                result_tx,
+            }
         })
-        .await
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string()))?;
-        result_rx.await.map_err(|err| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())
-        })??;
+        .await?;
         Ok(Some(
             self.engine.build_empty_response(message, signing_key)?,
         ))
@@ -352,10 +402,21 @@ impl Session {
         });
         match result {
             Ok(response) => Ok(Some(response)),
-            Err(err) => Ok(Some(err.into_error_response(
-                message,
-                Signing::fingerprint().with_optional_integrity_key(key),
-            )?)),
+            Err(err) => {
+                if matches!(err, TurnSessionError::BindRelay(_)) {
+                    log_failure!(
+                        WARN,
+                        "turn.allocate",
+                        &err,
+                        err.diagnostic_or("turn.capacity"),
+                        "TURN allocation rejected after relay bind failure"
+                    );
+                }
+                Ok(Some(err.into_error_response(
+                    message,
+                    Signing::fingerprint().with_optional_integrity_key(key),
+                )?))
+            }
         }
     }
 
@@ -407,7 +468,14 @@ impl Session {
             let reason = match allocation.run(command_rx, event_tx).await {
                 Ok(()) => "expired_or_closed",
                 Err(err) => {
-                    tracing::warn!("TURN allocation exited with error: {}", err);
+                    log_failure!(
+                        WARN,
+                        "turn.allocation",
+                        &err,
+                        err.diagnostic_or("turn.allocation"),
+                        "TURN relay stopped unexpectedly",
+                        family = relay_family.inner()
+                    );
                     "error"
                 }
             };

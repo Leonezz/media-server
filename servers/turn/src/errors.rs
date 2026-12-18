@@ -3,11 +3,35 @@ use std::net::SocketAddr;
 use stun_formats::{attributes::rfc8489::ErrorCode, builder::Signing, message::Message};
 use thiserror::Error;
 use turn_formats::error_codes;
+use yams_diagnostics::{Diagnostic, Reason, find_source, reason, with_context};
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum TurnSessionError {
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    #[context(from = std::io::Error)]
+    #[error("TURN transport I/O failed")]
+    Io,
+    #[context]
+    #[error("could not bind TURN relay")]
+    BindRelay,
+    #[context]
+    #[error("TURN transport read failed")]
+    Read,
+    #[context]
+    #[error("TURN transport deadline exceeded")]
+    Timeout,
+    #[context]
+    #[error("TURN transport framing failed")]
+    Framing,
+    #[context]
+    #[error("TURN allocation command channel closed")]
+    CommandClosed,
+    #[context]
+    #[error("TURN allocation did not reply")]
+    ReplyLost,
+    #[context]
+    #[error("TURN allocation task exited unexpectedly")]
+    Worker,
     #[error("unsupported protocol: {0:?}")]
     UnsupportedProtocol(iana_formats::protocol_numbers::Protocol),
     #[error("unsupported address family: {0}")]
@@ -42,6 +66,40 @@ pub enum TurnSessionError {
 
 pub type TurnSessionResult<T> = Result<T, TurnSessionError>;
 
+impl Diagnostic for TurnSessionError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Io(_) | Self::BindRelay(_) => {
+                return find_source::<std::io::Error>(self)?.diagnostic();
+            }
+            Self::Read(_) => reason!("turn.read"),
+            Self::Timeout(_) => reason!("turn.timeout"),
+            Self::Framing(_) => reason!("turn.framing"),
+            Self::CommandClosed(_) => reason!("turn.command_closed"),
+            Self::ReplyLost(_) => reason!("turn.reply_lost"),
+            Self::Worker(_) => reason!("turn.worker"),
+            Self::StunSessionError(error) => return error.diagnostic(),
+            Self::StunFormatError(error) => return error.diagnostic(),
+            Self::TurnFormatError(error) => return error.diagnostic(),
+            Self::UnsupportedProtocol(_) => reason!("turn.unsupported_protocol"),
+            Self::UnsupportedAddressFamily(family) => {
+                reason!("turn.unsupported_family", family = family.inner())
+            }
+            Self::PeerAddressFamilyNotMatch(family) => {
+                reason!("turn.peer_family", family = family.inner())
+            }
+            Self::ExpectRequest => reason!("turn.expected_request"),
+            Self::ExpectIndication => reason!("turn.expected_indication"),
+            Self::InvalidAllocate => reason!("turn.invalid_allocate"),
+            Self::AllocationMismatch { .. } => reason!("turn.allocation_mismatch"),
+            Self::ChannelNotMatch { channel_number, .. } => {
+                reason!("turn.channel_mismatch", channel = *channel_number)
+            }
+            Self::InsufficientCapacity => reason!("turn.capacity"),
+        })
+    }
+}
+
 impl TurnSessionError {
     /// Converts protocol-level TURN errors into a STUN Error Response message.
     /// Non-protocol/internal errors are returned as `Err(self)`.
@@ -52,6 +110,12 @@ impl TurnSessionError {
     ) -> TurnSessionResult<Message> {
         let error_code = match self {
             Self::Io(_)
+            | Self::Read(_)
+            | Self::Timeout(_)
+            | Self::Framing(_)
+            | Self::CommandClosed(_)
+            | Self::ReplyLost(_)
+            | Self::Worker(_)
             | Self::ExpectRequest
             | Self::ExpectIndication
             | Self::StunSessionError(_) => return Err(self),
@@ -81,7 +145,7 @@ impl TurnSessionError {
                 stun_formats::error_codes::ERROR_CODE_BAD_REQUEST,
                 self.to_string(),
             ),
-            Self::InsufficientCapacity => ErrorCode::with_reason(
+            Self::InsufficientCapacity | Self::BindRelay(_) => ErrorCode::with_reason(
                 error_codes::INSUFFICIENT_CAPACITY,
                 error_codes::default_reason_phrase(error_codes::INSUFFICIENT_CAPACITY),
             ),
