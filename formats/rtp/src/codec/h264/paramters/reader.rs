@@ -303,8 +303,6 @@ impl TextInspect for RtpH264Fmtp {
                                         ))
                                     })?;
 
-                                tracing::debug!("sprop-parameter-sets bytes: {:x?}", &bytes);
-
                                 let nalu =
                                     NalUnit::decode_exact(&bytes[..]).map_err(|err| {
                                         H264SDPError::InvalidSpropLevelParameterSets(format!(
@@ -377,7 +375,6 @@ impl TextInspect for RtpH264Fmtp {
                     result.sprop_level_parameter_sets.extend(entries);
                 }
                 _ => {
-                    tracing::warn!("unknown h264 sdp parameter: {}", item);
                     let _ = cursor.record_str_indexed(
                         f.unknown,
                         result.unknown.len() as u32,

@@ -60,15 +60,7 @@ impl WireInspectWith<RtpHeader> for RtpH264Packet {
         cursor: &mut C,
         header: RtpHeader,
     ) -> Result<Self, Self::Error> {
-        let payload = cursor
-            .scope(Self::F.payload, RtpH264NalUnit::decode_wire)
-            .inspect_err(|err| {
-                tracing::error!(
-                    "read rtp h264 failed, rtp_header: {:?}, err: {}",
-                    header,
-                    err
-                );
-            })?;
+        let payload = cursor.scope(Self::F.payload, RtpH264NalUnit::decode_wire)?;
         Ok(Self { header, payload })
     }
 }

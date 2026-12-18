@@ -13,16 +13,16 @@ pub enum RtspMessageError {
     Wire(#[from] WireCodecError),
     #[error("format error: {0}")]
     FormatError(#[from] std::fmt::Error),
-    #[error("Unknown method: {0:?}")]
-    UnknownMethod(String),
+    #[error("unknown RTSP method")]
+    UnknownMethod,
     #[error("invalid RTSP target for this method")]
     InvalidTarget,
-    #[error("Unknown header: {0:?}")]
-    UnknownHeader(String),
+    #[error("unknown RTSP header")]
+    UnknownHeader,
     #[error("Unknown status code: {0:?}")]
     UnknownStatusCode(u16),
-    #[error("Unknown rtsp version: {0:?}")]
-    UnknownRtspVersion(String),
+    #[error("unknown RTSP version")]
+    UnknownRtspVersion,
     #[error("{0} is managed by the RTSP body")]
     ReservedHeader(crate::header::RtspHeader),
     #[error("invalid value for RTSP header {0}")]
@@ -30,25 +30,31 @@ pub enum RtspMessageError {
     #[error("RTSP body is not UTF-8")]
     InvalidBodyText(#[from] std::str::Utf8Error),
     #[error("Invalid message format: {0}")]
-    InvalidRtspMessageFormat(String),
+    InvalidRtspMessageFormat(&'static str),
+    #[error("invalid integer in RTSP {field}")]
+    InvalidInteger {
+        field: &'static str,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("invalid decimal in RTSP {field}")]
+    InvalidDecimal {
+        field: &'static str,
+        #[source]
+        source: std::num::ParseFloatError,
+    },
     #[error("Invalid Url: {0}")]
     InvalidUrl(#[from] url::ParseError),
     #[error("Invalid interleaved $ sign: {0}")]
     InvalidInterleavedSign(u8),
     #[error("Invalid interleaved data length: {0}")]
     InvalidInterleavedDataLength(usize),
-    #[error("Invalid sdp control attribute: {0}")]
-    InvalidSdpControlAttribute(String),
-    #[error("Invalid sdp time range: {0}")]
-    InvalidSdpRangeAttribute(String),
-    #[error("Invalid sdp mtag attribute: {0}")]
-    InvalidSdpMtagAttribute(String),
-    #[error("Invalid Absolute Time: {0}")]
-    InvalidAbsoluteTime(String),
-    #[error("Invalid npt: {0}")]
-    InvalidNPT(String),
-    #[error("Invalid smpte: {0}")]
-    InvalidSMPTE(String),
+    #[error("invalid SDP time range")]
+    InvalidSdpRangeAttribute,
+    #[error("invalid absolute time format")]
+    InvalidAbsoluteTime,
+    #[error("invalid normal play time format")]
+    InvalidNPT,
 }
 
 pub type RtspMessageResult<T> = Result<T, RtspMessageError>;

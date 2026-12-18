@@ -76,13 +76,6 @@ fn validate_packet_digest_with_key_and_schema(
     if &*digest == hash_digest {
         return Ok(digest);
     }
-    tracing::debug!(
-        "received digest: {:?}, expected digest: {:?}, split at: {}",
-        hash_digest,
-        digest,
-        index,
-    );
-
     Err(DigestError::Invalid)
 }
 

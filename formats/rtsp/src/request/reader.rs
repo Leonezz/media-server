@@ -23,7 +23,7 @@ fn original_target(raw: &str, uri: &RtspTarget) -> Result<Option<Box<str>>, Rtsp
     // A lossy decoding or ignored control character cannot be a Digest input.
     if raw.contains(char::is_control) || raw.contains(char::REPLACEMENT_CHARACTER) {
         return Err(RtspMessageError::InvalidRtspMessageFormat(
-            "invalid request target".into(),
+            "invalid request target",
         ));
     }
     Ok((raw != uri.as_str()).then(|| raw.into()))
@@ -38,7 +38,7 @@ impl RtspRequest {
         let trimmed_parts: Vec<_> = rest_of_first_line.trim().split(SPACE_STR).collect();
         if trimmed_parts.len() != 2 {
             return Err(RtspMessageError::InvalidRtspMessageFormat(
-                rest_of_first_line.to_owned(),
+                "invalid request line",
             ));
         }
 
@@ -74,16 +74,14 @@ impl RtspRequest {
         };
 
         let Some((first_word, rest)) = first_line.split_once(SPACE_STR) else {
-            return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                "message is not rtsp request, first line: {}",
-                first_line
-            )));
+            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                "invalid request line",
+            ));
         };
         let Ok(method) = RtspMethod::from_str(first_word) else {
-            return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                "message is not rtsp request, first line: {}",
-                first_line
-            )));
+            return Err(RtspMessageError::InvalidRtspMessageFormat(
+                "invalid request line",
+            ));
         };
 
         let Some(req) = Self::try_decode_after_first_line(method, rest, &mut forked)? else {
@@ -116,26 +114,25 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
         ext: &dyn SdpExtensionInspector,
     ) -> Result<Self, Self::Error> {
         let f = &Self::F;
-        let first_line = c.next_line().ok_or_else(|| {
-            RtspMessageError::InvalidRtspMessageFormat("rtsp request is not complete".into())
-        })?;
+        let first_line = c
+            .next_line()
+            .ok_or(RtspMessageError::InvalidRtspMessageFormat(
+                "rtsp request is not complete",
+            ))?;
         let (method, uri, original_target, version) =
             c.scope_str(f.request_line, first_line, |rc| {
                 let Some((method_tok, rest)) = rc.remaining_str().split_once(SPACE_STR) else {
-                    return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                        "message is not rtsp request, first line: {}",
-                        first_line
-                    )));
+                    return Err(RtspMessageError::InvalidRtspMessageFormat(
+                        "invalid request line",
+                    ));
                 };
-                let method = rc.parse_from_str::<RtspMethod, _, _>(f.method, method_tok, |_| {
-                    RtspMessageError::InvalidRtspMessageFormat(format!(
-                        "message is not rtsp request, first line: {}",
-                        first_line
-                    ))
-                })?;
+                let method =
+                    rc.parse_from_str::<RtspMethod, _, _>(f.method, method_tok, |err| err)?;
                 let parts: Vec<&'a str> = rest.trim().split(SPACE_STR).collect();
                 if parts.len() != 2 {
-                    return Err(RtspMessageError::InvalidRtspMessageFormat(rest.to_owned()));
+                    return Err(RtspMessageError::InvalidRtspMessageFormat(
+                        "invalid request line",
+                    ));
                 }
                 let uri = rc.try_map_str(f.uri, parts[0], |u| RtspTarget::parse(method, u))?;
                 let version = rc.parse_from_str::<RtspVersion, _, _>(f.version, parts[1], |e| e)?;
@@ -148,7 +145,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
         loop {
             let Some((line, consumed)) = c.peek_line_crlf() else {
                 return Err(RtspMessageError::InvalidRtspMessageFormat(
-                    "the message headers are incomplete".into(),
+                    "the message headers are incomplete",
                 ));
             };
             let _ = c.take_bytes(consumed)?;
@@ -158,10 +155,9 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
             }
             let pair = c.scope_str_indexed(f.header, hdr_idx, trimmed, |ec| {
                 let Some((raw_key, raw_value)) = ec.remaining_str().split_once(':') else {
-                    return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                        "invalid header line: {}",
-                        line
-                    )));
+                    return Err(RtspMessageError::InvalidRtspMessageFormat(
+                        "invalid header line",
+                    ));
                 };
                 let key = ec.parse_from_str::<RtspHeader, _, _>(f.header_name, raw_key, |e| e)?;
                 let val_trimmed = raw_value.trim();
@@ -177,11 +173,9 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
         let body = if length > 0 {
             let raw_body = c.take_bytes(length).map_err(|err| match err {
                 wire_codec::WireCodecError::InvalidData(msg) => {
-                    RtspMessageError::InvalidRtspMessageFormat(msg.into())
+                    RtspMessageError::InvalidRtspMessageFormat(msg)
                 }
-                _ => RtspMessageError::InvalidRtspMessageFormat(
-                    "rtsp request is not complete".into(),
-                ),
+                _ => RtspMessageError::InvalidRtspMessageFormat("rtsp request is not complete"),
             })?;
             if C::TRACING {
                 let is_sdp = headers
@@ -236,9 +230,9 @@ impl WireDecode for RtspRequest {
     type Error = RtspMessageError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        Self::try_decode(reader)?.ok_or_else(|| {
-            RtspMessageError::InvalidRtspMessageFormat("rtsp request is not complete".into())
-        })
+        Self::try_decode(reader)?.ok_or(RtspMessageError::InvalidRtspMessageFormat(
+            "rtsp request is not complete",
+        ))
     }
 }
 

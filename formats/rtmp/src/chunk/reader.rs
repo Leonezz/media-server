@@ -377,13 +377,8 @@ impl Reader {
         let Some(parsed_header) = self.read_message_header(reader, fmt, prev_ext)? else {
             return Ok(None);
         };
-
         if prev.is_none() && fmt != 0 {
-            tracing::error!(
-                "new chunk stream {} started with non-type-0 header: {:?}",
-                csid,
-                basic_header,
-            );
+            tracing::debug!(csid, fmt, "RTMP chunk stream started without a full header");
         }
 
         let staged = match parsed_header {

@@ -59,10 +59,9 @@ impl RtspMessage {
             }
         }
 
-        Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-            "not a rtsp message: {}",
-            first_line
-        )))
+        Err(RtspMessageError::InvalidRtspMessageFormat(
+            "invalid RTSP start line",
+        ))
     }
 }
 
@@ -74,9 +73,9 @@ impl WireDecode for RtspMessage {
         if first == DOLLAR_SIGN {
             return RtspInterleavedPacket::decode(reader).map(Self::Interleaved);
         }
-        Self::try_decode_text(reader)?.ok_or_else(|| {
-            RtspMessageError::InvalidRtspMessageFormat("rtsp message is incomplete".to_string())
-        })
+        Self::try_decode_text(reader)?.ok_or(RtspMessageError::InvalidRtspMessageFormat(
+            "rtsp message is incomplete",
+        ))
     }
 }
 
@@ -177,9 +176,7 @@ impl RtspMessageFramed {
             let (key, value) = std::str::from_utf8(line)?
                 .trim()
                 .split_once(':')
-                .ok_or_else(|| {
-                    RtspMessageError::InvalidRtspMessageFormat("invalid header".into())
-                })?;
+                .ok_or(RtspMessageError::InvalidRtspMessageFormat("invalid header"))?;
             if key.eq_ignore_ascii_case(header::header_names::CONTENT_LENGTH) {
                 if self.content_len.is_some() {
                     return Err(RtspMessageError::InvalidHeaderValue(
@@ -237,6 +234,45 @@ mod tests {
     };
     use url::Url;
     use wire_codec::{WireDecode, WireEncode};
+
+    #[test]
+    fn invalid_numbers_retain_their_source_without_echoing_protocol_input() {
+        use crate::{
+            header::transport::TransportHeader,
+            time::{absolute::AbsoluteTimeFormat, npt::Npt, smpte::Smpte},
+        };
+        use std::{
+            error::Error,
+            num::{ParseFloatError, ParseIntError},
+        };
+
+        let response = "RTSP/1.0 PRIVATE_STATUS bad\r\n\r\n";
+        for error in [
+            RtspResponse::parse(response).unwrap_err(),
+            RtspMessage::decode_exact(response.as_bytes()).unwrap_err(),
+            "RTP/AVP/TCP;interleaved=0-PRIVATE_CHANNEL"
+                .parse::<TransportHeader>()
+                .err()
+                .unwrap(),
+            "0:PRIVATE_MINUTES:0".parse::<Npt>().unwrap_err(),
+            "0:0:PRIVATE_SECONDS".parse::<Smpte>().unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, RtspMessageError::InvalidInteger { .. }),
+                "{error}"
+            );
+            assert!(error.source().unwrap().is::<ParseIntError>());
+            assert!(!format!("{error} {error:?}").contains("PRIVATE_"));
+        }
+        let error = "PRIVATE_DECIMAL".parse::<Npt>().unwrap_err();
+        assert!(error.source().unwrap().is::<ParseFloatError>());
+        assert!(!format!("{error} {error:?}").contains("PRIVATE_"));
+        // Byte-indexed calendar components require ASCII at every boundary.
+        assert!(matches!(
+            "202年12T010203Z".parse::<AbsoluteTimeFormat>(),
+            Err(RtspMessageError::InvalidAbsoluteTime)
+        ));
+    }
 
     const ANNOUNCE_HEADERS: &str = "ANNOUNCE rtsp://127.0.0.1:8554/live/rtsp_test RTSP/1.0\r\n\
 Content-Type: application/sdp\r\n\

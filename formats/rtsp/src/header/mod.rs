@@ -37,7 +37,7 @@ macro_rules! header_names {
                     return Ok(Self::$variant);
                 })+
                 if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b)) {
-                    return Err(RtspMessageError::UnknownHeader(s.into()));
+                    return Err(RtspMessageError::UnknownHeader);
                 }
                 Ok(Self::Extension(s.to_ascii_lowercase()))
             }
@@ -265,10 +265,9 @@ impl RtspHeaders {
                 break;
             }
             let Some((raw_key, raw_value)) = trimmed_line.split_once(':') else {
-                return Err(RtspMessageError::InvalidRtspMessageFormat(format!(
-                    "invalid header line: {}",
-                    line
-                )));
+                return Err(RtspMessageError::InvalidRtspMessageFormat(
+                    "invalid header line",
+                ));
             };
 
             let key = raw_key.parse()?;
@@ -284,9 +283,9 @@ impl WireDecode for RtspHeaders {
     type Error = RtspMessageError;
 
     fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Result<Self, Self::Error> {
-        Self::try_decode(reader)?.ok_or_else(|| {
-            RtspMessageError::InvalidRtspMessageFormat("the message headers are incomplete".into())
-        })
+        Self::try_decode(reader)?.ok_or(RtspMessageError::InvalidRtspMessageFormat(
+            "the message headers are incomplete",
+        ))
     }
 }
 

@@ -21,35 +21,35 @@ impl FromStr for Npt {
             s if s.contains(':') => {
                 let parts: Vec<_> = s.split(':').collect();
                 if parts.len() != 3 {
-                    return Err(RtspMessageError::InvalidNPT(format!(
-                        "parse npt hhmmss mode failed: {}",
-                        s
-                    )));
+                    return Err(RtspMessageError::InvalidNPT);
                 }
 
                 Ok(Self::HHMMSS {
-                    hours: parts[0].parse().map_err(|err| {
-                        RtspMessageError::InvalidNPT(format!(
-                            "parse npt hhmmss mode hours failed: {}, {}",
-                            parts[0], err
-                        ))
-                    })?,
-                    minutes: parts[1].parse().map_err(|err| {
-                        RtspMessageError::InvalidNPT(format!(
-                            "parse npt hhmmss mode minutes failed: {}, {}",
-                            parts[1], err
-                        ))
-                    })?,
-                    seconds: parts[2].parse().map_err(|err| {
-                        RtspMessageError::InvalidNPT(format!(
-                            "parse npt hhmmss mode seconds failed: {}, {}",
-                            parts[2], err
-                        ))
-                    })?,
+                    hours: parts[0]
+                        .parse()
+                        .map_err(|err| RtspMessageError::InvalidInteger {
+                            field: "npt.hours",
+                            source: err,
+                        })?,
+                    minutes: parts[1]
+                        .parse()
+                        .map_err(|err| RtspMessageError::InvalidInteger {
+                            field: "npt.minutes",
+                            source: err,
+                        })?,
+                    seconds: parts[2]
+                        .parse()
+                        .map_err(|err| RtspMessageError::InvalidDecimal {
+                            field: "npt.seconds",
+                            source: err,
+                        })?,
                 })
             }
             s => Ok(Self::Seconds(s.parse().map_err(|err| {
-                RtspMessageError::InvalidNPT(format!("parse npt in seconds mode: {}, {}", s, err))
+                RtspMessageError::InvalidDecimal {
+                    field: "npt.seconds",
+                    source: err,
+                }
             })?)),
         }
     }
