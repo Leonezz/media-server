@@ -238,6 +238,15 @@ impl HttpServerError {
     }
 }
 
+impl Diagnostic for HttpServerError {
+    fn diagnostic(&self) -> Option<Reason> {
+        if let Self::Serve(source) = self {
+            return find_source::<std::io::Error>(source).and_then(Diagnostic::diagnostic);
+        }
+        Some(self.reason())
+    }
+}
+
 impl IntoResponse for HttpServerError {
     fn into_response(self) -> Response {
         let status = self.status();

@@ -3,7 +3,7 @@ use std::fmt;
 use media_core::delivery::DeliveryError;
 use stream_types::StreamIdentifier;
 use thiserror::Error;
-use yams_diagnostics::{Reason, reason, with_context};
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Error)]
@@ -113,6 +113,12 @@ impl StreamCenterError {
                     .field("byte_limit", *byte_limit)
             }
         }
+    }
+}
+
+impl Diagnostic for StreamCenterError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(self.reason())
     }
 }
 

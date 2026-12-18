@@ -9,7 +9,7 @@ use rtsp_server::server::RtspServer;
 use stream_center::stream_center::StreamCenter;
 use tokio::{net::TcpListener, signal, sync::watch, task::JoinSet, time::timeout};
 use tokio_util::sync::CancellationToken;
-use yams_diagnostics::{ResultExt, log_failure};
+use yams_diagnostics::{Diagnostic, ResultExt, log_failure};
 
 pub mod cli;
 pub mod config;
@@ -102,7 +102,7 @@ struct Startup {
     running: Vec<tokio::sync::oneshot::Receiver<()>>,
 }
 impl Startup {
-    fn spawn<E: Error + Send + Sync + 'static>(
+    fn spawn<E: Error + Diagnostic + Send + Sync + 'static>(
         &mut self,
         services: &mut Services,
         name: &'static str,
@@ -547,6 +547,29 @@ mod tests {
             discovery,
         };
         (app, read, info)
+    }
+
+    #[tokio::test]
+    async fn startup_reports_the_service_reason_without_formatting_the_cause() {
+        use stream_center::errors::StreamCenterError;
+
+        let (mut app, read, info) = starting_app();
+        let mut startup = Startup::default();
+        startup.spawn(&mut app.center, "StreamCenter", async {
+            Err(StreamCenterError::InvalidLayer("PRIVATE_RID".into()))
+        });
+        let error = startup.release(&mut app, info).await.unwrap_err();
+        assert!(
+            matches!(yams_diagnostics::find_source::<StreamCenterError>(&error),
+            Some(StreamCenterError::InvalidLayer(rid)) if rid == "PRIVATE_RID")
+        );
+        assert_eq!(error.reason().code(), "stream.invalid_layer");
+        let message = error.public_message();
+        for value in ["stream.invalid_layer", "service=StreamCenter", "stage=run"] {
+            assert!(message.contains(value), "{message}");
+        }
+        assert!(!format!("{error:?} {message}").contains("PRIVATE_"));
+        assert!(!read.borrow().http.enabled);
     }
 
     #[tokio::test]

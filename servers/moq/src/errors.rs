@@ -22,6 +22,25 @@ pub enum MoqServerError {
     QuicConfig,
 }
 
+impl Diagnostic for MoqServerError {
+    fn diagnostic(&self) -> Option<Reason> {
+        let (cause, code) = match self {
+            Self::Cancelled => return Some(reason!("moq.cancelled")),
+            Self::Bind(cause) => (cause, "moq.bind"),
+            Self::Receive(cause) => (cause, "moq.receive"),
+            Self::Tls(cause) => (cause, "moq.tls"),
+            Self::QuicConfig(cause) => (cause, "moq.quic_config"),
+        };
+        Some(
+            cause
+                .context()
+                .reason()
+                .cloned()
+                .unwrap_or_else(|| Reason::new(code)),
+        )
+    }
+}
+
 pub type MoqServerResult<T> = Result<T, MoqServerError>;
 
 #[derive(Debug, Clone, Copy, Error)]

@@ -86,4 +86,10 @@ impl RtmpServerError {
     }
 }
 
+impl Diagnostic for RtmpServerError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(self.reason())
+    }
+}
+
 pub type RtmpServerResult<T> = Result<T, RtmpServerError>;
