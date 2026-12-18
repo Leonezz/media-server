@@ -1,7 +1,18 @@
 use thiserror::Error;
+use yams_diagnostics::with_context;
 
+#[with_context]
 #[derive(Debug, Error)]
 pub enum MoqProtoError {
+    #[context]
+    #[error("could not encode MoQ subgroup header")]
+    EncodeSubgroupHeader,
+    #[context]
+    #[error("could not encode MoQ subgroup object")]
+    EncodeObject,
+    #[context]
+    #[error("could not encode MoQ datagram")]
+    EncodeDatagram,
     #[error("MoQ {0} timeout is not representable")]
     TimeoutOverflow(&'static str),
     #[error("moq format error: {0}")]

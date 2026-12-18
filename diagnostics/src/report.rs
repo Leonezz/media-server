@@ -144,6 +144,25 @@ impl fmt::Display for DiagnosticReport {
     }
 }
 
+/// A per-owner counter for a single class of recurring failures. Logging at
+/// powers of two preserves the first failure and bounds the event rate without
+/// timers or shared state. Counters live as long as the operation or session.
+#[derive(Debug, Default)]
+pub struct FailureCount(u64);
+
+impl FailureCount {
+    /// Count every occurrence. Return the cumulative count when a log is due.
+    #[must_use]
+    pub fn record(&mut self) -> Option<u64> {
+        self.0 = self.0.saturating_add(1);
+        self.0.is_power_of_two().then_some(self.0)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Emit one structured event at the boundary that handles a failure. The
 /// caller supplies `tracing` and owns its subscriber, level and public fields.
 /// Neither the error nor the fallback expression is evaluated when disabled.

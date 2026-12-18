@@ -161,7 +161,9 @@ fn single_pending_video_group_evicts_on_the_next_group() {
             payload: Bytes::from_static(b"idr"),
             is_keyframe: true,
         };
-        engine.send_subgroup_object(TrackAlias(1), &object, GroupOrder::Descending);
+        engine
+            .send_subgroup_object(TrackAlias(1), &object, GroupOrder::Descending)
+            .unwrap();
         assert_eq!(engine.groups_reset_dropped(), id);
     }
 }
@@ -249,7 +251,9 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
         payload: Bytes::from_static(b"opus"),
         is_keyframe: true,
     };
-    engine.send_subgroup_object(audio_alias, &audio_obj, GroupOrder::Descending);
+    engine
+        .send_subgroup_object(audio_alias, &audio_obj, GroupOrder::Descending)
+        .unwrap();
     let p_aud = engine.poll();
     if let MoqtTransportAction::OpenUniDataStream { context, .. } = &p_aud.actions[0] {
         engine.register_opened_uni_stream(context, StreamId::new(Side::Server, Dir::Uni, 0));
@@ -266,7 +270,9 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
             payload: Bytes::from_static(b"idr"),
             is_keyframe: true,
         };
-        engine.send_subgroup_object(video_alias, &vobj, GroupOrder::Descending);
+        engine
+            .send_subgroup_object(video_alias, &vobj, GroupOrder::Descending)
+            .unwrap();
         let p = engine.poll();
         if let MoqtTransportAction::OpenUniDataStream { context, .. } = &p.actions[0] {
             engine
@@ -285,7 +291,9 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
         payload: Bytes::from_static(b"idr-new"),
         is_keyframe: true,
     };
-    engine.send_subgroup_object(video_alias, &vobj2, GroupOrder::Descending);
+    engine
+        .send_subgroup_object(video_alias, &vobj2, GroupOrder::Descending)
+        .unwrap();
     let p2 = engine.poll();
     assert_eq!(engine.groups_reset_dropped(), 1);
     assert!(p2.actions.contains(&MoqtTransportAction::ResetStream {
@@ -316,7 +324,9 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
         payload: Bytes::from_static(b"idr-g3"),
         is_keyframe: true,
     };
-    engine.send_subgroup_object(video_alias, &vobj3, GroupOrder::Descending);
+    engine
+        .send_subgroup_object(video_alias, &vobj3, GroupOrder::Descending)
+        .unwrap();
     let p3 = engine.poll();
     assert_eq!(engine.groups_reset_dropped(), 2);
     assert!(p3.actions.contains(&MoqtTransportAction::ResetStream {
@@ -345,7 +355,9 @@ fn test_sans_io_slow_consumer_stale_video_group_reset() {
         payload: Bytes::from_static(b"idr-g4"),
         is_keyframe: true,
     };
-    engine.send_subgroup_object(video_alias, &vobj4, GroupOrder::Descending);
+    engine
+        .send_subgroup_object(video_alias, &vobj4, GroupOrder::Descending)
+        .unwrap();
     let _ = engine.poll();
     assert_eq!(engine.groups_reset_dropped(), 2);
 }

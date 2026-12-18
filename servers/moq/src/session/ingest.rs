@@ -15,6 +15,7 @@ use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::Grant;
 use stream_center::events::Publication;
 use tokio_util::bytes::Bytes;
+use yams_diagnostics::{FailureCount, log_failure};
 
 use crate::obs::MoqTrackSnapshot;
 
@@ -26,6 +27,7 @@ struct IngestTrackStats {
     groups_rx: u64,
     objects_rx: u64,
     bytes_rx: u64,
+    dropped_objects: FailureCount,
 }
 
 pub(super) struct Ingest {
@@ -110,7 +112,19 @@ impl Ingest {
         ) {
             Ok(frames) => frames,
             Err(error) => {
-                tracing::warn!(%error, "failed to depackage inbound MoQ object");
+                if let Some(count) = stat.dropped_objects.record() {
+                    log_failure!(
+                        WARN,
+                        "moq.ingest",
+                        &error,
+                        error.reason(),
+                        "invalid MoQ object dropped",
+                        alias = alias.0,
+                        group_id = group_id.0,
+                        object_id = object_id.0,
+                        dropped = count
+                    );
+                }
                 return;
             }
         };

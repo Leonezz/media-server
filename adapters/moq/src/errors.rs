@@ -1,6 +1,7 @@
 use std::io;
 
 use thiserror::Error;
+use yams_diagnostics::{Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum MoqAdapterError {
@@ -40,6 +41,25 @@ pub enum MoqAdapterError {
     PreCatalogLimit,
     #[error("invalid catalog: {0}")]
     Catalog(String),
+}
+
+impl MoqAdapterError {
+    /// Only export reviewed identifiers and numeric coordinates from untrusted tracks.
+    pub fn reason(&self) -> Reason {
+        match self {
+            Self::Io(_) => reason!("moq.io"),
+            Self::Format(_) => reason!("moq.invalid_format"),
+            Self::UnknownTrack(_) => reason!("moq.unknown_track"),
+            Self::Timestamp { group, object, .. } => {
+                reason!("moq.timestamp", group = *group, object = *object)
+            }
+            Self::PreCatalogLimit => reason!("moq.pre_catalog_limit"),
+            Self::Catalog(_) => reason!("moq.invalid_catalog"),
+            Self::UnsupportedCodec(_) => reason!("moq.unsupported_codec"),
+            Self::Wire(_) => reason!("moq.wire"),
+            _ => reason!("moq.codec"),
+        }
+    }
 }
 
 pub type MoqAdapterResult<T> = Result<T, MoqAdapterError>;

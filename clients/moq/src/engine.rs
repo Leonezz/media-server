@@ -47,6 +47,7 @@ use quinn_proto::{
 use smallvec::smallvec;
 use tokio_util::bytes::{Bytes, BytesMut};
 use wire_codec::ByteWriter;
+use yams_diagnostics::{FailureCount, log_failure};
 
 use self::{catalog::CatalogSelection, egress::Publisher, fetch::Fetches};
 pub use crate::errors::PublishFailure;
@@ -165,6 +166,7 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
     auth_token: Option<AuthToken>,
 
     ingest: MoqIngestEngine,
+    dropped_objects: FailureCount,
     catalog: CatalogSelection,
     fetches: Fetches,
     publisher: Publisher,
@@ -238,6 +240,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             mode: params.mode,
             auth_token: params.auth,
             ingest: MoqIngestEngine::new(),
+            dropped_objects: FailureCount::default(),
             catalog,
             fetches,
             publisher: Publisher::new(),
@@ -865,7 +868,19 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "failed to depackage inbound MoQ object");
+                if let Some(count) = self.dropped_objects.record() {
+                    log_failure!(
+                        WARN,
+                        "moq.receive",
+                        &error,
+                        error.reason(),
+                        "invalid MoQ object dropped",
+                        alias = track_alias.0,
+                        group_id = group_id.0,
+                        object_id = object_id.0,
+                        dropped = count
+                    );
+                }
             }
         }
     }

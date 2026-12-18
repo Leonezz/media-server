@@ -1,7 +1,9 @@
 use quinn_proto::StreamId;
 use tokio_util::bytes::{Bytes, BytesMut};
 
+use crate::errors::{MoqProtoError, MoqProtoResult};
 use moq_adapter::egress::{MoqStandardTrackKind, PackagedMoqObject};
+use moq_formats::errors::MoqFormatError;
 use moq_formats::{
     primitives::{FullTrackName, GroupId, ObjectId, SubgroupId, TrackAlias},
     transport::{
@@ -14,11 +16,35 @@ use moq_formats::{
     },
 };
 use wire_codec::{ByteWriter, WireDecode, WireEncode, WireEncodeWith};
+use yams_diagnostics::{ContextFrame, ResultExt, frame, reason};
 
 use super::{
     ActiveOutboundSubgroup, InboundTrack, InboundUniState, MoqtSessionEngine, MoqtSessionEvent,
     MoqtTransportAction, OutboundSubgroupKey, OutboundUniContext,
 };
+
+fn object_failure(
+    operation: &'static str,
+    alias: TrackAlias,
+    obj: &PackagedMoqObject,
+    error: &MoqFormatError,
+) -> ContextFrame {
+    let reason = match error {
+        MoqFormatError::VarIntOverflow(value) => reason!("moq.varint_overflow", value = *value),
+        MoqFormatError::InvalidLocProperty { property_id, .. } => {
+            reason!("moq.invalid_property", property_id = *property_id)
+        }
+        _ => reason!("moq.object_encoding"),
+    };
+    frame!(
+        operation,
+        alias = alias.0,
+        group_id = obj.group_id.0,
+        object_id = obj.object_id.0,
+        payload_bytes = obj.payload.len()
+    )
+    .with_reason(reason)
+}
 
 impl MoqtSessionEngine {
     pub(crate) fn pending_subgroup_bytes(&self) -> impl Iterator<Item = usize> + '_ {
@@ -379,9 +405,9 @@ impl MoqtSessionEngine {
         &mut self,
         track_alias: TrackAlias,
         obj: &PackagedMoqObject,
-    ) -> bool {
+    ) -> MoqProtoResult<bool> {
         if self.closed {
-            return false;
+            return Ok(false);
         }
         let dgram = ObjectDatagram {
             track_alias,
@@ -393,26 +419,28 @@ impl MoqtSessionEngine {
             status: ObjectStatus::Normal,
             payload: obj.payload.clone(),
         };
-        if let Ok(bytes) = dgram.encode_to_bytes() {
-            self.pending_actions
-                .push(MoqtTransportAction::SendDatagram { bytes });
-            true
-        } else {
-            false
-        }
+        let bytes = dgram
+            .encode_to_bytes()
+            .ctx(MoqProtoError::EncodeDatagram, |err| {
+                object_failure("moq.encode_datagram", track_alias, obj, err)
+            })?;
+        self.pending_actions
+            .push(MoqtTransportAction::SendDatagram { bytes });
+        Ok(true)
     }
 
     /// Enqueue a media or catalog object on its `(TrackAlias, GroupId, SubgroupId(0))` subgroup stream,
     /// automatically resetting stale unfinished video GOPs when `max_pending_video_groups` is exceeded.
-    /// Returns whether the object was accepted for transmission.
+    /// `Ok(false)` signals that the session or group no longer accepts data.
+    /// Encoding errors leave queues, existing groups and object cursors intact.
     pub fn send_subgroup_object(
         &mut self,
         track_alias: TrackAlias,
         obj: &PackagedMoqObject,
         group_order: GroupOrder,
-    ) -> bool {
+    ) -> MoqProtoResult<bool> {
         if self.closed {
-            return false;
+            return Ok(false);
         }
         let key = OutboundSubgroupKey {
             track_alias,
@@ -420,10 +448,39 @@ impl MoqtSessionEngine {
             subgroup_id: SubgroupId(0),
         };
         if self.stopped_subgroups.contains(&key) {
-            return false;
+            return Ok(false);
         }
 
         if !self.outbound_subgroups.contains_key(&key) {
+            let prio = compute_quic_stream_priority(obj.track, obj.group_id, group_order);
+            let hdr = SubgroupHeader {
+                track_alias,
+                group_id: obj.group_id,
+                subgroup_id_mode: SubgroupIdMode::Zero,
+                publisher_priority: Some(obj.publisher_priority),
+                has_properties: true,
+                end_of_group_on_fin: true,
+            };
+
+            let mut init_buf = BytesMut::with_capacity(32 + obj.payload.len());
+            {
+                let mut writer = ByteWriter::new(&mut init_buf);
+                hdr.encode(&mut writer)
+                    .ctx(MoqProtoError::EncodeSubgroupHeader, |err| {
+                        object_failure("moq.encode_subgroup_header", track_alias, obj, err)
+                    })?;
+                let rec = SubgroupObjectRecord {
+                    object_id_delta: obj.object_id.0,
+                    properties: obj.properties.clone(),
+                    status: ObjectStatus::Normal,
+                    payload: obj.payload.clone(),
+                };
+                rec.encode_with(&mut writer, true)
+                    .ctx(MoqProtoError::EncodeObject, |err| {
+                        object_failure("moq.encode_first_object", track_alias, obj, err)
+                    })?;
+            }
+
             // Congestion protection: drop oldest unfinished video group before opening a new one
             if obj.track == MoqStandardTrackKind::Video {
                 if self.evict_stale_video_groups {
@@ -449,29 +506,6 @@ impl MoqtSessionEngine {
                     }
                 }
                 self.active_video_group_order.push_back(key);
-            }
-
-            let prio = compute_quic_stream_priority(obj.track, obj.group_id, group_order);
-            let hdr = SubgroupHeader {
-                track_alias,
-                group_id: obj.group_id,
-                subgroup_id_mode: SubgroupIdMode::Zero,
-                publisher_priority: Some(obj.publisher_priority),
-                has_properties: true,
-                end_of_group_on_fin: true,
-            };
-
-            let mut init_buf = BytesMut::with_capacity(32 + obj.payload.len());
-            {
-                let mut writer = ByteWriter::new(&mut init_buf);
-                let _ = hdr.encode(&mut writer);
-                let rec = SubgroupObjectRecord {
-                    object_id_delta: obj.object_id.0,
-                    properties: obj.properties.clone(),
-                    status: ObjectStatus::Normal,
-                    payload: obj.payload.clone(),
-                };
-                let _ = rec.encode_with(&mut writer, true);
             }
 
             // Catalog groups contain a single independent snapshot -> close stream immediately with FIN
@@ -500,7 +534,7 @@ impl MoqtSessionEngine {
                     initial_bytes: init_buf.freeze(),
                     fin: fin_immediately,
                 });
-            return true;
+            return Ok(true);
         }
 
         let Some(sub) = self
@@ -508,10 +542,9 @@ impl MoqtSessionEngine {
             .get_mut(&key)
             .filter(|s| !s.finished)
         else {
-            return false;
+            return Ok(false);
         };
         let delta = obj.object_id.0.saturating_sub(sub.next_expected_obj_id.0);
-        sub.next_expected_obj_id = obj.object_id.next();
 
         let rec = SubgroupObjectRecord {
             object_id_delta: delta,
@@ -520,7 +553,10 @@ impl MoqtSessionEngine {
             payload: obj.payload.clone(),
         };
         let mut obj_buf = BytesMut::with_capacity(24 + obj.payload.len());
-        let _ = rec.encode_with(&mut ByteWriter::new(&mut obj_buf), true);
+        rec.encode_with(&mut ByteWriter::new(&mut obj_buf), true)
+            .ctx(MoqProtoError::EncodeObject, |err| {
+                object_failure("moq.encode_object", track_alias, obj, err)
+            })?;
 
         if let Some(sid) = sub.stream_id {
             self.pending_actions.push(MoqtTransportAction::WriteStream {
@@ -532,11 +568,12 @@ impl MoqtSessionEngine {
             > super::MAX_QUEUED_STREAM_BYTES
         {
             self.fail_session(SessionErrorCode::InternalError, "subgroup queue full");
-            return false;
+            return Ok(false);
         } else {
             sub.pending_buf.extend_from_slice(&obj_buf);
         }
-        true
+        sub.next_expected_obj_id = obj.object_id.next();
+        Ok(true)
     }
 
     /// A SUBSCRIBE alias outlives individual requests. Finish its group even

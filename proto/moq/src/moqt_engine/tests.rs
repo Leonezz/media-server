@@ -524,6 +524,81 @@ fn reset_cancels_the_request_and_releases_inbound_data_without_a_fin() {
 }
 
 #[test]
+fn invalid_subgroup_and_datagram_encodings_do_not_commit_bytes_or_evict_groups() {
+    let (_, mut server) = pair();
+    server.cfg.max_pending_video_groups = std::num::NonZeroUsize::MIN;
+    let alias = TrackAlias(7);
+    let order = GroupOrder::Ascending;
+    let mut obj = PackagedMoqObject {
+        track: MoqStandardTrackKind::Video,
+        group_id: GroupId(1),
+        object_id: ObjectId(0),
+        publisher_priority: Default::default(),
+        properties: vec![],
+        payload: Bytes::from_static(b"PRIVATE_SAMPLE"),
+        is_keyframe: true,
+    };
+    assert!(server.send_subgroup_object(alias, &obj, order).unwrap());
+    server.poll();
+    let key = *server.active_video_group_order.front().unwrap();
+
+    obj.group_id = GroupId(2);
+    let invalid_alias = TrackAlias(u64::MAX);
+    let error = server
+        .send_subgroup_object(invalid_alias, &obj, order)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::errors::MoqProtoError::EncodeSubgroupHeader(_)
+    ));
+    assert!(matches!(
+        yams_diagnostics::find_source::<moq_formats::errors::MoqFormatError>(&error),
+        Some(moq_formats::errors::MoqFormatError::VarIntOverflow(
+            u64::MAX
+        ))
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "moq.varint_overflow");
+    assert_eq!(report.frames()[0].operation(), "moq.encode_subgroup_header");
+    assert!(!format!("{report} {error:?}").contains("PRIVATE_"));
+    assert!(
+        server.poll().actions.is_empty(),
+        "partial header or eviction"
+    );
+    assert_eq!(server.active_video_group_order.as_slices().0, &[key]);
+    assert!(server.outbound_subgroups.contains_key(&key));
+    obj.object_id = ObjectId(u64::MAX);
+    assert!(matches!(
+        server.send_subgroup_object(alias, &obj, order),
+        Err(crate::errors::MoqProtoError::EncodeObject(_))
+    ));
+    assert!(
+        server.poll().actions.is_empty(),
+        "header with a partial first object"
+    );
+    assert!(matches!(
+        server.send_datagram_object(alias, &obj),
+        Err(crate::errors::MoqProtoError::EncodeDatagram(_))
+    ));
+    assert!(server.poll().actions.is_empty());
+    assert_eq!(server.outbound_subgroups.len(), 1);
+
+    obj.group_id = GroupId(1);
+    let error = server.send_subgroup_object(alias, &obj, order).unwrap_err();
+    let report = yams_diagnostics::DiagnosticReport::capture(&error);
+    assert_eq!(report.frames()[0].operation(), "moq.encode_object");
+    let sub = &server.outbound_subgroups[&key];
+    assert!(sub.pending_buf.is_empty());
+    assert_eq!(sub.next_expected_obj_id, ObjectId(1));
+    obj.object_id = ObjectId(1);
+    assert!(server.send_subgroup_object(alias, &obj, order).unwrap());
+    assert_eq!(
+        server.outbound_subgroups[&key].next_expected_obj_id,
+        ObjectId(2)
+    );
+}
+
+#[test]
 fn stop_drops_queued_and_future_objects_until_the_next_group() {
     let (_, mut server) = pair();
     let mut obj = PackagedMoqObject {
@@ -535,7 +610,9 @@ fn stop_drops_queued_and_future_objects_until_the_next_group() {
         payload: Bytes::from_static(b"sample"),
         is_keyframe: true,
     };
-    server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending);
+    server
+        .send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending)
+        .unwrap();
     let MoqtTransportAction::OpenUniDataStream { context, .. } =
         server.poll().actions.pop().unwrap()
     else {
@@ -545,21 +622,33 @@ fn stop_drops_queued_and_future_objects_until_the_next_group() {
     server.register_opened_uni_stream(&context, sid);
     obj.object_id = ObjectId(1);
     obj.is_keyframe = false;
-    assert!(server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    assert!(
+        server
+            .send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending)
+            .unwrap()
+    );
     server.notify_stream_stopped(sid);
     server.notify_stream_stopped(sid);
     assert!(server.uni_stream_to_subgroup.is_empty());
     assert!(server.outbound_subgroups.is_empty());
     assert!(server.active_video_group_order.is_empty());
     obj.object_id = ObjectId(2);
-    assert!(!server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    assert!(
+        !server
+            .send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending)
+            .unwrap()
+    );
     assert!(server.poll().actions.is_empty());
     server.finish_subgroup(TrackAlias(7), obj.group_id);
     assert!(server.stopped_subgroups.is_empty());
     obj.group_id = GroupId(2);
     obj.object_id = ObjectId(0);
     obj.is_keyframe = true;
-    assert!(server.send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending));
+    assert!(
+        server
+            .send_subgroup_object(TrackAlias(7), &obj, GroupOrder::Ascending)
+            .unwrap()
+    );
     assert!(matches!(
         server.poll().actions.as_slice(),
         [MoqtTransportAction::OpenUniDataStream { .. }]
@@ -593,7 +682,11 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
         payload: Bytes::from_static(b"sample"),
         is_keyframe: true,
     };
-    assert!(server.send_subgroup_object(alias, &obj, GroupOrder::Ascending));
+    assert!(
+        server
+            .send_subgroup_object(alias, &obj, GroupOrder::Ascending)
+            .unwrap()
+    );
     let MoqtTransportAction::OpenUniDataStream { context, .. } =
         server.poll().actions.pop().unwrap()
     else {
@@ -608,12 +701,20 @@ fn cancelled_subscription_keeps_stop_until_its_exact_track_and_group_end() {
     let (retry, reused) = subscribe(&mut server, &video);
     assert_eq!(reused, alias);
     obj.group_id = GroupId(5);
-    assert!(server.send_subgroup_object(reused, &obj, GroupOrder::Ascending));
+    assert!(
+        server
+            .send_subgroup_object(reused, &obj, GroupOrder::Ascending)
+            .unwrap()
+    );
     server.finish_track_group(&video, obj.group_id);
     obj.group_id = GroupId(4);
     server.finish_track_group(&audio, obj.group_id);
     server.finish_track_group(&other, obj.group_id);
-    assert!(!server.send_subgroup_object(reused, &obj, GroupOrder::Ascending));
+    assert!(
+        !server
+            .send_subgroup_object(reused, &obj, GroupOrder::Ascending)
+            .unwrap()
+    );
     server.handle_bi_stream_data(retry, &[], true);
     assert_eq!(server.stopped_subgroups.len(), 1);
     server.finish_track_group(&video, obj.group_id);
@@ -728,7 +829,11 @@ fn truncated_inbound_subgroup_or_fetch_fin_is_a_protocol_violation() {
             payload: Bytes::from_static(b"subgroup-payload"),
             is_keyframe: true,
         };
-        assert!(server.send_subgroup_object(alias, &object, GroupOrder::Ascending));
+        assert!(
+            server
+                .send_subgroup_object(alias, &object, GroupOrder::Ascending)
+                .unwrap()
+        );
         let uni_bytes = server
             .poll()
             .actions

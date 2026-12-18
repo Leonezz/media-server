@@ -1,10 +1,10 @@
-use std::io;
+use std::{io, sync::Arc};
 
 use moq_formats::transport::error_codes::{RequestErrorCode, StreamResetErrorCode};
 use moq_proto::{connection_driver::ConnectionClose, moqt_engine::OutboundSubgroupKey};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum PublishFailure {
     #[error("MoQ publication input has already ended")]
     InputClosed,
@@ -14,6 +14,10 @@ pub enum PublishFailure {
     RequestUnavailable,
     #[error("MoQ object could not be queued for transmission")]
     ObjectUnavailable,
+    // Both the terminal event and subsequent push attempts observe the first
+    // error. Share the actual source without copying the object payload.
+    #[error("MoQ object encoding failed")]
+    Encoding(#[source] Arc<moq_proto::errors::MoqProtoError>),
     #[error("MoQ publication subgroup {key:?} stopped ({code:?})")]
     StreamStopped {
         key: OutboundSubgroupKey,
@@ -59,7 +63,7 @@ pub enum MoqClientError {
     #[error("MoQ operation timed out during {0}")]
     Timeout(&'static str),
 
-    #[error(transparent)]
+    #[error("MoQ publish failed: {0}")]
     PublishFailed(#[from] PublishFailure),
 
     #[error("MoQ connection closed ({0:?})")]

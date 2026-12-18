@@ -21,6 +21,8 @@ use stream_center::{
     gop::MediaFrame,
 };
 
+use yams_diagnostics::{FailureCount, log_failure, reason};
+
 use crate::obs::{MoqSessionObs, MoqTrackSnapshot};
 
 struct SubscriberTrack {
@@ -32,12 +34,31 @@ struct SubscriberTrack {
     groups: u64,
     objects: u64,
     bytes: u64,
+    encoding_failures: FailureCount,
 }
 
 impl SubscriberTrack {
     fn send(&mut self, moqt: &mut MoqtSessionEngine, obj: &PackagedMoqObject) -> bool {
-        if !self.range.includes(obj) || !moqt.send_subgroup_object(self.alias, obj, self.order) {
+        if !self.range.includes(obj) {
             return false;
+        }
+        match moqt.send_subgroup_object(self.alias, obj, self.order) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                if let Some(count) = self.encoding_failures.record() {
+                    log_failure!(
+                        WARN,
+                        "moq.send",
+                        &error,
+                        reason!("moq.object_encoding"),
+                        "unencodable MoQ object dropped",
+                        request_id = self.request_id.0,
+                        dropped = count
+                    );
+                }
+                return false;
+            }
         }
         self.groups += u64::from(obj.object_id.0 == 0);
         self.objects += 1;
@@ -53,6 +74,7 @@ pub(super) struct Egress {
     video_progress: VideoProgress,
     tracks: Vec<SubscriberTrack>,
     ended: bool,
+    packaging_failures: FailureCount,
 }
 
 impl Egress {
@@ -68,6 +90,7 @@ impl Egress {
             video_progress: VideoProgress::default(),
             tracks: Vec::new(),
             ended: false,
+            packaging_failures: FailureCount::default(),
         };
         out.dispatch_pending(moqt, None)?;
         // An empty snapshot is valid. The session loop will receive the first
@@ -122,6 +145,7 @@ impl Egress {
             groups: 0,
             objects: 0,
             bytes: 0,
+            encoding_failures: FailureCount::default(),
         };
         if request.filter() != SubscriptionFilter::NextGroupStart {
             let objects = if self.ended {
@@ -245,7 +269,17 @@ impl Egress {
         let events = match self.packager.push_frame(&frame) {
             Ok(events) => events,
             Err(error) => {
-                tracing::warn!(%error, "failed to package MoQ frame");
+                if let Some(count) = self.packaging_failures.record() {
+                    log_failure!(
+                        WARN,
+                        "moq.package",
+                        &error,
+                        error.reason(),
+                        "MoQ frame dropped",
+                        dts_ns = frame.get_decode_timestamp_ns(),
+                        dropped = count
+                    );
+                }
                 return;
             }
         };

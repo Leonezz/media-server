@@ -53,6 +53,15 @@ impl fmt::Debug for Private {
 impl Error for Private {}
 
 #[test]
+fn recurring_failures_are_counted_per_owner_and_sampled() {
+    let mut failures = yams_diagnostics::FailureCount::default();
+    let samples: Vec<_> = (0..10).filter_map(|_| failures.record()).collect();
+    assert_eq!(samples, [1, 2, 4, 8]);
+    assert_eq!(failures.total(), 10);
+    assert_eq!(yams_diagnostics::FailureCount::default().record(), Some(1));
+}
+
+#[test]
 fn tracing_owner_records_once_and_disabled_events_skip_capture() {
     use std::sync::{Arc, Mutex};
     use yams_diagnostics::log_failure;
