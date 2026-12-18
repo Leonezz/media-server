@@ -57,10 +57,15 @@ pub enum RtmpEnginePhase {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RtmpTimeoutKind {
+    #[error("RTMP reader idle")]
     ReadIdle,
-    WriteStall,
+    #[error("RTMP write stalled for {timeout_ms} ms with {pending_bytes} bytes pending")]
+    WriteStall {
+        pending_bytes: usize,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +120,8 @@ pub struct RtmpSessionEngine {
     in_buf: BytesMut,
     resume_input: bool,
     unknown_messages: FailureCount,
+    ignored_commands: FailureCount,
+    premature_media: FailureCount,
     out_buf: BytesMut,
 
     flow_control: RtmpFlowControl,
@@ -158,6 +165,8 @@ impl RtmpSessionEngine {
             chunk_writer: chunk::writer::Writer::new(),
             resume_input: false,
             unknown_messages: FailureCount::default(),
+            ignored_commands: FailureCount::default(),
+            premature_media: FailureCount::default(),
             in_buf: BytesMut::with_capacity(8192),
             out_buf: BytesMut::with_capacity(8192),
             flow_control: RtmpFlowControl::new(config.chunk_size),
@@ -338,7 +347,11 @@ impl RtmpSessionEngine {
             && now >= since + self.write_timeout
         {
             self.phase = RtmpEnginePhase::Closed;
-            return Some(RtmpTimeoutKind::WriteStall);
+            return Some(RtmpTimeoutKind::WriteStall {
+                pending_bytes: self.out_buf.len(),
+                // Constructed from the session's u64 millisecond setting.
+                timeout_ms: self.write_timeout.as_millis() as u64,
+            });
         }
 
         if !self.read_timeout.is_zero()
@@ -461,6 +474,17 @@ impl RtmpSessionEngine {
         }
     }
 
+    fn ignored_command(&mut self, code: &'static str) {
+        if let Some(count) = self.ignored_commands.record() {
+            tracing::debug!(
+                operation = "rtmp.command",
+                code,
+                count,
+                "RTMP command not applied"
+            );
+        }
+    }
+
     fn dispatch_chunk_message(&mut self, message: ChunkMessage) -> RtmpServerResult<()> {
         let header = message.header;
         match message.chunk_message_body {
@@ -479,10 +503,10 @@ impl RtmpSessionEngine {
                     self.handle_c2s_command(command, &header)?
                 }
                 RtmpUserMessageBody::S2Command(_) => {
-                    tracing::warn!("ignoring unexpected s2c command from client");
+                    self.ignored_command("rtmp.unexpected_server_command");
                 }
                 RtmpUserMessageBody::SharedObject() => {
-                    tracing::debug!("ignoring rtmp shared object message");
+                    self.ignored_command("rtmp.shared_object");
                 }
                 media => self.handle_ingress_media(&header, media)?,
             },

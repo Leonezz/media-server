@@ -7,7 +7,7 @@ use stream_center::gop::MediaFrame;
 use tokio_util::bytes::Bytes;
 use wire_codec::WireEncode;
 
-use crate::errors::RtmpServerResult;
+use crate::errors::{RtmpServerError, RtmpServerResult};
 
 use super::{RtmpEngineEvent, RtmpEnginePhase, RtmpSessionEngine};
 
@@ -42,11 +42,11 @@ impl RtmpSessionEngine {
         let chunks = bytes.div_ceil((self.flow_control.out_chunk_size as usize).max(1));
         let required = bytes.saturating_add(chunks.saturating_mul(18));
         if required > MAX_OUTPUT.saturating_sub(self.pending_outbound_len()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "RTMP output budget exceeded",
-            )
-            .into());
+            return Err(RtmpServerError::OutputLimit {
+                required_bytes: required,
+                pending_bytes: self.pending_outbound_len(),
+                limit_bytes: MAX_OUTPUT,
+            });
         }
         let tag = self.flv_mux.mux(frame, true)?;
         self.write_flv_tag(tag)?;
@@ -79,11 +79,11 @@ impl RtmpSessionEngine {
         body: RtmpUserMessageBody,
     ) -> RtmpServerResult<()> {
         if !matches!(self.phase, RtmpEnginePhase::Publishing) {
-            tracing::warn!(
-                "ignoring inbound rtmp media message (type_id={}) outside Publishing phase ({:?})",
-                header.message_type_id,
-                self.phase
-            );
+            if let Some(count) = self.premature_media.record() {
+                tracing::warn!(operation = "rtmp.ingress", code = "rtmp.not_publishing",
+                    type_id = header.message_type_id, phase = ?self.phase, count,
+                    "Dropping media outside the publishing phase");
+            }
             return Ok(());
         }
 

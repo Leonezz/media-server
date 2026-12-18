@@ -114,7 +114,7 @@ impl RtmpSessionEngine {
         match request.procedure_name.as_str() {
             "releaseStream" | "FCPublish" => {
                 let Some(raw_stream) = Self::extract_call_stream_name(&request) else {
-                    tracing::warn!("ignoring publish call without stream name");
+                    self.ignored_command("rtmp.missing_publish_name");
                     return Ok(());
                 };
 
@@ -144,7 +144,7 @@ impl RtmpSessionEngine {
                 }
             }
             _ => {
-                tracing::debug!("ignoring unrecognized rtmp rpc call");
+                self.ignored_command("rtmp.unknown_call");
             }
         }
         Ok(())

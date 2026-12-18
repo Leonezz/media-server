@@ -157,6 +157,106 @@ async fn client_simple_handshake(stream: &mut TcpStream) -> BytesMut {
     rx
 }
 
+async fn idle_session() -> (RtmpSession, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (accepted, peer) = tokio::join!(
+        listener.accept(),
+        TcpStream::connect(listener.local_addr().unwrap())
+    );
+    let session = RtmpSession::new(
+        accepted.unwrap().0,
+        StreamCenter::default().handle(),
+        RtmpSessionConfig {
+            chunk_size: 4096,
+            write_timeout_ms: 1000,
+            read_timeout_ms: 60_000,
+        },
+        AdmissionService::new(Arc::new(LoopbackPolicy), Arc::new(LoopbackPolicy)),
+    );
+    (session, peer.unwrap())
+}
+
+#[tokio::test]
+async fn partial_write_stall_is_logged_once_and_never_archived_as_graceful() {
+    let (mut session, _peer) = idle_session().await;
+    let past = Instant::now() - Duration::from_secs(2);
+    let mut handshake = vec![0; 1 + RTMP_HANDSHAKE_SIZE];
+    handshake[0] = 3;
+    session.engine.feed_inbound(past, &handshake);
+    session
+        .engine
+        .step(past, 0, &[0; 1528], &[0; 1528])
+        .unwrap();
+    let queued = session.engine.pending_outbound_len();
+    assert!(queued > 42);
+    session.engine.on_outbound_written(past, 42);
+
+    let logs = yams_diagnostics::testing::LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(logs.writer())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let result = session.run().await;
+    assert!(
+        matches!(result, Err(RtmpServerError::Timeout(RtmpTimeoutKind::WriteStall {
+        pending_bytes, timeout_ms: 1000
+    })) if pending_bytes == queued - 42)
+    );
+    assert!(logs.contents().is_empty());
+    assert_eq!(
+        crate::server::record_session_result("stalled", result),
+        "error"
+    );
+    let (mut idle, _other_peer) = idle_session().await;
+    idle.engine
+        .feed_inbound(Instant::now() - Duration::from_secs(61), &[3]);
+    let result = idle.run().await;
+    assert_eq!(
+        crate::server::record_session_result("idle", result),
+        "graceful"
+    );
+    let output = logs.contents();
+    assert_eq!(output.lines().count(), 1);
+    for fact in [
+        "rtmp.session",
+        "rtmp.write_stall",
+        "stalled",
+        "timeout_ms=1000",
+        &format!("pending_bytes={}", queued - 42),
+    ] {
+        assert!(output.contains(fact), "{output}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn grant_expiry_and_command_deadline_are_distinct_while_waiting_on_the_center() {
+    let (mut session, _peer) = idle_session().await;
+    let wait = std::future::pending::<()>();
+    let error = session.external("publish", wait).await.unwrap_err();
+    assert!(matches!(
+        error,
+        RtmpServerError::OperationTimeout { stage: "publish" }
+    ));
+    let expiry = tokio::time::Instant::now() + Duration::from_secs(1);
+    let error = RtmpSession::drive_external(
+        &mut session.io,
+        &mut session.engine,
+        &mut session.obs,
+        Some(expiry),
+        "send_media",
+        std::future::pending::<()>(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RtmpServerError::AuthDenied(server_utils::auth::AuthError::Forbidden { .. })
+    ));
+}
+
 #[tokio::test]
 async fn tcp_loopback_publish_and_full_duplex_play_with_live_ping() {
     tokio::time::timeout(Duration::from_secs(3), tcp_loopback_inner())

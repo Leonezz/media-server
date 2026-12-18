@@ -12,6 +12,7 @@ use stream_center::{
 };
 
 use stream_types::EndpointInfo;
+use yams_diagnostics::log_failure;
 
 use super::{EGRESS_BATCH_CAP, RtmpSession};
 use crate::{
@@ -135,6 +136,7 @@ impl RtmpSession {
                                 &mut self.engine,
                                 &mut self.obs,
                                 self.grant.as_ref().and_then(|grant| grant.expires_at),
+                                "send_media",
                                 publication.send(*frame),
                             )
                             .await??;
@@ -169,8 +171,44 @@ impl RtmpSession {
         }
         let auth = self.auth.clone();
         let meta = self.request_meta();
-        self.external(authorize(&auth, meta, intent, &credential))
+        self.external("authorize", authorize(&auth, meta, intent, &credential))
             .await
+    }
+
+    // These requests end here. Terminal session failures go to the server.
+    fn record_rejection(&mut self, stage: &'static str, error: &StreamCenterError) {
+        match error {
+            StreamCenterError::StreamNotFound(_) | StreamCenterError::DuplicateStream(_) => {
+                let Some(count) = self.rejected_requests.record() else {
+                    return;
+                };
+                log_failure!(
+                    DEBUG,
+                    "rtmp.request",
+                    error,
+                    error.reason(),
+                    "RTMP request rejected",
+                    session_id = self.session_id(),
+                    stage = stage,
+                    count = count
+                );
+            }
+            _ => {
+                let Some(count) = self.failed_requests.record() else {
+                    return;
+                };
+                log_failure!(
+                    WARN,
+                    "rtmp.request",
+                    error,
+                    error.reason(),
+                    "RTMP request failed",
+                    session_id = self.session_id(),
+                    stage = stage,
+                    count = count
+                );
+            }
+        }
     }
 
     async fn handle_publish_requested(
@@ -201,7 +239,7 @@ impl RtmpSession {
         request.endpoint = EndpointInfo::new(meta.session_id, meta.peer_addr);
         request.attributes = grant.attributes.clone();
         let center = self.center.clone();
-        match self.external(center.publish(request)).await? {
+        match self.external("publish", center.publish(request)).await? {
             Ok(mut publication) => {
                 if grant.is_expired() {
                     return Err(server_utils::auth::AuthError::forbidden("expired grant").into());
@@ -221,6 +259,7 @@ impl RtmpSession {
                 };
                 self.engine.reject_publish(Instant::now(), &reply, reason)?;
                 if matches!(reply, RtmpPublishReply::Call { .. }) {
+                    self.record_rejection("publish", &err);
                     // Preserve legacy `releaseStream` / `FCPublish` behavior where call errors
                     // return `_error` without tearing down the TCP connection immediately.
                     Ok(())
@@ -251,7 +290,10 @@ impl RtmpSession {
         request.endpoint = EndpointInfo::new(meta.session_id, meta.peer_addr);
         request.attributes = grant.attributes.clone();
         let center = self.center.clone();
-        match self.external(center.subscribe(request)).await? {
+        match self
+            .external("subscribe", center.subscribe(request))
+            .await?
+        {
             Ok(subscription) => {
                 if grant.is_expired() {
                     return Err(server_utils::auth::AuthError::forbidden("expired grant").into());
@@ -264,7 +306,10 @@ impl RtmpSession {
                 self.role = ActiveStreamRole::Playing(subscription);
                 self.engine.accept_play(Instant::now())
             }
-            Err(err) => reject_subscription(&mut self.engine, err),
+            Err(err) => {
+                self.record_rejection("subscribe", &err);
+                reject_subscription(&mut self.engine, err)
+            }
         }
     }
 
