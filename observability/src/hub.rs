@@ -41,11 +41,10 @@ pub struct OverviewReport {
 // ============================================================================
 #[cfg(feature = "enabled")]
 mod imp {
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, OnceLock},
-        time::Instant,
-    };
+    use std::{collections::BTreeMap, sync::Arc, time::Instant};
+
+    #[cfg(feature = "prometheus")]
+    use std::sync::OnceLock;
 
     #[cfg(feature = "prometheus")]
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};

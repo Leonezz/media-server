@@ -2,9 +2,17 @@
 //! - [`Counter`]: monotonic counter (`0` bytes when `enabled` feature is off).
 //! - [`RateWindow`]: 1-second bucketed sliding rate meter (`fps`, `kbps`, `pps`) with automatic decay to `0.0`.
 //! - [`StallTracker`]: 60-second arrival-gap / freeze detector tracking completed and ongoing stalls.
+//! - [`VideoProgress`]: per-video-track progress across paced and batched arrivals.
 //! - [`LatencyWindow`]: segmented pipeline / PLI-recovery latency tracker (`min`/`avg`/`p95`/`max`).
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "enabled")]
+mod video;
+#[cfg(not(feature = "enabled"))]
+pub use imp::VideoProgress;
+#[cfg(feature = "enabled")]
+pub use video::VideoProgress;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -50,9 +58,14 @@ pub struct LatencyStats {
 #[cfg(feature = "enabled")]
 mod imp {
     use std::{
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
         time::{Duration, Instant},
     };
+
+    use arc_swap::{ArcSwapOption, AsRaw};
 
     use crate::clock::instant_to_ms;
 
@@ -85,10 +98,82 @@ mod imp {
     const RATE_BUCKETS: usize = 8;
     const RATE_WINDOW_SECS: u64 = 5;
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     struct Bucket {
-        sec: AtomicU64,
+        sec: u64,
         sum: AtomicU64,
+    }
+
+    /// A slot publishes the second and its initial count together. A writer
+    /// holding an old generation can only update that expired generation.
+    #[derive(Debug)]
+    struct Buckets<const N: usize>([ArcSwapOption<Bucket>; N]);
+
+    impl<const N: usize> Default for Buckets<N> {
+        fn default() -> Self {
+            Self(std::array::from_fn(|_| ArcSwapOption::empty()))
+        }
+    }
+
+    impl<const N: usize> Buckets<N> {
+        fn add(&self, sec: u64, value: u64) {
+            let slot = &self.0[(sec as usize) % N];
+            let mut current = slot.load();
+            loop {
+                if let Some(bucket) = current.as_ref() {
+                    if bucket.sec == sec {
+                        bucket.sum.fetch_add(value, Ordering::Relaxed);
+                        return;
+                    }
+                    if bucket.sec > sec {
+                        // Out-of-order event outside the retained time range.
+                        return;
+                    }
+                }
+                let next = Arc::new(Bucket {
+                    sec,
+                    sum: AtomicU64::new(value),
+                });
+                let previous = slot.compare_and_swap(&current, Some(next));
+                if previous.as_raw() == current.as_raw() {
+                    return;
+                }
+                current = previous;
+            }
+        }
+
+        fn sum(&self, min_sec: u64, now_sec: u64) -> u64 {
+            let mut sum = 0_u64;
+            for slot in &self.0 {
+                let current = slot.load();
+                if let Some(bucket) = current.as_ref()
+                    && (min_sec..=now_sec).contains(&bucket.sec)
+                {
+                    sum = sum.saturating_add(bucket.sum.load(Ordering::Relaxed));
+                }
+            }
+            sum
+        }
+    }
+
+    #[test]
+    fn a_delayed_writer_keeps_its_original_bucket() {
+        let buckets = Buckets::<1>::default();
+        let slot = &buckets.0[0];
+        assert!(slot.load().is_none());
+        buckets.add(1, 4);
+        let held = slot.load();
+        buckets.add(1, 7);
+        assert_eq!(held.as_raw(), slot.load().as_raw());
+
+        // Pause a writer after it selected the old second, reuse the slot,
+        // then allow the pending increment to complete.
+        buckets.add(2, 13);
+        let old = held.as_ref().unwrap();
+        old.sum.fetch_add(5, Ordering::Relaxed);
+        assert_eq!((old.sec, old.sum.load(Ordering::Relaxed)), (1, 16));
+        assert_eq!(buckets.sum(1, 2), 13);
+        assert_eq!(buckets.sum(1, 1), 0);
     }
 
     /// Lock-free 5-second sliding rate window backed by 8 atomic 1-second buckets.
@@ -96,7 +181,7 @@ mod imp {
     pub struct RateWindow {
         total: AtomicU64,
         first_ms: AtomicU64,
-        buckets: [Bucket; RATE_BUCKETS],
+        buckets: Buckets<RATE_BUCKETS>,
     }
 
     impl RateWindow {
@@ -120,30 +205,7 @@ mod imp {
             self.total.fetch_add(n, Ordering::Relaxed);
 
             let sec = (now_ms / 1000).saturating_add(1);
-            Self::add_to_bucket(&self.buckets, sec, n);
-        }
-
-        fn add_to_bucket<const N: usize>(buckets: &[Bucket; N], sec: u64, val: u64) {
-            let slot = &buckets[(sec as usize) % N];
-            loop {
-                let cur_sec = slot.sec.load(Ordering::Acquire);
-                if cur_sec == sec {
-                    slot.sum.fetch_add(val, Ordering::Relaxed);
-                    return;
-                }
-                if sec < cur_sec {
-                    // Out-of-order stale timestamp; total was already incremented.
-                    return;
-                }
-                if slot
-                    .sec
-                    .compare_exchange(cur_sec, sec, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    slot.sum.store(val, Ordering::Release);
-                    return;
-                }
-            }
+            self.buckets.add(sec, n);
         }
 
         #[inline]
@@ -166,13 +228,7 @@ mod imp {
             let subsec_s = ((now_ms % 1000) as f64) / 1000.0;
             let min_sec = now_sec.saturating_sub(RATE_WINDOW_SECS);
 
-            let mut window_sum = 0u64;
-            for b in &self.buckets {
-                let b_sec = b.sec.load(Ordering::Acquire);
-                if b_sec >= min_sec && b_sec <= now_sec {
-                    window_sum = window_sum.saturating_add(b.sum.load(Ordering::Relaxed));
-                }
-            }
+            let window_sum = self.buckets.sum(min_sec, now_sec);
 
             let max_span_s = (RATE_WINDOW_SECS as f64) + subsec_s;
             let alive_s = ((now_ms.saturating_sub(first_ms)) as f64 / 1000.0).max(0.25);
@@ -201,7 +257,7 @@ mod imp {
         stall_count: AtomicU64,
         total_stall_ms: AtomicU64,
         max_stall_ms: AtomicU64,
-        buckets: [Bucket; STALL_BUCKETS],
+        buckets: Buckets<STALL_BUCKETS>,
     }
 
     impl Default for StallTracker {
@@ -213,7 +269,7 @@ mod imp {
                 stall_count: AtomicU64::new(0),
                 total_stall_ms: AtomicU64::new(0),
                 max_stall_ms: AtomicU64::new(0),
-                buckets: std::array::from_fn(|_| Bucket::default()),
+                buckets: Buckets::default(),
             }
         }
     }
@@ -231,7 +287,6 @@ mod imp {
         pub fn beat_at(&self, now: Instant, threshold_ms: u64) {
             let now_ms = instant_to_ms(now);
             let thresh = threshold_ms.max(1);
-            self.last_threshold_ms.store(thresh, Ordering::Relaxed);
             let _ = self.first_beat_ms.compare_exchange(
                 0,
                 now_ms,
@@ -239,13 +294,36 @@ mod imp {
                 Ordering::Relaxed,
             );
 
-            let prev_ms = self.last_beat_ms.swap(now_ms, Ordering::AcqRel);
-            if prev_ms == 0 || now_ms <= prev_ms {
+            let prev_ms = self.last_beat_ms.fetch_max(now_ms, Ordering::AcqRel);
+            if now_ms < prev_ms {
+                return;
+            }
+            self.last_threshold_ms.store(thresh, Ordering::Relaxed);
+            if prev_ms == 0 || now_ms == prev_ms {
                 return;
             }
 
-            let gap_ms = now_ms - prev_ms;
-            if gap_ms > thresh {
+            self.record_gap(prev_ms, now_ms, thresh);
+        }
+
+        /// Only VideoProgress writes this track. A burst can cover playback
+        /// beyond its arrival, but cannot retroactively cover a preceding gap.
+        pub(super) fn video_beat_at(&self, now: Instant, lead_ms: u64, tolerance_ms: u64) {
+            let now_ms = instant_to_ms(now);
+            let previous_end = self
+                .last_beat_ms
+                .swap(now_ms.saturating_add(lead_ms), Ordering::AcqRel);
+            let previous_tolerance = self.last_threshold_ms.swap(tolerance_ms, Ordering::Relaxed);
+            if previous_end == 0 {
+                self.first_beat_ms.store(now_ms, Ordering::Relaxed);
+            } else {
+                self.record_gap(previous_end, now_ms, previous_tolerance);
+            }
+        }
+
+        fn record_gap(&self, prev_ms: u64, now_ms: u64, threshold_ms: u64) {
+            let gap_ms = now_ms.saturating_sub(prev_ms);
+            if gap_ms > threshold_ms {
                 self.stall_count.fetch_add(1, Ordering::Relaxed);
                 self.total_stall_ms.fetch_add(gap_ms, Ordering::Relaxed);
                 self.max_stall_ms.fetch_max(gap_ms, Ordering::Relaxed);
@@ -262,30 +340,29 @@ mod imp {
                 let next_sec_boundary = ((sec_idx + 1) * 1000).min(end_ms);
                 let slice_ms = next_sec_boundary - cur;
                 let sec = sec_idx.saturating_add(1);
-                RateWindow::add_to_bucket(&self.buckets, sec, slice_ms);
+                self.buckets.add(sec, slice_ms);
                 cur = next_sec_boundary;
             }
         }
 
         pub fn snapshot(&self, now: Instant) -> StallStats {
+            self.snapshot_if_started(now).unwrap_or_default()
+        }
+
+        /// Unmeasured progress is distinct from a measured, healthy stream.
+        pub fn snapshot_if_started(&self, now: Instant) -> Option<StallStats> {
             let first_ms = self.first_beat_ms.load(Ordering::Relaxed);
             let last_ms = self.last_beat_ms.load(Ordering::Acquire);
             if first_ms == 0 || last_ms == 0 {
-                return StallStats::default();
+                return None;
             }
 
-            let now_ms = instant_to_ms(now).max(last_ms);
+            let now_ms = instant_to_ms(now);
             let thresh = self.last_threshold_ms.load(Ordering::Relaxed).max(1);
             let now_sec = (now_ms / 1000).saturating_add(1);
             let min_sec = now_sec.saturating_sub(STALL_WINDOW_SECS - 1);
 
-            let mut window_stall_ms = 0u64;
-            for b in &self.buckets {
-                let b_sec = b.sec.load(Ordering::Acquire);
-                if b_sec >= min_sec && b_sec <= now_sec {
-                    window_stall_ms = window_stall_ms.saturating_add(b.sum.load(Ordering::Relaxed));
-                }
-            }
+            let mut window_stall_ms = self.buckets.sum(min_sec, now_sec);
 
             // Include actively ongoing freeze even if no new packets have arrived!
             let ongoing_gap = now_ms.saturating_sub(last_ms);
@@ -307,13 +384,13 @@ mod imp {
             let alive_ms = now_ms.saturating_sub(first_ms).clamp(1, window_ms);
             let stall_ratio_60s = ((window_stall_ms as f64) / (alive_ms as f64)).clamp(0.0, 1.0);
 
-            StallStats {
+            Some(StallStats {
                 stall_count,
                 total_stall_ms,
                 max_stall_ms,
                 current_freeze_ms,
                 stall_ratio_60s,
-            }
+            })
         }
     }
 
@@ -471,6 +548,25 @@ mod imp {
         pub fn snapshot(&self, _now: Instant) -> StallStats {
             StallStats::default()
         }
+        #[inline(always)]
+        pub fn snapshot_if_started(&self, _now: Instant) -> Option<StallStats> {
+            None
+        }
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct VideoProgress;
+
+    impl VideoProgress {
+        #[inline(always)]
+        pub fn observe_at(
+            &mut self,
+            _now: Instant,
+            _dts_ns: u64,
+            _keyframe: bool,
+            _tracker: &StallTracker,
+        ) {
+        }
     }
 
     #[derive(Debug, Default, Clone, Copy)]
@@ -490,3 +586,97 @@ mod imp {
 }
 
 pub use imp::{Counter, LatencyWindow, RateWindow, StallTracker};
+
+#[cfg(all(test, feature = "enabled"))]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+        time::Duration,
+    };
+
+    use crate::clock::process_epoch;
+
+    use super::{RateWindow, StallTracker};
+
+    #[test]
+    fn concurrent_rollovers_count_every_writer_in_the_new_second() {
+        const WRITERS: usize = 3;
+        // instant_to_ms is one-based. Reuse the same slot exactly eight
+        // seconds later, outside the five-second averaging window.
+        let start = process_epoch() + Duration::from_millis(999);
+        let now = start + Duration::from_secs(8);
+        let windows: Vec<_> = (0..256)
+            .map(|_| {
+                let window = RateWindow::new();
+                window.add_at(1, start);
+                (window, AtomicUsize::new(0))
+            })
+            .collect();
+        thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    for (window, ready) in &windows {
+                        // Encourage simultaneous rollovers without depending on
+                        // the scheduler or blocking a single-core test runner.
+                        ready.fetch_add(1, Ordering::Relaxed);
+                        for _ in 0..256 {
+                            if ready.load(Ordering::Relaxed) == WRITERS {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        window.add_at(5, now);
+                    }
+                });
+            }
+        });
+        for (window, _) in windows {
+            let reading = window.snapshot(now);
+            assert_eq!(reading.total, 1 + 5 * WRITERS as u64);
+            assert_eq!(reading.per_sec, WRITERS as f64);
+        }
+    }
+
+    #[test]
+    fn stale_writes_only_update_the_lifetime_total() {
+        let start = process_epoch() + Duration::from_millis(999);
+        let now = start + Duration::from_secs(8);
+        let window = RateWindow::new();
+        let bytes = 5 * (1_u64 << 40);
+        window.add_at(42, start);
+        window.add_at(bytes, now);
+        window.add_at(33, start);
+        let reading = window.snapshot(now);
+        assert_eq!(reading.total, bytes + 75);
+        assert_eq!(reading.per_sec, bytes as f64 / 5.0);
+    }
+
+    #[test]
+    fn late_beats_cannot_rewind_the_stall_clock_or_replace_its_threshold() {
+        let tracker = StallTracker::new();
+        let at = |ms| process_epoch() + Duration::from_millis(ms);
+        tracker.beat_at(at(1000), 200);
+        tracker.beat_at(at(1100), 200);
+        tracker.beat_at(at(500), 10);
+        assert_eq!(tracker.snapshot(at(1200)).current_freeze_ms, 0);
+        tracker.beat_at(at(1200), 200);
+        assert_eq!(tracker.snapshot(at(1200)).stall_count, 0);
+    }
+
+    #[test]
+    fn stall_ratio_excludes_the_previous_generation_of_a_reused_slot() {
+        let tracker = StallTracker::new();
+        let start = process_epoch() + Duration::from_millis(999);
+        tracker.beat_at(start, 20);
+        tracker.beat_at(start + Duration::from_millis(400), 20);
+        let next = start + Duration::from_secs(64);
+        tracker.beat_at(next, 65_000);
+        let end = next + Duration::from_millis(125);
+        tracker.beat_at(end, 20);
+        let stats = tracker.snapshot(end);
+        assert_eq!(stats.stall_count, 2);
+        assert_eq!(stats.total_stall_ms, 525);
+        assert_eq!(stats.stall_ratio_60s, 125.0 / 60_000.0);
+    }
+}

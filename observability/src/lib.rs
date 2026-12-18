@@ -75,6 +75,7 @@ pub use introspect::{Introspectable, NodeGuard, NodeLifecycle, NodeMeta, NodeRep
 pub use otlp::{OtlpConfig, OtlpEndpoint, OtlpRuntime};
 pub use window::{
     Counter, LatencyStats, LatencyWindow, RateStats, RateWindow, StallStats, StallTracker,
+    VideoProgress,
 };
 
 #[doc(hidden)]

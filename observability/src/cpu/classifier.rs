@@ -24,13 +24,29 @@ pub(crate) fn classify_symbol_module(sym: &str) -> Option<(&'static str, &'stati
     if sym.contains("rtmp_server") || sym.contains("rtmp_formats") || sym.contains("amf_formats") {
         return Some(("rtmp", "RTMP 协议栈 (rtmp)"));
     }
+    // Resolve protocol owners before the encompassing HTTP transport.
+    if sym.contains("hls_formats") || sym.contains("http_server::routes::hls::") {
+        return Some(("hls", "HLS / LL-HLS 清单与请求"));
+    }
+    if sym.contains("dash_formats") || sym.contains("http_server::routes::dash::") {
+        return Some(("dash", "DASH / LL-DASH 清单与请求"));
+    }
+    if sym.contains("mp4_formats")
+        || sym.contains("mp4_adapter")
+        || sym.contains("http_server::sessions::cmaf")
+        || sym.contains("http_server::sessions::httpfmp4")
+        || sym.contains("http_server::routes::cmaf::")
+        || sym.contains("http_server::routes::httpfmp4::")
+    {
+        return Some(("mp4", "MP4 / CMAF 封装与解封装"));
+    }
     if sym.contains("http_server")
         || sym.contains("flv_formats")
         || sym.contains("flv_adapter")
         || sym.contains("axum::")
         || sym.contains("hyper::")
     {
-        return Some(("http", "HTTP-FLV / REST 服务 (http)"));
+        return Some(("http", "HTTP 传输 / FLV / REST"));
     }
     if sym.contains("moq_server")
         || sym.contains("moq_formats")
@@ -68,4 +84,25 @@ pub(crate) fn classify_symbol_module(sym: &str) -> Option<(&'static str, &'stati
         return Some(("tokio", "Tokio 异步调度与 Socket I/O"));
     }
     None
+}
+
+#[test]
+fn cmaf_processing_is_distinct_from_transport_and_each_manifest() {
+    for (symbol, expected) in [
+        ("mp4_adapter::cmaf::CmafSegmenter::push", "mp4"),
+        ("mp4_formats::boxes::Movie::decode", "mp4"),
+        ("http_server::sessions::cmaf_packager::worker::run", "mp4"),
+        ("http_server::sessions::httpfmp4::session::poll_next", "mp4"),
+        ("http_server::routes::hls::serve", "hls"),
+        ("hls_formats::playlist::MasterPlaylist::to_m3u8", "hls"),
+        ("http_server::routes::dash::build_mpd", "dash"),
+        ("dash_formats::mpd::Mpd::try_to_xml", "dash"),
+        ("http_server::routes::observability::system", "http"),
+    ] {
+        assert_eq!(
+            classify_symbol_module(symbol).map(|m| m.0),
+            Some(expected),
+            "{symbol}"
+        );
+    }
 }

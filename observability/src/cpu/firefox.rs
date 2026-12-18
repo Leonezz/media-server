@@ -36,7 +36,16 @@ pub(crate) fn build_firefox_profile_json(
     let cat_rtmp: CategoryPairHandle = profile.add_category("RTMP", CategoryColor::Orange).into();
     let cat_rtsp: CategoryPairHandle = profile.add_category("RTSP", CategoryColor::Purple).into();
     let cat_http: CategoryPairHandle = profile
-        .add_category("HTTP-FLV / REST", CategoryColor::Magenta)
+        .add_category("HTTP / FLV / REST", CategoryColor::Magenta)
+        .into();
+    let cat_mp4: CategoryPairHandle = profile
+        .add_category("MP4 / CMAF", CategoryColor::Orange)
+        .into();
+    let cat_hls: CategoryPairHandle = profile
+        .add_category("HLS / LL-HLS", CategoryColor::Green)
+        .into();
+    let cat_dash: CategoryPairHandle = profile
+        .add_category("DASH / LL-DASH", CategoryColor::Blue)
         .into();
     let cat_moq: CategoryPairHandle = profile
         .add_category("MoQ (QUIC/WT)", CategoryColor::LightBlue)
@@ -66,6 +75,9 @@ pub(crate) fn build_firefox_profile_json(
             Some("rtmp") => cat_rtmp,
             Some("rtsp") => cat_rtsp,
             Some("http") => cat_http,
+            Some("mp4") => cat_mp4,
+            Some("hls") => cat_hls,
+            Some("dash") => cat_dash,
             Some("moq") => cat_moq,
             Some("streamcenter") => cat_hub,
             Some("codec") => cat_codec,
