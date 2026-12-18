@@ -28,6 +28,7 @@ pub enum AppError {
     #[context]
     #[error("shutdown signal failed")]
     Signal,
+    #[context]
     #[error("timed out shutting down services")]
     ShutdownTimeout,
 }
@@ -68,7 +69,7 @@ impl AppError {
                 None => reason!("task.failure"),
             },
             Self::Signal(_) => reason!("server.signal"),
-            Self::ShutdownTimeout => reason!("server.shutdown_timeout"),
+            Self::ShutdownTimeout(_) => reason!("server.shutdown_timeout"),
         }
     }
 
