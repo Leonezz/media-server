@@ -14,9 +14,13 @@ use rtmp_formats::{
 use server_utils::auth::{AuthCredential, PlayIntent, PublishIntent};
 use stream_center::gop::MediaFrame;
 use tokio_util::bytes::{Buf, BytesMut};
+use yams_diagnostics::{FailureCount, ResultExt};
 
 use super::handshake::{RtmpHandshakeMode, RtmpServerHandshakeEngine};
-use crate::{config::RtmpSessionConfig, errors::RtmpServerResult};
+use crate::{
+    config::RtmpSessionConfig,
+    errors::{RtmpServerError, RtmpServerResult},
+};
 
 mod commands;
 mod media;
@@ -110,6 +114,7 @@ pub struct RtmpSessionEngine {
     chunk_writer: chunk::writer::Writer,
     in_buf: BytesMut,
     resume_input: bool,
+    unknown_messages: FailureCount,
     out_buf: BytesMut,
 
     flow_control: RtmpFlowControl,
@@ -152,6 +157,7 @@ impl RtmpSessionEngine {
             chunk_reader: chunk::reader::Reader::new(),
             chunk_writer: chunk::writer::Writer::new(),
             resume_input: false,
+            unknown_messages: FailureCount::default(),
             in_buf: BytesMut::with_capacity(8192),
             out_buf: BytesMut::with_capacity(8192),
             flow_control: RtmpFlowControl::new(config.chunk_size),
@@ -393,11 +399,34 @@ impl RtmpSessionEngine {
 
         self.resume_input = false;
         for _ in 0..32 {
+            let start = self.chunk_reader.total_bytes_read();
             let message = self.chunk_reader.read_chunk(&mut self.in_buf, true);
+            let message = match message {
+                Ok(message) => message,
+                Err(ChunkMessageError::UnknownMessageType { type_id }) => {
+                    if let Some(count) = self.unknown_messages.record() {
+                        tracing::warn!(
+                            operation = "rtmp.read_chunk",
+                            type_id,
+                            count,
+                            "Ignoring unknown RTMP message"
+                        );
+                    }
+                    self.flow_control
+                        .maybe_queue_read_ack(&self.chunk_reader, &mut self.chunk_writer)?;
+                    self.flush_writer_to_out_buf(now);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).ctx(RtmpServerError::ChunkMessage, |e| {
+                        self.chunk_reader.read_context(start, e)
+                    });
+                }
+            };
             self.flow_control
                 .maybe_queue_read_ack(&self.chunk_reader, &mut self.chunk_writer)?;
             match message {
-                Ok(Some(step)) => {
+                Some(step) => {
                     let Some((chunk_message, _)) = step.completed else {
                         self.flush_writer_to_out_buf(now);
                         continue;
@@ -411,15 +440,9 @@ impl RtmpSessionEngine {
                         return Ok(None);
                     }
                 }
-                Ok(None) => {
+                None => {
                     self.flush_writer_to_out_buf(now);
                     return Ok(None);
-                }
-                Err(ChunkMessageError::UnknownMessageType { type_id, .. }) => {
-                    tracing::warn!(type_id, "ignoring unknown rtmp message");
-                }
-                Err(err) => {
-                    return Err(err.into());
                 }
             }
         }

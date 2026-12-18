@@ -2,6 +2,7 @@ use std::{io, time};
 
 use thiserror::Error;
 use wire_codec::WireCodecError;
+use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Debug, Error)]
 pub enum DigestError {
@@ -35,6 +36,29 @@ pub enum HandshakeError {
     BadVersion(u8),
     #[error("insufficient data")]
     InsufficientData { expected: usize },
+}
+
+impl Diagnostic for HandshakeError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Io(e) => return e.diagnostic(),
+            Self::Wire(e) => return e.diagnostic(),
+            Self::SystemTimeError(_) => reason!("rtmp.clock"),
+            Self::DigestError(error) => match *error {
+                DigestError::Io(ref e) => return e.diagnostic(),
+                DigestError::WrongLength { length } => reason!("rtmp.digest_length", length),
+                DigestError::GenerateFailed => reason!("rtmp.digest_generation"),
+                DigestError::UnknownSchema(schema) => reason!("rtmp.digest_schema", schema),
+                DigestError::NotFound => reason!("rtmp.digest_missing"),
+                DigestError::Invalid => reason!("rtmp.digest_invalid"),
+            },
+            Self::S0VersionNotMatch => reason!("rtmp.version_mismatch"),
+            Self::BadVersion(version) => reason!("rtmp.version", version = *version),
+            Self::InsufficientData { expected } => {
+                reason!("rtmp.handshake_short", expected = *expected)
+            }
+        })
+    }
 }
 
 pub type HandshakeResult<T> = Result<T, HandshakeError>;

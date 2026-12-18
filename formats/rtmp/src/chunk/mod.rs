@@ -1,5 +1,3 @@
-use std::backtrace::Backtrace;
-
 use errors::{ChunkMessageError, ChunkMessageResult};
 
 use crate::{
@@ -60,10 +58,7 @@ impl ChunkBasicHeader {
             id if id > 63 && id < 320 => ChunkBasicHeaderType::Type2,
             id if id > 319 && id < 65600 => ChunkBasicHeaderType::Type3,
             _ => {
-                return Err(ChunkMessageError::InvalidBasicHeader(format!(
-                    "invalid csid: {}",
-                    csid
-                )));
+                return Err(ChunkMessageError::InvalidBasicHeader(csid));
             }
         };
 
@@ -202,9 +197,6 @@ impl TryFrom<u8> for ChunkMessageType {
             return Ok(ChunkMessageType::RtmpUserMessage(v));
         }
 
-        Err(ChunkMessageError::UnknownMessageType {
-            type_id: value,
-            backtrace: Backtrace::capture(),
-        })
+        Err(ChunkMessageError::UnknownMessageType { type_id: value })
     }
 }

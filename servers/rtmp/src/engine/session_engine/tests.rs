@@ -743,6 +743,65 @@ fn repeated_publish_is_idempotent_only_for_the_active_target() {
 }
 
 #[test]
+fn unconsumed_limit_and_consumed_amf_failure_keep_chunk_positions() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let now = Instant::now();
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    drive_simple_handshake(&mut engine, now);
+    for id in [3, 4, 5] {
+        let mut fragment = [0; 140];
+        fragment[..12].copy_from_slice(&[id, 0, 0, 0, 0xff, 0xff, 0xff, 9, 1, 0, 0, 0]);
+        engine.feed_inbound(now, &fragment);
+    }
+    let error = engine.step(now, 0, &[0; 1528], &[0; 1528]).unwrap_err();
+    assert!(matches!(error, RtmpServerError::ChunkMessage(_)));
+    assert!(matches!(
+        find_source::<ChunkMessageError>(&error),
+        Some(ChunkMessageError::ReassemblyLimit { csid: 5, .. })
+    ));
+    assert_eq!(engine.in_buf.len(), 140);
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "rtmp.reassembly_limit");
+    for fact in [
+        "chunk_offset=280",
+        "consumed_bytes=280",
+        "reserved_bytes=33554430",
+        "csid=5",
+        "session_engine.rs",
+    ] {
+        assert!(report.to_string().contains(fact), "{report}");
+    }
+
+    let mut engine = RtmpSessionEngine::new(test_config(), now);
+    drive_simple_handshake(&mut engine, now);
+    // A complete RTMP command with a truncated AMF string.
+    let mut message = vec![3, 0, 0, 0, 0, 0, 10, 20, 1, 0, 0, 0];
+    message.extend_from_slice(b"\x02\x00\x20PRIVATE");
+    engine.feed_inbound(now, &message);
+    let error = engine.step(now, 0, &[0; 1528], &[0; 1528]).unwrap_err();
+    assert!(matches!(
+        find_source::<ChunkMessageError>(&error),
+        Some(ChunkMessageError::Amf(_))
+    ));
+    assert!(matches!(
+        find_source::<wire_codec::WireCodecError>(&error),
+        Some(wire_codec::WireCodecError::UnexpectedEof {
+            needed: 32,
+            remaining: 7,
+            ..
+        })
+    ));
+    let report = DiagnosticReport::capture(&error);
+    assert_eq!(report.code(), "wire.unexpected_eof");
+    assert!(report.to_string().contains("consumed_bytes=22"));
+    assert!(engine.in_buf.is_empty());
+    for cause in yams_diagnostics::causes(&error) {
+        assert!(!format!("{cause} {cause:?} {report}").contains("PRIVATE"));
+    }
+}
+
+#[test]
 fn pre_publish_media_and_seek_do_not_panic_and_timeouts_are_deterministic() {
     let t0 = Instant::now();
     let mut engine = RtmpSessionEngine::new(test_config(), t0);

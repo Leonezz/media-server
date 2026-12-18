@@ -239,7 +239,7 @@ impl ClientError {
             Self::Hls(_) => reason!("client.hls"),
             Self::Dash(_) => reason!("client.dash"),
             Self::Rtsp(_) => reason!("client.rtsp"),
-            Self::Rtmp(_) => reason!("client.rtmp"),
+            Self::Rtmp(error) => error.diagnostic_or("client.rtmp"),
             Self::WebRtc(error) => error.diagnostic_or("client.webrtc"),
             Self::Moq(_) => reason!("client.moq"),
             Self::Turn(_) => find_source::<turn_client::errors::TurnClientError>(self)

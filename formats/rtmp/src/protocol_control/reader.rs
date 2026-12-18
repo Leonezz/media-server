@@ -58,16 +58,8 @@ impl WireInspect for SetChunkSize {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let chunk_size = cursor.u32_be(Self::F.chunk_size)?;
-        if (chunk_size as i32) < 0 {
-            return Err(ChunkMessageError::InvalidMessage(format!(
-                "invalid set chunk size message, the first bit of chunk size is not zero, chunk size bits: {:#b}",
-                chunk_size
-            )));
-        }
-        if chunk_size < 1 {
-            return Err(ChunkMessageError::InvalidMessage(
-                "invalid set chunk size message, the chunk size is 0".to_owned(),
-            ));
+        if chunk_size == 0 || (chunk_size as i32) < 0 {
+            return Err(ChunkMessageError::InvalidChunkSize(chunk_size));
         }
 
         Ok(SetChunkSize {

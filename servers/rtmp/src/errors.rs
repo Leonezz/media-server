@@ -17,8 +17,9 @@ pub enum RtmpServerError {
     Flush,
     #[error("wire error: {0}")]
     Wire(#[from] WireCodecError),
-    #[error("handshake failed: {0:?}")]
+    #[error("RTMP handshake failed")]
     HandshakeFailed(#[from] HandshakeError),
+    #[context(from = ChunkMessageError)]
     #[error("RTMP chunk processing failed")]
     ChunkMessage,
     #[error("flv tag demux error: {0}")]
@@ -41,8 +42,8 @@ impl RtmpServerError {
             Self::Io(err) => err.diagnostic().unwrap_or_else(|| reason!("rtmp.io")),
             Self::Flush(_) => reason!("rtmp.flush"),
             Self::Wire(error) => error.diagnostic().unwrap_or_else(|| reason!("rtmp.wire")),
-            Self::HandshakeFailed(_) => reason!("rtmp.handshake"),
-            Self::ChunkMessage => reason!("rtmp.chunk"),
+            Self::HandshakeFailed(error) => error.diagnostic_or("rtmp.handshake"),
+            Self::ChunkMessage(_) => reason!("rtmp.chunk"),
             Self::FlvDemuxError(_) => reason!("rtmp.flv_tag"),
             Self::FlvAdapterError(_) => reason!("rtmp.flv_adapter"),
             Self::StreamCenterError(error) => error.reason(),
@@ -54,10 +55,3 @@ impl RtmpServerError {
 }
 
 pub type RtmpServerResult<T> = Result<T, RtmpServerError>;
-
-// AMF errors may contain arbitrary names, decoded objects or credential-bearing URLs.
-impl From<ChunkMessageError> for RtmpServerError {
-    fn from(_: ChunkMessageError) -> Self {
-        Self::ChunkMessage
-    }
-}

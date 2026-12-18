@@ -21,7 +21,7 @@ pub struct Amf0DecodeContext {
 
 fn read_utf8<C: ByteCursor>(cursor: &mut C, field: FieldSpec, len: usize) -> AmfResult<String> {
     let buffer = cursor.bytes(field, len)?;
-    let text = String::from_utf8(buffer.to_vec())?;
+    let text = std::str::from_utf8(&buffer)?.to_owned();
     cursor.annotate_field(field, || (SyntaxValue::Text(text.clone().into()), None));
     Ok(text)
 }

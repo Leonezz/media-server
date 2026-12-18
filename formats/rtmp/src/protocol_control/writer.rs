@@ -33,9 +33,7 @@ impl WireEncode for SetChunkSize {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         if (self.chunk_size as i32) < 0 {
-            return Err(ChunkMessageError::InvalidMessage(
-                "invalid set chunk size message, the first bit of chunk size is not 0".to_owned(),
-            ));
+            return Err(ChunkMessageError::InvalidChunkSize(self.chunk_size));
         }
 
         writer.write_u32_be(self.chunk_size.min(MAX_CHUNK_SIZE));

@@ -6,6 +6,46 @@ use tokio_util::bytes::Bytes;
 use super::*;
 
 #[test]
+fn malformed_server_command_keeps_the_chunk_and_amf_causes_after_handshake() {
+    use yams_diagnostics::{DiagnosticReport, find_source};
+
+    let now = Instant::now();
+    let mut engine = RtmpClientEngine::new(
+        RtmpTargetUrl::parse("rtmp://localhost/live/cam?token=PRIVATE_TOKEN").unwrap(),
+        RtmpClientMode::play(),
+        Default::default(),
+        now,
+    );
+    let mut tap = NoopTap;
+    engine
+        .step(now, 0, &[0; 1528], &[0; 1528], &mut tap)
+        .unwrap();
+    engine.take_outbound();
+    let mut input = vec![0; crate::handshake::RTMP_S0S1S2_LEN];
+    input[0] = 3;
+    input.extend_from_slice(&[3, 0, 0, 0, 0, 0, 10, 20, 1, 0, 0, 0]);
+    input.extend_from_slice(b"\x02\x00\x07PRIVAT\xff");
+    engine.feed_inbound(now, &input);
+    assert!(matches!(
+        engine
+            .step(now, 0, &[0; 1528], &[0; 1528], &mut tap)
+            .unwrap(),
+        Some(RtmpClientEvent::HandshakeCompleted { .. })
+    ));
+    let err = engine
+        .step(now, 0, &[0; 1528], &[0; 1528], &mut tap)
+        .unwrap_err();
+    assert!(matches!(err, RtmpClientError::ChunkMessage(_)));
+    assert!(matches!(find_source::<amf_formats::errors::AmfError>(&err),
+        Some(amf_formats::errors::AmfError::InvalidUtf8(e)) if e.valid_up_to() == 6));
+    assert!(find_source::<std::str::Utf8Error>(&err).is_some());
+    let report = DiagnosticReport::capture(&err);
+    assert_eq!(report.code(), "amf.invalid_utf8");
+    assert!(report.to_string().contains("valid_up_to=6"));
+    assert!(!format!("{err} {err:?} {report}").contains("PRIVAT"));
+}
+
+#[test]
 fn malformed_video_retains_the_adapter_error_and_safe_rtmp_position() {
     use yams_diagnostics::{DiagnosticReport, find_source};
     let now = Instant::now();

@@ -59,12 +59,12 @@ impl WireInspectWith<Version> for ConnectCommandRequest {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_transaction_id(reader, header, "connect", 1)?;
+        let transaction_id = read_transaction_id(reader, header)?;
         let command_object: ConnectCommandRequestObject = Value::read_object(reader, header)?
             .ok_or_else(|| unexpected("expect a key-value pair type"))?
             .try_into()?;
 
-        let optional_user_arguments = optional_object(reader, header);
+        let optional_user_arguments = optional_object(reader, header)?;
         Ok(ConnectCommandRequest {
             command_name: c2s_command_names::CONNECT.to_string(),
             transaction_id,
@@ -84,7 +84,7 @@ impl WireInspectWith<Version> for CreateStreamCommandRequest {
     ) -> Result<Self, Self::Error> {
         let transaction_id = number(reader, header)?;
 
-        let command_object = optional_object(reader, header);
+        let command_object = optional_object(reader, header)?;
         Ok(CreateStreamCommandRequest {
             command_name: c2s_command_names::CREATE_STREAM.to_string(),
             transaction_id,
@@ -101,7 +101,7 @@ impl WireInspectWith<Version> for PlayCommand {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_transaction_id(reader, header, "play", 0)?;
+        let transaction_id = read_transaction_id(reader, header)?;
         // Some players leave the command object undefined.
         Value::read_null(reader, header)?;
         let stream_name =
@@ -110,12 +110,12 @@ impl WireInspectWith<Version> for PlayCommand {
             .to_i64()
             .ok_or_else(|| unexpected("overflow i64"))?;
         let duration = if reader.has_remaining() {
-            Value::read_number(reader, header).unwrap_or(None)
+            Value::read_number(reader, header)?
         } else {
             None
         };
         let reset = if reader.has_remaining() {
-            Value::read_bool(reader, header).unwrap_or(None)
+            Value::read_bool(reader, header)?
         } else {
             None
         };
@@ -141,15 +141,9 @@ impl WireInspectWith<Version> for Play2Command {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_stream_header(reader, header, "play2")?;
+        let transaction_id = read_stream_header(reader, header)?;
 
-        let parameters = if reader.has_remaining() {
-            Value::read_object(reader, header)
-                .unwrap_or(None)
-                .unwrap_or_default()
-        } else {
-            Default::default()
-        };
+        let parameters = optional_object(reader, header)?.unwrap_or_default();
         Ok(Play2Command {
             _command_name: c2s_command_names::PLAY2.to_string(),
             _transaction_id: transaction_id,
@@ -166,7 +160,7 @@ impl WireInspectWith<Version> for DeleteStreamCommand {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_stream_header(reader, header, "deleteStream")?;
+        let transaction_id = read_stream_header(reader, header)?;
         let stream_id = number(reader, header)?;
         Ok(DeleteStreamCommand {
             _command_name: c2s_command_names::DELETE_STREAM.to_string(),
@@ -184,7 +178,7 @@ impl WireInspectWith<Version> for ReceiveAudioCommand {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_stream_header(reader, header, "receiveAudio")?;
+        let transaction_id = read_stream_header(reader, header)?;
         let bool_flag =
             Value::read_bool(reader, header)?.ok_or_else(|| unexpected("expect bool type"))?;
         Ok(ReceiveAudioCommand {
@@ -203,7 +197,7 @@ impl WireInspectWith<Version> for ReceiveVideoCommand {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_stream_header(reader, header, "receiveVideo")?;
+        let transaction_id = read_stream_header(reader, header)?;
         let bool_flag =
             Value::read_bool(reader, header)?.ok_or_else(|| unexpected("expect bool type"))?;
         Ok(ReceiveVideoCommand {
@@ -222,19 +216,13 @@ impl WireInspectWith<Version> for PublishCommand {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_stream_header(reader, header, "publish")?;
+        let transaction_id = read_stream_header(reader, header)?;
         let publishing_name =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
         let publishing_type =
             Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
         if publishing_type != "live" && publishing_type != "record" && publishing_type != "append" {
-            return Err(ChunkMessageError::UnexpectedAmfType {
-                amf_type: format!(
-                    "expect publish type to be live, record or append, got {}",
-                    publishing_type
-                ),
-                backtrace: Backtrace::capture(),
-            });
+            return Err(unexpected("publish type must be live, record or append"));
         }
 
         Ok(PublishCommand {
@@ -254,7 +242,7 @@ impl WireInspectWith<Version> for SeekCommand {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_stream_header(reader, header, "seek")?;
+        let transaction_id = read_stream_header(reader, header)?;
         let milliseconds = number(reader, header)?
             .to_u64()
             .ok_or_else(|| unexpected("milliseconds overflow u64"))?;
@@ -274,7 +262,7 @@ impl WireInspectWith<Version> for PauseCommand {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_stream_header(reader, header, "pause")?;
+        let transaction_id = read_stream_header(reader, header)?;
         let pause_flag =
             Value::read_bool(reader, header)?.ok_or_else(|| unexpected("expect bool type"))?;
         let milliseconds = number(reader, header)?
@@ -298,9 +286,9 @@ impl WireInspectWith<(Version, String)> for CallCommandRequest {
         header: (Version, String),
     ) -> Result<Self, Self::Error> {
         let transaction_id = number(reader, header.0)?;
-        let command_object = Value::read_object(reader, header.0).unwrap_or(None);
+        let command_object = optional_object(reader, header.0)?;
 
-        let optional_arguments = optional_value(reader, header.0);
+        let optional_arguments = optional_value(reader, header.0)?;
         Ok(CallCommandRequest {
             procedure_name: header.1,
             transaction_id,

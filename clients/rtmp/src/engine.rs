@@ -19,6 +19,7 @@ use rtmp_formats::{
 };
 use smallvec::SmallVec;
 use tokio_util::bytes::{Buf, BytesMut};
+use yams_diagnostics::{FailureCount, ResultExt};
 
 use crate::{
     errors::{RtmpClientError, RtmpClientResult},
@@ -149,6 +150,7 @@ pub struct RtmpClientEngine {
     phase: RtmpClientPhase,
     next_tx_id: u64,
     pending_txs: HashMap<u64, RtmpS2CCommandsType>,
+    unknown_messages: FailureCount,
 
     flv_demux_state: FlvDemuxState,
     flv_mux: flv_adapter::FlvMuxState,
@@ -186,6 +188,7 @@ impl RtmpClientEngine {
             phase: RtmpClientPhase::Handshaking,
             next_tx_id: 2,
             pending_txs: HashMap::new(),
+            unknown_messages: FailureCount::default(),
             flv_demux_state: FlvDemuxState::default(),
             flv_mux: flv_adapter::FlvMuxState::default(),
             sequencer: TapSequencer::new(),
@@ -382,17 +385,32 @@ impl RtmpClientEngine {
         }
 
         loop {
+            let start = self.chunk_reader.total_bytes_read();
             let step = match self.chunk_reader.read_s2c_step(
                 &mut self.in_buf,
                 &self.pending_txs,
                 T::ENABLED,
             ) {
                 Ok(step) => step,
-                Err(ChunkMessageError::UnknownMessageType { type_id, .. }) => {
-                    tracing::warn!(target: "rtmp_client", type_id, "ignoring unknown inbound RTMP message type");
+                Err(ChunkMessageError::UnknownMessageType { type_id }) => {
+                    if let Some(count) = self.unknown_messages.record() {
+                        tracing::warn!(
+                            operation = "rtmp.read_chunk",
+                            type_id,
+                            count,
+                            "Ignoring unknown RTMP message"
+                        );
+                    }
+                    self.flow_control
+                        .maybe_queue_read_ack(&self.chunk_reader, &mut self.chunk_writer)?;
+                    self.flush_writer_to_out_buf(now);
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(error) => {
+                    return Err(error).ctx(RtmpClientError::ChunkMessage, |e| {
+                        self.chunk_reader.read_context(start, e)
+                    });
+                }
             };
             self.flow_control
                 .maybe_queue_read_ack(&self.chunk_reader, &mut self.chunk_writer)?;

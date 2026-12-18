@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use thiserror::Error;
-use yams_diagnostics::with_context;
+use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 #[with_context]
 #[derive(Debug, Error)]
@@ -14,6 +14,7 @@ pub enum RtmpClientError {
     ClientUtils(#[from] client_utils::errors::ClientUtilsError),
     #[error("rtmp handshake error: {0}")]
     Handshake(#[from] rtmp_formats::handshake::errors::HandshakeError),
+    #[context(from = rtmp_formats::chunk::errors::ChunkMessageError)]
     #[error("RTMP chunk processing failed")]
     ChunkMessage,
     #[context(from = flv_formats::errors::FLVError)]
@@ -22,6 +23,7 @@ pub enum RtmpClientError {
     #[context(from = flv_adapter::errors::FlvAdapterError)]
     #[error("RTMP FLV media conversion failed")]
     FlvAdapter,
+    #[context(from = amf_formats::errors::AmfError)]
     #[error("AMF processing failed")]
     Amf,
     #[error("wire codec error: {0}")]
@@ -42,15 +44,31 @@ pub enum RtmpClientError {
 
 pub type RtmpClientResult<T> = Result<T, RtmpClientError>;
 
-// Neither diagnostics nor source chains may include untrusted AMF fields.
-impl From<rtmp_formats::chunk::errors::ChunkMessageError> for RtmpClientError {
-    fn from(_: rtmp_formats::chunk::errors::ChunkMessageError) -> Self {
-        Self::ChunkMessage
+impl Diagnostic for RtmpClientError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Io(e) => return e.diagnostic(),
+            Self::ClientUtils(e) => e.reason(),
+            Self::Handshake(e) => return e.diagnostic(),
+            Self::ChunkMessage(_) => reason!("rtmp.chunk"),
+            Self::FlvFormat(_) => reason!("rtmp.flv_tag"),
+            Self::FlvAdapter(_) => reason!("rtmp.flv_adapter"),
+            Self::Amf(_) => reason!("rtmp.amf"),
+            Self::WireCodec(e) => return e.diagnostic(),
+            Self::InvalidUrl(_) => reason!("rtmp.url"),
+            Self::CommandRejected { .. } => reason!("rtmp.command_rejected"),
+            Self::Protocol(_) => reason!("rtmp.protocol"),
+            Self::ReadIdleTimeout(timeout) => {
+                reason!("rtmp.read_idle", timeout_ms = millis(*timeout))
+            }
+            Self::WriteStallTimeout(timeout) => {
+                reason!("rtmp.write_stall", timeout_ms = millis(*timeout))
+            }
+            Self::UnexpectedEof(_) => reason!("rtmp.unexpected_eof"),
+        })
     }
 }
 
-impl From<amf_formats::errors::AmfError> for RtmpClientError {
-    fn from(_: amf_formats::errors::AmfError) -> Self {
-        Self::Amf
-    }
+fn millis(timeout: Duration) -> u64 {
+    timeout.as_millis().try_into().unwrap_or(u64::MAX)
 }

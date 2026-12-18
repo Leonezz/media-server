@@ -1,9 +1,10 @@
-use std::{backtrace::Backtrace, collections::HashMap};
+use std::collections::HashMap;
 
 use amf_formats::{Value, Version};
 use num::ToPrimitive;
 use tokio_util::{bytes::Buf, either::Either};
 use wire_codec::{ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith};
+use yams_diagnostics::SourceLocation;
 
 use crate::{
     chunk::errors::{ChunkMessageError, ChunkMessageResult},
@@ -47,10 +48,11 @@ decode_with_cursor!(Version =>
 decode_with_cursor!((Version, String) => CallCommandRequest);
 decode_with_cursor!((Version, RtmpS2CCommandsType) => RtmpS2CCommands);
 
-fn unexpected(reason: impl Into<String>) -> ChunkMessageError {
+#[track_caller]
+fn unexpected(expected: &'static str) -> ChunkMessageError {
     ChunkMessageError::UnexpectedAmfType {
-        amf_type: reason.into(),
-        backtrace: Backtrace::capture(),
+        expected,
+        origin: SourceLocation::caller(),
     }
 }
 
@@ -58,47 +60,41 @@ fn number(reader: &mut impl ByteCursor, version: Version) -> ChunkMessageResult<
     Value::read_number(reader, version)?.ok_or_else(|| unexpected("expect number type"))
 }
 
-fn read_transaction_id(
-    reader: &mut impl ByteCursor,
-    version: Version,
-    command: &str,
-    expected: u8,
-) -> ChunkMessageResult<u8> {
-    let id = number(reader, version)?
+// Keep accepting and echoing the actual id used by the peer, including
+// nonstandard ids. The parser does not own the transaction sequence.
+fn read_transaction_id(reader: &mut impl ByteCursor, version: Version) -> ChunkMessageResult<u8> {
+    number(reader, version)?
         .to_u8()
-        .ok_or_else(|| unexpected("transaction id out of range"))?;
-    if id != expected {
-        tracing::warn!("{command} transaction_id should be {expected}, got {id} instead");
-    }
-    Ok(id)
+        .ok_or_else(|| unexpected("transaction id out of range"))
 }
 
-fn read_stream_header(
-    reader: &mut impl ByteCursor,
-    version: Version,
-    command: &str,
-) -> ChunkMessageResult<u8> {
-    let id = read_transaction_id(reader, version, command, 0)?;
+fn read_stream_header(reader: &mut impl ByteCursor, version: Version) -> ChunkMessageResult<u8> {
+    let id = read_transaction_id(reader, version)?;
     Value::read_null(reader, version)?.ok_or_else(|| unexpected("expect null type"))?;
     Ok(id)
 }
 
+// Omitting a trailing field is permitted. Malformed bytes in a present
+// value still have to reach the session, even for a field we do not use.
 fn optional_object(
     reader: &mut impl ByteCursor,
     version: Version,
-) -> Option<HashMap<String, Value>> {
+) -> ChunkMessageResult<Option<HashMap<String, Value>>> {
     if reader.has_remaining() {
-        Value::read_object(reader, version).unwrap_or(None)
+        Ok(Value::read_object(reader, version)?)
     } else {
-        None
+        Ok(None)
     }
 }
 
-fn optional_value(reader: &mut impl ByteCursor, version: Version) -> Option<Value> {
+fn optional_value(
+    reader: &mut impl ByteCursor,
+    version: Version,
+) -> ChunkMessageResult<Option<Value>> {
     if reader.has_remaining() {
-        Value::decode_wire_with(reader, version).ok()
+        Ok(Some(Value::decode_wire_with(reader, version)?))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -150,6 +146,72 @@ mod tests {
             ConnectCommandRequest::inspect_bytes_with(req_buf.freeze(), amf_formats::Version::Amf0);
         assert!(req_rep.is_ok());
         assert!(req_rep.tree.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn missing_optional_arguments_are_allowed_but_truncated_amf_keeps_the_cause() {
+        use amf_formats::errors::AmfError;
+        use wire_codec::WireCodecError;
+        let version = Version::Amf0;
+        let mut buf = BytesMut::new();
+        let mut writer = ByteWriter::new(&mut buf);
+        Value::write_number(1.0, &mut writer, version).unwrap();
+        Value::write_key_value_pairs(HashMap::new(), &mut writer, version).unwrap();
+        assert!(ConnectCommandRequest::decode_with_exact(buf.clone().freeze(), version).is_ok());
+
+        // AMF0 string, declares 32 bytes but supplies only seven.
+        buf.extend_from_slice(b"\x02\x00\x20PRIVATE");
+        let input = buf.freeze();
+        let report = ConnectCommandRequest::inspect_bytes_with(input.clone(), version);
+        for err in [
+            ConnectCommandRequest::decode_with_exact(input, version).unwrap_err(),
+            report.parsed.unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    ChunkMessageError::Amf(AmfError::Wire(WireCodecError::UnexpectedEof {
+                        needed: 32,
+                        remaining: 7,
+                        ..
+                    }))
+                ),
+                "{err:?}"
+            );
+            assert!(!format!("{err:?} {err}").contains("PRIVATE"));
+        }
+        let diagnostic = report.tree.diagnostics.last().unwrap();
+        assert!(!diagnostic.message.contains("PRIVATE"));
+        let node = &report.tree.nodes[diagnostic.node_id.index()];
+        assert_eq!(node.status, wire_codec::NodeStatus::Truncated);
+        assert_eq!(diagnostic.span.byte_range().len(), 7);
+    }
+
+    #[test]
+    fn command_errors_never_reflect_remote_names_or_publish_modes() {
+        let version = Version::Amf0;
+        let mut buf = BytesMut::new();
+        let mut writer = ByteWriter::new(&mut buf);
+        Value::write_str("PRIVATE_COMMAND", &mut writer, version).unwrap();
+        let reply = ConnectCommandResponse::decode_with_exact(buf.freeze(), version).unwrap_err();
+        assert!(matches!(
+            reply,
+            ChunkMessageError::UnexpectedCommandName("_result or _error")
+        ));
+        let mut buf = BytesMut::new();
+        let mut writer = ByteWriter::new(&mut buf);
+        Value::write_number(0.0, &mut writer, version).unwrap();
+        Value::write_null(&mut writer, version).unwrap();
+        Value::write_str("PRIVATE_NAME", &mut writer, version).unwrap();
+        Value::write_str("PRIVATE_MODE", &mut writer, version).unwrap();
+        let request = PublishCommand::decode_with_exact(buf.freeze(), version).unwrap_err();
+        assert!(matches!(
+            request,
+            ChunkMessageError::UnexpectedAmfType { .. }
+        ));
+        for error in [reply, request] {
+            assert!(!format!("{error:?} {error}").contains("PRIVATE_"));
+        }
     }
 
     #[test]
