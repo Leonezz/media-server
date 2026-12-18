@@ -39,10 +39,37 @@ use crate::{
     sessions::cmaf_packager::CmafPackagerManager,
 };
 
+const PACKAGER_KIND: &str = "cmaf_packager_session";
+
 mod cmaf_ingest;
 mod dash;
+mod delivery;
 mod hls;
 mod httpfmp4;
+mod packager;
+
+#[derive(Debug)]
+struct ShortGrant;
+impl Authenticator for ShortGrant {
+    fn authenticate<'a>(&'a self, _: &'a AuthRequest<'_>) -> AuthFuture<'a> {
+        Box::pin(async {
+            Ok(Identity {
+                subject: server_utils::auth::Subject::Authenticated {
+                    issuer: "test".into(),
+                    id: "u".into(),
+                },
+                expires_at: Some(
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(35),
+                ),
+            })
+        })
+    }
+}
+impl AccessPolicy for ShortGrant {
+    fn evaluate(&self, _: PolicyInput<'_>) -> Result<Decision, AuthError> {
+        Ok(Decision::Allow(Approval::default()))
+    }
+}
 
 fn spawn_center() -> (StreamCenterHandle, tokio::task::JoinHandle<()>) {
     let mut center = StreamCenter::new();

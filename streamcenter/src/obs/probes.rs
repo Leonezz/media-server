@@ -3,9 +3,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use stream_types::{EndpointInfo, StreamIdentifier};
 
-use observability::{NodeGuard, ObservabilityHub};
+use observability::{NodeGuard, ObservabilityHub, VideoProgress};
+use stream_types::{EndpointInfo, StreamIdentifier};
 
 use crate::{
     events::SubscriptionId,
@@ -142,7 +142,7 @@ pub struct StreamSourceObs {
     video_config_updates: u64,
     audio_config_updates: u64,
     last_keyframe_at: Option<Instant>,
-    stall_threshold_ms: u64,
+    video_progress: VideoProgress,
     non_keyframe_drops: u64,
     prev_sync_adj_total: u64,
     kf_requests_forwarded: u64,
@@ -213,7 +213,7 @@ impl StreamSourceObs {
             video_config_updates: 0,
             audio_config_updates: 0,
             last_keyframe_at: None,
-            stall_threshold_ms: 200,
+            video_progress: VideoProgress::default(),
             non_keyframe_drops: 0,
             prev_sync_adj_total: 0,
             kf_requests_forwarded: 0,
@@ -285,11 +285,6 @@ impl StreamSourceObs {
                 self.video_config_updates += 1;
                 let snap =
                     VideoConfigSnapshot::from_video_config(config, self.video_config_updates);
-                if let Some(fps) = snap.fps_from_sps
-                    && fps > 1.0
-                {
-                    self.stall_threshold_ms = ((3000.0 / fps).round() as u64).clamp(150, 1000);
-                }
                 observability::obs_event!(
                     self.events,
                     Info,
@@ -311,12 +306,16 @@ impl StreamSourceObs {
                     .set(MetadataSnapshot::from(metadata.as_ref()));
             }
             MediaFrame::Video { .. } => {
+                let Some(sample) = frame.coded_video_timing() else {
+                    return;
+                };
                 self.node.video_fps.add_at(1, now);
                 self.node
                     .video_bytes
                     .add_at(frame.payload_bytes_len() as u64, now);
-                self.node.ingest_stall.beat_at(now, self.stall_threshold_ms);
-                let is_kf = frame.is_video_key_frame();
+                let is_kf = sample.keyframe;
+                self.video_progress
+                    .observe_at(now, sample.dts_ns, is_kf, &self.node.ingest_stall);
                 let elapsed_ms =
                     (now.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0 * 10.0)
                         .round()

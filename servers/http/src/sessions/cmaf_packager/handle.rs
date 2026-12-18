@@ -19,11 +19,21 @@ use mp4_adapter::{cmaf::CmafInitSegment, errors::Mp4AdapterError};
 use server_utils::auth::Grant;
 use stream_center::errors::StreamCenterError;
 
+use crate::server::delivery::WindowDelivery;
+
 use super::{
     config::CmafPackagerConfig,
     errors::{CmafPackagerError, CmafPackagerResult},
     window::{CmafCursor, CmafWindow, DashWindowSnapshot},
 };
+
+/// A deliberate shutdown can wake a waiting reader with a Closed error
+/// without making the window a failed packaging attempt.
+#[derive(Clone, Copy)]
+pub(super) enum PackagerExit {
+    Closed(&'static str),
+    Failed(&'static str),
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum TerminalReason {
@@ -90,6 +100,7 @@ impl TerminalReason {
 
 pub struct CmafPackagerHandle {
     instance_id: String,
+    pub(crate) delivery: WindowDelivery,
     config: CmafPackagerConfig,
     window: RwLock<CmafWindow>,
     watch_tx: watch::Sender<CmafCursor>,
@@ -115,6 +126,7 @@ impl CmafPackagerHandle {
         let window_segments = config.window_segments();
         let handle = Self {
             instance_id: Uuid::now_v7().simple().to_string(),
+            delivery: WindowDelivery::default(),
             config,
             window: RwLock::new(CmafWindow::new(window_segments)),
             watch_tx,
@@ -220,16 +232,17 @@ impl CmafPackagerHandle {
         let _ = self.watch_tx.send_replace(next);
     }
 
-    pub(super) fn set_closed(&self) {
+    pub(super) fn set_closed(&self) -> CmafCursor {
         let next = {
             let mut win = self.window.write().unwrap_or_else(|e| e.into_inner());
             if win.cursor.closed {
-                return;
+                return win.cursor;
             }
             win.mark_closed();
             win.cursor
         };
         let _ = self.watch_tx.send_replace(next);
+        next
     }
 
     pub(super) fn terminal_or_default(&self) -> CmafPackagerError {

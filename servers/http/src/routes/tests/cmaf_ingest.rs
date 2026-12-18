@@ -234,6 +234,8 @@ async fn cmaf_ingest_rejects_reinit_moov_and_observability_respects_noop_and_dom
         .await
         .unwrap();
     assert_eq!(hls_ok.status(), StatusCode::OK);
+    let init = to_bytes(hls_ok.into_body(), 64 * 1024).await.unwrap();
+    assert!(!init.is_empty());
     drop(tx);
     assert_eq!(ingest_task.await.unwrap().status(), StatusCode::OK);
     packager.shutdown_and_wait().await;

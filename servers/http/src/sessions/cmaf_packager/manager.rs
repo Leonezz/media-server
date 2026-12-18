@@ -15,7 +15,6 @@ use observability::ObservabilityHub;
 use server_utils::auth::{AuthProtocol, AuthorizedRequest, PlayIntent};
 use stream_center::{
     errors::StreamCenterError, events::PublicationKey, stream_center::StreamCenterHandle,
-    stream_source::PlayProtocol,
 };
 use stream_types::{StreamIdentifier, TrackSelection};
 
@@ -23,21 +22,12 @@ use super::{
     config::CmafPackagerConfig,
     errors::{CmafPackagerError, CmafPackagerResult},
     handle::CmafPackagerHandle,
-    obs::CmafPackagerObs,
-    registry::{Commit, PackagerKey, PackagerRegistry},
+    registry::{Commit, PackagerKey, PackagerRegistry, ResolvedWindow},
     worker::run_packager_loop,
 };
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DESCRIBE_RETRIES: usize = 4;
-
-fn play_protocol_for_auth(protocol: AuthProtocol) -> Option<PlayProtocol> {
-    match protocol {
-        AuthProtocol::Hls => Some(PlayProtocol::HLS),
-        AuthProtocol::Dash => Some(PlayProtocol::DASH),
-        _ => None,
-    }
-}
 
 struct CmafPackagerInner {
     config: CmafPackagerConfig,
@@ -163,17 +153,19 @@ impl CmafPackagerManager {
         }
     }
 
-    fn check_access(
-        &self,
-        request: &AuthorizedRequest<PlayIntent>,
-    ) -> CmafPackagerResult<PlayProtocol> {
-        if request.grant().is_expired() {
+    fn check_access(&self, request: &AuthorizedRequest<PlayIntent>) -> CmafPackagerResult<()> {
+        if request.grant().is_expired()
+            || !matches!(
+                request.meta().protocol,
+                AuthProtocol::Hls | AuthProtocol::Dash
+            )
+        {
             return Err(CmafPackagerError::Forbidden);
         }
         if self.inner.shutdown.is_cancelled() {
             return Err(StreamCenterError::Closed.into());
         }
-        play_protocol_for_auth(request.meta().protocol).ok_or(CmafPackagerError::Forbidden)
+        Ok(())
     }
 
     /// Look up an existing active or `eos_grace`-retained CMAF packager window strictly by its
@@ -185,6 +177,16 @@ impl CmafPackagerManager {
         request: &AuthorizedRequest<PlayIntent>,
         instance_id: &str,
     ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
+        self.resolve_by_instance(request, instance_id)
+            .map(|window| window.handle)
+    }
+
+    /// An HTTP asset also needs the observation lease for its pending response.
+    pub(crate) fn resolve_by_instance(
+        &self,
+        request: &AuthorizedRequest<PlayIntent>,
+        instance_id: &str,
+    ) -> CmafPackagerResult<ResolvedWindow> {
         self.check_access(request)?;
         self.registry()
             .by_instance(&PackagerKey::from(request.payload()), instance_id)
@@ -202,6 +204,7 @@ impl CmafPackagerManager {
     ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
         self.get_or_start_for_publication(request, None, center, obs_hub)
             .await
+            .map(|window| window.handle)
     }
 
     /// Same as [`Self::get_or_start`], except when `expected_publication` is `Some(pub_key)`,
@@ -213,8 +216,8 @@ impl CmafPackagerManager {
         expected_publication: Option<&PublicationKey>,
         center: &StreamCenterHandle,
         obs_hub: &ObservabilityHub,
-    ) -> CmafPackagerResult<Arc<CmafPackagerHandle>> {
-        let protocol = self.check_access(request)?;
+    ) -> CmafPackagerResult<ResolvedWindow> {
+        self.check_access(request)?;
         if let Ok(mut tasks) = self.inner.tasks.try_lock() {
             while tasks.try_join_next().is_some() {}
         }
@@ -286,33 +289,19 @@ impl CmafPackagerManager {
                     Commit::Existing(handle) => return Ok(handle),
                     Commit::Inserted { entry, evicted } => (entry, evicted),
                 };
-                let obs = CmafPackagerObs::register(
-                    obs_hub,
-                    if protocol == PlayProtocol::DASH {
-                        "dash"
-                    } else {
-                        "hls"
-                    },
-                    intent.stream.to_string(),
-                    layer.map(str::to_owned),
-                );
                 tasks.spawn(run_packager_loop(
-                    protocol,
-                    key,
-                    publication,
+                    entry.clone(),
                     intent.options.clone(),
                     center.clone(),
-                    obs,
-                    entry.handle.clone(),
+                    obs_hub.clone(),
                     self.inner.registry.clone(),
-                    entry.stop.clone(),
                 ));
                 (entry, evicted)
             };
             if let Some(old) = evicted {
                 old.close();
             }
-            return Ok(entry.handle.clone());
+            return Ok(entry.resolved());
         }
         Err(StreamCenterError::Busy.into())
     }

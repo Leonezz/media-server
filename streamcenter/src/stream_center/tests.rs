@@ -112,9 +112,60 @@ fn make_vframe(ts_ms: u64, is_key: bool, layer: &str) -> MediaFrame {
         },
     }
 }
-#[tokio::test]
-async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
-    let make_aframe = |ts_ms: u64| MediaFrame::Audio {
+
+#[test]
+fn cmaf_ingest_measures_video_progress_across_batched_gops() {
+    use observability::Introspectable;
+
+    use crate::obs::{StreamNode, StreamSourceObs};
+
+    let node = std::sync::Arc::new(StreamNode::new(
+        "live".into(),
+        "gops".into(),
+        Default::default(),
+    ));
+    let mut source = StreamSourceObs::new(
+        node.clone(),
+        "live/gops".into(),
+        PublishProtocol::CmafIngest,
+        EndpointInfo::default(),
+    );
+    let start = observability::clock::process_epoch() + Duration::from_secs(1);
+    source.on_frame_arrived(&make_aframe(0), start);
+    assert!(node.inspect(start).ingest_stall.is_none());
+    source.on_frame_arrived(&make_vconfig(0, "main"), start);
+    assert!(node.inspect(start).ingest_stall.is_none());
+    for batch in 0..4 {
+        let now = start + Duration::from_secs(batch);
+        for i in 0..25 {
+            source.on_frame_arrived(&make_vframe(batch * 1000 + i * 40, i == 0, "main"), now);
+            if batch == 0 && i == 0 {
+                assert!(node.inspect(now).ingest_stall.is_none());
+            }
+        }
+        let healthy = node
+            .inspect(now + Duration::from_millis(950))
+            .ingest_stall
+            .unwrap();
+        assert_eq!(healthy.current_freeze_ms, 0);
+        assert_eq!(healthy.stall_count, 0);
+    }
+    let paused = start + Duration::from_secs(5);
+    source.on_frame_arrived(&make_aframe(5000), paused);
+    let mut end = make_vframe(5000, false, "main");
+    if let MediaFrame::Video { frame_info, .. } = &mut end {
+        frame_info.frame_type = FrameType::SequenceEnd;
+    }
+    source.on_frame_arrived(&end, paused);
+    let snapshot = node.inspect(paused);
+    assert_eq!(snapshot.video_frames_total, 100);
+    let report = snapshot.ingest_stall.unwrap();
+    assert_eq!(report.stall_count, 1);
+    assert_eq!(report.current_freeze_ms, 1040);
+}
+
+fn make_aframe(ts_ms: u64) -> MediaFrame {
+    MediaFrame::Audio {
         frame_info: AudioFrameInfo::new(
             AudioCodecCommon::OPUS,
             FrameType::CodedFrames,
@@ -124,8 +175,11 @@ async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
             ts_ms * 1_000_000,
         ),
         payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
-    };
+    }
+}
 
+#[tokio::test]
+async fn test_simulcast_multi_layer_gop_and_keyframe_gated_switch() {
     let mut center = StreamCenter::new();
     let tx = center.handle();
     let handle = tokio::spawn(async move {

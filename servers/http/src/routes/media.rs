@@ -24,6 +24,31 @@ use crate::{
     server::HttpServerContext,
 };
 
+/// The response header identifies exactly the session the browser opened.
+/// It never carries a playback credential or a stream authorization token.
+pub(super) fn live_response<S, E>(
+    content_type: &'static str,
+    session_id: String,
+    lifetime: crate::sessions::PlaybackLifetime,
+    stream: S,
+) -> axum::response::Response
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Send + 'static,
+    E: Into<axum::BoxError> + 'static,
+{
+    use axum::response::IntoResponse;
+    (
+        axum::Extension(lifetime),
+        [
+            (header::CONTENT_TYPE, content_type.to_owned()),
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+            (HeaderName::from_static("x-yams-session-id"), session_id),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 pub(crate) struct Flv(pub AuthorizedRequest<PlayIntent>, pub FlvMode);
 pub(crate) struct Fmp4(pub AuthorizedRequest<PlayIntent>);
 pub(crate) struct CmafIngest(pub AuthorizedRequest<PublishIntent>);
@@ -512,7 +537,7 @@ pub(crate) async fn management(
     };
     let live = action == LiveEvents;
     let authorized = admit(&parts, &ctx, AuthProtocol::Management, action).await?;
-    let grant = authorized.grant().clone();
+    let grant = authorized.grant();
     parts.extensions.insert(grant.access_scope());
     parts.headers.remove(header::AUTHORIZATION);
     let req = axum::extract::Request::from_parts(parts, body);
@@ -521,11 +546,11 @@ pub(crate) async fn management(
         _=grant.expired()=>return Err(StatusCode::FORBIDDEN.into()),
         r=next.run(req)=>r,
     };
-    Ok(if live {
+    Ok(if let Some(at) = grant.expires_at.filter(|_| live) {
         response.map(|body| {
             Body::from_stream(
                 body.into_data_stream()
-                    .take_until(async move { grant.expired().await }),
+                    .take_until(tokio::time::sleep_until(at)),
             )
         })
     } else {

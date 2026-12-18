@@ -1,236 +1,152 @@
-use std::{collections::BTreeMap, sync::atomic::Ordering, time::Instant};
-
-use uuid::Uuid;
+use std::{sync::atomic::Ordering, time::Instant};
 
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
-use observability::{NodeGuard, ObservabilityHub};
+use observability::{ObservabilityHub, VideoProgress};
 use stream_center::{events::SubscriptionId, gop::MediaFrame};
+
+use crate::sessions::SessionGuard;
 
 use super::models::HttpFlvSessionNode;
 
 /// Per-session domain probe for HTTP-FLV pull sessions.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct HttpFlvSessionObs {
-    session_id: String,
-    stream_key: String,
-    guard: Option<NodeGuard<HttpFlvSessionNode>>,
+    guard: SessionGuard<HttpFlvSessionNode>,
+    progress: VideoProgress,
 }
 
 impl HttpFlvSessionObs {
-    pub fn noop() -> Self {
+    pub(crate) fn register(
+        hub: &ObservabilityHub,
+        session_id: &str,
+        shutdown: Option<&tokio_util::sync::CancellationToken>,
+        stream: &stream_types::StreamIdentifier,
+        chunk_size: u32,
+    ) -> Self {
         Self {
-            session_id: Uuid::now_v7().to_string(),
-            stream_key: String::new(),
-            guard: None,
+            guard: SessionGuard::register(hub, session_id, shutdown, stream, "play", |key| {
+                HttpFlvSessionNode::new(key, chunk_size)
+            }),
+            progress: VideoProgress::default(),
         }
-    }
-
-    pub fn register(hub: &ObservabilityHub, stream_key: String, chunk_size: u32) -> Self {
-        if !hub.is_active() {
-            return Self::noop();
-        }
-        let session_id = Uuid::now_v7().to_string();
-        let mut labels = BTreeMap::new();
-        labels.insert("stream".to_owned(), stream_key.clone());
-        labels.insert("role".to_owned(), "play".to_owned());
-        let guard = hub.register(
-            &session_id,
-            labels,
-            HttpFlvSessionNode::new(stream_key.clone(), chunk_size),
-        );
-        Self {
-            session_id,
-            stream_key,
-            guard: Some(guard),
-        }
-    }
-
-    #[inline]
-    pub fn on_request_status(hub: &ObservabilityHub, status: axum::http::StatusCode) {
-        if !hub.is_active() {
-            return;
-        }
-        observability::counter!("yams.httpflv.requests_total", "status" => status.as_str().to_owned()).increment(1);
-    }
-
-    #[inline]
-    pub fn session_id(&self) -> &str {
-        &self.session_id
     }
 
     pub fn on_connected(
         &self,
-        stream_key: &str,
+        publication: &stream_center::events::PublicationKey,
         subscribe_id: SubscriptionId,
         has_video: bool,
         has_audio: bool,
         mod_ex_enabled: bool,
     ) {
-        if let Some(ref obs) = self.guard {
-            obs.subscribe_info
-                .set((subscribe_id.to_string(), has_video, has_audio));
-            obs.mod_ex_enabled.store(mod_ex_enabled, Ordering::Relaxed);
-        }
-        if let Some(guard) = &self.guard {
-            guard.activate("httpflv", "play", "httpflv.disconnected", Some(stream_key));
-        }
-        let stream_ref = if self.stream_key.is_empty() {
-            stream_key
-        } else {
-            &self.stream_key
-        };
+        let Some(obs) = &self.guard.node else { return };
+        obs.subscribe_info.set((
+            subscribe_id.to_string(),
+            publication.id.to_string(),
+            has_video,
+            has_audio,
+        ));
+        obs.mod_ex_enabled.store(mod_ex_enabled, Ordering::Relaxed);
+        obs.activate(
+            "httpflv",
+            "play",
+            "httpflv.disconnected",
+            Some(&obs.stream_id),
+        );
         observability::obs_event!(
-            self.guard
-                .as_ref()
-                .map(NodeGuard::events)
-                .unwrap_or_default(),
+            obs.events(),
             Info,
             "httpflv",
             "httpflv.connected",
-            node = (self.session_id).to_string(),
-            stream = (stream_ref).to_string(),
+            node = (obs.key()).to_owned(),
+            stream = (obs.stream_id).clone(),
+            publication_id = (publication.id).to_string(),
             subscribe_id = (subscribe_id).to_string(),
         );
     }
 
     #[inline]
-    pub fn on_frame_observed(&self, frame: &MediaFrame) {
-        if let Some(ref obs) = self.guard {
-            match frame {
-                MediaFrame::VideoConfig { config, .. } => {
-                    let c: VideoCodecCommon = config.as_ref().into();
-                    obs.video_codec.set(c.get_codec_name().to_owned());
-                    if c != VideoCodecCommon::AVC {
-                        obs.enhanced_flv.store(true, Ordering::Relaxed);
-                    }
-                }
-                MediaFrame::Video { frame_info, .. } => {
-                    let c = frame_info.codec_id;
-                    if obs.video_codec.get_cloned().is_none() {
-                        obs.video_codec.set(c.get_codec_name().to_owned());
-                    }
-                    if c != VideoCodecCommon::AVC {
-                        obs.enhanced_flv.store(true, Ordering::Relaxed);
-                    }
-                }
-                MediaFrame::AudioConfig { config, .. } => {
-                    let c: AudioCodecCommon = config.as_ref().into();
-                    obs.audio_codec.set(c.get_codec_name().to_owned());
-                    if c == AudioCodecCommon::OPUS {
-                        obs.enhanced_flv.store(true, Ordering::Relaxed);
-                    }
-                }
-                MediaFrame::Audio { frame_info, .. } => {
-                    let c = frame_info.codec_id;
-                    if obs.audio_codec.get_cloned().is_none() {
-                        obs.audio_codec.set(c.get_codec_name().to_owned());
-                    }
-                    if c == AudioCodecCommon::OPUS {
-                        obs.enhanced_flv.store(true, Ordering::Relaxed);
-                    }
-                }
-                MediaFrame::Metadata { .. } => {}
-            }
-        }
-    }
-
-    #[inline]
-    pub fn on_tag_written(
-        &self,
-        is_video_seq: bool,
-        is_audio_seq: bool,
-        is_video: bool,
-        is_audio: bool,
-    ) {
-        if let Some(ref obs) = self.guard {
-            if is_video_seq {
-                obs.video_sh_sent.store(true, Ordering::Relaxed);
-            }
-            if is_audio_seq {
-                obs.audio_sh_sent.store(true, Ordering::Relaxed);
-            }
-            if is_video {
+    pub fn on_tag_written(&mut self, frame: &MediaFrame, now: Instant) {
+        let Some(obs) = &self.guard.node else { return };
+        match frame {
+            MediaFrame::VideoConfig { config, .. } => {
+                let codec: VideoCodecCommon = config.as_ref().into();
                 obs.video_tags.inc();
-            } else if is_audio {
-                obs.audio_tags.inc();
-            } else {
-                obs.script_tags.inc();
+                obs.video_sh_sent.store(true, Ordering::Relaxed);
+                obs.video_codec.set(codec.get_codec_name().to_owned());
+                if codec != VideoCodecCommon::AVC {
+                    obs.enhanced_flv.store(true, Ordering::Relaxed);
+                }
             }
+            MediaFrame::Video { frame_info, .. } => {
+                obs.video_tags.inc();
+                if let Some(sample) = frame.coded_video_timing() {
+                    self.progress.observe_at(
+                        now,
+                        sample.dts_ns,
+                        sample.keyframe,
+                        &obs.delivery_stall,
+                    );
+                }
+                let codec = frame_info.codec_id;
+                if obs.video_codec.load_arc().is_none() {
+                    obs.video_codec.set(codec.get_codec_name().to_owned());
+                }
+                if codec != VideoCodecCommon::AVC {
+                    obs.enhanced_flv.store(true, Ordering::Relaxed);
+                }
+            }
+            MediaFrame::AudioConfig { config, .. } => {
+                let codec: AudioCodecCommon = config.as_ref().into();
+                obs.audio_tags.inc();
+                obs.audio_sh_sent.store(true, Ordering::Relaxed);
+                obs.audio_codec.set(codec.get_codec_name().to_owned());
+                if codec == AudioCodecCommon::OPUS {
+                    obs.enhanced_flv.store(true, Ordering::Relaxed);
+                }
+            }
+            MediaFrame::Audio { frame_info, .. } => {
+                let codec = frame_info.codec_id;
+                obs.audio_tags.inc();
+                if obs.audio_codec.load_arc().is_none() {
+                    obs.audio_codec.set(codec.get_codec_name().to_owned());
+                }
+                if codec == AudioCodecCommon::OPUS {
+                    obs.enhanced_flv.store(true, Ordering::Relaxed);
+                }
+            }
+            MediaFrame::Metadata { .. } => obs.script_tags.inc(),
         }
-    }
-
-    #[inline]
-    pub fn inspect_frame_meta(
-        frame: &MediaFrame,
-    ) -> (Option<Instant>, bool, bool, bool, bool, bool) {
-        let ingested_at = frame.ingested_at();
-        let is_video_seq = matches!(frame, MediaFrame::VideoConfig { .. });
-        let is_audio_seq = matches!(frame, MediaFrame::AudioConfig { .. });
-        let is_video = frame.is_video();
-        let is_audio = frame.is_audio();
-        let is_coded_video = is_video && !frame.is_sequence_header();
-        (
-            ingested_at,
-            is_video_seq,
-            is_audio_seq,
-            is_video,
-            is_audio,
-            is_coded_video,
-        )
     }
 
     #[inline]
     pub fn on_channel_closed(&self) {
-        if let Some(ref obs) = self.guard {
+        if let Some(ref obs) = self.guard.node {
             obs.channel_closed_errors.inc();
         }
     }
 
     #[inline]
-    pub fn on_chunk_flushed(
-        &self,
-        chunk_len: u64,
-        ingested_at: Option<Instant>,
-        is_coded_video: bool,
-    ) {
-        self.on_chunk_flushed_at(Instant::now(), chunk_len, ingested_at, is_coded_video);
-    }
-
-    #[inline]
-    pub fn on_chunk_flushed_at(
-        &self,
-        now: Instant,
-        chunk_len: u64,
-        ingested_at: Option<Instant>,
-        is_coded_video: bool,
-    ) {
-        if let Some(ref obs) = self.guard {
+    pub fn on_chunk_flushed_at(&self, now: Instant, chunk_len: u64, ingested_at: Option<Instant>) {
+        if let Some(ref obs) = self.guard.node {
             obs.tx_bytes.add_at(chunk_len, now);
             if let Some(t0) = ingested_at {
                 obs.pipeline_latency
                     .record(now.saturating_duration_since(t0));
             }
-            if is_coded_video {
-                obs.delivery_stall.beat_at(now, 250);
-            }
         }
     }
 
-    #[inline]
-    pub fn on_trailing_bytes_flushed(&self, chunk_len: u64) {
-        self.on_trailing_bytes_flushed_at(Instant::now(), chunk_len);
+    #[cfg(test)]
+    pub(in crate::sessions::httpflv) fn inspect_at(
+        &self,
+        now: Instant,
+    ) -> super::models::HttpFlvSessionSnapshot {
+        use observability::Introspectable;
+        self.guard.node.as_ref().unwrap().inspect(now)
     }
 
-    #[inline]
-    pub fn on_trailing_bytes_flushed_at(&self, now: Instant, chunk_len: u64) {
-        if let Some(ref obs) = self.guard {
-            obs.tx_bytes.add_at(chunk_len, now);
-        }
-    }
-
-    pub fn close(&mut self, _stream_key: &str, reason: &str) {
-        if let Some(guard) = self.guard.take() {
-            guard.close_with(reason);
-        }
+    pub fn close(&mut self, reason: &str) {
+        self.guard.close(reason);
     }
 }

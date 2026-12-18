@@ -1,6 +1,7 @@
 //! HTTP Live Streaming (HLS / LL-HLS over CMAF) route handlers.
 
 use axum::{
+    Extension,
     extract::State,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -11,16 +12,23 @@ use hls_formats::{
     types::{Resolution, VariantStream},
 };
 
-use crate::{errors::HttpServerResult, server::HttpServerContext};
+use crate::{
+    errors::HttpServerResult,
+    server::{HttpServerContext, delivery::WindowRequest},
+};
 
-use super::manifest::{collect_layers, instance_base};
+use super::manifest::{SEGMENT_HEADERS, bind_window, collect_layers, instance_base};
 use super::media::{Hls, HlsAsset, format_playback_query_suffix};
 
 const MIME_M3U8: &str = "application/vnd.apple.mpegurl";
-const MIME_MP4: &str = "video/mp4";
+const PLAYLIST_HEADERS: [(axum::http::HeaderName, &str); 2] = [
+    (header::CONTENT_TYPE, MIME_M3U8),
+    (header::CACHE_CONTROL, "private, no-cache, no-store"),
+];
 
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
+    delivery: Option<Extension<WindowRequest>>,
     hls: Hls,
 ) -> HttpServerResult<Response> {
     let request = hls.request;
@@ -54,93 +62,61 @@ pub(crate) async fn serve(
                 variants: layers.into_iter().map(|(variant, _)| variant).collect(),
             };
             let body = master.to_m3u8();
-            Ok((
-                [
-                    (header::CONTENT_TYPE, MIME_M3U8),
-                    (header::CACHE_CONTROL, "private, no-cache, no-store"),
-                ],
-                body,
-            )
-                .into_response())
+            Ok((PLAYLIST_HEADERS, body).into_response())
         }
         HlsAsset::MediaPlaylist => {
-            let (handle, asset_prefix) = match hls.instance_id.as_deref() {
-                Some(instance_id) => {
-                    let h = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
-                    (h, String::new())
-                }
+            let window = match hls.instance_id.as_deref() {
+                Some(instance_id) => ctx
+                    .cmaf_packager
+                    .resolve_by_instance(&request, instance_id)?,
                 None => {
-                    let h = ctx
-                        .cmaf_packager
-                        .get_or_start(&request, &ctx.stream_center, &ctx.observability)
-                        .await?;
-                    let prefix = format!("instances/{}/", h.instance_id());
-                    (h, prefix)
+                    ctx.cmaf_packager
+                        .get_or_start_for_publication(
+                            &request,
+                            None,
+                            &ctx.stream_center,
+                            &ctx.observability,
+                        )
+                        .await?
                 }
             };
+            let handle = bind_window(window, delivery);
             handle
                 .wait_for_playlist(hls.query.msn, hls.query.part, request.grant())
                 .await?;
+            let asset_prefix = if hls.instance_id.is_none() {
+                format!("instances/{}/", handle.instance_id())
+            } else {
+                String::new()
+            };
             let query_layer = (!hls.has_path_layer)
                 .then(|| intent.options.preferred_layer())
                 .flatten();
             let query_suffix = format_playback_query_suffix(intent.options.tracks(), query_layer);
-            let playlist = handle.render_hls_media_playlist(&asset_prefix, &query_suffix);
-            let body = playlist.to_m3u8();
-            Ok((
-                [
-                    (header::CONTENT_TYPE, MIME_M3U8),
-                    (header::CACHE_CONTROL, "private, no-cache, no-store"),
-                ],
-                body,
-            )
-                .into_response())
+            let playlist = handle
+                .render_hls_media_playlist(&asset_prefix, &query_suffix)
+                .to_m3u8();
+            Ok((PLAYLIST_HEADERS, playlist).into_response())
         }
-        HlsAsset::InitSegment => {
-            let Some(instance_id) = hls.instance_id.as_deref() else {
-                return Err(StatusCode::NOT_FOUND.into());
+        asset => {
+            let instance_id = hls.instance_id.as_deref().ok_or(StatusCode::NOT_FOUND)?;
+            let window = ctx
+                .cmaf_packager
+                .resolve_by_instance(&request, instance_id)?;
+            let handle = bind_window(window, delivery);
+            let grant = request.grant();
+            let bytes = match asset {
+                HlsAsset::InitSegment => handle.get_init(grant).await?.bytes,
+                HlsAsset::MediaSegment(msn) => {
+                    handle.wait_ready(grant).await?;
+                    handle.get_segment(msn, grant)?
+                }
+                HlsAsset::PartialSegment(msn, part) => {
+                    handle.get_part_blocking(msn, part, grant).await?
+                }
+                HlsAsset::MasterPlaylist | HlsAsset::MediaPlaylist => unreachable!(),
             };
-            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
-            let init = handle.get_init(request.grant()).await?;
-            Ok((
-                [
-                    (header::CONTENT_TYPE, MIME_MP4),
-                    (header::CACHE_CONTROL, "private, no-store"),
-                ],
-                init.bytes,
-            )
-                .into_response())
-        }
-        HlsAsset::MediaSegment(msn) => {
-            let Some(instance_id) = hls.instance_id.as_deref() else {
-                return Err(StatusCode::NOT_FOUND.into());
-            };
-            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
-            handle.wait_ready(request.grant()).await?;
-            let bytes = handle.get_segment(msn, request.grant())?;
-            Ok((
-                [
-                    (header::CONTENT_TYPE, MIME_MP4),
-                    (header::CACHE_CONTROL, "private, no-store"),
-                ],
-                bytes,
-            )
-                .into_response())
-        }
-        HlsAsset::PartialSegment(msn, part) => {
-            let Some(instance_id) = hls.instance_id.as_deref() else {
-                return Err(StatusCode::NOT_FOUND.into());
-            };
-            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
-            let bytes = handle.get_part_blocking(msn, part, request.grant()).await?;
-            Ok((
-                [
-                    (header::CONTENT_TYPE, MIME_MP4),
-                    (header::CACHE_CONTROL, "private, no-store"),
-                ],
-                bytes,
-            )
-                .into_response())
+            Ok((SEGMENT_HEADERS, bytes).into_response())
         }
     }
 }

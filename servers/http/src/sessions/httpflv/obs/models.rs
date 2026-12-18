@@ -14,6 +14,8 @@ pub struct HttpFlvSessionSnapshot {
     pub stream_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscribe_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
     pub chunk_size: u32,
     pub has_video: bool,
     pub has_audio: bool,
@@ -33,7 +35,9 @@ pub struct HttpFlvSessionSnapshot {
     pub audio_tags: u64,
     pub script_tags: u64,
     pub pipeline_latency: LatencyStats,
-    pub delivery_stall: StallStats,
+    /// Video progress at the mux, available after a measured coded-video interval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_stall: Option<StallStats>,
     pub channel_closed_errors: u64,
 }
 
@@ -41,7 +45,7 @@ pub struct HttpFlvSessionSnapshot {
 pub struct HttpFlvSessionNode {
     pub stream_id: String,
     pub chunk_size: u32,
-    pub subscribe_info: StateCell<(String, bool, bool)>,
+    pub subscribe_info: StateCell<(String, String, bool, bool)>,
     pub video_codec: StateCell<String>,
     pub audio_codec: StateCell<String>,
     pub enhanced_flv: AtomicBool,
@@ -86,14 +90,17 @@ impl Introspectable for HttpFlvSessionNode {
 
     fn inspect(&self, now: Instant) -> Self::Snapshot {
         let rate = self.tx_bytes.snapshot(now);
-        let (subscribe_id, has_video, has_audio) = self
+        let (subscribe_id, publication_id, has_video, has_audio) = self
             .subscribe_info
             .get_cloned()
-            .map_or((None, true, true), |(id, hv, ha)| (Some(id), hv, ha));
+            .map_or((None, None, false, false), |(id, pub_id, hv, ha)| {
+                (Some(id), Some(pub_id), hv, ha)
+            });
 
         HttpFlvSessionSnapshot {
             stream_id: self.stream_id.clone(),
             subscribe_id,
+            publication_id,
             chunk_size: self.chunk_size,
             has_video,
             has_audio,
@@ -109,7 +116,7 @@ impl Introspectable for HttpFlvSessionNode {
             audio_tags: self.audio_tags.get(),
             script_tags: self.script_tags.get(),
             pipeline_latency: self.pipeline_latency.snapshot(),
-            delivery_stall: self.delivery_stall.snapshot(now),
+            delivery_stall: self.delivery_stall.snapshot_if_started(now),
             channel_closed_errors: self.channel_closed_errors.get(),
         }
     }

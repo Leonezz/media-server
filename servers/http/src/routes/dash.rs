@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
+    Extension,
     body::Body,
     extract::State,
     http::{StatusCode, header},
@@ -20,18 +21,21 @@ use dash_formats::{
 
 use crate::{
     errors::HttpServerResult,
-    server::HttpServerContext,
-    sessions::cmaf_packager::{DashSegmentStream, DashWindowSnapshot, errors::CmafPackagerError},
+    server::{HttpServerContext, delivery::WindowRequest},
+    sessions::{
+        PlaybackLifetime,
+        cmaf_packager::{DashSegmentStream, DashWindowSnapshot, errors::CmafPackagerError},
+    },
 };
 
-use super::manifest::{collect_layers, instance_base};
+use super::manifest::{SEGMENT_HEADERS, bind_window, collect_layers, instance_base};
 use super::media::{Dash, DashAsset, format_playback_query_suffix};
 
 const MIME_MPD: &str = "application/dash+xml";
-const MIME_MP4: &str = "video/mp4";
 
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
+    delivery: Option<Extension<WindowRequest>>,
     dash: Dash,
 ) -> HttpServerResult<Response> {
     let request = dash.request;
@@ -62,47 +66,33 @@ pub(crate) async fn serve(
             )
                 .into_response())
         }
-        DashAsset::InitSegment => {
-            let Some(instance_id) = dash.instance_id.as_deref() else {
-                return Err(StatusCode::NOT_FOUND.into());
+        asset => {
+            let instance_id = dash.instance_id.as_deref().ok_or(StatusCode::NOT_FOUND)?;
+            let window = ctx
+                .cmaf_packager
+                .resolve_by_instance(&request, instance_id)?;
+            let handle = bind_window(window, delivery);
+            let grant = request.grant();
+            let bytes = match asset {
+                DashAsset::InitSegment => handle.get_init(grant).await?.bytes,
+                DashAsset::MediaSegment(msn) => match handle.open_dash_segment(msn, grant).await? {
+                    DashSegmentStream::Complete(bytes) => bytes,
+                    DashSegmentStream::Chunked(chunks) => {
+                        let lifetime = PlaybackLifetime {
+                            expires_at: grant.expires_at,
+                            shutdown: None,
+                        };
+                        return Ok((
+                            Extension(lifetime),
+                            SEGMENT_HEADERS,
+                            Body::from_stream(chunks),
+                        )
+                            .into_response());
+                    }
+                },
+                DashAsset::Manifest => unreachable!(),
             };
-            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
-            let init = handle.get_init(request.grant()).await?;
-            Ok((
-                [
-                    (header::CONTENT_TYPE, MIME_MP4),
-                    (header::CACHE_CONTROL, "private, no-store"),
-                ],
-                init.bytes,
-            )
-                .into_response())
-        }
-        DashAsset::MediaSegment(msn) => {
-            let Some(instance_id) = dash.instance_id.as_deref() else {
-                return Err(StatusCode::NOT_FOUND.into());
-            };
-            let handle = ctx.cmaf_packager.get_by_instance(&request, instance_id)?;
-            match handle.open_dash_segment(msn, request.grant()).await? {
-                DashSegmentStream::Complete(bytes) => Ok((
-                    [
-                        (header::CONTENT_TYPE, MIME_MP4),
-                        (header::CACHE_CONTROL, "private, no-store"),
-                    ],
-                    bytes,
-                )
-                    .into_response()),
-                DashSegmentStream::Chunked(chunk_stream) => {
-                    let body = Body::from_stream(chunk_stream);
-                    Ok((
-                        [
-                            (header::CONTENT_TYPE, MIME_MP4),
-                            (header::CACHE_CONTROL, "private, no-store"),
-                        ],
-                        body,
-                    )
-                        .into_response())
-                }
-            }
+            Ok((SEGMENT_HEADERS, bytes).into_response())
         }
     }
 }

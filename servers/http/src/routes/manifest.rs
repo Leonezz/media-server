@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use axum::http::StatusCode;
+use axum::{
+    Extension,
+    http::{StatusCode, header},
+};
 
 use server_utils::auth::{AuthError, AuthorizedRequest, PlayIntent};
 use stream_center::{errors::StreamCenterError, events::PublicationKey};
@@ -10,8 +13,8 @@ use stream_types::{LayerId, LayerSelection};
 
 use crate::{
     errors::{HttpServerError, HttpServerResult},
-    server::HttpServerContext,
-    sessions::cmaf_packager::{CmafPackagerHandle, CmafPackagerResult},
+    server::{HttpServerContext, delivery::WindowRequest},
+    sessions::cmaf_packager::{CmafPackagerHandle, CmafPackagerResult, ResolvedWindow},
 };
 
 use super::media::encode_path_segment;
@@ -68,7 +71,8 @@ where
                     &ctx.stream_center,
                     &ctx.observability,
                 )
-                .await?;
+                .await?
+                .handle;
             prepare(handle, authorized).await
         }
     };
@@ -115,4 +119,20 @@ pub(super) fn instance_base(layer: Option<&str>, instance: &str) -> String {
         Some(rid) => format!("layers/{}/instances/{instance}/", encode_path_segment(rid)),
         None => format!("instances/{instance}/"),
     }
+}
+
+pub(super) const SEGMENT_HEADERS: [(axum::http::HeaderName, &str); 2] = [
+    (header::CONTENT_TYPE, "video/mp4"),
+    (header::CACHE_CONTROL, "private, no-store"),
+];
+
+/// Only exact assets own a single window, including any wait before headers.
+pub(super) fn bind_window(
+    window: ResolvedWindow,
+    request: Option<Extension<WindowRequest>>,
+) -> Arc<CmafPackagerHandle> {
+    if let Some(Extension(request)) = request {
+        request.bind(&window.handle.delivery, window.archive);
+    }
+    window.handle
 }

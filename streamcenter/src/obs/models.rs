@@ -105,8 +105,7 @@ pub fn play_protocol_label(p: &PlayProtocol) -> &str {
         PlayProtocol::RTMP => "rtmp",
         PlayProtocol::HTTPFLV => "httpflv",
         PlayProtocol::HTTPFMP4 => "httpfmp4",
-        PlayProtocol::HLS => "hls",
-        PlayProtocol::DASH => "dash",
+        PlayProtocol::CmafPackager => "cmaf_packager",
         PlayProtocol::RTSP => "rtsp",
         PlayProtocol::WebRTC => "webrtc",
         PlayProtocol::MoQ => "moq",
@@ -494,7 +493,9 @@ pub struct StreamSnapshot {
     pub first_keyframe_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_audio_frame_ms: Option<f64>,
-    pub ingest_stall: StallStats,
+    /// Present only after measuring progress between two coded video samples.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest_stall: Option<StallStats>,
     pub topology: StreamTopologySnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_config: Option<VideoConfigSnapshot>,

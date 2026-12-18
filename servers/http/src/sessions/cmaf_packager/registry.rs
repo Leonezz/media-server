@@ -12,7 +12,9 @@ use server_utils::auth::PlayIntent;
 use stream_center::{errors::StreamCenterError, events::PublicationKey};
 use stream_types::{StreamIdentifier, TrackSelection};
 
-use super::{CmafPackagerConfig, CmafPackagerHandle, CmafPackagerResult};
+use super::{
+    CmafPackagerConfig, CmafPackagerHandle, CmafPackagerResult, obs::probe::WindowArchive,
+};
 
 const MAX_RECENT_CHANGES: usize = 4096;
 
@@ -35,19 +37,34 @@ impl From<&PlayIntent> for PackagerKey {
 
 #[derive(Debug)]
 pub(super) struct ManagedPackager {
-    key: PackagerKey,
-    publication: PublicationKey,
+    pub(super) key: PackagerKey,
+    pub(super) publication: PublicationKey,
     pub(super) handle: Arc<CmafPackagerHandle>,
+    pub(super) archive: Arc<WindowArchive>,
     pub(super) stop: CancellationToken,
 }
 
+/// Acquire both references under the registry lock. The worker can finish
+/// as soon as lookup returns, even before the handler starts its first wait.
+pub(crate) struct ResolvedWindow {
+    pub(crate) handle: Arc<CmafPackagerHandle>,
+    pub(crate) archive: Arc<WindowArchive>,
+}
+
 impl ManagedPackager {
-    fn acquire(&self) -> Option<Arc<CmafPackagerHandle>> {
+    pub(super) fn resolved(&self) -> ResolvedWindow {
+        ResolvedWindow {
+            handle: self.handle.clone(),
+            archive: self.archive.clone(),
+        }
+    }
+
+    fn acquire(&self) -> Option<ResolvedWindow> {
         if self.handle.is_closed_or_failed() {
             return None;
         }
         self.handle.touch();
-        Some(self.handle.clone())
+        Some(self.resolved())
     }
 
     pub(super) fn close(&self) {
@@ -58,7 +75,7 @@ impl ManagedPackager {
 
 pub(super) enum Commit {
     Retry,
-    Existing(Arc<CmafPackagerHandle>),
+    Existing(ResolvedWindow),
     Inserted {
         entry: Arc<ManagedPackager>,
         evicted: Option<Arc<ManagedPackager>>,
@@ -125,11 +142,7 @@ impl PackagerRegistry {
         self.instances.drain().map(|(_, entry)| entry).collect()
     }
 
-    pub(super) fn by_instance(
-        &self,
-        key: &PackagerKey,
-        id: &str,
-    ) -> Option<Arc<CmafPackagerHandle>> {
+    pub(super) fn by_instance(&self, key: &PackagerKey, id: &str) -> Option<ResolvedWindow> {
         self.instances.get(id).filter(|m| &m.key == key)?.acquire()
     }
 
@@ -137,7 +150,7 @@ impl PackagerRegistry {
         &self,
         key: &PackagerKey,
         publication: Option<&PublicationKey>,
-    ) -> Option<Arc<CmafPackagerHandle>> {
+    ) -> Option<ResolvedWindow> {
         self.active
             .get(key)
             .filter(|m| publication.is_none_or(|p| p == &m.publication))?
@@ -148,7 +161,7 @@ impl PackagerRegistry {
         &self,
         key: &PackagerKey,
         publication: &PublicationKey,
-    ) -> Option<Arc<CmafPackagerHandle>> {
+    ) -> Option<ResolvedWindow> {
         self.active(key, Some(publication)).or_else(|| {
             self.instances
                 .values()
@@ -247,6 +260,7 @@ impl PackagerRegistry {
             key: key.clone(),
             publication: publication.clone(),
             handle: Arc::new(CmafPackagerHandle::new(config.clone())),
+            archive: Arc::default(),
             stop: shutdown.child_token(),
         });
         self.record(key, publication_changed);
