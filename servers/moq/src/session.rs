@@ -77,7 +77,8 @@ impl MoqSessionTask {
             handle,
             udp_v4,
             udp_v6,
-            driver: QuicMoqConnectionDriver::new(now, conn, wt_path_prefix, moqt_cfg),
+            driver: QuicMoqConnectionDriver::new(now, conn, wt_path_prefix, moqt_cfg)
+                .with_browser_origins(auth.browser_origins().clone()),
             rx,
             control,
             ep_tx,

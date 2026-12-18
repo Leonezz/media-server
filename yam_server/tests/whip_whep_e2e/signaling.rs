@@ -11,13 +11,22 @@ pub(super) async fn negotiation() {
     let http_port = services.port;
 
     // 1. CORS preflight
-    let (status, headers, _) =
-        send_http_request(http_port, "OPTIONS", "/webrtc/v1/whip/live/e2e", None, "").await;
+    let (status, headers, _) = send_http_request_with_headers(
+        http_port,
+        "OPTIONS",
+        "/webrtc/v1/whip/live/e2e",
+        None,
+        &[
+            ("Origin", "http://127.0.0.1:5173"),
+            ("Access-Control-Request-Method", "POST"),
+        ],
+        "",
+    )
+    .await;
     assert_eq!(status, 204);
-    assert!(
-        headers
-            .to_ascii_lowercase()
-            .contains("access-control-allow-origin: *")
+    assert_eq!(
+        extract_header(&headers, "access-control-allow-origin").as_deref(),
+        Some("http://127.0.0.1:5173")
     );
 
     // 2. WHIP publish

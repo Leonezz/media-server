@@ -318,6 +318,49 @@ fn collector_urls_validate_transport_and_hide_export_query() {
 }
 
 #[test]
+fn studio_origins_are_exact_and_selected_before_validation() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/config.example.ini");
+    let args = ["-c", file];
+    let official = "https://yams.zhuwenq.cc";
+    let auth = load(&args, &[]).unwrap().admission().unwrap();
+    assert!(auth.browser_origins().allows(official));
+    assert!(
+        !auth
+            .browser_origins()
+            .allows("https://yams.zhuwenq.cc:1234")
+    );
+    let key = "YAM_ACCESS_LOCAL_BROWSER_ORIGINS";
+    let auth = load(
+        &args,
+        &[(key, "https://self.example, http://localhost:1234")],
+    )
+    .unwrap()
+    .admission()
+    .unwrap();
+    assert!(auth.browser_origins().allows("https://self.example"));
+    assert!(auth.browser_origins().allows("http://localhost:1234"));
+    assert!(!auth.browser_origins().allows(official));
+    assert!(auth.browser_origins().allows("http://127.0.0.1:5173"));
+    for value in [
+        "*",
+        "https://*.example",
+        "null",
+        "file://host",
+        "https://name@host",
+        "https://host/studio",
+        "https://host?token=secret",
+        "https://host#fragment",
+        "http://localhost:0",
+        "https://a,,https://b",
+    ] {
+        let error = rejected(load(&args, &[(key, value)]));
+        assert!(matches!(error, AppError::InvalidConfig {
+            field, origin: "environment", ..
+        } if field == "access.local_browser_origins"));
+    }
+}
+
+#[test]
 fn development_defaults_cover_udp_and_ignore_empty_otel_overrides() {
     let cfg = load(
         &[],

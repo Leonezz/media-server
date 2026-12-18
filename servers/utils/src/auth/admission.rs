@@ -7,6 +7,7 @@ use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
 use stream_types::{LayerSelection, PlaybackOptions};
+use utils::net::BrowserOrigins;
 
 use super::{
     AccessPolicy, Action, Approval, AuthCredential, AuthError, AuthFuture, AuthProtocol,
@@ -85,6 +86,7 @@ pub struct AdmissionService {
     authenticator: Arc<dyn Authenticator>,
     policy: Arc<dyn AccessPolicy>,
     mode: Mode,
+    browser_origins: BrowserOrigins,
     requests: Arc<Semaphore>,
     close: Arc<Semaphore>,
 }
@@ -94,15 +96,47 @@ impl AdmissionService {
             authenticator,
             policy,
             mode: Mode::Custom,
+            browser_origins: BrowserOrigins::Any,
             requests: Arc::new(Semaphore::new(128)),
             close: Arc::new(Semaphore::new(16)),
         }
     }
     pub fn local_development() -> Self {
-        Self {
-            mode: Mode::LocalDevelopment,
-            ..Self::new(Arc::new(LocalDevelopment), Arc::new(LocalDevelopment))
+        Self::local_development_with_origins("").expect("built-in development origins")
+    }
+
+    /// Local peers have no credentials. Trust only explicitly configured
+    /// web frontends in addition to the local Studio dev/preview servers.
+    pub fn local_development_with_origins(extra: &str) -> Result<Self, AuthError> {
+        let mut origins = Vec::new();
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            for port in [5173, 4173] {
+                origins.push(format!("http://{host}:{port}"));
+            }
         }
+        if !extra.trim().is_empty() {
+            for value in extra.split(',').map(str::trim) {
+                let invalid = || AuthError::forbidden("invalid browser origin");
+                let url = url::Url::parse(value).map_err(|_| invalid())?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || value.contains('*')
+                    || url.origin().ascii_serialization() != value
+                    || url.port() == Some(0)
+                {
+                    return Err(invalid());
+                }
+                origins.push(value.to_owned());
+            }
+        }
+        Ok(Self {
+            mode: Mode::LocalDevelopment,
+            browser_origins: BrowserOrigins::Only(origins.into()),
+            ..Self::new(Arc::new(LocalDevelopment), Arc::new(LocalDevelopment))
+        })
+    }
+
+    pub fn browser_origins(&self) -> &BrowserOrigins {
+        &self.browser_origins
     }
     pub fn check_listener(&self, ip: std::net::IpAddr) -> std::io::Result<()> {
         if self.mode == Mode::LocalDevelopment && !ip.to_canonical().is_loopback() {

@@ -1,3 +1,4 @@
+mod cors;
 pub(crate) mod delivery;
 mod egress;
 
@@ -10,7 +11,7 @@ use std::{
 };
 
 use axum::{
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{Method, StatusCode},
     routing::{delete, get, patch, post},
 };
 use tokio::sync::{Semaphore, watch};
@@ -263,65 +264,44 @@ impl HttpServer {
     fn router_with_capacity(context: HttpServerContext, capacity: Capacity) -> axum::Router {
         let router = axum::Router::new()
             .route("/rest/v1/hello", get(routes::hello::hello))
-            .route(
-                "/metrics",
-                get(routes::observability::serve_prometheus)
-                    .options(routes::observability::cors_preflight),
-            )
+            .route("/metrics", get(routes::observability::serve_prometheus))
             .route(
                 "/rest/v1/server-info",
-                get(routes::observability::serve_server_info)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::serve_server_info),
             )
             .route(
                 "/rest/v1/moq-endpoint",
-                get(routes::observability::serve_moq_endpoint)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::serve_moq_endpoint),
             )
             .route(
                 "/rest/v1/overview",
-                get(routes::observability::serve_overview)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::serve_overview),
             )
             .route(
                 "/rest/v1/system/cpu",
-                get(routes::observability::serve_system_cpu)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::serve_system_cpu),
             )
             .route(
                 "/debug/pprof/profile",
-                get(routes::observability::serve_cpu_profile)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::serve_cpu_profile),
             )
-            .route(
-                "/rest/v1/streams",
-                get(routes::observability::list_streams)
-                    .options(routes::observability::cors_preflight),
-            )
+            .route("/rest/v1/streams", get(routes::observability::list_streams))
             .route(
                 "/rest/v1/streams/{app}/{stream}",
-                get(routes::observability::get_stream)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::get_stream),
             )
             .route(
                 "/rest/v1/sessions",
-                get(routes::observability::list_sessions)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::list_sessions),
             )
             .route(
                 "/rest/v1/sessions/{session_id}",
-                get(routes::observability::get_session)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::get_session),
             )
-            .route(
-                "/rest/v1/events",
-                get(routes::observability::list_events)
-                    .options(routes::observability::cors_preflight),
-            )
+            .route("/rest/v1/events", get(routes::observability::list_events))
             .route(
                 "/rest/v1/events/stream",
-                get(routes::observability::stream_events)
-                    .options(routes::observability::cors_preflight),
+                get(routes::observability::stream_events),
             )
             .route_layer(axum::middleware::from_fn_with_state(
                 context.clone(),
@@ -329,49 +309,38 @@ impl HttpServer {
             ))
             .route(
                 "/live_stream/v1/{app}/{stream}",
-                get(routes::httpflv::serve).options(|| async { StatusCode::NO_CONTENT }),
+                get(routes::httpflv::serve),
             )
-            .route(
-                "/fmp4/v1/{app}/{stream}",
-                get(routes::httpfmp4::serve_pull).options(|| async { StatusCode::NO_CONTENT }),
-            )
+            .route("/fmp4/v1/{app}/{stream}", get(routes::httpfmp4::serve_pull))
             .route(
                 "/cmaf/v1/{app}/{stream}",
-                post(routes::cmaf::serve_ingest)
-                    .put(routes::cmaf::serve_ingest)
-                    .options(|| async { StatusCode::NO_CONTENT }),
+                post(routes::cmaf::serve_ingest).put(routes::cmaf::serve_ingest),
             )
-            .route(
-                "/hls/v1/{app}/{stream}/{file}",
-                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
-            )
+            .route("/hls/v1/{app}/{stream}/{file}", get(routes::hls::serve))
             .route(
                 "/hls/v1/{app}/{stream}/layers/{layer}/{file}",
-                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+                get(routes::hls::serve),
             )
             .route(
                 "/hls/v1/{app}/{stream}/instances/{instance}/{file}",
-                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+                get(routes::hls::serve),
             )
             .route(
                 "/hls/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}",
-                get(routes::hls::serve).options(|| async { StatusCode::NO_CONTENT }),
+                get(routes::hls::serve),
             )
-            .route(
-                "/dash/v1/{app}/{stream}/{file}",
-                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
-            )
+            .route("/dash/v1/{app}/{stream}/{file}", get(routes::dash::serve))
             .route(
                 "/dash/v1/{app}/{stream}/layers/{layer}/{file}",
-                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+                get(routes::dash::serve),
             )
             .route(
                 "/dash/v1/{app}/{stream}/instances/{instance}/{file}",
-                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+                get(routes::dash::serve),
             )
             .route(
                 "/dash/v1/{app}/{stream}/layers/{layer}/instances/{instance}/{file}",
-                get(routes::dash::serve).options(|| async { StatusCode::NO_CONTENT }),
+                get(routes::dash::serve),
             );
         let router = if context.signaling.is_some() {
             router
@@ -385,15 +354,11 @@ impl HttpServer {
                 )
                 .route(
                     "/webrtc/v1/resource/{session_id}",
-                    delete(routes::whip::delete_resource)
-                        .patch(routes::whip::patch_resource)
-                        .options(|| async { StatusCode::NO_CONTENT }),
+                    delete(routes::whip::delete_resource).patch(routes::whip::patch_resource),
                 )
                 .route(
                     "/webrtc/v1/resource/{session_id}/layer",
-                    patch(routes::whep::select_layer)
-                        .delete(routes::whep::reset_layer)
-                        .options(|| async { StatusCode::NO_CONTENT }),
+                    patch(routes::whep::select_layer).delete(routes::whep::reset_layer),
                 )
         } else {
             router
@@ -411,6 +376,10 @@ impl HttpServer {
             .layer(axum::Extension(ListenerDelivery::new(
                 context.observability.is_active(),
             )))
+            .layer(axum::middleware::from_fn_with_state(
+                context.auth.browser_origins().clone(),
+                cors::handle,
+            ))
             .with_state(context)
     }
 
@@ -504,9 +473,7 @@ async fn media_response(
     let protocol = Protocol::from_route(route);
     let media = protocol.is_some() || route.starts_with("/webrtc/");
     if !media && !route.starts_with("/debug/") {
-        let mut response = next.run(req).await;
-        routes::observability::apply_obs_cors(response.headers_mut());
-        return response;
+        return next.run(req).await;
     }
 
     let preflight = req.method() == Method::OPTIONS;
@@ -533,33 +500,6 @@ async fn media_response(
     span.record("http.status_code", resp.status().as_u16() as i64);
     if let Some(request) = pending {
         resp = egress::observe_response(resp, request, started, shutdown);
-    }
-    if media {
-        let headers = resp.headers_mut();
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
-        );
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static(match protocol {
-                Some(Protocol::CmafIngest) => "POST, PUT, OPTIONS",
-                Some(_) => "GET, OPTIONS",
-                None => "POST, DELETE, PATCH, OPTIONS",
-            }),
-        );
-        headers.insert(
-            header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("Content-Type, Authorization, If-Match"),
-        );
-        headers.insert(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            HeaderValue::from_static(
-                "Location, ETag, Link, WWW-Authenticate, WHEP-Resource-Token, X-Yams-Session-Id",
-            ),
-        );
-    } else {
-        routes::observability::apply_obs_cors(resp.headers_mut());
     }
     resp
 }

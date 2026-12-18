@@ -15,6 +15,7 @@ use quinn_proto::{
     StreamId, Transmit, VarInt, WriteError,
 };
 use tokio_util::bytes::{Bytes, BytesMut};
+use utils::net::BrowserOrigins;
 
 mod subgroups;
 use subgroups::SubgroupWrites;
@@ -179,6 +180,7 @@ pub struct QuicMoqConnectionDriver {
     role: MoqEndpointRole,
     conn: Connection,
     wt_path_prefix: String,
+    browser_origins: BrowserOrigins,
     client_authority: String,
     client_path: String,
     client_setup_auth: Option<AuthToken>,
@@ -213,6 +215,7 @@ impl QuicMoqConnectionDriver {
             role: MoqEndpointRole::Server,
             conn,
             wt_path_prefix: wt_path_prefix.into(),
+            browser_origins: BrowserOrigins::Any,
             client_authority: String::new(),
             client_path: String::new(),
             client_setup_auth: None,
@@ -240,6 +243,11 @@ impl QuicMoqConnectionDriver {
             );
         }
         driver
+    }
+
+    pub fn with_browser_origins(mut self, origins: BrowserOrigins) -> Self {
+        self.browser_origins = origins;
+        self
     }
 
     /// Construct a client-role connection driver.
@@ -595,6 +603,7 @@ impl QuicMoqConnectionDriver {
         let ul_res = match self.role {
             MoqEndpointRole::Server => {
                 UnderlayFramingEngine::from_alpn(&alpn_bytes, &self.wt_path_prefix)
+                    .map(|engine| engine.with_browser_origins(self.browser_origins.clone()))
             }
             MoqEndpointRole::Client => UnderlayFramingEngine::new_client_from_alpn(
                 &alpn_bytes,
