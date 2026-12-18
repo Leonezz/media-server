@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a native Analyzer release ZIP on the target OS. Requires rsvg-convert."""
+"""Build a native Analyzer ZIP. Supply an iconset or install rsvg-convert."""
 
 import argparse
 import os
@@ -48,23 +48,26 @@ def place_binary(binary, folder):
     executable.chmod(0o755)
 
 
-def macos_app(stage, binary, version, identity, notarize):
-    root = stage / f"{APP}.app"
-    contents = root / "Contents"
-    resources = contents / "Resources"
-    resources.mkdir(parents=True)
-    place_binary(binary, contents / "MacOS")
-    run("lipo", "-verify_arch", platform.machine(), binary)
-    for line in output("otool", "-L", binary).splitlines()[1:]:
-        if not line.strip().startswith(("/System/Library/", "/usr/lib/")):
-            raise ValueError(f"Non-system dynamic library: {line}")
-
-    icons = stage / "Analyzer.iconset"
+def render_iconset(icons):
     icons.mkdir()
     for size in (16, 32, 128, 256, 512):
         for factor, suffix in ((1, ""), (2, "@2x")):
             file = icons / f"icon_{size}x{size}{suffix}.png"
             run("rsvg-convert", "-w", str(size * factor), "-o", file, ICON)
+
+
+def macos_app(stage, binary, version, identity, notarize, icons):
+    root = stage / f"{APP}.app"
+    contents = root / "Contents"
+    resources = contents / "Resources"
+    resources.mkdir(parents=True)
+    place_binary(binary, contents / "MacOS")
+    # Xcode 16 treats every argument after -verify_arch as an architecture.
+    run("lipo", binary, "-verify_arch", platform.machine())
+    for line in output("otool", "-L", binary).splitlines()[1:]:
+        if not line.strip().startswith(("/System/Library/", "/usr/lib/")):
+            raise ValueError(f"Non-system dynamic library: {line}")
+
     run("iconutil", "-c", "icns", icons, "-o", resources / "Analyzer.icns")
     info = {
         "CFBundleExecutable": EXE,
@@ -96,13 +99,13 @@ def macos_app(stage, binary, version, identity, notarize):
     return root
 
 
-def linux_app(stage, binary):
+def linux_app(stage, binary, icons):
     root = stage / EXE
     deps = output("ldd", binary)
     if "not found" in deps or "libopus.so" in deps:
         raise ValueError(f"Missing libraries or dynamically linked Opus:\n{deps}")
     place_binary(binary, root)
-    run("rsvg-convert", "-w", "256", "-o", root / "Analyzer.png", ICON)
+    shutil.copyfile(icons / "icon_256x256.png", root / "Analyzer.png")
     shutil.copyfile(HERE / "install-linux.sh", root / "install.sh")
     (root / "install.sh").chmod(0o755)
     return root
@@ -113,6 +116,7 @@ def main():
     parser.add_argument("--version", required=True, help="Stable version compiled into the binary")
     parser.add_argument("--binary", type=Path, default=Path("target/release") / EXE)
     parser.add_argument("--out", type=Path, default=Path("target/analyzer-dist"))
+    parser.add_argument("--iconset", type=Path, help="Pre-rendered Analyzer.iconset directory")
     parser.add_argument("--identity", default="-", help="macOS Developer ID or '-' for ad hoc")
     parser.add_argument("--notarize", action="store_true")
     args = parser.parse_args()
@@ -127,10 +131,14 @@ def main():
     path = args.out / f"{EXE}-v{args.version}-{system}-{arch}.zip"
     with tempfile.TemporaryDirectory(dir=args.out) as scratch:
         stage = Path(scratch)
+        icons = args.iconset
+        if icons is None:
+            icons = stage / "Analyzer.iconset"
+            render_iconset(icons)
         if system == "macos":
-            root = macos_app(stage, binary, args.version, args.identity, args.notarize)
+            root = macos_app(stage, binary, args.version, args.identity, args.notarize, icons)
         else:
-            root = linux_app(stage, binary)
+            root = linux_app(stage, binary, icons)
         archive(root, stage / path.name)
         (stage / path.name).replace(path)
     print(path)

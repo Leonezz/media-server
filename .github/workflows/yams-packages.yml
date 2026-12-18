@@ -86,12 +86,23 @@ jobs:
           toolchain: nightly
       - name: Resolve the same dependencies for all platforms
         run: cargo generate-lockfile
+      - name: Render Analyzer icons once for all desktop targets
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends librsvg2-bin
+          python3 - <<'PY'
+          from pathlib import Path
+          from analyzer.gpui.packaging.package import render_iconset
+
+          render_iconset(Path("Analyzer.iconset"))
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: yams-manifests
+          name: yams-build-inputs
           path: |
             Cargo.toml
             Cargo.lock
+            Analyzer.iconset/
           if-no-files-found: error
 
   cli:
@@ -122,7 +133,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: yams-manifests
+          name: yams-build-inputs
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           toolchain: nightly
@@ -217,20 +228,17 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: yams-manifests
+          name: yams-build-inputs
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           toolchain: nightly
-      - name: Install native dependencies
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
         run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends pkg-config cmake librsvg2-bin \
-              libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev \
-              libxcb1-dev libx11-dev desktop-file-utils
-          else
-            command -v rsvg-convert >/dev/null || brew install librsvg
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config cmake \
+            libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev \
+            libxcb1-dev libx11-dev desktop-file-utils
       - name: Build and test the desktop app
         run: |
           flags=(--locked --release -p analyzer-gpui --bin yams-analyzer)
@@ -239,7 +247,7 @@ jobs:
           cargo test "${flags[@]}" --lib
       - name: Package Linux or preview macOS
         if: runner.os == 'Linux' || github.event_name != 'push' || github.ref_type != 'tag'
-        run: python3 analyzer/gpui/packaging/package.py --version "$YAMS_ANALYZER_VERSION"
+        run: python3 analyzer/gpui/packaging/package.py --version "$YAMS_ANALYZER_VERSION" --iconset Analyzer.iconset
       - name: Package macOS release
         if: runner.os == 'macOS' && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
         env:
@@ -249,7 +257,7 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.ANALYZER_NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.ANALYZER_NOTARY_ISSUER }}
         run: |
-          args=(--version "$YAMS_ANALYZER_VERSION")
+          args=(--version "$YAMS_ANALYZER_VERSION" --iconset Analyzer.iconset)
           if [[ -n "$CERTIFICATE$CERT_PASSWORD$NOTARY_KEY_BASE64$NOTARY_KEY_ID$NOTARY_ISSUER" ]]; then
             : "${CERTIFICATE:?Missing Developer ID PKCS12}" "${NOTARY_KEY_BASE64:?Missing App Store Connect P8}"
             : "${NOTARY_KEY_ID:?Missing key ID}" "${NOTARY_ISSUER:?Missing issuer ID}"
